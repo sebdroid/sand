@@ -112,6 +112,26 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     }
 }
 
+/// A provisioner command that runs until it is terminated, like a runner waiting for jobs.
+final class LongRunningCommand: @unchecked Sendable {
+    private let lock = NSLock()
+    private var terminatedStorage = false
+
+    var terminated: Bool { lock.withLock { terminatedStorage } }
+
+    func handle() -> ProcessHandle {
+        ProcessHandle(
+            waitAsync: { [self] in
+                while !terminated {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                throw sshpassFailure(exitCode: 255)
+            },
+            terminate: { [self] in lock.withLock { terminatedStorage = true } }
+        )
+    }
+}
+
 func sshpassFailure(exitCode: Int32) -> ProcessRunnerError {
     .failed(exitCode: exitCode, stdout: "", stderr: "", command: ["sshpass"])
 }
@@ -128,7 +148,8 @@ func makeRunner(
     healthCheck: Config.HealthCheck? = nil,
     ssh: Config.SSH = .standard,
     provisioner: Config.Provisioner? = nil,
-    github: GitHubService? = nil
+    github: GitHubService? = nil,
+    healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
 ) -> Runner {
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
@@ -164,6 +185,7 @@ func makeRunner(
         logLevel: .critical,
         logSink: nil,
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
-        sshWaitInterval: 0.001
+        sshWaitInterval: 0.001,
+        healthCheckProbeTimeout: healthCheckProbeTimeout
     )
 }
