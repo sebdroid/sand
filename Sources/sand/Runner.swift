@@ -123,6 +123,8 @@ struct Runner: Sendable {
         } catch {
             logger.debug("delete leftover VM \(name) skipped: \(String(describing: error))")
         }
+        // The preflight stop and leftover delete above swallow cancellation.
+        try Task.checkCancellation()
         logger.info("clone VM \(name) from \(source)")
         do {
             try await tart.clone(source: source, name: name)

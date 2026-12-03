@@ -93,36 +93,45 @@ struct Run: AsyncParsableCommand {
             )
             runners.append(runner)
         }
+        let work = Task { [runners] in
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for runner in runners {
+                    group.addTask {
+                        try await runner.run()
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger) {
-            let group = DispatchGroup()
-            for control in runnerControls {
-                group.enter()
-                Task {
+        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger) { [runnerControls, cleanupTargets] in
+            await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
+        }
+        let result = await work.result
+        await signalHandler.waitForShutdown()
+        try result.get()
+    }
+
+    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {
+        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
+        work.cancel()
+        await withTaskGroup(of: Void.self) { group in
+            for control in controls {
+                group.addTask {
                     await control.terminateProvisioning()
                     await control.cancelHealthCheck()
-                    group.leave()
                 }
             }
-            for coordinator in cleanupTargets {
-                group.enter()
-                Task {
-                    await coordinator.cleanup(reason: "signal shutdown")
-                    group.leave()
-                }
-            }
-            group.wait()
-        }
-        defer {
-            _ = signalHandler
-        }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for runner in runners {
+            for coordinator in coordinators {
                 group.addTask {
-                    try await runner.run()
+                    await coordinator.cleanup(reason: "signal shutdown")
                 }
             }
-            try await group.waitForAll()
+        }
+        _ = await work.result
+        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own cleanup.
+        for coordinator in coordinators {
+            await coordinator.cleanup(reason: "signal shutdown")
         }
     }
 
