@@ -8,6 +8,7 @@ extension URLSession: URLSessionProtocol {}
 
 enum GitHubServiceError: Error {
     case invalidResponse
+    case invalidURL(String)
     case httpError(status: Int, body: String)
 }
 
