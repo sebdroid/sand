@@ -104,7 +104,7 @@ struct Run: AsyncParsableCommand {
             }
         }
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger) { [runnerControls, cleanupTargets] in
+        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) { [runnerControls, cleanupTargets] in
             await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
         }
         let result = await work.result

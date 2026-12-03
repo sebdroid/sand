@@ -114,3 +114,52 @@ private func makeCoordinator(_ fake: FakeTart) -> VMShutdownCoordinator {
         #expect(fake.deleted == ["late"])
     }
 }
+
+@Suite struct SignalHandlerExitTests {
+    @Test func exitsWith128PlusSignalAfterShutdown() async {
+        let result = await #expect(processExitsWith: .exitCode(130), observing: [\.standardOutputContent]) {
+            let handler = SignalHandler(signals: [SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
+                print("shutdown finished")
+            }
+            kill(getpid(), SIGINT)
+            try await Task.sleep(for: .seconds(10))
+            withExtendedLifetime(handler) {}
+        }
+        let output = result.map { String(decoding: $0.standardOutputContent, as: UTF8.self) } ?? ""
+        #expect(output.contains("shutdown finished"))
+    }
+
+    @Test func watchdogBoundsHungShutdown() async {
+        await #expect(processExitsWith: .exitCode(143)) {
+            let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 0.5) {
+                try? await Task.sleep(for: .seconds(60))
+            }
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
+    @Test func secondSignalExitsImmediately() async {
+        await #expect(processExitsWith: .exitCode(130)) {
+            let handler = SignalHandler(signals: [SIGTERM, SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
+                try? await Task.sleep(for: .seconds(60))
+            }
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .milliseconds(200))
+            kill(getpid(), SIGINT)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
+    // Guards the SIG_IGN disposition: tart and ssh children must still die on the SIGTERM a cancelled wait sends.
+    @Test func childrenDoNotInheritIgnoredSignals() async {
+        await #expect(processExitsWith: .success) {
+            let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {}
+            let result = try? await SystemProcessRunner().run(executable: "sh", arguments: ["-c", "kill -TERM $$; exit 0"], wait: true)
+            withExtendedLifetime(handler) {}
+            exit(result == nil ? EXIT_SUCCESS : EXIT_FAILURE)
+        }
+    }
+}

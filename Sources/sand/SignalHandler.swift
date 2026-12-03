@@ -1,55 +1,59 @@
 import Darwin
 import Foundation
 
-final class SignalHandler {
+final class SignalHandler: @unchecked Sendable {
     private let lock = NSLock()
-    private var didHandle = false
-    private var parked: [CheckedContinuation<Void, Never>] = []
+    private let exitLock = NSLock()
+    private var shutdownTask: Task<Void, Never>?
     private let logger: Logger
+    private let timeout: TimeInterval
     private var sources: [DispatchSourceSignal] = []
 
-    init(signals: [Int32], logger: Logger, shutdown: @escaping @Sendable () async -> Void) {
+    init(signals: [Int32], logger: Logger, timeout: TimeInterval, shutdown: @escaping @Sendable () async -> Void) {
         self.logger = logger
+        self.timeout = timeout
         for signalValue in signals {
             signal(signalValue, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalValue, queue: DispatchQueue.global())
             source.setEventHandler { [weak self] in
-                guard let self else {
-                    return
-                }
-                self.lock.lock()
-                if self.didHandle {
-                    self.lock.unlock()
-                    return
-                }
-                self.didHandle = true
-                self.lock.unlock()
-
-                self.logger.info("received signal \(signalValue), cleaning up")
-                let done = DispatchSemaphore(value: 0)
-                Task {
-                    await shutdown()
-                    done.signal()
-                }
-                done.wait()
-                let exitCode = Int32(128) + signalValue
-                exit(exitCode)
+                self?.handle(signalValue, shutdown: shutdown)
             }
             source.resume()
             sources.append(source)
         }
     }
 
-    // After a signal the handler ends the process; returning here would let the command exit before cleanup finishes.
+    // After a signal the shutdown task ends the process; returning here would let the command exit before cleanup finishes.
     func waitForShutdown() async {
-        await withCheckedContinuation { continuation in
-            lock.withLock {
-                if didHandle {
-                    parked.append(continuation)
-                } else {
-                    continuation.resume()
-                }
+        let task = lock.withLock { shutdownTask }
+        await task?.value
+    }
+
+    private func handle(_ signalValue: Int32, shutdown: @escaping @Sendable () async -> Void) {
+        let isFirst = lock.withLock {
+            guard shutdownTask == nil else {
+                return false
             }
+            shutdownTask = Task {
+                await shutdown()
+                terminate(signalValue)
+            }
+            return true
         }
+        guard isFirst else {
+            logger.warning("received signal \(signalValue) again, exiting without finishing cleanup")
+            terminate(signalValue)
+        }
+        logger.info("received signal \(signalValue), cleaning up")
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in
+            logger.warning("cleanup did not finish within \(timeout)s, exiting")
+            terminate(signalValue)
+        }
+    }
+
+    private func terminate(_ signalValue: Int32) -> Never {
+        // Never unlocked: the watchdog, a second signal and the finished shutdown must not run exit() at the same time.
+        exitLock.lock()
+        exit(128 + signalValue)
     }
 }
