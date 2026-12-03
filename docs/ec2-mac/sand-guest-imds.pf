@@ -1,0 +1,6 @@
+guest_if = "@GUEST_IF@"
+guest_net = "@GUEST_NET@"
+metadata = "{ 169.254.169.254 fd00:ec2::254 }"
+
+block drop in quick on $guest_if from any to $metadata
+block drop in quick from $guest_net to $metadata

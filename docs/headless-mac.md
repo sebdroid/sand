@@ -1,6 +1,6 @@
 # Running sand on a headless Mac
 
-For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple TN3179), so sand can reach its VMs without an approval prompt.
+For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple TN3179), so sand can reach its VMs without an approval prompt. For EC2, see [ec2-mac.md](ec2-mac.md).
 
 Run everything as an admin user. The run user owns the VMs:
 
@@ -9,7 +9,7 @@ SAND_USER=runner
 SAND_HOME=$(dscl . -read /Users/$SAND_USER NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-The files below are in `docs/ec2-mac/`; run the commands from a checkout.
+The files below are in `docs/ec2-mac/`; run the commands from a checkout. `docs/ec2-mac/sand-host-bootstrap.sh --phase install` does steps 1, 2, 3 and 5 for you, and `--phase start` loads the job.
 
 ## 1. Tart
 
@@ -82,7 +82,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 The job runs `sand-launch.sh` as the run user at every boot, restarts it if it exits (`KeepAlive`, 30 second `ThrottleInterval`), and runs it as `Interactive` so launchd does not throttle the VMs. `ExitTimeOut` gives sand time to stop its VMs on shutdown.
 
-The wrapper creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then reads the env file and `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for a root job to confirm that pf keeps guests away from a cloud metadata service; leave it at `0` here.
+The wrapper creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then reads the env file and `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
 
 Check the host from the directory that holds `sand.yml`, since `sand doctor` reads `./sand.yml`:
 
