@@ -1,4 +1,4 @@
-import XCTest
+import Testing
 @testable import sand
 
 final class SSHProcessRunner: ProcessRunning, @unchecked Sendable {
@@ -25,8 +25,8 @@ final class SSHProcessRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-final class SSHClientTests: XCTestCase {
-    func testStartBuildsSSHCommand() async throws {
+struct SSHClientTests {
+    @Test func startBuildsSSHCommand() async throws {
         let runner = SSHProcessRunner()
         let ssh = SSHClient(
             processRunner: runner,
@@ -55,6 +55,6 @@ final class SSHClientTests: XCTestCase {
             ],
             wait: false
         )
-        XCTAssertEqual(runner.startCalls.first, expected)
+        #expect(runner.startCalls.first == expected)
     }
 }
