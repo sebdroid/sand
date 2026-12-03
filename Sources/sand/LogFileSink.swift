@@ -15,7 +15,7 @@ final class LogFileSink: @unchecked Sendable {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: expandedPath) {
-            FileManager.default.createFile(atPath: expandedPath, contents: nil)
+            FileManager.default.createFile(atPath: expandedPath, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         guard let handle = FileHandle(forWritingAtPath: expandedPath) else {
             throw LogFileError.openFailed("Failed to open log file at \(expandedPath)")
