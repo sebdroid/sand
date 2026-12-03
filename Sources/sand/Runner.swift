@@ -380,11 +380,25 @@ struct Runner: Sendable {
 
     private func resolveRunnerPlatform(ssh: SSHClient) async throws -> String {
         let output = try await execWithRetry(command: "uname -s; uname -m", ssh: ssh, stage: "runner platform")?.stdout ?? ""
-        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard lines.count >= 2, let platform = RunnerAsset.platform(os: lines[0], arch: lines[1]) else {
+        guard let platform = Runner.runnerPlatform(unameOutput: output) else {
             throw RunnerError.unsupportedRunnerPlatform(output)
         }
         return platform
+    }
+
+    // The guest's login profile can print anything before uname runs, so only the last two lines are uname's.
+    static func runnerPlatform(unameOutput: String) -> String? {
+        let lines = Array(
+            unameOutput
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .suffix(2)
+        )
+        guard lines.count == 2 else {
+            return nil
+        }
+        return RunnerAsset.platform(os: lines[0], arch: lines[1])
     }
 
     private func waitForSSH(ssh: SSHClient) async -> Bool {
