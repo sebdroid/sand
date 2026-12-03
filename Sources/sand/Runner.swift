@@ -14,8 +14,10 @@ struct Runner: Sendable {
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
     private let sshRetryDelays: [TimeInterval]
+    private let sshWaitInterval: TimeInterval
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+    static let defaultSSHWaitInterval: TimeInterval = 1
 
     enum RunnerError: Error {
         case missingGitHub
@@ -38,7 +40,8 @@ struct Runner: Sendable {
         logLabel: String,
         logLevel: LogLevel,
         logSink: LogFileSink?,
-        sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays
+        sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays,
+        sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     ) {
         self.tart = tart
         self.github = github
@@ -50,6 +53,7 @@ struct Runner: Sendable {
         self.control = control
         self.vmName = vmName
         self.sshRetryDelays = sshRetryDelays
+        self.sshWaitInterval = sshWaitInterval
         self.logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
     }
@@ -404,13 +408,13 @@ struct Runner: Sendable {
     private func waitForSSH(ssh: SSHClient) async -> Bool {
         var attempt = 0
         var stoppedChecks = 0
-        let maxRetries = ssh.config.connectMaxRetries
+        let maxRetries = ssh.config.resolvedConnectMaxRetries
         var lastStatus: Tart.VMStatus?
         var lastStatusError: String?
         var lastSSHError: String?
-        logger.debug("waitForSSH start (vm=\(vmName), maxRetries=\(maxRetries.map(String.init) ?? "nil"))")
+        logger.debug("waitForSSH start (vm=\(vmName), maxRetries=\(maxRetries))")
         while true {
-            if let maxRetries, attempt >= maxRetries {
+            if attempt >= maxRetries {
                 let statusLabel = lastStatus.map(statusLabel) ?? "unknown"
                 let statusErrorLabel = lastStatusError ?? "none"
                 let sshErrorLabel = lastSSHError ?? "none"
@@ -436,7 +440,7 @@ struct Runner: Sendable {
                     }
                     logger.info("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), retrying")
                     do {
-                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                        try await Task.sleep(nanoseconds: nanos(from: sshWaitInterval))
                     } catch {
                         return false
                     }
@@ -455,13 +459,9 @@ struct Runner: Sendable {
             } catch {
                 lastSSHError = String(describing: error)
                 logger.debug("SSH checkConnection failed (attempt \(attempt)): \(String(describing: error))")
-                if let maxRetries {
-                    logger.info("SSH not ready, retrying in 1s (attempt \(attempt)/\(maxRetries))")
-                } else {
-                    logger.info("SSH not ready, retrying in 1s (attempt \(attempt))")
-                }
+                logger.info("SSH not ready, retrying in 1s (attempt \(attempt)/\(maxRetries))")
                 do {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try await Task.sleep(nanoseconds: nanos(from: sshWaitInterval))
                 } catch {
                     return false
                 }
