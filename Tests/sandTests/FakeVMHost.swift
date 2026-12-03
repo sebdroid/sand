@@ -1,0 +1,167 @@
+import Foundation
+@testable import sand
+
+/// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
+/// SSH handlers are picked by a substring of the remote command and get the 1-based call number for it.
+final class FakeVMHost: ProcessRunning, @unchecked Sendable {
+    typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
+    typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
+
+    let vmName: String
+    private let lock = NSLock()
+    private var execHandlers: [(match: String, handler: ExecHandler)] = []
+    private var startHandlers: [(match: String, handler: StartHandler)] = []
+    private var ipHandlers: [Int: ExecHandler] = [:]
+    private var calls: [String: Int] = [:]
+    private var vmRunning = false
+
+    init(vmName: String) {
+        self.vmName = vmName
+    }
+
+    func onExec(_ match: String, _ handler: @escaping ExecHandler) {
+        lock.withLock { execHandlers.append((match, handler)) }
+    }
+
+    func onStart(_ match: String, _ handler: @escaping StartHandler) {
+        lock.withLock { startHandlers.append((match, handler)) }
+    }
+
+    func onIP(wait: Int, _ handler: @escaping ExecHandler) {
+        lock.withLock { ipHandlers[wait] = handler }
+    }
+
+    func callCount(_ match: String) -> Int {
+        lock.withLock { calls[match, default: 0] }
+    }
+
+    func ipCallCount(wait: Int) -> Int {
+        callCount(ipKey(wait))
+    }
+
+    func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+        if executable == "tart" {
+            return try await tart(arguments)
+        }
+        let remote = arguments.last ?? ""
+        let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+            guard let entry = execHandlers.first(where: { remote.contains($0.match) }) else {
+                return (nil, 0)
+            }
+            calls[entry.match, default: 0] += 1
+            return (entry.handler, calls[entry.match, default: 0])
+        }
+        guard let handler else {
+            return succeeded()
+        }
+        return try await handler(call)
+    }
+
+    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        if executable == "tart" {
+            lock.withLock { vmRunning = true }
+            return ProcessHandle(
+                waitAsync: { [self] in
+                    while lock.withLock({ vmRunning }) {
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                    return succeeded()
+                },
+                terminate: {}
+            )
+        }
+        let remote = arguments.last ?? ""
+        let (handler, call) = lock.withLock { () -> (StartHandler?, Int) in
+            guard let entry = startHandlers.first(where: { remote.contains($0.match) }) else {
+                return (nil, 0)
+            }
+            calls[entry.match, default: 0] += 1
+            return (entry.handler, calls[entry.match, default: 0])
+        }
+        guard let handler else {
+            return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
+        }
+        return handler(call)
+    }
+
+    private func ipKey(_ wait: Int) -> String {
+        "tart ip --wait \(wait)"
+    }
+
+    private func tart(_ arguments: [String]) async throws -> ProcessResult {
+        switch arguments.first {
+        case "list":
+            let running = lock.withLock { vmRunning }
+            return succeeded(#"[{"Name":"\#(vmName)","Running":\#(running)}]"#)
+        case "ip":
+            let wait = Int(arguments.last ?? "") ?? 0
+            let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+                calls[ipKey(wait), default: 0] += 1
+                return (ipHandlers[wait], calls[ipKey(wait), default: 0])
+            }
+            guard let handler else {
+                return succeeded("10.0.0.2\n")
+            }
+            return try await handler(call)
+        case "stop":
+            lock.withLock { vmRunning = false }
+            return succeeded()
+        default:
+            return succeeded()
+        }
+    }
+}
+
+func sshpassFailure(exitCode: Int32) -> ProcessRunnerError {
+    .failed(exitCode: exitCode, stdout: "", stderr: "", command: ["sshpass"])
+}
+
+func succeeded(_ stdout: String = "") -> ProcessResult {
+    ProcessResult(stdout: stdout, stderr: "", exitCode: 0)
+}
+
+func makeRunner(
+    host: FakeVMHost,
+    provisionerRun: String,
+    preRun: String? = nil,
+    postRun: String? = nil,
+    healthCheck: Config.HealthCheck? = nil,
+    provisioner: Config.Provisioner? = nil,
+    github: GitHubService? = nil
+) -> Runner {
+    let logger = Logger(label: "test", minimumLevel: .critical)
+    let tart = Tart(processRunner: host, logger: logger)
+    let vm = Config.VM(
+        source: .init(type: .local, image: nil, name: "golden"),
+        hardware: nil,
+        mounts: [],
+        cache: nil,
+        run: .default,
+        diskSizeGb: nil,
+        ssh: .standard
+    )
+    let config = Config.RunnerConfig(
+        name: host.vmName,
+        vm: vm,
+        provisioner: provisioner ?? .init(type: .script, script: .init(run: provisionerRun), github: nil),
+        preRun: preRun,
+        postRun: postRun,
+        stopAfter: 1,
+        healthCheck: healthCheck
+    )
+    return Runner(
+        tart: tart,
+        github: github,
+        provisioner: GitHubProvisioner(),
+        runnerVersionResolver: GitHubRunnerVersionResolver(),
+        runnerCache: RunnerCache(),
+        config: config,
+        shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+        control: RunnerControl(),
+        vmName: host.vmName,
+        logLabel: host.vmName,
+        logLevel: .critical,
+        logSink: nil,
+        sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 }
+    )
+}
