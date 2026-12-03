@@ -2,10 +2,11 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
     let appId: Int
     let organization: String
     let repository: String?
-    let privateKeyPath: String
+    var privateKeyPath: String
     let runnerName: String
     let extraLabels: [String]?
     let runnerGroup: String?
+    let serverUrl: String?
 
     init(
         appId: Int,
@@ -14,7 +15,8 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         privateKeyPath: String,
         runnerName: String,
         extraLabels: [String]?,
-        runnerGroup: String? = nil
+        runnerGroup: String? = nil,
+        serverUrl: String? = nil
     ) {
         self.appId = appId
         self.organization = organization
@@ -23,6 +25,7 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         self.runnerName = runnerName
         self.extraLabels = extraLabels
         self.runnerGroup = runnerGroup
+        self.serverUrl = serverUrl
     }
 }
 
