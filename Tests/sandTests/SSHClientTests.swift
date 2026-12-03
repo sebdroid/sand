@@ -40,6 +40,11 @@ final class SSHClientTests: XCTestCase {
             arguments: [
                 "-p", "pw",
                 "ssh",
+                "-F", "none",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "SendEnv=LANG LC_*",
                 "-o", "PreferredAuthentications=password",
                 "-o", "PubkeyAuthentication=no",
                 "-o", "IdentitiesOnly=yes",
