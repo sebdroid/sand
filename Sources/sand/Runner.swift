@@ -13,8 +13,9 @@ struct Runner: Sendable {
     private let logger: Logger
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
-    private let sshRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+    private let sshRetryDelays: [TimeInterval]
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
+    static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
 
     enum RunnerError: Error {
         case missingGitHub
@@ -36,7 +37,8 @@ struct Runner: Sendable {
         vmName: String,
         logLabel: String,
         logLevel: LogLevel,
-        logSink: LogFileSink?
+        logSink: LogFileSink?,
+        sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays
     ) {
         self.tart = tart
         self.github = github
@@ -47,6 +49,7 @@ struct Runner: Sendable {
         self.shutdownCoordinator = shutdownCoordinator
         self.control = control
         self.vmName = vmName
+        self.sshRetryDelays = sshRetryDelays
         self.logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
     }
@@ -651,51 +654,41 @@ struct Runner: Sendable {
     ) async -> ProvisionerOutcome {
         let displayCommand = Runner.redact(command, secrets: secrets)
         logScript(displayCommand)
-        var attempt = 0
-        while true {
-            do {
-                let commandLabel = commandSummary(displayCommand)
-                let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
-                logger.debug("\(labeledCommand) starting (attempt \(attempt + 1))")
-                let handle = try ssh.start(command: command)
-                await control.setProvisioningHandle(handle)
-                logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
-                let outcome = await awaitProvisionerCommand(handle: handle, healthCheckState: healthCheckState)
-                switch outcome {
-                case let .completed(result):
-                    let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
-                    let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
-                    logIfNonEmpty(label: stdoutLabel, text: result.stdout)
-                    logIfNonEmpty(label: stderrLabel, text: result.stderr)
-                    let completionLabel = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
-                    logger.info("\(completionLabel) completed with exit code \(result.exitCode)")
-                    if isRunnerCommand(command) {
-                        logger.warning("github runner exited with code \(result.exitCode)")
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .completed(result)
-                case let .failed(error):
-                    if await retrySSHIfNeeded(error: error, stage: "provisioner", attempt: &attempt) {
-                        await control.clearProvisioningHandle(handle)
-                        continue
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .failed(error)
-                case let .healthCheckFailed(message):
-                    logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
-                    await control.terminateProvisioning()
-                    Task.detached {
-                        _ = try? await handle.waitAsync()
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .healthCheckFailed(message)
-                }
-            } catch {
-                if await retrySSHIfNeeded(error: error, stage: "provisioner", attempt: &attempt) {
-                    continue
-                }
-                return .failed(error)
+        let commandLabel = commandSummary(displayCommand)
+        let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
+        logger.debug("\(labeledCommand) starting")
+        let handle: ProcessHandle
+        do {
+            handle = try ssh.start(command: command)
+        } catch {
+            return .failed(error)
+        }
+        await control.setProvisioningHandle(handle)
+        logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
+        let outcome = await awaitProvisionerCommand(handle: handle, healthCheckState: healthCheckState)
+        switch outcome {
+        case let .completed(result):
+            let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
+            let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
+            logIfNonEmpty(label: stdoutLabel, text: result.stdout)
+            logIfNonEmpty(label: stderrLabel, text: result.stderr)
+            logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
+            if isRunnerCommand(command) {
+                logger.warning("github runner exited with code \(result.exitCode)")
             }
+            await control.clearProvisioningHandle(handle)
+            return .completed(result)
+        case let .failed(error):
+            await control.clearProvisioningHandle(handle)
+            return .failed(error)
+        case let .healthCheckFailed(message):
+            logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
+            await control.terminateProvisioning()
+            Task.detached {
+                _ = try? await handle.waitAsync()
+            }
+            await control.clearProvisioningHandle(handle)
+            return .healthCheckFailed(message)
         }
     }
 
