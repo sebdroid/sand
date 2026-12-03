@@ -18,14 +18,22 @@ sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetS
 
 ## Install
 
+Download the binary from the [latest release](https://github.com/sebdroid/sand/releases/latest):
+
 ```
-brew trust khoi/sand openai/tools
-brew tap khoi/sand
-brew tap openai/tools
-brew install sand
+curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz
+curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz.sha256
+shasum -a 256 -c sand-macos-arm64.tar.gz.sha256
+tar -xzf sand-macos-arm64.tar.gz
+sudo install -m 755 sand /usr/local/bin/sand
 ```
 
-Homebrew only loads formulae from taps you have trusted; the second tap provides Tart.
+sand needs `tart` in your `PATH`:
+
+```
+brew trust openai/tools
+brew install openai/tools/tart
+```
 
 ## Usage
 
@@ -44,16 +52,6 @@ To run the local bash e2e tests (no CI):
 ```
 
 These tests spin up real VMs and require `tart` and `ssh` on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
-
-## Start up on boot
-
-Create your config at `~/sand.yml`, then let Homebrew manage a LaunchAgent for it:
-
-```
-brew services start sand
-```
-
-The service restarts sand if it exits, runs it as an interactive process so launchd doesn't throttle its CPU and I/O (or the VMs it starts), and writes output to `~/Library/Logs/sand.log`. Stop it with `brew services stop sand`.
 
 ## Logs
 
