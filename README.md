@@ -33,6 +33,7 @@ Homebrew only loads formulae from taps you have trusted; the second tap provides
 sand run --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
+sand doctor --config config.yml
 ```
 
 ## Local test suite

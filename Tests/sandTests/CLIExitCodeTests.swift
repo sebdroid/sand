@@ -139,4 +139,44 @@ struct CLIExitCodeTests {
         try await destroyer(fake).destroy(name: "vm")
         #expect(fake.lists == 0)
     }
+
+    @Test func doctorWarnsWhenDefaultConfigIsMissing() throws {
+        let doctor = try Doctor.parse([])
+        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
+        #expect(issues.count == 1)
+        #expect(issues.first?.severity == .warning)
+    }
+
+    @Test func doctorFailsWhenExplicitConfigIsMissing() throws {
+        let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
+        #expect(doctor.config == "/nonexistent/sand.yml")
+        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
+        #expect(issues.count == 1)
+        #expect(issues.first?.severity == .error)
+    }
+
+    @Test func doctorAcceptsShortConfigFlag() throws {
+        let doctor = try Doctor.parse(["-c", "other.yml"])
+        #expect(doctor.config == "other.yml")
+    }
+
+    @Test func doctorDefaultsToNoExplicitConfig() throws {
+        let doctor = try Doctor.parse([])
+        #expect(doctor.config == nil)
+    }
+
+    @Test func doctorAcceptsValidConfig() throws {
+        let path = try writeConfig(runnerYAML())
+        let doctor = try Doctor.parse(["--config", path])
+        #expect(doctor.checkConfig(at: path, explicit: true).isEmpty)
+    }
+
+    @Test func doctorReportsKeyPathForLoadErrors() throws {
+        let path = try writeConfig("runners: [")
+        let doctor = try Doctor.parse(["--config", path])
+        let issues = doctor.checkConfig(at: path, explicit: true)
+        #expect(issues.count == 1)
+        #expect(issues.first?.severity == .error)
+        #expect(issues.first?.message.contains("The operation couldn") == false)
+    }
 }
