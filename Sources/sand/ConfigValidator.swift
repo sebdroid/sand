@@ -167,6 +167,14 @@ final class ConfigValidator {
             } else if !FileManager.default.fileExists(atPath: keyPath) {
                 issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
             }
+            do {
+                let host = try GitHubHost(serverUrl: github.serverUrl)
+                if host.webURL.hasPrefix("http://") {
+                    issues.append(.init(severity: .warning, message: "provisioner.config.serverUrl uses http; the GitHub App token and the runner registration token are sent unencrypted."))
+                }
+            } catch {
+                issues.append(.init(severity: .error, message: "provisioner.config.serverUrl \(error)"))
+            }
             if let repository = github.repository, repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(.init(severity: .warning, message: "provisioner.config.repository is set but empty."))
             }
