@@ -20,7 +20,7 @@ final class GitHubProvisionerTests: XCTestCase {
     }
 
     func testScriptExtractsCopiedTarballAndRegisters() {
-        let script = GitHubProvisioner().script(config: config(repository: "repo"), runnerName: "runner-1-0a1b2", runnerToken: "token")
+        let script = GitHubProvisioner().script(config: config(repository: "repo"), host: .dotCom, runnerName: "runner-1-0a1b2", runnerToken: "token")
         XCTAssertEqual(script, [
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
@@ -32,23 +32,23 @@ final class GitHubProvisionerTests: XCTestCase {
     }
 
     func testScriptNeverDownloadsInGuest() {
-        let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         XCTAssertFalse(joined.contains("curl"))
         XCTAssertTrue(joined.contains("--url https://github.com/org --name"))
     }
 
     func testScriptWithExtraLabels() {
-        let joined = GitHubProvisioner().script(config: config(extraLabels: ["fast", "arm64"]), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(extraLabels: ["fast", "arm64"]), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         XCTAssertTrue(joined.contains("--labels sand,fast,arm64"))
     }
 
     func testScriptRegistersIntoQuotedRunnerGroup() {
-        let joined = GitHubProvisioner().script(config: config(runnerGroup: "Mac Fleet's"), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(runnerGroup: "Mac Fleet's"), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         XCTAssertTrue(joined.contains("--labels sand --runnergroup 'Mac Fleet'\\''s'"))
     }
 
     func testScriptOmitsRunnerGroupByDefault() {
-        let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         XCTAssertFalse(joined.contains("--runnergroup"))
     }
 

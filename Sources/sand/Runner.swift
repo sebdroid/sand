@@ -257,6 +257,7 @@ struct Runner: Sendable {
                 try await installRunnerTarball(ssh: ssh)
                 let commands = provisioner.script(
                     config: githubConfig,
+                    host: github.host,
                     runnerName: runnerName,
                     runnerToken: token
                 )
