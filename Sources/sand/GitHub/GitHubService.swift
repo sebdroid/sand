@@ -9,10 +9,12 @@ extension URLSession: URLSessionProtocol {}
 enum GitHubServiceError: Error {
     case invalidResponse
     case invalidURL(String)
-    case httpError(status: Int, body: String)
+    case httpError(status: Int, url: String, body: String)
 }
 
 struct GitHubService: Sendable {
+    static let maxErrorBodyBytes = 1024
+
     struct InstallationResponse: Decodable {
         let id: Int
     }
@@ -39,7 +41,7 @@ struct GitHubService: Sendable {
     let session: URLSessionProtocol
     let organization: String
     let repository: String?
-    let baseURL = URL(string: "https://api.github.com")!
+    let host: GitHubHost
 
     func runnerRegistrationToken() async throws -> String {
         let installationId = try await installationID()
@@ -82,7 +84,7 @@ struct GitHubService: Sendable {
     }
 
     private func send(path: String, method: String, token: String) async throws -> Data {
-        let url = URL(string: path, relativeTo: baseURL)!
+        let url = try host.endpoint(path)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -93,8 +95,8 @@ struct GitHubService: Sendable {
             throw GitHubServiceError.invalidResponse
         }
         if !(200...299).contains(httpResponse.statusCode) {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw GitHubServiceError.httpError(status: httpResponse.statusCode, body: body)
+            let body = String(decoding: data.prefix(Self.maxErrorBodyBytes), as: UTF8.self)
+            throw GitHubServiceError.httpError(status: httpResponse.statusCode, url: url.absoluteString, body: body)
         }
         return data
     }
