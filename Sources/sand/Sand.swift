@@ -126,6 +126,10 @@ struct Run: AsyncParsableCommand {
                 group.addTask {
                     await coordinator.cleanup(reason: "signal shutdown")
                 }
+                // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
+                group.addTask {
+                    await coordinator.deregister()
+                }
             }
         }
         _ = await work.result

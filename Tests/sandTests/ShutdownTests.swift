@@ -163,3 +163,94 @@ private func makeCoordinator(_ fake: FakeTart) -> VMShutdownCoordinator {
         }
     }
 }
+
+private actor DeregistrationProbe {
+    private(set) var deletedAtAttempt: [Bool] = []
+    private(set) var maxInFlight = 0
+    private var inFlight = 0
+
+    func begin() {
+        inFlight += 1
+        maxInFlight = max(maxInFlight, inFlight)
+    }
+
+    func end(deleted: Bool) {
+        inFlight -= 1
+        deletedAtAttempt.append(deleted)
+    }
+}
+
+@Suite struct EarlyDeregistrationTests {
+    @Test func deregisterDoesNotWaitForVMDestroy() async {
+        let gate = Gate()
+        let fake = FakeTart(stopGate: gate)
+        let coordinator = makeCoordinator(fake)
+        let probe = DeregistrationProbe()
+        await coordinator.activate(name: "vm")
+        await coordinator.setDeregistration {
+            await probe.begin()
+            await probe.end(deleted: fake.deleted.contains("vm"))
+        }
+        let cleanup = Task { await coordinator.cleanup(reason: "signal shutdown") }
+        await gate.waitUntilEntered()
+        await coordinator.deregister()
+        #expect(await probe.deletedAtAttempt == [false])
+        await gate.release()
+        await cleanup.value
+        #expect(await probe.deletedAtAttempt == [false, true])
+    }
+
+    @Test func deregisterAttemptsDoNotOverlap() async {
+        let coordinator = makeCoordinator(FakeTart())
+        let probe = DeregistrationProbe()
+        await coordinator.activate(name: "vm")
+        await coordinator.setDeregistration {
+            await probe.begin()
+            try? await Task.sleep(for: .milliseconds(20))
+            await probe.end(deleted: false)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<3 {
+                group.addTask { await coordinator.deregister() }
+            }
+        }
+        #expect(await probe.deletedAtAttempt.count == 3)
+        #expect(await probe.maxInFlight == 1)
+    }
+
+    @Test func cleanupDoesNotForgetVMActivatedWhileItWaited() async {
+        let gate = Gate()
+        let fake = FakeTart(stopGate: gate)
+        let coordinator = makeCoordinator(fake)
+        await coordinator.activate(name: "vm")
+        let first = Task { await coordinator.cleanup(reason: "signal shutdown") }
+        await gate.waitUntilEntered()
+        await coordinator.activate(name: "vm")
+        await gate.release()
+        await first.value
+        await coordinator.cleanup(reason: "signal shutdown")
+        #expect(fake.deleted == ["vm", "vm"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func signalShutdownDeregistersBeforeVMIsDestroyed() async throws {
+        let gate = Gate()
+        let fake = FakeTart(stopGate: gate)
+        let coordinator = makeCoordinator(fake)
+        let probe = DeregistrationProbe()
+        await coordinator.activate(name: "vm")
+        await coordinator.setDeregistration {
+            await probe.begin()
+            await probe.end(deleted: fake.deleted.contains("vm"))
+        }
+        let work = Task<Void, Error> {}
+        let shutdown = Task { await Run.stopRunners(work, controls: [], coordinators: [coordinator]) }
+        await gate.waitUntilEntered()
+        for _ in 0..<200 where await probe.deletedAtAttempt.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await gate.release()
+        await shutdown.value
+        #expect(await probe.deletedAtAttempt == [false, true])
+    }
+}
