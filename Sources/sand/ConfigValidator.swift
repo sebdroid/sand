@@ -63,6 +63,7 @@ final class ConfigValidator {
             }
             validateRunnerCache(runner, issues: &runnerIssues)
             validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
+            validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
                 ConfigValidationIssue(
                     severity: $0.severity,
@@ -254,6 +255,25 @@ final class ConfigValidator {
             existing.deleteLastPathComponent()
         }
         return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
+    }
+
+    private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
+        guard provisioner.type == .github, let github = provisioner.github else {
+            return
+        }
+        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var info = stat()
+        guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
+            return
+        }
+        let permissions = info.st_mode & 0o777
+        if permissions & 0o077 != 0 {
+            let mode = String(permissions, radix: 8)
+            issues.append(.init(
+                severity: .warning,
+                message: "provisioner.config.privateKeyPath is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
+            ))
+        }
     }
 
     private func validateMountName(_ name: String, label: String, issues: inout [ConfigValidationIssue]) {

@@ -15,6 +15,7 @@ cache_dir="$workdir/runner-cache"
 config="$workdir/config.yml"
 
 printf 'key' >"$key_file"
+chmod 600 "$key_file"
 mkdir -p "$cache_dir"
 
 cat >"$config" <<EOF_CONFIG
