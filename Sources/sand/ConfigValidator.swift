@@ -59,6 +59,7 @@ final class ConfigValidator {
                 validateHealthCheck(healthCheck, issues: &runnerIssues)
             }
             validateRunnerCache(runner, issues: &runnerIssues)
+            validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
                 ConfigValidationIssue(
                     severity: $0.severity,
@@ -207,6 +208,25 @@ final class ConfigValidator {
             issues.append(.init(
                 severity: .warning,
                 message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
+            ))
+        }
+    }
+
+    private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
+        guard provisioner.type == .github, let github = provisioner.github else {
+            return
+        }
+        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var info = stat()
+        guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
+            return
+        }
+        let permissions = info.st_mode & 0o777
+        if permissions & 0o077 != 0 {
+            let mode = String(permissions, radix: 8)
+            issues.append(.init(
+                severity: .warning,
+                message: "provisioner.config.privateKeyPath is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
             ))
         }
     }
