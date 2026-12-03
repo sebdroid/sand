@@ -14,6 +14,7 @@ enum GitHubServiceError: Error {
 
 struct GitHubService: Sendable {
     static let maxErrorBodyBytes = 1024
+    static let repositoryRunnerGroupID = 1
 
     struct InstallationResponse: Decodable {
         let id: Int
@@ -25,6 +26,27 @@ struct GitHubService: Sendable {
 
     struct RunnerTokenResponse: Decodable {
         let token: String
+    }
+
+    struct JITConfigRequest: Encodable {
+        let name: String
+        let runnerGroupId: Int
+        let labels: [String]
+    }
+
+    struct JITConfigResponse: Decodable {
+        let encodedJitConfig: String
+    }
+
+    struct RunnerGroupsResponse: Decodable {
+        struct RunnerGroup: Decodable {
+            let id: Int
+            let name: String
+            let `default`: Bool
+        }
+
+        let totalCount: Int
+        let runnerGroups: [RunnerGroup]
     }
 
     struct RunnersResponse: Decodable {
@@ -48,6 +70,17 @@ struct GitHubService: Sendable {
         let accessToken = try await installationAccessToken(installationId: installationId)
         let tokenResponse: RunnerTokenResponse = try await request(path: registrationTokenPath(), method: "POST", token: accessToken)
         return tokenResponse.token
+    }
+
+    func jitRunnerConfig(name: String, labels: [String], runnerGroup: String?) async throws -> String {
+        let installationId = try await installationID()
+        let accessToken = try await installationAccessToken(installationId: installationId)
+        let runnerGroupId = try await runnerGroupID(named: runnerGroup, token: accessToken)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try encoder.encode(JITConfigRequest(name: name, runnerGroupId: runnerGroupId, labels: labels))
+        let response: JITConfigResponse = try await request(path: "\(runnersPath())/generate-jitconfig", method: "POST", token: accessToken, body: body)
+        return response.encodedJitConfig
     }
 
     func deleteRunner(named name: String) async throws -> Bool {
@@ -76,20 +109,53 @@ struct GitHubService: Sendable {
         return response.token
     }
 
-    private func request<T: Decodable>(path: String, method: String, token: String) async throws -> T {
-        let data = try await send(path: path, method: method, token: token)
+    private func runnerGroupID(named name: String?, token: String) async throws -> Int {
+        if repository != nil {
+            return Self.repositoryRunnerGroupID
+        }
+        var page = 1
+        var seen = 0
+        while true {
+            let response: RunnerGroupsResponse = try await request(
+                path: "/orgs/\(organization)/actions/runner-groups?per_page=100&page=\(page)",
+                method: "GET",
+                token: token
+            )
+            let match = response.runnerGroups.first { group in
+                if let name {
+                    return group.name.caseInsensitiveCompare(name) == .orderedSame
+                }
+                return group.default
+            }
+            if let match {
+                return match.id
+            }
+            seen += response.runnerGroups.count
+            if response.runnerGroups.isEmpty || seen >= response.totalCount {
+                throw GitHubRunnerGroupError.notFound(name: name, organization: organization)
+            }
+            page += 1
+        }
+    }
+
+    private func request<T: Decodable>(path: String, method: String, token: String, body: Data? = nil) async throws -> T {
+        let data = try await send(path: path, method: method, token: token, body: body)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(T.self, from: data)
     }
 
-    private func send(path: String, method: String, token: String) async throws -> Data {
+    private func send(path: String, method: String, token: String, body: Data? = nil) async throws -> Data {
         let url = try host.endpoint(path)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("sand", forHTTPHeaderField: "User-Agent")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GitHubServiceError.invalidResponse
@@ -122,4 +188,17 @@ struct GitHubService: Sendable {
         return "/orgs/\(organization)/actions/runners"
     }
 
+}
+
+enum GitHubRunnerGroupError: Error, CustomStringConvertible {
+    case notFound(name: String?, organization: String)
+
+    var description: String {
+        switch self {
+        case let .notFound(name?, organization):
+            return "no runner group named '\(name)' in organization \(organization)"
+        case let .notFound(nil, organization):
+            return "no default runner group in organization \(organization)"
+        }
+    }
 }
