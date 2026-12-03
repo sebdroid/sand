@@ -86,4 +86,57 @@ struct CLIExitCodeTests {
             #expect(!message.contains("The operation couldn"))
         }
     }
+
+    private final class DestroyFake: ProcessRunning, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _lists = 0
+        let deleteFails: Bool
+        let listOutput: String
+        var lists: Int { lock.withLock { _lists } }
+
+        init(deleteFails: Bool, listOutput: String) {
+            self.deleteFails = deleteFails
+            self.listOutput = listOutput
+        }
+
+        func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+            switch arguments.first {
+            case "list":
+                lock.withLock { _lists += 1 }
+                return ProcessResult(stdout: listOutput, stderr: "", exitCode: 0)
+            case "delete" where deleteFails:
+                throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "boom", command: ["tart"] + arguments)
+            default:
+                return ProcessResult(stdout: "", stderr: "", exitCode: 0)
+            }
+        }
+
+        func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+            ProcessHandle(waitAsync: { ProcessResult(stdout: "", stderr: "", exitCode: 0) }, terminate: {})
+        }
+    }
+
+    private func destroyer(_ fake: DestroyFake) -> VMDestroyer {
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        return VMDestroyer(tart: Tart(processRunner: fake, logger: logger), logger: logger)
+    }
+
+    @Test func destroySucceedsWhenDeleteFailsButVMIsGone() async throws {
+        let fake = DestroyFake(deleteFails: true, listOutput: "[]")
+        try await destroyer(fake).destroy(name: "vm")
+        #expect(fake.lists == 1)
+    }
+
+    @Test func destroyRethrowsWhenDeleteFailsAndVMRemains() async throws {
+        let fake = DestroyFake(deleteFails: true, listOutput: #"[{"Name":"vm","Running":false}]"#)
+        await #expect(throws: ProcessRunnerError.self) {
+            try await destroyer(fake).destroy(name: "vm")
+        }
+    }
+
+    @Test func destroyDoesNotListWhenDeleteSucceeds() async throws {
+        let fake = DestroyFake(deleteFails: false, listOutput: #"[{"Name":"vm","Running":false}]"#)
+        try await destroyer(fake).destroy(name: "vm")
+        #expect(fake.lists == 0)
+    }
 }
