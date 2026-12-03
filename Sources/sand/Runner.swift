@@ -152,6 +152,10 @@ struct Runner: Sendable {
             await shutdownCoordinator.cleanup(reason: "apply VM config failed")
             throw error
         }
+        if Task.isCancelled {
+            await shutdownCoordinator.cleanup(reason: "cancelled before boot")
+            throw CancellationError()
+        }
         let runOptions = Tart.RunOptions(
             directoryMounts: directoryMounts,
             noAudio: vm.hardware?.audio == false,

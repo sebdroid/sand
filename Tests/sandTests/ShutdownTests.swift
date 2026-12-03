@@ -35,15 +35,19 @@ private actor Gate {
 private final class FakeTart: ProcessRunning, @unchecked Sendable {
     let deleteGate: Gate?
     let stopGate: Gate?
+    let cloneGate: Gate?
     private let lock = NSLock()
     private var _clones = 0
+    private var _boots = 0
     private var _deleted: [String] = []
     var clones: Int { lock.withLock { _clones } }
+    var boots: Int { lock.withLock { _boots } }
     var deleted: [String] { lock.withLock { _deleted } }
 
-    init(deleteGate: Gate? = nil, stopGate: Gate? = nil) {
+    init(deleteGate: Gate? = nil, stopGate: Gate? = nil, cloneGate: Gate? = nil) {
         self.deleteGate = deleteGate
         self.stopGate = stopGate
+        self.cloneGate = cloneGate
     }
 
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
@@ -59,7 +63,74 @@ private final class FakeTart: ProcessRunning, @unchecked Sendable {
             }
             lock.withLock { _deleted.append(arguments[1]) }
         case "clone":
+            await cloneGate?.pass()
             lock.withLock { _clones += 1 }
+        default:
+            break
+        }
+        return ProcessResult(stdout: "", stderr: "", exitCode: 0)
+    }
+
+    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        lock.withLock { _boots += 1 }
+        return ProcessHandle(waitAsync: { ProcessResult(stdout: "", stderr: "", exitCode: 0) }, terminate: {})
+    }
+}
+
+/// Models `tart run` taking its lock between sand's `tart stop` and `tart delete`: tart only sees the VM as running once the lock is held.
+private final class BootRaceTart: ProcessRunning, @unchecked Sendable {
+    private enum State { case starting, running, stopped, deleted }
+
+    private let stopTakesEffect: Bool
+    private let lock = NSLock()
+    private var state = State.starting
+    private var _stops = 0
+    private var _deleted: [String] = []
+    var stops: Int { lock.withLock { _stops } }
+    var deleted: [String] { lock.withLock { _deleted } }
+
+    init(stopTakesEffect: Bool = true) {
+        self.stopTakesEffect = stopTakesEffect
+    }
+
+    func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+        let command = ["tart"] + arguments
+        switch arguments.first {
+        case "list":
+            let output: String = lock.withLock {
+                switch state {
+                case .deleted: "[]"
+                case .running: #"[{"Name":"vm","Running":true}]"#
+                case .starting, .stopped: #"[{"Name":"vm","Running":false}]"#
+                }
+            }
+            return ProcessResult(stdout: output, stderr: "", exitCode: 0)
+        case "stop":
+            let wasRunning: Bool = lock.withLock {
+                _stops += 1
+                let wasRunning = state == .running
+                if state == .starting {
+                    state = .running
+                } else if wasRunning, stopTakesEffect {
+                    state = .stopped
+                }
+                return wasRunning
+            }
+            if !wasRunning {
+                throw ProcessRunnerError.failed(exitCode: 2, stdout: "", stderr: #"VM "vm" is not running"#, command: command)
+            }
+        case "delete":
+            let deleted: Bool = lock.withLock {
+                guard state != .running else {
+                    return false
+                }
+                state = .deleted
+                _deleted.append(arguments[1])
+                return true
+            }
+            if !deleted {
+                throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: #"VM "vm" is running"#, command: command)
+            }
         default:
             break
         }
@@ -73,23 +144,27 @@ private final class FakeTart: ProcessRunning, @unchecked Sendable {
 
 private let quietLogger = Logger(label: "shutdown.test", minimumLevel: .critical)
 
-private func makeCoordinator(_ fake: FakeTart) -> VMShutdownCoordinator {
+private func makeCoordinator(_ fake: some ProcessRunning) -> VMShutdownCoordinator {
     let tart = Tart(processRunner: fake, logger: quietLogger)
     return VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quietLogger), logger: quietLogger)
+}
+
+private func makeSlot(_ fake: FakeTart) -> Runner {
+    let tart = Tart(processRunner: fake, logger: quietLogger)
+    let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
+    return Runner(
+        tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
+        runnerCache: RunnerCache(), config: config, shutdownCoordinator: makeCoordinator(fake),
+        control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil
+    )
 }
 
 @Suite struct ShutdownTests {
     @Test func noCloneAfterCancellation() async {
         let gate = Gate()
         let fake = FakeTart(deleteGate: gate)
-        let tart = Tart(processRunner: fake, logger: quietLogger)
-        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
-        let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
-        let runner = Runner(
-            tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
-            runnerCache: RunnerCache(), config: config, shutdownCoordinator: makeCoordinator(fake),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil
-        )
+        let runner = makeSlot(fake)
         let task = Task { try await runner.run() }
         await gate.waitUntilEntered()
         task.cancel()
@@ -98,6 +173,41 @@ private func makeCoordinator(_ fake: FakeTart) -> VMShutdownCoordinator {
             try await task.value
         }
         #expect(fake.clones == 0)
+    }
+
+    @Test func noBootAfterCancellation() async {
+        let gate = Gate()
+        let fake = FakeTart(cloneGate: gate)
+        let runner = makeSlot(fake)
+        let task = Task { try await runner.run() }
+        await gate.waitUntilEntered()
+        task.cancel()
+        await gate.release()
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(fake.boots == 0)
+        // The leftover delete before cloning, then the cleanup of the clone that never booted.
+        #expect(fake.deleted == ["slot", "slot"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func signalShutdownDeletesVMThatStartsDuringDestroy() async {
+        let fake = BootRaceTart()
+        let coordinator = makeCoordinator(fake)
+        await coordinator.activate(name: "vm")
+        await Run.stopRunners(Task {}, controls: [], coordinators: [coordinator])
+        #expect(fake.deleted == ["vm"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cleanupRetriesARunningVMOnlyOnce() async {
+        let fake = BootRaceTart(stopTakesEffect: false)
+        let coordinator = makeCoordinator(fake)
+        await coordinator.activate(name: "vm")
+        await coordinator.cleanup(reason: "signal shutdown")
+        #expect(fake.stops == 2)
+        #expect(fake.deleted.isEmpty)
     }
 
     @Test(.timeLimit(.minutes(1)))

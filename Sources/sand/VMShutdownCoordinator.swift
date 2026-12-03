@@ -51,8 +51,13 @@ actor VMShutdownCoordinator {
             return
         }
         logger.info("cleanup start for VM \(name) (reason: \(reasonLabel))")
-        let task = Task { [destroyer] in
+        let task = Task { [destroyer, logger] in
             _ = try? await destroyer.destroy(name: name)
+            // tart run can take the VM's lock between destroy's stop and delete, so delete fails; once the lock is held a second stop reaches it.
+            if (try? await destroyer.tart.isRunning(name: name)) == true {
+                logger.warning("VM \(name) started while it was being destroyed; destroying it again")
+                _ = try? await destroyer.destroy(name: name)
+            }
             await self.deregister()
         }
         cleanupTask = task
