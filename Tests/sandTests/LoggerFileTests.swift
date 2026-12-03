@@ -1,9 +1,10 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
-final class LoggerFileTests: XCTestCase {
-    func testLoggerWritesToFile() throws {
+@Suite(.serialized)
+struct LoggerFileTests {
+    @Test func loggerWritesToFile() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let path = tempDir.appendingPathComponent("sand.log").path
@@ -12,10 +13,10 @@ final class LoggerFileTests: XCTestCase {
         logger.info("hello")
 
         let contents = try String(contentsOfFile: path, encoding: .utf8)
-        XCTAssertTrue(contents.contains("[info] test.logger hello"))
+        #expect(contents.contains("[info] test.logger hello"))
     }
 
-    func testConcurrentLoggersWriteEveryLine() async throws {
+    @Test func concurrentLoggersWriteEveryLine() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let path = tempDir.appendingPathComponent("sand.log").path
@@ -33,6 +34,6 @@ final class LoggerFileTests: XCTestCase {
         }
 
         let contents = try String(contentsOfFile: path, encoding: .utf8)
-        XCTAssertEqual(contents.split(separator: "\n").count, taskCount * 50)
+        #expect(contents.split(separator: "\n").count == taskCount * 50)
     }
 }
