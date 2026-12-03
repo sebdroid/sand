@@ -199,6 +199,8 @@ runners:
 
 `sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
 
+It also warns when a writable mount contains the runner cache (`vm.cache.host`), since a job could then replace the runner that later VMs use.
+
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 
 ## Acknowledgements

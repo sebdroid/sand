@@ -27,6 +27,9 @@ final class ConfigValidator {
         // Each runner's VM is named after the runner and deleted before every clone,
         // so it must never share a name with a local source image. Tart VMs are directories,
         // and macOS volumes are case-insensitive by default, so names are compared lowercased.
+        let runnerCacheDirs = runners.filter { $0.provisioner.type == .github }.map {
+            $0.vm.cache?.hostPath ?? Config.Cache.defaultHostPath
+        }
         let localSourceNames = Set(runners.compactMap { $0.vm.source.type == .local ? $0.vm.source.name?.lowercased() : nil })
 
         for runner in runners {
@@ -59,6 +62,7 @@ final class ConfigValidator {
                 validateHealthCheck(healthCheck, issues: &runnerIssues)
             }
             validateRunnerCache(runner, issues: &runnerIssues)
+            validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
                 ConfigValidationIssue(
                     severity: $0.severity,
@@ -215,6 +219,41 @@ final class ConfigValidator {
                 message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
             ))
         }
+    }
+
+    private func validateMountsAvoidRunnerCache(
+        _ mounts: [Config.DirectoryMount],
+        cacheDirs: [String],
+        issues: inout [ConfigValidationIssue]
+    ) {
+        var seen = Set<[String]>()
+        let uniqueCacheDirs = cacheDirs.filter { seen.insert(Self.resolvedComponents($0)).inserted }
+        for mount in mounts where mount.mode != .ro {
+            for cacheDir in uniqueCacheDirs where Self.path(mount.hostPath, contains: cacheDir) {
+                let expandedCacheDir = Config.expandPath(cacheDir)
+                issues.append(.init(
+                    severity: .warning,
+                    message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
+                ))
+            }
+        }
+    }
+
+    private static func path(_ ancestor: String, contains path: String) -> Bool {
+        resolvedComponents(path).starts(with: resolvedComponents(ancestor))
+    }
+
+    // Symlinks are resolved on the longest existing prefix, so a cache directory that is
+    // not created yet is still compared by its real location.
+    private static func resolvedComponents(_ path: String) -> [String] {
+        let url = URL(fileURLWithPath: Config.expandPath(path)).standardizedFileURL
+        var existing = url
+        var missing: [String] = []
+        while existing.pathComponents.count > 1, !FileManager.default.fileExists(atPath: existing.path) {
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
     }
 
     private func validateMountName(_ name: String, label: String, issues: inout [ConfigValidationIssue]) {
