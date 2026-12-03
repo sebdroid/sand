@@ -126,6 +126,7 @@ func makeRunner(
     preRun: String? = nil,
     postRun: String? = nil,
     healthCheck: Config.HealthCheck? = nil,
+    ssh: Config.SSH = .standard,
     provisioner: Config.Provisioner? = nil,
     github: GitHubService? = nil
 ) -> Runner {
@@ -138,7 +139,7 @@ func makeRunner(
         cache: nil,
         run: .default,
         diskSizeGb: nil,
-        ssh: .standard
+        ssh: ssh
     )
     let config = Config.RunnerConfig(
         name: host.vmName,
@@ -162,6 +163,7 @@ func makeRunner(
         logLabel: host.vmName,
         logLevel: .critical,
         logSink: nil,
-        sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 }
+        sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
+        sshWaitInterval: 0.001
     )
 }

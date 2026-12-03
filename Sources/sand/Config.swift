@@ -220,6 +220,12 @@ struct Config: Decodable, Sendable {
             self.connectMaxRetries = connectMaxRetries
         }
 
+        static let defaultConnectMaxRetries = 120
+
+        var resolvedConnectMaxRetries: Int {
+            connectMaxRetries ?? Self.defaultConnectMaxRetries
+        }
+
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.user = try container.decodeIfPresent(String.self, forKey: .user) ?? "admin"
