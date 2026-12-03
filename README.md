@@ -70,6 +70,8 @@ You can also write logs to a file:
 sand run --config config.yml --log-file /tmp/sand.log
 ```
 
+New log files are created with mode 0600. An existing log file keeps its mode.
+
 ## Configuration
 
 Create a `config.yml` and run the CLI with `--config`. 
