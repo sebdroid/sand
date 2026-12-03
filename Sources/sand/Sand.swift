@@ -62,6 +62,7 @@ struct Run: AsyncParsableCommand {
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
         let runnerCache = RunnerCache()
+        let imageRefresh = ImageRefreshCoordinator(sources: config.runners.map(\.vm.source))
         var runners: [Runner] = []
         var cleanupTargets: [VMShutdownCoordinator] = []
         var runnerControls: [RunnerControl] = []
@@ -89,7 +90,8 @@ struct Run: AsyncParsableCommand {
                 vmName: runnerName,
                 logLabel: logLabel,
                 logLevel: level,
-                logSink: logSink
+                logSink: logSink,
+                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil
             )
             runners.append(runner)
         }

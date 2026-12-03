@@ -6,6 +6,7 @@ struct Runner: Sendable {
     let provisioner: GitHubProvisioner
     let runnerVersionResolver: GitHubRunnerVersionResolver
     let runnerCache: RunnerCache
+    let imageRefresh: ImageRefreshCoordinator?
     let config: Config.RunnerConfig
     let shutdownCoordinator: VMShutdownCoordinator
     let control: RunnerControl
@@ -36,13 +37,15 @@ struct Runner: Sendable {
         vmName: String,
         logLabel: String,
         logLevel: LogLevel,
-        logSink: LogFileSink?
+        logSink: LogFileSink?,
+        imageRefresh: ImageRefreshCoordinator? = nil
     ) {
         self.tart = tart
         self.github = github
         self.provisioner = provisioner
         self.runnerVersionResolver = runnerVersionResolver
         self.runnerCache = runnerCache
+        self.imageRefresh = imageRefresh
         self.config = config
         self.shutdownCoordinator = shutdownCoordinator
         self.control = control
@@ -98,7 +101,11 @@ struct Runner: Sendable {
         if vm.source.type == .oci {
             logger.info("prepare source \(source)")
             do {
-                try await tart.prepare(source: source)
+                if let imageRefresh {
+                    try await imageRefresh.prepare(tart: tart, source: source, logger: logger)
+                } else {
+                    try await tart.prepare(source: source)
+                }
             } catch {
                 logger.error("prepare source \(source) failed: \(String(describing: error))")
                 throw error
@@ -125,7 +132,11 @@ struct Runner: Sendable {
         }
         logger.info("clone VM \(name) from \(source)")
         do {
-            try await tart.clone(source: source, name: name)
+            if let imageRefresh, vm.source.type == .oci {
+                try await imageRefresh.clone(tart: tart, source: source, name: name)
+            } else {
+                try await tart.clone(source: source, name: name)
+            }
         } catch {
             logger.error("clone VM \(name) from \(source) failed: \(String(describing: error))")
             throw error
