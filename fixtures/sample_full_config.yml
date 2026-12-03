@@ -23,6 +23,9 @@ runners:
         noClipboard: false
         nested: false
         rootDiskOpts: null
+        softnet: false
+        softnetAllow: null
+        softnetBlock: null
       diskSizeGb: null
       ssh:
         user: admin
