@@ -110,6 +110,10 @@ struct GitHubHostTests {
         #expect(url.query == "name=runner%201%2Bx")
     }
 
+    @Test func descriptionNamesWebAndAPIURLs() {
+        #expect(GitHubHost.dotCom.description == "https://github.com (API https://api.github.com)")
+    }
+
     @Test func scopeURLOnGitHubDotCom() {
         #expect(GitHubHost.dotCom.scopeURL(organization: "org", repository: nil) == "https://github.com/org")
         #expect(GitHubHost.dotCom.scopeURL(organization: "org", repository: "repo") == "https://github.com/org/repo")

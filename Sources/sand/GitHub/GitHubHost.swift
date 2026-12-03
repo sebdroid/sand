@@ -140,3 +140,9 @@ struct GitHubHost: Sendable, Equatable {
         return "\(webURL)/\(organization)"
     }
 }
+
+extension GitHubHost: CustomStringConvertible {
+    var description: String {
+        "\(webURL) (API \(apiURL))"
+    }
+}
