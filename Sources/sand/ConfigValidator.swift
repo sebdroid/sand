@@ -157,7 +157,7 @@ final class ConfigValidator {
             guard policies.count == sharing.count, let first = policies.first, policies.contains(where: { $0 != first }) else {
                 return nil
             }
-            let settings = sharing.map { "\($0.name): \($0.vm.source.refresh ?? "never")" }.joined(separator: ", ")
+            let settings = sharing.map { "\($0.name): \($0.vm.source.refresh ?? Config.VMSource.defaultRefresh)" }.joined(separator: ", ")
             return .init(
                 severity: .warning,
                 message: "runners sharing image \(image) set different vm.source.refresh values (\(settings)); they share one schedule, so the most frequent one applies to all of them."

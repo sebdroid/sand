@@ -35,10 +35,10 @@ private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue]
     ConfigValidator().validate(Config(runners: runners))
 }
 
-@Test func refreshDefaultsToNever() throws {
+@Test func refreshDefaultsToHourly() throws {
     let source = try load(refreshLine: "")
     #expect(source.refresh == nil)
-    #expect(source.refreshPolicy == .never)
+    #expect(source.refreshPolicy == .every(ConfigDuration(seconds: 3_600)))
 }
 
 @Test(arguments: [
@@ -106,7 +106,7 @@ func validRefreshHasNoIssues(text: String) {
 
 @Test func differingRefreshOnASharedImageWarns() {
     let found = issues([
-        runner("a", oci("ghcr.io/example/a:latest", refresh: nil)),
+        runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
         runner("b", oci("oci://ghcr.io/example/a:latest", refresh: "1d")),
         runner("c", oci("ghcr.io/example/other:latest", refresh: "always")),
     ])
@@ -120,7 +120,7 @@ func validRefreshHasNoIssues(text: String) {
 
 @Test func sameRefreshOnASharedImageDoesNotWarn() {
     #expect(issues([
-        runner("a", oci("ghcr.io/example/a:latest", refresh: nil)),
+        runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
         runner("b", oci("ghcr.io/example/a:latest", refresh: "never")),
     ]).isEmpty)
     #expect(issues([

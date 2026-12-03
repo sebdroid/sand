@@ -113,11 +113,10 @@ struct Config: Decodable, Sendable {
             }
         }
 
+        static let defaultRefresh = "1h"
+
         var refreshPolicy: Refresh? {
-            guard let refresh else {
-                return .never
-            }
-            return Refresh(refresh)
+            Refresh(refresh ?? Self.defaultRefresh)
         }
 
         init(from decoder: Decoder) throws {

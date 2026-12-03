@@ -144,7 +144,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
 
 @Test func noCoordinatorWhenNoImageRefreshes() {
     let sources = [
-        oci(imageA),
+        oci(imageA, refresh: "never"),
         oci(imageB, refresh: "never"),
         Config.VMSource(type: .local, image: nil, name: "golden", refresh: "1d"),
     ]
@@ -153,7 +153,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
 
 @Test func onlyImagesWithARefreshGoThroughTheCoordinator() throws {
     let local = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "always")
-    let refresh = try coordinator([oci(imageA, refresh: "1d"), oci(imageB), local])
+    let refresh = try coordinator([oci(imageA, refresh: "1d"), oci(imageB, refresh: "never"), local])
     #expect(refresh.refreshes(oci(imageA)))
     #expect(refresh.refreshes(oci("oci://\(imageA)")))
     #expect(!refresh.refreshes(oci(imageB)))
@@ -340,7 +340,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
 @Test func runnersSharingAnImageUseTheMostFrequentSetting() async throws {
     let fake = FakeTart(cached: [imageA])
     let clock = TestClock()
-    let refresh = try coordinator([oci(imageA, refresh: "1d"), oci("oci://\(imageA)", refresh: "2h"), oci(imageA)], clock: clock)
+    let refresh = try coordinator([oci(imageA, refresh: "1d"), oci("oci://\(imageA)", refresh: "2h"), oci(imageA, refresh: "never")], clock: clock)
     try await refresh.prepare(tart: quietTart(fake), source: imageA, logger: quiet)
     clock.set(7_199)
     try await refresh.prepare(tart: quietTart(fake), source: "oci://\(imageA)", logger: quiet)
@@ -374,9 +374,8 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
     return await fake.calls
 }
 
-@Test(arguments: [nil, "never"] as [String?])
-func runnerWithoutRefreshRunsTheSameCommandsAsBefore(refresh: String?) async {
-    let source = oci(imageA, refresh: refresh)
+@Test func runnerWithoutRefreshRunsTheSameCommandsAsBefore() async {
+    let source = oci(imageA, refresh: "never")
     let imageRefresh = ImageRefreshCoordinator(sources: [source])
     #expect(imageRefresh == nil)
     let calls = await runCommands(source: source, imageRefresh: imageRefresh, cached: [imageA])

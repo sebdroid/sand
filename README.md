@@ -94,7 +94,7 @@ vm:
   source:
     type: oci
     image: ghcr.io/cirruslabs/macos-runner:tahoe
-    refresh: 1d   # never (default), always, or an interval: 30s, 15m, 2h, 1d, 1w, 1month
+    refresh: 1d   # never, always, or an interval (default 1h): 30s, 15m, 2h, 1d, 1w, 1month
 ```
 
 `always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after it has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule.
