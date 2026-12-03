@@ -2,6 +2,7 @@ import Foundation
 
 enum TartError: Error {
     case emptyIP
+    case invalidListOutput
 }
 
 struct Tart: Sendable {
@@ -156,7 +157,7 @@ struct Tart: Sendable {
     func status(name: String) async throws -> VMStatus {
         let result = try await run(arguments: ["list", "--format", "json"], wait: true)
         let output = result?.stdout ?? ""
-        guard let entry = entryFromJSON(output: output, name: name) else {
+        guard let entry = try entryFromJSON(output: output, name: name) else {
             return .missing
         }
         if entry.running == true {
@@ -193,12 +194,9 @@ struct Tart: Sendable {
         }
     }
 
-    private func entryFromJSON(output: String, name: String) -> TartListEntry? {
-        guard let data = output.data(using: .utf8) else {
-            return nil
-        }
-        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: data) else {
-            return nil
+    private func entryFromJSON(output: String, name: String) throws -> TartListEntry? {
+        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data(output.utf8)) else {
+            throw TartError.invalidListOutput
         }
         return entries.first(where: { $0.name == name })
     }
