@@ -1,9 +1,9 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
-final class ConfigTests: XCTestCase {
-    func testParsesConfigAndExpandsPaths() throws {
+struct ConfigTests {
+    @Test func parsesConfigAndExpandsPaths() throws {
         let yaml = """
         runners:
           - name: runner-1
@@ -54,40 +54,40 @@ final class ConfigTests: XCTestCase {
         let url = try writeTempFile(contents: yaml)
         let config = try Config.load(path: url.path)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        XCTAssertEqual(config.runners.count, 1)
-        XCTAssertEqual(config.runners.first?.stopAfter, 1)
-        XCTAssertEqual(config.runners.first?.vm.hardware?.ramGb, 4)
-        XCTAssertEqual(config.runners.first?.vm.source.type, .local)
-        XCTAssertEqual(config.runners.first?.vm.source.resolvedSource, "my-vm")
-        XCTAssertEqual(config.runners.first?.vm.mounts.first?.hostPath, "\(home)/cache")
-        XCTAssertEqual(Config.resolveMountName(
+        #expect(config.runners.count == 1)
+        #expect(config.runners.first?.stopAfter == 1)
+        #expect(config.runners.first?.vm.hardware?.ramGb == 4)
+        #expect(config.runners.first?.vm.source.type == .local)
+        #expect(config.runners.first?.vm.source.resolvedSource == "my-vm")
+        #expect(config.runners.first?.vm.mounts.first?.hostPath == "\(home)/cache")
+        #expect(Config.resolveMountName(
             hostPath: config.runners.first?.vm.mounts.first?.hostPath ?? "",
             name: config.runners.first?.vm.mounts.first?.name
-        ), "cache")
-        XCTAssertEqual(config.runners.first?.vm.mounts.first?.mode, .ro)
-        XCTAssertEqual(config.runners.first?.vm.run.noGraphics, false)
-        XCTAssertEqual(config.runners.first?.vm.run.noClipboard, true)
-        XCTAssertEqual(config.runners.first?.vm.run.nested, true)
-        XCTAssertEqual(config.runners.first?.vm.run.rootDiskOpts, "caching=cached,sync=none")
-        XCTAssertEqual(config.runners.first?.vm.diskSizeGb, 80)
-        XCTAssertEqual(config.runners.first?.vm.ssh.user, "admin")
-        XCTAssertEqual(config.runners.first?.vm.ssh.password, "admin")
-        XCTAssertEqual(config.runners.first?.vm.ssh.port, 22)
-        XCTAssertEqual(config.runners.first?.vm.ssh.connectMaxRetries, 20)
-        XCTAssertEqual(config.runners.first?.vm.hardware?.display?.refit, true)
-        XCTAssertEqual(config.runners.first?.provisioner.type, .github)
-        XCTAssertEqual(config.runners.first?.provisioner.github?.organization, "acme")
-        XCTAssertEqual(config.runners.first?.provisioner.github?.repository, "repo")
-        XCTAssertEqual(config.runners.first?.provisioner.github?.extraLabels ?? [], ["fast", "arm64"])
-        XCTAssertTrue(config.runners.first?.provisioner.github?.privateKeyPath.hasPrefix(home) ?? false)
-        XCTAssertTrue(config.runners.first?.preRun?.contains("pre-run") ?? false)
-        XCTAssertTrue(config.runners.first?.postRun?.contains("post-run") ?? false)
-        XCTAssertEqual(config.runners.first?.healthCheck?.command, "pgrep -f run.sh")
-        XCTAssertEqual(config.runners.first?.healthCheck?.interval, 15)
-        XCTAssertEqual(config.runners.first?.healthCheck?.delay, 45)
+        ) == "cache")
+        #expect(config.runners.first?.vm.mounts.first?.mode == .ro)
+        #expect(config.runners.first?.vm.run.noGraphics == false)
+        #expect(config.runners.first?.vm.run.noClipboard == true)
+        #expect(config.runners.first?.vm.run.nested == true)
+        #expect(config.runners.first?.vm.run.rootDiskOpts == "caching=cached,sync=none")
+        #expect(config.runners.first?.vm.diskSizeGb == 80)
+        #expect(config.runners.first?.vm.ssh.user == "admin")
+        #expect(config.runners.first?.vm.ssh.password == "admin")
+        #expect(config.runners.first?.vm.ssh.port == 22)
+        #expect(config.runners.first?.vm.ssh.connectMaxRetries == 20)
+        #expect(config.runners.first?.vm.hardware?.display?.refit == true)
+        #expect(config.runners.first?.provisioner.type == .github)
+        #expect(config.runners.first?.provisioner.github?.organization == "acme")
+        #expect(config.runners.first?.provisioner.github?.repository == "repo")
+        #expect(config.runners.first?.provisioner.github?.extraLabels ?? [] == ["fast", "arm64"])
+        #expect(config.runners.first?.provisioner.github?.privateKeyPath.hasPrefix(home) ?? false)
+        #expect(config.runners.first?.preRun?.contains("pre-run") ?? false)
+        #expect(config.runners.first?.postRun?.contains("post-run") ?? false)
+        #expect(config.runners.first?.healthCheck?.command == "pgrep -f run.sh")
+        #expect(config.runners.first?.healthCheck?.interval == 15)
+        #expect(config.runners.first?.healthCheck?.delay == 45)
     }
 
-    func testScriptProvisioner() throws {
+    @Test func scriptProvisioner() throws {
         let yaml = """
         runners:
           - name: runner-1
@@ -110,25 +110,25 @@ final class ConfigTests: XCTestCase {
         """
         let url = try writeTempFile(contents: yaml)
         let config = try Config.load(path: url.path)
-        XCTAssertEqual(config.runners.count, 1)
-        XCTAssertNil(config.runners.first?.vm.hardware)
-        XCTAssertEqual(config.runners.first?.vm.source.type, .oci)
-        XCTAssertEqual(config.runners.first?.vm.source.resolvedSource, "ghcr.io/acme/vm:latest")
-        XCTAssertEqual(config.runners.first?.vm.run.noGraphics, true)
-        XCTAssertEqual(config.runners.first?.vm.run.noClipboard, false)
-        XCTAssertEqual(config.runners.first?.vm.run.nested, false)
-        XCTAssertNil(config.runners.first?.vm.run.rootDiskOpts)
-        XCTAssertEqual(config.runners.first?.vm.ssh.user, "runner")
-        XCTAssertEqual(config.runners.first?.vm.ssh.password, "secret")
-        XCTAssertEqual(config.runners.first?.vm.ssh.port, 2222)
-        XCTAssertNil(config.runners.first?.vm.ssh.connectMaxRetries)
-        XCTAssertEqual(config.runners.first?.provisioner.type, .script)
-        XCTAssertTrue(config.runners.first?.provisioner.script?.run.contains("Hello World") ?? false)
-        XCTAssertEqual(config.runners.first?.healthCheck?.interval, 30)
-        XCTAssertEqual(config.runners.first?.healthCheck?.delay, 60)
+        #expect(config.runners.count == 1)
+        #expect(config.runners.first?.vm.hardware == nil)
+        #expect(config.runners.first?.vm.source.type == .oci)
+        #expect(config.runners.first?.vm.source.resolvedSource == "ghcr.io/acme/vm:latest")
+        #expect(config.runners.first?.vm.run.noGraphics == true)
+        #expect(config.runners.first?.vm.run.noClipboard == false)
+        #expect(config.runners.first?.vm.run.nested == false)
+        #expect(config.runners.first?.vm.run.rootDiskOpts == nil)
+        #expect(config.runners.first?.vm.ssh.user == "runner")
+        #expect(config.runners.first?.vm.ssh.password == "secret")
+        #expect(config.runners.first?.vm.ssh.port == 2222)
+        #expect(config.runners.first?.vm.ssh.connectMaxRetries == nil)
+        #expect(config.runners.first?.provisioner.type == .script)
+        #expect(config.runners.first?.provisioner.script?.run.contains("Hello World") ?? false)
+        #expect(config.runners.first?.healthCheck?.interval == 30)
+        #expect(config.runners.first?.healthCheck?.delay == 60)
     }
 
-    func testExplicitRunnersConfig() throws {
+    @Test func explicitRunnersConfig() throws {
         let yaml = """
         runners:
           - name: runner-a
@@ -163,15 +163,15 @@ final class ConfigTests: XCTestCase {
         """
         let url = try writeTempFile(contents: yaml)
         let config = try Config.load(path: url.path)
-        XCTAssertEqual(config.runners.count, 2)
-        XCTAssertEqual(config.runners.first?.name, "runner-a")
-        XCTAssertEqual(config.runners.first?.vm.source.resolvedSource, "vm-a")
-        XCTAssertEqual(config.runners.last?.stopAfter, 2)
-        XCTAssertEqual(config.runners.last?.vm.source.resolvedSource, "vm-b")
-        XCTAssertEqual(config.runners.first?.healthCheck?.command, "true")
+        #expect(config.runners.count == 2)
+        #expect(config.runners.first?.name == "runner-a")
+        #expect(config.runners.first?.vm.source.resolvedSource == "vm-a")
+        #expect(config.runners.last?.stopAfter == 2)
+        #expect(config.runners.last?.vm.source.resolvedSource == "vm-b")
+        #expect(config.runners.first?.healthCheck?.command == "true")
     }
 
-    func testRunnerGroupDecodes() throws {
+    @Test func runnerGroupDecodes() throws {
         let yaml = """
         runners:
           - name: runner-1
@@ -192,19 +192,19 @@ final class ConfigTests: XCTestCase {
                 runnerGroup: mac-fleet
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
-        XCTAssertEqual(config.runners.first?.provisioner.github?.runnerGroup, "mac-fleet")
+        #expect(config.runners.first?.provisioner.github?.runnerGroup == "mac-fleet")
     }
 
-    func testFixturesLoad() throws {
+    @Test func fixturesLoad() throws {
         let fixtures = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("fixtures")
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtures.path).filter { $0.hasSuffix(".yml") }
-        XCTAssertFalse(files.isEmpty)
+        #expect(!files.isEmpty)
         for file in files {
-            XCTAssertNoThrow(try Config.load(path: fixtures.appendingPathComponent(file).path), file)
+            #expect(throws: Never.self, "\(file)") { try Config.load(path: fixtures.appendingPathComponent(file).path) }
         }
     }
 }
