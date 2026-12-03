@@ -15,6 +15,11 @@ struct SSHClient {
     var askpassPath: String? = SSHAskpass.helperPath
 
     static let connectionOptions = [
+        "-F", "none",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "SendEnv=LANG LC_*",
         "-o", "PreferredAuthentications=password",
         "-o", "NumberOfPasswordPrompts=1",
         "-o", "PubkeyAuthentication=no",
