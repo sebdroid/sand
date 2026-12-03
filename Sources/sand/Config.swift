@@ -130,9 +130,9 @@ struct Config: Decodable, Sendable {
 
         let hostPath: String
         let name: String?
-        let mode: Mode
+        let mode: Mode?
 
-        init(hostPath: String, name: String?, mode: Mode) {
+        init(hostPath: String, name: String?, mode: Mode?) {
             self.hostPath = hostPath
             self.name = name
             self.mode = mode
@@ -142,7 +142,7 @@ struct Config: Decodable, Sendable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.hostPath = try container.decode(String.self, forKey: .host)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
-            self.mode = try container.decodeIfPresent(Mode.self, forKey: .mode) ?? .rw
+            self.mode = try container.decodeIfPresent(Mode.self, forKey: .mode)
         }
 
         private enum CodingKeys: String, CodingKey {

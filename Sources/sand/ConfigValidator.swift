@@ -125,6 +125,12 @@ final class ConfigValidator {
             }
             let resolvedName = Config.resolveMountName(hostPath: mount.hostPath, name: mount.name)
             validateMountName(resolvedName, label: "vm.mounts.name", issues: &issues)
+            if mount.mode == nil {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "vm.mounts \(resolvedName) has no mode and defaults to rw; jobs can leave files that later jobs read. Set mode: ro, or mode: rw to share writes on purpose."
+                ))
+            }
         }
     }
 

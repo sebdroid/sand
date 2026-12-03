@@ -185,6 +185,20 @@ Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virt
 
 Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
 
+### Directory mounts
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/ci-data   # host directory
+          name: data        # optional; defaults to the directory name
+          mode: ro          # ro or rw; defaults to rw
+```
+
+`sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
+
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 
 ## Acknowledgements
