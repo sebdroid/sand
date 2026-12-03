@@ -122,7 +122,7 @@ Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com ins
         runnerName: mac-ghes
 ```
 
-The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image.
+The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
 
 ### GitHub Actions runner provisioner
 ```
