@@ -22,6 +22,7 @@ struct Runner: Sendable {
         case invalidMountHostPath(String)
         case vmExitedBeforeIP
         case unsupportedRunnerPlatform(String)
+        case iterationFailed(RestartReason)
     }
 
     init(
@@ -64,6 +65,11 @@ struct Runner: Sendable {
                 } catch {
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
                     throw error
+                }
+                try Task.checkCancellation()
+                if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
+                    logger.error("run did not complete (vm=\(vmName)): \(reason); stopAfter is set, exiting")
+                    throw RunnerError.iterationFailed(reason)
                 }
             }
             return
