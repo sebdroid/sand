@@ -16,7 +16,6 @@ swift run sand --config config.yml   # run CLI
 - `Tests/sandTests` contains unit tests using Swift Testing (`@Test`, `#expect`).
 - `fixtures/` holds sample configs, including `fixtures/sample_full_config.yml` for full schema coverage.
 - `Package.swift` and `Package.resolved` define SwiftPM build settings and dependencies.
-- `Formula/` contains the Homebrew formula for distribution.
 
 ## Testing Guidelines
 - Use Swift Testing assertions (`#expect`) and keep test inputs close to fixtures or inline YAML strings.
