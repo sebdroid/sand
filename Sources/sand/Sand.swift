@@ -8,6 +8,14 @@ struct Sand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         subcommands: [Run.self, Destroy.self, Doctor.self, Validate.self]
     )
+
+    static func main() async {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if let reply = SSHAskpass.reply(environment: ProcessInfo.processInfo.environment, arguments: arguments) {
+            Darwin.exit(SSHAskpass.respond(reply, to: .standardOutput))
+        }
+        await main(nil)
+    }
 }
 
 @available(macOS 15.0, *)
@@ -24,7 +32,7 @@ struct Run: AsyncParsableCommand {
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
-        let requiredDependencies = dryRun ? ["tart"] : ["tart", "sshpass", "ssh", "scp"]
+        let requiredDependencies = dryRun ? ["tart"] : ["tart", "ssh", "scp"]
         let missing = DependencyChecker.missingCommands(requiredDependencies)
         if !missing.isEmpty {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
