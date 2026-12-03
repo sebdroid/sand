@@ -140,6 +140,28 @@ Common pitfalls:
 - `vm.cache` is ignored unless the provisioner type is `github`.
 - `scp` must be available on the host.
 
+### Caching
+
+Dependency caching (`actions/cache`, the `cache:` input of the setup actions) works on sand runners as it does anywhere else.
+
+Tools are different. Every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a host directory read-only and copy it in before the runner starts:
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/.cache/sand/toolcache
+          name: toolcache
+          mode: ro
+    preRun: |
+      mkdir -p /Users/runner/hostedtoolcache
+      cp -R "/Volumes/My Shared Files/toolcache/." /Users/runner/hostedtoolcache/
+      echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
+```
+
+`mode: rw` avoids the copy, but lets one job change what the next one runs.
+
 ### Custom provisioner script
 
 ```
