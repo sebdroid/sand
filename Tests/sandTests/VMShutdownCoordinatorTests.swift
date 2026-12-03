@@ -1,4 +1,4 @@
-import XCTest
+import Testing
 @testable import sand
 
 private actor StopGate {
@@ -51,8 +51,9 @@ private struct GatedStopRunner: ProcessRunning {
     }
 }
 
-final class VMShutdownCoordinatorTests: XCTestCase {
-    func testConcurrentCleanupWaitsForInFlightDestroy() async throws {
+@Suite(.serialized)
+struct VMShutdownCoordinatorTests {
+    @Test func concurrentCleanupWaitsForInFlightDestroy() async throws {
         let gate = StopGate()
         let logger = Logger(label: "shutdown.test", minimumLevel: .critical)
         let coordinator = VMShutdownCoordinator(
@@ -70,10 +71,10 @@ final class VMShutdownCoordinatorTests: XCTestCase {
         await gate.release()
         let deletedBeforeSecondReturned = await second.value
         await first.value
-        XCTAssertTrue(deletedBeforeSecondReturned)
+        #expect(deletedBeforeSecondReturned)
     }
 
-    func testCleanupWithoutActiveVMIsNoop() async {
+    @Test func cleanupWithoutActiveVMIsNoop() async {
         let gate = StopGate()
         let logger = Logger(label: "shutdown.test", minimumLevel: .critical)
         let coordinator = VMShutdownCoordinator(
@@ -82,10 +83,10 @@ final class VMShutdownCoordinatorTests: XCTestCase {
         )
         await coordinator.cleanup(reason: "signal")
         let deleted = await gate.deleted
-        XCTAssertFalse(deleted)
+        #expect(!deleted)
     }
 
-    func testCleanupDeregistersAfterDestroyingVM() async {
+    @Test func cleanupDeregistersAfterDestroyingVM() async {
         let gate = StopGate()
         let logger = Logger(label: "shutdown.test", minimumLevel: .critical)
         let coordinator = VMShutdownCoordinator(
@@ -102,7 +103,7 @@ final class VMShutdownCoordinatorTests: XCTestCase {
         await gate.release()
         await cleanup.value
         let observed = await deletedAtDeregistration.values
-        XCTAssertEqual(observed, [true])
+        #expect(observed == [true])
     }
 }
 
