@@ -15,9 +15,13 @@ struct Runner: Sendable {
     private let restartBackoff = RestartBackoff()
     private let sshRetryDelays: [TimeInterval]
     private let sshWaitInterval: TimeInterval
+    private let healthCheckProbeTimeout: TimeInterval
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
     static let defaultSSHWaitInterval: TimeInterval = 1
+    // ConnectTimeout only covers the TCP connect and the ssh handshake, not authentication or the command.
+    static let defaultHealthCheckProbeTimeout: TimeInterval = 60
+    static let healthCheckMaxProbeErrors = 3
 
     enum RunnerError: Error {
         case missingGitHub
@@ -41,7 +45,8 @@ struct Runner: Sendable {
         logLevel: LogLevel,
         logSink: LogFileSink?,
         sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays,
-        sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
+        sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval,
+        healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     ) {
         self.tart = tart
         self.github = github
@@ -54,6 +59,7 @@ struct Runner: Sendable {
         self.vmName = vmName
         self.sshRetryDelays = sshRetryDelays
         self.sshWaitInterval = sshWaitInterval
+        self.healthCheckProbeTimeout = healthCheckProbeTimeout
         self.logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
     }
@@ -521,14 +527,9 @@ struct Runner: Sendable {
         }
     }
 
-    private func resolveHealthCheckIP(name: String, interval: TimeInterval) async -> String? {
+    private func resolveHealthCheckIP(name: String, interval: TimeInterval) async throws -> String {
         let waitSeconds = max(5, Int(min(interval, 10)))
-        do {
-            return try await tart.ip(name: name, wait: waitSeconds)
-        } catch {
-            logger.debug("healthCheck failed to resolve IP: \(String(describing: error))")
-            return nil
-        }
+        return try await tart.ip(name: name, wait: waitSeconds)
     }
 
     private func startHealthCheck(
@@ -559,6 +560,8 @@ struct Runner: Sendable {
             let healthCheckLabel = commandSummary(healthCheck.command)
             let healthCheckDescriptor = healthCheckLabel.isEmpty ? "healthCheck" : "healthCheck (\(healthCheckLabel))"
             logger.info("healthCheck command: \(healthCheck.command)")
+            let maxProbeErrors = Runner.healthCheckMaxProbeErrors
+            var consecutiveProbeErrors = 0
             while !Task.isCancelled {
                 self.logger.debug("healthCheck tick (vm=\(vmName))")
                 do {
@@ -583,14 +586,14 @@ struct Runner: Sendable {
                     logger.warning("Failed to check VM \(vmName) running state: \(String(describing: error))")
                 }
                 do {
-                    guard let ip = await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval) else {
-                        self.logger.debug("healthCheck failed to resolve IP; retrying")
-                        continue
-                    }
+                    let ip = try await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval)
                     self.logger.debug("healthCheck resolved IP: \(ip)")
                     let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh)
                     let probeCommand = wrapHealthCheckCommand(healthCheck.command)
-                    let result = try await probe.exec(command: probeCommand)
+                    let result = try await runWithTimeout(healthCheckProbeTimeout) {
+                        try await probe.exec(command: probeCommand)
+                    }
+                    consecutiveProbeErrors = 0
                     let output = result?.stdout ?? ""
                     let exitCode = parseHealthCheckExitCode(output: output) ?? 1
                     self.logger.debug("healthCheck exit code \(exitCode)")
@@ -613,7 +616,18 @@ struct Runner: Sendable {
                         }
                     }
                 } catch {
-                    logger.warning("\(healthCheckDescriptor) error (will retry): \(String(describing: error))")
+                    if Task.isCancelled {
+                        return
+                    }
+                    consecutiveProbeErrors += 1
+                    let count = "\(consecutiveProbeErrors)/\(maxProbeErrors)"
+                    if consecutiveProbeErrors >= maxProbeErrors {
+                        logger.warning("\(healthCheckDescriptor) error (\(count)), marking healthCheck failed: \(String(describing: error))")
+                        await state.markFailed(message: "probe failed \(maxProbeErrors) times in a row")
+                        await control.terminateProvisioning()
+                        return
+                    }
+                    logger.warning("\(healthCheckDescriptor) error (\(count), will retry): \(String(describing: error))")
                 }
                 do {
                     try await Task.sleep(nanoseconds: nanos(from: healthCheck.interval))
