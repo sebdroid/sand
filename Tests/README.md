@@ -23,7 +23,7 @@ You can customize the run with the following variables:
 - `SAND_E2E_TIMEOUT_SEC`: timeout for `sand run` (default `900`).
 - `SAND_E2E_IP_WAIT_SEC`: timeout for `tart ip --wait` (default `180`).
 - `SAND_E2E_SKIP_DOCTOR`: if set, skips `doctor.t`.
-- `SAND_E2E_DIAG`: set to `0` to skip printing tart state, the log and the config when a case fails.
+- `SAND_E2E_DIAG`: set to `0` to skip printing Tart's state, the log and the config when a case fails.
 - `SAND_E2E_SSH_USER`, `SAND_E2E_SSH_PASSWORD`, `SAND_E2E_SSH_PORT`: SSH creds for the guest (defaults `admin/admin/22`).
 - `SAND_E2E_RUNNER_PREFIX`: prefix for generated runner names (default `sand-e2e`).
 

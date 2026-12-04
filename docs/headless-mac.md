@@ -1,15 +1,15 @@
 # Running sand on a headless Mac
 
-For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)), so sand can reach its VMs without an approval prompt. For EC2, see [ec2-mac.md](ec2-mac.md).
+If running on a headless Mac, sand can be started on boot by a launchd daemon. It runs as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)), so sand can reach its VMs without an approval prompt. If the Mac is an EC2 instance, also read [ec2-mac.md](ec2-mac.md).
 
-Run everything as an admin user. The run user owns the VMs:
+Run everything in this guide as an admin user. sand itself runs as the run user, who owns the VMs:
 
 ```
 SAND_USER=runner
 SAND_HOME=$(dscl . -read /Users/$SAND_USER NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-The files below are in `docs/ec2-mac/`; run the commands from a checkout. The bootstrap script can do steps 1, 2, 3 and 5 for you and then load the job, with `SAND_TAG` and `SAND_SHA256` from step 2:
+The files this guide uses are in `docs/ec2-mac/`, so run the commands from a checkout of this repository. The bootstrap script can do steps 1, 2, 3 and 5 for you and then load the job. It needs `SAND_TAG` and `SAND_SHA256` from step 2:
 
 ```
 sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
@@ -47,13 +47,15 @@ To upgrade or roll back, install the other tag and point the symlink at it.
 
 ## 3. DHCP lease time
 
+Shorten the DHCP lease to 10 minutes so the host does not run out of addresses for its VMs:
+
 ```
 sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
 ```
 
 ## 4. Config and GitHub App key
 
-The config goes at `~/sand.yml` (mode 600) and the key at `~/.config/sand/github-app.pem` (mode 400), both owned by the run user. Set `privateKeyPath: ~/.config/sand/github-app.pem` in the config.
+Put the config in `~/sand.yml` (mode 600) and the key in `~/.config/sand/github-app.pem` (mode 400), both owned by the run user. Set `privateKeyPath: ~/.config/sand/github-app.pem` in the config.
 
 ```
 SAND_GROUP=$(id -gn "$SAND_USER")
@@ -64,7 +66,7 @@ sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" github-app.private-key.pem 
 sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml"
 ```
 
-Secrets and host settings such as `TART_REGISTRY_USERNAME`, `TART_REGISTRY_PASSWORD` or `TART_HOME` can go in `~/.config/sand/env`, which the wrapper reads only if it is owned by the run user with mode 600 or 400. `SAND_CONFIG` there points the wrapper at a config other than `~/sand.yml`.
+You can put secrets and host settings such as `TART_REGISTRY_USERNAME`, `TART_REGISTRY_PASSWORD` or `TART_HOME` in `~/.config/sand/env`. If that file exists, the wrapper will not start unless the run user owns it and its mode is 600 or 400. If you set `SAND_CONFIG` in that file, the wrapper uses that config instead of `~/sand.yml`.
 
 ## 5. The launchd job
 
@@ -78,9 +80,9 @@ sudo chmod 644 /Library/LaunchDaemons/dev.sand.runner.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-The job runs `sand-launch.sh` as the run user at every boot, restarts it if it exits (`KeepAlive`, 30 second `ThrottleInterval`), and runs it as `Interactive` so launchd does not throttle the VMs. `ExitTimeOut` gives sand time to stop its VMs on shutdown.
+The job starts `sand-launch.sh` as the run user at every boot and restarts it if it exits (`KeepAlive`), at most once every 30 seconds (`ThrottleInterval`). It runs as an `Interactive` process so launchd does not throttle the VMs, and `ExitTimeOut` gives sand time to stop them on shutdown.
 
-The wrapper reads the env file, then creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac ([Tart FAQ](https://tart.run/faq/#headless-machines)). It then `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
+The wrapper reads the env file, then creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac ([Tart FAQ](https://tart.run/faq/#headless-machines)). Then it `exec`s `sand run --config ~/sand.yml`. Setting `SAND_REQUIRE_GUEST_IMDS_BLOCK` to `1` makes it wait first for the metadata block from [ec2-mac.md](ec2-mac.md), so leave it at `0` here.
 
 Check the host (pass the `SAND_CONFIG` path instead if you set one):
 
@@ -96,7 +98,7 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so sand can stop its VMs; restarting kills running jobs, so do it when the host is idle. If sand was killed hard, `sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. If sand was killed hard, `sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs.
 
 ## Logs
 
@@ -117,4 +119,4 @@ sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkA
 sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 ```
 
-If VMs will not start from the daemon, fall back to a GUI session: turn on automatic login for the run user, install the same plist in `/Library/LaunchAgents` without `UserName`, load it with `sudo launchctl bootstrap gui/$(id -u $SAND_USER) /Library/LaunchAgents/dev.sand.runner.plist`, and apply the local network setting above, since agents are not exempt.
+If VMs will not start from the daemon, run sand in a GUI session instead. Turn on automatic login for the run user, install the same plist in `/Library/LaunchAgents` without `UserName`, and load it with `sudo launchctl bootstrap gui/$(id -u $SAND_USER) /Library/LaunchAgents/dev.sand.runner.plist`. Launch agents are not exempt from local network privacy, so apply the setting above as well.

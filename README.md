@@ -76,17 +76,17 @@ You can also write logs to a file:
 sand run --config config.yml --log-file /tmp/sand.log
 ```
 
-`SAND_LOG_FILE` does the same as `--log-file`. `--log-level <trace|debug|info|notice|warning|error|critical>` or `-v`/`-vv` set the level (default `info`).
+You can set `SAND_LOG_FILE` instead of passing `--log-file`. To change the level (default `info`), pass `--log-level <trace|debug|info|notice|warning|error|critical>` or `-v`/`-vv`.
 
 New log files are created with mode 0600. An existing log file keeps its mode.
 
 ## Start up on boot
 
-To run sand as a launchd daemon on a Mac nobody logs in to, see [docs/headless-mac.md](docs/headless-mac.md). For EC2 Mac hosts, see [docs/ec2-mac.md](docs/ec2-mac.md).
+If you want sand to start on boot on a headless Mac, see [docs/headless-mac.md](docs/headless-mac.md). For EC2 Mac hosts, see [docs/ec2-mac.md](docs/ec2-mac.md).
 
 ## Configuration
 
-Create a config file and pass it with `--config` (default `./sand.yml`).
+Create a `config.yml` and run the CLI with `--config`. 
 
 ### VM source
 
@@ -111,7 +111,7 @@ vm:
     refresh: 1d   # never, always, or an interval (default 1h): 30s, 15m, 2h, 1d, 1w, 1month
 ```
 
-`always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after sand starts and again once the interval has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule, using the most frequent setting. `--dry-run` only pulls missing images.
+With `always`, sand pulls before it creates each VM, and some registries count every pull toward their rate limits. With an interval, it pulls when it creates the first VM after starting and again once the interval has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule, and the most frequent setting wins. `--dry-run` only pulls missing images.
 
 Existing local Tart VM, referenced by name (as shown by `tart list`):
 
@@ -149,7 +149,7 @@ Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com ins
         runnerName: mac-ghes
 ```
 
-The GitHub App has to be registered on that instance. sand still gets the runner from github.com and api.github.com, so the host needs to reach both. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
+The GitHub App has to be registered on that instance. sand still gets the runner from github.com and api.github.com, so the host needs to reach both. If the instance uses a private CA, both the host's System keychain and the VM image need to trust it. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
 
 Runners that use the same app can share its settings with a YAML anchor:
 
@@ -233,7 +233,7 @@ If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s 
 
 ### Stopping after a number of runs
 
-Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run.
+Set `stopAfter: N` on a runner to stop it after `N` runs instead of starting a fresh VM forever. If a run ends early because the VM gets no IP, SSH never becomes ready, or a health check or stage fails, sand exits with code 1 instead of counting it as a run.
 
 ### VM run options
 
@@ -261,6 +261,8 @@ Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](http
 
 ### Directory mounts
 
+To share a host directory with a runner's VMs, list it under `vm.mounts`:
+
 ```
 runners:
   - name: runner-1
@@ -271,9 +273,9 @@ runners:
           mode: ro          # ro or rw; defaults to rw
 ```
 
-`sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
+A mount without `mode` is read-write, so later jobs see the files earlier jobs leave there, and `sand validate` warns about it.
 
-It also warns when a writable mount contains a github runner's cache (`vm.cache.host`, by default `~/.cache/sand/actions-runner`), since a job could then replace the runner that later VMs use.
+`sand validate` also warns when a writable mount contains a GitHub runner's cache (`vm.cache.host`, by default `~/.cache/sand/actions-runner`), since a job could then replace the runner that later VMs use.
 
 ### Caching
 
@@ -295,7 +297,7 @@ runners:
       echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
 ```
 
-`preRun` and `postRun` are shell run over SSH in each VM before and after the provisioner. A `rw` mount avoids the copy, but see Directory mounts above.
+`preRun` and `postRun` are shell commands that sand runs over SSH in each VM before and after the provisioner. A `rw` mount avoids the copy, but see Directory mounts above.
 
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 
