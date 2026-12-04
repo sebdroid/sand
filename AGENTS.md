@@ -12,7 +12,7 @@ swift run sand run --config config.yml   # run CLI
 ```
 
 ## Project Structure & Module Organization
-- `Sources/sand` contains the CLI implementation, config parsing/validation, VM orchestration, and integrations. GitHub-specific logic lives in `Sources/sand/GitHub`.
+- `Sources/sand` contains the CLI implementation, config parsing/validation, VM orchestration, and integrations. GitHub-specific logic lives in `Sources/sand/GitHub`, and the on-demand scheduler in `Sources/sand/Scheduler`.
 - `Tests/sandTests` contains unit tests using Swift Testing (`@Test`, `#expect`).
 - `Tests/cases` with `./Tests/run` is the local bash e2e suite; it boots real VMs (see `Tests/README.md`).
 - `fixtures/` holds sample configs, including `fixtures/sample_full_config.yml` for full schema coverage.

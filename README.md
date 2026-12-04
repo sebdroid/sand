@@ -53,10 +53,12 @@ Exit codes:
 | Code | Meaning |
 | --- | --- |
 | 0 | success |
-| 1 | work failed, or `validate` or `doctor` found an error |
-| 64 | bad command line |
-| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid. A restart fails the same way until that is fixed |
+| 1 | work failed, or `validate` or `doctor` found an error. `destroy` also exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file |
+| 64 | bad command line, including an `--only` name the config does not know |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
 | 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM) |
+
+Every failure prints one `Error:` line that names the file or key at fault, and only a bad command line also prints the usage text.
 
 On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits (130 or 143). It gives up on cleanup after 45 seconds, and a second signal exits at once.
 
@@ -292,7 +294,7 @@ Each on-demand VM is named `<type>-od<n>`, or `<name>-od<n>` for a `runners` ent
 
 Some queued jobs cannot start yet, for example the held legs of a matrix with `max-parallel`. A VM booted for such a job is removed idle, and each such boot delays the next boot for the same labels on that route by one minute, doubling up to ten, until a runner of that route finishes a job. A type whose VMs fail to boot, or whose registration fails at a scope, backs off from 10 seconds, doubling up to five minutes, while the slot goes to the next route.
 
-Sand records every on-demand VM in `~/.local/state/sand/on-demand.json` before it creates it, and only one `sand run` with on-demand routes can use that file at a time, so a second one on the same Mac refuses to start. A config with only warm `runners` entries never takes this lock unless the file exists, and then only to clean up what an earlier run left. At start, sand removes the registration and then the VM of every recorded runner, while the warm runners start at once. A recorded VM whose runner may still be running a job is kept, and it holds its slot until GitHub lets sand delete the registration. `sand destroy` does the same for every record, then exits 1 if a record stays or another `sand run` holds the file. If the file cannot be read, a `sand run` with on-demand routes refuses to start and says how to recover.
+Sand records every on-demand VM in `~/.local/state/sand/on-demand.json` before it creates it, and only one `sand run` with on-demand routes can use that file at a time, so a second one on the same Mac refuses to start and exits 78. A config with only warm `runners` entries never takes this lock unless the file exists, and then only to clean up what an earlier run left. At start, sand removes the registration and then the VM of every recorded runner, while the warm runners start at once. A recorded VM whose runner may still be running a job is kept, and it holds its slot until GitHub lets sand delete the registration. `sand destroy` does the same for every record, then exits 1 if a record stays or another `sand run` holds the file. If the file cannot be read, a `sand run` with on-demand routes refuses to start, says how to recover and exits 78.
 
 On shutdown, sand deletes the registration of every idle on-demand runner first and then stops every VM. As with warm runners, a job that is still running is lost.
 

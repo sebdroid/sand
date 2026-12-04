@@ -112,7 +112,9 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. If sand was killed hard, `sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
+
+While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78, and `sand destroy` leaves the recorded runners alone and exits 1.
 
 ## Logs
 
