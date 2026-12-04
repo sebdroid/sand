@@ -1,5 +1,5 @@
 struct GitHubProvisionerConfig: Decodable, Sendable {
-    enum Registration: String, Decodable, Sendable {
+    enum Registration: String, ConfigEnum, Sendable {
         case jit
         case token
     }

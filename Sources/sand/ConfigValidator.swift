@@ -313,15 +313,10 @@ final class ConfigValidator {
                 issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
             }
             let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            var isDirectory: ObjCBool = false
             if keyPath.isEmpty {
                 issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
-            } else if !FileManager.default.fileExists(atPath: keyPath, isDirectory: &isDirectory) {
-                issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
-            } else if isDirectory.boolValue {
-                issues.append(.init(severity: .error, message: "Private key at \(keyPath) is a directory."))
-            } else if !FileManager.default.isReadableFile(atPath: keyPath) {
-                issues.append(.init(severity: .error, message: "Private key at \(keyPath) cannot be read."))
+            } else if let problem = Self.privateKeyProblem(keyPath) {
+                issues.append(.init(severity: .error, message: problem))
             }
             do {
                 let host = try GitHubHost(serverUrl: github.serverUrl)
@@ -418,6 +413,20 @@ final class ConfigValidator {
             return
         }
         validatePrivateKeyPermissions(github.privateKeyPath, key: "provisioner.config.privateKeyPath", issues: &issues)
+    }
+
+    static func privateKeyProblem(_ keyPath: String) -> String? {
+        var isDirectory: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: keyPath, isDirectory: &isDirectory) {
+            return "Private key not found at \(keyPath)."
+        }
+        if isDirectory.boolValue {
+            return "Private key at \(keyPath) is a directory."
+        }
+        if !FileManager.default.isReadableFile(atPath: keyPath) {
+            return "Private key at \(keyPath) cannot be read."
+        }
+        return nil
     }
 
     func validatePrivateKeyPermissions(_ path: String, key: String, issues: inout [ConfigValidationIssue]) {

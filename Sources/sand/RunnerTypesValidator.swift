@@ -120,8 +120,8 @@ extension ConfigValidator {
             let keyPath = server.privateKeyPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if keyPath.isEmpty {
                 error("privateKeyPath is required.")
-            } else if !FileManager.default.fileExists(atPath: keyPath) {
-                error("Private key not found at \(keyPath).")
+            } else if let problem = Self.privateKeyProblem(keyPath) {
+                error(problem)
             } else {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }

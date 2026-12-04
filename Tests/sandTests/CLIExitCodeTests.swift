@@ -104,6 +104,52 @@ struct CLIExitCodeTests {
         #expect(loadFailure(empty)?.problems == ["\(empty): expected a mapping"])
     }
 
+    @Test func loadForCommandNamesTheKeyInTheRunnerTypesAndGithubSections() throws {
+        let types = try writeConfig("runnerTypes:\n  name: mac\n")
+        #expect(loadFailure(types)?.problems == ["\(types): runnerTypes: expected a list"])
+        let appId = try writeConfig("github:\n  - { appId: abc, organizations: [acme] }\n")
+        #expect(loadFailure(appId)?.problems == ["\(appId): github[0].appId: expected an integer"])
+        let registration = try writeConfig("github:\n  - { appId: 1, organizations: [acme], registration: pat }\n")
+        #expect(loadFailure(registration)?.problems == ["\(registration): github[0].registration: expected jit or token, found pat"])
+        let override = try writeConfig("github:\n  - { appId: 1, organizations: [acme], overrides: [{ runnerType: mac, warm: many }] }\n")
+        #expect(loadFailure(override)?.problems == ["\(override): github[0].overrides[0].warm: expected an integer"])
+        let runner = try writeConfig(runnerYAML().replacingOccurrences(of: "type: script", with: "type: github").replacingOccurrences(of: "run: \"true\"", with: "{ appId: 1, organization: acme, privateKeyPath: /k.pem, runnerName: r, registration: pat }"))
+        #expect(loadFailure(runner)?.problems == ["\(runner): runners[0].provisioner.config.registration: expected jit or token, found pat"])
+    }
+
+    @Test func validateForCommandPutsThePathBeforeRunnerTypesErrors() throws {
+        let path = try writeConfig("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+        github:
+          - { appId: 1, privateKeyPath: /nonexistent/k.pem, organizations: [acme], offers: [mac, ubuntu] }
+        """)
+        let failure = #expect(throws: CommandFailure.self) {
+            try ConfigValidator().validateForCommand(try Config.loadForCommand(path: path), path: path, logger: Logger(label: "test", minimumLevel: .critical))
+        }
+        #expect(failure?.exitCode == EX_CONFIG)
+        #expect(failure?.problems.isEmpty == false)
+        #expect(failure?.problems.allSatisfy { $0.hasPrefix("\(path): github ") } == true)
+        #expect(failure?.problems.contains("\(path): github github.com: Private key not found at /nonexistent/k.pem.") == true)
+    }
+
+    @Test func aGithubEntryKeyThatIsADirectoryOrUnreadableIsAConfigError() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let unreadable = directory.appendingPathComponent("key.pem").path
+        #expect(FileManager.default.createFile(atPath: unreadable, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
+        for (key, problem) in [(directory.path, "Private key at \(directory.path) is a directory."), (unreadable, "Private key at \(unreadable) cannot be read.")] {
+            let path = try writeConfig("""
+            runnerTypes:
+              - { name: mac, vm: { source: { type: local, name: golden } } }
+            github:
+              - { appId: 1, privateKeyPath: \(key), organizations: [acme] }
+            """)
+            let issues = ConfigValidator().validate(try Config.loadForCommand(path: path))
+            #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "github github.com: \(problem)")))
+        }
+    }
+
     @Test func loadForCommandReportsAFileItCannotRead() throws {
         let unreadable = try writeConfig(runnerYAML())
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable)
