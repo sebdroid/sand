@@ -5,7 +5,8 @@ enum RSAPrivateKeyPEM {
     private static let rsaEncryptionOID: [UInt8] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
 
     static func secKey(from pem: Data) throws -> SecKey {
-        let der = try pkcs1DER(fromPEM: pem)
+        var der = try pkcs1DER(fromPEM: pem)
+        defer { der.zeroize() }
         let attributes: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeRSA,
             kSecAttrKeyClass: kSecAttrKeyClassPrivate
@@ -40,50 +41,68 @@ enum RSAPrivateKeyPEM {
         guard !body.contains(where: { $0.contains(":") }) else {
             throw GitHubAuthError.invalidPrivateKey("PEM headers are not supported; the key may be encrypted")
         }
-        guard let der = Data(base64Encoded: body.joined()), !der.isEmpty else {
+        guard var der = Data(base64Encoded: body.joined()), !der.isEmpty else {
             throw GitHubAuthError.invalidPrivateKey("PEM body is not valid base64")
         }
-        return label == "PRIVATE KEY" ? try unwrapPKCS8([UInt8](der)) : der
+        guard label == "PRIVATE KEY" else {
+            return der
+        }
+        defer { der.zeroize() }
+        var bytes = [UInt8](der)
+        defer { bytes.zeroize() }
+        return try unwrapPKCS8(bytes)
     }
 
     private static func unwrapPKCS8(_ der: [UInt8]) throws -> Data {
         var outer = DERReader(der)
-        var privateKeyInfo = DERReader(try outer.read(tag: 0x30))
-        let version = try privateKeyInfo.read(tag: 0x02)
-        guard version == [0] || version == [1] else {
+        var privateKeyInfo = outer.reader(for: try outer.read(tag: 0x30))
+        let version = der[try privateKeyInfo.read(tag: 0x02)]
+        guard version.elementsEqual([0]) || version.elementsEqual([1]) else {
             throw GitHubAuthError.invalidPrivateKey("unsupported PKCS#8 version")
         }
-        var algorithm = DERReader(try privateKeyInfo.read(tag: 0x30))
-        guard try algorithm.read(tag: 0x06) == rsaEncryptionOID else {
+        var algorithm = privateKeyInfo.reader(for: try privateKeyInfo.read(tag: 0x30))
+        guard der[try algorithm.read(tag: 0x06)].elementsEqual(rsaEncryptionOID) else {
             throw GitHubAuthError.invalidPrivateKey("not an RSA key")
         }
-        return Data(try privateKeyInfo.read(tag: 0x04))
+        return Data(der[try privateKeyInfo.read(tag: 0x04)])
     }
 }
 
+// Returns ranges into the caller's bytes rather than copies, so the only copy of the key is the one the caller zeroes.
 private struct DERReader {
     private let bytes: [UInt8]
-    private var offset = 0
+    private var offset: Int
+    private let end: Int
 
     init(_ bytes: [UInt8]) {
-        self.bytes = bytes
+        self.init(bytes, range: bytes.indices)
     }
 
-    mutating func read(tag expected: UInt8) throws -> [UInt8] {
-        guard offset < bytes.count, bytes[offset] == expected else {
+    private init(_ bytes: [UInt8], range: Range<Int>) {
+        self.bytes = bytes
+        offset = range.lowerBound
+        end = range.upperBound
+    }
+
+    func reader(for range: Range<Int>) -> DERReader {
+        DERReader(bytes, range: range)
+    }
+
+    mutating func read(tag expected: UInt8) throws -> Range<Int> {
+        guard offset < end, bytes[offset] == expected else {
             throw malformed("unexpected tag")
         }
         offset += 1
         let length = try readLength()
-        guard length <= bytes.count - offset else {
+        guard length <= end - offset else {
             throw malformed("length exceeds data")
         }
         defer { offset += length }
-        return Array(bytes[offset..<(offset + length)])
+        return offset..<(offset + length)
     }
 
     private mutating func readLength() throws -> Int {
-        guard offset < bytes.count else {
+        guard offset < end else {
             throw malformed("truncated length")
         }
         let first = bytes[offset]
@@ -92,7 +111,7 @@ private struct DERReader {
             return Int(first)
         }
         let count = Int(first & 0x7F)
-        guard (1...4).contains(count), count <= bytes.count - offset else {
+        guard (1...4).contains(count), count <= end - offset else {
             throw malformed("unsupported length encoding")
         }
         var length = 0

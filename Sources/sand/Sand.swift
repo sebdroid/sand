@@ -66,6 +66,13 @@ struct Run: AsyncParsableCommand {
             logger.info("dry-run complete")
             return
         }
+        let appKeys: GitHubAppKeys
+        do {
+            appKeys = try await GitHubAppKeys.load(config.runners)
+        } catch {
+            logger.error(error.description)
+            throw error
+        }
 
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
@@ -85,7 +92,7 @@ struct Run: AsyncParsableCommand {
             let runnerControl = RunnerControl()
             cleanupTargets.append(shutdownCoordinator)
             runnerControls.append(runnerControl)
-            let github = try githubService(for: runnerConfig.provisioner)
+            let github = try githubService(for: runnerConfig.provisioner, keys: appKeys)
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
@@ -152,13 +159,13 @@ struct Run: AsyncParsableCommand {
         }
     }
 
-    private func githubService(for provisioner: Config.Provisioner?) throws -> GitHubService? {
-        guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
+    private func githubService(for provisioner: Config.Provisioner?, keys: GitHubAppKeys) throws -> GitHubService? {
+        guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github,
+              let key = keys.holder(for: githubConfig) else {
             return nil
         }
-        let auth = try GitHubAuth(appId: githubConfig.appId, privateKeyPath: githubConfig.privateKeyPath)
         return GitHubService(
-            auth: auth,
+            auth: GitHubAuth(appId: githubConfig.appId, key: key),
             session: URLSession.shared,
             organization: githubConfig.organization,
             repository: githubConfig.repository,

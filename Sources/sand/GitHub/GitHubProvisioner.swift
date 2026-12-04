@@ -27,6 +27,10 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         self.runnerGroup = runnerGroup
         self.serverUrl = serverUrl
     }
+
+    var privateKeySource: GitHubAppKeySource? {
+        .file(privateKeyPath)
+    }
 }
 
 struct GitHubProvisioner: Sendable {
