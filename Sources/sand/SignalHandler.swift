@@ -2,25 +2,75 @@ import Darwin
 import Foundation
 
 final class SignalHandler: @unchecked Sendable {
+    enum ReplaceOutcome: Equatable {
+        case shutdownUnderway
+        case failed(Int32)
+    }
+
     private let lock = NSLock()
     private let exitLock = NSLock()
     private var shutdownTask: Task<Void, Never>?
+    private var replacing = false
+    private var pendingSignal: Int32?
+    private let signals: [Int32]
+    private let shutdown: @Sendable () async -> Void
     private let logger: Logger
     private let timeout: TimeInterval
     private var sources: [DispatchSourceSignal] = []
 
     init(signals: [Int32], logger: Logger, timeout: TimeInterval, shutdown: @escaping @Sendable () async -> Void) {
+        self.signals = signals
+        self.shutdown = shutdown
         self.logger = logger
         self.timeout = timeout
         for signalValue in signals {
             signal(signalValue, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalValue, queue: DispatchQueue.global())
             source.setEventHandler { [weak self] in
-                self?.handle(signalValue, shutdown: shutdown)
+                self?.handle(signalValue)
             }
             source.resume()
             sources.append(source)
         }
+    }
+
+    // Replaces the process image unless a signal shutdown has begun, which then ends the process itself. Nothing runs
+    // by now, so the signals get their default action for the last instant, and a signal that came just before
+    // that ends the process as a shutdown would. Returns only when the image was not replaced.
+    func replaceProcess(_ replace: () -> Int32) -> ReplaceOutcome {
+        let proceed = lock.withLock { () -> Bool in
+            guard shutdownTask == nil else {
+                return false
+            }
+            replacing = true
+            return true
+        }
+        guard proceed else {
+            return .shutdownUnderway
+        }
+        exitLock.lock()
+        for signalValue in signals {
+            signal(signalValue, SIG_DFL)
+        }
+        if let pending = lock.withLock({ pendingSignal }) {
+            exit(128 + pending)
+        }
+        fflush(stdout)
+        fflush(stderr)
+        let error = replace()
+        for signalValue in signals {
+            signal(signalValue, SIG_IGN)
+        }
+        exitLock.unlock()
+        let pending = lock.withLock { () -> Int32? in
+            replacing = false
+            defer { pendingSignal = nil }
+            return pendingSignal
+        }
+        if let pending {
+            handle(pending)
+        }
+        return .failed(error)
     }
 
     // After a signal the shutdown task ends the process; returning here would let the command exit before cleanup finishes.
@@ -29,7 +79,18 @@ final class SignalHandler: @unchecked Sendable {
         await task?.value
     }
 
-    private func handle(_ signalValue: Int32, shutdown: @escaping @Sendable () async -> Void) {
+    private func handle(_ signalValue: Int32) {
+        let deferred = lock.withLock { () -> Bool in
+            guard replacing else {
+                return false
+            }
+            pendingSignal = pendingSignal ?? signalValue
+            return true
+        }
+        guard !deferred else {
+            return
+        }
+        let shutdown = shutdown
         let isFirst = lock.withLock {
             guard shutdownTask == nil else {
                 return false

@@ -50,10 +50,15 @@ struct Run: AsyncParsableCommand {
     var only: [String] = []
 
     mutating func run() async throws {
+        let carry = dryRun ? nil : ReloadCarry.take()
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
+        if let carry {
+            logger.info("started by a reload")
+            carry.remove()
+        }
         try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
         let snapshot = try ConfigFile.readForCommand(path: config)
         let config = try Config.loadForCommand(snapshot)
@@ -75,6 +80,7 @@ struct Run: AsyncParsableCommand {
             processRunner: processRunner,
             guestDetector: guestDetector,
             stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
+            carriedRuns: carry?.runs ?? [:],
             logger: logger
         )
         let work = Task { try await setup.run() }

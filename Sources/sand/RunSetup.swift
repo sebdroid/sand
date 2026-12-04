@@ -315,6 +315,11 @@ struct RunSetup: Sendable {
         )
     }
 
+    // After the runners are stopped, so the state file was flushed under the lock.
+    func close() {
+        store?.releaseLock()
+    }
+
     // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
     // the scheduler never ends on its own, so the first failed entry ends the group as a signal would, and the
     // scheduler stops its runners through the stop rule.
