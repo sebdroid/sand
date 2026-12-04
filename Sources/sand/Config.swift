@@ -62,6 +62,71 @@ struct Config: Decodable, Sendable {
         }
     }
 
+    // A vm map whose keys may all be left out. Each key is replaced as a whole when overlaid,
+    // so the merge is one level deep.
+    struct PartialVM: Decodable, Sendable {
+        let source: VMSource?
+        let hardware: Hardware?
+        let mounts: [DirectoryMount]?
+        let cache: Cache?
+        let run: RunOptions?
+        let diskSizeGb: Int?
+        let ssh: SSH?
+        let guest: String?
+
+        init(
+            source: VMSource? = nil,
+            hardware: Hardware? = nil,
+            mounts: [DirectoryMount]? = nil,
+            cache: Cache? = nil,
+            run: RunOptions? = nil,
+            diskSizeGb: Int? = nil,
+            ssh: SSH? = nil,
+            guest: String? = nil
+        ) {
+            self.source = source
+            self.hardware = hardware
+            self.mounts = mounts
+            self.cache = cache
+            self.run = run
+            self.diskSizeGb = diskSizeGb
+            self.ssh = ssh
+            self.guest = guest
+        }
+
+        func overlaid(on base: PartialVM?) -> PartialVM {
+            guard let base else {
+                return self
+            }
+            return PartialVM(
+                source: source ?? base.source,
+                hardware: hardware ?? base.hardware,
+                mounts: mounts ?? base.mounts,
+                cache: cache ?? base.cache,
+                run: run ?? base.run,
+                diskSizeGb: diskSizeGb ?? base.diskSizeGb,
+                ssh: ssh ?? base.ssh,
+                guest: guest ?? base.guest
+            )
+        }
+
+        var resolved: VM? {
+            guard let source else {
+                return nil
+            }
+            return VM(
+                source: source,
+                hardware: hardware,
+                mounts: mounts ?? [],
+                cache: cache,
+                run: run ?? .default,
+                diskSizeGb: diskSizeGb,
+                ssh: ssh ?? .standard,
+                guest: guest
+            )
+        }
+    }
+
     struct VMSource: Decodable, Sendable {
         enum SourceType: String, Decodable, Sendable {
             case oci
@@ -392,9 +457,20 @@ struct Config: Decodable, Sendable {
     }
 
     let runners: [RunnerConfig]
+    let keyIssues: [ConfigValidationIssue]
 
-    init(runners: [RunnerConfig]) {
+    init(runners: [RunnerConfig], keyIssues: [ConfigValidationIssue] = []) {
         self.runners = runners
+        self.keyIssues = keyIssues
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(runners: try container.decode([RunnerConfig].self, forKey: .runners))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runners
     }
 
     static func load(path: String) throws -> Config {
@@ -402,10 +478,17 @@ struct Config: Decodable, Sendable {
         let contents = try String(contentsOfFile: expandedPath, encoding: .utf8)
         let decoder = YAMLDecoder()
         let decoded = try decoder.decode(Config.self, from: contents)
-        return decoded.expanded()
+        return decoded.expanded(keyIssues: ConfigKeys.issues(yaml: contents))
     }
 
-    private func expanded() -> Config {
+    static func githubHostName(serverUrl: String?) -> String? {
+        guard let host = try? GitHubHost(serverUrl: serverUrl) else {
+            return nil
+        }
+        return URLComponents(string: host.webURL)?.host
+    }
+
+    private func expanded(keyIssues: [ConfigValidationIssue]) -> Config {
         let expandedRunners = runners.map { runner in
             RunnerConfig(
                 name: runner.name,
@@ -417,7 +500,7 @@ struct Config: Decodable, Sendable {
                 healthCheck: runner.healthCheck
             )
         }
-        return Config(runners: expandedRunners)
+        return Config(runners: expandedRunners, keyIssues: keyIssues)
     }
 
     private func expandVM(_ vm: VM) -> VM {
