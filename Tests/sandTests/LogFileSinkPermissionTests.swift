@@ -35,7 +35,7 @@ struct LogFileSinkPermissionTests {
         for descriptor in 0..<getdtablesize() {
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
             guard fcntl(descriptor, F_GETPATH, &buffer) == 0,
-                  URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path == resolved else {
+                  URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)).resolvingSymlinksInPath().path == resolved else {
                 continue
             }
             flags.append(fcntl(descriptor, F_GETFD))

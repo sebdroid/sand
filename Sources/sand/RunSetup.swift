@@ -120,6 +120,7 @@ struct RunSetup: Sendable {
     let scheduler: OnDemandScheduler?
     let servesOnDemand: Bool
     var store: OnDemandStateStore? = nil
+    var drain = Drain(handles: [])
 
     var holdsStateLock: Bool {
         store != nil
@@ -168,6 +169,7 @@ struct RunSetup: Sendable {
         guestDetector: GuestOSDetector,
         stateDirectory: URL,
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
+        carriedRuns: [String: Int] = [:],
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -255,6 +257,7 @@ struct RunSetup: Sendable {
         var runners: [Runner] = []
         var coordinators: [VMShutdownCoordinator] = []
         var controls: [RunnerControl] = []
+        var handles: [WarmDrainHandle] = []
         for (index, warm) in plan.warm.enumerated() {
             let runnerConfig = warm.config
             let runnerIndex = index + 1
@@ -269,6 +272,17 @@ struct RunSetup: Sendable {
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
+            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, cachePolicy: .reloadIgnoringLocalCacheData).map(WarmRegistrations.init)
+            let carried = carriedRuns[logLabel] ?? 0
+            let handle = WarmDrainHandle(
+                label: logLabel,
+                control: control,
+                registrations: registrations,
+                registrationScope: registrations?.scope,
+                completedRuns: carried,
+                logger: makeLogger("host.\(logLabel)")
+            )
+            handles.append(handle)
             runners.append(Runner(
                 tart: tart,
                 github: github,
@@ -285,10 +299,20 @@ struct RunSetup: Sendable {
                 imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
                 macOSSlots: slots,
                 guestDetector: guestDetector,
-                observer: scheduler
+                observer: scheduler,
+                drain: handle,
+                carriedRuns: carried
             ))
         }
-        return RunSetup(runners: runners, controls: controls, coordinators: coordinators, scheduler: scheduler, servesOnDemand: plan.servesOnDemand, store: records?.store)
+        return RunSetup(
+            runners: runners,
+            controls: controls,
+            coordinators: coordinators,
+            scheduler: scheduler,
+            servesOnDemand: plan.servesOnDemand,
+            store: records?.store,
+            drain: Drain(handles: handles)
+        )
     }
 
     // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
@@ -317,7 +341,11 @@ struct RunSetup: Sendable {
         }
     }
 
-    private static func githubService(for provisioner: Config.Provisioner?, credentials: GitHubCredentialCache) throws -> GitHubService? {
+    private static func githubService(
+        for provisioner: Config.Provisioner?,
+        credentials: GitHubCredentialCache,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+    ) throws -> GitHubService? {
         guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
             return nil
         }
@@ -328,7 +356,8 @@ struct RunSetup: Sendable {
             organization: githubConfig.organization,
             repository: githubConfig.repository,
             host: try GitHubHost(serverUrl: githubConfig.serverUrl),
-            credentials: credentials
+            credentials: credentials,
+            cachePolicy: cachePolicy
         )
     }
 }
