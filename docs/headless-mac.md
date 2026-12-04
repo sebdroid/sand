@@ -6,6 +6,20 @@ Run everything in this guide as an admin user. sand itself runs as the run user,
 
 ```
 SAND_USER=runner
+```
+
+If that user does not exist yet, create it as a standard (non-admin) user. `sysadminctl` asks for its password, and `createhomedir` makes its home folder if it is missing:
+
+```
+sudo sysadminctl -addUser "$SAND_USER" -password -
+sudo createhomedir -c -u "$SAND_USER"
+```
+
+The wrapper in step 5 creates the user's login keychain with an empty password, so you never need to log in as this user. If the user logs in before the daemon has run once, macOS creates the keychain with the user's password instead, and the wrapper cannot unlock it.
+
+Look up the run user's home folder:
+
+```
 SAND_HOME=$(dscl . -read /Users/$SAND_USER NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
