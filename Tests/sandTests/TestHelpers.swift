@@ -77,12 +77,13 @@ func jwtVerifies(_ token: String, with publicKey: SecKey) throws -> Bool {
     )
 }
 
-func githubRunner(name: String, privateKeyPath: String) -> Config.RunnerConfig {
+func githubRunner(name: String, privateKeyPath: String? = nil, privateKeyCommand: [String]? = nil) -> Config.RunnerConfig {
     let github = GitHubProvisionerConfig(
         appId: 1,
         organization: "acme",
         repository: nil,
         privateKeyPath: privateKeyPath,
+        privateKeyCommand: privateKeyCommand,
         runnerName: name,
         extraLabels: nil
     )

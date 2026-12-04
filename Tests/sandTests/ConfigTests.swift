@@ -79,7 +79,7 @@ struct ConfigTests {
         #expect(config.runners.first?.provisioner.github?.organization == "acme")
         #expect(config.runners.first?.provisioner.github?.repository == "repo")
         #expect(config.runners.first?.provisioner.github?.extraLabels ?? [] == ["fast", "arm64"])
-        #expect(config.runners.first?.provisioner.github?.privateKeyPath.hasPrefix(home) ?? false)
+        #expect(config.runners.first?.provisioner.github?.privateKeyPath?.hasPrefix(home) ?? false)
         #expect(config.runners.first?.preRun?.contains("pre-run") ?? false)
         #expect(config.runners.first?.postRun?.contains("post-run") ?? false)
         #expect(config.runners.first?.healthCheck?.command == "pgrep -f run.sh")

@@ -37,9 +37,10 @@ struct Run: AsyncParsableCommand {
         if !missing.isEmpty {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
         }
-        let config = try Config.load(path: config)
+        let configPath = Config.expandPath(config)
+        let config = try Config.load(path: configPath)
         let validator = ConfigValidator()
-        let issues = validator.validate(config)
+        let issues = validator.validate(config) + ConfigFileSafety.issues(for: config, at: configPath)
         let errors = issues.filter { $0.severity == .error }
         if !errors.isEmpty {
             let message = errors.map(\.message).joined(separator: " ")
@@ -65,6 +66,11 @@ struct Run: AsyncParsableCommand {
             }
             logger.info("dry-run complete")
             return
+        }
+        if let runner = config.runners.first(where: { $0.provisioner.github?.privateKeyCommand != nil }) {
+            let message = "runner \(runner.name): \(GitHubAppKeys.settingPrefix).privateKeyCommand is not supported by this build yet; use privateKeyPath"
+            logger.error(message)
+            throw ValidationError(message)
         }
         let appKeys: GitHubAppKeys
         do {
