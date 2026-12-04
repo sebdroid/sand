@@ -57,4 +57,4 @@ fi
 if [[ $SOFTNET == 1 ]]; then
   args+=(--softnet)
 fi
-exec "$dir/sand-host-bootstrap.sh" $args
+exec "$dir/sand-host-bootstrap.sh" "${args[@]}"

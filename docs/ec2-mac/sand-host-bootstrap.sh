@@ -75,6 +75,8 @@ export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 work=
 aws_cli=
+store_prefix=
+store_kind=
 trap '[[ -z $work ]] || rm -rf "$work"' EXIT
 
 note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
@@ -308,6 +310,21 @@ fetch_secret() {
   esac
 }
 
+select_store() {
+  local option pattern
+  if [[ -n $ssm_prefix ]]; then
+    option=--ssm-prefix store_prefix=$ssm_prefix store_kind=parameter pattern='^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
+  elif [[ -n $secrets_prefix ]]; then
+    option=--secrets-prefix store_prefix=$secrets_prefix store_kind=secret pattern='^[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]*[A-Za-z0-9_+=.@-]$'
+  else
+    return 0
+  fi
+  [[ -n $region ]] || die "--region is required with $option"
+  require_match --region "$region" '^[a-z0-9-]+$'
+  require_match "$option" "$store_prefix" "$pattern"
+  [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
+}
+
 fill_runner_prefix() {
   local file=$1
   grep -q '@RUNNER_PREFIX@' "$file" || return 0
@@ -323,22 +340,12 @@ place_file() {
 phase_configure() {
   local config_dir=$run_home/.config/sand
   local config=$run_home/sand.yml
-  local option= prefix= pattern= kind=
-  if [[ -n $ssm_prefix ]]; then
-    option=--ssm-prefix prefix=$ssm_prefix pattern='^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$' kind=parameter
-  elif [[ -n $secrets_prefix ]]; then
-    option=--secrets-prefix prefix=$secrets_prefix pattern='^[A-Za-z0-9/_+=.@-]*[A-Za-z0-9_+=.@-]$' kind=secret
-  fi
   as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
-  if [[ -n $prefix ]]; then
-    [[ -n $region ]] || die "--region is required with $option"
-    require_match --region "$region" '^[a-z0-9-]+$'
-    require_match "$option" "$prefix" "$pattern"
+  if [[ -n $store_prefix ]]; then
     find_aws_cli
-    [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
-    note "reading ${kind}s under $prefix"
-    fetch_$kind "$prefix/github-app-private-key" "$work/github-app.pem"
-    fetch_$kind "$prefix/sand.yml" "$work/sand.yml"
+    note "reading ${store_kind}s under $store_prefix"
+    fetch_$store_kind "$store_prefix/github-app-private-key" "$work/github-app.pem"
+    fetch_$store_kind "$store_prefix/sand.yml" "$work/sand.yml"
     fill_runner_prefix "$work/sand.yml"
     place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
     place_file "$work/sand.yml" "$config" 600
@@ -422,11 +429,12 @@ phase_verify() {
   note "verify done"
 }
 
+[[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
 case $phase in
-  install|configure|start|verify|all) ;;
+  install|start|verify) ;;
+  configure|all) select_store ;;
   *) usage >&2; die "unknown phase $phase" ;;
 esac
-[[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
 
 prepare
 case $phase in

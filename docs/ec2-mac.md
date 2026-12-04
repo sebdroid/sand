@@ -118,7 +118,7 @@ For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`
 | `FILES_SHA256` | `shasum -a 256 docs/ec2-mac/SHA256SUMS` at that commit |
 | `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
 | `REGION` | the region of the parameters or secrets |
-| `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use; leave the other one empty |
+| `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use, for example `/sand/prod` for Parameter Store or `sand/prod` for Secrets Manager; leave the other one empty |
 | `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
 | `SOFTNET` | `1` to install Softnet |
 | `BLOCK_IMDS` | `1` (the default) to pass `--block-imds` |
