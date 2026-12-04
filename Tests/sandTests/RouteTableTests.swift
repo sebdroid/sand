@@ -177,4 +177,66 @@ struct RouteTableTests {
         #expect(ConfigValidator().validateMacOSGuests(config, detector: detector).count == 1)
         #expect(ConfigValidator().validateMacOSGuests(config, detector: detector, only: ["a", "b"]).isEmpty)
     }
+
+    @Test func aWarmTypeRouteRunsAsTypeWarmOneWithTheRoutesExactLabels() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        let routes = config.routes()
+
+        let warm = config.warmRouteRunners()
+
+        #expect(warm.map(\.vmName) == ["macos-26-warm1"])
+        let runner = try #require(warm.first)
+        #expect(runner.route == routes[runner.routeIndex])
+        #expect(runner.route.label == "github dotcom: overrides[0] (macos-26)")
+        let github = try #require(runner.config.provisioner.github)
+        #expect(runner.config.provisioner.type == .github)
+        #expect(GitHubProvisioner.labels(platform: RunnerRoute.platform(runner.route.guest), extraLabels: github.extraLabels) == runner.route.labels)
+        #expect(runner.route.labels == ["self-hosted", "macOS", "ARM64", "sand", "macos-26", "office", "xcode-26", "dotcom", "release"])
+        #expect(github.appId == 111111)
+        #expect(github.organization == "my-org" && github.repository == nil)
+        #expect(github.runnerGroup == "macos-26")
+        #expect(github.runnerName == "macos-26")
+        #expect(github.registration == .jit)
+        #expect(github.privateKeyPath.hasSuffix("/.config/sand/dotcom.pem"))
+        #expect(runner.config.vm.source.image == "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
+        #expect(runner.config.vm.hardware?.cpuCores == 6)
+        #expect(runner.config.preRun == "echo \"macos-26 only\"")
+        #expect(runner.config.postRun == "echo \"macos-26 done\"")
+        #expect(runner.config.healthCheck?.delay == 360)
+        #expect(runner.config.stopAfter == nil)
+    }
+
+    @Test func warmTypeVMsAreNumberedPerTypeOverTheWholeFile() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other }, guest: linux } }
+        github:
+          - name: one
+            appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios]
+            repositories: [someone/tool]
+            overrides:
+              - { runnerType: mac, organizations: [], repositories: [someone/tool], warm: 2 }
+              - { runnerType: box, organizations: [ios], warm: 1, maxRunners: 3 }
+          - name: two
+            serverUrl: https://example.ghe.com
+            appId: 2
+            privateKeyPath: /k2.pem
+            organizations: [platform]
+            overrides: [{ runnerType: mac, warm: 1 }]
+        """).path)
+
+        let warm = config.warmRouteRunners()
+
+        #expect(warm.map(\.vmName) == ["mac-warm1", "mac-warm2", "box-warm1", "mac-warm3"])
+        let repository = try #require(warm.first?.config.provisioner.github)
+        #expect(repository.organization == "someone" && repository.repository == "tool")
+        #expect(repository.runnerGroup == nil)
+        let other = try #require(warm.last?.config.provisioner.github)
+        #expect(other.appId == 2 && other.serverUrl == "https://example.ghe.com" && other.organization == "platform")
+        #expect(config.warmRouteRunners().map(\.vmName) == warm.map(\.vmName))
+    }
 }
+

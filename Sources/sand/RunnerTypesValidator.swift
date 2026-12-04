@@ -18,7 +18,7 @@ extension ConfigValidator {
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
         issues.append(contentsOf: validateCaps(config, routes: routes))
-        issues.append(contentsOf: validateOnDemandNames(config, types: types, routes: routes))
+        issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
         return issues
     }
 
@@ -315,10 +315,18 @@ extension ConfigValidator {
         return issues
     }
 
-    // On-demand VMs are named <name>-od<n>, so no other VM sand creates or clones from may look like one.
-    private func validateOnDemandNames(_ config: Config, types: [Config.ResolvedRunnerType], routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+    // On-demand VMs are named <name>-od<n> and the warm VMs of a type's routes <type>-warm<n>, so no other VM
+    // sand creates or clones from may look like one.
+    private func validateGeneratedNames(_ config: Config, types: [Config.ResolvedRunnerType], routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         let onDemand = Self.unique(routes.filter(\.isOnDemand).map(\.name))
-        guard !onDemand.isEmpty else {
+        let warm = Self.unique(routes.filter { route in
+            guard case .runnerType = route.source else {
+                return false
+            }
+            return route.warm > 0
+        }.map(\.name))
+        let stems = onDemand.map { (prefix: $0, marker: "od", kind: "on-demand") } + warm.map { (prefix: $0, marker: "warm", kind: "warm") }
+        guard !stems.isEmpty else {
             return []
         }
         var names: [(name: String, owner: String)] = config.runnerTypes.map { ($0.name, "runnerType \($0.name)") }
@@ -329,8 +337,8 @@ extension ConfigValidator {
             }
         }
         var issues: [ConfigValidationIssue] = []
-        for prefix in onDemand {
-            let stem = "\(prefix.lowercased())-od"
+        for (prefix, marker, kind) in stems {
+            let stem = "\(prefix.lowercased())-\(marker)"
             for (name, owner) in names {
                 let lowered = name.lowercased()
                 guard lowered.hasPrefix(stem) else {
@@ -340,7 +348,7 @@ extension ConfigValidator {
                 if !suffix.isEmpty, suffix.allSatisfy(\.isASCII), suffix.allSatisfy(\.isNumber) {
                     issues.append(.init(
                         severity: .error,
-                        message: "\(owner) is named '\(name)', which could clash with the on-demand VMs of \(prefix) (\(prefix)-od<n>); rename one of them."
+                        message: "\(owner) is named '\(name)', which could clash with the \(kind) VMs of \(prefix) (\(prefix)-\(marker)<n>); rename one of them."
                     ))
                 }
             }

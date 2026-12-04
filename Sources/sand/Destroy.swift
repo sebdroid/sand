@@ -75,9 +75,9 @@ struct Destroy: AsyncParsableCommand {
         var firstError: Error?
         if validationErrors.isEmpty {
             let destroyer = VMDestroyer(tart: tart, logger: logger)
-            for runner in config.runners {
+            for name in config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) {
                 do {
-                    try await destroyer.destroy(name: runner.name)
+                    try await destroyer.destroy(name: name)
                 } catch {
                     if firstError == nil {
                         firstError = error

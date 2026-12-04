@@ -230,6 +230,29 @@ struct RunnerTypesValidatorTests {
         #expect(!(try messages(warm)).contains { $0.contains("could clash") })
     }
 
+    @Test func namesThatLookLikeWarmVMsOfATypeAreRefused() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: MAC-WARM2 } } }
+          - { name: mac-warm1, vm: { source: { type: local, name: other } } }
+          - { name: mac-warmer, vm: { source: { type: local, name: third } } }
+        github:
+          - { appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+        runners:
+          - name: mac-warm3
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+        """
+        let found = try messages(yaml)
+        #expect(found.contains("runnerType mac-warm1 is named 'mac-warm1', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
+        #expect(found.contains("the local vm.source.name of mac is named 'MAC-WARM2', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
+        #expect(found.contains("runner mac-warm3 is named 'mac-warm3', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
+        #expect(!found.contains { $0.contains("'mac-warmer'") || $0.contains("on-demand VMs") })
+
+        let onDemand = yaml.replacingOccurrences(of: ", overrides: [{ runnerType: mac, warm: 1 }]", with: "")
+        #expect(!(try messages(onDemand)).contains { $0.contains("warm VMs") })
+    }
+
     @Test func todaysChecksRunOnTheResolvedTypes() throws {
         let found = try messages("""
         pollInterval: soon

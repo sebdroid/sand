@@ -113,3 +113,65 @@ extension Config {
         return routes
     }
 }
+
+// A warm VM of a runner-type route, run by the loop a runners entry uses. Its VM is <type>-warm<n>, numbered
+// from 1 per type over the whole file, so --only never renumbers it.
+struct WarmRouteRunner: Sendable {
+    let routeIndex: Int
+    let route: RunnerRoute
+    let config: Config.RunnerConfig
+
+    var vmName: String {
+        config.name
+    }
+}
+
+extension Config {
+    func warmRouteRunners(guest: (VM) -> GuestOS? = { $0.guestOverride }) -> [WarmRouteRunner] {
+        let types = resolvedRunnerTypes
+        var numbers: [Int: Int] = [:]
+        var runners: [WarmRouteRunner] = []
+        for (index, route) in routes(guest: guest).enumerated() {
+            guard case let .runnerType(typeIndex, serverIndex, _) = route.source, route.warm > 0 else {
+                continue
+            }
+            let first = numbers[typeIndex, default: 0] + 1
+            numbers[typeIndex] = first + route.warm - 1
+            let type = types[typeIndex]
+            let server = github[serverIndex]
+            guard let vm = type.vm, let target = route.organizations.first ?? route.repositories.first else {
+                continue
+            }
+            let repository = route.organizations.isEmpty ? target.split(separator: "/", maxSplits: 1).last.map(String.init) : nil
+            // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first, so the rest
+            // rebuilds the route's labels exactly.
+            let github = GitHubProvisionerConfig(
+                appId: server.appId ?? 0,
+                organization: repository == nil ? target : JobRouting.owner(of: target),
+                repository: repository,
+                privateKeyPath: server.privateKeyPath ?? "",
+                runnerName: type.name,
+                extraLabels: Array(route.labels.dropFirst(4)),
+                runnerGroup: route.runnerGroup,
+                serverUrl: server.serverUrl,
+                registration: server.registration
+            )
+            for number in first..<(first + route.warm) {
+                runners.append(WarmRouteRunner(
+                    routeIndex: index,
+                    route: route,
+                    config: RunnerConfig(
+                        name: "\(type.name)-warm\(number)",
+                        vm: vm,
+                        provisioner: Provisioner(type: .github, script: nil, github: github),
+                        preRun: type.preRun,
+                        postRun: type.postRun,
+                        stopAfter: nil,
+                        healthCheck: type.healthCheck
+                    )
+                ))
+            }
+        }
+        return runners
+    }
+}

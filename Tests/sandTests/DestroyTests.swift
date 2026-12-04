@@ -147,4 +147,21 @@ struct DestroyTests {
         #expect(s.log.count("tart stop \(Self.od1)") == 0)
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.first?.phase == "kept")
     }
+
+    @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {
+        let s = try await Setup()
+        for name in ["mac-warm1", "mac-warm2", "mac-warm3", "mac-od1"] {
+            try await s.runVM(name)
+        }
+
+        try await s.destroy("""
+            runnerTypes:
+              - { name: mac, vm: { source: { type: local, name: golden } } }
+            github:
+              - { appId: 1, privateKeyPath: /dev/null, organizations: [ios], overrides: [{ runnerType: mac, warm: 2 }] }
+            """)
+
+        #expect(!s.host.isListed("mac-warm1") && !s.host.isListed("mac-warm2"))
+        #expect(s.host.isRunning("mac-warm3") && s.host.isRunning("mac-od1"))
+    }
 }
