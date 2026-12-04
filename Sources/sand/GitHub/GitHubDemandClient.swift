@@ -147,6 +147,7 @@ actor GitHubDemandClient {
     private var lastSuccessfulPoll: ContinuousClock.Instant?
     private var runningPoll: Task<DemandSnapshot, Never>?
     private var rechecked: [Int: RecheckMark] = [:]
+    private var lookupStart = 0
     private var answers = 0
     private var gateBusy = false
     private var urgentWaiters: [CheckedContinuation<Void, Never>] = []
@@ -154,6 +155,10 @@ actor GitHubDemandClient {
 
     var waitingRequests: Int {
         urgentWaiters.count + waiters.count
+    }
+
+    var rememberedRunIDs: Set<Int> {
+        Set(memories.values.flatMap { $0.repositoryMemories.values.flatMap(\.runs.keys) })
     }
 
     init(
@@ -284,10 +289,25 @@ actor GitHubDemandClient {
 
     private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
         let started = clock.instant()
+        let targets = self.targets
+        var resolved: [Int: Result<Int, DemandFailure>] = [:]
+        var silent = false
+        // A host that has stopped answering costs one timeout per poll, not one per target, and the next
+        // poll starts after the target that got no answer so every target is reached in turn.
+        for index in Array(lookupStart..<targets.count) + Array(0..<min(lookupStart, targets.count)) {
+            let result = await resolve(targets[index], sendLookup: !silent)
+            if case .failure(let failure) = result, failure.noAnswer, !silent {
+                silent = true
+                lookupStart = (index + 1) % targets.count
+            }
+            resolved[index] = result
+        }
         var statuses: [InstallationStatus] = []
         var installations: [Int: [Target]] = [:]
-        for target in targets {
-            switch await resolve(target) {
+        for (index, target) in targets.enumerated() {
+            switch resolved[index] {
+            case nil:
+                continue
             case .success(let id):
                 installations[id, default: []].append(target)
             case .failure(let failure):
@@ -342,11 +362,16 @@ actor GitHubDemandClient {
         }
     }
 
-    private func resolve(_ target: Target) async -> Result<Int, DemandFailure> {
+    // A target whose installation is cached resolves without a request even when sendLookup is false.
+    private func resolve(_ target: Target, sendLookup: Bool) async -> Result<Int, DemandFailure> {
         let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, appId: appId, organization: target.owner, repository: target.repository)
+        let server = server
         do {
             let id = try await credentials.installationID(for: scope) { [self] in
-                try await lookUp(target)
+                guard sendLookup else {
+                    throw DemandFailure(.failed("not tried: \(server) did not answer"))
+                }
+                return try await lookUp(target)
             }
             return .success(id)
         } catch {
@@ -375,7 +400,11 @@ actor GitHubDemandClient {
         case .notFound:
             throw DemandFailure(.notInstalled("the App is not installed on \(target) (404 \(exchange.message))"))
         default:
-            throw DemandFailure(exchange.failureState(doing: "the installation lookup for \(target)"))
+            var failure = DemandFailure(exchange.failureState(doing: "the installation lookup for \(target)"))
+            if case .noResponse = exchange {
+                failure.noAnswer = true
+            }
+            throw failure
         }
     }
 
@@ -414,6 +443,7 @@ actor GitHubDemandClient {
     private func pollInstallation(_ id: Int, targets: [Target], pollsLeft: Int?, progress: inout PollProgress) async -> InstallationStatus {
         let started = clock.instant()
         memories[id]?.unread = [:]
+        memories[id]?.visibilityFailures = [:]
         if let deadlines = memories[id]?.notBefore {
             memories[id]?.notBefore = deadlines.filter { $0.value > started }
         }
@@ -751,10 +781,13 @@ actor GitHubDemandClient {
         let what = "the runner groups visible to \(name)"
         switch read.stop {
         case .held(let hold):
+            memories[id]?.visibilityFailures[name] = read.stop?.message
             return .stopped(.held(hold))
         case .failed(401, let message):
+            memories[id]?.visibilityFailures[name] = "401 \(message)"
             return .stopped(.failed("\(what) answered 401 \(message)"))
         case .failed(nil, let message):
+            memories[id]?.visibilityFailures[name] = "no answer: \(message)"
             return .stopped(.failed("\(what) got no answer: \(message)"))
         case .skipped:
             return nil
@@ -765,8 +798,10 @@ actor GitHubDemandClient {
             return nil
         }
         guard read.complete else {
+            let failure = read.stop?.message ?? "the list did not reach its last page"
             memories[id]?.visibility[name] = nil
-            noteUnread(id, name, "\(what): \(read.stop?.message ?? "the list did not reach its last page")")
+            memories[id]?.visibilityFailures[name] = failure
+            noteUnread(id, name, "\(what): \(failure)")
             return nil
         }
         memories[id]?.visibility[name] = VisibilityAnswer(groups: Set(read.pages.flatMap(\.runnerGroups).map(\.id)), at: now)
@@ -911,11 +946,13 @@ actor GitHubDemandClient {
     private func demandContext(installations: [Int]) -> DemandContext {
         var repositories: [String: RepositoryInfo] = [:]
         var groups: [String: OrganizationGroups] = [:]
+        var visibilityFailures: [String: String] = [:]
         for id in installations {
             guard let memory = memories[id] else {
                 continue
             }
             repositories.merge(memory.repositories ?? [:]) { first, _ in first }
+            visibilityFailures.merge(memory.visibilityFailures) { first, _ in first }
             for (organization, found) in memory.groups {
                 var visible: [Int: Set<Int>] = [:]
                 for (name, answer) in memory.visibility where JobRouting.owner(of: name) == organization {
@@ -931,7 +968,7 @@ actor GitHubDemandClient {
                 )
             }
         }
-        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups)
+        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups, visibilityFailures: visibilityFailures)
     }
 
     private func readPages<Page: Decodable>(
@@ -1170,6 +1207,7 @@ private enum Target: Hashable, CustomStringConvertible {
 private struct DemandFailure: Error {
     let state: InstallationStatus.State
     var dropsInstallation = false
+    var noAnswer = false
 
     init(_ state: InstallationStatus.State, dropsInstallation: Bool = false) {
         self.state = state
@@ -1424,6 +1462,7 @@ private struct InstallationMemory {
     var cursor: Cursor?
     var repositoryMemories: [String: RepositoryMemory] = [:]
     var visibility: [String: VisibilityAnswer] = [:]
+    var visibilityFailures: [String: String] = [:]
     var pages: [String: PageMemory] = [:]
     var notBefore: [String: ContinuousClock.Instant] = [:]
 }

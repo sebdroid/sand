@@ -125,11 +125,16 @@ final class YieldingSession: URLSessionProtocol, Sendable {
 
 struct GitHubDemandClientTests {
     private func healthyOrganization(runnerGroup: String? = nil) throws -> DemandFixture {
+        let fixture = try organizationWithoutRuns(runnerGroup: runnerGroup)
+        fixture.answerNoRuns("ios/app")
+        return fixture
+    }
+
+    private func organizationWithoutRuns(runnerGroup: String? = nil) throws -> DemandFixture {
         let fixture = try DemandFixture(demandConfig(runnerGroup: runnerGroup))
         fixture.answerInstallation(1234, for: "ios")
         fixture.answerToken(1234)
         fixture.answerRepositories([(10, "ios/app")])
-        fixture.answerNoRuns("ios/app")
         return fixture
     }
 
@@ -464,6 +469,87 @@ struct GitHubDemandClientTests {
             return
         }
         #expect(message.contains("404"))
+    }
+
+    @Test func aSilentServerCostsOneLookupPerPollAndTheNextPollStartsAtTheNextTarget() async throws {
+        let fixture = try DemandFixture(demandConfig(organizations: ["ios", "mac"], repositories: ["tools/cli"]))
+        let client = try fixture.client()
+
+        let first = await client.poll().installations
+        #expect(fixture.sent == ["GET /orgs/ios/installation"])
+        #expect(first.map(\.targets) == [["organization ios"], ["organization mac"], ["repository tools/cli"]])
+        guard case .failed(let message) = first[0].state else {
+            Issue.record("expected a failure, got \(first[0].state)")
+            return
+        }
+        #expect(message.contains("the installation lookup for organization ios got no answer"))
+        #expect(first[1].state == .failed("not tried: work did not answer"))
+        #expect(first[2].state == .failed("not tried: work did not answer"))
+
+        _ = await client.poll()
+        _ = await client.poll()
+        _ = await client.poll()
+        #expect(fixture.sent == [
+            "GET /orgs/ios/installation",
+            "GET /orgs/mac/installation",
+            "GET /repos/tools/cli/installation",
+            "GET /orgs/ios/installation",
+        ])
+    }
+
+    @Test func aLookupThatAnswersWithAnErrorDoesNotStopTheOthers() async throws {
+        let fixture = try DemandFixture(demandConfig(organizations: ["ios", "mac"], repositories: ["tools/cli"]))
+        fixture.session.answer("GET", "/orgs/ios/installation", status: 502, body: "bad gateway")
+        let client = try fixture.client()
+
+        let statuses = await client.poll().installations
+        #expect(fixture.sent == ["GET /orgs/ios/installation", "GET /orgs/mac/installation"])
+        #expect(statuses[2].state == .failed("not tried: work did not answer"))
+
+        _ = await client.poll()
+        #expect(fixture.sent.suffix(1) == ["GET /repos/tools/cli/installation"])
+    }
+
+    @Test func aFailedVisibilityReadGivesTheJobItsErrorForThatPoll() async throws {
+        let inherited = #"{"id":5,"name":"enterprise-macs","visibility":"all","default":false,"inherited":true,"allows_public_repositories":true}"#
+        let fixture = try organizationWithoutRuns(runnerGroup: "enterprise-macs")
+        fixture.answerGroups("ios", defaultGroupJSON + "," + inherited)
+        let visible = "/orgs/ios/actions/runner-groups?visible_to_repository=app&per_page=100"
+        fixture.session.answer("GET", visible, status: 403, body: #"{"message":"Resource not accessible by integration"}"#)
+        fixture.session.answer("GET", visible, status: 200, body: #"{"total_count":1,"runner_groups":[\#(inherited)]}"#)
+        fixture.answerRuns("ios/app", "queued", [runJSON(7)])
+        fixture.answerRuns("ios/app", "in_progress")
+        fixture.answerJobs("ios/app", run: 7, [jobJSON(456, run: 7)])
+        let client = try fixture.client()
+
+        let first = await client.poll()
+        #expect(first.jobs.first?.match == .unmatched(.groupUnknown(
+            group: "enterprise-macs",
+            reason: "runner group enterprise-macs could not be checked for ios/app: 403 Resource not accessible by integration"
+        )))
+
+        fixture.manual.advance(by: .seconds(30))
+        let second = await client.poll()
+        #expect(second.jobs.first?.match == .matched(routeIndex: 0, scope: .organization("ios")))
+    }
+
+    @Test func theClientRemembersAtMost2000RunsAndDropsTheLeastRecentlyConfirmed() async throws {
+        let fixture = try organizationWithoutRuns()
+        fixture.answerGroups("ios")
+        fixture.answerRuns("ios/app", "queued", (1...1_500).map { runJSON($0) })
+        fixture.answerRuns("ios/app", "queued", (1_001...2_100).map { runJSON($0) })
+        fixture.answerRuns("ios/app", "in_progress", code: 502)
+        let client = try fixture.client()
+
+        _ = await client.poll()
+        #expect(await client.rememberedRunIDs.count == 1_500)
+
+        fixture.manual.advance(by: .seconds(30))
+        _ = await client.poll()
+        let remembered = await client.rememberedRunIDs
+        #expect(remembered.count == GitHubDemandClient.maxRememberedRuns)
+        #expect(remembered.isSuperset(of: Set(1_001...2_100)))
+        #expect(Set(1...1_000).subtracting(remembered).count == 100)
     }
 
     @Test func twoConcurrentPollsSendEachRequestOnceAndShareTheResult() async throws {

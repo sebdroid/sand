@@ -200,6 +200,21 @@ struct JobRoutingTests {
         #expect(context.routes.first { $0.index == routeIndex }?.entry == 1)
     }
 
+    @Test func anInheritedGroupWhoseVisibilityReadFailedSaysWhy() {
+        let route = demandRoute(index: 0, labels: ["self-hosted", "macOS", "ARM64", "sand"], runnerGroup: "enterprise-macs")
+        var context = DemandContext(
+            routes: [route],
+            listedRepositories: [],
+            repositories: ["ios/app": repositoryInfo("ios/app", id: 10)],
+            groups: ["ios": OrganizationGroups(groups: [runnerGroup(5, "enterprise-macs", inherited: true)], selectedRepositories: [:], unreadable: [:], visibleGroups: [:])]
+        )
+        let job = queuedJob(["self-hosted"])
+        #expect(JobRouting.match(job, context: context) == .unmatched(.groupUnknown(group: "enterprise-macs", reason: "runner group enterprise-macs has not been checked for ios/app")))
+
+        context.visibilityFailures = ["ios/app": "no answer: timed out"]
+        #expect(JobRouting.match(job, context: context) == .unmatched(.groupUnknown(group: "enterprise-macs", reason: "runner group enterprise-macs could not be checked for ios/app: no answer: timed out")))
+    }
+
     @Test func aRepositoryWhoseOwnerIsNotATargetIsNotMatched() {
         let context = makeContext(routes: [demandRoute(index: 0, labels: ["self-hosted", "macOS", "ARM64", "sand"])], listed: ["ios/tool"])
         #expect(JobRouting.match(queuedJob(["self-hosted"], repository: "android/app"), context: context) == .unmatched(.notATarget))

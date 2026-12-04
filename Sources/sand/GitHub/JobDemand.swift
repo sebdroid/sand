@@ -126,6 +126,7 @@ struct DemandContext: Sendable {
     let listedRepositories: Set<String>
     let repositories: [String: RepositoryInfo]
     let groups: [String: OrganizationGroups]
+    var visibilityFailures: [String: String] = [:]
 }
 
 enum UnmatchedReason: Sendable, Equatable {

@@ -29,10 +29,11 @@ enum JobRouting {
         }
         let repository = context.repositories[job.repository.lowercased()]
         let groups = context.groups[organization]
+        let visibilityFailure = context.visibilityFailures[job.repository.lowercased()]
         var refusal: UnmatchedReason?
         for route in candidates {
             let group = groupName(route: route, groups: groups)
-            switch RunnerGroupAccess.access(route: route, organization: organization, repository: repository, groups: groups) {
+            switch RunnerGroupAccess.access(route: route, organization: organization, repository: repository, groups: groups, visibilityFailure: visibilityFailure) {
             case .allowed:
                 return .matched(routeIndex: route.index, scope: scope)
             case .denied(let reason):
@@ -108,7 +109,7 @@ enum RunnerGroupAccess {
             .contains { group(named: $0.runnerGroup, in: groups)?.inherited == true }
     }
 
-    static func access(route: DemandRoute, organization: String, repository: RepositoryInfo?, groups: OrganizationGroups?) -> GroupAccess {
+    static func access(route: DemandRoute, organization: String, repository: RepositoryInfo?, groups: OrganizationGroups?, visibilityFailure: String? = nil) -> GroupAccess {
         guard let groups else {
             return .unknown("the runner groups of \(organization) have not been read")
         }
@@ -125,6 +126,9 @@ enum RunnerGroupAccess {
         }
         if group.inherited {
             guard let visible = groups.visibleGroups[repository.id] else {
+                if let visibilityFailure {
+                    return .unknown("runner group \(group.name) could not be checked for \(repository.fullName): \(visibilityFailure)")
+                }
                 return .unknown("runner group \(group.name) has not been checked for \(repository.fullName)")
             }
             return visible.contains(group.id) ? .allowed : .denied("runner group \(group.name) is not available to \(repository.fullName)")
