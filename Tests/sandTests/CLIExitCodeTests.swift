@@ -127,6 +127,30 @@ struct CLIExitCodeTests {
         try ConfigValidator().validateForCommand(try Config.loadForCommand(path: path), path: path, logger: logger)
     }
 
+    @Test func logFileThatCannotBeOpenedNamesThePathAndReason() throws {
+        let readOnly = try writeConfig("")
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: readOnly)
+        let directory = URL(fileURLWithPath: readOnly).deletingLastPathComponent().path
+        let cases = [
+            (readOnly, "permission denied"),
+            (directory, "is a directory"),
+            (readOnly + "/sand.log", "\(readOnly) is not a directory"),
+            (readOnly + "/deeper/sand.log", "\(readOnly) is not a directory"),
+        ]
+        for (path, reason) in cases {
+            let error = #expect(throws: LogFileError.self) { try LogFileSink(path: path) }
+            #expect(error?.localizedDescription == "cannot open log file \(path): \(reason)")
+        }
+    }
+
+    @Test func logFileKeepsWhatIsAlreadyThere() throws {
+        let path = try writeConfig("earlier\n")
+        try LogFileSink(path: path).write(level: .info, label: "test", message: "later")
+        let contents = try String(contentsOfFile: path, encoding: .utf8)
+        #expect(contents.hasPrefix("earlier\n"))
+        #expect(contents.hasSuffix("[info] test later\n"))
+    }
+
     @Test func describeLoadErrorNamesTheFailingKey() throws {
         let yaml = """
         runners:
@@ -324,5 +348,24 @@ struct CLIExitCodeTests {
             await Sand.main(command + ["--config", path])
         }
         #expect(Self.stderr(result) == "Error: required commands not found in PATH: \(missing)\n")
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func logFileThatCannotBeOpenedExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            await Sand.main(command + ["--config", path, "--log-file", directory])
+        }
+        #expect(Self.stderr(result).hasSuffix(": is a directory\n"))
+        #expect(Self.stderr(result).hasPrefix("Error: cannot open log file /"))
+    }
+
+    @Test func logFileFromTheEnvironmentThatCannotBeOpenedExitsConfig() async {
+        await #expect(processExitsWith: .exitCode(EX_CONFIG)) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            setenv("SAND_LOG_FILE", URL(fileURLWithPath: path).deletingLastPathComponent().path, 1)
+            await Sand.main(["run", "--config", path])
+        }
     }
 }

@@ -41,7 +41,12 @@ sand_path=$PATH
 for command in run "run --dry-run" destroy; do
   expect_exit 78 "Error: $config: runner name must not be empty." $command --config "$config"
   expect_exit 78 "Error: config file not found: $workdir/missing.yml" $command --config "$workdir/missing.yml"
+  expect_exit 78 "Error: cannot open log file $workdir: is a directory" $command --config "$config" --log-file "$workdir"
 done
+
+export SAND_LOG_FILE="$workdir"
+expect_exit 78 "Error: cannot open log file $workdir: is a directory" run --config "$config"
+unset SAND_LOG_FILE
 
 mkdir "$workdir/bin"
 printf '#!/bin/sh\nexit 1\n' >"$workdir/bin/tart"
