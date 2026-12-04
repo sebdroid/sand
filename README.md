@@ -233,11 +233,16 @@ runners:
         noClipboard: false  # default false; pass --no-clipboard when true
         nested: false       # default false; pass --nested for nested virtualization
         rootDiskOpts: null  # optional; passed as --root-disk-opts
+        softnet: false      # default false; pass --net-softnet when true
+        softnetAllow: null  # optional list; passed as --net-softnet-allow (needs softnet: true)
+        softnetBlock: null  # optional list; passed as --net-softnet-block (needs softnet: true)
 ```
 
 Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virtualization inside the guest. This requires an Apple Silicon host and guest that support it (see the [Tart docs](https://tart.run/)).
 
 Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
+
+Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](https://github.com/openai/softnet) keeps the VM away from other VMs and from private addresses. It needs macOS 26 on the host and the `softnet` binary with the SUID bit set (or passwordless sudo). `softnetAllow` and `softnetBlock` take CIDRs; anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry.
 
 ### Directory mounts
 

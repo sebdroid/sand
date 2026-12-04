@@ -76,6 +76,21 @@ final class ConfigValidator {
         return issues
     }
 
+    private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
+        if !run.softnet, !run.softnetAllow.isEmpty || !run.softnetBlock.isEmpty {
+            issues.append(.init(severity: .error, message: "vm.run.softnetAllow/softnetBlock require vm.run.softnet: true."))
+        }
+        for (key, entries) in [("softnetAllow", run.softnetAllow), ("softnetBlock", run.softnetBlock)] {
+            for entry in entries {
+                if entry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    issues.append(.init(severity: .error, message: "vm.run.\(key) entries must not be empty."))
+                } else if entry.contains(",") {
+                    issues.append(.init(severity: .error, message: "vm.run.\(key) entry must not contain a comma: \(entry)."))
+                }
+            }
+        }
+    }
+
     private func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
         switch vm.source.type {
         case .oci:
@@ -117,6 +132,7 @@ final class ConfigValidator {
         if let rootDiskOpts = vm.run.rootDiskOpts, rootDiskOpts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "vm.run.rootDiskOpts must not be empty when set."))
         }
+        validateSoftnet(vm.run, issues: &issues)
 
         if vm.ssh.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "vm.ssh.user must not be empty."))

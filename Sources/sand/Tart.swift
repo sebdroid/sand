@@ -35,6 +35,9 @@ struct Tart: Sendable {
         let noClipboard: Bool
         let nested: Bool
         var rootDiskOpts: String? = nil
+        var softnet: Bool = false
+        var softnetAllow: [String] = []
+        var softnetBlock: [String] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -120,6 +123,15 @@ struct Tart: Sendable {
         }
         if let rootDiskOpts = options.rootDiskOpts {
             arguments.append("--root-disk-opts=\(rootDiskOpts)")
+        }
+        if options.softnet {
+            arguments.append("--net-softnet")
+        }
+        if !options.softnetAllow.isEmpty {
+            arguments.append("--net-softnet-allow=" + options.softnetAllow.joined(separator: ","))
+        }
+        if !options.softnetBlock.isEmpty {
+            arguments.append("--net-softnet-block=" + options.softnetBlock.joined(separator: ","))
         }
         for mount in options.directoryMounts {
             arguments.append("--dir")
