@@ -33,7 +33,7 @@ None of the settings under [Hardening](#hardening) are needed for sand to work, 
 
 ## Instance role, parameters and secrets
 
-The host needs the config and the GitHub App key, and user data is no place for them because [anything on the instance can read it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html). The `configure` phase reads both through the instance role, either from Systems Manager Parameter Store or from Secrets Manager. They do the same job here, so use the one your organization already uses. Either way, both items sit under one prefix.
+The host needs the config and the GitHub App key, and user data is no place for them because [anything on the instance can read it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html). The `configure` phase reads both through the instance role, either from Systems Manager Parameter Store or from Secrets Manager. They do the same job here, so use the one your organization already uses. Either way, both items can sit under one prefix.
 
 For Parameter Store, store the key as a `SecureString`:
 
@@ -82,6 +82,8 @@ Secrets Manager [adds a hyphen and six random characters](https://docs.aws.amazo
 }
 ```
 
+If your secrets do not share a prefix, for example because Terraform already created the key under its own name, name each one with `--key-secret` and `--config-secret` instead of `--secrets-prefix`. Each takes a secret's name or ARN, as [`get-secret-value`](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/get-secret-value.html) does, and the policy lists those secrets. Either option works alone. With only `--key-secret`, put `~/sand.yml` in place by hand first, and `configure` stops with a message if it is missing. A secret must hold the file itself as plain text, not the JSON key/value pairs that the console stores.
+
 With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
 
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
@@ -94,8 +96,8 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
 | `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
-| `start` | loads the pf job if installed, then the sand job |
-| `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH |
+| `start` | loads the pf job if installed, then the sand job, and reloads a job whose files changed since it was loaded |
+| `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH; if no runner is warm, it waits instead until sand has polled GitHub for 2.5 poll intervals without logging a failed poll |
 
 ```
 sudo ./sand-host-bootstrap.sh --phase install \
@@ -106,7 +108,9 @@ sudo ./sand-host-bootstrap.sh --phase start
 sudo ./sand-host-bootstrap.sh --phase verify
 ```
 
-For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
+For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
+
+When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. If a run changes something sand was started from (its plist, `sand-launch.sh`, the sand binary, `sand.yml` or the key), `start` restarts sand only when you pass `--restart`, because a restart stops its VMs and any job in them. Without `--restart`, `start` stops with a message before it restarts anything, and `--phase all` stops before it installs anything.
 
 ## User data
 
@@ -119,6 +123,7 @@ For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`
 | `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
 | `REGION` | the region of the parameters or secrets |
 | `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use, for example `/sand/prod` for Parameter Store or `sand/prod` for Secrets Manager; leave the other one empty |
+| `KEY_SECRET`, `CONFIG_SECRET` | instead of a prefix, the name or ARN of each secret in Secrets Manager; either one can stay empty |
 | `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
 | `SOFTNET` | `1` to install Softnet |
 | `BLOCK_IMDS` | `1` (the default) to pass `--block-imds` |
