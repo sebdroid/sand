@@ -20,20 +20,11 @@ sudo docs/ec2-mac/sand-host-bootstrap.sh --phase start --user "$SAND_USER"
 
 ## 1. Tart
 
-Install from the release tarball. Run it as `tart.app/Contents/MacOS/tart`, not a copy of the binary, so macOS picks up its provisioning profile.
+Install Tart as [its docs](https://tart.run/quick-start/) describe:
 
 ```
-TART_VERSION=2.42.0
-TART_SHA256=a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf
-cd "$(mktemp -d)"
-curl -fsSLO "https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz"
-echo "$TART_SHA256  tart.tar.gz" | shasum -a 256 -c -
-tar -xzf tart.tar.gz
-sudo rm -rf /Applications/tart.app
-sudo mv tart.app /Applications/tart.app
-sudo install -d -m 755 /usr/local/bin
-printf '#!/bin/sh\nexec /Applications/tart.app/Contents/MacOS/tart "$@"\n' | sudo tee /usr/local/bin/tart >/dev/null
-sudo chmod 755 /usr/local/bin/tart
+brew trust openai/tools
+brew install openai/tools/tart
 ```
 
 ## 2. sand
