@@ -454,6 +454,45 @@ struct Config: Decodable, Sendable {
         let postRun: String?
         let stopAfter: Int?
         let healthCheck: HealthCheck?
+        let warm: Int?
+        let maxRunners: Int?
+        let idleTimeout: String?
+
+        init(
+            name: String,
+            vm: VM,
+            provisioner: Provisioner,
+            preRun: String?,
+            postRun: String?,
+            stopAfter: Int?,
+            healthCheck: HealthCheck?,
+            warm: Int? = nil,
+            maxRunners: Int? = nil,
+            idleTimeout: String? = nil
+        ) {
+            self.name = name
+            self.vm = vm
+            self.provisioner = provisioner
+            self.preRun = preRun
+            self.postRun = postRun
+            self.stopAfter = stopAfter
+            self.healthCheck = healthCheck
+            self.warm = warm
+            self.maxRunners = maxRunners
+            self.idleTimeout = idleTimeout
+        }
+
+        var resolvedWarm: Int {
+            warm ?? 1
+        }
+
+        var resolvedMaxRunners: Int {
+            maxRunners ?? 1
+        }
+
+        var isOnDemand: Bool {
+            resolvedMaxRunners > resolvedWarm
+        }
     }
 
     let runners: [RunnerConfig]
@@ -522,7 +561,10 @@ struct Config: Decodable, Sendable {
                 preRun: runner.preRun,
                 postRun: runner.postRun,
                 stopAfter: runner.stopAfter,
-                healthCheck: runner.healthCheck
+                healthCheck: runner.healthCheck,
+                warm: runner.warm,
+                maxRunners: runner.maxRunners,
+                idleTimeout: runner.idleTimeout
             )
         }
         let expandedDefaults = defaults.map { defaults in

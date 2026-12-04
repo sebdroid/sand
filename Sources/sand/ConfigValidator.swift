@@ -81,6 +81,7 @@ final class ConfigValidator {
             if localSourceNames.contains(runner.name.lowercased()) {
                 runnerIssues.append(.init(severity: .error, message: "runner name must differ from every local vm.source.name."))
             }
+            validateCapacity(runner, issues: &runnerIssues)
             validateVM(runner.vm, issues: &runnerIssues)
             validateProvisioner(runner.provisioner, issues: &runnerIssues)
             if let healthCheck = runner.healthCheck {
@@ -99,12 +100,45 @@ final class ConfigValidator {
         return issues
     }
 
+    private func validateCapacity(_ runner: Config.RunnerConfig, issues: inout [ConfigValidationIssue]) {
+        if let warm = runner.warm, warm != 0, warm != 1 {
+            issues.append(.init(severity: .error, message: "warm must be 0 or 1, not \(warm)."))
+        }
+        if let maxRunners = runner.maxRunners {
+            if maxRunners <= 0 {
+                issues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
+            } else if maxRunners < runner.resolvedWarm {
+                issues.append(.init(severity: .error, message: "maxRunners (\(maxRunners)) must not be below warm (\(runner.resolvedWarm))."))
+            }
+        }
+        Self.checkDuration(runner.idleTimeout, key: "idleTimeout", label: nil, issues: &issues)
+        guard runner.isOnDemand else {
+            if runner.idleTimeout != nil {
+                issues.append(.init(severity: .warning, message: "idleTimeout has no effect, since this entry keeps \(runner.resolvedWarm) warm and boots none on demand."))
+            }
+            return
+        }
+        let capacity = "warm: \(runner.resolvedWarm), maxRunners: \(runner.resolvedMaxRunners)"
+        if runner.stopAfter != nil {
+            issues.append(.init(severity: .error, message: "stopAfter cannot be combined with on-demand VMs (\(capacity)); remove one of them."))
+        }
+        switch runner.provisioner.type {
+        case .script:
+            issues.append(.init(severity: .error, message: "on-demand VMs (\(capacity)) need a github provisioner; a script runner has no job queue to read."))
+        case .github:
+            if runner.provisioner.github?.resolvedRegistration == .token {
+                issues.append(.init(severity: .error, message: "on-demand VMs (\(capacity)) need provisioner.config.registration: jit."))
+            }
+        }
+    }
+
     // runners entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
     // A runner type whose guest is unknown counts as macOS, as the scheduler will count it.
     func validateMacOSGuests(_ config: Config, detector: GuestOSDetector) -> [ConfigValidationIssue] {
         let routes = config.routes(guest: detector.guest(for:))
-        let warm = config.runners.filter { detector.guest(for: $0.vm) == .macos }.map { (name: $0.name, count: 1) }
-            + routes.filter { $0.warm > 0 && $0.guest != .linux }.map { (name: $0.title, count: $0.warm) }
+        let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
+        let warm = config.runners.filter { $0.resolvedWarm > 0 && detector.guest(for: $0.vm) == .macos }.map { (name: $0.name, count: $0.resolvedWarm) }
+            + typeRoutes.filter { $0.warm > 0 && $0.guest != .linux }.map { (name: $0.title, count: $0.warm) }
         let total = warm.reduce(0) { $0 + $1.count }
         let names = warm.map(\.name).joined(separator: ", ")
         var issues: [ConfigValidationIssue] = []
@@ -118,7 +152,7 @@ final class ConfigValidator {
         if total >= Self.macOSGuestsPerHost, !onDemand.isEmpty {
             issues.append(.init(
                 severity: .warning,
-                message: "warm macOS VMs (\(names)) hold every macOS slot, so the on-demand macOS types \(Self.list(onDemand)) never get one."
+                message: "warm macOS VMs (\(names)) hold every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never get one."
             ))
         }
         return issues

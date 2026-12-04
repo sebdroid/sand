@@ -4,6 +4,7 @@ import Foundation
 struct RunnerRoute: Sendable, Equatable {
     enum Source: Sendable, Equatable {
         case runnerType(type: Int, server: Int, override: Int?)
+        case runner(Int)
     }
 
     let source: Source
@@ -85,6 +86,29 @@ extension Config {
                     routes.append(route(organizations: targets.organizations, repositories: targets.repositories, override: line))
                 }
             }
+        }
+        for (index, runner) in runners.enumerated() {
+            guard runner.provisioner.type == .github, let github = runner.provisioner.github else {
+                continue
+            }
+            let runnerGuest = guest(runner.vm)
+            let repository = github.repository.map { "\(github.organization)/\($0)" }
+            routes.append(RunnerRoute(
+                source: .runner(index),
+                label: "runner \(runner.name)",
+                name: runner.name,
+                server: Config.githubHostName(serverUrl: github.serverUrl) ?? github.serverUrl ?? "github.com",
+                organizations: repository == nil ? [github.organization] : [],
+                repositories: repository.map { [$0] } ?? [],
+                runnerGroup: github.runnerGroup,
+                labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(runnerGuest), extraLabels: github.extraLabels),
+                guest: runnerGuest,
+                warm: runner.resolvedWarm,
+                maxRunners: runner.resolvedMaxRunners,
+                typeMaxRunners: nil,
+                serverMaxRunners: nil,
+                idleTimeout: runner.idleTimeout ?? Config.defaultIdleTimeout
+            ))
         }
         return routes
     }

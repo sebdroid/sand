@@ -313,7 +313,7 @@ struct RunnerTypesValidatorTests {
         let warnings = ConfigValidator(detector: detector).validateMacOSGuests(config, detector: detector).map(\.message)
         #expect(warnings == [
             "runners mac, macos-27 on work (ios), macos-26 on work (ios) boot macOS guests, but a Mac runs at most 2 macOS VMs at a time; the others fail to boot and keep retrying.",
-            "warm macOS VMs (mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS types macos-27, macos-26 never get one.",
+            "warm macOS VMs (mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never get one.",
         ])
     }
 }

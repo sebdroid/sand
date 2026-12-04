@@ -11,7 +11,7 @@ indirect enum ConfigKeys: Sendable {
 
     static let topLevel = ["runners", "defaults", "runnerTypes", "github", "pollInterval"]
 
-    static let runnerEntry = ["name", "vm", "provisioner", "preRun", "postRun", "stopAfter", "healthCheck"]
+    static let runnerEntry = ["name", "vm", "provisioner", "preRun", "postRun", "stopAfter", "healthCheck", "warm", "maxRunners", "idleTimeout"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),

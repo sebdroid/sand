@@ -48,8 +48,8 @@ struct Run: AsyncParsableCommand {
         for warning in issues where warning.severity == .warning {
             logger.warning("\(warning.message)")
         }
-        if !config.runnerTypes.isEmpty || !config.github.isEmpty {
-            throw ValidationError("sand run does not support runnerTypes and github yet; sand validate shows what they resolve to.")
+        if let refusal = Self.onDemandRefusal(config) {
+            throw ValidationError(refusal)
         }
         let processRunner = SystemProcessRunner()
         if dryRun {
@@ -127,6 +127,21 @@ struct Run: AsyncParsableCommand {
         let result = await work.result
         await signalHandler.waitForShutdown()
         try result.get()
+    }
+
+    // Routes of runner types are refused even when warm, since nothing boots their VMs yet.
+    static func onDemandRefusal(_ config: Config) -> String? {
+        let refused = config.routes().filter { route in
+            if case .runnerType = route.source {
+                return true
+            }
+            return route.isOnDemand
+        }
+        guard !refused.isEmpty else {
+            return nil
+        }
+        let labels = refused.map(\.label).joined(separator: ", ")
+        return "sand run does not support on-demand runners yet, and this config asks for them in \(labels). sand validate shows how they resolve."
     }
 
     static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {
