@@ -66,6 +66,7 @@ struct GitHubService: Sendable {
     let repository: String?
     let host: GitHubHost
     let credentials: GitHubCredentialCache
+    private let transport: GitHubTransport
 
     init(
         auth: GitHubAuthenticating,
@@ -81,6 +82,7 @@ struct GitHubService: Sendable {
         self.repository = repository
         self.host = host
         self.credentials = credentials
+        transport = GitHubTransport(host: host, session: session, cachePolicy: .useProtocolCachePolicy)
     }
 
     func runnerRegistrationToken() async throws -> String {
@@ -181,27 +183,15 @@ struct GitHubService: Sendable {
 
     private func send(path: String, method: String, token: String, body: Data? = nil) async throws -> Data {
         let url = try host.endpoint(path)
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("sand", forHTTPHeaderField: "User-Agent")
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GitHubServiceError.invalidResponse
-        }
-        if !(200...299).contains(httpResponse.statusCode) {
-            if httpResponse.statusCode == 401 {
+        let response = try await transport.send(GitHubRequest(method: method, url: url, token: token, body: body))
+        guard (200...299).contains(response.status) else {
+            if response.status == 401 {
                 await credentials.dropToken(token)
             }
-            let body = String(decoding: data.prefix(Self.maxErrorBodyBytes), as: UTF8.self)
-            throw GitHubServiceError.httpError(status: httpResponse.statusCode, url: url.absoluteString, body: body)
+            let body = String(decoding: response.body.prefix(Self.maxErrorBodyBytes), as: UTF8.self)
+            throw GitHubServiceError.httpError(status: response.status, url: url.absoluteString, body: body)
         }
-        return data
+        return response.body
     }
 
     private func installationPath() -> String {
