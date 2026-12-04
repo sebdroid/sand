@@ -1,16 +1,25 @@
 import Foundation
 
+struct OutputLines: Sendable {
+    static let maxLineBytes = 4_096
+    let onLine: @Sendable (String) -> Void
+}
+
 final class PipeDrain: @unchecked Sendable {
     private let handle: FileHandle
     private let limit: Int?
+    private let lines: OutputLines?
     private let lock = NSLock()
     private var bytes: [UInt8] = []
     private var dropped = 0
     private var finished = false
+    private var partialLine: [UInt8] = []
+    private var partialLineCut = false
 
-    init(pipe: Pipe, limit: Int?) {
+    init(pipe: Pipe, limit: Int?, lines: OutputLines? = nil) {
         handle = pipe.fileHandleForReading
         self.limit = limit
+        self.lines = lines
         handle.readabilityHandler = { [self] handle in
             lock.withLock {
                 guard !finished else {
@@ -37,6 +46,9 @@ final class PipeDrain: @unchecked Sendable {
             if !finished {
                 finished = true
                 drainRemaining()
+                if !partialLine.isEmpty {
+                    deliverPartialLine()
+                }
                 try? handle.close()
                 if let limit {
                     trim(to: limit)
@@ -51,10 +63,44 @@ final class PipeDrain: @unchecked Sendable {
     }
 
     private func append<Chunk: Collection<UInt8>>(_ chunk: Chunk) {
+        splitLines(chunk)
         bytes.append(contentsOf: chunk)
         if let limit, bytes.count > 2 * limit {
             trim(to: limit)
         }
+    }
+
+    private func splitLines<Chunk: Collection<UInt8>>(_ chunk: Chunk) {
+        guard lines != nil else {
+            return
+        }
+        var start = chunk.startIndex
+        while let newline = chunk[start...].firstIndex(of: UInt8(ascii: "\n")) {
+            addToPartialLine(chunk[start..<newline])
+            deliverPartialLine()
+            start = chunk.index(after: newline)
+        }
+        addToPartialLine(chunk[start...])
+    }
+
+    private func addToPartialLine<Slice: Collection<UInt8>>(_ slice: Slice) {
+        guard !partialLineCut else {
+            return
+        }
+        let room = OutputLines.maxLineBytes - partialLine.count
+        if slice.count > room {
+            partialLine.append(contentsOf: slice.prefix(room))
+            partialLineCut = true
+        } else {
+            partialLine.append(contentsOf: slice)
+        }
+    }
+
+    private func deliverPartialLine() {
+        let line = String(decoding: partialLine, as: UTF8.self)
+        partialLine.removeAll(keepingCapacity: true)
+        partialLineCut = false
+        lines?.onLine(line)
     }
 
     private func trim(to limit: Int) {
@@ -104,10 +150,10 @@ actor ProcessHandle {
     private var waiters: [UUID: CheckedContinuation<ProcessResult, Error>] = [:]
     private var terminationHandlerInstalled = false
 
-    init(process: Process, stdoutPipe: Pipe, stderrPipe: Pipe, command: [String], outputLimit: Int?) {
+    init(process: Process, stdoutPipe: Pipe, stderrPipe: Pipe, command: [String], outputLimit: Int?, lines: OutputLines? = nil) {
         self.process = process
-        self.stdoutDrain = PipeDrain(pipe: stdoutPipe, limit: outputLimit)
-        self.stderrDrain = PipeDrain(pipe: stderrPipe, limit: outputLimit)
+        self.stdoutDrain = PipeDrain(pipe: stdoutPipe, limit: outputLimit, lines: lines)
+        self.stderrDrain = PipeDrain(pipe: stderrPipe, limit: outputLimit, lines: lines)
         self.command = command
         self.waitAsyncBlock = nil
         self.terminateBlock = nil
@@ -252,6 +298,7 @@ protocol ProcessRunning: Sendable {
     func start(executable: String, arguments: [String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle
 }
 
 extension ProcessRunning {
@@ -269,6 +316,10 @@ extension ProcessRunning {
 
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle {
         try start(executable: executable, arguments: arguments, environment: environment)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit)
     }
 }
 
@@ -298,6 +349,10 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments
@@ -310,6 +365,6 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         try process.run()
-        return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command, outputLimit: outputLimit)
+        return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command, outputLimit: outputLimit, lines: lines)
     }
 }

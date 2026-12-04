@@ -7,11 +7,12 @@ import Testing
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
     typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
+    typealias LinesStartHandler = @Sendable (_ call: Int, _ lines: OutputLines?) -> ProcessHandle
 
     let vmName: String
     private let lock = NSLock()
     private var execHandlers: [(match: String, handler: ExecHandler)] = []
-    private var startHandlers: [(match: String, handler: StartHandler)] = []
+    private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
     private var ipHandlers: [Int: ExecHandler] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
@@ -25,6 +26,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     }
 
     func onStart(_ match: String, _ handler: @escaping StartHandler) {
+        onStart(match, withLines: { call, _ in handler(call) })
+    }
+
+    /// The handler gets the command's line callback, so a fake run.sh can print lines.
+    func onStart(_ match: String, withLines handler: @escaping LinesStartHandler) {
         lock.withLock { startHandlers.append((match, handler)) }
     }
 
@@ -59,6 +65,10 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     }
 
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
         if executable == "tart" {
             lock.withLock { vmRunning = true }
             return ProcessHandle(
@@ -72,7 +82,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             )
         }
         let remote = arguments.last ?? ""
-        let (handler, call) = lock.withLock { () -> (StartHandler?, Int) in
+        let (handler, call) = lock.withLock { () -> (LinesStartHandler?, Int) in
             guard let entry = startHandlers.first(where: { remote.contains($0.match) }) else {
                 return (nil, 0)
             }
@@ -82,7 +92,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         guard let handler else {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
-        return handler(call)
+        return handler(call, lines)
     }
 
     private func ipKey(_ wait: Int) -> String {

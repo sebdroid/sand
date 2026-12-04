@@ -45,11 +45,16 @@ struct SSHClient {
     }
 
     func start(command: String) throws -> ProcessHandle {
-        return try processRunner.start(
+        try start(command: command, lines: nil)
+    }
+
+    func start(command: String, lines: OutputLines?) throws -> ProcessHandle {
+        try processRunner.start(
             executable: "ssh",
             arguments: sshArguments(command: command),
             environment: askpassEnvironment(),
-            outputLimit: Self.outputLimit
+            outputLimit: Self.outputLimit,
+            lines: lines
         )
     }
 

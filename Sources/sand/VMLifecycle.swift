@@ -318,10 +318,11 @@ struct VMLifecycle: Sendable {
         ssh: SSHClient,
         healthCheckState: HealthCheckState,
         secrets: [String] = [],
+        lines: OutputLines? = nil,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerSequenceOutcome {
         for command in commands {
-            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, healthCheckWait: healthCheckWait)
+            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, lines: lines, healthCheckWait: healthCheckWait)
             switch outcome {
             case .completed:
                 continue
@@ -339,6 +340,7 @@ struct VMLifecycle: Sendable {
         ssh: SSHClient,
         healthCheckState: HealthCheckState,
         secrets: [String],
+        lines: OutputLines?,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
         let displayCommand = Runner.redact(command, secrets: secrets)
@@ -348,7 +350,7 @@ struct VMLifecycle: Sendable {
         logger.debug("\(labeledCommand) starting")
         let handle: ProcessHandle
         do {
-            handle = try ssh.start(command: command)
+            handle = try ssh.start(command: command, lines: lines)
         } catch {
             return .failed(error)
         }
