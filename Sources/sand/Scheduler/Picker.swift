@@ -139,14 +139,15 @@ struct PickerRunner: Sendable, Equatable {
     let startedAt: ContinuousClock.Instant
     var take: JobTake? = nil
 
-    // nil in a phase that takes no job.
+    // nil in a phase that takes no job. A warm listener without its marker comes from the 2-minute fallback, which
+    // counts from `started` and so from before the unpack: it has most likely started the runner, not shown it listens.
     var progress: BootProgress? {
         let milestone: BootMilestone? = switch (phase, warm) {
         case (.chosen, _): .chosen
         case (.cloning, false): .cloning
         case (.booting, _), (.starting, true): .vmBooted
         case (.registering, false): .runnerUnpacked
-        case (.starting, false): .runnerStarting
+        case (.starting, false), (.listening(_, fromMarker: false), true): .runnerStarting
         case (.listening, _): .listening
         default: nil
         }

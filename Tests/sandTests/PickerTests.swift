@@ -784,6 +784,27 @@ struct PickerTests {
         #expect(decide(warm: idle(for: 1)).stops.map(\.runnerID) == ["type0-od1"])
     }
 
+    @Test func aWarmRunnerListeningOnlyByTheFallbackCountsAsStartingTheRunner() {
+        let fallback = RunnerPhase.listening(since: now - .seconds(5), fromMarker: false)
+        func decide(onDemand phase: RunnerPhase, started: Int) -> PickerDecision {
+            pick(
+                routes: [route(0, warm: 1, maxRunners: 2)],
+                jobs: [job(1, route: 0, age: 200)],
+                runners: [
+                    runner("type0-od1", route: 0, phase, name: "type0-aaaaa", started: started),
+                    runner("type0-warm1", route: 0, fallback, warm: true, name: "type0-wwwww", started: 3_450),
+                ],
+                free: 0
+            )
+        }
+
+        #expect(reason(decide(onDemand: idle(for: 1), started: 3_500), job: 1) == "served by type0-od1 (listening)")
+        #expect(reason(decide(onDemand: .starting, started: 3_440), job: 1) == "served by type0-od1 (starting)")
+        #expect(reason(decide(onDemand: .starting, started: 3_500), job: 1) == "served by type0-warm1 (listening)")
+        #expect(reason(decide(onDemand: .registering, started: 3_440), job: 1) == "served by type0-warm1 (listening)")
+        #expect(decide(onDemand: .starting, started: 3_500).stops.isEmpty)
+    }
+
     @Test func anOnDemandRunnerOfAnotherRouteAheadOfTheOneServingTheJobIsKept() {
         let routes = [route(0), route(1, type: 1)]
         let decision = pick(
