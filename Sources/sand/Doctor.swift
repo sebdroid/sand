@@ -83,6 +83,7 @@ struct Doctor: AsyncParsableCommand {
             let config = try Config.load(path: path)
             let validator = ConfigValidator()
             var issues = validator.validate(config)
+            issues.append(contentsOf: validator.validateMacOSGuests(config, detector: GuestOSDetector()))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             return issues
         } catch {

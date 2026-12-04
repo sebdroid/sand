@@ -11,6 +11,8 @@ struct ConfigValidationIssue: Equatable {
 }
 
 final class ConfigValidator {
+    static let macOSGuestsPerHost = 2
+
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         if config.runners.isEmpty {
@@ -74,6 +76,19 @@ final class ConfigValidator {
         issues.append(contentsOf: validateSharedImageRefresh(runners))
 
         return issues
+    }
+
+    // Entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
+    func validateMacOSGuests(_ config: Config, detector: GuestOSDetector) -> [ConfigValidationIssue] {
+        let macOS = config.runners.filter { detector.guest(for: $0.vm) == .macos }
+        guard macOS.count > Self.macOSGuestsPerHost else {
+            return []
+        }
+        let names = macOS.map(\.name).joined(separator: ", ")
+        return [.init(
+            severity: .warning,
+            message: "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
+        )]
     }
 
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
