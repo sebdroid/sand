@@ -13,7 +13,7 @@ Any Apple silicon Mac instance type works; `mac1.metal` does not, because it is 
 | AMI | an Amazon macOS AMI (Softnet needs macOS 26 or later) |
 | Root volume | gp3, encrypted, 10,000 IOPS, 400 MiB/s, sized for your images |
 | Security group | no inbound rules; egress on 443 |
-| Instance profile | the role below, if the config and key come from Parameter Store |
+| Instance profile | the role below, if the config and key come from Parameter Store or Secrets Manager |
 
 ```
 aws ec2 allocate-hosts --instance-type mac-m4pro.metal --availability-zone <az> --quantity 1
@@ -31,9 +31,11 @@ Leave out `--user-data` the first time and run the phases by hand.
 
 None of the settings under [Hardening](#hardening) are needed for sand to work, and all of them can be applied to a running instance later.
 
-## Instance role and parameters
+## Instance role, parameters and secrets
 
-The config and the key live in Parameter Store under one prefix, never in user data:
+The host needs the config and the GitHub App key, and user data is no place for them because [anything on the instance can read it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html). The `configure` phase reads both through the instance role, either from Systems Manager Parameter Store or from Secrets Manager. They do the same job here, so use the one your organization already uses. Either way, both items sit under one prefix.
+
+For Parameter Store, store the key as a `SecureString`:
 
 ```
 aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value file://github-app.private-key.pem
@@ -55,7 +57,32 @@ The role only needs to read that prefix:
 }
 ```
 
-Add `kms:Decrypt` if you use a customer managed key, and attach `AmazonSSMManagedInstanceCore` if you want Session Manager.
+For Secrets Manager, [create the secrets](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/create-secret.html) from the files with `--secret-string`. The `configure` phase reads only a secret's string value, so it stops if a secret was stored as binary:
+
+```
+aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string file://github-app.private-key.pem
+aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
+```
+
+Secrets Manager [adds a hyphen and six random characters](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_iam-policies.html) to the end of each secret's ARN, so the role's policy names each secret followed by `-??????`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": [
+        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/github-app-private-key-??????",
+        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/sand.yml-??????"
+      ]
+    }
+  ]
+}
+```
+
+With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
 
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
 
@@ -66,7 +93,7 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | Phase | What it does |
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
-| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store, validates the config and pulls missing images |
+| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
 | `start` | loads the pf job if installed, then the sand job |
 | `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH |
 
@@ -79,6 +106,8 @@ sudo ./sand-host-bootstrap.sh --phase start
 sudo ./sand-host-bootstrap.sh --phase verify
 ```
 
+For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
+
 ## User data
 
 `docs/ec2-mac/user-data.sh` holds only pointers and checksums. At boot it downloads `SHA256SUMS` and the files it lists from the pinned commit, checks them, and runs `sand-host-bootstrap.sh --phase all`. Fill in the variables at the top:
@@ -88,7 +117,8 @@ sudo ./sand-host-bootstrap.sh --phase verify
 | `FILES_REF` | a full commit SHA containing `docs/ec2-mac/` |
 | `FILES_SHA256` | `shasum -a 256 docs/ec2-mac/SHA256SUMS` at that commit |
 | `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
-| `REGION`, `SSM_PREFIX` | the region and the parameter prefix |
+| `REGION` | the region of the parameters or secrets |
+| `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use; leave the other one empty |
 | `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
 | `SOFTNET` | `1` to install Softnet |
 | `BLOCK_IMDS` | `1` (the default) to pass `--block-imds` |
@@ -124,7 +154,7 @@ aws ec2 modify-instance-metadata-options --instance-id <id> --http-endpoint disa
 
 - `HttpTokens=required` turns off the older protocol, in which one plain request returns the role's credentials. A client then has to ask for a session token first. The AWS CLI, EC2 macOS Init and SSM Agent already do, so nothing on the host changes.
 - `HttpPutResponseHopLimit=1` lets the response that carries the token travel one network hop. AWS describes this for containers and not for VMs behind a host's NAT, so do not count on it alone to stop a guest.
-- `HttpEndpoint=disabled` turns the service off. User data and the key pair's public key are [delivered through it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html), so leave it on for the first boot. With it off, the AWS CLI and Session Manager have no credentials, so the `configure` phase cannot read Parameter Store and you put the config and the key in place by hand, as in [headless-mac.md](headless-mac.md).
+- `HttpEndpoint=disabled` turns the service off. User data and the key pair's public key are [delivered through it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html), so leave it on for the first boot. With it off, the AWS CLI and Session Manager have no credentials, so the `configure` phase cannot read Parameter Store or Secrets Manager and you put the config and the key in place by hand, as in [headless-mac.md](headless-mac.md).
 
 User data runs every phase in one go, so with that flow the service is still on when sand starts. Use the block below as well, which `user-data.sh` turns on by default.
 
