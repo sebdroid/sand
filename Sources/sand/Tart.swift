@@ -11,6 +11,11 @@ struct Tart: Sendable {
         case stopped
         case running
     }
+    struct ListedVM: Sendable, Equatable {
+        let name: String
+        let running: Bool
+    }
+
     struct DirectoryMount: Equatable {
         let hostPath: String
         let name: String
@@ -167,15 +172,18 @@ struct Tart: Sendable {
     }
 
     func status(name: String) async throws -> VMStatus {
-        let result = try await run(arguments: ["list", "--format", "json"], wait: true)
-        let output = result?.stdout ?? ""
-        guard let entry = try entryFromJSON(output: output, name: name) else {
+        guard let vm = try await list().first(where: { $0.name == name }) else {
             return .missing
         }
-        if entry.running == true {
-            return .running
+        return vm.running ? .running : .stopped
+    }
+
+    func list() async throws -> [ListedVM] {
+        let result = try await run(arguments: ["list", "--format", "json"], wait: true)
+        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data((result?.stdout ?? "").utf8)) else {
+            throw TartError.invalidListOutput
         }
-        return .stopped
+        return entries.map { ListedVM(name: $0.name, running: $0.running == true) }
     }
 
     func hasOCI(source: String) async throws -> Bool {
@@ -205,14 +213,6 @@ struct Tart: Sendable {
             case running = "Running"
         }
     }
-
-    private func entryFromJSON(output: String, name: String) throws -> TartListEntry? {
-        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data(output.utf8)) else {
-            throw TartError.invalidListOutput
-        }
-        return entries.first(where: { $0.name == name })
-    }
-
 
     private func run(arguments: [String], wait: Bool) async throws -> ProcessResult? {
         logger.debug("tart \(arguments.joined(separator: " "))")

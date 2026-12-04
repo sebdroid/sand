@@ -1,0 +1,534 @@
+import Foundation
+
+enum RunnerReport: Sendable, Equatable {
+    case phase(RunnerPhase)
+    // Any recheck answer but queued: the slot is already released.
+    case rechecked(JobRecheck)
+    case typeFailed(String)
+    // Listening for Jobs, which clears the type backoff.
+    case markerSeen
+    case listeningWithoutMarker
+    case registrationFailed(String)
+    case registered
+    case scopeHeld(Hold)
+    // A job seen and run.sh ended 0, which clears the route's boot delays.
+    case finishedJob
+}
+
+protocol TrackedRunnerDelegate: Sendable {
+    func runner(_ vm: String, reported report: RunnerReport) async
+}
+
+// One on-demand runner's state from the scheduler's side: its phase, its record, its slot and every way it stops.
+// The registration is always deleted before the VM is stopped, and a VM is gone only when Tart no longer lists it.
+actor TrackedRunner: OnDemandRunnerEvents {
+    static let vetoWindow: Duration = .seconds(10)
+    static let listeningFallback: Duration = .seconds(120)
+    // GitHub refuses to delete a runner for a few seconds after its job ends.
+    static let retryAfterJobEnd: Duration = .seconds(5)
+    static let vmGoneLimit: TimeInterval = 24 * 60 * 60
+
+    nonisolated let vm: String
+    private(set) var phase: RunnerPhase
+    private(set) var record: OnDemandRecord
+    private(set) var jobSeen = false
+    private var recordWritten: Bool
+    private var slot: MacOSSlots.Holder?
+    private let slots: MacOSSlots?
+    private let records: OnDemandRecords
+    private let registrations: RunnerRegistrations
+    private let teardown: VMTeardown
+    private let control: RunnerControl
+    private let delegate: TrackedRunnerDelegate
+    private let clock: DemandClock
+    private let retryInterval: Duration
+    private let logger: Logger
+
+    private var task: Task<Void, Never>?
+    private var stopWanted = false
+    private var operating = false
+    private var sessionAlive = false
+    private var sessionEnded = false
+    private var retriedSoonAfterEnd = false
+    private var startedAt: ContinuousClock.Instant?
+    private var lastJobSign: ContinuousClock.Instant?
+    private var deleteSentAt: ContinuousClock.Instant?
+    private var vetoUntil: ContinuousClock.Instant?
+    private var nextRetry: ContinuousClock.Instant?
+    private var lastAnswer = "no answer yet"
+    private var namesTaken = 0
+
+    init(
+        record: OnDemandRecord,
+        phase: RunnerPhase,
+        recordWritten: Bool,
+        slot: MacOSSlots.Holder?,
+        slots: MacOSSlots?,
+        records: OnDemandRecords,
+        registrations: RunnerRegistrations,
+        teardown: VMTeardown,
+        control: RunnerControl,
+        delegate: TrackedRunnerDelegate,
+        clock: DemandClock,
+        retryInterval: Duration,
+        logger: Logger
+    ) {
+        vm = record.vm
+        self.record = record
+        self.phase = phase
+        self.recordWritten = recordWritten
+        self.slot = slot
+        self.slots = slots
+        self.records = records
+        self.registrations = registrations
+        self.teardown = teardown
+        self.control = control
+        self.delegate = delegate
+        self.clock = clock
+        self.retryInterval = retryInterval
+        self.logger = logger
+    }
+
+    func attach(_ task: Task<Void, Never>) {
+        self.task = task
+    }
+
+    // MARK: Events from the OnDemandRunner
+
+    func rechecked(_ answer: JobRecheck) async -> Bool {
+        guard phase == .chosen, !stopWanted else {
+            return false
+        }
+        guard case .queued = answer else {
+            await releaseSlot()
+            await setPhase(.gone)
+            await report(.rechecked(answer))
+            return false
+        }
+        stamp("cloning")
+        guard await records.put(record) else {
+            await records.discard(vm: vm)
+            await releaseSlot()
+            await setPhase(.gone)
+            return false
+        }
+        recordWritten = true
+        // A stop during the write already released the slot and let the runner go, and no Tart call was made.
+        guard phase == .chosen, !stopWanted else {
+            await records.remove(vm: vm)
+            return false
+        }
+        await setPhase(.cloning)
+        return true
+    }
+
+    func booting() async {
+        if phase == .cloning, !stopWanted {
+            await setPhase(.booting)
+        }
+    }
+
+    func failed(stage: String, error: String) async {
+        guard phase == .cloning || phase == .booting, !stopWanted else {
+            return
+        }
+        logger.warning("\(vm) failed during \(stage): \(error)")
+        await report(.typeFailed("\(stage): \(error)"))
+        await destroy()
+    }
+
+    func healthCheckFailed(_ message: String) async {
+        switch phase {
+        case .cloning, .booting:
+            logger.warning("health check of \(vm) failed: \(message)")
+            await report(.typeFailed("health check: \(message)"))
+            await stopBooting()
+        case .registering:
+            logger.warning("health check of \(vm) failed: \(message); removing it when its registration answers")
+            stopWanted = true
+            await report(.typeFailed("health check: \(message)"))
+        case .starting, .listening, .busy:
+            guard !record.registrationGone else {
+                return
+            }
+            logger.warning("health check of \(vm) failed: \(message); deleting its runner")
+            await remove()
+        default:
+            return
+        }
+    }
+
+    func registering(name: String) async -> Bool {
+        guard phase == .booting || phase == .registering, !stopWanted else {
+            return false
+        }
+        record.runnerName = name
+        stamp("registering")
+        guard await records.put(record) else {
+            record.runnerName = nil
+            await destroy()
+            return false
+        }
+        guard phase == .booting || phase == .registering, !stopWanted else {
+            await giveUpRegistering()
+            return false
+        }
+        if phase != .registering {
+            await setPhase(.registering)
+        }
+        return true
+    }
+
+    func registered(_ answer: RegistrationAnswer) async -> RegistrationNext {
+        guard phase == .registering else {
+            return .end
+        }
+        switch answer {
+        case .registered(let runner):
+            await report(.registered)
+            record.runnerId = runner.id
+            stamp("registered")
+            let written = await records.put(record)
+            if !written {
+                logger.error("not starting run.sh on \(vm): runner \(runner.id) could not be recorded")
+            }
+            guard written, !stopWanted else {
+                await remove()
+                return .end
+            }
+            logger.info("registered runner \(runner.name) (\(runner.id)) on \(vm)")
+            sessionAlive = true
+            startedAt = clock.instant()
+            await setPhase(.starting)
+            return .run(runner)
+        case .nameTaken:
+            // A 409 means another runner holds the name, so it is not sand's to look up or delete.
+            namesTaken += 1
+            record.runnerName = nil
+            if namesTaken < 2, !stopWanted {
+                return .retry
+            }
+            if namesTaken >= 2 {
+                await report(.registrationFailed("generate-jitconfig answered 409 Conflict for two names"))
+            }
+            await destroy()
+            return .end
+        case .held(let hold):
+            await report(.scopeHeld(hold))
+            await remove()
+            return .end
+        case .failed(let message):
+            logger.warning("registration on \(vm) failed: \(message)")
+            await report(.registrationFailed(message))
+            await remove()
+            return .end
+        }
+    }
+
+    func marker(_ marker: RunnerMarker) async {
+        switch marker {
+        case .listening:
+            switch phase {
+            case .starting:
+                await report(.markerSeen)
+                await setPhase(.listening(since: clock.instant(), fromMarker: true))
+            case let .listening(since, false):
+                await report(.markerSeen)
+                await setPhase(.listening(since: since, fromMarker: true))
+            default:
+                return
+            }
+        case .runningJob:
+            await sawJob(at: clock.instant())
+        }
+    }
+
+    func sessionEnded(exitCode: Int32?) async {
+        sessionAlive = false
+        sessionEnded = true
+        let code = exitCode.map(String.init) ?? "unknown"
+        if exitCode == 255 {
+            logger.warning("session to \(vm) lost; runner state unknown")
+        }
+        switch phase {
+        case .starting, .listening, .busy:
+            if jobSeen, exitCode == 0 {
+                await report(.finishedJob)
+            } else if jobSeen {
+                logger.warning("run.sh on \(vm) ended (exit \(code)) after a job")
+            } else {
+                await report(.typeFailed("run.sh ended (exit \(code)) without a job"))
+            }
+            if record.registrationGone {
+                await destroy()
+            } else {
+                await remove()
+            }
+        case .removing where vetoUntil != nil:
+            vetoUntil = nil
+            await destroy()
+        default:
+            return
+        }
+    }
+
+    // MARK: Calls from the scheduler
+
+    func stop() async {
+        switch phase {
+        case .chosen:
+            stopWanted = true
+            task?.cancel()
+            await releaseSlot()
+            await setPhase(.gone)
+        case .cloning, .booting:
+            await stopBooting()
+        case .registering:
+            stopWanted = true
+        case .starting, .listening:
+            await remove()
+        default:
+            return
+        }
+    }
+
+    // The runner's name in a snapshot taken at `takenAt`, which counts for the veto only when taken after the DELETE.
+    func seenBusy(takenAt: ContinuousClock.Instant) async {
+        await sawJob(at: takenAt)
+    }
+
+    func tick() async {
+        guard !operating else {
+            return
+        }
+        let now = clock.instant()
+        switch phase {
+        case .starting:
+            if let startedAt, now - startedAt >= Self.listeningFallback {
+                await setPhase(.listening(since: now, fromMarker: false))
+                await report(.listeningWithoutMarker)
+            }
+        case .removing:
+            if let vetoUntil {
+                if now >= vetoUntil {
+                    self.vetoUntil = nil
+                    await destroy()
+                }
+            } else if isDue(now) {
+                await remove()
+            }
+        case .kept:
+            if isDue(now) {
+                await remove()
+            }
+        case .vmGone:
+            if clock.date().timeIntervalSince(record.phaseSince) >= Self.vmGoneLimit {
+                let id = record.runnerId.map { "\($0) " } ?? ""
+                logger.error("gave up deleting runner \(id)(\(record.runnerName ?? "")) at \(DoctorJobs.describe(record.scope)): \(lastAnswer); delete it in GitHub's runner settings")
+                await records.remove(vm: vm)
+                await setPhase(.gone)
+            } else if isDue(now) {
+                await remove()
+            }
+        case .destroying:
+            await destroy()
+        default:
+            return
+        }
+    }
+
+    // MARK: Stopping
+
+    // No request went out under the name just written. A stop that waits for a registration answer has nobody
+    // else to end the VM, while a stop in booting ends it itself.
+    private func giveUpRegistering() async {
+        record.runnerName = nil
+        if phase == .registering {
+            await destroy()
+        }
+    }
+
+    private var pendingRegistration: RecordedRegistration? {
+        guard let name = record.runnerName, !record.registrationGone else {
+            return nil
+        }
+        return RecordedRegistration(apiURL: record.apiURL, appId: record.appId, scope: record.scope, runnerName: name, runnerId: record.runnerId)
+    }
+
+    private func isDue(_ now: ContinuousClock.Instant) -> Bool {
+        nextRetry.map { now >= $0 } ?? true
+    }
+
+    private func sawJob(at instant: ContinuousClock.Instant) async {
+        jobSeen = true
+        lastJobSign = max(lastJobSign ?? instant, instant)
+        switch phase {
+        case .starting, .listening:
+            await setPhase(.busy)
+        case .removing where vetoUntil != nil && sessionAlive:
+            if let deleteSentAt, instant >= deleteSentAt {
+                vetoUntil = nil
+                logger.warning("\(vm) took a job after its runner was deleted; keeping the VM until the job ends")
+                await setPhase(.busy)
+            }
+        default:
+            return
+        }
+    }
+
+    // A teardown while a clone still runs could miss the VM the clone then creates, so it waits for the task.
+    private func stopBooting() async {
+        stopWanted = true
+        operating = true
+        await setPhase(.destroying)
+        task?.cancel()
+        await task?.value
+        operating = false
+        await destroy()
+    }
+
+    private func remove() async {
+        guard !operating else {
+            return
+        }
+        guard let registration = pendingRegistration else {
+            await destroy()
+            return
+        }
+        operating = true
+        switch phase {
+        case .registering, .starting, .listening, .busy:
+            deleteSentAt = clock.instant()
+            await setPhase(.removing)
+        default:
+            break
+        }
+        // A job sign counts from the first DELETE of this removal: a retry's 204 may only confirm an earlier one.
+        let sentAt = deleteSentAt ?? clock.instant()
+        deleteSentAt = sentAt
+        let endedBeforeDelete = sessionEnded && !retriedSoonAfterEnd
+        let outcome = await StopRule.apply(registration, registrations: registrations)
+        operating = false
+        switch outcome {
+        case .gone:
+            lastAnswer = "deleted"
+            logger.info("deleted runner \(registration.runnerName) of \(vm)")
+            record.registrationGone = true
+            if phase == .vmGone {
+                await records.remove(vm: vm)
+                await setPhase(.gone)
+            } else if sessionAlive {
+                if let lastJobSign, lastJobSign >= sentAt {
+                    await records.put(record)
+                    logger.warning("\(vm) took a job as its runner was deleted; keeping the VM until the job ends")
+                    await setPhase(.busy)
+                } else {
+                    // A job GitHub handed over just before the delete shows as Running job: within these seconds.
+                    vetoUntil = clock.instant() + Self.vetoWindow
+                    await records.put(record)
+                }
+            } else {
+                await records.put(record)
+                await destroy()
+            }
+        case .busy(let message):
+            lastAnswer = "busy: \(message)"
+            jobSeen = true
+            logger.info("runner \(registration.runnerName) of \(vm) is busy: \(message)")
+            if sessionAlive {
+                nextRetry = nil
+                await setPhase(.busy)
+            } else {
+                // Only the first 422 after the session ended is retried soon; a job that runs on is retried per poll.
+                retriedSoonAfterEnd = retriedSoonAfterEnd || endedBeforeDelete
+                await keepOrDestroy(retryIn: endedBeforeDelete ? Self.retryAfterJobEnd : retryInterval)
+            }
+        case .retry(let message):
+            lastAnswer = message
+            logger.warning("runner \(registration.runnerName) of \(vm) is not deleted yet: \(message)")
+            if sessionAlive {
+                nextRetry = clock.instant() + retryInterval
+            } else {
+                await keepOrDestroy(retryIn: retryInterval)
+            }
+        }
+    }
+
+    // With no session sand cannot tell whether the runner holds a job, so a running VM is kept until GitHub agrees.
+    private func keepOrDestroy(retryIn delay: Duration) async {
+        nextRetry = clock.instant() + delay
+        guard phase != .vmGone else {
+            return
+        }
+        guard await teardown.isRunning(vm) else {
+            await destroy()
+            return
+        }
+        if phase != .kept {
+            stamp("kept")
+            await records.put(record)
+            await setPhase(.kept)
+        }
+    }
+
+    private func destroy() async {
+        guard !operating else {
+            return
+        }
+        operating = true
+        if phase != .destroying {
+            await setPhase(.destroying)
+        }
+        if recordWritten, record.phase != "destroying" {
+            stamp("destroying")
+            await records.put(record)
+        }
+        let confirmed = await teardown.destroy(vm)
+        operating = false
+        guard confirmed else {
+            logger.warning("VM \(vm) is still listed after its teardown; retrying")
+            return
+        }
+        await releaseSlot()
+        // ssh to a stopped guest would otherwise wait out its keepalive.
+        await control.terminateProvisioning()
+        if pendingRegistration != nil {
+            stamp("vmGone")
+            await records.put(record)
+            nextRetry = clock.instant() + retryInterval
+            await setPhase(.vmGone)
+            return
+        }
+        if recordWritten {
+            await records.remove(vm: vm)
+        }
+        await setPhase(.gone)
+    }
+
+    // MARK: Helpers
+
+    private func stamp(_ recordPhase: String) {
+        record.phase = recordPhase
+        record.phaseSince = clock.date()
+    }
+
+    private func releaseSlot() async {
+        guard let slot else {
+            return
+        }
+        self.slot = nil
+        await slots?.release(slot)
+    }
+
+    private func setPhase(_ next: RunnerPhase) async {
+        guard phase != .gone else {
+            return
+        }
+        phase = next
+        await report(.phase(next))
+    }
+
+    private func report(_ report: RunnerReport) async {
+        await delegate.runner(vm, reported: report)
+    }
+}

@@ -1,0 +1,116 @@
+import Foundation
+
+enum StopOutcome: Sendable, Equatable {
+    case gone
+    case busy(String)
+    case retry(String)
+}
+
+// The one way an on-demand runner's registration is removed. GitHub answers 204 for any ID, so only the recorded ID,
+// or IDs found under the exact recorded name, are ever deleted.
+enum StopRule {
+    static func apply(_ registration: RecordedRegistration, registrations: RunnerRegistrations) async -> StopOutcome {
+        if registration.runnerId != nil {
+            return await delete(registration, registrations: registrations)
+        }
+        return await deleteByName(registration, registrations: registrations)
+    }
+
+    static func describe(_ hold: Hold) -> String {
+        switch hold.reason {
+        case .rateLimited:
+            return "rate limited until \(DoctorJobs.clockTime(hold.untilDate))"
+        case .missingPermission(let message):
+            return "held until \(DoctorJobs.clockTime(hold.untilDate)): \(message)"
+        }
+    }
+
+    private static func delete(_ registration: RecordedRegistration, registrations: RunnerRegistrations) async -> StopOutcome {
+        switch await registrations.delete(registration) {
+        case .deleted:
+            return .gone
+        case .notFound:
+            // The DELETE does not document a 404, so only a second "not found" for the same ID counts as gone.
+            switch await registrations.check(registration) {
+            case .gone:
+                return .gone
+            case .exists:
+                return .retry("runner \(registration.runnerId ?? 0) answered 404 to its delete but is still listed")
+            case .held(let hold):
+                return .retry(describe(hold))
+            case .failed(let message):
+                return .retry(message)
+            }
+        case .busy(let message):
+            return .busy(message)
+        case .held(let hold):
+            return .retry(describe(hold))
+        case .failed(let message):
+            return .retry(message)
+        }
+    }
+
+    // A runner whose ID sand never received never ran run.sh, so it can hold no job.
+    private static func deleteByName(_ registration: RecordedRegistration, registrations: RunnerRegistrations) async -> StopOutcome {
+        switch await registrations.find(registration) {
+        case .none:
+            return .gone
+        case .held(let hold):
+            return .retry(describe(hold))
+        case .failed(let message):
+            return .retry(message)
+        case .found(let ids):
+            for id in ids {
+                let found = RecordedRegistration(
+                    apiURL: registration.apiURL,
+                    appId: registration.appId,
+                    scope: registration.scope,
+                    runnerName: registration.runnerName,
+                    runnerId: id
+                )
+                let outcome = await delete(found, registrations: registrations)
+                guard outcome == .gone else {
+                    return outcome
+                }
+            }
+            switch await registrations.find(registration) {
+            case .none:
+                return .gone
+            case .found:
+                return .retry("runner \(registration.runnerName) is still listed after its delete")
+            case .held(let hold):
+                return .retry(describe(hold))
+            case .failed(let message):
+                return .retry(message)
+            }
+        }
+    }
+}
+
+struct VMTeardown: Sendable {
+    let tart: Tart
+    let logger: Logger
+
+    // VMDestroyer can fail silently between its stop and delete, so only a list without the name proves the VM is gone.
+    func destroy(_ name: String) async -> Bool {
+        do {
+            try await VMDestroyer(tart: tart, logger: logger).destroy(name: name)
+        } catch {
+            logger.warning("teardown of VM \(name) failed: \(String(describing: error))")
+        }
+        do {
+            return try await !tart.list().contains { $0.name == name }
+        } catch {
+            logger.warning("cannot list VMs to confirm \(name) is gone: \(String(describing: error))")
+            return false
+        }
+    }
+
+    // Unknown counts as running, so a VM sand cannot see is never taken for gone.
+    func isRunning(_ name: String) async -> Bool {
+        guard let vms = try? await tart.list() else {
+            return true
+        }
+        return vms.first { $0.name == name }?.running ?? false
+    }
+}

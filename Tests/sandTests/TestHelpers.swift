@@ -54,6 +54,11 @@ final class FakeGitHubSession: URLSessionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var answers: [String: [Answer]] = [:]
     private var recorded: [URLRequest] = []
+    private let log: EventLog?
+
+    init(log: EventLog? = nil) {
+        self.log = log
+    }
 
     var requests: [URLRequest] {
         lock.withLock { recorded }
@@ -80,6 +85,7 @@ final class FakeGitHubSession: URLSessionProtocol, @unchecked Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url ?? URL(string: "https://api.github.com")!
         let key = Self.key(method: request.httpMethod ?? "GET", url: url)
+        log?.append(key)
         let answer: Answer? = lock.withLock {
             recorded.append(request)
             guard let queue = answers[key], let first = queue.first else {
@@ -131,5 +137,30 @@ final class ManualDemandClock: Sendable {
 
     func at(_ offset: Duration) -> ContinuousClock.Instant {
         base + offset
+    }
+}
+
+/// Events from several fakes in the order they happened, so a test can check that a DELETE precedes a tart stop.
+final class EventLog: Sendable {
+    private let events = Mutex<[String]>([])
+
+    var entries: [String] {
+        events.withLock { $0 }
+    }
+
+    func append(_ event: String) {
+        events.withLock { $0.append(event) }
+    }
+
+    func count(_ prefix: String) -> Int {
+        entries.filter { $0.hasPrefix(prefix) }.count
+    }
+
+    func first(_ prefix: String) -> Int? {
+        entries.firstIndex { $0.hasPrefix(prefix) }
+    }
+
+    func last(_ prefix: String) -> Int? {
+        entries.lastIndex { $0.hasPrefix(prefix) }
     }
 }

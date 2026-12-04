@@ -4,6 +4,8 @@ import Testing
 
 /// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
 /// SSH handlers are picked by a substring of the remote command and get the 1-based call number for it.
+/// With `tracksClones`, `tart list` shows only the VMs cloned and not deleted, each with its own running state;
+/// otherwise it always shows `vmName`, running while any VM runs.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
     typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
@@ -11,6 +13,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias TartHook = @Sendable (_ arguments: [String]) async -> Void
 
     let vmName: String
+    let tracksClones: Bool
+    let log: EventLog?
     private let lock = NSLock()
     private var execHandlers: [(match: String, handler: ExecHandler)] = []
     private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
@@ -18,9 +22,26 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var tartHooks: [String: TartHook] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
+    private var vms: [String: Bool] = [:]
+    private var tartFailures: [String: Int] = [:]
 
-    init(vmName: String) {
+    init(vmName: String, tracksClones: Bool = false, log: EventLog? = nil) {
         self.vmName = vmName
+        self.tracksClones = tracksClones
+        self.log = log
+    }
+
+    /// The next `times` calls of a tart subcommand, such as "delete", fail without doing anything.
+    func failTart(_ subcommand: String, times: Int) {
+        lock.withLock { tartFailures[subcommand] = times }
+    }
+
+    func isListed(_ name: String) -> Bool {
+        lock.withLock { vms[name] != nil }
+    }
+
+    func isRunning(_ name: String) -> Bool {
+        lock.withLock { tracksClones ? vms[name] == true : vmRunning }
     }
 
     func onExec(_ match: String, _ handler: @escaping ExecHandler) {
@@ -77,10 +98,17 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
 
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
         if executable == "tart" {
-            lock.withLock { vmRunning = true }
+            let name = arguments.dropFirst().first ?? vmName
+            log?.append("tart run \(name)")
+            lock.withLock {
+                vmRunning = true
+                if tracksClones {
+                    vms[name] = true
+                }
+            }
             return ProcessHandle(
                 waitAsync: { [self] in
-                    while lock.withLock({ vmRunning }) {
+                    while isRunning(name) {
                         try await Task.sleep(nanoseconds: 10_000_000)
                     }
                     return succeeded()
@@ -110,10 +138,37 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         if let hook = lock.withLock({ arguments.first.flatMap { tartHooks[$0] } }) {
             await hook(arguments)
         }
-        switch arguments.first {
+        let subcommand = arguments.first ?? ""
+        let name = subcommand == "clone" ? arguments.dropFirst(2).first : arguments.dropFirst().first
+        log?.append((["tart", subcommand] + (subcommand == "list" ? [] : [name].compactMap { $0 })).joined(separator: " "))
+        let fails = lock.withLock { () -> Bool in
+            guard let remaining = tartFailures[subcommand], remaining > 0 else {
+                return false
+            }
+            tartFailures[subcommand] = remaining - 1
+            return true
+        }
+        if fails {
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "tart \(subcommand) failed", command: ["tart"] + arguments)
+        }
+        switch subcommand {
         case "list":
+            if tracksClones {
+                let listed = lock.withLock { vms.sorted { $0.key < $1.key } }
+                return succeeded("[" + listed.map { #"{"Name":"\#($0.key)","Running":\#($0.value)}"# }.joined(separator: ",") + "]")
+            }
             let running = lock.withLock { vmRunning }
             return succeeded(#"[{"Name":"\#(vmName)","Running":\#(running)}]"#)
+        case "clone":
+            if tracksClones, let name {
+                lock.withLock { vms[name] = false }
+            }
+            return succeeded()
+        case "delete":
+            if tracksClones, let name {
+                lock.withLock { vms[name] = nil }
+            }
+            return succeeded()
         case "ip":
             let wait = Int(arguments.last ?? "") ?? 0
             let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
@@ -125,7 +180,12 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             }
             return try await handler(call)
         case "stop":
-            lock.withLock { vmRunning = false }
+            lock.withLock {
+                vmRunning = false
+                if tracksClones, let name, vms[name] != nil {
+                    vms[name] = false
+                }
+            }
             return succeeded()
         default:
             return succeeded()
