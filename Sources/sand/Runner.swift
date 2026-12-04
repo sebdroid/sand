@@ -13,8 +13,15 @@ struct Runner: Sendable {
     private let logger: Logger
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
-    private let sshRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+    private let sshRetryDelays: [TimeInterval]
+    private let sshWaitInterval: TimeInterval
+    private let healthCheckProbeTimeout: TimeInterval
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
+    static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+    static let defaultSSHWaitInterval: TimeInterval = 1
+    // ConnectTimeout only covers the TCP connect and the ssh handshake, not authentication or the command.
+    static let defaultHealthCheckProbeTimeout: TimeInterval = 60
+    static let healthCheckMaxProbeErrors = 3
 
     enum RunnerError: Error {
         case missingGitHub
@@ -36,7 +43,10 @@ struct Runner: Sendable {
         vmName: String,
         logLabel: String,
         logLevel: LogLevel,
-        logSink: LogFileSink?
+        logSink: LogFileSink?,
+        sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays,
+        sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval,
+        healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     ) {
         self.tart = tart
         self.github = github
@@ -47,6 +57,9 @@ struct Runner: Sendable {
         self.shutdownCoordinator = shutdownCoordinator
         self.control = control
         self.vmName = vmName
+        self.sshRetryDelays = sshRetryDelays
+        self.sshWaitInterval = sshWaitInterval
+        self.healthCheckProbeTimeout = healthCheckProbeTimeout
         self.logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
     }
@@ -123,6 +136,8 @@ struct Runner: Sendable {
         } catch {
             logger.debug("delete leftover VM \(name) skipped: \(String(describing: error))")
         }
+        // The preflight stop and leftover delete above swallow cancellation.
+        try Task.checkCancellation()
         logger.info("clone VM \(name) from \(source)")
         do {
             try await tart.clone(source: source, name: name)
@@ -136,6 +151,10 @@ struct Runner: Sendable {
         } catch {
             await shutdownCoordinator.cleanup(reason: "apply VM config failed")
             throw error
+        }
+        if Task.isCancelled {
+            await shutdownCoordinator.cleanup(reason: "cancelled before boot")
+            throw CancellationError()
         }
         let runOptions = Tart.RunOptions(
             directoryMounts: directoryMounts,
@@ -375,24 +394,38 @@ struct Runner: Sendable {
 
     private func resolveRunnerPlatform(ssh: SSHClient) async throws -> String {
         let output = try await execWithRetry(command: "uname -s; uname -m", ssh: ssh, stage: "runner platform")?.stdout ?? ""
-        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard lines.count >= 2, let platform = RunnerAsset.platform(os: lines[0], arch: lines[1]) else {
+        guard let platform = Runner.runnerPlatform(unameOutput: output) else {
             throw RunnerError.unsupportedRunnerPlatform(output)
         }
         return platform
     }
 
+    // The guest's login profile can print anything before uname runs, so only the last two lines are uname's.
+    static func runnerPlatform(unameOutput: String) -> String? {
+        let lines = Array(
+            unameOutput
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .suffix(2)
+        )
+        guard lines.count == 2 else {
+            return nil
+        }
+        return RunnerAsset.platform(os: lines[0], arch: lines[1])
+    }
+
     private func waitForSSH(ssh: SSHClient) async -> Bool {
         var attempt = 0
         var stoppedChecks = 0
-        let maxRetries = ssh.config.connectMaxRetries
+        let maxRetries = ssh.config.resolvedConnectMaxRetries
         var lastStatus: Tart.VMStatus?
         var lastStatusError: String?
         var lastSSHError: String?
         var loginRejectionLogged = false
-        logger.debug("waitForSSH start (vm=\(vmName), maxRetries=\(maxRetries.map(String.init) ?? "nil"))")
+        logger.debug("waitForSSH start (vm=\(vmName), maxRetries=\(maxRetries))")
         while true {
-            if let maxRetries, attempt >= maxRetries {
+            if attempt >= maxRetries {
                 let statusLabel = lastStatus.map(statusLabel) ?? "unknown"
                 let statusErrorLabel = lastStatusError ?? "none"
                 let sshErrorLabel = lastSSHError ?? "none"
@@ -418,7 +451,7 @@ struct Runner: Sendable {
                     }
                     logger.info("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), retrying")
                     do {
-                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                        try await Task.sleep(nanoseconds: nanos(from: sshWaitInterval))
                     } catch {
                         return false
                     }
@@ -441,13 +474,9 @@ struct Runner: Sendable {
                     loginRejectionLogged = true
                     logger.warning("SSH login rejected for \(ssh.config.user)@\(ssh.host), check vm.ssh.user and vm.ssh.password")
                 }
-                if let maxRetries {
-                    logger.info("SSH not ready, retrying in 1s (attempt \(attempt)/\(maxRetries))")
-                } else {
-                    logger.info("SSH not ready, retrying in 1s (attempt \(attempt))")
-                }
+                logger.info("SSH not ready, retrying in 1s (attempt \(attempt)/\(maxRetries))")
                 do {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try await Task.sleep(nanoseconds: nanos(from: sshWaitInterval))
                 } catch {
                     return false
                 }
@@ -509,14 +538,9 @@ struct Runner: Sendable {
         }
     }
 
-    private func resolveHealthCheckIP(name: String, interval: TimeInterval) async -> String? {
+    private func resolveHealthCheckIP(name: String, interval: TimeInterval) async throws -> String {
         let waitSeconds = max(5, Int(min(interval, 10)))
-        do {
-            return try await tart.ip(name: name, wait: waitSeconds)
-        } catch {
-            logger.debug("healthCheck failed to resolve IP: \(String(describing: error))")
-            return nil
-        }
+        return try await tart.ip(name: name, wait: waitSeconds)
     }
 
     private func startHealthCheck(
@@ -547,6 +571,8 @@ struct Runner: Sendable {
             let healthCheckLabel = commandSummary(healthCheck.command)
             let healthCheckDescriptor = healthCheckLabel.isEmpty ? "healthCheck" : "healthCheck (\(healthCheckLabel))"
             logger.info("healthCheck command: \(healthCheck.command)")
+            let maxProbeErrors = Runner.healthCheckMaxProbeErrors
+            var consecutiveProbeErrors = 0
             while !Task.isCancelled {
                 self.logger.debug("healthCheck tick (vm=\(vmName))")
                 do {
@@ -571,14 +597,14 @@ struct Runner: Sendable {
                     logger.warning("Failed to check VM \(vmName) running state: \(String(describing: error))")
                 }
                 do {
-                    guard let ip = await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval) else {
-                        self.logger.debug("healthCheck failed to resolve IP; retrying")
-                        continue
-                    }
+                    let ip = try await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval)
                     self.logger.debug("healthCheck resolved IP: \(ip)")
                     let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh)
                     let probeCommand = wrapHealthCheckCommand(healthCheck.command)
-                    let result = try await probe.exec(command: probeCommand)
+                    let result = try await runWithTimeout(healthCheckProbeTimeout) {
+                        try await probe.exec(command: probeCommand)
+                    }
+                    consecutiveProbeErrors = 0
                     let output = result?.stdout ?? ""
                     let exitCode = parseHealthCheckExitCode(output: output) ?? 1
                     self.logger.debug("healthCheck exit code \(exitCode)")
@@ -601,7 +627,18 @@ struct Runner: Sendable {
                         }
                     }
                 } catch {
-                    logger.warning("\(healthCheckDescriptor) error (will retry): \(String(describing: error))")
+                    if Task.isCancelled {
+                        return
+                    }
+                    consecutiveProbeErrors += 1
+                    let count = "\(consecutiveProbeErrors)/\(maxProbeErrors)"
+                    if consecutiveProbeErrors >= maxProbeErrors {
+                        logger.warning("\(healthCheckDescriptor) error (\(count)), marking healthCheck failed: \(String(describing: error))")
+                        await state.markFailed(message: "probe failed \(maxProbeErrors) times in a row")
+                        await control.terminateProvisioning()
+                        return
+                    }
+                    logger.warning("\(healthCheckDescriptor) error (\(count), will retry): \(String(describing: error))")
                 }
                 do {
                     try await Task.sleep(nanoseconds: nanos(from: healthCheck.interval))
@@ -654,51 +691,41 @@ struct Runner: Sendable {
     ) async -> ProvisionerOutcome {
         let displayCommand = Runner.redact(command, secrets: secrets)
         logScript(displayCommand)
-        var attempt = 0
-        while true {
-            do {
-                let commandLabel = commandSummary(displayCommand)
-                let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
-                logger.debug("\(labeledCommand) starting (attempt \(attempt + 1))")
-                let handle = try ssh.start(command: command)
-                await control.setProvisioningHandle(handle)
-                logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
-                let outcome = await awaitProvisionerCommand(handle: handle, healthCheckState: healthCheckState)
-                switch outcome {
-                case let .completed(result):
-                    let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
-                    let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
-                    logIfNonEmpty(label: stdoutLabel, text: result.stdout)
-                    logIfNonEmpty(label: stderrLabel, text: result.stderr)
-                    let completionLabel = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
-                    logger.info("\(completionLabel) completed with exit code \(result.exitCode)")
-                    if isRunnerCommand(command) {
-                        logger.warning("github runner exited with code \(result.exitCode)")
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .completed(result)
-                case let .failed(error):
-                    if await retrySSHIfNeeded(error: error, stage: "provisioner", attempt: &attempt) {
-                        await control.clearProvisioningHandle(handle)
-                        continue
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .failed(error)
-                case let .healthCheckFailed(message):
-                    logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
-                    await control.terminateProvisioning()
-                    Task.detached {
-                        _ = try? await handle.waitAsync()
-                    }
-                    await control.clearProvisioningHandle(handle)
-                    return .healthCheckFailed(message)
-                }
-            } catch {
-                if await retrySSHIfNeeded(error: error, stage: "provisioner", attempt: &attempt) {
-                    continue
-                }
-                return .failed(error)
+        let commandLabel = commandSummary(displayCommand)
+        let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
+        logger.debug("\(labeledCommand) starting")
+        let handle: ProcessHandle
+        do {
+            handle = try ssh.start(command: command)
+        } catch {
+            return .failed(error)
+        }
+        await control.setProvisioningHandle(handle)
+        logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
+        let outcome = await awaitProvisionerCommand(handle: handle, healthCheckState: healthCheckState)
+        switch outcome {
+        case let .completed(result):
+            let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
+            let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
+            logIfNonEmpty(label: stdoutLabel, text: result.stdout)
+            logIfNonEmpty(label: stderrLabel, text: result.stderr)
+            logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
+            if isRunnerCommand(command) {
+                logger.warning("github runner exited with code \(result.exitCode)")
             }
+            await control.clearProvisioningHandle(handle)
+            return .completed(result)
+        case let .failed(error):
+            await control.clearProvisioningHandle(handle)
+            return .failed(error)
+        case let .healthCheckFailed(message):
+            logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
+            await control.terminateProvisioning()
+            Task.detached {
+                _ = try? await handle.waitAsync()
+            }
+            await control.clearProvisioningHandle(handle)
+            return .healthCheckFailed(message)
         }
     }
 
