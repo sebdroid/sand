@@ -42,6 +42,7 @@ sand run --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
 sand doctor --config config.yml
+sand doctor --jobs --config config.yml
 ```
 
 ## Local test suite
@@ -246,6 +247,16 @@ Each type takes whatever it leaves out from `defaults`. A server offers every ty
 Every runner of a type carries the labels `self-hosted`, the OS, `ARM64`, `sand` and the type name, followed by any `extraLabels`. `sand validate` prints each type on each server with its targets, labels, warm VMs and caps. To limit a Mac to some types and `runners` entries, pass `--only <name>` once for each. A `runners` entry can also move to on demand with `warm: 0`, or keep one VM warm and allow more with `maxRunners`.
 
 Sand does not boot VMs on demand yet, so `sand run` refuses a file that uses runner types or asks for on-demand VMs, and `--only` lets it start the other entries in the meantime. [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key and says what each one does. Because `defaults`, `runnerTypes`, `github` and `pollInterval` are now sections of their own, a YAML anchor kept under one of those names has to move under a key that starts with `x-`.
+
+### Checking the job queue
+
+If you use `runnerTypes` and `github` and want to see what sand will read from GitHub before it boots anything on demand, run `sand doctor --jobs --config config.yml`. Once the config passes its checks, sand reads the queue of every server under `github` once, the way the scheduler will. For each App installation it prints whether it is reachable, the permissions it was granted next to the ones sand needs, how many repositories it watches, the runner groups the routes use, and every queued job with the route it would get or the reason it gets none.
+
+It also estimates how long one round through all the watched repositories takes at the server's `pollInterval`, and warns when that is longer than five minutes, because a queued job can wait that long before sand sees it. Narrowing the App's repository selection shortens the round.
+
+The check fails when a server cannot be reached, the App is not installed on a target, an installation is suspended or lacks a permission, GitHub asks sand to wait, a watched repository cannot be read, or a route names a runner group that does not exist. A job that matches no route is not a failure, since jobs for GitHub-hosted runners and other self-hosted runners wait in the same queue. Every installation needs Actions read, organizations need Self-hosted runners write, and repositories with a repository runner need Administration write, as [permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) lists for the endpoints sand uses.
+
+The check changes nothing on GitHub. Apart from the installation token that every sand run requests, it only sends GET requests to the [workflow runs](https://docs.github.com/en/rest/actions/workflow-runs), [workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) and [runner groups](https://docs.github.com/en/rest/actions/self-hosted-runner-groups) endpoints.
 
 ### Caching
 

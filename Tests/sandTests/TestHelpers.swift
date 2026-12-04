@@ -1,4 +1,6 @@
 import Foundation
+import Synchronization
+@testable import sand
 
 enum TestHelperError: Error {
     case invalidTokenPartsCount
@@ -37,4 +39,97 @@ func base64URLDecode(_ value: String) throws -> Data {
         throw NSError(domain: "base64", code: 1)
     }
     return data
+}
+
+final class FakeGitHubSession: URLSessionProtocol, @unchecked Sendable {
+    enum Answer {
+        case http(status: Int, headers: [String: String], body: Data)
+        case nonHTTP
+    }
+
+    struct MissingAnswer: Error {
+        let key: String
+    }
+
+    private let lock = NSLock()
+    private var answers: [String: [Answer]] = [:]
+    private var recorded: [URLRequest] = []
+
+    var requests: [URLRequest] {
+        lock.withLock { recorded }
+    }
+
+    static func key(method: String, url: URL) -> String {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery
+        return "\(method) \(url.path)" + (query.map { "?\($0)" } ?? "")
+    }
+
+    // Answers for one key play in order, and the last one repeats.
+    func answer(_ method: String, _ pathAndQuery: String, status: Int, headers: [String: String] = [:], body: String = "") {
+        enqueue(.http(status: status, headers: headers, body: Data(body.utf8)), for: "\(method) \(pathAndQuery)")
+    }
+
+    func answerWithoutHTTP(_ method: String, _ pathAndQuery: String) {
+        enqueue(.nonHTTP, for: "\(method) \(pathAndQuery)")
+    }
+
+    private func enqueue(_ answer: Answer, for key: String) {
+        lock.withLock { answers[key, default: []].append(answer) }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url ?? URL(string: "https://api.github.com")!
+        let key = Self.key(method: request.httpMethod ?? "GET", url: url)
+        let answer: Answer? = lock.withLock {
+            recorded.append(request)
+            guard let queue = answers[key], let first = queue.first else {
+                return nil
+            }
+            if queue.count > 1 {
+                answers[key] = Array(queue.dropFirst())
+            }
+            return first
+        }
+        switch answer {
+        case let .http(status, headers, body):
+            return (body, HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!)
+        case .nonHTTP:
+            return (Data(), URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil))
+        case nil:
+            throw MissingAnswer(key: key)
+        }
+    }
+}
+
+// Instants are a fixed base plus an offset, and the wall clock moves on its own, so tests can make it jump.
+final class ManualDemandClock: Sendable {
+    let base = ContinuousClock.now
+    let startDate: Date
+    private let offsets = Mutex<(instant: Duration, date: TimeInterval)>((.zero, 0))
+
+    init(date: Date = Date(timeIntervalSince1970: 1_800_000_000)) {
+        startDate = date
+    }
+
+    var clock: DemandClock {
+        DemandClock(
+            instant: { [self] in base + offsets.withLock { $0.instant } },
+            date: { [self] in startDate.addingTimeInterval(offsets.withLock { $0.date }) }
+        )
+    }
+
+    func advance(by duration: Duration) {
+        offsets.withLock {
+            $0.instant += duration
+            $0.date += duration.seconds
+        }
+    }
+
+    func moveWallClock(by seconds: TimeInterval) {
+        offsets.withLock { $0.date += seconds }
+    }
+
+    func at(_ offset: Duration) -> ContinuousClock.Instant {
+        base + offset
+    }
 }

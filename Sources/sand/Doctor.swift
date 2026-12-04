@@ -15,6 +15,8 @@ struct Doctor: AsyncParsableCommand {
     var logLevel: LogLevelOptions
     @Option(name: .shortAndLong, help: "Config file to check (default: \(Config.defaultPath)).")
     var config: String?
+    @Flag(name: .long, help: "Also read the queued jobs on each github server and show the route each would get. Sends only GET requests, plus the token mint every run makes.")
+    var jobs = false
 
     func run() async throws {
         var stderr = StderrOutputStream()
@@ -52,7 +54,23 @@ struct Doctor: AsyncParsableCommand {
         }
         let configPath = Config.expandPath(config ?? Config.defaultPath)
         report("- config at \(configPath)")
-        issues.append(contentsOf: checkConfig(at: configPath, explicit: config != nil))
+        let loaded = loadConfig(at: configPath, explicit: config != nil)
+        issues.append(contentsOf: loaded.issues)
+        if jobs {
+            let session = GitHubTransport.makeDemandSession()
+            let detector = GuestOSDetector()
+            let checked = await DoctorJobs.afterConfigCheck(
+                config: loaded.config,
+                issues: loaded.issues,
+                session: session,
+                auth: DoctorJobs.appAuth,
+                guest: { detector.guest(for: $0) },
+                clock: .system
+            )
+            session.finishTasksAndInvalidate()
+            checked.lines.forEach(report)
+            issues.append(contentsOf: checked.issues)
+        }
         return issues
     }
 
@@ -67,18 +85,22 @@ struct Doctor: AsyncParsableCommand {
     }
 
     func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
+        loadConfig(at: path, explicit: explicit).issues
+    }
+
+    func loadConfig(at path: String, explicit: Bool) -> (config: Config?, issues: [ConfigValidationIssue]) {
         guard FileManager.default.fileExists(atPath: path) else {
-            return [ConfigValidationIssue(
+            return (nil, [ConfigValidationIssue(
                 severity: explicit ? .error : .warning,
                 message: explicit
                     ? "Config file not found at \(path)."
                     : "No config file at \(path); pass --config to check one."
-            )]
+            )])
         }
         return validateConfig(at: path)
     }
 
-    private func validateConfig(at path: String) -> [ConfigValidationIssue] {
+    private func validateConfig(at path: String) -> (config: Config?, issues: [ConfigValidationIssue]) {
         do {
             let config = try Config.load(path: path)
             let detector = GuestOSDetector()
@@ -86,9 +108,9 @@ struct Doctor: AsyncParsableCommand {
             var issues = validator.validate(config)
             issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
-            return issues
+            return (config, issues)
         } catch {
-            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
+            return (nil, [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")])
         }
     }
 
