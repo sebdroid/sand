@@ -22,6 +22,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
     static let tickInterval: Duration = .seconds(5)
+    // A warm slot reports its next boot within a second of a clean run, after deleting the VM.
+    static let warmRestartLimit: Duration = .seconds(5)
     static let staleIntervals = 2.5
     static let shutdownDeleteLimit: Duration = .seconds(10)
     static let imageRetry: Duration = .seconds(60)
@@ -74,6 +76,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         var phase: RunnerPhase = .gone
         var since: ContinuousClock.Instant
         var bootedAt: ContinuousClock.Instant
+        var restartingSince: ContinuousClock.Instant?
         var runnerName: String?
         var take: JobTake?
     }
@@ -170,6 +173,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     var pollsInFlight: Int {
         clients.filter(\.polling).count
+    }
+
+    // No poll and no pass under way.
+    var settled: Bool {
+        pollsInFlight == 0 && !stepping
     }
 
     var runnerPhases: [String: RunnerPhase] {
@@ -371,6 +379,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             warm.phase = .booting
             warm.since = now
             warm.bootedAt = now
+            warm.restartingSince = nil
             warm.runnerName = nil
         case .started(let runnerName):
             warm.phase = .starting
@@ -381,8 +390,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .busy:
             warm.phase = .busy
             warm.take = namedBusy(warm.runnerName) ? nil : JobTake(at: now, until: now + pollInterval(route: warm.info.routeIndex), bootedForJob: nil)
-        case .finished:
+        case .finished(let jobSeen, let exitCode):
             warm.phase = .gone
+            warm.restartingSince = jobSeen && exitCode == 0 ? now : nil
             for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
                 clients[index].poked = true
             }
@@ -553,12 +563,18 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         return guest != .linux
     }
 
-    // A warm runner is supply only while it boots, starts or listens. Its listener gets the same 2-minute
-    // fallback as an on-demand one. Between two VMs it is passed only for a take that still holds.
+    // A warm runner is supply while it boots, starts or listens, and as chosen while it restarts after a clean run, so
+    // a job GitHub releases at that run's end boots nothing. Otherwise between two VMs it is passed only for a take
+    // that still holds. Its listener gets the same 2-minute fallback as an on-demand one.
     private func warmRunner(_ warm: WarmState, now: ContinuousClock.Instant) -> PickerRunner? {
         var phase = warm.phase
+        var startedAt = warm.bootedAt
         if phase == .starting, now - warm.since >= TrackedRunner.listeningFallback {
             phase = .listening(since: warm.since + TrackedRunner.listeningFallback, fromMarker: false)
+        }
+        if phase == .gone, let since = warm.restartingSince, now - since < Self.warmRestartLimit {
+            phase = .chosen
+            startedAt = since
         }
         guard phase != .gone || warm.take.map({ $0.until >= now }) == true else {
             return nil
@@ -571,7 +587,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             phase: phase,
             warm: true,
             bootedFor: nil,
-            startedAt: warm.bootedAt,
+            startedAt: startedAt,
             take: warm.take
         )
     }

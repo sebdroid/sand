@@ -130,8 +130,8 @@ struct PickerRunner: Sendable, Equatable {
     let routeIndex: Int
     let runnerName: String?
     let scope: RunnerScope?
-    // A warm runner is supply only in booting, starting or listening; any other phase leaves it out. A runner that
-    // ended while its take still holds is passed as gone, for that take only.
+    // A warm runner is supply only in chosen (restarting after a clean run), booting, starting or listening; any other
+    // phase leaves it out. A runner that ended while its take still holds is passed as gone, for that take only.
     let phase: RunnerPhase
     let warm: Bool
     let bootedFor: BootDelayKey?
@@ -142,7 +142,7 @@ struct PickerRunner: Sendable, Equatable {
     // nil in a phase that takes no job.
     var progress: BootProgress? {
         let milestone: BootMilestone? = switch (phase, warm) {
-        case (.chosen, false): .chosen
+        case (.chosen, _): .chosen
         case (.cloning, false): .cloning
         case (.booting, _), (.starting, true): .vmBooted
         case (.registering, false): .runnerUnpacked
@@ -477,7 +477,7 @@ private struct PickerPass {
         }
         if runner.warm {
             switch runner.phase {
-            case .booting, .starting, .listening:
+            case .chosen, .booting, .starting, .listening:
                 return true
             default:
                 return false
