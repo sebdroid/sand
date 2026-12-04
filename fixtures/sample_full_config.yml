@@ -6,6 +6,7 @@ runners:
         type: oci
         image: "ghcr.io/cirruslabs/ubuntu:latest"
         refresh: 1d
+      guest: linux
       hardware:
         ramGb: null
         cpuCores: null

@@ -1,0 +1,134 @@
+import Foundation
+import Testing
+@testable import sand
+
+final class GuestOSDetectorTests {
+    private let home: URL
+    private let detector: GuestOSDetector
+
+    deinit {
+        try? FileManager.default.removeItem(at: home)
+    }
+
+    init() throws {
+        home = FileManager.default.temporaryDirectory.appendingPathComponent("tart-home-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        detector = GuestOSDetector(tartHome: home)
+    }
+
+    private func write(_ contents: String, at path: String) throws {
+        let url = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try contents.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func oci(_ image: String) -> Config.VMSource {
+        Config.VMSource(type: .oci, image: image, name: nil)
+    }
+
+    private func local(_ name: String) -> Config.VMSource {
+        Config.VMSource(type: .local, image: nil, name: name)
+    }
+
+    @Test func readsTheOSOfACachedImage() throws {
+        try write(#"{"version":1,"os":"linux"}"#, at: "cache/OCIs/ghcr.io/cirruslabs/ubuntu/22.04/config.json")
+        try write(#"{"version":1,"os":"darwin"}"#, at: "cache/OCIs/ghcr.io/cirruslabs/macos-runner/tahoe/config.json")
+        #expect(detector.guest(for: oci("ghcr.io/cirruslabs/ubuntu:22.04")) == .linux)
+        #expect(detector.guest(for: oci("ghcr.io/cirruslabs/macos-runner:tahoe")) == .macos)
+    }
+
+    @Test func aMissingOSMeansMacOS() throws {
+        try write(#"{"version":1}"#, at: "vms/golden/config.json")
+        #expect(detector.guest(for: local("golden")) == .macos)
+    }
+
+    @Test func findsTheCacheEntryForEveryFormOfImageName() throws {
+        try write(#"{"os":"linux"}"#, at: "cache/OCIs/ghcr.io/org/team/img/latest/config.json")
+        try write(#"{"os":"linux"}"#, at: "cache/OCIs/ghcr.io/org/img/sha256:abc123/config.json")
+        try write(#"{"os":"linux"}"#, at: "cache/OCIs/registry.local%3A5000/img/v1/config.json")
+        #expect(detector.guest(for: oci("ghcr.io/org/team/img")) == .linux)
+        #expect(detector.guest(for: oci("oci://ghcr.io/org/team/img:latest")) == .linux)
+        #expect(detector.guest(for: oci("ghcr.io/org/img@sha256:abc123")) == .linux)
+        #expect(detector.guest(for: oci("registry.local:5000/img:v1")) == .linux)
+        #expect(detector.guest(for: oci("registry.local:5000/img")) == nil)
+    }
+
+    @Test func followsTheTagLinkTartCreates() throws {
+        try write(#"{"os":"linux"}"#, at: "cache/OCIs/ghcr.io/org/img/sha256:abc123/config.json")
+        try FileManager.default.createSymbolicLink(
+            at: home.appendingPathComponent("cache/OCIs/ghcr.io/org/img/latest"),
+            withDestinationURL: home.appendingPathComponent("cache/OCIs/ghcr.io/org/img/sha256:abc123")
+        )
+        #expect(detector.guest(for: oci("ghcr.io/org/img:latest")) == .linux)
+    }
+
+    @Test func anythingUnexpectedIsUnknown() throws {
+        try write("not json", at: "vms/garbage/config.json")
+        try write(#"["darwin"]"#, at: "vms/array/config.json")
+        try write(#"{"os":"windows"}"#, at: "vms/windows/config.json")
+        try write(#"{"os":1}"#, at: "vms/number/config.json")
+        try write(#"{"os":null}"#, at: "vms/null/config.json")
+        try FileManager.default.createDirectory(at: home.appendingPathComponent("vms/folder/config.json"), withIntermediateDirectories: true)
+        try write(#"{"os":"linux","pad":"\#(String(repeating: "x", count: GuestOSDetector.maxConfigBytes))"}"#, at: "vms/huge/config.json")
+        for name in ["garbage", "array", "windows", "number", "null", "folder", "huge", "missing"] {
+            #expect(detector.guest(for: local(name)) == nil, "\(name)")
+        }
+    }
+
+    @Test func malformedNamesAreUnknownWithoutLeavingTartHome() throws {
+        try write(#"{"os":"linux"}"#, at: "vms/golden/config.json")
+        try write(#"{"os":"linux"}"#, at: "cache/OCIs/img/latest/config.json")
+        for image in ["img", "ghcr.io/../img", "ghcr.io//img", "ghcr.io/img:", "ghcr.io/img@", "/img", ""] {
+            #expect(detector.guest(for: oci(image)) == nil, "\(image)")
+        }
+        for name in ["../vms/golden", "a/b", "..", ""] {
+            #expect(detector.guest(for: local(name)) == nil, "\(name)")
+        }
+    }
+
+    @Test func tartHomeFollowsTheEnvironment() {
+        #expect(GuestOSDetector(environment: ["TART_HOME": "/srv/tart"]).tartHome.path == "/srv/tart")
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tart").path
+        #expect(GuestOSDetector(environment: [:]).tartHome.path == home)
+        #expect(GuestOSDetector(environment: ["TART_HOME": ""]).tartHome.path == home)
+    }
+
+    @Test func vmGuestOverridesTheImage() throws {
+        try write(#"{"os":"darwin"}"#, at: "vms/golden/config.json")
+        let vm = Config.VM(source: local("golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        #expect(detector.guest(for: vm) == .linux)
+        let unknown = Config.VM(source: local("missing"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "macos")
+        #expect(detector.guest(for: unknown) == .macos)
+    }
+
+    @Test func vmGuestIsDecodedAndValidated() throws {
+        let yaml = """
+        runners:
+          - name: runner-1
+            vm:
+              source:
+                type: local
+                name: golden
+              guest: linux
+            provisioner:
+              type: script
+              config:
+                run: "true"
+          - name: runner-2
+            vm:
+              source:
+                type: local
+                name: golden
+              guest: windows
+            provisioner:
+              type: script
+              config:
+                run: "true"
+        """
+        let config = try Config.load(path: try writeTempFile(contents: yaml).path)
+        #expect(config.runners[0].vm.guestOverride == .linux)
+        #expect(config.runners[1].vm.guestOverride == nil)
+        let errors = ConfigValidator().validate(config).filter { $0.severity == .error }.map(\.message)
+        #expect(errors == ["runner runner-2: vm.guest must be macos or linux, not 'windows'."])
+    }
+}

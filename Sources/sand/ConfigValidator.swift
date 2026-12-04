@@ -11,6 +11,8 @@ struct ConfigValidationIssue: Equatable {
 }
 
 final class ConfigValidator {
+    static let macOSGuestsPerHost = 2
+
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         if config.runners.isEmpty {
@@ -76,6 +78,19 @@ final class ConfigValidator {
         return issues
     }
 
+    // Entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
+    func validateMacOSGuests(_ config: Config, detector: GuestOSDetector) -> [ConfigValidationIssue] {
+        let macOS = config.runners.filter { detector.guest(for: $0.vm) == .macos }
+        guard macOS.count > Self.macOSGuestsPerHost else {
+            return []
+        }
+        let names = macOS.map(\.name).joined(separator: ", ")
+        return [.init(
+            severity: .warning,
+            message: "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
+        )]
+    }
+
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
         if !run.softnet, !run.softnetAllow.isEmpty || !run.softnetBlock.isEmpty {
             issues.append(.init(severity: .error, message: "vm.run.softnetAllow/softnetBlock require vm.run.softnet: true."))
@@ -113,6 +128,10 @@ final class ConfigValidator {
                     message: "vm.source.refresh must be never, always or an interval, not '\(refresh)'. An interval is \(ConfigDuration.acceptedForms)"
                 ))
             }
+        }
+
+        if let guest = vm.guest, vm.guestOverride == nil {
+            issues.append(.init(severity: .error, message: "vm.guest must be macos or linux, not '\(guest)'."))
         }
 
         if let ramGb = vm.hardware?.ramGb, ramGb <= 0 {
