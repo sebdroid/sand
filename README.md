@@ -54,11 +54,11 @@ Exit codes:
 | --- | --- |
 | 0 | success |
 | 1 | work failed, or `validate` or `doctor` found an error. `destroy` also exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file |
-| 64 | bad command line, including an `--only` name the config does not know |
+| 64 | bad command line, including an `--only` name that `run` cannot find in the config (`validate` reports it as an error) |
 | 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
 | 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM) |
 
-Every failure prints one `Error:` line that names the file or key at fault, and only a bad command line also prints the usage text.
+When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
 
 On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits (130 or 143). It gives up on cleanup after 45 seconds, and a second signal exits at once.
 

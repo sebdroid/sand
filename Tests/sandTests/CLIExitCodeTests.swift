@@ -363,7 +363,8 @@ struct CLIExitCodeTests {
         result.map { String(decoding: $0.standardErrorContent, as: UTF8.self) } ?? ""
     }
 
-    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    // destroy is left out: past validation it reads the real ~/.local/state/sand. DestroyTests covers its 78.
+    @Test(arguments: [["run"], ["run", "--dry-run"]])
     func configThatFailsValidationExitsConfig(_ command: [String]) async {
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
             let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig)
