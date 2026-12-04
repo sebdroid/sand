@@ -38,7 +38,7 @@ struct Run: AsyncParsableCommand {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
         }
         let config = try Config.load(path: config)
-        let validator = ConfigValidator()
+        let validator = ConfigValidator(detector: GuestOSDetector())
         let issues = validator.validate(config)
         let errors = issues.filter { $0.severity == .error }
         if !errors.isEmpty {

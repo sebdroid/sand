@@ -19,8 +19,9 @@ struct Validate: ParsableCommand {
         } catch {
             throw ValidationError("Failed to load config at \(expandedPath): \(Config.describeLoadError(error))")
         }
-        let validator = ConfigValidator()
-        let issues = validator.validate(config) + validator.validateMacOSGuests(config, detector: GuestOSDetector())
+        let detector = GuestOSDetector()
+        let validator = ConfigValidator(detector: detector)
+        let issues = validator.validate(config) + validator.validateMacOSGuests(config, detector: detector)
         if issues.isEmpty {
             print("Config is valid.")
             return

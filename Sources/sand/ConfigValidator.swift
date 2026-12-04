@@ -13,26 +13,49 @@ struct ConfigValidationIssue: Equatable, Sendable {
 final class ConfigValidator {
     static let macOSGuestsPerHost = 2
 
+    let detector: GuestOSDetector?
+
+    // Without a detector only vm.guest tells a guest's OS, which keeps validation free of the host's Tart state.
+    init(detector: GuestOSDetector? = nil) {
+        self.detector = detector
+    }
+
+    func guest(for vm: Config.VM) -> GuestOS? {
+        detector?.guest(for: vm) ?? vm.guestOverride
+    }
+
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues = config.keyIssues
-        if config.runners.isEmpty, config.runnerTypes.isEmpty {
+        if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
         }
-        issues.append(contentsOf: validateRunners(config.runners))
+        let types = config.resolvedRunnerTypes
+        issues.append(contentsOf: validateRunners(config.runners, types: types))
+        issues.append(contentsOf: validateSharedImageRefresh(
+            config.runners.map { ($0.name, $0.vm) } + types.compactMap { type in type.vm.map { (type.name, $0) } }
+        ))
+        issues.append(contentsOf: validateRunnerTypes(config, types: types))
         return issues
     }
 
-    private func validateRunners(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+    // Each runner's VM is named after the runner and deleted before every clone,
+    // so it must never share a name with a local source image. Tart VMs are directories,
+    // and macOS volumes are case-insensitive by default, so names are compared lowercased.
+    static func localSourceNames(_ vms: [Config.VM]) -> Set<String> {
+        Set(vms.compactMap { $0.source.type == .local ? $0.source.name?.lowercased() : nil })
+    }
+
+    static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
+        let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm) + types.compactMap(\.vm)
+        return vms.map { $0.cache?.hostPath ?? Config.Cache.defaultHostPath }
+    }
+
+    private func validateRunners(_ runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var seenNames = Set<String>()
-        // Each runner's VM is named after the runner and deleted before every clone,
-        // so it must never share a name with a local source image. Tart VMs are directories,
-        // and macOS volumes are case-insensitive by default, so names are compared lowercased.
-        let runnerCacheDirs = runners.filter { $0.provisioner.type == .github }.map {
-            $0.vm.cache?.hostPath ?? Config.Cache.defaultHostPath
-        }
-        let localSourceNames = Set(runners.compactMap { $0.vm.source.type == .local ? $0.vm.source.name?.lowercased() : nil })
+        let runnerCacheDirs = Self.runnerCacheDirs(runners: runners, types: types)
+        let localSourceNames = Self.localSourceNames(runners.map(\.vm) + types.compactMap(\.vm))
 
         for runner in runners {
             let trimmedName = runner.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -63,7 +86,7 @@ final class ConfigValidator {
             if let healthCheck = runner.healthCheck {
                 validateHealthCheck(healthCheck, issues: &runnerIssues)
             }
-            validateRunnerCache(runner, issues: &runnerIssues)
+            validateRunnerCache(runner.vm, github: runner.provisioner.type == .github, issues: &runnerIssues)
             validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
             validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
@@ -73,22 +96,32 @@ final class ConfigValidator {
                 )
             })
         }
-        issues.append(contentsOf: validateSharedImageRefresh(runners))
-
         return issues
     }
 
-    // Entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
+    // runners entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
+    // A runner type whose guest is unknown counts as macOS, as the scheduler will count it.
     func validateMacOSGuests(_ config: Config, detector: GuestOSDetector) -> [ConfigValidationIssue] {
-        let macOS = config.runners.filter { detector.guest(for: $0.vm) == .macos }
-        guard macOS.count > Self.macOSGuestsPerHost else {
-            return []
+        let routes = config.routes(guest: detector.guest(for:))
+        let warm = config.runners.filter { detector.guest(for: $0.vm) == .macos }.map { (name: $0.name, count: 1) }
+            + routes.filter { $0.warm > 0 && $0.guest != .linux }.map { (name: $0.title, count: $0.warm) }
+        let total = warm.reduce(0) { $0 + $1.count }
+        let names = warm.map(\.name).joined(separator: ", ")
+        var issues: [ConfigValidationIssue] = []
+        if total > Self.macOSGuestsPerHost {
+            issues.append(.init(
+                severity: .warning,
+                message: "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
+            ))
         }
-        let names = macOS.map(\.name).joined(separator: ", ")
-        return [.init(
-            severity: .warning,
-            message: "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
-        )]
+        let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
+        if total >= Self.macOSGuestsPerHost, !onDemand.isEmpty {
+            issues.append(.init(
+                severity: .warning,
+                message: "warm macOS VMs (\(names)) hold every macOS slot, so the on-demand macOS types \(Self.list(onDemand)) never get one."
+            ))
+        }
+        return issues
     }
 
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
@@ -106,7 +139,7 @@ final class ConfigValidator {
         }
     }
 
-    private func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
+    func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
         switch vm.source.type {
         case .oci:
             if (vm.source.image ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -187,18 +220,18 @@ final class ConfigValidator {
         }
     }
 
-    private func validateSharedImageRefresh(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+    private func validateSharedImageRefresh(_ entries: [(name: String, vm: Config.VM)]) -> [ConfigValidationIssue] {
         var images: [String] = []
-        var runnersByImage: [String: [Config.RunnerConfig]] = [:]
-        for runner in runners where runner.vm.source.type == .oci {
-            let image = Tart.normalizeOCI(runner.vm.source.resolvedSource)
-            if runnersByImage[image] == nil {
+        var entriesByImage: [String: [(name: String, vm: Config.VM)]] = [:]
+        for entry in entries where entry.vm.source.type == .oci {
+            let image = Tart.normalizeOCI(entry.vm.source.resolvedSource)
+            if entriesByImage[image] == nil {
                 images.append(image)
             }
-            runnersByImage[image, default: []].append(runner)
+            entriesByImage[image, default: []].append(entry)
         }
         return images.compactMap { image in
-            let sharing = runnersByImage[image] ?? []
+            let sharing = entriesByImage[image] ?? []
             let policies = sharing.compactMap(\.vm.source.refreshPolicy)
             guard policies.count == sharing.count, let first = policies.first, policies.contains(where: { $0 != first }) else {
                 return nil
@@ -211,7 +244,7 @@ final class ConfigValidator {
         }
     }
 
-    private func validateHealthCheck(_ healthCheck: Config.HealthCheck, issues: inout [ConfigValidationIssue]) {
+    func validateHealthCheck(_ healthCheck: Config.HealthCheck, issues: inout [ConfigValidationIssue]) {
         if healthCheck.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "healthCheck.command must not be empty."))
         }
@@ -275,11 +308,11 @@ final class ConfigValidator {
         }
     }
 
-    private func validateRunnerCache(_ runner: Config.RunnerConfig, issues: inout [ConfigValidationIssue]) {
-        guard let cache = runner.vm.cache else {
+    func validateRunnerCache(_ vm: Config.VM, github: Bool, issues: inout [ConfigValidationIssue]) {
+        guard let cache = vm.cache else {
             return
         }
-        if runner.provisioner.type != .github {
+        if !github {
             issues.append(.init(
                 severity: .warning,
                 message: "vm.cache is set but provisioner is not github; cache will be ignored."
@@ -305,7 +338,7 @@ final class ConfigValidator {
         }
     }
 
-    private func validateMountsAvoidRunnerCache(
+    func validateMountsAvoidRunnerCache(
         _ mounts: [Config.DirectoryMount],
         cacheDirs: [String],
         issues: inout [ConfigValidationIssue]
@@ -344,7 +377,11 @@ final class ConfigValidator {
         guard provisioner.type == .github, let github = provisioner.github else {
             return
         }
-        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        validatePrivateKeyPermissions(github.privateKeyPath, key: "provisioner.config.privateKeyPath", issues: &issues)
+    }
+
+    func validatePrivateKeyPermissions(_ path: String, key: String, issues: inout [ConfigValidationIssue]) {
+        let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         var info = stat()
         guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
             return
@@ -354,7 +391,7 @@ final class ConfigValidator {
             let mode = String(permissions, radix: 8)
             issues.append(.init(
                 severity: .warning,
-                message: "provisioner.config.privateKeyPath is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
+                message: "\(key) is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
             ))
         }
     }

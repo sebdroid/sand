@@ -170,7 +170,10 @@ extension Config {
     }
 
     func githubLabel(_ index: Int) -> String {
-        github[index].resolvedName.map { "github \($0)" } ?? "github[\(index)]"
+        guard let name = github[index].resolvedName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "github[\(index)]"
+        }
+        return "github \(name)"
     }
 
     func pollInterval(for server: GitHubServer) -> String {

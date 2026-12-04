@@ -25,6 +25,10 @@ struct RunnerRoute: Sendable, Equatable {
         organizations + repositories
     }
 
+    var title: String {
+        "\(name) on \(server) (\(targets.joined(separator: ", ")))"
+    }
+
     var isOnDemand: Bool {
         maxRunners.map { $0 > warm } ?? true
     }
