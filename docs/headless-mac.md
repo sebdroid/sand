@@ -68,6 +68,8 @@ sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml"
 
 Secrets and host settings such as `TART_REGISTRY_USERNAME`, `TART_REGISTRY_PASSWORD` or `TART_HOME` can go in `~/.config/sand/env`, which the wrapper reads only if it is owned by the run user with mode 600 or 400. `SAND_CONFIG` there points the wrapper at a config other than `~/sand.yml`.
 
+If you would rather keep the key in a key store than in a file, set `privateKeyCommand` instead of `privateKeyPath`. [key-stores.md](key-stores.md) has the commands for each store and says where the store's credentials go on a host like this one.
+
 ## 5. The launchd job
 
 ```
