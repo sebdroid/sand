@@ -22,7 +22,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
     static let tickInterval: Duration = .seconds(5)
-    // A warm slot reports its next boot within a second of a clean run, after deleting the VM.
+    // A warm slot reports its next boot within a second of a run that exits 0, after deleting the VM.
     static let warmRestartLimit: Duration = .seconds(5)
     static let staleIntervals = 2.5
     static let shutdownDeleteLimit: Duration = .seconds(10)
@@ -390,9 +390,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .busy:
             warm.phase = .busy
             warm.take = namedBusy(warm.runnerName) ? nil : JobTake(at: now, until: now + pollInterval(route: warm.info.routeIndex), bootedForJob: nil)
-        case .finished(let jobSeen, let exitCode):
+        case .finished(_, let exitCode):
             warm.phase = .gone
-            warm.restartingSince = jobSeen && exitCode == 0 ? now : nil
+            warm.restartingSince = exitCode == 0 ? now : nil
             for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
                 clients[index].poked = true
             }
@@ -563,9 +563,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         return guest != .linux
     }
 
-    // A warm runner is supply while it boots, starts or listens, and as chosen while it restarts after a clean run, so
-    // a job GitHub releases at that run's end boots nothing. Otherwise between two VMs it is passed only for a take
-    // that still holds. Its listener gets the same 2-minute fallback as an on-demand one.
+    // A warm runner is supply while it boots, starts or listens, and as chosen while it restarts after a run that exits
+    // 0, which schedules no restart backoff, so a job GitHub releases at that run's end boots nothing. Otherwise between
+    // two VMs it is passed only for a take that still holds. Its listener gets the same 2-minute fallback as an
+    // on-demand one.
     private func warmRunner(_ warm: WarmState, now: ContinuousClock.Instant) -> PickerRunner? {
         var phase = warm.phase
         var startedAt = warm.bootedAt

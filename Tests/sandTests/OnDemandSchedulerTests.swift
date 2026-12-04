@@ -663,6 +663,27 @@ struct OnDemandSchedulerTests {
         try await f.waitFor("the boot once the warm slot did not start its next VM") { f.demand.recheckCount == 1 }
     }
 
+    @Test func aWarmRunnerThatExitsZeroWithoutAJobIsSupplyWhileItRestartsAndOneThatFailsIsNot() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        await f.scheduler.step()
+        try await f.settlePolls()
+
+        f.demand.setJobs([f.job(7002, queuedFor: 0)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: false, exitCode: 0))
+        try await f.waitFor("the pass after the poll the end started") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (chosen)") == 1 }
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner("warm-a", didEnter: .booting)
+        try await f.waitFor("the warm runner booting") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (booting)") == 1 }
+        try await f.advance(.seconds(30))
+        #expect(f.demand.recheckCount == 0)
+
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 1))
+        try await f.waitFor("the boot after a failed run") { f.demand.recheckCount == 1 }
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {

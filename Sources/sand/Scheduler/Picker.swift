@@ -130,8 +130,8 @@ struct PickerRunner: Sendable, Equatable {
     let routeIndex: Int
     let runnerName: String?
     let scope: RunnerScope?
-    // A warm runner is supply only in chosen (restarting after a clean run), booting, starting or listening; any other
-    // phase leaves it out. A runner that ended while its take still holds is passed as gone, for that take only.
+    // A warm runner is supply only in chosen (restarting after a run that exits 0), booting, starting or listening; any
+    // other phase leaves it out. A runner that ended while its take still holds is passed as gone, for that take only.
     let phase: RunnerPhase
     let warm: Bool
     let bootedFor: BootDelayKey?
