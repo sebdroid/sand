@@ -67,11 +67,6 @@ struct Run: AsyncParsableCommand {
             logger.info("dry-run complete")
             return
         }
-        if let runner = config.runners.first(where: { $0.provisioner.github?.privateKeyCommand != nil }) {
-            let message = "runner \(runner.name): \(GitHubAppKeys.settingPrefix).privateKeyCommand is not supported by this build yet; use privateKeyPath"
-            logger.error(message)
-            throw ValidationError(message)
-        }
         let appKeys: GitHubAppKeys
         do {
             appKeys = try await GitHubAppKeys.load(config.runners)

@@ -57,3 +57,14 @@ final class SignalHandler: @unchecked Sendable {
         exit(128 + signalValue)
     }
 }
+
+enum SignalExit {
+    private static let lock = NSLock()
+
+    static func exit(_ signalValue: Int32) -> Never {
+        // Never unlocked: two signal paths must not run exit() at the same time.
+        lock.lock()
+        KeyCommandGroups.shared.stopAll()
+        Darwin.exit(128 + signalValue)
+    }
+}

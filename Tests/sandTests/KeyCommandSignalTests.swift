@@ -1,0 +1,109 @@
+import Darwin
+import Foundation
+import Testing
+@testable import sand
+
+private final class TestBundleLocator {}
+
+private let stoppingSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+
+// These start the sand binary, so the signal reaches a real process whose key command is still running.
+struct KeyCommandSignalTests {
+    private func sandExecutable() throws -> URL {
+        let url = Bundle(for: TestBundleLocator.self).bundleURL.deletingLastPathComponent().appendingPathComponent("sand")
+        try #require(FileManager.default.isExecutableFile(atPath: url.path), "sand executable not found at \(url.path)")
+        return url
+    }
+
+    private func processIsGone(_ pid: pid_t) async -> Bool {
+        for _ in 0..<300 {
+            if kill(pid, 0) != 0 {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    private func readPid(_ url: URL) async -> pid_t? {
+        for _ in 0..<1000 {
+            if let text = try? String(contentsOf: url, encoding: .utf8), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return pid
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return nil
+    }
+
+    private func waitForExit(_ process: Process) async -> Bool {
+        for _ in 0..<1500 {
+            if !process.isRunning {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    // Foundation starts the binary with default signal dispositions, as launchd and a login shell do.
+    private func expectSignalStopsTheKeyCommand(_ arguments: [String], signal signalValue: Int32, extraPath: [String] = []) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let pidFile = directory.appendingPathComponent("sleep.pid")
+        let config = directory.appendingPathComponent("sand.yml")
+        let yaml = """
+        runners:
+          - name: mac-1
+            vm:
+              source:
+                type: local
+                name: golden
+            provisioner:
+              type: github
+              config:
+                appId: 1
+                organization: acme
+                runnerName: mac-1
+                privateKeyCommand: ['/bin/sh', '-c', '/bin/sleep 600 & echo $! > "$1"; wait', 'sh', '\(pidFile.path)']
+        """
+        try yaml.write(to: config, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+
+        let process = Process()
+        process.executableURL = try sandExecutable()
+        process.arguments = arguments + ["--config", config.path]
+        process.environment = ["HOME": directory.path, "PATH": (extraPath + ["/usr/bin", "/bin"]).joined(separator: ":")]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        let sleepPid = try #require(await readPid(pidFile))
+        kill(process.processIdentifier, signalValue)
+
+        #expect(await waitForExit(process))
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 128 + signalValue)
+        let gone = await processIsGone(sleepPid)
+        #expect(gone)
+        if !gone {
+            kill(sleepPid, SIGKILL)
+        }
+    }
+
+    // sand run checks that tart, ssh and scp exist before it loads the key, and loads the key before it calls any of them.
+    @Test(arguments: stoppingSignals)
+    func signalDuringStartStopsTheKeyCommand(signal signalValue: Int32) async throws {
+        let bin = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        for name in ["tart", "ssh", "scp"] {
+            let url = bin.appendingPathComponent(name)
+            try "#!/bin/sh\nexit 1\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        try await expectSignalStopsTheKeyCommand(["run"], signal: signalValue, extraPath: [bin.path])
+    }
+}

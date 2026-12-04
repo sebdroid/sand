@@ -4,11 +4,14 @@ import Security
 
 enum GitHubAppKeySource: Hashable, Sendable {
     case file(String)
+    case command([String])
 
     var setting: String {
         switch self {
         case .file:
             return "privateKeyPath"
+        case .command:
+            return "privateKeyCommand"
         }
     }
 }
@@ -16,6 +19,15 @@ enum GitHubAppKeySource: Hashable, Sendable {
 enum GitHubAppKeyError: Error, Equatable, CustomStringConvertible {
     case unreadableFile(path: String, reason: String)
     case notAKey(subject: String, reason: String)
+    case programNotFound(name: String, searchPath: String?)
+    case notExecutable(path: String)
+    case spawnFailed(program: String, reason: String)
+    case exited(program: String, status: Int32, stderrBytes: Int)
+    case signaled(program: String, signal: Int32)
+    case timedOut(program: String, seconds: TimeInterval)
+    case emptyOutput(program: String)
+    case outputTooLarge(program: String, limit: Int)
+    case cancelled(program: String)
 
     var description: String {
         switch self {
@@ -23,6 +35,30 @@ enum GitHubAppKeyError: Error, Equatable, CustomStringConvertible {
             return "could not read \(path): \(reason)"
         case let .notAKey(subject, reason):
             return "\(subject) is not an RSA private key: \(reason)"
+        case let .programNotFound(name, searchPath?):
+            return "program not found: \(name) (searched PATH \(searchPath))"
+        case let .programNotFound(name, nil):
+            return "program not found: \(name)"
+        case let .notExecutable(path):
+            return "\(path) is not executable"
+        case let .spawnFailed(program, reason):
+            return "could not start \(program): \(reason)"
+        case let .exited(program, status, stderrBytes):
+            let stderr = stderrBytes == 0
+                ? "it wrote nothing to standard error"
+                : "it wrote \(stderrBytes) bytes to standard error, not shown"
+            return "\(program) exited with status \(status) (\(stderr))"
+        case let .signaled(program, signal):
+            return "\(program) was stopped by signal \(signal)"
+        case let .timedOut(program, seconds):
+            let limit = seconds.rounded() == seconds ? String(Int(seconds)) : String(seconds)
+            return "\(program) did not finish within \(limit)s and was stopped"
+        case let .emptyOutput(program):
+            return "\(program) printed nothing on standard output"
+        case let .outputTooLarge(program, limit):
+            return "\(program) printed more than \(limit) bytes on standard output and was stopped"
+        case let .cancelled(program):
+            return "\(program) was stopped because sand is shutting down"
         }
     }
 }
@@ -32,6 +68,71 @@ enum GitHubAppKeyLoader {
         switch source {
         case let .file(path):
             return try loadFile(path)
+        case let .command(command):
+            return try await loadCommand(command)
+        }
+    }
+
+    static func loadCommand(_ command: [String], runner: PrivateKeyCommand = PrivateKeyCommand()) async throws(GitHubAppKeyError) -> SecKey {
+        let program = try PrivateKeyCommand.resolve(command.first ?? "")
+        var output = try await runner.run(program: program, arguments: Array(command.dropFirst()))
+        defer { output.zeroize() }
+        return try secKey(fromOutput: output, program: program)
+    }
+
+    // security find-generic-password -w prints a multi-line value as hex, and binary secrets usually come back as base64.
+    static func secKey(fromOutput output: [UInt8], program: String) throws(GitHubAppKeyError) -> SecKey {
+        let subject = "the output of \(program)"
+        let isSpace: (UInt8) -> Bool = { $0 == 0x20 || (0x09...0x0D).contains($0) }
+        guard let first = output.firstIndex(where: { !isSpace($0) }), let last = output.lastIndex(where: { !isSpace($0) }) else {
+            throw .emptyOutput(program: program)
+        }
+        var text = Data(output[first...last])
+        defer { text.zeroize() }
+        if containsBeginMarker(text) {
+            return try secKey(fromPEM: text, subject: subject)
+        }
+        // Filled within its reserved capacity, so no partial copy is left behind in a freed buffer.
+        var compact = Data(capacity: text.count)
+        defer { compact.zeroize() }
+        for byte in text where !isSpace(byte) {
+            compact.append(byte)
+        }
+        var decoded = hexDecoded(compact) ?? Data(base64Encoded: compact) ?? Data()
+        defer { decoded.zeroize() }
+        guard containsBeginMarker(decoded) else {
+            throw .notAKey(subject: subject, reason: "no PEM BEGIN line found")
+        }
+        return try secKey(fromPEM: decoded, subject: subject)
+    }
+
+    private static func containsBeginMarker(_ data: Data) -> Bool {
+        data.range(of: Data("-----BEGIN ".utf8)) != nil
+    }
+
+    private static func hexDecoded(_ digits: Data) -> Data? {
+        guard !digits.isEmpty, digits.count.isMultiple(of: 2) else {
+            return nil
+        }
+        var result = Data(capacity: digits.count / 2)
+        var index = digits.startIndex
+        while index < digits.endIndex {
+            guard let high = hexValue(digits[index]), let low = hexValue(digits[index + 1]) else {
+                result.zeroize()
+                return nil
+            }
+            result.append(high << 4 | low)
+            index += 2
+        }
+        return result
+    }
+
+    private static func hexValue(_ digit: UInt8) -> UInt8? {
+        switch digit {
+        case 0x30...0x39: return digit - 0x30
+        case 0x41...0x46: return digit - 0x41 + 10
+        case 0x61...0x66: return digit - 0x61 + 10
+        default: return nil
         }
     }
 

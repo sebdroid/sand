@@ -74,10 +74,14 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
     }
 
     var privateKeySource: GitHubAppKeySource? {
-        guard privateKeyCommand == nil, let privateKeyPath else {
+        switch (privateKeyPath, privateKeyCommand) {
+        case let (path?, nil):
+            return .file(path)
+        case let (nil, command?):
+            return .command(command)
+        default:
             return nil
         }
-        return .file(privateKeyPath)
     }
 }
 
