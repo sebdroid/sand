@@ -11,8 +11,9 @@ phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
              from Secrets Manager), then validate and pull missing images
-  start      load the launchd jobs, reload the pf job when its files changed, and restart sand when
-             its files changed, but only with --restart
+  start      load the launchd jobs, reload the pf job when its files changed, and apply changes to
+             sand's files only with --reload or --restart; a sand started with --watch-config
+             reloads a changed sand.yml by itself
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
              for sand to poll GitHub without a failed poll
   all        install, configure, start, verify (the default)
@@ -41,6 +42,10 @@ options:
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
   --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
                         or key changed; this stops its VMs and any job in them
+  --reload              let start apply a changed binary, key or sand.yml by sending sand SIGHUP and
+                        waiting until it has restarted itself, once its running jobs finish; a changed
+                        plist or sand-launch.sh still needs --restart
+  --reload-timeout SEC  how long --reload waits for sand to restart (default 0, no limit)
   --min-free-gb N       fail the first install below this much free disk (default 50)
   --verify-timeout SEC  how long verify waits for a VM (default 900); with no warm runner it waits
                         at least long enough for 2.5 poll intervals
@@ -68,6 +73,8 @@ key_secret=
 config_secret=
 runner_prefix=
 restart=0
+reload=0
+reload_timeout=0
 min_free_gb=50
 verify_timeout=900
 
@@ -82,6 +89,8 @@ readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
 readonly pf_marker=/private/var/db/sand/guest-imds-blocked
 readonly pf_marker_max_age=180
 readonly unload_timeout=120
+# A reload keeps the arguments and environment sand-launch.sh gave sand, so only a restart applies these.
+readonly restart_only_parts=(plist sand-launch.sh)
 
 # user-data.sh leaves Homebrew out of PATH, and on Amazon's macOS AMIs the AWS CLI can be only there.
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -115,7 +124,8 @@ while (( $# > 0 )); do
     --softnet) softnet=1; shift ;;
     --block-imds) block_imds=1; shift ;;
     --restart) restart=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout)
+    --reload) reload=1; shift ;;
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -136,6 +146,7 @@ while (( $# > 0 )); do
         --runner-prefix) runner_prefix=$2 ;;
         --min-free-gb) min_free_gb=$2 ;;
         --verify-timeout) verify_timeout=$2 ;;
+        --reload-timeout) reload_timeout=$2 ;;
       esac
       shift 2 ;;
     *) usage >&2; die "unknown option $1" ;;
@@ -307,8 +318,153 @@ record_jobs_loaded_elsewhere() {
   fi
 }
 
+# $2 is what changed; a reload can apply it unless it holds a part only a restart applies or sand does not watch.
 restart_refusal() {
-  print -r -- "$runner_label is running and $1; run again with --restart to restart it, which stops its VMs and any job in them"
+  if [[ -n $(restart_only "$2") ]] || ! runner_watches_config; then
+    print -r -- "$runner_label is running and $1; run again with --restart to restart it, which stops its VMs and any job in them"
+  else
+    print -r -- "$runner_label is running and $1; run again with --reload to apply it once its running jobs finish, or with --restart to restart it now, which stops its VMs and any job in them"
+  fi
+}
+
+# The comma list $1 without the parts named after it.
+drop_parts() {
+  local list=$1 part
+  shift
+  local -a kept=()
+  for part in ${(s:, :)list}; do
+    if (( ! ${argv[(Ie)$part]} )); then
+      kept+=($part)
+    fi
+  done
+  print -r -- ${(j:, :)kept}
+}
+
+# The parts of the comma list $1 that only a restart applies.
+restart_only() {
+  local part
+  local -a kept=()
+  for part in ${(s:, :)1}; do
+    if (( ${restart_only_parts[(Ie)$part]} )); then
+      kept+=($part)
+    fi
+  done
+  print -r -- ${(j:, :)kept}
+}
+
+sand_log() {
+  print -r -- "$run_home/Library/Logs/sand.log"
+}
+
+# A sand started with --watch-config parsed the flag, so it also handles SIGHUP; an older one would die of it.
+runner_watches_config() {
+  local pid
+  pid=$(job_pid "$runner_label") || return 1
+  [[ " $(ps -o command= -p "$pid" 2>/dev/null) " == *" --watch-config "* ]]
+}
+
+require_watching() {
+  runner_watches_config || die "the running sand was not started with --watch-config, so it may not handle SIGHUP; run again with --restart, which stops its VMs and any job in them"
+}
+
+# At every start sand logs "running config PATH sha256 SHA; program LAUNCH -> TARGET", also after it reloads or
+# starts again in its own process. Prints "SHA TARGET" from the last such line since the job's process started.
+running_sand() {
+  local since
+  since=$(job_started_at "$runner_label") || return 1
+  as_user awk -v since="$since" '
+    $1 >= since && $2 == "[info]" && $3 == "sand" && / running config .* sha256 [0-9a-f]+; program / {
+      sha = $0; sub(/.* sha256 /, "", sha); sub(/;.*/, "", sha)
+      target = $0; sub(/.* -> /, "", target)
+    }
+    END { if (sha == "") exit 1; print sha " " target }' "$(sand_log)" 2>/dev/null
+}
+
+# The loaded record $1 with its sand and sand.yml lines as sand itself last reported them, since a reload can change
+# both without this script. A sand too old to report them leaves the record as it is.
+running_state() {
+  local line sha target sand_sha=none entry
+  local -a lines=()
+  line=$(running_sand) || { print -r -- "$1"; return 0; }
+  sha=${line%% *} target=${line#* }
+  [[ ! -f ${target:h}/.sha256 ]] || sand_sha=$(<"${target:h}/.sha256")
+  for entry in ${(f)1}; do
+    case ${entry%% *} in
+      sand) lines+=("sand $target $sand_sha") ;;
+      sand.yml) lines+=("sand.yml $sha") ;;
+      *) lines+=("$entry") ;;
+    esac
+  done
+  print -r -- ${(F)lines}
+}
+
+# sand's problems with the sand.yml whose SHA-256 is $1, from its "not applied" lines since the job started.
+sand_rejected() {
+  local since
+  since=$(job_started_at "$runner_label") || return 1
+  as_user awk -v since="$since" -v sha="$1" '
+    $1 >= since && $3 == "sand.reload" && index($0, "(sha256 " sha ") not applied: ") {
+      line = $0; sub(/.* not applied: /, "", line)
+      if (!(line in seen)) { seen[line] = 1; problems = problems "\n  " line }
+    }
+    END { if (problems == "") exit 1; print substr(problems, 2) }' "$(sand_log)" 2>/dev/null
+}
+
+# What to say about a sand.yml that a watching sand does not serve yet.
+config_note() {
+  local problems
+  if problems=$(sand_rejected "$(user_file_sha "$run_user" "$run_home/sand.yml")"); then
+    print -r -- "sand did not apply the current sand.yml and keeps serving its old config; it reported:"$'\n'"$problems"
+  else
+    print -r -- "sand.yml changed; sand reloads it by itself once its running jobs finish"
+  fi
+}
+
+# What became of a SIGHUP sent at $1: "started" once a new sand image logged its start, "in process" when sand started
+# again without replacing its image, or sand's own line when it refused or called the reload off.
+reload_outcome() {
+  as_user awk -v since="$1" '
+    $1 < since { next }
+    $3 == "sand" && / === sand run start ===$/ { print "started"; found = 1; exit }
+    $3 == "sand.reload" && / reload: started again in this process/ { print "in process"; found = 1; exit }
+    $3 == "sand.reload" && (/ reload refused: / || / reload called off: /) {
+      line = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", line); print line; found = 1; exit
+    }
+    END { exit !found }' "$(sand_log)" 2>/dev/null
+}
+
+last_waiting_line() {
+  as_user awk -v since="$1" '$1 >= since && $3 == "sand.reload" && / reload waiting for / { line = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", line) } END { if (line == "") exit 1; print line }' "$(sand_log)" 2>/dev/null
+}
+
+# Sends sand SIGHUP and waits until it has restarted itself, which happens once its running jobs finish. Stopping
+# this script does not stop that.
+reload_runner() {
+  local pid sent outcome line waited=0 reported=0
+  pid=$(job_pid "$runner_label") || die "$runner_label has no running process to reload; run start again"
+  [[ ${${(z)$(ps -o command= -p "$pid" 2>/dev/null)}[1]} == */sand ]] || die "$runner_label is still in sand-launch.sh (pid $pid); run start again once sand runs"
+  require_watching
+  sent=$(date -u +%Y-%m-%dT%H:%M:%S)
+  note "sending SIGHUP to $runner_label (pid $pid); sand restarts itself once its running jobs finish"
+  launchctl kill SIGHUP "system/$runner_label"
+  while true; do
+    sleep 10
+    (( waited += 10 ))
+    if outcome=$(reload_outcome "$sent"); then
+      case $outcome in
+        started) note "sand restarted itself"; return 0 ;;
+        'in process') note "sand started again in its own process without replacing its binary; run --phase start --restart to apply a new binary"; return 0 ;;
+        *) die "sand did not reload: $outcome" ;;
+      esac
+    fi
+    if (( waited - reported >= 60 )); then
+      reported=$waited
+      if line=$(last_waiting_line "$sent"); then
+        note "sand: $line"
+      fi
+    fi
+    (( reload_timeout == 0 || waited < reload_timeout )) || die "sand has not restarted after ${reload_timeout}s; it keeps waiting for its running jobs and restarts by itself, and stopping this script does not stop that"
+  done
 }
 
 # A run killed by SIGKILL or a power loss leaves its work directory behind. Each name holds the pid of its run.
@@ -598,33 +754,63 @@ pf_marker_fresh() {
 }
 
 # For phase all: refuses before install when start would have to restart sand and --restart was not given.
+# A sand that watches its config reloads a changed sand.yml by itself, so that is no reason to refuse.
 refuse_unasked_restart() {
   (( restart == 0 )) || return 0
   job_loaded "$runner_label" || return 0
   require_runner_files
-  local was changes
+  local was changes blocked
   was=$(loaded_state "$runner_label") || return 0
-  changes=$(changed_parts "$was" "$(planned_runner_state)")
-  [[ -z $changes ]] || die "$(restart_refusal "this run changes its $changes")"
+  changes=$(changed_parts "$(running_state "$was")" "$(planned_runner_state)")
+  ! runner_watches_config || changes=$(drop_parts "$changes" sand.yml)
+  [[ -n $changes ]] || return 0
+  if (( reload )); then
+    blocked=$(restart_only "$changes")
+    [[ -z $blocked ]] || die "$runner_label is running and this run changes its $blocked, which only --restart applies; it stops its VMs and any job in them"
+    require_watching
+    return 0
+  fi
+  die "$(restart_refusal "this run changes its $changes" "$changes")"
 }
 
 note_pending_restart() {
-  local was changes
+  local was changes reloadable blocked
   job_loaded "$runner_label" || return 0
   was=$(loaded_state "$runner_label") || return 0
-  changes=$(changed_parts "$was" "$(runner_state)")
-  [[ -z $changes ]] || note "$runner_label still runs from the old $changes until --phase start --restart restarts it"
+  changes=$(changed_parts "$(running_state "$was")" "$(runner_state)")
+  if [[ ", $changes, " == *", sand.yml, "* ]] && runner_watches_config; then
+    changes=$(drop_parts "$changes" sand.yml)
+    note "$(config_note)"
+  fi
+  if runner_watches_config; then
+    reloadable=$(drop_parts "$changes" $restart_only_parts)
+    blocked=$(restart_only "$changes")
+  else
+    reloadable= blocked=$changes
+  fi
+  [[ -z $reloadable ]] || note "$runner_label still runs from the old $reloadable until --phase start --reload or --restart applies them"
+  [[ -z $blocked ]] || note "$runner_label still runs from the old $blocked until --phase start --restart restarts it"
 }
 
 phase_start() {
   [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
-  local runner_changes= pf_changes= was
+  local runner_changes= pf_changes= was blocked config_changed=
   if job_loaded "$runner_label"; then
     was=$(loaded_state "$runner_label") || was=$(runner_state)
-    runner_changes=$(changed_parts "$was" "$(runner_state)")
-    [[ -z $runner_changes || $restart == 1 ]] || die "$(restart_refusal "its $runner_changes changed since it was started")"
+    runner_changes=$(changed_parts "$(running_state "$was")" "$(runner_state)")
+    if [[ ", $runner_changes, " == *", sand.yml, "* ]] && runner_watches_config; then
+      runner_changes=$(drop_parts "$runner_changes" sand.yml)
+      config_changed=1
+    fi
+    if [[ -n $runner_changes ]] && (( reload )); then
+      blocked=$(restart_only "$runner_changes")
+      [[ -z $blocked ]] || die "$runner_label is running and its $blocked changed, which only --restart applies; it stops its VMs and any job in them"
+      require_watching
+    elif [[ -n $runner_changes && $restart != 1 ]]; then
+      die "$(restart_refusal "its $runner_changes changed since it was started" "$runner_changes")"
+    fi
   fi
   if [[ -f $pf_plist ]]; then
     if job_loaded "$pf_label"; then
@@ -643,15 +829,22 @@ phase_start() {
     job_loaded "$pf_label" || launchctl bootstrap system "$pf_plist"
     record_loaded "$pf_label" "$(pf_state)"
   fi
-  if [[ -n $runner_changes ]]; then
-    note "restarting $runner_label, whose $runner_changes changed; this stops its VMs and any job in them"
-    unload_job "$runner_label"
-  fi
-  if job_loaded "$runner_label"; then
-    note "$runner_label is already loaded and up to date"
-  else
-    launchctl bootstrap system "$runner_plist"
+  [[ -z $config_changed ]] || note "$(config_note)"
+  if [[ -n $runner_changes ]] && (( reload )); then
+    note "reloading $runner_label, whose $runner_changes changed"
+    reload_runner
     record_loaded "$runner_label" "$(runner_state)"
+  else
+    if [[ -n $runner_changes ]]; then
+      note "restarting $runner_label, whose $runner_changes changed; this stops its VMs and any job in them"
+      unload_job "$runner_label"
+    fi
+    if job_loaded "$runner_label"; then
+      note "$runner_label is already loaded and up to date"
+    else
+      launchctl bootstrap system "$runner_plist"
+      record_loaded "$runner_label" "$(runner_state)"
+    fi
   fi
   note "start done"
 }
@@ -728,15 +921,21 @@ failed_poll_since() {
     END { for (server in failed) { print failed[server]; exit 0 } exit 1 }' "$2" 2>/dev/null
 }
 
+# Prints the time of sand's last start since $1, counting a reload and a start again in its own process.
+served_since() {
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && (/ === sand run start ===$/ || / running config .* sha256 [0-9a-f]+; program /) { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
+}
+
 # Prints the time of the last "=== sand run start ===" line since $1, which comes after sand-launch.sh's wait.
 run_started_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
 }
 
+# Counts from sand's last start, since a reload keeps the process and its start time.
 wait_for_ssh() {
-  local log_file=$1 since waited=0
+  local log_file=$1 started since waited=0
   note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
-  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
+  until started=$(job_started_at "$runner_label") && since=$(served_since "$started" "$log_file") && ssh_ready_since "$since" "$log_file"; do
     (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
     sleep 10
     (( waited += 10 ))
@@ -774,7 +973,7 @@ wait_for_polls() {
 }
 
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules routes
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules routes problems
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   note "sand doctor"
   as_user sand doctor --config "$config"
@@ -787,6 +986,11 @@ phase_verify() {
   fi
   job_state=$(launchctl print "system/$runner_label" 2>/dev/null) || true
   [[ $job_state =~ $'(^|\n)[[:space:]]*state = running' ]] || die "$runner_label is not running; see launchctl print system/$runner_label and $run_home/Library/Logs/sand-launchd.log"
+  local yml_sha
+  yml_sha=$(user_file_sha "$run_user" "$config")
+  if runner_watches_config && [[ $(running_sand) != "$yml_sha "* ]] && problems=$(sand_rejected "$yml_sha"); then
+    die "sand did not apply $config and keeps serving its old config; it reported:"$'\n'"$problems"
+  fi
   routes=$(as_user sand validate --config "$config") || { print -u2 -r -- "$routes"; die "sand validate failed for $config"; }
   if has_warm_runner "$routes"; then
     wait_for_ssh "$log_file"
@@ -798,6 +1002,8 @@ phase_verify() {
 }
 
 [[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
+(( restart == 0 || reload == 0 )) || die "--restart and --reload cannot be used together; give one of them"
+require_match --reload-timeout "$reload_timeout" '^[0-9]+$'
 [[ -z $key_secret$config_secret || -z $ssm_prefix$secrets_prefix ]] || die "--key-secret and --config-secret cannot be used with --ssm-prefix or --secrets-prefix; --secrets-prefix is the short form of both"
 case $phase in
   install|start|verify) ;;

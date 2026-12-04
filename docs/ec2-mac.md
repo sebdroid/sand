@@ -96,7 +96,7 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
 | `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
-| `start` | loads the pf job if installed, then the sand job; it reloads the pf job when its files changed, but restarts sand for changed files only when you pass `--restart` |
+| `start` | loads the pf job if installed, then the sand job; it reloads the pf job when its files changed, and applies changes to sand's own files only when you pass `--reload` or `--restart` |
 | `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH; if no runner is warm, it waits instead until sand has polled GitHub for 2.5 poll intervals without logging a failed poll |
 
 ```
@@ -110,7 +110,15 @@ sudo ./sand-host-bootstrap.sh --phase verify
 
 For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
 
-When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. If a run changes something sand was started from (its plist, `sand-launch.sh`, the sand binary, `sand.yml` or the key), `start` restarts sand only when you pass `--restart`, because a restart stops its VMs and any job in them. Without `--restart`, `start` stops with a message before it restarts anything, and `--phase all` stops before it installs anything. Once you have turned the metadata service off, as under [Hardening](#hardening), leave out the store options, and `configure` keeps the files that are already in place.
+When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. What a change to the files sand was started from needs depends on the file:
+
+- A changed `sand.yml` needs nothing. The wrapper starts sand with `--watch-config`, so sand notices the new file within a few seconds, checks it, lets its running jobs finish and restarts itself on it, as the README's [Reloading the config](../README.md#reloading-the-config) describes. If the new file is invalid, sand keeps its old config and logs why, and `start` and `verify` print what sand reported. This needs a sand whose `sand run --help` lists `--watch-config`; with an older one the wrapper leaves the flag out, and a changed `sand.yml` needs `--restart` as before.
+- A rotated key or a new sand version needs `--phase start --reload`. It sends sand SIGHUP and waits until sand has let its running jobs finish and restarted itself, which can take as long as the longest running job. By default the script waits with no limit. `--reload-timeout SEC` stops the wait after that many seconds, and stopping the script does not stop the reload, which sand finishes by itself.
+- A changed plist or `sand-launch.sh`, or a change to `~/.config/sand/env`, needs `--phase start --restart`, because a reload keeps the arguments and environment the wrapper gave sand. A restart stops sand's VMs and any job in them.
+
+Without `--reload` or `--restart`, `start` stops with a message before it changes anything, and `--phase all` stops before it installs anything. The script does not track `~/.config/sand/env`, so restart sand yourself after you change it. Once you have turned the metadata service off, as under [Hardening](#hardening), leave out the store options, and `configure` keeps the files that are already in place.
+
+To pick up a change in Parameter Store or Secrets Manager without logging in to the host, run the `configure` phase with the same store options on a timer, for example from a root launchd job with a `StartInterval`. `configure` replaces `sand.yml` only when its content differs, and sand then reloads it by itself. A key that `configure` replaces this way still needs `--phase start --reload` before sand uses it.
 
 ## User data
 
