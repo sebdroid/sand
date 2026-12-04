@@ -173,7 +173,15 @@ struct OnDemandStateStoreTests {
             withExtendedLifetime(first) {}
         }
 
-        _ = try OnDemandStateStore.open(directory: directory)
+        // A child that another test spawns holds a copy of the lock's descriptor until its exec closes it.
+        var reopened: OnDemandStateStore?
+        for _ in 0..<400 where reopened == nil {
+            reopened = try? OnDemandStateStore.open(directory: directory)
+            if reopened == nil {
+                usleep(5_000)
+            }
+        }
+        #expect(reopened != nil)
     }
 
     @Test func theLockDescriptorClosesOnExec() throws {

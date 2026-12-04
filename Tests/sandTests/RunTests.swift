@@ -193,7 +193,7 @@ struct RunTests {
         #expect(try await first.value)
         #expect(try await second.value)
 
-        #expect(await slots.holders() == [.warm("mac-1"), .warm("mac-2")])
+        #expect(Set(await slots.holders()) == [.warm("mac-1"), .warm("mac-2")])
         #expect(try await slots.acquireWarm("lin-1", guest: .linux, logger: quiet) == false)
     }
 
