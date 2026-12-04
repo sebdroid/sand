@@ -51,7 +51,7 @@ cleanup() {
 trap cleanup EXIT
 
 register_e2e_artifacts "$config" "$log"
-sand_pid=$(start_sand_run "$config" "$log")
+start_sand_run "$config" "$log"
 
 wait_for_vm_running "$runner" 180
 ip=$(vm_ip "$runner")
@@ -60,5 +60,7 @@ wait_for_vm_file "$ip" /tmp/e2e_pre 60
 wait_for_vm_file "$ip" /tmp/e2e_provision 120
 wait_for_vm_file "$ip" /tmp/e2e_post 180
 
-wait_for_process_exit "$sand_pid" "$SAND_E2E_TIMEOUT_SEC"
+status=0
+wait_for_process_exit "$sand_pid" "$SAND_E2E_TIMEOUT_SEC" || status=$?
+assert_eq "$status" 0
 wait_for_vm_stopped_or_absent "$runner" 180

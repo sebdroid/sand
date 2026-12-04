@@ -284,7 +284,11 @@ run_with_timeout() {
     fi
     sleep 2
   done
-  wait "$pid"
+  local status=0
+  wait "$pid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "exited with $status: $*"
+  fi
 }
 
 vm_ip() {
@@ -334,7 +338,7 @@ start_sand_run() {
   export SAND_E2E_CONFIG="$config"
   : >"$log"
   SAND_LOG_FILE="$log" "$SAND_BIN" run --config "$config" "$@" >"$log" 2>&1 &
-  echo $!
+  sand_pid=$!
 }
 
 wait_for_process_exit() {
@@ -350,7 +354,7 @@ wait_for_process_exit() {
     fi
     sleep 1
   done
-  wait "$pid" >/dev/null 2>&1 || true
+  wait "$pid" >/dev/null 2>&1
 }
 
 stop_process() {

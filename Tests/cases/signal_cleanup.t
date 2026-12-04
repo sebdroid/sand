@@ -18,6 +18,7 @@ run_signal_case() {
   local signal="$1"
   local runner="$2"
   local config_path="$3"
+  local expected_status="$4"
 
   cat >"$config_path" <<EOF_CONFIG
 runners:
@@ -46,17 +47,20 @@ runners:
 EOF_CONFIG
 
   register_e2e_artifacts "$config_path" "$log"
-  sand_pid=$(start_sand_run "$config_path" "$log")
+  start_sand_run "$config_path" "$log"
   wait_for_vm_running "$runner" 180
 
-  stop_process "$sand_pid" "$signal" 20
+  kill "-$signal" "$sand_pid"
+  local status=0
+  wait_for_process_exit "$sand_pid" 60 || status=$?
+  assert_eq "$status" "$expected_status"
   wait_for_vm_stopped_or_absent "$runner" 180
 }
 
 runner_int=$(unique_runner_name)
 config="$workdir/config-int.yml"
-run_signal_case INT "$runner_int" "$config"
+run_signal_case INT "$runner_int" "$config" 130
 
 runner_term=$(unique_runner_name)
 config="$workdir/config-term.yml"
-run_signal_case TERM "$runner_term" "$config"
+run_signal_case TERM "$runner_term" "$config" 143
