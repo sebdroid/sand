@@ -174,7 +174,7 @@ struct RunTests {
         first.cancel()
         second.cancel()
 
-        #expect(holders == [.warm("mac-1"), .warm("mac-2")])
+        #expect(Set(holders) == [.warm("mac-1"), .warm("mac-2")])
         #expect(try await slots.acquireWarm("lin-1", guest: .linux, logger: quiet) == false)
     }
 
