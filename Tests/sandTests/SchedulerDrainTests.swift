@@ -104,6 +104,103 @@ struct SchedulerDrainTests {
         #expect(f.demand.pollCount == 0)
     }
 
+    @Test func aTakeThatEndsDuringADrainIsNotWaitedForAndItsPollStillComes() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        await f.scheduler.beginDrain()
+        await f.scheduler.step()
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 1))
+
+        f.manual.advance(by: .seconds(1))
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(await f.scheduler.drainStatus().quiet)
+        try await f.settlePolls()
+        let polls = f.demand.pollCount
+        try await f.advance(.seconds(9))
+        try await f.waitFor("the take's poll during the drain") { f.demand.pollCount == polls + 1 }
+        try await f.settlePolls()
+        #expect(f.demand.recheckCount == 1)
+        #expect(f.log.count("tart clone") == 1)
+
+        await f.scheduler.endDrain()
+        try await f.waitFor("the boot once the drain ends and that poll still listed the job") { f.demand.recheckCount == 2 }
+    }
+
+    @Test func anEndedTakeStillHoldsItsJobAfterADrainUntilItRunsOut() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        await f.scheduler.beginDrain()
+        await f.scheduler.step()
+        f.demand.setUnread([7001])
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+        try await f.settlePolls()
+        try await f.advance(.seconds(15))
+
+        await f.scheduler.endDrain()
+        try await f.waitFor("the take holding the job after the drain") { f.lines.count("job 7001: \(Self.od1) took a job and ended, likely this one") == 1 }
+        try await f.settlePolls()
+        try await f.advance(.seconds(14))
+        #expect(f.demand.recheckCount == 1)
+        try await f.advance(.seconds(2))
+        try await f.waitFor("the boot once the take runs out") { f.demand.recheckCount == 2 }
+    }
+
+    @Test func anEndedTakeThatRunsOutDuringADrainHoldsNothingAfterIt() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        await f.scheduler.beginDrain()
+        await f.scheduler.step()
+        f.demand.setUnread([7001])
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+        try await f.settlePolls()
+        for _ in 0..<7 {
+            try await f.advance(.seconds(5))
+        }
+        #expect(await f.scheduler.drainStatus().quiet)
+
+        await f.scheduler.endDrain()
+        try await f.waitFor("the boot after the drain") { f.demand.recheckCount == 2 }
+        #expect(f.lines.count("took a job and ended") == 0)
+    }
+
+    @Test func aBusyRunnerWithATakeCountsOnceAndItsEndQuietsTheDrain() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+        try await f.listen(session: 2, vm: Self.od2)
+        await f.scheduler.beginDrain()
+        await f.scheduler.step()
+        f.sessions.session(2).print("Running job: build")
+        try await f.waitForPhase(Self.od2, "busy")
+        #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 2))
+
+        f.sessions.session(1).end(exitCode: 0)
+        f.sessions.session(2).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+        try await f.waitForPhase(Self.od2, nil)
+        #expect(await f.scheduler.drainStatus().quiet)
+    }
+
     @Test func theDrainReportsTheSchedulerWithItsWarmHandles() async throws {
         let f = try await SchedulerFixture()
         f.demand.setJobs([f.job(7001)])
