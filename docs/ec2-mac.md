@@ -64,9 +64,9 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | Phase | What it does |
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
-| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store, validates the config and pulls the images |
+| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store, validates the config and pulls missing images |
 | `start` | loads the pf job if installed, then the sand job |
-| `verify` | runs `sand doctor` and `sand validate`, checks the pf rules and the job, and waits for a VM that accepts SSH |
+| `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH |
 
 ```
 sudo ./sand-host-bootstrap.sh --phase install \

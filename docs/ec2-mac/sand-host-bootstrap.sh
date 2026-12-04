@@ -9,9 +9,9 @@ Turns a Mac into a sand host. Run as root. Every phase can be re-run.
 
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
-  configure  config and GitHub App key from SSM Parameter Store, then validate and pull images
+  configure  config and GitHub App key from SSM Parameter Store, then validate and pull missing images
   start      load the launchd jobs
-  verify     sand doctor, job state, wait for a VM or runner in the log
+  verify     sand doctor, job state, wait for a VM that accepts ssh
   all        install, configure, start, verify (the default)
 
 required for install and all:
@@ -321,7 +321,7 @@ phase_configure() {
   fi
   note "validating $config"
   as_user sand validate --config "$config"
-  note "pulling images (sand run --dry-run)"
+  note "pulling missing images (sand run --dry-run)"
   as_user "$libexec_dir/sand-launch.sh" --dry-run
   note "configure done"
 }
@@ -375,9 +375,7 @@ phase_verify() {
   local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log since job_state anchor_rules
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   note "sand doctor"
-  # sand doctor reads ./sand.yml
-  (cd "$run_home" && as_user sand doctor)
-  as_user sand validate --config "$config"
+  as_user sand doctor --config "$config"
   if imds_block_required || [[ -f $pf_plist ]]; then
     pf_enabled || die "pf is not enabled; see /var/log/sand-pf-guest-imds.log"
     anchor_rules=$(pfctl -a "$pf_anchor" -sr 2>/dev/null) || true

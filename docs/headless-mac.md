@@ -9,7 +9,14 @@ SAND_USER=runner
 SAND_HOME=$(dscl . -read /Users/$SAND_USER NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-The files below are in `docs/ec2-mac/`; run the commands from a checkout. `docs/ec2-mac/sand-host-bootstrap.sh --phase install` does steps 1, 2, 3 and 5 for you, and `--phase start` loads the job.
+The files below are in `docs/ec2-mac/`; run the commands from a checkout. The bootstrap script can do steps 1, 2, 3 and 5 for you and then load the job, with `SAND_TAG` and `SAND_SHA256` from step 2:
+
+```
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase start --user "$SAND_USER"
+```
+
+`--phase start` needs the config from step 4 in place.
 
 ## 1. Tart
 
@@ -82,12 +89,12 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 The job runs `sand-launch.sh` as the run user at every boot, restarts it if it exits (`KeepAlive`, 30 second `ThrottleInterval`), and runs it as `Interactive` so launchd does not throttle the VMs. `ExitTimeOut` gives sand time to stop its VMs on shutdown.
 
-The wrapper creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then reads the env file and `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
+The wrapper reads the env file, then creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
 
-Check the host from the directory that holds `sand.yml`, since `sand doctor` reads `./sand.yml`:
+Check the host (pass the `SAND_CONFIG` path instead if you set one):
 
 ```
-cd "$SAND_HOME" && sudo -u "$SAND_USER" -H sand doctor
+sudo -u "$SAND_USER" -H sand doctor --config "$SAND_HOME/sand.yml"
 ```
 
 ## Stop and restart
