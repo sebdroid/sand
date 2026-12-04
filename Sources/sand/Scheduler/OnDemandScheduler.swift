@@ -60,6 +60,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         // A record whose App the config no longer names: nothing is sent, deleted or destroyed for it.
         var appMissing = false
         var appErrorAt: ContinuousClock.Instant?
+        var drainRemovingSince: ContinuousClock.Instant?
+        var drainRemovalGivenUp = false
     }
 
     private struct IdleStopCost {
@@ -124,6 +126,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var stepping = false
     private var stepAgain = false
     private var shuttingDown = false
+    private var draining = false
     private var shutdownTask: Task<Void, Never>?
     private var lastForeignCheck: ContinuousClock.Instant?
 
@@ -238,6 +241,54 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             await pass()
         } while stepAgain && !shuttingDown
         stepping = false
+    }
+
+    // MARK: Draining for a reload
+
+    // While draining, nothing boots and every runner that holds no job is stopped by the usual rule.
+    func beginDrain() {
+        draining = true
+        requestStep()
+    }
+
+    func endDrain() {
+        draining = false
+        for vm in runners.keys {
+            runners[vm]?.drainRemovingSince = nil
+            runners[vm]?.drainRemovalGivenUp = false
+        }
+        requestStep()
+    }
+
+    // Quiet once only the records a normal shutdown leaves for the next start are left. A removal GitHub has not
+    // confirmed within the limit is one of those: the restart's shutdown tries it once more and keeps the record.
+    func drainStatus() -> DrainStatus {
+        let now = clock.instant()
+        var status = DrainStatus()
+        for (vm, tracked) in runners where !tracked.appMissing && tracked.holdUntil.map({ now >= $0 }) ?? true {
+            if tracked.view.phase != .removing {
+                runners[vm]?.drainRemovingSince = nil
+                runners[vm]?.drainRemovalGivenUp = false
+            }
+            switch tracked.view.phase {
+            case .gone, .vmGone:
+                continue
+            case .busy, .kept:
+                status.onDemandJobs += 1
+            case .removing:
+                let since = tracked.drainRemovingSince ?? now
+                runners[vm]?.drainRemovingSince = since
+                if now - since < Drain.removalLimit {
+                    status.waitingForGitHub += 1
+                } else if !tracked.drainRemovalGivenUp {
+                    runners[vm]?.drainRemovalGivenUp = true
+                    logger.warning("reload: GitHub has not confirmed the removal of \(vm) for \(DoctorJobs.describe(Drain.removalLimit)); the restart's shutdown tries once more and keeps its record")
+                }
+            case .chosen, .cloning, .booting, .registering, .starting, .listening, .destroying:
+                status.stopping += 1
+            }
+        }
+        return status
     }
 
     // MARK: Events
@@ -397,6 +448,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let pickerRunners = runners.compactMap { vm, tracked in tracked.routeIndex.map { pickerRunner(vm, tracked, routeIndex: $0) } }
             + endedTakes.map(\.runner)
             + warmRunners.values.compactMap { warmRunner($0, now: now) }
+        if draining {
+            updatePolling(now: now, routes: pickerRoutes, runners: pickerRunners, freeSlots: free)
+            applyDrainStops(now: now)
+            return
+        }
         let input = PickerInput(
             now: now,
             date: clock.date(),
@@ -577,6 +633,29 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
     }
 
+    // No idle stop cost: a drain is no wasted boot and no failure of the type.
+    private func applyDrainStops(now: ContinuousClock.Instant) {
+        var stopped = 0
+        for (vm, tracked) in runners where !tracked.stopRequested && !tracked.appMissing && tracked.holdUntil.map({ now >= $0 }) ?? true {
+            switch tracked.view.phase {
+            case .chosen, .cloning, .booting, .registering, .starting, .listening:
+                break
+            default:
+                continue
+            }
+            runners[vm]?.stopRequested = true
+            stopped += 1
+            let tracker = tracked.tracker
+            Task {
+                await tracker.stop()
+                await self.stopFinished(vm)
+            }
+        }
+        if stopped > 0 {
+            logger.info("reload: stopping \(stopped) idle or booting on-demand runners")
+        }
+    }
+
     // A stop that found the runner busy with something else leaves it to the next pass.
     private func stopFinished(_ vm: String) async {
         guard let tracker = runners[vm]?.tracker else {
@@ -735,7 +814,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     // MARK: Polling
 
     // A client wants to poll when one of its served on-demand routes has room, or while any on-demand runner
-    // here could still take a job, since stopping it needs fresh demand from every server.
+    // here could still take a job, since stopping it needs fresh demand from every server. While draining nothing
+    // boots, so only a runner that could hold a job, or whose removal waits out the veto window, needs a poll.
     private func updatePolling(now: ContinuousClock.Instant, routes pickerRoutes: [PickerRoute], runners pickerRunners: [PickerRunner], freeSlots: Int) {
         var counts = CapCounts()
         let byIndex = Dictionary(pickerRoutes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
@@ -748,8 +828,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
         }
         let comingUp = pickerRunners.contains { !$0.warm && $0.phase.progress != nil }
+        let watched = pickerRunners.contains { runner in
+            switch runner.phase {
+            case .starting, .listening, .removing, .busy:
+                return !runner.warm
+            default:
+                return false
+            }
+        }
         for index in clients.indices {
-            let wants = comingUp || clients[index].routes.contains { routeIndex in
+            let wants = draining ? watched : comingUp || clients[index].routes.contains { routeIndex in
                 guard let route = byIndex[routeIndex], route.served, route.onDemand else {
                     return false
                 }

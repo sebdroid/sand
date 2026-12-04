@@ -13,6 +13,12 @@ protocol RunnerObserver: Sendable {
     func warmRunner(_ vm: String, didEnter phase: WarmPhase) async
 }
 
+enum IterationOutcome: Sendable, Equatable {
+    case ran
+    // Stopped for a reload before it took a job; it is no run and no failure.
+    case drained
+}
+
 struct WarmRunnerInfo: Sendable {
     let vm: String
     let routeIndex: Int
@@ -33,6 +39,8 @@ struct Runner: Sendable {
     let vmName: String
     let macOSSlots: MacOSSlots?
     let observer: RunnerObserver?
+    let drain: WarmDrainHandle?
+    private let carriedRuns: Int
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
     private let slotSettled = SlotSettled()
@@ -94,7 +102,9 @@ struct Runner: Sendable {
         healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
         macOSSlots: MacOSSlots? = nil,
         guestDetector: GuestOSDetector = GuestOSDetector(),
-        observer: RunnerObserver? = nil
+        observer: RunnerObserver? = nil,
+        drain: WarmDrainHandle? = nil,
+        carriedRuns: Int = 0
     ) {
         self.tart = tart
         self.github = github
@@ -108,6 +118,8 @@ struct Runner: Sendable {
         self.vmName = vmName
         self.macOSSlots = macOSSlots
         self.observer = observer
+        self.drain = drain
+        self.carriedRuns = carriedRuns
         self.guestDetector = guestDetector
         let logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         let vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
@@ -133,20 +145,23 @@ struct Runner: Sendable {
         do {
             try await runIterations()
         } catch {
+            await drain?.ended()
             await macOSSlots?.release(.warm(vmName))
             throw error
         }
+        await drain?.ended()
         await macOSSlots?.release(.warm(vmName))
     }
 
+    // A drained iteration counts as no run, so stopAfter counts only runs that completed, here or before a reload.
     private func runIterations() async throws {
         if let stopAfter = config.stopAfter {
-            guard stopAfter > 0 else {
-                return
-            }
-            for _ in 0..<stopAfter {
+            var completed = carriedRuns
+            while completed < stopAfter {
+                try await drain?.parkWhileDraining()
+                let outcome: IterationOutcome
                 do {
-                    try await runOnce()
+                    outcome = try await runOnce()
                 } catch where error is CancellationError || Task.isCancelled {
                     await reportFinished()
                     throw CancellationError()
@@ -157,18 +172,26 @@ struct Runner: Sendable {
                 }
                 await reportFinished()
                 try Task.checkCancellation()
+                guard outcome == .ran else {
+                    await drain?.iterationFinished(counted: false)
+                    continue
+                }
                 if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
                     logger.error("run did not complete (vm=\(vmName)): \(reason); stopAfter is set, exiting")
                     throw RunnerError.iterationFailed(reason)
                 }
+                completed += 1
+                await drain?.iterationFinished(counted: true)
             }
             return
         }
         while true {
             // A finished run can schedule a zero backoff, so the backoff sleep alone doesn't see cancellation.
             try Task.checkCancellation()
+            try await drain?.parkWhileDraining()
             do {
-                try await runOnce()
+                let outcome = try await runOnce()
+                await drain?.iterationFinished(counted: outcome == .ran)
             } catch where error is CancellationError || Task.isCancelled {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
                 await reportFinished()
@@ -180,6 +203,7 @@ struct Runner: Sendable {
                 _ = await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
                 // No-op when the failing stage already cleaned up; otherwise don't keep the VM through the backoff.
                 await shutdownCoordinator.cleanup(reason: "runOnce failed")
+                await drain?.iterationFinished(counted: false)
             }
             await reportFinished()
         }
@@ -197,20 +221,21 @@ struct Runner: Sendable {
         await report(.finished(jobSeen: jobSeen, exitCode: exitCode))
     }
 
-    // Only with an observer: the markers are read from run.sh's output and passed on in order.
+    // Only with an observer or a drain handle: the markers are read from run.sh's output and passed on in order.
     private func runListener(_ commands: [String], ssh: SSHClient, healthCheckState: HealthCheckState, secret: String) async -> ProvisionerSequenceOutcome {
-        guard let observer else {
+        guard observer != nil || drain != nil else {
             return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: .endsCommand)
         }
         let stream = RunnerMarkerStream()
-        let forwarding = Task { [vmName, iteration] in
+        let forwarding = Task { [vmName, iteration, observer, drain] in
             for await marker in stream.markers {
+                await drain?.marker(marker)
                 switch marker {
                 case .listening:
-                    await observer.warmRunner(vmName, didEnter: .listening)
+                    await observer?.warmRunner(vmName, didEnter: .listening)
                 case .runningJob:
                     iteration.sawJob()
-                    await observer.warmRunner(vmName, didEnter: .busy)
+                    await observer?.warmRunner(vmName, didEnter: .busy)
                 }
             }
         }
@@ -237,14 +262,20 @@ struct Runner: Sendable {
         slotSettled.settle()
     }
 
-    private func runOnce() async throws {
+    private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
-        try await applyRestartBackoffIfNeeded()
+        guard try await applyRestartBackoffIfNeeded() else {
+            return .drained
+        }
         let name = vmName
         let provisionerConfig = config.provisioner
         try await lifecycle.prepareSource()
         try await takeMacOSSlot()
+        if let drain, !(await drain.enterBooting()) {
+            logger.info("not booting \(name): sand is draining for a reload")
+            return .drained
+        }
         await report(.booting)
         let directoryMounts = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         let ssh: SSHClient
@@ -254,18 +285,22 @@ struct Runner: Sendable {
         case .ipNotReady:
             await scheduleRestart(reason: .ipNotReady)
             await shutdownCoordinator.cleanup(reason: "resolve VM IP failed")
-            return
+            return .ran
         case .sshNotReady:
             await scheduleRestart(reason: .sshNotReady)
             await shutdownCoordinator.cleanup(reason: "ssh not ready")
-            return
+            return .ran
+        }
+        if let drain, await drain.draining {
+            await shutdownCoordinator.cleanup(reason: "reload drain: not running preRun")
+            return .drained
         }
         do {
             try await lifecycle.runPreRun(ssh: ssh)
         } catch {
             if await handleStageFailure(error, stage: "preRun", healthCheckState: nil) {
                 await shutdownCoordinator.cleanup(reason: "preRun failed")
-                return
+                return .ran
             }
             await shutdownCoordinator.cleanup(reason: "preRun failed")
             throw error
@@ -287,6 +322,9 @@ struct Runner: Sendable {
                 guard let run = provisionerConfig.script?.run else {
                     throw RunnerError.missingScript
                 }
+                if let drain, !(await drain.beginRegistering(.script)) {
+                    return await stopForDrain(healthCheckTask, reason: "reload drain: not starting the script")
+                }
                 logger.info("run script provisioner")
                 let outcome = await lifecycle.runCommands([run], ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .endsCommand)
                 switch outcome {
@@ -296,7 +334,7 @@ struct Runner: Sendable {
                     if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
                         await stopHealthCheck(healthCheckTask)
                         await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                        return
+                        return .ran
                     }
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
@@ -305,7 +343,7 @@ struct Runner: Sendable {
                     await scheduleRestart(reason: .healthCheckFailed(message))
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
-                    return
+                    return .ran
                 }
             case .github:
                 guard let github, let githubConfig = provisionerConfig.github else {
@@ -327,7 +365,13 @@ struct Runner: Sendable {
                         logger.warning("failed to deregister runner \(runnerName): \(String(describing: error))")
                     }
                 }
+                if let drain, await drain.draining {
+                    return await stopForDrain(healthCheckTask, reason: "reload drain: not installing the runner")
+                }
                 let platform = try await lifecycle.installRunner(ssh: ssh)
+                if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
+                    return await stopForDrain(healthCheckTask, reason: "reload drain: not registering")
+                }
                 let commands: [String]
                 let secret: String
                 if let registrationToken {
@@ -338,28 +382,34 @@ struct Runner: Sendable {
                         runnerToken: registrationToken
                     )
                     secret = registrationToken
+                    await drain?.registered(name: runnerName, id: nil)
                 } else {
-                    secret = try await github.jitRunnerConfig(
+                    let runner = try await github.jitRunner(
                         name: runnerName,
                         labels: GitHubProvisioner.labels(platform: platform, extraLabels: githubConfig.extraLabels),
                         runnerGroup: githubConfig.runnerGroup
                     )
+                    secret = runner.encodedConfig
                     commands = provisioner.jitScript(encodedJITConfig: secret)
+                    await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await report(.started(runnerName: runnerName))
                 let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret)
+                if let drain, await drain.endedByDrain() {
+                    return await stopForDrain(healthCheckTask, reason: "reload drain: idle runner removed")
+                }
                 switch outcome {
                 case .completed:
                     logger.warning("github provisioner completed; runner exited, restarting VM")
                     await scheduleRestart(reason: .provisionerExited)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner exited")
-                    return
+                    return .ran
                 case let .failed(error):
                     if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
                         await stopHealthCheck(healthCheckTask)
                         await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                        return
+                        return .ran
                     }
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
@@ -368,14 +418,14 @@ struct Runner: Sendable {
                     await scheduleRestart(reason: .healthCheckFailed(message))
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
-                    return
+                    return .ran
                 }
             }
         } catch {
             if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
                 await stopHealthCheck(healthCheckTask)
                 await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                return
+                return .ran
             }
             await stopHealthCheck(healthCheckTask)
             await shutdownCoordinator.cleanup(reason: "provisioner failed")
@@ -387,7 +437,7 @@ struct Runner: Sendable {
             if await handleStageFailure(error, stage: "postRun", healthCheckState: healthCheckState) {
                 await stopHealthCheck(healthCheckTask)
                 await shutdownCoordinator.cleanup(reason: "postRun failed")
-                return
+                return .ran
             }
             await stopHealthCheck(healthCheckTask)
             await shutdownCoordinator.cleanup(reason: "postRun failed")
@@ -397,12 +447,13 @@ struct Runner: Sendable {
             await scheduleRestart(reason: .healthCheckFailed(message))
             await stopHealthCheck(healthCheckTask)
             await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
-            return
+            return .ran
         }
         await restartBackoff.reset()
         await stopHealthCheck(healthCheckTask)
         await shutdownCoordinator.cleanup(reason: "runOnce complete")
         logger.debug("runOnce complete (vm=\(vmName))")
+        return .ran
     }
 
     // The guest's login profile can print anything before uname runs, so only the last two lines are uname's.
@@ -454,11 +505,19 @@ struct Runner: Sendable {
         }
     }
 
-    private func applyRestartBackoffIfNeeded() async throws {
+    private func stopForDrain(_ healthCheckTask: Task<Void, Never>, reason: String) async -> IterationOutcome {
+        healthCheckTask.cancel()
+        await control.clearHealthCheckTask()
+        await shutdownCoordinator.cleanup(reason: reason)
+        return .drained
+    }
+
+    // False when a drain began during the wait, so the iteration boots nothing.
+    private func applyRestartBackoffIfNeeded() async throws -> Bool {
         let (delay, reason) = await restartBackoff.takePending()
         guard delay > 0 else {
             logger.debug("restart backoff: none pending")
-            return
+            return true
         }
         if let reason {
             logger.debug("restart backoff pending \(delay)s (\(reason))")
@@ -470,7 +529,11 @@ struct Runner: Sendable {
         } else {
             logger.warning("restart backoff \(delay)s")
         }
+        if let drain {
+            return try await drain.waitOutBackoff(delay)
+        }
         try await Task.sleep(nanoseconds: VMLifecycle.nanos(from: delay))
+        return true
     }
 
     private func handleStageFailure(_ error: Error, stage: String, healthCheckState: HealthCheckState?) async -> Bool {

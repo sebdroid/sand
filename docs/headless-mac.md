@@ -96,7 +96,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 The job starts `sand-launch.sh` as the run user at every boot and restarts it if it exits (`KeepAlive`), at most once every 30 seconds (`ThrottleInterval`). It runs as an `Interactive` process so launchd does not throttle the VMs, and `ExitTimeOut` gives sand time to stop them on shutdown.
 
-The wrapper reads the env file, then creates the login keychain if it is missing, unlocks it and turns off its lock timeout on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac ([Tart FAQ](https://tart.run/faq/#headless-machines)). It names the keychain by its full path, `~/Library/Keychains/login.keychain-db`, because a launchd daemon has no user session and does not find `login.keychain` by name. Then it `exec`s `sand run --config ~/sand.yml`. Setting `SAND_REQUIRE_GUEST_IMDS_BLOCK` to `1` makes it wait first for the metadata block from [ec2-mac.md](ec2-mac.md), so leave it at `0` here.
+The wrapper reads the env file, then creates the login keychain if it is missing, unlocks it and turns off its lock timeout on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac ([Tart FAQ](https://tart.run/faq/#headless-machines)). It names the keychain by its full path, `~/Library/Keychains/login.keychain-db`, because a launchd daemon has no user session and does not find `login.keychain` by name. Then it `exec`s `sand run --watch-config --config ~/sand.yml`, so sand reloads a changed config by itself; it leaves `--watch-config` out when the installed sand is too old to list it in `sand run --help`. Setting `SAND_REQUIRE_GUEST_IMDS_BLOCK` to `1` makes it wait first for the metadata block from [ec2-mac.md](ec2-mac.md), so leave it at `0` here.
 
 Check the host (pass the `SAND_CONFIG` path instead if you set one):
 
@@ -112,7 +112,15 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle.
+
+To apply a new sand version or a rotated key without losing a job, send sand SIGHUP instead:
+
+```
+sudo launchctl kill SIGHUP system/dev.sand.runner
+```
+
+sand then takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. Only a sand whose `sand run --help` lists `--watch-config` handles SIGHUP; an older one stops at once, and its running jobs are lost. A changed plist, wrapper or `~/.config/sand/env` still needs the restart above, because a reload keeps the arguments and environment the wrapper gave sand. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
 
 While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78, and `sand destroy` leaves the recorded runners alone and exits 1.
 

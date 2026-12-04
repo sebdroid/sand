@@ -62,4 +62,7 @@ security unlock-keychain -p '' "$keychain"
 security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
 trap - EXIT
 
-exec /usr/local/bin/sand run --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+# A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
+watch=()
+[[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
+exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"

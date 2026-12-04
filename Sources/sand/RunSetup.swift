@@ -119,6 +119,46 @@ struct RunSetup: Sendable {
     let coordinators: [VMShutdownCoordinator]
     let scheduler: OnDemandScheduler?
     let servesOnDemand: Bool
+    var store: OnDemandStateStore? = nil
+    var drain = Drain(handles: [])
+
+    var holdsStateLock: Bool {
+        store != nil
+    }
+
+    // The parts of make that can throw, with no side effect but a lock taken and given back: what a reload checks
+    // before it gives up any runner. A process that holds the state file cannot take its lock a second time.
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) throws {
+        let plan = RunPlan(config: config, only: only, guest: guest)
+        if plan.servesOnDemand {
+            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            for (_, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
+                _ = try DoctorJobs.appAuth(credential)
+            }
+        }
+        for warm in plan.warm {
+            _ = try githubService(for: warm.config.provisioner, credentials: GitHubCredentialCache())
+        }
+        if plan.servesOnDemand, !holdsStateLock {
+            do {
+                _ = try RunState.open(directory: stateDirectory, servesOnDemand: true, logger: logger)
+            } catch let refusal as RunStateError {
+                throw CommandFailure(problems: [refusal.description])
+            }
+        }
+    }
+
+    // Each demand client's key and credential, for the clients that serve an on-demand route.
+    private static func demandCredentials(config: Config, routes: [ScheduledRoute], guest: @Sendable (Config.VM) -> GuestOS?) throws -> [(DemandClientKey, DemandCredential)] {
+        let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
+        return try GitHubDemandClient.clientKeys(config: config).compactMap { key in
+            let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
+            guard keyRoutes.contains(where: { onDemand.contains($0.index) }), let credential = GitHubDemandClient.credential(for: key, config: config) else {
+                return nil
+            }
+            return (key, credential)
+        }
+    }
 
     static func make(
         config: Config,
@@ -129,6 +169,7 @@ struct RunSetup: Sendable {
         guestDetector: GuestOSDetector,
         stateDirectory: URL,
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
+        carriedRuns: [String: Int] = [:],
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -163,14 +204,8 @@ struct RunSetup: Sendable {
             let session = demandSession()
             let holds = GitHubHolds()
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
-            let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
             var clients: [JobDemandSource] = []
-            for key in try GitHubDemandClient.clientKeys(config: config) {
-                let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
-                guard keyRoutes.contains(where: { onDemand.contains($0.index) }),
-                      let credential = GitHubDemandClient.credential(for: key, config: config) else {
-                    continue
-                }
+            for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
                 clients.append(try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
@@ -222,6 +257,7 @@ struct RunSetup: Sendable {
         var runners: [Runner] = []
         var coordinators: [VMShutdownCoordinator] = []
         var controls: [RunnerControl] = []
+        var handles: [WarmDrainHandle] = []
         for (index, warm) in plan.warm.enumerated() {
             let runnerConfig = warm.config
             let runnerIndex = index + 1
@@ -236,6 +272,17 @@ struct RunSetup: Sendable {
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
+            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, cachePolicy: .reloadIgnoringLocalCacheData).map(WarmRegistrations.init)
+            let carried = carriedRuns[logLabel] ?? 0
+            let handle = WarmDrainHandle(
+                label: logLabel,
+                control: control,
+                registrations: registrations,
+                registrationScope: registrations?.scope,
+                completedRuns: carried,
+                logger: makeLogger("host.\(logLabel)")
+            )
+            handles.append(handle)
             runners.append(Runner(
                 tart: tart,
                 github: github,
@@ -252,10 +299,25 @@ struct RunSetup: Sendable {
                 imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
                 macOSSlots: slots,
                 guestDetector: guestDetector,
-                observer: scheduler
+                observer: scheduler,
+                drain: handle,
+                carriedRuns: carried
             ))
         }
-        return RunSetup(runners: runners, controls: controls, coordinators: coordinators, scheduler: scheduler, servesOnDemand: plan.servesOnDemand)
+        return RunSetup(
+            runners: runners,
+            controls: controls,
+            coordinators: coordinators,
+            scheduler: scheduler,
+            servesOnDemand: plan.servesOnDemand,
+            store: records?.store,
+            drain: Drain(handles: handles, scheduler: scheduler)
+        )
+    }
+
+    // After the runners are stopped, so the state file was flushed under the lock.
+    func close() {
+        store?.releaseLock()
     }
 
     // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
@@ -284,7 +346,11 @@ struct RunSetup: Sendable {
         }
     }
 
-    private static func githubService(for provisioner: Config.Provisioner?, credentials: GitHubCredentialCache) throws -> GitHubService? {
+    private static func githubService(
+        for provisioner: Config.Provisioner?,
+        credentials: GitHubCredentialCache,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+    ) throws -> GitHubService? {
         guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
             return nil
         }
@@ -295,7 +361,8 @@ struct RunSetup: Sendable {
             organization: githubConfig.organization,
             repository: githubConfig.repository,
             host: try GitHubHost(serverUrl: githubConfig.serverUrl),
-            credentials: credentials
+            credentials: credentials,
+            cachePolicy: cachePolicy
         )
     }
 }

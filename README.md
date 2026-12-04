@@ -39,6 +39,7 @@ brew install openai/tools/tart
 
 ```
 sand run --config config.yml
+sand run --watch-config --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
 sand validate --config config.yml
@@ -56,11 +57,24 @@ Exit codes:
 | 1 | work failed, or `validate` or `doctor` found an error. `destroy` also exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file |
 | 64 | bad command line, including an `--only` name that `run` cannot find in the config (`validate` reports it as an error) |
 | 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
-| 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM) |
+| 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM). SIGHUP does not stop `sand run`: it starts a [reload](#reloading-the-config), which never changes the exit code |
 
 When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
 
 On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits (130 or 143). It gives up on cleanup after 45 seconds, and a second signal exits at once.
+
+## Reloading the config
+
+`sand run` can move to a new config without losing a job. There are two ways to start a reload:
+
+- With `--watch-config`, sand checks the config file every 5 seconds and reloads when its content changes. Touching the file does nothing, and a file that is missing or half written for a moment is not a change. The flag is off by default.
+- SIGHUP always starts a reload, even when the file has not changed. This is also how sand picks up a new version installed behind the path it was started from, such as `/usr/local/bin/sand`, or a rotated GitHub App key.
+
+Before anything changes, sand checks the new config the way a start would, including `sand validate` run by the program it will restart with. If the config is invalid, sand logs the problems once, with the texts `sand validate` prints, keeps serving with the config it has, and looks again when the file changes or it gets SIGHUP. A problem that can come right by itself, such as a missing tool, a key it cannot read or another `sand run` holding the state file, is checked again every minute.
+
+A valid config makes sand drain. It takes no new jobs, removes idle runners from GitHub with the same rule it uses to stop on-demand runners, lets a VM that is already booting finish its boot and removes it before its `preRun`, its runner install or its registration starts, and lets running jobs finish. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it and leaves it to the shutdown before the restart, as a normal shutdown would. Once nothing runs, sand checks the file once more, stops its VMs as a shutdown would, and restarts itself in the same process (with the same pid) on the new config. If the file goes back to the running config or turns invalid before then, sand calls the reload off and serves as before, without a restart. `stopAfter` counts the runs completed before a reload.
+
+The log says when sand sees a change and what it changes, how many jobs it still waits for (at most once a minute), and when it restarts or calls the reload off. While it waits, queued jobs wait too, so a reload during a long job holds back capacity until that job ends. SIGINT and SIGTERM still stop sand at once. A reload keeps the command line and environment sand was started with, so changing those needs a restart.
 
 ## Local test suite
 

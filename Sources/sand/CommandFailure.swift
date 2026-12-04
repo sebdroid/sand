@@ -8,16 +8,16 @@ struct CommandFailure: Error, Equatable {
 
 extension Config {
     static func loadForCommand(path: String) throws -> Config {
-        let expandedPath = expandPath(path)
-        guard FileManager.default.fileExists(atPath: expandedPath) else {
-            throw CommandFailure(problems: ["config file not found: \(expandedPath)"])
-        }
+        try loadForCommand(ConfigFile.readForCommand(path: path))
+    }
+
+    static func loadForCommand(_ snapshot: ConfigSnapshot) throws -> Config {
         do {
-            return try load(path: expandedPath)
+            return try load(data: snapshot.data)
         } catch let error as DecodingError {
-            throw CommandFailure(problems: ["\(expandedPath): \(describeLoadError(error))"])
+            throw CommandFailure(problems: ["\(snapshot.path): \(describeLoadError(error))"])
         } catch {
-            throw CommandFailure(problems: ["cannot read \(expandedPath): \(fileErrorReason(error))"])
+            throw CommandFailure(problems: ["cannot read \(snapshot.path): \(fileErrorReason(error))"])
         }
     }
 }

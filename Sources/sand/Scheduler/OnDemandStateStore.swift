@@ -167,6 +167,7 @@ final class OnDemandStateStore: @unchecked Sendable {
     let lockDescriptor: Int32
     private let calls: StateFileCalls
     private let lock = NSLock()
+    private var released = false
 
     private init(directory: URL, lockDescriptor: Int32, calls: StateFileCalls) {
         self.directory = directory
@@ -175,7 +176,21 @@ final class OnDemandStateStore: @unchecked Sendable {
     }
 
     deinit {
-        close(lockDescriptor)
+        releaseLock()
+    }
+
+    // A process that starts again in place after a reload must not find its own lock held.
+    func releaseLock() {
+        lock.withLock {
+            guard !released else {
+                return
+            }
+            released = true
+            // A child that another thread is spawning holds a copy of the descriptor until its exec closes it,
+            // and close alone would leave the lock held through that copy. LOCK_UN releases it at once.
+            flock(lockDescriptor, LOCK_UN)
+            close(lockDescriptor)
+        }
     }
 
     static func defaultDirectory(home: URL) -> URL {
