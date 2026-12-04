@@ -22,6 +22,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
     static let tickInterval: Duration = .seconds(5)
+    // A warm slot reports its next boot within a second of a run that exits 0, after deleting the VM.
+    static let warmRestartLimit: Duration = .seconds(5)
     static let staleIntervals = 2.5
     static let shutdownDeleteLimit: Duration = .seconds(10)
     static let imageRetry: Duration = .seconds(60)
@@ -73,6 +75,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let info: WarmRunnerInfo
         var phase: RunnerPhase = .gone
         var since: ContinuousClock.Instant
+        var bootedAt: ContinuousClock.Instant
+        var restartingSince: ContinuousClock.Instant?
         var runnerName: String?
         var take: JobTake?
     }
@@ -153,7 +157,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.clients = clients.map { Client(source: $0, routes: Set($0.routes.map(\.index))) }
         let start = clock.instant()
         for info in warmRunners {
-            self.warmRunners[info.vm] = WarmState(info: info, since: start)
+            self.warmRunners[info.vm] = WarmState(info: info, since: start, bootedAt: start)
         }
         self.registrations = registrations
         self.records = records
@@ -169,6 +173,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     var pollsInFlight: Int {
         clients.filter(\.polling).count
+    }
+
+    // No poll and no pass under way.
+    var settled: Bool {
+        pollsInFlight == 0 && !stepping
     }
 
     var runnerPhases: [String: RunnerPhase] {
@@ -369,6 +378,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .booting:
             warm.phase = .booting
             warm.since = now
+            warm.bootedAt = now
+            warm.restartingSince = nil
             warm.runnerName = nil
         case .started(let runnerName):
             warm.phase = .starting
@@ -379,8 +390,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .busy:
             warm.phase = .busy
             warm.take = namedBusy(warm.runnerName) ? nil : JobTake(at: now, until: now + pollInterval(route: warm.info.routeIndex), bootedForJob: nil)
-        case .finished:
+        case .finished(_, let exitCode):
             warm.phase = .gone
+            warm.restartingSince = exitCode == 0 ? now : nil
             for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
                 clients[index].poked = true
             }
@@ -509,7 +521,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             runnerName: tracked.view.record.runnerName,
             scope: tracked.view.record.scope,
             // A runner whose stop is under way serves no job, though one still registering stays in that phase.
-            phase: phase ?? (tracked.stopRequested && tracked.view.phase.progress != nil ? .removing : tracked.view.phase),
+            phase: phase ?? (tracked.stopRequested && tracked.view.phase.canTakeJob ? .removing : tracked.view.phase),
             warm: false,
             bootedFor: tracked.job.map { BootDelayKey(routeIndex: routeIndex, labels: $0.labels) },
             startedAt: tracked.startedAt,
@@ -551,12 +563,19 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         return guest != .linux
     }
 
-    // A warm runner is supply only while it boots, starts or listens. Its listener gets the same 2-minute
-    // fallback as an on-demand one. Between two VMs it is passed only for a take that still holds.
+    // A warm runner is supply while it boots, starts or listens, and as chosen while it restarts after a run that exits
+    // 0, which schedules no restart backoff, so a job GitHub releases at that run's end boots nothing. Otherwise between
+    // two VMs it is passed only for a take that still holds. Its listener gets the same 2-minute fallback as an
+    // on-demand one.
     private func warmRunner(_ warm: WarmState, now: ContinuousClock.Instant) -> PickerRunner? {
         var phase = warm.phase
+        var startedAt = warm.bootedAt
         if phase == .starting, now - warm.since >= TrackedRunner.listeningFallback {
             phase = .listening(since: warm.since + TrackedRunner.listeningFallback, fromMarker: false)
+        }
+        if phase == .gone, let since = warm.restartingSince, now - since < Self.warmRestartLimit {
+            phase = .chosen
+            startedAt = since
         }
         guard phase != .gone || warm.take.map({ $0.until >= now }) == true else {
             return nil
@@ -569,7 +588,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             phase: phase,
             warm: true,
             bootedFor: nil,
-            startedAt: warm.since,
+            startedAt: startedAt,
             take: warm.take
         )
     }
@@ -815,7 +834,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // A client wants to poll when one of its served on-demand routes has room, or while any on-demand runner
     // here could still take a job, since stopping it needs fresh demand from every server. While draining nothing
-    // boots, so only a runner that could hold a job, or whose removal waits out the veto window, needs a poll.
+    // boots, so only a runner that could hold a job, or whose removal waits out the veto window, needs a poll, and each
+    // take still gets its poll 10 s after it, as `startPolls` says.
     private func updatePolling(now: ContinuousClock.Instant, routes pickerRoutes: [PickerRoute], runners pickerRunners: [PickerRunner], freeSlots: Int) {
         var counts = CapCounts()
         let byIndex = Dictionary(pickerRoutes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
@@ -827,7 +847,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 counts.add(route, 1)
             }
         }
-        let comingUp = pickerRunners.contains { !$0.warm && $0.phase.progress != nil }
+        let comingUp = pickerRunners.contains { !$0.warm && $0.phase.canTakeJob }
         let watched = pickerRunners.contains { runner in
             switch runner.phase {
             case .starting, .listening, .removing, .busy:

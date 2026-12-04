@@ -275,8 +275,9 @@ final class SchedulerFixture: Sendable {
         try await settlePolls()
     }
 
+    /// A tick during a pass only asks for another pass, so this also waits for the passes to finish.
     func settlePolls(sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await waitFor("polls to finish", sourceLocation: sourceLocation) { [scheduler] in await scheduler.pollsInFlight == 0 }
+        try await waitFor("polls and passes to finish", sourceLocation: sourceLocation) { [scheduler] in await scheduler.settled }
     }
 
     /// The info lines the scheduler wrote about a job: a boot for it, or a waiting reason that changed.

@@ -329,9 +329,11 @@ struct OnDemandSchedulerTests {
         await f.scheduler.warmRunner("warm-a", didEnter: .busy)
         f.manual.advance(by: .seconds(2))
         await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 0))
-        try await f.waitFor("the take of the finished warm runner") { f.lines.count("[info] sand.on-demand job 7001: warm-a took a job and ended") == 1 }
+        try await f.waitFor("the warm slot restarting") { f.lines.count("[info] sand.on-demand job 7001: served by warm-a (chosen)") == 1 }
         try await f.settlePolls()
-        try await f.advance(.seconds(7))
+        try await f.advance(.seconds(5))
+        try await f.waitFor("the take of the finished warm runner once its slot did not restart") { f.lines.count("[info] sand.on-demand job 7001: warm-a took a job and ended") == 1 }
+        try await f.advance(.seconds(2))
         #expect(await f.phase(Self.od1) == nil)
 
         try await f.advance(.seconds(1))
@@ -503,6 +505,183 @@ struct OnDemandSchedulerTests {
         #expect(f.lines.count(secondBoots) == 1)
         #expect(f.lines.count("stop macos-27-od") == 0)
         #expect(f.demand.recheckCount == 2)
+    }
+
+    private static let warmMix = """
+        runnerTypes:
+          - name: macos-27
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+            maxRunners: 2
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: /dev/null
+            organizations: [ios]
+            overrides: [{ runnerType: macos-27, warm: 1, maxRunners: 2 }]
+        """
+    private static let warm1 = WarmRunnerInfo(vm: "macos-27-warm1", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+
+    // One macOS route on a real host with a warm runner and room for one on-demand runner. Two jobs started at once:
+    // the warm runner took the first, and od1 booted for the second. The warm runner's next VM registered before
+    // unpacking the runner, so it read starting while od1, ready for SSH 18 s earlier and unpacking, read booting,
+    // and od1 was stopped. Kept, od1 takes the job, and warm1 comes up idle for the next one.
+    @Test func aWarmRunnerThatRegisteredBeforeUnpackingLeavesTheOnDemandRunnerAheadOfItRunning() async throws {
+        let f = try await SchedulerFixture(yaml: Self.warmMix, warmReservations: [Self.warm1.vm], warmRunners: [Self.warm1])
+        let extracts = Sessions(log: f.log)
+        f.host.onStart("tar xzf", withLines: { _, lines in extracts.handle(lines) })
+        let warm = Self.warm1.vm
+        let job = f.job(2022726727, queuedFor: 6)
+        let boots = "for job \(job.job.id) ("
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-a0001"))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        await f.scheduler.step()
+        try await f.settlePolls()
+
+        f.demand.setJobs([job])
+        f.demand.setBusy(["macos-27-a0001"])
+        await f.scheduler.warmRunner(warm, didEnter: .busy)
+        try await f.advance(.seconds(10))
+        try await f.waitFor("od1 unpacking the runner") { extracts.count == 1 }
+        #expect(f.lines.count("\(boots)ios/app, queued 16s): oldest unmet job; 1 of 2 macOS slots free; VM \(Self.od1)") == 1)
+        #expect(await f.phase(Self.od1) == "booting")
+
+        f.manual.advance(by: .milliseconds(16_730))
+        f.demand.setBusy([])
+        await f.scheduler.warmRunner(warm, didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.settlePolls()
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner(warm, didEnter: .booting)
+        try await f.advance(.milliseconds(23_470))
+        let passes = f.lines.count("job \(job.job.id): ")
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-27bf4"))
+        try await f.waitFor("the pass after warm1 started") { f.lines.count("job \(job.job.id): ") > passes }
+        #expect(f.lines.count("stop \(Self.od1)") == 0)
+        #expect(f.lines.count("served by \(warm)") == 0)
+        #expect(f.lines.lines.last { $0.contains("job \(job.job.id): ") }?.hasSuffix("served by \(Self.od1) (booting)") == true)
+
+        try await f.advance(.milliseconds(31_260))
+        extracts.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, "starting")
+        try await f.advance(.seconds(3))
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: hello")
+        try await f.waitForPhase(Self.od1, "busy")
+        try await f.waitFor("the pass after the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (starting)") == 1 }
+        f.demand.setJobs([])
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        let polls = f.demand.pollCount
+        try await f.advance(.seconds(10))
+        try await f.waitFor("the poll ten seconds after the take") { f.demand.pollCount > polls }
+        try await f.settlePolls()
+
+        try await f.advance(.milliseconds(8_284))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        try await f.advance(.seconds(30))
+
+        #expect(f.lines.count("stop \(Self.od1)") == 0)
+        #expect(await f.phase(Self.od1) == "busy")
+        #expect(f.lines.count(boots) == 1)
+        #expect(f.demand.recheckCount == 1)
+    }
+
+    // The 20:52:32 boot on the real host, with the warm runner listening while the on-demand one still unpacks.
+    @Test func aWarmRunnerThatListensFirstTakesTheJobAndItsTakeHoldsItFromABoot() async throws {
+        let f = try await SchedulerFixture(yaml: Self.warmMix, warmReservations: [Self.warm1.vm], warmRunners: [Self.warm1])
+        let extracts = Sessions(log: f.log)
+        f.host.onStart("tar xzf", withLines: { _, lines in extracts.handle(lines) })
+        let warm = Self.warm1.vm
+        let job = f.job(2022726727, queuedFor: 6)
+        let boots = "for job \(job.job.id) ("
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-a0001"))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        await f.scheduler.step()
+        try await f.settlePolls()
+        f.demand.setJobs([job])
+        f.demand.setBusy(["macos-27-a0001"])
+        await f.scheduler.warmRunner(warm, didEnter: .busy)
+        try await f.advance(.seconds(10))
+        try await f.waitFor("od1 unpacking the runner") { extracts.count == 1 }
+
+        f.manual.advance(by: .milliseconds(16_730))
+        f.demand.setBusy([])
+        await f.scheduler.warmRunner(warm, didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.settlePolls()
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner(warm, didEnter: .booting)
+        try await f.advance(.milliseconds(23_470))
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-27bf4"))
+        try await f.advance(.seconds(10))
+        #expect(f.lines.count("stop \(Self.od1)") == 0)
+
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        try await f.waitFor("the stop of od1") { f.lines.count("stop \(Self.od1)") == 1 }
+        #expect(f.lines.count("job \(job.job.id) goes to \(warm) (listening, started 33s ago), not to this one (booting, started 50s ago)") == 1)
+        f.manual.advance(by: .milliseconds(1_471))
+        await f.scheduler.warmRunner(warm, didEnter: .busy)
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): \(warm) has just taken a job") == 1 }
+        f.demand.setJobs([])
+        f.demand.setBusy(["macos-27-27bf4"])
+        let polls = f.demand.pollCount
+        try await f.advance(.seconds(10))
+        try await f.waitFor("the poll ten seconds after the take") { f.demand.pollCount > polls }
+        try await f.settlePolls()
+        try await f.advance(.seconds(30))
+
+        #expect(f.lines.count(boots) == 1)
+        #expect(f.demand.recheckCount == 1)
+    }
+
+    @Test func aJobQueuedAsAWarmRunnerEndsCleanlyWaitsForItsNextVMAndBootsOnlyIfThatDoesNotStart() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        f.demand.setBusy(["macos-27-warm1"])
+        await f.scheduler.warmRunner("warm-a", didEnter: .busy)
+        await f.scheduler.step()
+        try await f.settlePolls()
+        try await f.advance(.seconds(60))
+
+        f.demand.setBusy([])
+        f.demand.setJobs([f.job(7002, queuedFor: 0)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.waitFor("the pass after the poll the end started") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (chosen)") == 1 }
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner("warm-a", didEnter: .booting)
+        try await f.waitFor("the warm runner booting") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (booting)") == 1 }
+        try await f.advance(.seconds(30))
+        #expect(f.demand.recheckCount == 0)
+        #expect(await f.phase(Self.od1) == nil)
+
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.advance(.milliseconds(4_900))
+        #expect(f.demand.recheckCount == 0)
+        try await f.advance(.milliseconds(100))
+        try await f.waitFor("the boot once the warm slot did not start its next VM") { f.demand.recheckCount == 1 }
+    }
+
+    @Test func aWarmRunnerThatExitsZeroWithoutAJobIsSupplyWhileItRestartsAndOneThatFailsIsNot() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        await f.scheduler.step()
+        try await f.settlePolls()
+
+        f.demand.setJobs([f.job(7002, queuedFor: 0)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: false, exitCode: 0))
+        try await f.waitFor("the pass after the poll the end started") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (chosen)") == 1 }
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner("warm-a", didEnter: .booting)
+        try await f.waitFor("the warm runner booting") { f.lines.count("[info] sand.on-demand job 7002: served by warm-a (booting)") == 1 }
+        try await f.advance(.seconds(30))
+        #expect(f.demand.recheckCount == 0)
+
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 1))
+        try await f.waitFor("the boot after a failed run") { f.demand.recheckCount == 1 }
     }
 
     // MARK: Registration
