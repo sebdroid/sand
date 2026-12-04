@@ -14,6 +14,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     private let lock = NSLock()
     private var jobs: [DemandJob] = []
     private var busy: Set<String> = []
+    private var unread: Set<Int> = []
     private var installations: [InstallationStatus] = []
     private var succeeds = true
     private var lastSuccess: ContinuousClock.Instant?
@@ -47,6 +48,11 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         lock.withLock { busy = names }
     }
 
+    /// Jobs a successful poll leaves as last confirmed, as the real client does for a run it did not reach.
+    func setUnread(_ ids: Set<Int>) {
+        lock.withLock { unread = ids }
+    }
+
     func setInstallations(_ statuses: [InstallationStatus]) {
         lock.withLock { installations = statuses }
     }
@@ -74,7 +80,9 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         return lock.withLock {
             if succeeds {
                 lastSuccess = started
-                jobs = jobs.map { DemandJob(job: $0.job, match: $0.match, servingRoutes: $0.servingRoutes, observedAt: started) }
+                jobs = jobs.map { job in
+                    DemandJob(job: job.job, match: job.match, servingRoutes: job.servingRoutes, observedAt: unread.contains(job.job.id) ? job.observedAt : started)
+                }
             }
             return DemandSnapshot(server: server, takenAt: clock.date(), jobs: jobs, busyRunnerNames: busy, installations: installations, lastSuccessfulPoll: lastSuccess)
         }

@@ -50,6 +50,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let startedAt: ContinuousClock.Instant
         var view: TrackedRunnerView
         var take: JobTake?
+        var jobTaken = false
         var stopRequested = false
         // What an idle stop charged, given back if the runner turns out busy after all.
         var idleStopCost: IdleStopCost?
@@ -102,6 +103,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var clients: [Client]
     private var runners: [String: Tracked] = [:]
     private var warmRunners: [String: WarmState] = [:]
+    // A runner that ended keeps holding a job for its take, since GitHub can still list that job as queued.
+    private var endedTakes: [(runner: PickerRunner, client: Int?)] = []
     private var marks: [Int: RecheckMark] = [:]
     private var scopeHolds: [ScopeKey: (until: ContinuousClock.Instant, reason: String)] = [:]
     private(set) var bootDelays: [BootDelayKey: BootDelay] = [:]
@@ -250,6 +253,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 runners[vm]?.idleStopCost = nil
             }
             if phase == .gone {
+                if let routeIndex = tracked.routeIndex, let take = tracked.take, take.until >= clock.instant() {
+                    endedTakes.append((pickerRunner(vm, tracked, routeIndex: routeIndex, phase: .gone), tracked.client))
+                }
                 runners[vm] = nil
                 if let client = tracked.client {
                     clients[client].poked = true
@@ -311,7 +317,6 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             warm.phase = .booting
             warm.since = now
             warm.runnerName = nil
-            warm.take = nil
         case .started(let runnerName):
             warm.phase = .starting
             warm.since = now
@@ -320,7 +325,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             warm.phase = .listening(since: now, fromMarker: true)
         case .busy:
             warm.phase = .busy
-            warm.take = JobTake(at: now, until: now + pollInterval(route: warm.info.routeIndex), bootedForJob: nil)
+            warm.take = namedBusy(warm.runnerName) ? nil : JobTake(at: now, until: now + pollInterval(route: warm.info.routeIndex), bootedForJob: nil)
         case .finished:
             warm.phase = .gone
             for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
@@ -359,6 +364,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let now = clock.instant()
         marks = marks.filter { !$0.value.pollSeen || $0.value.earliest > now }
+        endedTakes.removeAll { $0.runner.take.map { $0.until < now } ?? true }
         let pickerRoutes = routes.map(pickerRoute)
         var jobs: [PickerJob] = []
         var jobClients: [Int: Int] = [:]
@@ -386,22 +392,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         for (key, hold) in scopeHolds where hold.until > now {
             blocked[key] = hold.reason
         }
-        let pickerRunners = runners.compactMap { vm, tracked in
-            tracked.routeIndex.map { routeIndex in
-                PickerRunner(
-                    id: vm,
-                    routeIndex: routeIndex,
-                    runnerName: tracked.view.record.runnerName,
-                    scope: tracked.view.record.scope,
-                    // A runner whose stop is under way serves no job, though one still registering stays in that phase.
-                    phase: tracked.stopRequested && tracked.view.phase.progress != nil ? .removing : tracked.view.phase,
-                    warm: false,
-                    bootedFor: tracked.job.map { BootDelayKey(routeIndex: routeIndex, labels: $0.labels) },
-                    startedAt: tracked.startedAt,
-                    take: tracked.take
-                )
-            }
-        } + warmRunners.values.compactMap { warmRunner($0, now: now) }
+        let pickerRunners = runners.compactMap { vm, tracked in tracked.routeIndex.map { pickerRunner(vm, tracked, routeIndex: $0) } }
+            + endedTakes.map(\.runner)
+            + warmRunners.values.compactMap { warmRunner($0, now: now) }
         let input = PickerInput(
             now: now,
             date: clock.date(),
@@ -425,17 +418,44 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await applyBoots(decision.boots, jobClients: jobClients)
     }
 
-    // The take is noted with the first view that shows busy, so no pass sees one without the other.
+    // The take is noted with the first view that shows busy, so no pass sees one without the other, unless a
+    // snapshot already names the runner busy.
     private func setView(_ vm: String, _ view: TrackedRunnerView) {
         guard let tracked = runners[vm] else {
             return
         }
         runners[vm]?.view = view
-        if view.phase == .busy, tracked.take == nil {
+        if view.phase == .busy, !tracked.jobTaken {
+            runners[vm]?.jobTaken = true
+            guard !namedBusy(tracked.view.record.runnerName) else {
+                return
+            }
             let now = clock.instant()
             let interval = tracked.client.map { clients[$0].source.pollInterval } ?? topLevelPollInterval
             runners[vm]?.take = JobTake(at: now, until: now + interval, bootedForJob: tracked.job?.id)
         }
+    }
+
+    private func namedBusy(_ runnerName: String?) -> Bool {
+        guard let name = runnerName?.lowercased() else {
+            return false
+        }
+        return clients.contains { $0.snapshot?.busyRunnerNames.contains { $0.lowercased() == name } ?? false }
+    }
+
+    private func pickerRunner(_ vm: String, _ tracked: Tracked, routeIndex: Int, phase: RunnerPhase? = nil) -> PickerRunner {
+        PickerRunner(
+            id: vm,
+            routeIndex: routeIndex,
+            runnerName: tracked.view.record.runnerName,
+            scope: tracked.view.record.scope,
+            // A runner whose stop is under way serves no job, though one still registering stays in that phase.
+            phase: phase ?? (tracked.stopRequested && tracked.view.phase.progress != nil ? .removing : tracked.view.phase),
+            warm: false,
+            bootedFor: tracked.job.map { BootDelayKey(routeIndex: routeIndex, labels: $0.labels) },
+            startedAt: tracked.startedAt,
+            take: tracked.take
+        )
     }
 
     private func pickerRoute(_ route: ScheduledRoute) -> PickerRoute {
@@ -473,13 +493,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     // A warm runner is supply only while it boots, starts or listens. Its listener gets the same 2-minute
-    // fallback as an on-demand one.
+    // fallback as an on-demand one. Between two VMs it is passed only for a take that still holds.
     private func warmRunner(_ warm: WarmState, now: ContinuousClock.Instant) -> PickerRunner? {
         var phase = warm.phase
         if phase == .starting, now - warm.since >= TrackedRunner.listeningFallback {
             phase = .listening(since: warm.since + TrackedRunner.listeningFallback, fromMarker: false)
         }
-        guard phase != .gone else {
+        guard phase != .gone || warm.take.map({ $0.until >= now }) == true else {
             return nil
         }
         return PickerRunner(
@@ -496,7 +516,19 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     private func pollInterval(route index: Int) -> Duration {
-        clients.first { $0.routes.contains(index) }?.source.pollInterval ?? topLevelPollInterval
+        client(route: index).map { clients[$0].source.pollInterval } ?? topLevelPollInterval
+    }
+
+    private func client(route index: Int) -> Int? {
+        clients.firstIndex { $0.routes.contains(index) }
+    }
+
+    // Every take that has not run out, with the client whose poll ends it.
+    private func liveTakes(now: ContinuousClock.Instant) -> [(take: JobTake, client: Int?)] {
+        let tracked = runners.values.compactMap { tracked in tracked.take.map { (take: $0, client: tracked.client) } }
+        let warm = warmRunners.values.compactMap { warm in warm.take.map { (take: $0, client: client(route: warm.info.routeIndex)) } }
+        let ended = endedTakes.compactMap { ended in ended.runner.take.map { (take: $0, client: ended.client) } }
+        return (tracked + warm + ended).filter { $0.take.until >= now }
     }
 
     private func logWaiting(_ waiting: [PickerDecision.Waiting]) {
@@ -729,11 +761,18 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         startPolls(now: now)
     }
 
+    // A take ends at the first poll that starts `takeSettle` after it, so its client polls then, whether or not it
+    // wants to, instead of leaving the job to the take's `until`.
     private func startPolls(now: ContinuousClock.Instant) {
+        let takes = liveTakes(now: now)
         for index in clients.indices where !clients[index].polling && !shuttingDown {
             let client = clients[index]
             let intervalPassed = client.lastPollStart.map { now - $0 >= client.source.pollInterval } ?? true
-            guard client.poked || (client.wants && intervalPassed) else {
+            let settlesATake = takes.contains { entry in
+                let settles = entry.take.at + Picker.takeSettle
+                return entry.client == index && now >= settles && client.lastPollStart.map { $0 < settles } ?? true
+            }
+            guard client.poked || (client.wants && intervalPassed) || settlesATake else {
                 continue
             }
             clients[index].poked = false
@@ -762,14 +801,19 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             clients[index].staleWarned = false
             logger.info("polls of \(snapshot.server) succeed again")
         }
+        // A snapshot that names a runner busy shows where its job went, so the take ends for good, even once the job
+        // finishes and the name leaves the next snapshot.
         let busy = Set(snapshot.busyRunnerNames.map { $0.lowercased() })
-        for tracked in runners.values {
-            guard let name = tracked.view.record.runnerName, busy.contains(name.lowercased()) else {
-                continue
-            }
+        let isBusy = { (name: String?) in name.map { busy.contains($0.lowercased()) } ?? false }
+        for (vm, tracked) in runners where isBusy(tracked.view.record.runnerName) {
+            runners[vm]?.take = nil
             let tracker = tracked.tracker
             Task { await tracker.seenBusy(takenAt: now) }
         }
+        for (vm, warm) in warmRunners where isBusy(warm.runnerName) {
+            warmRunners[vm]?.take = nil
+        }
+        endedTakes.removeAll { isBusy($0.runner.runnerName) }
         await step()
     }
 
@@ -799,9 +843,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 wake = min(wake, last + client.source.pollInterval - now)
             }
         }
-        // A job a take held back is booted for when the take ends, not at the next tick.
-        for take in runners.values.compactMap(\.take) + warmRunners.values.compactMap(\.take) where take.until >= now {
-            wake = min(wake, take.until - now)
+        // A take's poll starts when it can end the take, and a job the take held back is booted for when it runs out.
+        for (take, _) in liveTakes(now: now) {
+            let settles = take.at + Picker.takeSettle
+            wake = min(wake, (settles > now ? settles : take.until) - now)
         }
         return max(wake, .milliseconds(100))
     }

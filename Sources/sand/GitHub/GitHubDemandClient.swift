@@ -945,9 +945,12 @@ actor GitHubDemandClient {
             return []
         }
         return repository.runs.values.flatMap { run -> [(job: QueuedJob, observedAt: ContinuousClock.Instant)] in
-            guard let observedAt = run.jobsConfirmedAt else {
+            guard let jobsConfirmedAt = run.jobsConfirmedAt else {
                 return []
             }
+            // A runner taking a job of a queued run changes the run, so listing it unchanged confirms its jobs too.
+            let unchanged = run.status == "queued" && run.jobsReadFor == RunVersion(run.run)
+            let observedAt = unchanged ? max(jobsConfirmedAt, run.confirmedAt) : jobsConfirmedAt
             return run.jobs
                 .filter { job in rechecked[job.id].map { (run.jobsAnswer ?? 0) > $0.answer } ?? true }
                 .compactMap { QueuedJob.demand(from: $0, repository: repository.fullName) }
