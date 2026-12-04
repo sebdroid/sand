@@ -323,6 +323,49 @@ struct PickerTests {
         #expect(reason(marked, job: 1) == "recheck answered gone; waits for the next poll")
     }
 
+    @Test func imagesThatJobsWaitForAreListedOnceEachOldestJobFirst() {
+        let decision = pick(
+            routes: [route(0, imageReady: false), route(1, type: 1, imageReady: false), route(2, type: 2, imageReady: false)],
+            jobs: [job(1, route: 0, age: 30), job(2, route: 1, age: 90), job(3, route: 0, age: 60), job(4, route: 2, age: 10)]
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.imageWaits == [
+            .init(image: "ghcr.io/acme/type1:latest", jobID: 2),
+            .init(image: "ghcr.io/acme/type0:latest", jobID: 3),
+            .init(image: "ghcr.io/acme/type2:latest", jobID: 4),
+        ])
+    }
+
+    @Test func aJobHeldByItsImageAndAFullSlotOrCapStillAddsAnImageWait() {
+        let decision = pick(
+            routes: [route(0, imageReady: false), route(1, type: 1, macOS: false, imageReady: false, maxRunners: 1)],
+            jobs: [job(1, route: 0, age: 90), job(2, route: 1, age: 60)],
+            runners: [runner("type1-od1", route: 1, .busy)],
+            free: 0
+        )
+
+        #expect(reason(decision, job: 1) == "no free macOS slot")
+        #expect(decision.imageWaits == [
+            .init(image: "ghcr.io/acme/type0:latest", jobID: 1),
+            .init(image: "ghcr.io/acme/type1:latest", jobID: 2),
+        ])
+    }
+
+    @Test func aJobHeldByMoreThanItsImageOrServedByARunnerAddsNoImageWait() {
+        let decision = pick(
+            routes: [route(0, imageReady: false), route(1, type: 1, imageReady: false), route(2, type: 2)],
+            jobs: [job(1, route: 0, age: 90), job(2, route: 1, age: 60), job(3, route: 2, age: 30)],
+            runners: [runner("type0-od1", route: 0, .booting)],
+            typeBackoffs: [.runnerType(1): Backoff(failures: 1, until: now + .seconds(10), lastError: "clone failed")]
+        )
+
+        #expect(reason(decision, job: 1) == "served by type0-od1 (booting)")
+        #expect(reason(decision, job: 2) == "image ghcr.io/acme/type1:latest is not pulled yet")
+        #expect(decision.boots.map(\.job.id) == [3])
+        #expect(decision.imageWaits.isEmpty)
+    }
+
     @Test func aBlockedScopeBootsNothingAndKeepsItsIdleRunner() {
         let decision = pick(
             routes: [route(0), route(1, type: 1)],
