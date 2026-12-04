@@ -1,13 +1,16 @@
 import Foundation
 
-private final class PipeDrain: @unchecked Sendable {
+final class PipeDrain: @unchecked Sendable {
     private let handle: FileHandle
+    private let limit: Int?
     private let lock = NSLock()
-    private var data = Data()
+    private var bytes: [UInt8] = []
+    private var dropped = 0
     private var finished = false
 
-    init(pipe: Pipe) {
+    init(pipe: Pipe, limit: Int?) {
         handle = pipe.fileHandleForReading
+        self.limit = limit
         handle.readabilityHandler = { [self] handle in
             lock.withLock {
                 guard !finished else {
@@ -18,22 +21,53 @@ private final class PipeDrain: @unchecked Sendable {
                 if chunk.isEmpty {
                     handle.readabilityHandler = nil
                 } else {
-                    data.append(chunk)
+                    append(chunk)
                 }
             }
         }
     }
 
-    func finish() -> Data {
+    var bufferedByteCount: Int {
+        lock.withLock { bytes.count }
+    }
+
+    func finish() -> String {
         handle.readabilityHandler = nil
         return lock.withLock {
             if !finished {
                 finished = true
                 drainRemaining()
                 try? handle.close()
+                if let limit {
+                    trim(to: limit)
+                }
             }
-            return data
+            let text = String(decoding: bytes, as: UTF8.self)
+            guard dropped > 0 else {
+                return text
+            }
+            return "[sand: dropped \(dropped) bytes of earlier output]\n" + text
         }
+    }
+
+    private func append<Chunk: Collection<UInt8>>(_ chunk: Chunk) {
+        bytes.append(contentsOf: chunk)
+        if let limit, bytes.count > 2 * limit {
+            trim(to: limit)
+        }
+    }
+
+    private func trim(to limit: Int) {
+        guard bytes.count > limit else {
+            return
+        }
+        var cut = bytes.count - limit
+        let lastCut = min(cut + 3, bytes.count)
+        while cut < lastCut, bytes[cut] & 0xC0 == 0x80 {
+            cut += 1
+        }
+        bytes.removeFirst(cut)
+        dropped += cut
     }
 
     private func drainRemaining() {
@@ -48,7 +82,7 @@ private final class PipeDrain: @unchecked Sendable {
             guard count > 0 else {
                 return
             }
-            data.append(contentsOf: buffer[0..<count])
+            append(buffer[0..<count])
         }
     }
 }
@@ -70,10 +104,10 @@ actor ProcessHandle {
     private var waiters: [UUID: CheckedContinuation<ProcessResult, Error>] = [:]
     private var terminationHandlerInstalled = false
 
-    init(process: Process, stdoutPipe: Pipe, stderrPipe: Pipe, command: [String]) {
+    init(process: Process, stdoutPipe: Pipe, stderrPipe: Pipe, command: [String], outputLimit: Int?) {
         self.process = process
-        self.stdoutDrain = PipeDrain(pipe: stdoutPipe)
-        self.stderrDrain = PipeDrain(pipe: stderrPipe)
+        self.stdoutDrain = PipeDrain(pipe: stdoutPipe, limit: outputLimit)
+        self.stderrDrain = PipeDrain(pipe: stderrPipe, limit: outputLimit)
         self.command = command
         self.waitAsyncBlock = nil
         self.terminateBlock = nil
@@ -143,10 +177,8 @@ actor ProcessHandle {
             cachedResult = failure
             return failure
         }
-        let stdoutData = stdoutDrain.finish()
-        let stderrData = stderrDrain.finish()
-        let stdout = String(decoding: stdoutData, as: UTF8.self)
-        let stderr = String(decoding: stderrData, as: UTF8.self)
+        let stdout = stdoutDrain.finish()
+        let stderr = stderrDrain.finish()
         let exitCode = process.terminationStatus
         let result: Result<ProcessResult, Error>
         if exitCode != 0 {
@@ -216,8 +248,10 @@ enum ProcessRunnerError: Error, CustomStringConvertible {
 protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult?
     func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult?
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult?
     func start(executable: String, arguments: [String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle
 }
 
 extension ProcessRunning {
@@ -225,8 +259,16 @@ extension ProcessRunning {
         try await run(executable: executable, arguments: arguments, wait: wait)
     }
 
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, environment: environment, wait: wait)
+    }
+
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
         try start(executable: executable, arguments: arguments)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment)
     }
 }
 
@@ -236,7 +278,11 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult? {
-        let handle = try start(executable: executable, arguments: arguments, environment: environment)
+        try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: nil, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult? {
+        let handle = try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit)
         guard wait else {
             return nil
         }
@@ -248,6 +294,10 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments
@@ -260,6 +310,6 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         try process.run()
-        return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command)
+        return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command, outputLimit: outputLimit)
     }
 }
