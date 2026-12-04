@@ -41,8 +41,15 @@ brew install openai/tools/tart
 sand run --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
+sand validate --config config.yml
 sand doctor --config config.yml
 ```
+
+`--config` defaults to `./sand.yml`.
+
+sand exits 0 on success, 1 on errors (including a failed `stopAfter` run), 64 for bad arguments or missing dependencies, and 128 plus the signal number after a signal.
+
+On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits (130 or 143). It gives up on cleanup after 45 seconds, and a second signal exits at once.
 
 ## Local test suite
 
@@ -52,7 +59,7 @@ To run the local bash e2e tests (no CI):
 ./Tests/run
 ```
 
-These tests spin up real VMs and require `tart` and `ssh` on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
+These tests spin up real VMs and require `tart`, `ssh`, `scp` and `python3` (and `swift` unless `SAND_BIN` is set) on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
 
 ## Logs
 
@@ -69,11 +76,17 @@ You can also write logs to a file:
 sand run --config config.yml --log-file /tmp/sand.log
 ```
 
+`SAND_LOG_FILE` does the same as `--log-file`. `--log-level <trace|debug|info|notice|warning|error|critical>` or `-v`/`-vv` set the level (default `info`).
+
 New log files are created with mode 0600. An existing log file keeps its mode.
+
+## Start up on boot
+
+To run sand as a launchd daemon on a Mac nobody logs in to, see [docs/headless-mac.md](docs/headless-mac.md). For EC2 Mac hosts, see [docs/ec2-mac.md](docs/ec2-mac.md).
 
 ## Configuration
 
-Create a `config.yml` and run the CLI with `--config`. 
+Create a config file and pass it with `--config` (default `./sand.yml`).
 
 ### VM source
 
@@ -98,7 +111,7 @@ vm:
     refresh: 1d   # never, always, or an interval (default 1h): 30s, 15m, 2h, 1d, 1w, 1month
 ```
 
-`always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after it has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule.
+`always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after sand starts and again once the interval has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule, using the most frequent setting. `--dry-run` only pulls missing images.
 
 Existing local Tart VM, referenced by name (as shown by `tart list`):
 
@@ -109,14 +122,15 @@ vm:
     name: expo-runner
 ```
 
-For `local` sources sand skips the registry pull and clones the named VM directly (`tart clone <name> <ephemeral>`), so the VM must already exist in `~/.tart/vms`.
+For `local` sources sand skips the registry pull and clones the named VM directly (`tart clone <name> <ephemeral>`), so the VM must already exist in `~/.tart/vms` (or `$TART_HOME/vms`).
 
 ### GitHub Actions setup
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
+3) Download the private key and set `appId`, `organization`, `repository` (optional), `privateKeyPath` and `runnerName` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users have any access to it.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
+5) Optionally set `extraLabels` to add labels next to the default `sand` label.
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
 
@@ -135,7 +149,7 @@ Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com ins
         runnerName: mac-ghes
 ```
 
-The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
+The GitHub App has to be registered on that instance. sand still gets the runner from github.com and api.github.com, so the host needs to reach both. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
 
 Runners that use the same app can share its settings with a YAML anchor:
 
@@ -181,7 +195,7 @@ runners:
       delay: 60
 ```
 
-Sand downloads the Actions runner on the host, checks it against the SHA-256 digest GitHub publishes for the release, and copies the verified tarball into each VM over `scp`. The guest never downloads the runner and never gets write access to the cache, so a job cannot tamper with the runner used by later VMs.
+Sand downloads the Actions runner on the host, checks it against the SHA-256 digest GitHub publishes for the release, and copies the verified tarball into each VM over `scp`. The guest never gets write access to the cache, so a job cannot tamper with the runner used by later VMs (a runner may still update itself inside its own VM).
 
 Verified tarballs are kept in `vm.cache.host` (default `~/.cache/sand/actions-runner`), with a `.sha256` file next to each and the three newest versions retained per platform. Sand checks for a new runner release once a day; if GitHub is unreachable it falls back to the newest verified tarball in the cache.
 
@@ -189,28 +203,6 @@ Common pitfalls:
 - `vm.cache.host` must be a directory (missing paths are created; file paths are rejected).
 - `vm.cache` is ignored unless the provisioner type is `github`.
 - `scp` must be available on the host.
-
-### Caching
-
-Dependency caching (`actions/cache`, the `cache:` input of the setup actions) works on sand runners as it does anywhere else.
-
-Tools are different. Every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a host directory read-only and copy it in before the runner starts:
-
-```
-runners:
-  - name: runner-1
-    vm:
-      mounts:
-        - host: ~/.cache/sand/toolcache
-          name: toolcache
-          mode: ro
-    preRun: |
-      mkdir -p /Users/runner/hostedtoolcache
-      cp -R "/Volumes/My Shared Files/toolcache/." /Users/runner/hostedtoolcache/
-      echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
-```
-
-`mode: rw` avoids the copy, but lets one job change what the next one runs.
 
 ### Custom provisioner script
 
@@ -227,6 +219,7 @@ runners:
         user: admin
         password: admin
         port: 22
+        connectMaxRetries: 120  # default 120; SSH attempts before the VM is restarted
     provisioner:
       type: script
       config:
@@ -280,11 +273,33 @@ runners:
 
 `sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
 
-It also warns when a writable mount contains the runner cache (`vm.cache.host`), since a job could then replace the runner that later VMs use.
+It also warns when a writable mount contains a github runner's cache (`vm.cache.host`, by default `~/.cache/sand/actions-runner`), since a job could then replace the runner that later VMs use.
+
+### Caching
+
+Dependency caching (`actions/cache`, the `cache:` input of the setup actions) works on sand runners as it does anywhere else.
+
+Tools are different. Every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a host directory read-only and copy it in before the runner starts:
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/.cache/sand/toolcache
+          name: toolcache
+          mode: ro
+    preRun: |
+      mkdir -p /Users/runner/hostedtoolcache
+      cp -R "/Volumes/My Shared Files/toolcache/." /Users/runner/hostedtoolcache/
+      echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
+```
+
+`preRun` and `postRun` are shell run over SSH in each VM before and after the provisioner. A `rw` mount avoids the copy, but see Directory mounts above.
 
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 
 ## Acknowledgements
 
-- https://github.com/cirruslabs/tart - doing all the heavy lifting interacting with VMs.
+- https://github.com/openai/tart - doing all the heavy lifting interacting with VMs.
 - https://github.com/traderepublic/Cilicon - sand is heavily inspired by Cilicon
