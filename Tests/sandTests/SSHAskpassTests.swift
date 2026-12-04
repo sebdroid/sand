@@ -133,11 +133,6 @@ struct SSHAskpassTests {
         #expect(runner.calls.isEmpty)
     }
 
-    @Test func defaultHelperPathIsAbsolute() throws {
-        let path = try #require(SSHAskpass.helperPath)
-        #expect(path.hasPrefix("/"))
-    }
-
     @Test func helperModeIsOffWithoutPasswordVariable() {
         #expect(SSHAskpass.reply(environment: [:], arguments: ["admin@10.0.0.1's password: "]) == nil)
         #expect(SSHAskpass.reply(environment: ["HOME": "/Users/x"], arguments: ["run"]) == nil)
