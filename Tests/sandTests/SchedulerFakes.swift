@@ -14,10 +14,12 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     private let lock = NSLock()
     private var jobs: [DemandJob] = []
     private var busy: Set<String> = []
+    private var unread: Set<Int> = []
     private var installations: [InstallationStatus] = []
     private var succeeds = true
     private var lastSuccess: ContinuousClock.Instant?
     private var recheckAnswer: JobRecheck?
+    private var recheckAnswers: [Int: JobRecheck] = [:]
     private var gate: (@Sendable () async -> Void)?
     private var polls = 0
     private var rechecks = 0
@@ -47,6 +49,11 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         lock.withLock { busy = names }
     }
 
+    /// Jobs a successful poll leaves as last confirmed, as the real client does for a run it did not reach.
+    func setUnread(_ ids: Set<Int>) {
+        lock.withLock { unread = ids }
+    }
+
     func setInstallations(_ statuses: [InstallationStatus]) {
         lock.withLock { installations = statuses }
     }
@@ -58,6 +65,10 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     /// nil answers `queued` with the job as asked.
     func setRecheck(_ answer: JobRecheck?) {
         lock.withLock { recheckAnswer = answer }
+    }
+
+    func setRecheck(_ answer: JobRecheck, forJob id: Int) {
+        lock.withLock { recheckAnswers[id] = answer }
     }
 
     func holdPolls(_ gate: (@Sendable () async -> Void)?) {
@@ -74,6 +85,9 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         return lock.withLock {
             if succeeds {
                 lastSuccess = started
+                jobs = jobs.map { job in
+                    DemandJob(job: job.job, match: job.match, servingRoutes: job.servingRoutes, observedAt: unread.contains(job.job.id) ? job.observedAt : started)
+                }
             }
             return DemandSnapshot(server: server, takenAt: clock.date(), jobs: jobs, busyRunnerNames: busy, installations: installations, lastSuccessfulPoll: lastSuccess)
         }
@@ -82,7 +96,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     func recheck(_ job: QueuedJob) async -> JobRecheck {
         lock.withLock {
             rechecks += 1
-            return recheckAnswer ?? .queued(job)
+            return recheckAnswers[job.id] ?? recheckAnswer ?? .queued(job)
         }
     }
 }
@@ -263,6 +277,11 @@ final class SchedulerFixture: Sendable {
 
     func settlePolls(sourceLocation: SourceLocation = #_sourceLocation) async throws {
         try await waitFor("polls to finish", sourceLocation: sourceLocation) { [scheduler] in await scheduler.pollsInFlight == 0 }
+    }
+
+    /// The info lines the scheduler wrote about a job: a boot for it, or a waiting reason that changed.
+    func decisionLines(job id: Int) -> Int {
+        lines.lines.filter { $0.contains("[info] sand.on-demand") && ($0.contains("for job \(id) ") || $0.contains("job \(id): ")) }.count
     }
 
     func phase(_ vm: String) async -> String? {

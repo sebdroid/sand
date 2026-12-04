@@ -94,6 +94,15 @@ struct TartTests {
         #expect(runner.calls.first == .init(executable: "tart", arguments: ["ip", "ephemeral", "--wait", "60"], wait: true))
     }
 
+    @Test func ipAsksTheGuestAgentWhenTold() async throws {
+        let runner = MockProcessRunner()
+        runner.results = [ProcessResult(stdout: "10.190.68.122\n", stderr: "", exitCode: 0)]
+        let tart = makeTart(runner)
+        let ip = try await tart.ip(name: "ephemeral", wait: 60, viaGuestAgent: true)
+        #expect(ip == "10.190.68.122")
+        #expect(runner.calls.first == .init(executable: "tart", arguments: ["ip", "ephemeral", "--resolver", "agent", "--wait", "60"], wait: true))
+    }
+
     @Test func prepareSkipsPullWhenPresent() async throws {
         let runner = MockProcessRunner()
         runner.results = [ProcessResult(stdout: "ghcr.io/cirruslabs/macos-tahoe-xcode:latest\n", stderr: "", exitCode: 0)]

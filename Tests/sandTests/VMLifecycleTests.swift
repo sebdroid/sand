@@ -3,7 +3,12 @@ import Synchronization
 import Testing
 @testable import sand
 
-private func makeLifecycle(host: FakeVMHost, control: RunnerControl, healthCheck: Config.HealthCheck? = nil) -> VMLifecycle {
+private func makeLifecycle(
+    host: FakeVMHost,
+    control: RunnerControl,
+    healthCheck: Config.HealthCheck? = nil,
+    run: Config.RunOptions = .default
+) -> VMLifecycle {
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
     let vm = Config.VM(
@@ -11,7 +16,7 @@ private func makeLifecycle(host: FakeVMHost, control: RunnerControl, healthCheck
         hardware: nil,
         mounts: [],
         cache: nil,
-        run: .default,
+        run: run,
         diskSizeGb: nil,
         ssh: .standard
     )
@@ -64,6 +69,24 @@ private final class ShortCommand: @unchecked Sendable {
 }
 
 struct VMLifecycleTests {
+    private func addressLookups(run: Config.RunOptions) async throws -> [[String]] {
+        let host = FakeVMHost(vmName: "lifecycle")
+        let lookups = Mutex<[[String]]>([])
+        host.onTart("ip") { arguments in lookups.withLock { $0.append(arguments) } }
+        let lifecycle = makeLifecycle(host: host, control: RunnerControl(), run: run)
+        _ = try await lifecycle.boot(name: host.vmName, mounts: [])
+        return lookups.withLock { $0 }
+    }
+
+    @Test func aSoftnetVMsAddressIsAskedOfTheGuestAgent() async throws {
+        let softnet = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
+        #expect(try await addressLookups(run: softnet).first == ["ip", "lifecycle", "--resolver", "agent", "--wait", "180"])
+    }
+
+    @Test func aVMOnTartsOwnNetworkIsLookedUpInTheLeasesAsBefore() async throws {
+        #expect(try await addressLookups(run: .default).first == ["ip", "lifecycle", "--wait", "180"])
+    }
+
     @Test func failedHealthCheckEndsTheCommandWhenItEndsCommands() async throws {
         let host = FakeVMHost(vmName: "lifecycle")
         let command = LongRunningCommand()

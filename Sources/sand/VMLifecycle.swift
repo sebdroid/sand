@@ -579,7 +579,7 @@ struct VMLifecycle: Sendable {
             attempt += 1
             do {
                 logger.info("resolve VM IP (attempt \(attempt))")
-                return try await tart.ip(name: name, wait: 180)
+                return try await tart.ip(name: name, wait: 180, viaGuestAgent: config.vm.run.softnet)
             } catch {
                 try Task.checkCancellation()
                 logger.warning("resolve VM IP failed (attempt \(attempt)): \(String(describing: error))")
@@ -600,7 +600,7 @@ struct VMLifecycle: Sendable {
 
     private func resolveHealthCheckIP(name: String, interval: TimeInterval) async throws -> String {
         let waitSeconds = max(5, Int(min(interval, 10)))
-        return try await tart.ip(name: name, wait: waitSeconds)
+        return try await tart.ip(name: name, wait: waitSeconds, viaGuestAgent: config.vm.run.softnet)
     }
 
     private func wrapHealthCheckCommand(_ command: String) -> String {
