@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 @testable import sand
 
 enum TestHelperError: Error {
@@ -97,5 +98,38 @@ final class FakeGitHubSession: URLSessionProtocol, @unchecked Sendable {
         case nil:
             throw MissingAnswer(key: key)
         }
+    }
+}
+
+// Instants are a fixed base plus an offset, and the wall clock moves on its own, so tests can make it jump.
+final class ManualDemandClock: Sendable {
+    let base = ContinuousClock.now
+    let startDate: Date
+    private let offsets = Mutex<(instant: Duration, date: TimeInterval)>((.zero, 0))
+
+    init(date: Date = Date(timeIntervalSince1970: 1_800_000_000)) {
+        startDate = date
+    }
+
+    var clock: DemandClock {
+        DemandClock(
+            instant: { [self] in base + offsets.withLock { $0.instant } },
+            date: { [self] in startDate.addingTimeInterval(offsets.withLock { $0.date }) }
+        )
+    }
+
+    func advance(by duration: Duration) {
+        offsets.withLock {
+            $0.instant += duration
+            $0.date += duration.seconds
+        }
+    }
+
+    func moveWallClock(by seconds: TimeInterval) {
+        offsets.withLock { $0.date += seconds }
+    }
+
+    func at(_ offset: Duration) -> ContinuousClock.Instant {
+        base + offset
     }
 }
