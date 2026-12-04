@@ -1,6 +1,6 @@
 # Running sand on a headless Mac
 
-For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple TN3179), so sand can reach its VMs without an approval prompt. For EC2, see [ec2-mac.md](ec2-mac.md).
+For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)), so sand can reach its VMs without an approval prompt. For EC2, see [ec2-mac.md](ec2-mac.md).
 
 Run everything as an admin user. The run user owns the VMs:
 
@@ -29,7 +29,7 @@ brew install openai/tools/tart
 
 ## 2. sand
 
-Take the tag and the SHA-256 of `sand-macos-arm64.tar.gz` from the release page.
+Take the tag and the SHA-256 of `sand-macos-arm64.tar.gz` from the [release page](https://github.com/sebdroid/sand/releases).
 
 ```
 SAND_TAG=<tag>
@@ -80,7 +80,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 The job runs `sand-launch.sh` as the run user at every boot, restarts it if it exits (`KeepAlive`, 30 second `ThrottleInterval`), and runs it as `Interactive` so launchd does not throttle the VMs. `ExitTimeOut` gives sand time to stop its VMs on shutdown.
 
-The wrapper reads the env file, then creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
+The wrapper reads the env file, then creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac ([Tart FAQ](https://tart.run/faq/#headless-machines)). It then `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
 
 Check the host (pass the `SAND_CONFIG` path instead if you set one):
 

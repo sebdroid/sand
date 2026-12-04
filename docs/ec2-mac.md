@@ -120,7 +120,7 @@ To let jobs use the instance role on purpose, leave out `--block-imds` (`BLOCK_I
 aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2
 ```
 
-Every job can then act as the instance role, which here can read the config and the GitHub App key. `aws-actions/configure-aws-credentials` does not need this: OIDC and keys from secrets only talk to GitHub and AWS STS (on Softnet, allow your STS endpoint's subnet if the VPC resolves it to a private address). Only its "AssumeRole using existing credentials" mode, which starts from the runner's own credentials, reads instance metadata.
+Every job can then act as the instance role, which here can read the config and the GitHub App key. [`aws-actions/configure-aws-credentials`](https://github.com/aws-actions/configure-aws-credentials) does not need this: OIDC and keys from secrets only talk to GitHub and AWS STS (on Softnet, allow your STS endpoint's subnet if the VPC resolves it to a private address). Only its "AssumeRole using existing credentials" mode, which starts from the runner's own credentials, reads instance metadata.
 
 ## Logs
 
