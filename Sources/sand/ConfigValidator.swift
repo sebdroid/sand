@@ -250,6 +250,9 @@ final class ConfigValidator {
                     issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."))
                 }
             }
+            if github.resolvedRegistration == .token {
+                issues.append(.init(severity: .warning, message: "provisioner.config.registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
+            }
         }
     }
 
