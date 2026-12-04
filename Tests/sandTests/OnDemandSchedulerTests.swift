@@ -362,6 +362,60 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 2)
     }
 
+    // Three Linux jobs on a real host under a cap of two. Both runners took their jobs while nothing polled, so when
+    // the first one ended the pass still read all three as queued and made four more boot decisions: two stopped only
+    // by the recheck, one for the third job, and one more when that job's runner took it.
+    @Test func threeLinuxJobsUnderACapOfTwoGetOneBootEachAndNoRecheckThatIsNotQueued() async throws {
+        let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
+        let labels = ["self-hosted", "linux"]
+        let jobs = [
+            f.job(2022067987, queuedFor: 6, labels: labels),
+            f.job(2022068042, queuedFor: 5, labels: labels),
+            f.job(2022068107, queuedFor: 4, labels: labels),
+        ]
+        f.demand.setJobs(jobs)
+        await f.scheduler.step()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
+        f.demand.setRecheck(.notQueued(status: "completed", conclusion: "success"), forJob: jobs[0].job.id)
+        f.demand.setRecheck(.notQueued(status: "in_progress", conclusion: nil), forJob: jobs[1].job.id)
+
+        try await f.advance(.seconds(16))
+        f.sessions.session(1).print("√ Listening for Jobs")
+        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.advance(.seconds(2))
+        f.sessions.session(1).print("Running job: hello")
+        try await f.waitFor("the first take") { await f.scheduler.runnerPhases.values.filter { $0 == .busy }.count == 1 }
+        try await f.advance(.seconds(1))
+        f.sessions.session(2).print("Running job: hello")
+        try await f.waitForPhase("linux-od1", "busy")
+        try await f.waitForPhase("linux-od2", "busy")
+        try await f.advance(.seconds(5))
+        f.demand.setJobs([jobs[2]])
+        f.demand.setBusy(Set(f.registrations.registeredNames))
+        try await f.advance(.seconds(4))
+        try await f.advance(.seconds(1))
+
+        try await f.advance(.seconds(20))
+        f.manual.advance(by: .milliseconds(600))
+        f.sessions.session(2).end(exitCode: 0)
+        try await f.waitFor("the boot for the third job") { f.demand.recheckCount == 3 }
+        f.manual.advance(by: .milliseconds(1_700))
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("run.sh for the third job") { f.sessions.count == 3 }
+        try await f.advance(.seconds(14))
+        f.sessions.session(3).print("√ Listening for Jobs")
+        f.sessions.session(3).print("Running job: hello")
+        try await f.waitFor("the take of the third job") {
+            f.lines.lines.contains { $0.contains("[info] sand.on-demand job \(jobs[2].job.id): linux-od") && $0.contains("has just taken a job") }
+        }
+        f.demand.setJobs([])
+        try await f.advance(.seconds(10))
+
+        #expect(f.lines.count("; VM linux-od") == 3)
+        #expect(f.demand.recheckCount == 3)
+        #expect(f.lines.count("no boot for job") == 0)
+    }
+
     @Test func aRunnerStoppedIdleThatTakesANewJobHoldsItFromABoot() async throws {
         let f = try await SchedulerFixture()
         f.demand.setJobs([f.job(7001)])

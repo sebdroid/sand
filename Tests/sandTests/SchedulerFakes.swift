@@ -19,6 +19,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     private var succeeds = true
     private var lastSuccess: ContinuousClock.Instant?
     private var recheckAnswer: JobRecheck?
+    private var recheckAnswers: [Int: JobRecheck] = [:]
     private var gate: (@Sendable () async -> Void)?
     private var polls = 0
     private var rechecks = 0
@@ -66,6 +67,10 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         lock.withLock { recheckAnswer = answer }
     }
 
+    func setRecheck(_ answer: JobRecheck, forJob id: Int) {
+        lock.withLock { recheckAnswers[id] = answer }
+    }
+
     func holdPolls(_ gate: (@Sendable () async -> Void)?) {
         lock.withLock { self.gate = gate }
     }
@@ -91,7 +96,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     func recheck(_ job: QueuedJob) async -> JobRecheck {
         lock.withLock {
             rechecks += 1
-            return recheckAnswer ?? .queued(job)
+            return recheckAnswers[job.id] ?? recheckAnswer ?? .queued(job)
         }
     }
 }
