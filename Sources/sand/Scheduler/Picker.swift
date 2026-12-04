@@ -431,12 +431,33 @@ private struct PickerPass {
         var stops: [PickerDecision.Stop] = []
         let onDemand = input.runners.filter { !$0.warm }
 
-        let unneeded = onDemand
+        let leftOver = onDemand
             .filter { serving[$0.id] == nil && [.chosen, .cloning, .booting, .registering].contains($0.phase) }
-            .filter { ($0.phase != .registering || !isBlocked($0)) && isSurplus($0) }
+            .filter { $0.phase != .registering || !isBlocked($0) }
+        let unneeded = leftOver
+            .filter { isSurplus($0) }
             .sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
         for runner in unneeded {
             stops.append(.init(runnerID: runner.id, kind: .notNeeded, reason: notNeededReason(runner)))
+        }
+        // A runner kept for its head start still goes when it holds a limit another job waits for and nothing else
+        // stopping frees it, least far along first.
+        var freed = onDemand.filter { $0.phase == .removing || $0.phase == .destroying } + unneeded
+        let ahead = leftOver
+            .filter { !isSurplus($0) }
+            .compactMap { runner in runner.progress.map { (runner: runner, progress: $0) } }
+            .sorted { ($0.progress, $0.runner.id) < ($1.progress, $1.runner.id) }
+            .map(\.runner)
+        for runner in ahead {
+            let waiter = waitingOnLimits.first { waiter in
+                waiter.limits.allSatisfy { frees(runner, $0) }
+                    && !freed.contains { other in waiter.limits.allSatisfy { frees(other, $0) } }
+            }
+            if let waiter {
+                freed.append(runner)
+                let reason = "\(notNeededReason(runner)), while \(waiter.route.title) waits (oldest job \(waiter.job.job.id), \(age(of: waiter.job)))"
+                stops.append(.init(runnerID: runner.id, kind: .notNeeded, reason: reason))
+            }
         }
 
         let idle = onDemand

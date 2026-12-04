@@ -831,6 +831,33 @@ struct PickerTests {
         #expect(behind.stops.map(\.runnerID) == ["type0-od1"])
     }
 
+    @Test func anOnDemandRunnerKeptForItsHeadStartStillGoesWhenAnotherJobWaitsForItsSlot() {
+        let routes = [route(0), route(1, type: 1), route(2, type: 2)]
+        let jobs = [job(1, route: 0, age: 60, serving: [0, 1]), job(3, route: 2, age: 30)]
+        let runners = [
+            runner("type0-od1", route: 0, .cloning, started: 3_590),
+            runner("type1-od1", route: 1, .booting, started: 3_550),
+        ]
+        let decision = pick(routes: routes, jobs: jobs, runners: runners, holders: [.onDemand("type0-od1"), .onDemand("type1-od1")], free: 0)
+
+        #expect(reason(decision, job: 1) == "served by type0-od1 (cloning)")
+        #expect(reason(decision, job: 3) == "no free macOS slot (held by type0-od1, type1-od1)")
+        #expect(decision.stops == [PickerDecision.Stop(
+            runnerID: "type1-od1",
+            kind: .notNeeded,
+            reason: "stop type1-od1: no queued job left for it on type1 on work (route 1) (1 queued, 1 booting or idle runners); job 1 goes to type0-od1 (cloning, started 10s ago), not to this one (booting, started 50s ago), while type2 on work (route 2) waits (oldest job 3, 30s)"
+        )])
+
+        let alreadyFreeing = pick(
+            routes: routes,
+            jobs: jobs,
+            runners: runners + [runner("type2-od1", route: 2, .removing, started: 3_000)],
+            free: 0
+        )
+
+        #expect(alreadyFreeing.stops.isEmpty)
+    }
+
     @Test func aWarmRunnerRestartingAfterACleanRunIsSupplyAndAnOnDemandRunnerFurtherAlongKeepsItsJob() {
         let restarting = pick(
             routes: [route(0, warm: 1, maxRunners: 2)],
