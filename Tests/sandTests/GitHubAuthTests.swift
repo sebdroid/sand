@@ -1,9 +1,9 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
-final class GitHubAuthTests: XCTestCase {
-    func testJwtClaims() throws {
+struct GitHubAuthTests {
+    @Test func jwtClaims() throws {
         let key = """
         -----BEGIN PRIVATE KEY-----
         MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCuIBryNQJtQjys
@@ -39,8 +39,8 @@ final class GitHubAuthTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1000)
         let token = try auth.token(now: now)
         let claims = try decodeJWTClaims(token)
-        XCTAssertEqual(claims["iss"] as? String, "123")
-        XCTAssertEqual((claims["iat"] as? NSNumber)?.intValue, 990)
-        XCTAssertEqual((claims["exp"] as? NSNumber)?.intValue, 1060)
+        #expect(claims["iss"] as? String == "123")
+        #expect((claims["iat"] as? NSNumber)?.intValue == 990)
+        #expect((claims["exp"] as? NSNumber)?.intValue == 1060)
     }
 }

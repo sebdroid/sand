@@ -8,6 +8,14 @@ struct Sand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         subcommands: [Run.self, Destroy.self, Doctor.self, Validate.self]
     )
+
+    static func main() async {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if let reply = SSHAskpass.reply(environment: ProcessInfo.processInfo.environment, arguments: arguments) {
+            Darwin.exit(SSHAskpass.respond(reply, to: .standardOutput))
+        }
+        await main(nil)
+    }
 }
 
 @available(macOS 15.0, *)
@@ -24,7 +32,7 @@ struct Run: AsyncParsableCommand {
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
-        let requiredDependencies = dryRun ? ["tart"] : ["tart", "sshpass", "ssh", "scp"]
+        let requiredDependencies = dryRun ? ["tart"] : ["tart", "ssh", "scp"]
         let missing = DependencyChecker.missingCommands(requiredDependencies)
         if !missing.isEmpty {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
@@ -62,6 +70,7 @@ struct Run: AsyncParsableCommand {
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
         let runnerCache = RunnerCache()
+        let imageRefresh = ImageRefreshCoordinator(sources: config.runners.map(\.vm.source))
         var runners: [Runner] = []
         var cleanupTargets: [VMShutdownCoordinator] = []
         var runnerControls: [RunnerControl] = []
@@ -77,6 +86,9 @@ struct Run: AsyncParsableCommand {
             cleanupTargets.append(shutdownCoordinator)
             runnerControls.append(runnerControl)
             let github = try githubService(for: runnerConfig.provisioner)
+            if let github {
+                logger.info("\(logLabel): GitHub host \(github.host)")
+            }
             let runner = Runner(
                 tart: tart,
                 github: github,
@@ -89,40 +101,54 @@ struct Run: AsyncParsableCommand {
                 vmName: runnerName,
                 logLabel: logLabel,
                 logLevel: level,
-                logSink: logSink
+                logSink: logSink,
+                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil
             )
             runners.append(runner)
         }
+        let work = Task { [runners] in
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for runner in runners {
+                    group.addTask {
+                        try await runner.run()
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger) {
-            let group = DispatchGroup()
-            for control in runnerControls {
-                group.enter()
-                Task {
+        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) { [runnerControls, cleanupTargets] in
+            await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
+        }
+        let result = await work.result
+        await signalHandler.waitForShutdown()
+        try result.get()
+    }
+
+    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {
+        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
+        work.cancel()
+        await withTaskGroup(of: Void.self) { group in
+            for control in controls {
+                group.addTask {
                     await control.terminateProvisioning()
                     await control.cancelHealthCheck()
-                    group.leave()
                 }
             }
-            for coordinator in cleanupTargets {
-                group.enter()
-                Task {
-                    await coordinator.cleanup(reason: "signal shutdown")
-                    group.leave()
-                }
-            }
-            group.wait()
-        }
-        defer {
-            _ = signalHandler
-        }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for runner in runners {
+            for coordinator in coordinators {
                 group.addTask {
-                    try await runner.run()
+                    await coordinator.cleanup(reason: "signal shutdown")
+                }
+                // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
+                group.addTask {
+                    await coordinator.deregister()
                 }
             }
-            try await group.waitForAll()
+        }
+        _ = await work.result
+        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own cleanup.
+        for coordinator in coordinators {
+            await coordinator.cleanup(reason: "signal shutdown")
         }
     }
 
@@ -135,7 +161,8 @@ struct Run: AsyncParsableCommand {
             auth: auth,
             session: URLSession.shared,
             organization: githubConfig.organization,
-            repository: githubConfig.repository
+            repository: githubConfig.repository,
+            host: try GitHubHost(serverUrl: githubConfig.serverUrl)
         )
     }
 }

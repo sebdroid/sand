@@ -1,4 +1,4 @@
-import XCTest
+import Testing
 @testable import sand
 
 final class MockProcessRunner: ProcessRunning, @unchecked Sendable {
@@ -37,22 +37,22 @@ func makeTart(_ runner: ProcessRunning) -> Tart {
     Tart(processRunner: runner, logger: Logger(label: "tart.test", minimumLevel: .info))
 }
 
-final class TartTests: XCTestCase {
-    func testCloneArgs() async throws {
+struct TartTests {
+    @Test func cloneArgs() async throws {
         let runner = MockProcessRunner()
         let tart = makeTart(runner)
         try await tart.clone(source: "source", name: "ephemeral")
-        XCTAssertEqual(runner.calls.first, .init(executable: "tart", arguments: ["clone", "source", "ephemeral"], wait: true))
+        #expect(runner.calls.first == .init(executable: "tart", arguments: ["clone", "source", "ephemeral"], wait: true))
     }
 
-    func testRunArgs() async throws {
+    @Test func runArgs() async throws {
         let runner = MockProcessRunner()
         let tart = makeTart(runner)
         try tart.run(name: "ephemeral")
-        XCTAssertEqual(runner.startCalls.first, .init(executable: "tart", arguments: ["run", "ephemeral", "--no-graphics"], wait: false))
+        #expect(runner.startCalls.first == .init(executable: "tart", arguments: ["run", "ephemeral", "--no-graphics"], wait: false))
     }
 
-    func testRunArgsWithOptions() async throws {
+    @Test func runArgsWithOptions() async throws {
         let runner = MockProcessRunner()
         let tart = makeTart(runner)
         let options = Tart.RunOptions(
@@ -66,45 +66,45 @@ final class TartTests: XCTestCase {
             rootDiskOpts: "caching=cached,sync=none"
         )
         try tart.run(name: "ephemeral", options: options)
-        XCTAssertEqual(runner.startCalls.first, .init(
+        #expect(runner.startCalls.first == .init(
             executable: "tart",
             arguments: ["run", "ephemeral", "--no-audio", "--no-clipboard", "--nested", "--root-disk-opts=caching=cached,sync=none", "--dir", "dir:/tmp/dir:ro"],
             wait: false
         ))
     }
 
-    func testSetArgs() async throws {
+    @Test func setArgs() async throws {
         let runner = MockProcessRunner()
         let tart = makeTart(runner)
         let display = Tart.Display(width: 1920, height: 1080, unit: "px")
         try await tart.set(name: "ephemeral", cpuCores: 4, memoryMb: 4096, display: display, displayRefit: true, diskSizeGb: 80)
-        XCTAssertEqual(runner.calls.first, .init(
+        #expect(runner.calls.first == .init(
             executable: "tart",
             arguments: ["set", "ephemeral", "--cpu", "4", "--memory", "4096", "--display", "1920x1080px", "--display-refit", "--disk-size", "80"],
             wait: true
         ))
     }
 
-    func testIpArgs() async throws {
+    @Test func ipArgs() async throws {
         let runner = MockProcessRunner()
         runner.results = [ProcessResult(stdout: "10.0.0.1\n", stderr: "", exitCode: 0)]
         let tart = makeTart(runner)
         let ip = try await tart.ip(name: "ephemeral", wait: 60)
-        XCTAssertEqual(ip, "10.0.0.1")
-        XCTAssertEqual(runner.calls.first, .init(executable: "tart", arguments: ["ip", "ephemeral", "--wait", "60"], wait: true))
+        #expect(ip == "10.0.0.1")
+        #expect(runner.calls.first == .init(executable: "tart", arguments: ["ip", "ephemeral", "--wait", "60"], wait: true))
     }
 
-    func testPrepareSkipsPullWhenPresent() async throws {
+    @Test func prepareSkipsPullWhenPresent() async throws {
         let runner = MockProcessRunner()
         runner.results = [ProcessResult(stdout: "ghcr.io/cirruslabs/macos-tahoe-xcode:latest\n", stderr: "", exitCode: 0)]
         let tart = makeTart(runner)
         try await tart.prepare(source: "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
-        XCTAssertEqual(runner.calls, [
+        #expect(runner.calls == [
             .init(executable: "tart", arguments: ["list", "--source", "oci", "--quiet"], wait: true)
         ])
     }
 
-    func testPreparePullsWhenMissing() async throws {
+    @Test func preparePullsWhenMissing() async throws {
         let runner = MockProcessRunner()
         runner.results = [
             ProcessResult(stdout: "", stderr: "", exitCode: 0),
@@ -112,52 +112,52 @@ final class TartTests: XCTestCase {
         ]
         let tart = makeTart(runner)
         try await tart.prepare(source: "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
-        XCTAssertEqual(runner.calls, [
+        #expect(runner.calls == [
             .init(executable: "tart", arguments: ["list", "--source", "oci", "--quiet"], wait: true),
             .init(executable: "tart", arguments: ["pull", "ghcr.io/cirruslabs/macos-tahoe-xcode:latest"], wait: true)
         ])
     }
 
-    func testIsRunningUsesJsonList() async throws {
+    @Test func isRunningUsesJsonList() async throws {
         let runner = MockProcessRunner()
         runner.results = [
             ProcessResult(stdout: "[{\"Name\":\"vm-1\",\"Running\":true}]", stderr: "", exitCode: 0)
         ]
         let tart = makeTart(runner)
         let running = try await tart.isRunning(name: "vm-1")
-        XCTAssertTrue(running)
-        XCTAssertEqual(runner.calls, [
+        #expect(running)
+        #expect(runner.calls == [
             .init(executable: "tart", arguments: ["list", "--format", "json"], wait: true)
         ])
     }
 
-    func testStatusMissingWhenVmNotFound() async throws {
+    @Test func statusMissingWhenVmNotFound() async throws {
         let runner = MockProcessRunner()
         runner.results = [
             ProcessResult(stdout: "[]", stderr: "", exitCode: 0)
         ]
         let tart = makeTart(runner)
         let status = try await tart.status(name: "missing")
-        XCTAssertEqual(status, .missing)
+        #expect(status == .missing)
     }
 
-    func testStatusRunningWhenVmIsRunning() async throws {
+    @Test func statusRunningWhenVmIsRunning() async throws {
         let runner = MockProcessRunner()
         runner.results = [
             ProcessResult(stdout: "[{\"Name\":\"vm-1\",\"Running\":true}]", stderr: "", exitCode: 0)
         ]
         let tart = makeTart(runner)
         let status = try await tart.status(name: "vm-1")
-        XCTAssertEqual(status, .running)
+        #expect(status == .running)
     }
 
-    func testStatusStoppedWhenVmIsStopped() async throws {
+    @Test func statusStoppedWhenVmIsStopped() async throws {
         let runner = MockProcessRunner()
         runner.results = [
             ProcessResult(stdout: "[{\"Name\":\"vm-1\",\"Running\":false}]", stderr: "", exitCode: 0)
         ]
         let tart = makeTart(runner)
         let status = try await tart.status(name: "vm-1")
-        XCTAssertEqual(status, .stopped)
+        #expect(status == .stopped)
     }
 }

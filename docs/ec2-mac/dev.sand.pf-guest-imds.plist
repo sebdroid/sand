@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.sand.pf-guest-imds</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/sand/sand-pf-load.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/sand-pf-guest-imds.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/sand-pf-guest-imds.log</string>
+</dict>
+</plist>

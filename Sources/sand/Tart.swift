@@ -2,6 +2,7 @@ import Foundation
 
 enum TartError: Error {
     case emptyIP
+    case invalidListOutput
 }
 
 struct Tart: Sendable {
@@ -34,6 +35,9 @@ struct Tart: Sendable {
         let noClipboard: Bool
         let nested: Bool
         var rootDiskOpts: String? = nil
+        var softnet: Bool = false
+        var softnetAllow: [String] = []
+        var softnetBlock: [String] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -120,6 +124,15 @@ struct Tart: Sendable {
         if let rootDiskOpts = options.rootDiskOpts {
             arguments.append("--root-disk-opts=\(rootDiskOpts)")
         }
+        if options.softnet {
+            arguments.append("--net-softnet")
+        }
+        if !options.softnetAllow.isEmpty {
+            arguments.append("--net-softnet-allow=" + options.softnetAllow.joined(separator: ","))
+        }
+        if !options.softnetBlock.isEmpty {
+            arguments.append("--net-softnet-block=" + options.softnetBlock.joined(separator: ","))
+        }
         for mount in options.directoryMounts {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
@@ -156,7 +169,7 @@ struct Tart: Sendable {
     func status(name: String) async throws -> VMStatus {
         let result = try await run(arguments: ["list", "--format", "json"], wait: true)
         let output = result?.stdout ?? ""
-        guard let entry = entryFromJSON(output: output, name: name) else {
+        guard let entry = try entryFromJSON(output: output, name: name) else {
             return .missing
         }
         if entry.running == true {
@@ -165,17 +178,17 @@ struct Tart: Sendable {
         return .stopped
     }
 
-    private func hasOCI(source: String) async throws -> Bool {
+    func hasOCI(source: String) async throws -> Bool {
         let result = try await run(arguments: ["list", "--source", "oci", "--quiet"], wait: true)
         let output = result?.stdout ?? ""
-        let expected = normalizeOCI(source)
+        let expected = Self.normalizeOCI(source)
         return output
             .split(separator: "\n")
-            .map { normalizeOCI(String($0)) }
+            .map { Self.normalizeOCI(String($0)) }
             .contains(expected)
     }
 
-    private func normalizeOCI(_ source: String) -> String {
+    static func normalizeOCI(_ source: String) -> String {
         let prefix = "oci://"
         if source.hasPrefix(prefix) {
             return String(source.dropFirst(prefix.count))
@@ -193,12 +206,9 @@ struct Tart: Sendable {
         }
     }
 
-    private func entryFromJSON(output: String, name: String) -> TartListEntry? {
-        guard let data = output.data(using: .utf8) else {
-            return nil
-        }
-        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: data) else {
-            return nil
+    private func entryFromJSON(output: String, name: String) throws -> TartListEntry? {
+        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data(output.utf8)) else {
+            throw TartError.invalidListOutput
         }
         return entries.first(where: { $0.name == name })
     }

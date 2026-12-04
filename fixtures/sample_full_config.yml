@@ -5,6 +5,7 @@ runners:
       source:
         type: oci
         image: "ghcr.io/cirruslabs/ubuntu:latest"
+        refresh: 1d
       hardware:
         ramGb: null
         cpuCores: null
@@ -23,6 +24,9 @@ runners:
         noClipboard: false
         nested: false
         rootDiskOpts: null
+        softnet: false
+        softnetAllow: null
+        softnetBlock: null
       diskSizeGb: null
       ssh:
         user: admin
@@ -48,6 +52,7 @@ runners:
       source:
         type: oci
         image: "ghcr.io/cirruslabs/ubuntu:latest"
+        refresh: 1d
       cache:
         host: ~/.cache/sand/actions-runner
       ssh:
@@ -65,6 +70,7 @@ runners:
         runnerName: runner-2
         extraLabels: null
         runnerGroup: null
+        serverUrl: null
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30

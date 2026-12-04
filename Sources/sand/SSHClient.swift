@@ -1,12 +1,27 @@
 import Foundation
 
+enum SSHClientError: Error, CustomStringConvertible {
+    case askpassHelperUnavailable
+
+    var description: String {
+        "could not find the path of the sand executable to use as the ssh askpass helper"
+    }
+}
+
 struct SSHClient {
     let processRunner: ProcessRunning
     let host: String
     let config: Config.SSH
+    var askpassPath: String? = SSHAskpass.helperPath
 
     static let connectionOptions = [
+        "-F", "none",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "SendEnv=LANG LC_*",
         "-o", "PreferredAuthentications=password",
+        "-o", "NumberOfPasswordPrompts=1",
         "-o", "PubkeyAuthentication=no",
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=no",
@@ -19,27 +34,30 @@ struct SSHClient {
 
     func exec(command: String) async throws -> ProcessResult? {
         return try await processRunner.run(
-            executable: "sshpass",
+            executable: "ssh",
             arguments: sshArguments(command: command),
+            environment: askpassEnvironment(),
             wait: true
         )
     }
 
     func start(command: String) throws -> ProcessHandle {
         return try processRunner.start(
-            executable: "sshpass",
-            arguments: sshArguments(command: command)
+            executable: "ssh",
+            arguments: sshArguments(command: command),
+            environment: askpassEnvironment()
         )
     }
 
     func copy(localPath: String, remotePath: String) async throws -> ProcessResult? {
         return try await processRunner.run(
-            executable: "sshpass",
-            arguments: ["-p", config.password, "scp"] + Self.connectionOptions + [
+            executable: "scp",
+            arguments: Self.connectionOptions + [
                 "-P", String(config.port),
                 localPath,
                 "\(config.user)@\(host):\(remotePath)"
             ],
+            environment: askpassEnvironment(),
             wait: true
         )
     }
@@ -48,9 +66,16 @@ struct SSHClient {
         _ = try await exec(command: "true")
     }
 
+    private func askpassEnvironment() throws -> [String: String] {
+        guard let askpassPath else {
+            throw SSHClientError.askpassHelperUnavailable
+        }
+        return SSHAskpass.environment(password: config.password, helperPath: askpassPath)
+    }
+
     private func sshArguments(command: String) -> [String] {
         let escaped = command.replacingOccurrences(of: "'", with: "'\"'\"'")
-        return ["-p", config.password, "ssh"] + Self.connectionOptions + [
+        return Self.connectionOptions + [
             "-p", String(config.port),
             "\(config.user)@\(host)",
             "/bin/bash -lc '\(escaped)'"

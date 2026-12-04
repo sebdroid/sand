@@ -1,10 +1,11 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
-final class ConfigValidatorTests: XCTestCase {
-    func testValidConfigHasNoIssues() throws {
+struct ConfigValidatorTests {
+    @Test func validConfigHasNoIssues() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         let vm = Config.VM(
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
@@ -33,10 +34,10 @@ final class ConfigValidatorTests: XCTestCase {
         )
         let config = Config(runners: [runner])
         let issues = ConfigValidator().validate(config)
-        XCTAssertTrue(issues.isEmpty)
+        #expect(issues.isEmpty)
     }
 
-    func testInvalidConfigReportsIssues() {
+    @Test func invalidConfigReportsIssues() {
         let vm = Config.VM(
             source: Config.VMSource(type: .local, image: nil, name: "  "),
             hardware: Config.Hardware(
@@ -62,24 +63,24 @@ final class ConfigValidatorTests: XCTestCase {
         )
         let config = Config(runners: [runner])
         let issues = ConfigValidator().validate(config)
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .warning, message: "runner runner-1: stopAfter is 0; sand will exit immediately.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.source.name is required for local sources.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.ramGb must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.cpuCores must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.display width/height must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.diskSizeGb must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.user must not be empty.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.password must not be empty.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.port must be between 1 and 65535.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.connectMaxRetries must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.mounts.name must not contain '/'.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: provisioner.config.run must not be empty for script provisioner.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.command must not be empty.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.interval must be greater than 0.")))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.delay must be greater than or equal to 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .warning, message: "runner runner-1: stopAfter is 0; sand will exit immediately.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.source.name is required for local sources.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.ramGb must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.cpuCores must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.display width/height must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.diskSizeGb must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.user must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.password must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.port must be between 1 and 65535.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.connectMaxRetries must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.mounts.name must not contain '/'.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: provisioner.config.run must not be empty for script provisioner.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.command must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.interval must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.delay must be greater than or equal to 0.")))
     }
 
-    func testDuplicateRunnerNamesAreRejected() {
+    @Test func duplicateRunnerNamesAreRejected() {
         let vm = Config.VM(
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
@@ -96,15 +97,15 @@ final class ConfigValidatorTests: XCTestCase {
         ]
         let config = Config(runners: runners)
         let issues = ConfigValidator().validate(config)
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
         let caseIssues = ConfigValidator().validate(Config(runners: [
             Config.RunnerConfig(name: "Same", vm: vm, provisioner: provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil),
             Config.RunnerConfig(name: "same", vm: vm, provisioner: provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
         ]))
-        XCTAssertTrue(caseIssues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
+        #expect(caseIssues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
     }
 
-    func testRunnerNamedLikeAnyLocalSourceIsRejected() {
+    @Test func runnerNamedLikeAnyLocalSourceIsRejected() {
         func vm(_ source: Config.VMSource) -> Config.VM {
             Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
         }
@@ -119,18 +120,15 @@ final class ConfigValidatorTests: XCTestCase {
         }
         let expected = [ConfigValidationIssue(severity: .error, message: "runner golden: runner name must differ from every local vm.source.name.")]
         // Own source and another runner's source both collide.
-        XCTAssertEqual(issues([runner("golden", localVM)]), expected)
-        XCTAssertEqual(issues([runner("golden", ociVM), runner("runner-2", localVM)]), expected)
-        XCTAssertEqual(
-            issues([runner("Golden", ociVM), runner("runner-2", localVM)]),
-            [ConfigValidationIssue(severity: .error, message: "runner Golden: runner name must differ from every local vm.source.name.")]
-        )
+        #expect(issues([runner("golden", localVM)]) == expected)
+        #expect(issues([runner("golden", ociVM), runner("runner-2", localVM)]) == expected)
+        #expect(issues([runner("Golden", ociVM), runner("runner-2", localVM)]) == [ConfigValidationIssue(severity: .error, message: "runner Golden: runner name must differ from every local vm.source.name.")])
         // OCI image names are not tart VM names, so they never collide.
-        XCTAssertEqual(issues([runner("golden", ociVM), runner("runner-2", ociVM)]), [])
-        XCTAssertEqual(issues([runner("runner-1", localVM)]), [])
+        #expect(issues([runner("golden", ociVM), runner("runner-2", ociVM)]) == [])
+        #expect(issues([runner("runner-1", localVM)]) == [])
     }
 
-    func testRunnerCacheValidation() throws {
+    @Test func runnerCacheValidation() throws {
         let cacheFile = try writeTempFile(contents: "not-a-directory")
         let vm = Config.VM(
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
@@ -151,22 +149,23 @@ final class ConfigValidatorTests: XCTestCase {
             healthCheck: nil
         )
         let issues = ConfigValidator().validate(Config(runners: [runner]))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(
+        #expect(issues.contains(ConfigValidationIssue(
             severity: .warning,
             message: "runner runner-1: vm.cache is set but provisioner is not github; cache will be ignored."
         )))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(
+        #expect(issues.contains(ConfigValidationIssue(
             severity: .warning,
             message: "runner runner-1: vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
         )))
-        XCTAssertTrue(issues.contains(ConfigValidationIssue(
+        #expect(issues.contains(ConfigValidationIssue(
             severity: .error,
             message: "runner runner-1: vm.cache.host must be a directory: \(cacheFile.path)."
         )))
     }
 
-    func testRunnerGroupValidation() throws {
+    @Test func runnerGroupValidation() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         func issues(repository: String?, runnerGroup: String?) -> [ConfigValidationIssue] {
             let github = GitHubProvisionerConfig(
                 appId: 1,
@@ -196,12 +195,12 @@ final class ConfigValidatorTests: XCTestCase {
             )
             return ConfigValidator().validate(Config(runners: [runner]))
         }
-        XCTAssertTrue(issues(repository: nil, runnerGroup: "mac-fleet").isEmpty)
-        XCTAssertTrue(issues(repository: nil, runnerGroup: " ").contains(ConfigValidationIssue(
+        #expect(issues(repository: nil, runnerGroup: "mac-fleet").isEmpty)
+        #expect(issues(repository: nil, runnerGroup: " ").contains(ConfigValidationIssue(
             severity: .error,
             message: "runner runner-1: provisioner.config.runnerGroup must not be empty when set."
         )))
-        XCTAssertTrue(issues(repository: "repo", runnerGroup: "mac-fleet").contains(ConfigValidationIssue(
+        #expect(issues(repository: "repo", runnerGroup: "mac-fleet").contains(ConfigValidationIssue(
             severity: .error,
             message: "runner runner-1: provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."
         )))

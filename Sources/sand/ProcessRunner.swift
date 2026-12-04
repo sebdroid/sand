@@ -145,8 +145,8 @@ actor ProcessHandle {
         }
         let stdoutData = stdoutDrain.finish()
         let stderrData = stderrDrain.finish()
-        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
-        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        let stdout = String(decoding: stdoutData, as: UTF8.self)
+        let stderr = String(decoding: stderrData, as: UTF8.self)
         let exitCode = process.terminationStatus
         let result: Result<ProcessResult, Error>
         if exitCode != 0 {
@@ -215,12 +215,28 @@ enum ProcessRunnerError: Error, CustomStringConvertible {
 
 protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult?
+    func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult?
     func start(executable: String, arguments: [String]) throws -> ProcessHandle
+    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
+}
+
+extension ProcessRunning {
+    func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, wait: wait)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments)
+    }
 }
 
 struct SystemProcessRunner: ProcessRunning, Sendable {
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
-        let handle = try start(executable: executable, arguments: arguments)
+        try await run(executable: executable, arguments: arguments, environment: [:], wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult? {
+        let handle = try start(executable: executable, arguments: arguments, environment: environment)
         guard wait else {
             return nil
         }
@@ -228,10 +244,17 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:])
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments
         process.arguments = command
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        }
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe

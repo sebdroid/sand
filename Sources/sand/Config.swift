@@ -59,14 +59,49 @@ struct Config: Decodable, Sendable {
             case local
         }
 
+        enum Refresh: Equatable, Sendable {
+            case never
+            case always
+            case every(ConfigDuration)
+
+            init?(_ text: String) {
+                switch text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                case "never":
+                    self = .never
+                case "always":
+                    self = .always
+                default:
+                    guard let interval = ConfigDuration(text) else {
+                        return nil
+                    }
+                    self = .every(interval)
+                }
+            }
+
+            func moreFrequent(_ other: Refresh) -> Refresh {
+                switch (self, other) {
+                case (.always, _), (_, .always):
+                    return .always
+                case let (.every(lhs), .every(rhs)):
+                    return .every(min(lhs, rhs))
+                case (.every, .never):
+                    return self
+                case (.never, _):
+                    return other
+                }
+            }
+        }
+
         let type: SourceType
         let image: String?
         let name: String?
+        let refresh: String?
 
-        init(type: SourceType, image: String?, name: String?) {
+        init(type: SourceType, image: String?, name: String?, refresh: String? = nil) {
             self.type = type
             self.image = image
             self.name = name
+            self.refresh = refresh
         }
 
         var resolvedSource: String {
@@ -78,11 +113,18 @@ struct Config: Decodable, Sendable {
             }
         }
 
+        static let defaultRefresh = "1h"
+
+        var refreshPolicy: Refresh? {
+            Refresh(refresh ?? Self.defaultRefresh)
+        }
+
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.type = try container.decode(SourceType.self, forKey: .type)
             self.image = try container.decodeIfPresent(String.self, forKey: .image)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
+            self.refresh = try container.decodeIfPresent(String.self, forKey: .refresh)
 
             switch type {
             case .oci:
@@ -100,6 +142,7 @@ struct Config: Decodable, Sendable {
             case type
             case image
             case name
+            case refresh
         }
     }
 
@@ -130,9 +173,9 @@ struct Config: Decodable, Sendable {
 
         let hostPath: String
         let name: String?
-        let mode: Mode
+        let mode: Mode?
 
-        init(hostPath: String, name: String?, mode: Mode) {
+        init(hostPath: String, name: String?, mode: Mode?) {
             self.hostPath = hostPath
             self.name = name
             self.mode = mode
@@ -142,7 +185,7 @@ struct Config: Decodable, Sendable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.hostPath = try container.decode(String.self, forKey: .host)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
-            self.mode = try container.decodeIfPresent(Mode.self, forKey: .mode) ?? .rw
+            self.mode = try container.decodeIfPresent(Mode.self, forKey: .mode)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -180,14 +223,20 @@ struct Config: Decodable, Sendable {
         let noClipboard: Bool
         let nested: Bool
         let rootDiskOpts: String?
+        let softnet: Bool
+        let softnetAllow: [String]
+        let softnetBlock: [String]
 
         static let `default` = RunOptions(noGraphics: true, noClipboard: false, nested: false)
 
-        init(noGraphics: Bool, noClipboard: Bool, nested: Bool, rootDiskOpts: String? = nil) {
+        init(noGraphics: Bool, noClipboard: Bool, nested: Bool, rootDiskOpts: String? = nil, softnet: Bool = false, softnetAllow: [String] = [], softnetBlock: [String] = []) {
             self.noGraphics = noGraphics
             self.noClipboard = noClipboard
             self.nested = nested
             self.rootDiskOpts = rootDiskOpts
+            self.softnet = softnet
+            self.softnetAllow = softnetAllow
+            self.softnetBlock = softnetBlock
         }
 
         init(from decoder: Decoder) throws {
@@ -196,6 +245,9 @@ struct Config: Decodable, Sendable {
             self.noClipboard = try container.decodeIfPresent(Bool.self, forKey: .noClipboard) ?? false
             self.nested = try container.decodeIfPresent(Bool.self, forKey: .nested) ?? false
             self.rootDiskOpts = try container.decodeIfPresent(String.self, forKey: .rootDiskOpts)
+            self.softnet = try container.decodeIfPresent(Bool.self, forKey: .softnet) ?? false
+            self.softnetAllow = try container.decodeIfPresent([String].self, forKey: .softnetAllow) ?? []
+            self.softnetBlock = try container.decodeIfPresent([String].self, forKey: .softnetBlock) ?? []
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -203,6 +255,9 @@ struct Config: Decodable, Sendable {
             case noClipboard
             case nested
             case rootDiskOpts
+            case softnet
+            case softnetAllow
+            case softnetBlock
         }
     }
 
@@ -218,6 +273,12 @@ struct Config: Decodable, Sendable {
             self.password = password
             self.port = port
             self.connectMaxRetries = connectMaxRetries
+        }
+
+        static let defaultConnectMaxRetries = 120
+
+        var resolvedConnectMaxRetries: Int {
+            connectMaxRetries ?? Self.defaultConnectMaxRetries
         }
 
         init(from decoder: Decoder) throws {
@@ -405,15 +466,8 @@ extension Config.Provisioner {
             guard let github else {
                 return self
             }
-            let expanded = GitHubProvisionerConfig(
-                appId: github.appId,
-                organization: github.organization,
-                repository: github.repository,
-                privateKeyPath: Config.expandPath(github.privateKeyPath),
-                runnerName: github.runnerName,
-                extraLabels: github.extraLabels,
-                runnerGroup: github.runnerGroup
-            )
+            var expanded = github
+            expanded.privateKeyPath = Config.expandPath(github.privateKeyPath)
             return Config.Provisioner(type: type, script: nil, github: expanded)
         }
     }

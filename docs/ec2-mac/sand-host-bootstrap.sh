@@ -1,0 +1,413 @@
+#!/bin/zsh
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: sudo sand-host-bootstrap.sh --phase PHASE --sand-tag TAG --sand-sha256 SHA [options]
+
+Turns a Mac into a sand host. Run as root. Every phase can be re-run.
+
+phases:
+  install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
+  configure  config and GitHub App key from SSM Parameter Store, then validate and pull images
+  start      load the launchd jobs
+  verify     sand doctor, job state, wait for a VM or runner in the log
+  all        install, configure, start, verify (the default)
+
+required for install and all:
+  --sand-tag TAG        release tag of the sand binary to install
+  --sand-sha256 SHA     expected SHA-256 of sand-macos-arm64.tar.gz for that tag
+
+options:
+  --user NAME           account that runs sand (default ec2-user)
+  --repo OWNER/NAME     where sand releases live (default sebdroid/sand)
+  --files-dir DIR       directory with the plists, wrapper and pf files (default: next to this script)
+  --tart-version V      tart release to install (default 2.42.0), with --tart-sha256
+  --softnet             also install softnet (needs macOS 26 or later)
+  --block-imds          install the pf rules that keep guests away from instance metadata,
+                        and make the runner refuse to start unless they are in force
+  --guest-if IF         interface of tart's NAT bridge (default bridge100)
+  --guest-net CIDR      subnet of tart's NAT (default 192.168.64.0/24)
+  --region REGION       AWS region, needed with --ssm-prefix
+  --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key
+  --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
+  --min-free-gb N       fail install below this much free disk (default 50)
+  --verify-timeout SEC  how long verify waits for a VM (default 900)
+EOF
+}
+
+phase=all
+run_user=ec2-user
+repo=sebdroid/sand
+files_dir=${0:A:h}
+sand_tag=
+sand_sha256=
+tart_version=2.42.0
+tart_sha256=a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf
+softnet=0
+softnet_version=0.26.0
+softnet_sha256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82
+block_imds=0
+guest_if=bridge100
+guest_net=192.168.64.0/24
+region=
+ssm_prefix=
+runner_prefix=
+min_free_gb=50
+verify_timeout=900
+
+readonly state_dir=/var/db/sand-bootstrap
+readonly libexec_dir=/usr/local/libexec/sand
+readonly runner_label=dev.sand.runner
+readonly runner_plist=/Library/LaunchDaemons/dev.sand.runner.plist
+readonly pf_label=dev.sand.pf-guest-imds
+readonly pf_plist=/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist
+readonly pf_anchor=com.apple/050.sand-guest-imds
+readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
+readonly pf_marker=/private/var/db/sand/guest-imds-blocked
+readonly pf_marker_max_age=180
+
+export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+work=
+trap '[[ -z $work ]] || rm -rf "$work"' EXIT
+
+note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
+die() { print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
+
+while (( $# > 0 )); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --softnet) softnet=1; shift ;;
+    --block-imds) block_imds=1; shift ;;
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
+      (( $# >= 2 )) || die "$1 needs a value"
+      case $1 in
+        --phase) phase=$2 ;;
+        --user) run_user=$2 ;;
+        --repo) repo=$2 ;;
+        --files-dir) files_dir=$2 ;;
+        --sand-tag) sand_tag=$2 ;;
+        --sand-sha256) sand_sha256=$2 ;;
+        --tart-version) tart_version=$2 ;;
+        --tart-sha256) tart_sha256=$2 ;;
+        --guest-if) guest_if=$2 ;;
+        --guest-net) guest_net=$2 ;;
+        --region) region=$2 ;;
+        --ssm-prefix) ssm_prefix=$2 ;;
+        --runner-prefix) runner_prefix=$2 ;;
+        --min-free-gb) min_free_gb=$2 ;;
+        --verify-timeout) verify_timeout=$2 ;;
+      esac
+      shift 2 ;;
+    *) usage >&2; die "unknown option $1" ;;
+  esac
+done
+
+require_match() {
+  [[ $2 =~ $3 ]] || die "$1 has an unexpected format: $2"
+}
+
+fetch() {
+  local url=$1 sha=$2 dest=$3
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$dest" "$url"
+  print -r -- "$sha  $dest" | shasum -a 256 -c - >/dev/null || die "checksum mismatch for $url"
+}
+
+render() {
+  local content
+  content=$(<"$1")
+  shift
+  local pair
+  for pair in "$@"; do
+    content=${content//${pair%%=*}/${pair#*=}}
+  done
+  print -r -- "$content"
+}
+
+install_root_file() {
+  install -m "$1" -o root -g wheel "$2" "$3"
+}
+
+as_user() {
+  sudo -u "$run_user" -H env "PATH=$PATH" "$@"
+}
+
+require_root_only_dir() {
+  local dir=$1 part prefix= mode
+  local -a st
+  for part in ${(s:/:)dir}; do
+    prefix+=/$part
+    [[ -e $prefix || -L $prefix ]] || return 0
+    [[ ! -L $prefix && -d $prefix ]] || die "$prefix is not a plain directory; refusing to install under it"
+    st=($(stat -f '%u %Lp' "$prefix"))
+    mode=$(( 8#${st[2]} ))
+    (( st[1] == 0 && (mode & 8#022) == 0 )) || die "$prefix must be owned by root and not writable by group or others"
+  done
+}
+
+job_loaded() {
+  launchctl print "system/$1" >/dev/null 2>&1
+}
+
+prepare() {
+  [[ $EUID -eq 0 ]] || die "run as root"
+  [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "needs macOS on Apple silicon"
+  require_match --user "$run_user" '^[A-Za-z0-9._-]+$'
+  [[ $run_user != root ]] || die "sand must not run as root"
+  id -u "$run_user" >/dev/null 2>&1 || die "user $run_user does not exist"
+  run_home=$(dscl . -read "/Users/$run_user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+  [[ -d $run_home ]] || die "home directory $run_home of $run_user does not exist"
+  local dir
+  for dir in /usr/local/bin "$libexec_dir" "${pf_rules:h}" "${pf_marker:h}" "${runner_plist:h}"; do
+    require_root_only_dir "$dir"
+  done
+  install -d -m 755 -o root -g wheel "$state_dir"
+  work=$(mktemp -d "$state_dir/work.XXXXXX")
+}
+
+require_sand_pin() {
+  [[ -n $sand_tag && -n $sand_sha256 ]] || die "--sand-tag and --sand-sha256 are required"
+  require_match --sand-tag "$sand_tag" '^[A-Za-z0-9._-]+$'
+  require_match --sand-sha256 "$sand_sha256" '^[0-9a-f]{64}$'
+  require_match --repo "$repo" '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+}
+
+check_disk() {
+  require_match --min-free-gb "$min_free_gb" '^[0-9]+$'
+  local free_kb
+  free_kb=$(df -k /System/Volumes/Data | awk 'NR == 2 { print $4 }')
+  (( free_kb >= min_free_gb * 1024 * 1024 )) || die "less than ${min_free_gb} GB free; grow the root volume or lower --min-free-gb"
+}
+
+install_tart() {
+  require_match --tart-version "$tart_version" '^[A-Za-z0-9._-]+$'
+  require_match --tart-sha256 "$tart_sha256" '^[0-9a-f]{64}$'
+  local marker=$state_dir/tart-version
+  if [[ -x /Applications/tart.app/Contents/MacOS/tart && -f $marker && $(<"$marker") == "$tart_version" ]]; then
+    note "tart $tart_version already installed"
+  else
+    note "installing tart $tart_version"
+    fetch "https://github.com/openai/tart/releases/download/$tart_version/tart.tar.gz" "$tart_sha256" "$work/tart.tar.gz"
+    mkdir "$work/tart"
+    tar -xzf "$work/tart.tar.gz" --no-same-owner -C "$work/tart"
+    [[ -x $work/tart/tart.app/Contents/MacOS/tart ]] || die "tart.tar.gz does not contain tart.app/Contents/MacOS/tart"
+    rm -rf /Applications/tart.app
+    mv "$work/tart/tart.app" /Applications/tart.app
+    chown -R root:wheel /Applications/tart.app
+    print -r -- "$tart_version" >"$marker"
+  fi
+  install -d -m 755 -o root -g wheel /usr/local/bin
+  print -r -- '#!/bin/sh
+exec /Applications/tart.app/Contents/MacOS/tart "$@"' >"$work/tart-wrapper"
+  install_root_file 755 "$work/tart-wrapper" /usr/local/bin/tart
+}
+
+install_softnet() {
+  require_match softnet-version "$softnet_version" '^[A-Za-z0-9._-]+$'
+  local major
+  major=$(sw_vers -productVersion | cut -d. -f1)
+  (( major >= 26 )) || die "softnet needs macOS 26 or later"
+  local marker=$state_dir/softnet-version
+  if [[ -f /usr/local/bin/softnet && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
+    note "softnet $softnet_version already installed"
+    return
+  fi
+  note "installing softnet $softnet_version"
+  fetch "https://github.com/openai/softnet/releases/download/$softnet_version/softnet.tar.gz" "$softnet_sha256" "$work/softnet.tar.gz"
+  mkdir "$work/softnet"
+  tar -xzf "$work/softnet.tar.gz" --no-same-owner -C "$work/softnet" softnet
+  install -m 4755 -o root -g wheel "$work/softnet/softnet" /usr/local/bin/softnet
+  chmod 4755 /usr/local/bin/softnet
+  print -r -- "$softnet_version" >"$marker"
+}
+
+install_sand() {
+  local dir=$libexec_dir/$sand_tag
+  if [[ -x $dir/sand && -f $dir/.sha256 && $(<"$dir/.sha256") == "$sand_sha256" ]]; then
+    note "sand $sand_tag already installed"
+  else
+    note "installing sand $sand_tag"
+    fetch "https://github.com/$repo/releases/download/$sand_tag/sand-macos-arm64.tar.gz" "$sand_sha256" "$work/sand.tar.gz"
+    mkdir "$work/sand"
+    tar -xzf "$work/sand.tar.gz" --no-same-owner -C "$work/sand" sand
+    "$work/sand/sand" --help >/dev/null || die "the downloaded sand does not run"
+    install -d -m 755 -o root -g wheel "$libexec_dir" "$dir"
+    install_root_file 755 "$work/sand/sand" "$dir/sand"
+    print -r -- "$sand_sha256" >"$dir/.sha256"
+  fi
+  install -d -m 755 -o root -g wheel /usr/local/bin
+  ln -sfn "$dir/sand" /usr/local/bin/sand
+}
+
+set_dhcp_lease() {
+  defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
+}
+
+install_runner_job() {
+  [[ -f $files_dir/sand-launch.sh && -f $files_dir/dev.sand.runner.plist ]] || die "sand-launch.sh and dev.sand.runner.plist not found in $files_dir"
+  install -d -m 755 -o root -g wheel "$libexec_dir"
+  install_root_file 755 "$files_dir/sand-launch.sh" "$libexec_dir/sand-launch.sh"
+  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds" >"$work/runner.plist"
+  plutil -lint "$work/runner.plist" >/dev/null || die "rendered $runner_plist is not a valid plist"
+  install_root_file 644 "$work/runner.plist" "$runner_plist"
+}
+
+install_pf_rules() {
+  local f
+  for f in sand-guest-imds.pf sand-pf-load.sh dev.sand.pf-guest-imds.plist; do
+    [[ -f $files_dir/$f ]] || die "$f not found in $files_dir"
+  done
+  require_match --guest-if "$guest_if" '^[a-z]+[0-9]+$'
+  require_match --guest-net "$guest_net" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'
+  render "$files_dir/sand-guest-imds.pf" "@GUEST_IF@=$guest_if" "@GUEST_NET@=$guest_net" >"$work/guest-imds.pf"
+  pfctl -n -a "$pf_anchor" -f "$work/guest-imds.pf" >"$work/pfctl.out" 2>&1 || { cat "$work/pfctl.out" >&2; die "the rendered pf rules do not parse"; }
+  install -d -m 755 -o root -g wheel /usr/local/etc/sand "$libexec_dir"
+  install_root_file 644 "$work/guest-imds.pf" "$pf_rules"
+  install_root_file 755 "$files_dir/sand-pf-load.sh" "$libexec_dir/sand-pf-load.sh"
+  plutil -lint "$files_dir/dev.sand.pf-guest-imds.plist" >/dev/null || die "dev.sand.pf-guest-imds.plist is not a valid plist"
+  install_root_file 644 "$files_dir/dev.sand.pf-guest-imds.plist" "$pf_plist"
+}
+
+phase_install() {
+  require_sand_pin
+  [[ $block_imds == 1 || ! -f $pf_plist ]] || die "$pf_plist is installed, so pass --block-imds again; to drop the metadata block, remove that job first"
+  check_disk
+  install_tart
+  (( softnet == 0 )) || install_softnet
+  install_sand
+  set_dhcp_lease
+  install_runner_job
+  (( block_imds == 0 )) || install_pf_rules
+  note "install done"
+}
+
+fetch_parameter() {
+  local name=$1 out=$2
+  aws ssm get-parameter --region "$region" --name "$name" --with-decryption --query Parameter.Value --output text >"$out" || die "could not read parameter $name"
+  [[ -s $out ]] || die "parameter $name is empty"
+}
+
+fill_runner_prefix() {
+  local file=$1
+  grep -q '@RUNNER_PREFIX@' "$file" || return 0
+  [[ -n $runner_prefix ]] || die "sand.yml contains @RUNNER_PREFIX@ and --runner-prefix was not given"
+  render "$file" "@RUNNER_PREFIX@=$runner_prefix" >"$file.filled"
+  mv "$file.filled" "$file"
+}
+
+place_file() {
+  as_user zsh -c 'umask 077; tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"' _ "$2" "$3" <"$1"
+}
+
+phase_configure() {
+  local config_dir=$run_home/.config/sand
+  local config=$run_home/sand.yml
+  as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
+  if [[ -n $ssm_prefix ]]; then
+    [[ -n $region ]] || die "--region is required with --ssm-prefix"
+    require_match --region "$region" '^[a-z0-9-]+$'
+    require_match --ssm-prefix "$ssm_prefix" '^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
+    command -v aws >/dev/null || die "the AWS CLI is not installed"
+    [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
+    note "reading parameters under $ssm_prefix"
+    fetch_parameter "$ssm_prefix/github-app-private-key" "$work/github-app.pem"
+    fetch_parameter "$ssm_prefix/sand.yml" "$work/sand.yml"
+    fill_runner_prefix "$work/sand.yml"
+    place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
+    place_file "$work/sand.yml" "$config" 600
+  else
+    [[ -f $config ]] || die "$config does not exist and no --ssm-prefix was given"
+  fi
+  note "validating $config"
+  as_user sand validate --config "$config"
+  note "pulling images (sand run --dry-run)"
+  as_user "$libexec_dir/sand-launch.sh" --dry-run
+  note "configure done"
+}
+
+imds_block_required() {
+  [[ $(plutil -extract EnvironmentVariables.SAND_REQUIRE_GUEST_IMDS_BLOCK raw -o - "$runner_plist" 2>/dev/null) == 1 ]]
+}
+
+pf_enabled() {
+  [[ $'\n'$(pfctl -s info 2>/dev/null) == *$'\n'"Status: Enabled"* ]]
+}
+
+pf_marker_fresh() {
+  local -a st
+  [[ -f $pf_marker && ! -L $pf_marker ]] || return 1
+  st=($(stat -f '%u %m' "$pf_marker"))
+  (( st[1] == 0 && $(date +%s) - st[2] <= pf_marker_max_age )) || return 1
+  [[ $(<"$pf_marker") == "$(sysctl -n kern.bootsessionuuid)" ]]
+}
+
+phase_start() {
+  [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
+  [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
+  ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
+  if [[ -f $pf_plist ]]; then
+    "$libexec_dir/sand-pf-load.sh" || die "the pf rules could not be put in force; see the lines above"
+    job_loaded "$pf_label" || launchctl bootstrap system "$pf_plist"
+  fi
+  if job_loaded "$runner_label"; then
+    note "$runner_label is already loaded; to restart it, launchctl bootout it first"
+  else
+    launchctl bootstrap system "$runner_plist"
+  fi
+  note "start done"
+}
+
+job_started_at() {
+  local pid started
+  pid=$(launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = / && !found { print $3; found = 1 }')
+  [[ -n $pid ]] || return 1
+  started=$(LC_ALL=C ps -o lstart= -p "$pid" | sed 's/[[:space:]]*$//')
+  [[ -n $started ]] || return 1
+  date -u -r "$(LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s)" +%Y-%m-%dT%H:%M:%S
+}
+
+ssh_ready_since() {
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 ~ /^host\./ && /SSH ready after [0-9]/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
+}
+
+phase_verify() {
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log since job_state anchor_rules
+  require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
+  note "sand doctor"
+  # sand doctor reads ./sand.yml
+  (cd "$run_home" && as_user sand doctor)
+  as_user sand validate --config "$config"
+  if imds_block_required || [[ -f $pf_plist ]]; then
+    pf_enabled || die "pf is not enabled; see /var/log/sand-pf-guest-imds.log"
+    anchor_rules=$(pfctl -a "$pf_anchor" -sr 2>/dev/null) || true
+    [[ $anchor_rules == *"block drop in quick"*169.254.169.254* ]] || die "the pf rules are not loaded in anchor $pf_anchor; see /var/log/sand-pf-guest-imds.log"
+    pf_marker_fresh || die "$pf_marker is missing or stale, so $runner_label will refuse to start sand; see /var/log/sand-pf-guest-imds.log"
+    imds_block_required || die "$runner_plist does not set SAND_REQUIRE_GUEST_IMDS_BLOCK to 1; re-run the install phase with --block-imds"
+  fi
+  job_state=$(launchctl print "system/$runner_label" 2>/dev/null) || true
+  [[ $job_state =~ $'(^|\n)[[:space:]]*state = running' ]] || die "$runner_label is not running; see launchctl print system/$runner_label and $run_home/Library/Logs/sand-launchd.log"
+  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
+  local waited=0
+  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
+    (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
+    sleep 10
+    (( waited += 10 ))
+  done
+  : >"$state_dir/ready"
+  note "verify done"
+}
+
+case $phase in
+  install|configure|start|verify|all) ;;
+  *) usage >&2; die "unknown phase $phase" ;;
+esac
+
+prepare
+case $phase in
+  install) phase_install ;;
+  configure) phase_configure ;;
+  start) phase_start ;;
+  verify) phase_verify ;;
+  all) phase_install; phase_configure; phase_start; phase_verify ;;
+esac

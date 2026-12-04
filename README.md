@@ -18,14 +18,22 @@ sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetS
 
 ## Install
 
+Download the binary from the [latest release](https://github.com/sebdroid/sand/releases/latest):
+
 ```
-brew trust khoi/sand openai/tools
-brew tap khoi/sand
-brew tap openai/tools
-brew install sand
+curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz
+curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz.sha256
+shasum -a 256 -c sand-macos-arm64.tar.gz.sha256
+tar -xzf sand-macos-arm64.tar.gz
+sudo install -m 755 sand /usr/local/bin/sand
 ```
 
-Homebrew only loads formulae from taps you have trusted; the second tap provides Tart.
+sand needs `tart` in your `PATH`:
+
+```
+brew trust openai/tools
+brew install openai/tools/tart
+```
 
 ## Usage
 
@@ -33,6 +41,7 @@ Homebrew only loads formulae from taps you have trusted; the second tap provides
 sand run --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
+sand doctor --config config.yml
 ```
 
 ## Local test suite
@@ -43,17 +52,7 @@ To run the local bash e2e tests (no CI):
 ./Tests/run
 ```
 
-These tests spin up real VMs and require `tart`, `ssh`, and `sshpass` on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
-
-## Start up on boot
-
-Create your config at `~/sand.yml`, then let Homebrew manage a LaunchAgent for it:
-
-```
-brew services start sand
-```
-
-The service restarts sand if it exits, runs it as an interactive process so launchd doesn't throttle its CPU and I/O (or the VMs it starts), and writes output to `~/Library/Logs/sand.log`. Stop it with `brew services stop sand`.
+These tests spin up real VMs and require `tart` and `ssh` on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
 
 ## Logs
 
@@ -69,6 +68,8 @@ You can also write logs to a file:
 ```
 sand run --config config.yml --log-file /tmp/sand.log
 ```
+
+New log files are created with mode 0600. An existing log file keeps its mode.
 
 ## Configuration
 
@@ -87,6 +88,18 @@ vm:
     image: ghcr.io/cirruslabs/macos-runner:tahoe
 ```
 
+`refresh` sets when sand pulls the image again:
+
+```
+vm:
+  source:
+    type: oci
+    image: ghcr.io/cirruslabs/macos-runner:tahoe
+    refresh: 1d   # never, always, or an interval (default 1h): 30s, 15m, 2h, 1d, 1w, 1month
+```
+
+`always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after it has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule.
+
 Existing local Tart VM, referenced by name (as shown by `tart list`):
 
 ```
@@ -102,10 +115,47 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config.
+3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
+
+#### GitHub Enterprise
+
+Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com instead of github.com:
+
+```
+    provisioner:
+      type: github
+      config:
+        serverUrl: https://github.example.com   # the instance's web URL, without a path
+        appId: 12
+        organization: platform
+        privateKeyPath: ~/ghes-app.private-key.pem
+        runnerName: mac-ghes
+```
+
+The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
+
+Runners that use the same app can share its settings with a YAML anchor:
+
+```
+x-ghes: &ghes
+  serverUrl: https://github.example.com
+  appId: 12
+  organization: platform
+  privateKeyPath: ~/ghes-app.private-key.pem
+
+runners:
+  - name: mac-1
+    provisioner:
+      type: github
+      config: {<<: *ghes, runnerName: mac-1}
+  - name: mac-2
+    provisioner:
+      type: github
+      config: {<<: *ghes, runnerName: mac-2}
+```
 
 ### GitHub Actions runner provisioner
 ```
@@ -140,6 +190,28 @@ Common pitfalls:
 - `vm.cache` is ignored unless the provisioner type is `github`.
 - `scp` must be available on the host.
 
+### Caching
+
+Dependency caching (`actions/cache`, the `cache:` input of the setup actions) works on sand runners as it does anywhere else.
+
+Tools are different. Every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a host directory read-only and copy it in before the runner starts:
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/.cache/sand/toolcache
+          name: toolcache
+          mode: ro
+    preRun: |
+      mkdir -p /Users/runner/hostedtoolcache
+      cp -R "/Volumes/My Shared Files/toolcache/." /Users/runner/hostedtoolcache/
+      echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
+```
+
+`mode: rw` avoids the copy, but lets one job change what the next one runs.
+
 ### Custom provisioner script
 
 ```
@@ -166,6 +238,10 @@ runners:
 
 If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s delay.
 
+### Stopping after a number of runs
+
+Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run.
+
 ### VM run options
 
 `vm.run` controls how each VM is booted via `tart run`:
@@ -179,11 +255,32 @@ runners:
         noClipboard: false  # default false; pass --no-clipboard when true
         nested: false       # default false; pass --nested for nested virtualization
         rootDiskOpts: null  # optional; passed as --root-disk-opts
+        softnet: false      # default false; pass --net-softnet when true
+        softnetAllow: null  # optional list; passed as --net-softnet-allow (needs softnet: true)
+        softnetBlock: null  # optional list; passed as --net-softnet-block (needs softnet: true)
 ```
 
 Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virtualization inside the guest. This requires an Apple Silicon host and guest that support it (see the [Tart docs](https://tart.run/)).
 
 Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
+
+Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](https://github.com/openai/softnet) keeps the VM away from other VMs and from private addresses. It needs macOS 26 on the host and the `softnet` binary with the SUID bit set (or passwordless sudo). `softnetAllow` and `softnetBlock` take CIDRs; anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry.
+
+### Directory mounts
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/ci-data   # host directory
+          name: data        # optional; defaults to the directory name
+          mode: ro          # ro or rw; defaults to rw
+```
+
+`sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
+
+It also warns when a writable mount contains the runner cache (`vm.cache.host`), since a job could then replace the runner that later VMs use.
 
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 

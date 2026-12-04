@@ -2,10 +2,11 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
     let appId: Int
     let organization: String
     let repository: String?
-    let privateKeyPath: String
+    var privateKeyPath: String
     let runnerName: String
     let extraLabels: [String]?
     let runnerGroup: String?
+    let serverUrl: String?
 
     init(
         appId: Int,
@@ -14,7 +15,8 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         privateKeyPath: String,
         runnerName: String,
         extraLabels: [String]?,
-        runnerGroup: String? = nil
+        runnerGroup: String? = nil,
+        serverUrl: String? = nil
     ) {
         self.appId = appId
         self.organization = organization
@@ -23,6 +25,7 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         self.runnerName = runnerName
         self.extraLabels = extraLabels
         self.runnerGroup = runnerGroup
+        self.serverUrl = serverUrl
     }
 }
 
@@ -35,11 +38,12 @@ struct GitHubProvisioner: Sendable {
 
     func script(
         config: GitHubProvisionerConfig,
+        host: GitHubHost,
         runnerName: String,
         runnerToken: String
     ) -> [String] {
         let labels = labelsString(extraLabels: config.extraLabels)
-        let url = runnerURL(organization: config.organization, repository: config.repository)
+        let url = host.scopeURL(organization: config.organization, repository: config.repository)
         let runnerGroupArgument = config.runnerGroup.map { " --runnergroup \(Self.shellQuote($0))" } ?? ""
         return [
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
@@ -61,12 +65,5 @@ struct GitHubProvisioner: Sendable {
             labels.append(contentsOf: extraLabels)
         }
         return labels.joined(separator: ",")
-    }
-
-    private func runnerURL(organization: String, repository: String?) -> String {
-        if let repository {
-            return "https://github.com/\(organization)/\(repository)"
-        }
-        return "https://github.com/\(organization)"
     }
 }

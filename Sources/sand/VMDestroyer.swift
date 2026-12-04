@@ -16,6 +16,10 @@ struct VMDestroyer {
             try await tart.delete(name: name)
         } catch {
             logger.warning("failed to delete VM \(name): \(String(describing: error))")
+            if (try? await tart.status(name: name)) == .missing {
+                return
+            }
+            throw error
         }
     }
 }
