@@ -12,6 +12,7 @@ struct Config: Decodable, Sendable {
         let run: RunOptions
         let diskSizeGb: Int?
         let ssh: SSH
+        let guest: String?
 
         init(
             source: VMSource,
@@ -20,7 +21,8 @@ struct Config: Decodable, Sendable {
             cache: Cache?,
             run: RunOptions,
             diskSizeGb: Int?,
-            ssh: SSH
+            ssh: SSH,
+            guest: String? = nil
         ) {
             self.source = source
             self.hardware = hardware
@@ -29,6 +31,11 @@ struct Config: Decodable, Sendable {
             self.run = run
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
+            self.guest = guest
+        }
+
+        var guestOverride: GuestOS? {
+            guest.flatMap(GuestOS.init(configValue:))
         }
 
         init(from decoder: Decoder) throws {
@@ -40,6 +47,7 @@ struct Config: Decodable, Sendable {
             self.run = try container.decodeIfPresent(RunOptions.self, forKey: .run) ?? .default
             self.diskSizeGb = try container.decodeIfPresent(Int.self, forKey: .diskSizeGb)
             self.ssh = try container.decodeIfPresent(SSH.self, forKey: .ssh) ?? .standard
+            self.guest = try container.decodeIfPresent(String.self, forKey: .guest)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -50,6 +58,7 @@ struct Config: Decodable, Sendable {
             case run
             case diskSizeGb
             case ssh
+            case guest
         }
     }
 
@@ -432,7 +441,8 @@ struct Config: Decodable, Sendable {
             cache: cache,
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
-            ssh: vm.ssh
+            ssh: vm.ssh,
+            guest: vm.guest
         )
     }
 

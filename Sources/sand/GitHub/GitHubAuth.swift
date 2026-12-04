@@ -13,6 +13,7 @@ private struct GitHubClaims: Encodable {
 }
 
 protocol GitHubAuthenticating: Sendable {
+    var appId: Int { get }
     func token(now: Date) throws -> String
 }
 
