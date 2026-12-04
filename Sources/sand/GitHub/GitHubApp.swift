@@ -6,6 +6,17 @@ enum GitHubApp: Sendable, Hashable, Codable, CustomStringConvertible {
     case appId(Int)
     case clientId(String)
 
+    // A client ID wins when both are given, as the token's issuer.
+    init?(appId: Int?, clientId: String?) {
+        if let clientId {
+            self = .clientId(clientId)
+        } else if let appId {
+            self = .appId(appId)
+        } else {
+            return nil
+        }
+    }
+
     var description: String {
         switch self {
         case let .appId(id):

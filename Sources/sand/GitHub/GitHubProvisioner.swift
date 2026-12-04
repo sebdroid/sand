@@ -4,7 +4,8 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         case token
     }
 
-    let appId: Int
+    let appId: Int?
+    let clientId: String?
     let organization: String
     let repository: String?
     var privateKeyPath: String
@@ -18,12 +19,13 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         registration ?? .jit
     }
 
-    var app: GitHubApp {
-        .appId(appId)
+    var app: GitHubApp? {
+        GitHubApp(appId: appId, clientId: clientId)
     }
 
     init(
-        appId: Int,
+        appId: Int? = nil,
+        clientId: String? = nil,
         organization: String,
         repository: String?,
         privateKeyPath: String,
@@ -34,6 +36,7 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         registration: Registration? = nil
     ) {
         self.appId = appId
+        self.clientId = clientId
         self.organization = organization
         self.repository = repository
         self.privateKeyPath = privateKeyPath

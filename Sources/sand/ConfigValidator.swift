@@ -36,7 +36,57 @@ final class ConfigValidator {
             config.runners.map { ($0.name, $0.vm) } + types.compactMap { type in type.vm.map { (type.name, $0) } }
         ))
         issues.append(contentsOf: validateRunnerTypes(config, types: types))
+        issues.append(contentsOf: validateAppNames(config))
         return issues
+    }
+
+    // GitHub does not document the format of a client ID, so it is only checked for being text without spaces.
+    static func appIssues(appId: Int?, clientId: String?, prefix: String) -> [String] {
+        switch (appId, clientId) {
+        case (nil, nil):
+            return ["set one of \(prefix)appId and \(prefix)clientId."]
+        case (.some, .some):
+            return ["\(prefix)appId and \(prefix)clientId are both set; set only one of them."]
+        case let (appId?, nil):
+            return appId <= 0 ? ["\(prefix)appId must be greater than 0."] : []
+        case let (nil, clientId?):
+            return clientId.isEmpty || clientId.contains(where: \.isWhitespace) ? ["\(prefix)clientId must be non-empty text without spaces."] : []
+        }
+    }
+
+    // An App ID and a client ID give sand two Apps, even when GitHub knows them as one.
+    private func validateAppNames(_ config: Config) -> [ConfigValidationIssue] {
+        var servers: [String] = []
+        var byNumber: [String: [String]] = [:]
+        var byClientId: [String: [String]] = [:]
+        func add(_ label: String, serverUrl: String?, app: GitHubApp?) {
+            guard let app, let server = try? GitHubHost(serverUrl: serverUrl).webURL else {
+                return
+            }
+            if !servers.contains(server) {
+                servers.append(server)
+            }
+            switch app {
+            case .appId:
+                byNumber[server, default: []].append(label)
+            case .clientId:
+                byClientId[server, default: []].append(label)
+            }
+        }
+        for (index, server) in config.github.enumerated() {
+            add(config.githubLabel(index), serverUrl: server.serverUrl, app: server.app)
+        }
+        for runner in config.runners {
+            if runner.provisioner.type == .github, let github = runner.provisioner.github {
+                add("runner \(runner.name)", serverUrl: github.serverUrl, app: github.app)
+            }
+        }
+        return servers.compactMap { server in
+            guard let numbers = byNumber[server], let clientIds = byClientId[server] else {
+                return nil
+            }
+            return .init(severity: .warning, message: "on \(server), the App of \(Self.list(numbers)) is named by appId and the App of \(Self.list(clientIds)) by clientId. sand cannot tell whether these are the same App, so they share no token and no rate-limit hold; if they are, name it the same way everywhere.")
+        }
     }
 
     // Each runner's VM is named after the runner and deleted before every clone,
@@ -303,8 +353,8 @@ final class ConfigValidator {
                 issues.append(.init(severity: .error, message: "provisioner.config is required for github provisioner."))
                 return
             }
-            if github.appId <= 0 {
-                issues.append(.init(severity: .error, message: "provisioner.config.appId must be greater than 0."))
+            for message in Self.appIssues(appId: github.appId, clientId: github.clientId, prefix: "provisioner.config.") {
+                issues.append(.init(severity: .error, message: message))
             }
             if github.organization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(.init(severity: .error, message: "provisioner.config.organization must not be empty."))

@@ -146,7 +146,8 @@ extension Config {
             // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first, so the rest
             // rebuilds the route's labels exactly.
             let github = GitHubProvisionerConfig(
-                appId: server.appId ?? 0,
+                appId: server.appId,
+                clientId: server.clientId,
                 organization: repository == nil ? target : JobRouting.owner(of: target),
                 repository: repository,
                 privateKeyPath: server.privateKeyPath ?? "",

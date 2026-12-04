@@ -64,6 +64,7 @@ indirect enum ConfigKeys: Sendable {
         "name": .value,
         "serverUrl": .value,
         "appId": .value,
+        "clientId": .value,
         "privateKeyPath": .value,
         "organizations": .value,
         "repositories": .value,

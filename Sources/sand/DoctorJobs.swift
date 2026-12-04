@@ -103,7 +103,7 @@ enum DoctorJobs {
         case .server(let server):
             return try GitHubAuth(app: server.app ?? .appId(0), privateKeyPath: server.privateKeyPath ?? "")
         case .runner(let github):
-            return try GitHubAuth(app: github.app, privateKeyPath: github.privateKeyPath)
+            return try GitHubAuth(app: github.app ?? .appId(0), privateKeyPath: github.privateKeyPath)
         }
     }
 
