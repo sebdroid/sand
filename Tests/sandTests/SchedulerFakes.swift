@@ -74,6 +74,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         return lock.withLock {
             if succeeds {
                 lastSuccess = started
+                jobs = jobs.map { DemandJob(job: $0.job, match: $0.match, servingRoutes: $0.servingRoutes, observedAt: started) }
             }
             return DemandSnapshot(server: server, takenAt: clock.date(), jobs: jobs, busyRunnerNames: busy, installations: installations, lastSuccessfulPoll: lastSuccess)
         }

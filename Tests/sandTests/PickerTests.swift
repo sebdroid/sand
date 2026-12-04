@@ -101,6 +101,27 @@ private func runner(
     )
 }
 
+private func taker(
+    _ id: String,
+    route: Int,
+    tookAgo seconds: Int,
+    bootedFor job: Int? = nil,
+    warm: Bool = false,
+    name: String? = nil,
+    scope: RunnerScope = ios,
+    pollInterval: Int = 30
+) -> PickerRunner {
+    var runner = runner(id, route: route, .busy, warm: warm, name: name, scope: scope)
+    runner.take = JobTake(at: now - .seconds(seconds), until: now - .seconds(seconds) + .seconds(pollInterval), bootedForJob: job)
+    return runner
+}
+
+private func polled(_ job: PickerJob, secondsAgo seconds: Int) -> PickerJob {
+    var job = job
+    job.polledAt = now - .seconds(seconds)
+    return job
+}
+
 private func idle(for seconds: Int) -> RunnerPhase {
     .listening(since: now - .seconds(seconds), fromMarker: true)
 }
@@ -450,6 +471,37 @@ struct PickerTests {
 
         #expect(decision.stops.isEmpty)
         #expect(decision.boots.map(\.job.id) == [1, 2])
+    }
+
+    @Test func aRunnerThatHasJustTakenItsJobHoldsItFromABootOnAMacOSRouteWithASlotFree() {
+        let decision = pick(
+            routes: [route(0)],
+            jobs: [polled(job(1, route: 0, age: 43), secondsAgo: 15)],
+            runners: [taker("type0-od1", route: 0, tookAgo: 1, bootedFor: 1, name: "type0-aaaaa")],
+            free: 1
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.stops.isEmpty)
+        #expect(reason(decision, job: 1) == "type0-od1 has just taken a job, likely this one; no boot until a poll shows which, at the latest \(clock(29))")
+    }
+
+    @Test func aTakeEndsWithASnapshotNamingTheRunnerBusyASettledPollOrOnePollInterval() {
+        func decide(tookAgo: Int, polledAgo: Int, busy: Set<String> = []) -> PickerDecision {
+            pick(
+                routes: [route(0, macOS: false, maxRunners: 2)],
+                jobs: [polled(job(1, route: 0, age: 60), secondsAgo: polledAgo)],
+                runners: [taker("type0-od1", route: 0, tookAgo: tookAgo, bootedFor: 1, name: "type0-aaaaa")],
+                busy: busy
+            )
+        }
+
+        #expect(decide(tookAgo: 1, polledAgo: 15).boots.isEmpty)
+        #expect(decide(tookAgo: 8, polledAgo: 2).boots.isEmpty)
+        #expect(decide(tookAgo: 30, polledAgo: 25).boots.isEmpty)
+        #expect(decide(tookAgo: 1, polledAgo: 15, busy: ["type0-aaaaa"]).boots.map(\.job.id) == [1])
+        #expect(decide(tookAgo: 12, polledAgo: 1).boots.map(\.job.id) == [1])
+        #expect(decide(tookAgo: 31, polledAgo: 25).boots.map(\.job.id) == [1])
     }
 
     @Test func aWarmRunnerThatIsBootingOrListeningIsSupply() {

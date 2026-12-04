@@ -94,6 +94,17 @@ struct PickerJob: Sendable, Equatable {
     let apiURL: String
     let match: RouteMatch
     let servingRoutes: Set<Int>
+    // When GitHub last confirmed the job in a listing, which a poll that did not read it again leaves as it was;
+    // nil counts as before any take.
+    var polledAt: ContinuousClock.Instant? = nil
+}
+
+// A runner sand saw take a job, from Running job: or a busy answer, before GitHub's queue shows which job.
+struct JobTake: Sendable, Equatable {
+    let at: ContinuousClock.Instant
+    // One poll interval of the runner's client after `at`: the longest a take keeps a job from a boot.
+    let until: ContinuousClock.Instant
+    let bootedForJob: Int?
 }
 
 struct PickerRunner: Sendable, Equatable {
@@ -106,6 +117,7 @@ struct PickerRunner: Sendable, Equatable {
     let warm: Bool
     let bootedFor: BootDelayKey?
     let startedAt: ContinuousClock.Instant
+    var take: JobTake? = nil
 }
 
 struct PickerInput: Sendable {
@@ -158,10 +170,14 @@ struct PickerDecision: Sendable, Equatable {
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
 enum Picker {
     static let idleWhileWaiting: Duration = .seconds(60)
+    // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in the live tests), so
+    // only a listing confirmed this long after a take is trusted to show it.
+    static let takeSettle: Duration = .seconds(10)
 
     static func pick(_ input: PickerInput) -> PickerDecision {
         var pass = PickerPass(input)
         pass.assignSupply()
+        pass.cancelTakes()
         pass.boot()
         pass.explainWaits()
         let stops = pass.stops()
@@ -263,6 +279,32 @@ private struct PickerPass {
                 continue
             }
             unmet.append((job, route))
+        }
+    }
+
+    // A take cancels out one unmet job its runner could have served: the one it was booted for if that is unmet, else
+    // the oldest. A take holds nothing once a snapshot names its runner busy or after its `until`, and never a job
+    // whose listing was confirmed `takeSettle` or more after it. Only unmet jobs are held, so no runner is stopped.
+    mutating func cancelTakes() {
+        let takers = input.runners
+            .compactMap { runner in runner.take.map { (runner: runner, take: $0) } }
+            .filter { input.now <= $0.take.until && !isBusy($0.runner) }
+            .sorted { ($0.take.at, $0.runner.id) < ($1.take.at, $1.runner.id) }
+        for (runner, take) in takers {
+            let candidates = unmet.indices.filter { index in
+                let job = unmet[index].job
+                guard case let .matched(_, scope) = job.match else {
+                    return false
+                }
+                return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
+                    && job.polledAt.map { $0 < take.at + Picker.takeSettle } ?? true
+            }
+            guard let index = candidates.first(where: { unmet[$0].job.job.id == take.bootedForJob }) ?? candidates.first else {
+                continue
+            }
+            let job = unmet.remove(at: index).job
+            let reason = "\(runner.id) has just taken a job, likely this one; no boot until a poll shows which, at the latest \(time(take.until))"
+            waiting.append(.init(jobID: job.job.id, reason: reason))
         }
     }
 
