@@ -49,6 +49,68 @@ struct DemandSnapshot: Sendable, Equatable {
     let lastSuccessfulPoll: ContinuousClock.Instant?
 }
 
+enum JobRecheck: Sendable, Equatable {
+    case queued(QueuedJob)
+    case notQueued(status: String, conclusion: String?)
+    case gone
+    case held(Hold)
+    case failed(String)
+}
+
+protocol JobDemandSource: Sendable {
+    var server: String { get }
+    func poll() async -> DemandSnapshot
+    func recheck(_ job: QueuedJob) async -> JobRecheck
+}
+
+extension GitHubDemandClient: JobDemandSource {}
+
+extension GitHubDemandClient {
+    private struct EntryKey: Hashable {
+        let apiURL: String
+        let appId: Int?
+    }
+
+    // github entries that share an API URL and App ID, in config order, so they share one client.
+    static func entryGroups(config: Config) throws -> [[Int]] {
+        var groups: [[Int]] = []
+        var positions: [EntryKey: Int] = [:]
+        for (index, server) in config.github.enumerated() {
+            let key = EntryKey(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)
+            if let position = positions[key] {
+                groups[position].append(index)
+            } else {
+                positions[key] = groups.count
+                groups.append([index])
+            }
+        }
+        return groups
+    }
+
+    static func clients(
+        config: Config,
+        session: URLSessionProtocol,
+        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
+        guest: @Sendable (Config.VM) -> GuestOS?,
+        credentials: GitHubCredentialCache,
+        holds: GitHubHolds,
+        clock: DemandClock
+    ) throws -> [GitHubDemandClient] {
+        try entryGroups(config: config).map { entries in
+            try GitHubDemandClient(
+                config: config,
+                entries: entries,
+                session: session,
+                auth: auth(config.github[entries[0]]),
+                guest: guest,
+                credentials: credentials,
+                holds: holds,
+                clock: clock
+            )
+        }
+    }
+}
+
 // One client per API URL and App ID, so an installation is polled once and a repository is watched once
 // however many github entries name it.
 actor GitHubDemandClient {
@@ -79,9 +141,15 @@ actor GitHubDemandClient {
     private var movedDrops: [String: Int] = [:]
     private var lastSuccessfulPoll: ContinuousClock.Instant?
     private var runningPoll: Task<DemandSnapshot, Never>?
+    private var rechecked: [Int: RecheckMark] = [:]
+    private var answers = 0
     private var gateBusy = false
     private var urgentWaiters: [CheckedContinuation<Void, Never>] = []
     private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var waitingRequests: Int {
+        urgentWaiters.count + waiters.count
+    }
 
     init(
         config: Config,
@@ -123,8 +191,12 @@ actor GitHubDemandClient {
         details[id]
     }
 
+    func poll() async -> DemandSnapshot {
+        await poll(pollsLeft: nil)
+    }
+
     // A call while a poll runs joins it, so two polls never advance the cursor or write memory at once.
-    func poll(pollsLeft: Int? = nil) async -> DemandSnapshot {
+    func poll(pollsLeft: Int?) async -> DemandSnapshot {
         if let running = runningPoll {
             return await running.value
         }
@@ -135,6 +207,64 @@ actor GitHubDemandClient {
         }
         runningPoll = task
         return await task.value
+    }
+
+    // Asked by ID right before a boot, ahead of the poll's next request and outside its cap. Only `queued`
+    // lets the caller boot.
+    func recheck(_ job: QueuedJob) async -> JobRecheck {
+        let name = job.repository.lowercased()
+        guard let id = memories.keys.sorted().first(where: { memories[$0]?.repositories?[name] != nil }) else {
+            return .failed("\(job.repository) is not in the repository list of any installation this client reads")
+        }
+        if let hold = await holds.hold(for: pollingKey(id)) {
+            return .held(hold)
+        }
+        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id)
+        let token: String
+        do {
+            token = try await credentials.accessToken(for: installation) { [self] in
+                try await mint(id, urgent: true)
+            }
+        } catch {
+            let failure = DemandFailure(error)
+            if failure.dropsInstallation {
+                await credentials.dropInstallation(installation)
+            }
+            switch failure.state {
+            case .held(let hold):
+                return .held(hold)
+            case .notInstalled(let message), .moved(let message), .failed(let message):
+                return .failed(message)
+            case .ok:
+                return .failed("could not get a token for installation \(id)")
+            }
+        }
+        guard let url = try? host.endpoint("/repos/\(job.repository)/actions/jobs/\(job.id)") else {
+            return .failed("job \(job.id) of \(job.repository) does not make a valid URL")
+        }
+        let exchange = await send(GitHubRequest(method: "GET", url: url, token: token), key: pollingKey(id), urgent: true)
+        switch exchange.responseClass {
+        case .success:
+            guard let body = exchange.body, let answered = try? Self.decoder().decode(GitHubJob.self, from: body) else {
+                return .failed("the recheck of job \(job.id) answered a body sand could not read")
+            }
+            if let queued = QueuedJob.demand(from: answered, repository: job.repository) {
+                return .queued(queued)
+            }
+            if let answer = exchange.answer {
+                rechecked[job.id] = RecheckMark(run: answered.runId, answer: answer)
+            }
+            return .notQueued(status: answered.status, conclusion: answered.conclusion)
+        case .notFound:
+            return .gone
+        case .hold(let hold):
+            return .held(hold)
+        default:
+            guard case .failed(let message) = exchange.failureState(doing: "the recheck of job \(job.id) of \(job.repository)") else {
+                return .failed("the recheck of job \(job.id) of \(job.repository) failed")
+            }
+            return .failed(message)
+        }
     }
 
     private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
@@ -168,6 +298,7 @@ actor GitHubDemandClient {
             busy.formUnion(progress.busy)
         }
         boundRememberedRuns()
+        pruneRechecked()
         let healthy = statuses.allSatisfy { status in
             switch status.state {
             case .held, .failed:
@@ -233,8 +364,8 @@ actor GitHubDemandClient {
         }
     }
 
-    private func mint(_ id: Int) async throws -> GitHubCredentialCache.AccessToken {
-        let exchange = try await sendWithJWT(method: "POST", path: "/app/installations/\(id)/access_tokens")
+    private func mint(_ id: Int, urgent: Bool = false) async throws -> GitHubCredentialCache.AccessToken {
+        let exchange = try await sendWithJWT(method: "POST", path: "/app/installations/\(id)/access_tokens", urgent: urgent)
         switch exchange.responseClass {
         case .success:
             guard let body = exchange.body, let payload = try? Self.decoder().decode(AccessTokenPayload.self, from: body) else {
@@ -249,7 +380,7 @@ actor GitHubDemandClient {
         }
     }
 
-    private func sendWithJWT(method: String, path: String) async throws -> Exchange {
+    private func sendWithJWT(method: String, path: String, urgent: Bool = false) async throws -> Exchange {
         let jwt: String
         do {
             jwt = try auth.token(now: clock.date())
@@ -262,7 +393,7 @@ actor GitHubDemandClient {
         } catch {
             throw DemandFailure(.failed("\(path) is not a valid URL"))
         }
-        return await send(GitHubRequest(method: method, url: url, token: jwt), key: appKey)
+        return await send(GitHubRequest(method: method, url: url, token: jwt), key: appKey, urgent: urgent)
     }
 
     private func pollInstallation(_ id: Int, targets: [Target], pollsLeft: Int?, progress: inout PollProgress) async -> InstallationStatus {
@@ -484,6 +615,7 @@ actor GitHubDemandClient {
         let pending: [Int]
         var page = resume?.page
         var gathered = resume?.gathered ?? []
+        var gatheredFrom = resume?.gatheredFrom
         if let resume {
             pending = resume.runs
         } else {
@@ -520,20 +652,23 @@ actor GitHubDemandClient {
             guard let run = memories[id]?.repositoryMemories[name]?.runs[runId] else {
                 page = nil
                 gathered = []
+                gatheredFrom = nil
                 continue
             }
             if progress.requests.sent >= cap {
-                return .cut(Resume(runs: Array(pending[index...]), page: page, gathered: gathered))
+                return .cut(Resume(runs: Array(pending[index...]), page: page, gathered: gathered, gatheredFrom: gatheredFrom))
             }
             let path = "/repos/\(repository.fullName)/actions/runs/\(runId)/jobs?filter=latest&per_page=100"
             let read = await readPages(JobsPage.self, id: id, path: path, from: page, owner: .run(runId), token: token, etagLifetime: Self.jobsETagLifetime, cap: cap, progress: &progress)
             let readJobs = read.pages.flatMap(\.jobs)
             progress.busy.formUnion(readJobs.filter { $0.status == "in_progress" }.compactMap(\.runnerName).filter { !$0.isEmpty })
             let jobs = gathered + readJobs
+            let jobsAnswer = [gatheredFrom, read.firstAnswer].compactMap { $0 }.min()
             page = nil
             gathered = []
+            gatheredFrom = nil
             if let cutAt = read.cutAt {
-                return .cut(Resume(runs: Array(pending[index...]), page: cutAt, gathered: jobs))
+                return .cut(Resume(runs: Array(pending[index...]), page: cutAt, gathered: jobs, gatheredFrom: jobsAnswer))
             }
             if let stop = read.stop, let outcome = await repositoryStop(stop, id: id, name: name, run: runId) {
                 return outcome
@@ -543,6 +678,7 @@ actor GitHubDemandClient {
                 memories[id]?.repositoryMemories[name]?.runs[runId]?.jobs = jobs
                 memories[id]?.repositoryMemories[name]?.runs[runId]?.jobsConfirmedAt = now
                 memories[id]?.repositoryMemories[name]?.runs[runId]?.jobsReadFor = RunVersion(run.run)
+                memories[id]?.repositoryMemories[name]?.runs[runId]?.jobsAnswer = jobsAnswer
                 memories[id]?.repositoryMemories[name]?.runs[runId]?.confirmedAt = now
             }
         }
@@ -719,7 +855,25 @@ actor GitHubDemandClient {
             guard let observedAt = run.jobsConfirmedAt else {
                 return []
             }
-            return run.jobs.compactMap { QueuedJob.demand(from: $0, repository: repository.fullName) }.map { ($0, observedAt) }
+            return run.jobs
+                .filter { job in rechecked[job.id].map { (run.jobsAnswer ?? 0) > $0.answer } ?? true }
+                .compactMap { QueuedJob.demand(from: $0, repository: repository.fullName) }
+                .map { ($0, observedAt) }
+        }
+    }
+
+    // A mark stays while a jobs list read before the recheck could still put the job back: its run is
+    // remembered from such a read, or the cursor holds a read of it that started before.
+    private func pruneRechecked() {
+        rechecked = rechecked.filter { _, mark in
+            memories.values.contains { memory in
+                if let resume = memory.cursor?.resume, resume.runs.contains(mark.run) {
+                    return true
+                }
+                return memory.repositoryMemories.values.contains { repository in
+                    repository.runs[mark.run].map { ($0.jobsAnswer ?? 0) <= mark.answer } ?? false
+                }
+            }
         }
     }
 
@@ -848,6 +1002,7 @@ actor GitHubDemandClient {
             if owner != .refresh {
                 memories[id]?.answeredSinceRefresh = true
             }
+            read.firstAnswer = read.firstAnswer ?? exchange.answer
             // Listings with status return at most 1,000 runs, so one that reaches page 10 may be missing some.
             if let maxPages, read.pages.count >= maxPages {
                 read.capped = true
@@ -877,7 +1032,10 @@ actor GitHubDemandClient {
         } catch {
             result = .failure(error)
         }
-        leaveGate()
+        answers += 1
+        let answer = answers
+        // The hold and the dropped token are in place before the next request checks them.
+        defer { leaveGate() }
         switch result {
         case .failure(let error):
             return .noResponse(Self.describe(error))
@@ -888,7 +1046,7 @@ actor GitHubDemandClient {
             if response.status == 401, key.counter != .app {
                 await credentials.dropToken(request.token)
             }
-            return .answered(response, responseClass)
+            return .answered(response, responseClass, answer: answer)
         }
     }
 
@@ -1014,12 +1172,20 @@ private struct DemandFailure: Error {
 
 private enum Exchange {
     case notSent(Hold)
-    case answered(GitHubResponse, GitHubResponseClass)
+    // `answer` counts the client's answers in the order they arrived, since requests pass the gate one at a time.
+    case answered(GitHubResponse, GitHubResponseClass, answer: Int)
     case noResponse(String)
 
     var response: GitHubResponse? {
-        if case .answered(let response, _) = self {
+        if case .answered(let response, _, _) = self {
             return response
+        }
+        return nil
+    }
+
+    var answer: Int? {
+        if case .answered(_, _, let answer) = self {
+            return answer
         }
         return nil
     }
@@ -1032,7 +1198,7 @@ private enum Exchange {
         switch self {
         case .notSent(let hold):
             return .hold(hold)
-        case .answered(_, let responseClass):
+        case .answered(_, let responseClass, _):
             return responseClass
         case .noResponse(let message):
             return .other(status: nil, message: message)
@@ -1125,6 +1291,7 @@ private enum PageStop {
 
 private struct PageRead<Page> {
     var first: URL?
+    var firstAnswer: Int?
     var pages: [Page] = []
     var complete = false
     var capped = false
@@ -1141,7 +1308,7 @@ private struct PollProgress {
         switch exchange {
         case .notSent:
             return
-        case .answered(let response, _):
+        case .answered(let response, _, _):
             requests.sent += 1
             switch response.status {
             case 200...299:
@@ -1172,11 +1339,17 @@ private enum RepositoryOutcome {
 }
 
 // Where the cap stopped a repository: the runs whose jobs are still to read, the page of the first one,
-// and the jobs its earlier pages gave.
+// and the jobs its earlier pages gave, with the answer that brought the first of those pages.
 private struct Resume {
     let runs: [Int]
     let page: URL?
     let gathered: [GitHubJob]
+    let gatheredFrom: Int?
+}
+
+private struct RecheckMark {
+    let run: Int
+    let answer: Int
 }
 
 private struct Cursor {
@@ -1200,6 +1373,7 @@ private struct RunMemory {
     var jobs: [GitHubJob] = []
     var jobsConfirmedAt: ContinuousClock.Instant?
     var jobsReadFor: RunVersion?
+    var jobsAnswer: Int?
     var confirmedAt: ContinuousClock.Instant
 
     init(run: GitHubRun, status: String, confirmedAt: ContinuousClock.Instant) {
