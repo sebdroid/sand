@@ -115,6 +115,10 @@ final class ConfigValidator {
             }
         }
 
+        if let guest = vm.guest, vm.guestOverride == nil {
+            issues.append(.init(severity: .error, message: "vm.guest must be macos or linux, not '\(guest)'."))
+        }
+
         if let ramGb = vm.hardware?.ramGb, ramGb <= 0 {
             issues.append(.init(severity: .error, message: "vm.hardware.ramGb must be greater than 0."))
         }
