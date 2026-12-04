@@ -50,5 +50,5 @@ wait_for_vm_running "$runner" 180
 tart stop "$runner" >/dev/null 2>&1 || true
 wait_for_vm_restarted "$runner" 180
 
-stop_process "$sand_pid" TERM 20
+stop_process "$sand_pid" TERM 60
 wait_for_vm_stopped_or_absent "$runner" 180

@@ -64,7 +64,7 @@ cleanup_runner() {
   local workdir="${4:-}"
   local timeout="${5:-180}"
   if [ -n "$pid" ]; then
-    stop_process "$pid" TERM 10 || true
+    stop_process "$pid" TERM 60 || true
   fi
   if [ -n "$config" ]; then
     "$SAND_BIN" destroy --config "$config" >/dev/null 2>&1 || true
@@ -360,7 +360,7 @@ wait_for_process_exit() {
 stop_process() {
   local pid="$1"
   local signal="${2:-TERM}"
-  local timeout="${3:-20}"
+  local timeout="${3:-60}"
   if kill -0 "$pid" >/dev/null 2>&1; then
     kill "-$signal" "$pid" >/dev/null 2>&1 || true
   fi

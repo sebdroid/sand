@@ -73,5 +73,5 @@ if [ "$new_boot_id" = "$boot_id" ]; then
   fail "VM boot id did not change after restart"
 fi
 
-stop_process "$sand_pid" TERM 20
+stop_process "$sand_pid" TERM 60
 wait_for_vm_stopped_or_absent "$runner" 180

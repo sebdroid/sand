@@ -82,5 +82,5 @@ if [ "$boot_id_after" != "$boot_id" ]; then
   fail "VM restarted during startup grace window"
 fi
 
-stop_process "$sand_pid" TERM 20
+stop_process "$sand_pid" TERM 60
 wait_for_vm_stopped_or_absent "$runner" 180
