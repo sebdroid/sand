@@ -176,11 +176,27 @@ final class ReportLog: TrackedRunnerDelegate, Sendable {
 }
 
 /// Fails every request, so the runner version lookup falls back to the verified tarball in the cache.
-private final class OfflineRunnerReleases: URLProtocol {
+final class OfflineRunnerReleases: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
     override func stopLoading() {}
+}
+
+/// A runner cache folder holding a verified macOS arm64 tarball, which installRunner falls back to offline.
+func verifiedRunnerCache(in directory: URL) throws -> URL {
+    let cache = directory.appendingPathComponent("cache")
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    let tarball = cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
+    try Data("runner".utf8).write(to: tarball)
+    try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).write(to: URL(fileURLWithPath: tarball.path + ".sha256"))
+    return cache
+}
+
+func offlineRunnerVersionResolver() -> GitHubRunnerVersionResolver {
+    let offline = URLSessionConfiguration.ephemeral
+    offline.protocolClasses = [OfflineRunnerReleases.self]
+    return GitHubRunnerVersionResolver(session: URLSession(configuration: offline))
 }
 
 /// One on-demand runner and its TrackedRunner over fakes: a Tart host that tracks clones, a run.sh the test
@@ -207,11 +223,7 @@ final class OnDemandFixture: Sendable {
 
     init(healthCheckDelay: TimeInterval = 3_600, recheck: JobRecheck? = nil, stateCalls: StateFileCalls = .system) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("on-demand-\(UUID().uuidString)")
-        let cache = directory.appendingPathComponent("cache")
-        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-        let tarball = cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
-        try Data("runner".utf8).write(to: tarball)
-        try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).write(to: URL(fileURLWithPath: tarball.path + ".sha256"))
+        let cache = try verifiedRunnerCache(in: directory)
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
         registrations = FakeRegistrations(log: log)
@@ -243,13 +255,11 @@ final class OnDemandFixture: Sendable {
             stopAfter: nil,
             healthCheck: Config.HealthCheck(command: Self.healthCommand, interval: 0.01, delay: healthCheckDelay)
         )
-        let offline = URLSessionConfiguration.ephemeral
-        offline.protocolClasses = [OfflineRunnerReleases.self]
         let lifecycle = VMLifecycle(
             tart: tart,
             config: config,
             imageRefresh: nil,
-            runnerVersionResolver: GitHubRunnerVersionResolver(session: URLSession(configuration: offline)),
+            runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: control,

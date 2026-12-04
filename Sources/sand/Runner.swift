@@ -1,6 +1,25 @@
 import Foundation
 import Synchronization
 
+enum WarmPhase: Sendable, Equatable {
+    case booting
+    case started(runnerName: String)
+    case listening
+    case busy
+    case finished(jobSeen: Bool, exitCode: Int32?)
+}
+
+protocol RunnerObserver: Sendable {
+    func warmRunner(_ vm: String, didEnter phase: WarmPhase) async
+}
+
+struct WarmRunnerInfo: Sendable {
+    let vm: String
+    let routeIndex: Int
+    let apiURL: String
+    let scope: RunnerScope
+}
+
 struct Runner: Sendable {
     let tart: Tart
     let github: GitHubService?
@@ -13,7 +32,9 @@ struct Runner: Sendable {
     let control: RunnerControl
     let vmName: String
     let macOSSlots: MacOSSlots?
+    let observer: RunnerObserver?
     private let guestDetector: GuestOSDetector
+    private let iteration = WarmIteration()
     private let slotSettled = SlotSettled()
     private let logger: Logger
     private let vmLogger: Logger
@@ -52,7 +73,8 @@ struct Runner: Sendable {
         sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval,
         healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
         macOSSlots: MacOSSlots? = nil,
-        guestDetector: GuestOSDetector = GuestOSDetector()
+        guestDetector: GuestOSDetector = GuestOSDetector(),
+        observer: RunnerObserver? = nil
     ) {
         self.tart = tart
         self.github = github
@@ -65,6 +87,7 @@ struct Runner: Sendable {
         self.control = control
         self.vmName = vmName
         self.macOSSlots = macOSSlots
+        self.observer = observer
         self.guestDetector = guestDetector
         let logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         let vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
@@ -105,11 +128,14 @@ struct Runner: Sendable {
                 do {
                     try await runOnce()
                 } catch where error is CancellationError || Task.isCancelled {
+                    await reportFinished()
                     throw CancellationError()
                 } catch {
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
+                    await reportFinished()
                     throw error
                 }
+                await reportFinished()
                 try Task.checkCancellation()
                 if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
                     logger.error("run did not complete (vm=\(vmName)): \(reason); stopAfter is set, exiting")
@@ -125,6 +151,7 @@ struct Runner: Sendable {
                 try await runOnce()
             } catch where error is CancellationError || Task.isCancelled {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
+                await reportFinished()
                 throw CancellationError()
             } catch {
                 // A transient failure (e.g. two slots cloning the same image at once) must not
@@ -134,7 +161,51 @@ struct Runner: Sendable {
                 // No-op when the failing stage already cleaned up; otherwise don't keep the VM through the backoff.
                 await shutdownCoordinator.cleanup(reason: "runOnce failed")
             }
+            await reportFinished()
         }
+    }
+
+    private func report(_ phase: WarmPhase) async {
+        await observer?.warmRunner(vmName, didEnter: phase)
+    }
+
+    private func reportFinished() async {
+        guard observer != nil else {
+            return
+        }
+        let (jobSeen, exitCode) = iteration.take()
+        await report(.finished(jobSeen: jobSeen, exitCode: exitCode))
+    }
+
+    // Only with an observer: the markers are read from run.sh's output and passed on in order.
+    private func runListener(_ commands: [String], ssh: SSHClient, healthCheckState: HealthCheckState, secret: String) async -> ProvisionerSequenceOutcome {
+        guard let observer else {
+            return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: .endsCommand)
+        }
+        let stream = RunnerMarkerStream()
+        let forwarding = Task { [vmName, iteration] in
+            for await marker in stream.markers {
+                switch marker {
+                case .listening:
+                    await observer.warmRunner(vmName, didEnter: .listening)
+                case .runningJob:
+                    iteration.sawJob()
+                    await observer.warmRunner(vmName, didEnter: .busy)
+                }
+            }
+        }
+        let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, healthCheckWait: .endsCommand)
+        stream.finish()
+        await forwarding.value
+        switch outcome {
+        case .completed:
+            iteration.exited(0)
+        case .failed(ProcessRunnerError.failed(let exitCode, _, _, _)):
+            iteration.exited(exitCode)
+        case .failed, .healthCheckFailed:
+            break
+        }
+        return outcome
     }
 
     // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
@@ -154,6 +225,7 @@ struct Runner: Sendable {
         let provisionerConfig = config.provisioner
         try await lifecycle.prepareSource()
         try await takeMacOSSlot()
+        await report(.booting)
         let directoryMounts = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         let ssh: SSHClient
         switch try await lifecycle.boot(name: name, mounts: directoryMounts) {
@@ -254,7 +326,8 @@ struct Runner: Sendable {
                     )
                     commands = provisioner.jitScript(encodedJITConfig: secret)
                 }
-                let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: .endsCommand)
+                await report(.started(runnerName: runnerName))
+                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret)
                 switch outcome {
                 case .completed:
                     logger.warning("github provisioner completed; runner exited, restarting VM")
@@ -421,5 +494,25 @@ private final class SlotSettled: Sendable {
 
     func settle() {
         settled.withLock { $0 = true }
+    }
+}
+
+private final class WarmIteration: Sendable {
+    private let state = Mutex<(jobSeen: Bool, exitCode: Int32?)>((false, nil))
+
+    func sawJob() {
+        state.withLock { $0.jobSeen = true }
+    }
+
+    func exited(_ code: Int32) {
+        state.withLock { $0.exitCode = code }
+    }
+
+    func take() -> (jobSeen: Bool, exitCode: Int32?) {
+        state.withLock {
+            let taken = $0
+            $0 = (false, nil)
+            return taken
+        }
     }
 }
