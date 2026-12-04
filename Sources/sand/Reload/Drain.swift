@@ -30,10 +30,12 @@ actor Drain: ReloadDrain {
     static let removalLimit: Duration = .seconds(300)
 
     private let handles: [WarmDrainHandle]
+    private let scheduler: OnDemandScheduler?
     private(set) var draining = false
 
-    init(handles: [WarmDrainHandle]) {
+    init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil) {
         self.handles = handles
+        self.scheduler = scheduler
     }
 
     func begin() async {
@@ -41,6 +43,7 @@ actor Drain: ReloadDrain {
             return
         }
         draining = true
+        await scheduler?.beginDrain()
         for handle in handles {
             await handle.drain()
         }
@@ -54,10 +57,11 @@ actor Drain: ReloadDrain {
         for handle in handles {
             await handle.callOff()
         }
+        await scheduler?.endDrain()
     }
 
     func status() async -> DrainStatus {
-        var status = DrainStatus()
+        var status = await scheduler?.drainStatus() ?? DrainStatus()
         for handle in handles {
             switch await handle.advance() {
             case .quiet:

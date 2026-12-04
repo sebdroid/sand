@@ -311,7 +311,7 @@ struct RunSetup: Sendable {
             scheduler: scheduler,
             servesOnDemand: plan.servesOnDemand,
             store: records?.store,
-            drain: Drain(handles: handles)
+            drain: Drain(handles: handles, scheduler: scheduler)
         )
     }
 

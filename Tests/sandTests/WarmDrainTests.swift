@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-private final class Latch: Sendable {
+final class Latch: Sendable {
     private let opened = Mutex(false)
 
     var isOpen: Bool {

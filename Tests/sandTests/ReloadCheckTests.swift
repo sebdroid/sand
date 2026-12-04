@@ -3,7 +3,9 @@ import Testing
 @testable import sand
 
 @Suite struct ReloadCheckTests {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-check-\(UUID().uuidString)")
+    private static func newRoot() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("reload-check-\(UUID().uuidString)")
+    }
 
     private static let script = """
         runners:
@@ -12,7 +14,7 @@ import Testing
             provisioner: { type: script, config: { run: "true" } }
         """
 
-    private func onDemand() throws -> String {
+    private func onDemand(_ root: URL) throws -> String {
         let key = root.appendingPathComponent("app.pem")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try Data("not a real key".utf8).write(to: key)
@@ -27,7 +29,7 @@ import Testing
             """
     }
 
-    private func checker(only: [String] = [], missing: [String] = []) -> ReloadCheck {
+    private func checker(_ root: URL = newRoot(), only: [String] = [], missing: [String] = []) -> ReloadCheck {
         ReloadCheck(
             only: only,
             guestDetector: GuestOSDetector(tartHome: root.appendingPathComponent("tart")),
@@ -80,8 +82,9 @@ import Testing
     }
 
     @Test func aCandidateThatServesNothingIsAProblem() throws {
-        let yaml = try onDemand() + "\n    offers: []"
-        let verdict = checker().check(snapshot(yaml), holdsStateLock: false)
+        let root = Self.newRoot()
+        let yaml = try onDemand(root) + "\n    offers: []"
+        let verdict = checker(root).check(snapshot(yaml), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
@@ -145,9 +148,10 @@ import Testing
     }
 
     @Test func aCandidateThatStartsServingOnDemandWhileAnotherHolderHasTheLockIsAProblem() throws {
-        let yaml = try onDemand()
+        let root = Self.newRoot()
+        let yaml = try onDemand(root)
         let holder = try OnDemandStateStore.open(directory: root.appendingPathComponent("state/sand"))
-        let verdict = checker().check(snapshot(yaml), holdsStateLock: false)
+        let verdict = checker(root).check(snapshot(yaml), holdsStateLock: false)
         guard case .invalid(.environment, let problems) = verdict else {
             Issue.record("expected an environment problem, got \(verdict)")
             return
@@ -157,9 +161,10 @@ import Testing
     }
 
     @Test func aProcessThatHoldsTheLockIsNotRefusedByItsOwnLock() throws {
-        let yaml = try onDemand()
+        let root = Self.newRoot()
+        let yaml = try onDemand(root)
         let holder = try OnDemandStateStore.open(directory: root.appendingPathComponent("state/sand"))
-        guard case .valid = checker().check(snapshot(yaml), holdsStateLock: true) else {
+        guard case .valid = checker(root).check(snapshot(yaml), holdsStateLock: true) else {
             Issue.record("expected the candidate to pass")
             return
         }
@@ -167,8 +172,9 @@ import Testing
     }
 
     @Test func theLockIsGivenBackAfterTheCheck() throws {
-        let yaml = try onDemand()
-        guard case .valid = checker().check(snapshot(yaml), holdsStateLock: false) else {
+        let root = Self.newRoot()
+        let yaml = try onDemand(root)
+        guard case .valid = checker(root).check(snapshot(yaml), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }
