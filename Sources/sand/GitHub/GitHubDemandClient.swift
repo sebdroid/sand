@@ -1138,7 +1138,7 @@ actor GitHubDemandClient {
         defer { leaveGate() }
         switch result {
         case .failure(let error):
-            return .noResponse(Self.describe(error))
+            return .noResponse(error.localizedDescription)
         case .success(let response):
             let earlier = await holds.earlierRateLimitHolds(for: key)
             let responseClass = GitHubResponseClassifier.classify(response, clock: clock, earlierRateLimitHolds: earlier)
@@ -1193,16 +1193,6 @@ actor GitHubDemandClient {
 
     private static func hasNextLink(_ link: String?) -> Bool {
         link?.lowercased().replacingOccurrences(of: " ", with: "").contains("rel=\"next\"") == true
-    }
-
-    private static func describe(_ error: Error) -> String {
-        if let error = error as? URLError {
-            return error.localizedDescription
-        }
-        if case GitHubServiceError.invalidResponse = error {
-            return "the server did not answer with an HTTP response"
-        }
-        return String(describing: error)
     }
 
     private static func unique(_ values: [String]) -> [String] {

@@ -307,7 +307,7 @@ struct GitHubDemandClientTests {
             Issue.record("expected a failure, got \(String(describing: statuses.first?.state))")
             return
         }
-        #expect(message.contains("HTTP response"))
+        #expect(message.hasSuffix("no answer: GitHub API returned an unexpected response for https://api.example.ghe.com/installation/repositories?per_page=100"))
         #expect(statuses.first?.watchedRepositories == 0)
     }
 

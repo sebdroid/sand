@@ -33,13 +33,12 @@ extension CommandFailure {
 }
 
 extension ConfigValidator {
-    func validateForCommand(_ config: Config, path: String, logger: Logger) throws {
+    // Throws the config's errors as one CommandFailure, and returns its warnings.
+    func validateForCommand(_ config: Config, path: String) throws -> [ConfigValidationIssue] {
         let issues = validate(config)
         if let failure = CommandFailure(configErrorsIn: issues, path: path) {
             throw failure
         }
-        for warning in issues where warning.severity == .warning {
-            logger.warning("\(warning.message)")
-        }
+        return issues.filter { $0.severity == .warning }
     }
 }

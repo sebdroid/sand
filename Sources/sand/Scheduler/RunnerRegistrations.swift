@@ -90,7 +90,7 @@ actor GitHubRegistrations: RunnerRegistrations {
         } catch GitHubServiceError.heldBeforeSending(let hold) {
             return .heldBeforeSending(hold)
         } catch {
-            return .failed("the registration of \(name) failed: \(GitHubService.describe(error))")
+            return .failed("the registration of \(name) failed: \(error.localizedDescription)")
         }
     }
 

@@ -225,27 +225,6 @@ struct GitHubService: Sendable {
         }
     }
 
-    static func describe(_ error: Error) -> String {
-        switch error {
-        case GitHubServiceError.httpError(let status, let url, let body):
-            return "\(url) answered \(status) \(body)"
-        case GitHubServiceError.invalidResponse:
-            return "the server did not answer with an HTTP response"
-        case GitHubServiceError.invalidURL(let url):
-            return "\(url) is not a valid URL"
-        case GitHubServiceError.requestFailed(_, let reason):
-            return reason
-        case GitHubServiceError.held(let hold), GitHubServiceError.heldBeforeSending(let hold):
-            return "held until \(hold.untilDate)"
-        case GitHubServiceError.missingRunnerID:
-            return "the generate-jitconfig answer has no runner id"
-        case let error as URLError:
-            return error.localizedDescription
-        default:
-            return String(describing: error)
-        }
-    }
-
     private func generateJITConfig(name: String, labels: [String], runnerGroup: String?) async throws -> JITConfigResponse {
         let access: (token: String, installation: Int)
         let runnerGroupId: Int
@@ -281,7 +260,7 @@ struct GitHubService: Sendable {
         } catch GitHubServiceError.held(let hold) {
             return .held(hold)
         } catch {
-            return .failed(Self.describe(error))
+            return .failed(error.localizedDescription)
         }
     }
 
