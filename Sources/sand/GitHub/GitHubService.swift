@@ -292,7 +292,7 @@ struct GitHubService: Sendable {
             return Self.repositoryRunnerGroupID
         }
         var page = 1
-        var seen = 0
+        var listed: [String] = []
         while true {
             let response: RunnerGroupsResponse = try await request(
                 path: "/orgs/\(organization)/actions/runner-groups?per_page=100&page=\(page)",
@@ -309,9 +309,9 @@ struct GitHubService: Sendable {
             if let match {
                 return match.id
             }
-            seen += response.runnerGroups.count
-            if response.runnerGroups.isEmpty || seen >= response.totalCount {
-                throw GitHubRunnerGroupError.notFound(name: name, organization: organization)
+            listed += response.runnerGroups.map(\.name)
+            if response.runnerGroups.isEmpty || listed.count >= response.totalCount {
+                throw GitHubRunnerGroupError.notFound(name: name, organization: organization, listed: listed)
             }
             page += 1
         }
@@ -406,14 +406,25 @@ struct GitHubService: Sendable {
 }
 
 enum GitHubRunnerGroupError: Error, CustomStringConvertible {
-    case notFound(name: String?, organization: String)
+    case notFound(name: String?, organization: String, listed: [String])
+
+    static let listedLimit = 20
 
     var description: String {
         switch self {
-        case let .notFound(name?, organization):
-            return "no runner group named '\(name)' in organization \(organization)"
-        case let .notFound(nil, organization):
-            return "no default runner group in organization \(organization)"
+        case let .notFound(name?, organization, listed):
+            return "no runner group named '\(name)' in organization \(organization); \(Self.listing(listed))"
+        case let .notFound(nil, organization, listed):
+            return "no default runner group in organization \(organization); \(Self.listing(listed))"
         }
+    }
+
+    static func listing(_ names: [String]) -> String {
+        guard !names.isEmpty else {
+            return "GitHub lists no runner groups"
+        }
+        let shown = names.prefix(listedLimit).map(DoctorJobs.printable).joined(separator: ", ")
+        let more = names.count > listedLimit ? " and \(names.count - listedLimit) more" : ""
+        return "GitHub lists: \(shown)\(more)"
     }
 }
