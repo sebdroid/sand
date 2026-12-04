@@ -157,6 +157,40 @@ struct OnDemandSchedulerTests {
         try await f.waitFor("the boot after the hold") { f.demand.recheckCount == 2 }
     }
 
+    // MARK: Taken jobs
+
+    private static let linuxTypes = """
+        runnerTypes:
+          - name: linux
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+              guest: linux
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+            maxRunners: 2
+        """
+
+    // The first on-demand job on a real host: run.sh printed Running job: a second after Listening for Jobs, the
+    // pass that followed still had the poll from before the boot, and the recheck still answered queued.
+    @Test func aPassRightAfterTheRunnerTakesItsJobBootsNoSecondVM() async throws {
+        let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
+        f.demand.setJobs([f.job(2022015062, queuedFor: 29, labels: ["self-hosted", "linux"])])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: "linux-od1")
+        try await f.waitFor("the pass after listening") { f.lines.count("[info] sand.on-demand job 2022015062: served by linux-od1 (listening)") == 1 }
+        let decisions = f.decisionLines(job: 2022015062)
+
+        await withKnownIssue("a runner that has just taken its job is not counted, so the job looks unmet") {
+            f.sessions.session(1).print("Running job: hello")
+            try await f.waitForPhase("linux-od1", "busy")
+            try await f.waitFor("the pass after the take") { f.decisionLines(job: 2022015062) > decisions }
+
+            #expect(await f.phase("linux-od2") == nil)
+            #expect(f.lines.count("VM linux-od2") == 0)
+            #expect(f.demand.recheckCount == 1)
+        }
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {

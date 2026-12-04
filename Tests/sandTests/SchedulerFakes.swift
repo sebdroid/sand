@@ -265,6 +265,11 @@ final class SchedulerFixture: Sendable {
         try await waitFor("polls to finish", sourceLocation: sourceLocation) { [scheduler] in await scheduler.pollsInFlight == 0 }
     }
 
+    /// The info lines the scheduler wrote about a job: a boot for it, or a waiting reason that changed.
+    func decisionLines(job id: Int) -> Int {
+        lines.lines.filter { $0.contains("[info] sand.on-demand") && ($0.contains("for job \(id) ") || $0.contains("job \(id): ")) }.count
+    }
+
     func phase(_ vm: String) async -> String? {
         await scheduler.runnerPhases[vm]?.name
     }
