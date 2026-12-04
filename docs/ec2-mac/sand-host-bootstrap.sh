@@ -11,7 +11,8 @@ phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
              from Secrets Manager), then validate and pull missing images
-  start      load the launchd jobs, and reload one whose files changed since it was loaded
+  start      load the launchd jobs, reload the pf job when its files changed, and restart sand when
+             its files changed, but only with --restart
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
              for sand to poll GitHub without a failed poll
   all        install, configure, start, verify (the default)
@@ -93,6 +94,10 @@ key_source=
 config_source=
 store_read=0
 trap '[[ -z $work ]] || rm -rf "$work"' EXIT
+# zsh skips the EXIT trap when a signal kills it, and the work directory can hold the key.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
 die() { print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
@@ -170,7 +175,7 @@ file_sha() {
 }
 
 user_file_sha() {
-  sudo -u "$1" -H env "PATH=$PATH" zsh -c 'if [[ -f $1 ]]; then shasum -a 256 <"$1" | cut -c1-64; else print -r -- none; fi' _ "$2"
+  sudo -u "$1" -H env "PATH=$PATH" zsh -f -c 'if [[ -f $1 ]]; then shasum -a 256 <"$1" | cut -c1-64; else print -r -- none; fi' _ "$2"
 }
 
 require_root_only_dir() {
@@ -295,6 +300,18 @@ restart_refusal() {
   print -r -- "$runner_label is running and $1; run again with --restart to restart it, which stops its VMs and any job in them"
 }
 
+# A run killed by SIGKILL or a power loss leaves its work directory behind. Each name holds the pid of its run.
+remove_stale_work_dirs() {
+  local dir pid
+  for dir in "$state_dir"/work.*(N/); do
+    pid=${${dir:t}#work.}
+    pid=${pid%%.*}
+    if [[ $pid != <-> ]] || ! kill -0 "$pid" 2>/dev/null; then
+      rm -rf "$dir"
+    fi
+  done
+}
+
 prepare() {
   [[ $EUID -eq 0 ]] || die "run as root"
   [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "needs macOS on Apple silicon"
@@ -308,7 +325,8 @@ prepare() {
     require_root_only_dir "$dir"
   done
   install -d -m 755 -o root -g wheel "$state_dir"
-  work=$(mktemp -d "$state_dir/work.XXXXXX")
+  remove_stale_work_dirs
+  work=$(mktemp -d "$state_dir/work.$$.XXXXXX")
   record_jobs_loaded_elsewhere
 }
 
@@ -338,9 +356,10 @@ install_tart() {
     mkdir "$work/tart"
     tar -xzf "$work/tart.tar.gz" --no-same-owner -C "$work/tart"
     [[ -x $work/tart/tart.app/Contents/MacOS/tart ]] || die "tart.tar.gz does not contain tart.app/Contents/MacOS/tart"
-    rm -rf /Applications/tart.app
+    chown -R root:wheel "$work/tart/tart.app"
+    # Two renames leave a running sand without tart for an instant, where removing the old bundle first would not.
+    [[ ! -e /Applications/tart.app ]] || mv /Applications/tart.app "$work/tart-old.app"
     mv "$work/tart/tart.app" /Applications/tart.app
-    chown -R root:wheel /Applications/tart.app
     print -r -- "$tart_version" >"$marker"
   fi
   install -d -m 755 -o root -g wheel /usr/local/bin
@@ -500,7 +519,7 @@ fill_runner_prefix() {
 # Leaves a file that already has this content and mode alone, and otherwise replaces it in one rename.
 place_file() {
   local result
-  result=$(as_user zsh -c '
+  result=$(as_user zsh -f -c '
     umask 077
     tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" || exit 1
     if [[ -f $1 && ! -L $1 && $(stat -f %Lp "$1") == $2 ]] && cmp -s "$tmp" "$1"; then
@@ -520,6 +539,9 @@ read_store() {
     [[ -z $key_source ]] || die "$run_home/sand.yml does not exist and --key-secret reads only the key; put sand.yml there first, or give --config-secret as well"
     die "$run_home/sand.yml does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
   fi
+  if [[ -n $config_source && -z $key_source ]] && ! as_user test -f "$run_home/.config/sand/github-app.pem"; then
+    die "$run_home/.config/sand/github-app.pem does not exist and --config-secret reads only sand.yml; put the key there first, or give --key-secret as well"
+  fi
   [[ -n $store_kind ]] || return 0
   find_aws_cli
   [[ -z $store_prefix ]] || note "reading ${store_kind}s under $store_prefix"
@@ -538,7 +560,7 @@ phase_configure() {
   local config_dir=$run_home/.config/sand
   local config=$run_home/sand.yml
   read_store
-  as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
+  as_user zsh -f -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
   [[ -z $key_source ]] || place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
   [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
@@ -573,6 +595,14 @@ refuse_unasked_restart() {
   was=$(loaded_state "$runner_label") || return 0
   changes=$(changed_parts "$was" "$(planned_runner_state)")
   [[ -z $changes ]] || die "$(restart_refusal "this run changes its $changes")"
+}
+
+note_pending_restart() {
+  local was changes
+  job_loaded "$runner_label" || return 0
+  was=$(loaded_state "$runner_label") || return 0
+  changes=$(changed_parts "$was" "$(runner_state)")
+  [[ -z $changes ]] || note "$runner_label still runs from the old $changes until --phase start --restart restarts it"
 }
 
 phase_start() {
@@ -687,8 +717,9 @@ failed_poll_since() {
     END { for (server in failed) { print failed[server]; exit 0 } exit 1 }' "$2" 2>/dev/null
 }
 
+# Prints the time of the last "=== sand run start ===" line since $1, which comes after sand-launch.sh's wait.
 run_started_since() {
-  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
 }
 
 wait_for_ssh() {
@@ -705,7 +736,7 @@ wait_for_ssh() {
 # intervals (and a margin) holding the on-demand lock, without logging a failed poll.
 wait_for_polls() {
   local log_file=$1 poll=$2 lock=$run_home/.local/state/sand/on-demand.lock
-  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem
+  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem ran
   limit=$(( verify_timeout > quiet + 60 ? verify_timeout : quiet + 60 ))
   note "no runner is warm, so waiting up to ${limit}s for sand to poll GitHub for ${quiet}s without a failed poll in $log_file"
   while true; do
@@ -715,11 +746,11 @@ wait_for_polls() {
       if failed=$(failed_poll_since "$since" "$log_file"); then
         die "sand cannot read GitHub's queue; it logged: $failed"
       fi
-      if ! run_started_since "$since" "$log_file"; then
+      if ! ran=$(run_started_since "$since" "$log_file"); then
         problem="no '=== sand run start ===' line in $log_file since $runner_label started"
       elif [[ $(as_user cat "$lock" 2>/dev/null) != "$pid" ]]; then
         problem="$lock does not hold the pid of $runner_label, so it serves no on-demand runner"
-      elif (( $(date +%s) - started < quiet )); then
+      elif (( $(date +%s) - $(date -j -u -f '%Y-%m-%dT%H:%M:%S' "$ran" +%s) < quiet )); then
         problem="$runner_label did not keep running for ${quiet}s"
       else
         return 0
@@ -765,8 +796,8 @@ esac
 
 prepare
 case $phase in
-  install) phase_install ;;
-  configure) phase_configure ;;
+  install) phase_install; note_pending_restart ;;
+  configure) phase_configure; note_pending_restart ;;
   start) phase_start ;;
   verify) phase_verify ;;
   all)

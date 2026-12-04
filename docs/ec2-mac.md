@@ -82,7 +82,7 @@ Secrets Manager [adds a hyphen and six random characters](https://docs.aws.amazo
 }
 ```
 
-If your secrets do not share a prefix, for example because Terraform already created the key under its own name, name each one with `--key-secret` and `--config-secret` instead of `--secrets-prefix`. Each takes a secret's name or ARN, as [`get-secret-value`](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/get-secret-value.html) does, and the policy lists those secrets. Either option works alone. With only `--key-secret`, put `~/sand.yml` in place by hand first, and `configure` stops with a message if it is missing. A secret must hold the file itself as plain text, not the JSON key/value pairs that the console stores.
+If your secrets do not share a prefix, for example because Terraform already created the key under its own name, name each one with `--key-secret` and `--config-secret` instead of `--secrets-prefix`. Each takes a secret's name or ARN, as [`get-secret-value`](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/get-secret-value.html) does, and the policy lists those secrets. Either option works alone. With only `--key-secret`, put `~/sand.yml` in place by hand first, with `@RUNNER_PREFIX@` already replaced, because `--runner-prefix` fills in only a config read from a store. With only `--config-secret`, put the key at `~/.config/sand/github-app.pem` first. If the file you were meant to put in place is missing, `configure` stops with a message before it changes anything. A secret must hold the file itself as plain text, not the JSON key/value pairs that the console stores.
 
 With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
 
@@ -96,7 +96,7 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
 | `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
-| `start` | loads the pf job if installed, then the sand job, and reloads a job whose files changed since it was loaded |
+| `start` | loads the pf job if installed, then the sand job; it reloads the pf job when its files changed, but restarts sand for changed files only when you pass `--restart` |
 | `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH; if no runner is warm, it waits instead until sand has polled GitHub for 2.5 poll intervals without logging a failed poll |
 
 ```
@@ -110,7 +110,7 @@ sudo ./sand-host-bootstrap.sh --phase verify
 
 For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
 
-When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. If a run changes something sand was started from (its plist, `sand-launch.sh`, the sand binary, `sand.yml` or the key), `start` restarts sand only when you pass `--restart`, because a restart stops its VMs and any job in them. Without `--restart`, `start` stops with a message before it restarts anything, and `--phase all` stops before it installs anything.
+When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. If a run changes something sand was started from (its plist, `sand-launch.sh`, the sand binary, `sand.yml` or the key), `start` restarts sand only when you pass `--restart`, because a restart stops its VMs and any job in them. Without `--restart`, `start` stops with a message before it restarts anything, and `--phase all` stops before it installs anything. Once you have turned the metadata service off, as under [Hardening](#hardening), leave out the store options, and `configure` keeps the files that are already in place.
 
 ## User data
 
@@ -123,7 +123,7 @@ When you want to check that a host is still set up as it should be, run any phas
 | `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
 | `REGION` | the region of the parameters or secrets |
 | `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use, for example `/sand/prod` for Parameter Store or `sand/prod` for Secrets Manager; leave the other one empty |
-| `KEY_SECRET`, `CONFIG_SECRET` | instead of a prefix, the name or ARN of each secret in Secrets Manager; either one can stay empty |
+| `KEY_SECRET`, `CONFIG_SECRET` | instead of a prefix, the name or ARN of each secret in Secrets Manager; leave one empty only if the AMI already holds that file for `ec2-user` |
 | `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
 | `SOFTNET` | `1` to install Softnet |
 | `BLOCK_IMDS` | `1` (the default) to pass `--block-imds` |
