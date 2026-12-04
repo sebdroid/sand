@@ -150,9 +150,18 @@ struct PickerDecision: Sendable, Equatable {
         let reason: String
     }
 
+    // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, named with the
+    // oldest such job.
+    struct ImageWait: Sendable, Equatable {
+        let image: String
+        let jobID: Int
+    }
+
     let boots: [Boot]
     let stops: [Stop]
     let waiting: [Waiting]
+    // Oldest job first, one entry for each image.
+    let imageWaits: [ImageWait]
 }
 
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
@@ -167,7 +176,7 @@ enum Picker {
         let stops = pass.stops()
         let order = Dictionary(pass.jobs.enumerated().map { ($1.job.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = pass.waiting.sorted { (order[$0.jobID] ?? 0) < (order[$1.jobID] ?? 0) }
-        return PickerDecision(boots: pass.boots, stops: stops, waiting: waiting)
+        return PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: pass.imageWaits)
     }
 }
 
@@ -208,6 +217,7 @@ private struct PickerPass {
     var serverCount: [Int: Int] = [:]
     var freeSlots: Int
     var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
+    var imageWaits: [PickerDecision.ImageWait] = []
 
     init(_ input: PickerInput) {
         self.input = input
@@ -300,7 +310,8 @@ private struct PickerPass {
         }
     }
 
-    // Rule 5: every unmet job not booted gets the first reason that applies.
+    // Rule 5: every unmet job not booted gets the first reason that applies. Unmet jobs keep the order of
+    // `jobs`, so the first job found waiting for an image is that image's oldest.
     mutating func explainWaits() {
         for (job, route) in unmet {
             let found = blockers(job, route)
@@ -308,6 +319,10 @@ private struct PickerPass {
                 waiting.append(.init(jobID: job.job.id, reason: describe(first, job: job, route: route)))
             }
             let limits = found.compactMap { limit($0, of: route) }
+            let waitsForImage = found.contains { if case .image = $0 { true } else { false } }
+            if waitsForImage, limits.count == found.count - 1, !imageWaits.contains(where: { $0.image == route.image }) {
+                imageWaits.append(.init(image: route.image, jobID: job.job.id))
+            }
             if !limits.isEmpty, limits.count == found.count {
                 waitingOnLimits.append((job, route, Set(limits)))
             }
