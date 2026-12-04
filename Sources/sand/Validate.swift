@@ -5,6 +5,8 @@ import Foundation
 struct Validate: ParsableCommand {
     @Option(name: .shortAndLong)
     var config: String = Config.defaultPath
+    @Option(name: .long, help: "Check this Mac as serving only this runner type or runners entry. Repeat it to name more.")
+    var only: [String] = []
     @OptionGroup
     var logLevel: LogLevelOptions
 
@@ -19,16 +21,28 @@ struct Validate: ParsableCommand {
         } catch {
             throw ValidationError("Failed to load config at \(expandedPath): \(Config.describeLoadError(error))")
         }
-        let issues = ConfigValidator().validate(config)
+        let detector = GuestOSDetector()
+        let validator = ConfigValidator(detector: detector)
+        let issues = validator.validate(config)
+            + validator.validateOnly(only, config: config)
+            + validator.validateMacOSGuests(config, detector: detector, only: only)
+        let failed = issues.contains { $0.severity == .error }
         if issues.isEmpty {
             print("Config is valid.")
-            return
+        } else {
+            print("sand validate found issues:")
+            for issue in issues {
+                print("- [\(issue.severity.rawValue)] \(issue.message)")
+            }
         }
-        print("sand validate found issues:")
-        for issue in issues {
-            print("- [\(issue.severity.rawValue)] \(issue.message)")
+        if !failed, RouteTable.shown(for: config) {
+            let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only)
+            if !table.isEmpty {
+                print("")
+                table.forEach { print($0) }
+            }
         }
-        if issues.contains(where: { $0.severity == .error }) {
+        if failed {
             throw ExitCode(1)
         }
     }

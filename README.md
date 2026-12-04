@@ -111,6 +111,8 @@ vm:
 
 For `local` sources sand skips the registry pull and clones the named VM directly (`tart clone <name> <ephemeral>`), so the VM must already exist in `~/.tart/vms`.
 
+`vm.guest` (`macos` or `linux`) sets the guest's operating system. Without it sand reads it from the `config.json` Tart keeps for a pulled image or a local VM. `sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests, since a Mac runs at most two macOS VMs at a time. A `runners` entry whose guest sand cannot tell is not counted, but a runner type whose guest it cannot tell counts as macOS.
+
 ### GitHub Actions setup
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
@@ -119,6 +121,8 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
+
+Each runner gets its own single-use just-in-time config from GitHub, so the VM never sees a registration token. Sand sets its labels to `self-hosted`, the OS, the architecture, `sand`, then `extraLabels`. Set `registration: token` to register with `config.sh` and a registration token instead.
 
 #### GitHub Enterprise
 
@@ -175,6 +179,7 @@ runners:
         repository: my-repo
         privateKeyPath: ~/my-app.private-key.pem
         runnerName: runner-1
+        registration: jit   # or token
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30
@@ -189,6 +194,58 @@ Common pitfalls:
 - `vm.cache.host` must be a directory (missing paths are created; file paths are rejected).
 - `vm.cache` is ignored unless the provisioner type is `github`.
 - `scp` must be available on the host.
+
+### Runner types
+
+When one Mac serves several images for more than one GitHub server, a `runners` entry for every pair repeats the same image and App settings again and again. You can instead define each kind of VM once under `runnerTypes` and each server once under `github`, and sand works out the runners from there:
+
+```
+defaults:
+  vm:
+    hardware: { ramGb: 8, cpuCores: 4 }
+    cache: { host: ~/.cache/sand/actions-runner }
+  healthCheck:
+    command: pgrep -fl /Users/admin/actions-runner/run.sh
+
+runnerTypes:
+  - name: macos-27
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+  - name: macos-26
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest } }
+  - name: macos-15
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-sequoia-xcode:latest } }
+  - name: ubuntu
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    maxRunners: 4
+
+github:
+  - appId: 111111
+    privateKeyPath: ~/.config/sand/dotcom.pem
+    organizations: [my-org]
+    repositories: [someone/tool]
+    offers: [macos-27, macos-26, ubuntu]
+  - name: work
+    serverUrl: https://example.ghe.com
+    appId: 42
+    privateKeyPath: ~/.config/sand/work.pem
+    organizations: [ios, platform]
+    runnerGroup: macos
+    pollInterval: 15s
+    overrides:
+      - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      - { runnerType: macos-15, organizations: [ios], warm: 1 }
+
+runners:
+  - name: lint
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
+    provisioner: { type: script, config: { run: ./lint.sh } }
+```
+
+Each type takes whatever it leaves out from `defaults`. A server offers every type unless `offers` lists some, so the github.com entry here offers three types, and `work` offers all four. An `overrides` line changes one type on one server and never takes a type away: on `work`, macos-27 registers in its own runner group with an extra label and runs one VM at most, and macos-15 keeps one VM warm for `ios`. The App has to be installed on every organization under `organizations`. Sand will watch the repositories of those organizations for queued jobs and register each VM in the organization of the job it was booted for, so one type serves all of them. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
+
+Every runner of a type carries the labels `self-hosted`, the OS, `ARM64`, `sand` and the type name, followed by any `extraLabels`. `sand validate` prints each type on each server with its targets, labels, warm VMs and caps. To limit a Mac to some types and `runners` entries, pass `--only <name>` once for each. A `runners` entry can also move to on demand with `warm: 0`, or keep one VM warm and allow more with `maxRunners`.
+
+Sand does not boot VMs on demand yet, so `sand run` refuses a file that uses runner types or asks for on-demand VMs, and `--only` lets it start the other entries in the meantime. [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key and says what each one does. Because `defaults`, `runnerTypes`, `github` and `pollInterval` are now sections of their own, a YAML anchor kept under one of those names has to move under a key that starts with `x-`.
 
 ### Caching
 

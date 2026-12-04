@@ -1,0 +1,226 @@
+import Foundation
+import Yams
+
+// Decoding ignores keys it does not know, so a mistyped key would silently fall back to its default.
+// This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types,
+// and warnings at the top level and in runners entries, so files that load today keep loading.
+indirect enum ConfigKeys: Sendable {
+    case map([String: ConfigKeys])
+    case list(ConfigKeys)
+    case value
+
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "pollInterval"]
+
+    static let runnerEntry = ["name", "vm", "provisioner", "preRun", "postRun", "stopAfter", "healthCheck", "warm", "maxRunners", "idleTimeout"]
+
+    static let vm = ConfigKeys.map([
+        "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
+        "guest": .value,
+        "hardware": .map([
+            "ramGb": .value,
+            "cpuCores": .value,
+            "display": .map(["width": .value, "height": .value, "unit": .value, "refit": .value]),
+            "audio": .value,
+        ]),
+        "mounts": .list(.map(["host": .value, "name": .value, "mode": .value])),
+        "cache": .map(["host": .value, "name": .value]),
+        "run": .map([
+            "noGraphics": .value,
+            "noClipboard": .value,
+            "nested": .value,
+            "rootDiskOpts": .value,
+            "softnet": .value,
+            "softnetAllow": .value,
+            "softnetBlock": .value,
+        ]),
+        "diskSizeGb": .value,
+        "ssh": .map(["user": .value, "password": .value, "port": .value, "connectMaxRetries": .value]),
+    ])
+
+    static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
+
+    static let defaults = ConfigKeys.map([
+        "vm": vm,
+        "preRun": .value,
+        "postRun": .value,
+        "healthCheck": healthCheck,
+        "extraLabels": .value,
+        "idleTimeout": .value,
+    ])
+
+    static let runnerType = ConfigKeys.map([
+        "name": .value,
+        "vm": vm,
+        "preRun": .value,
+        "postRun": .value,
+        "healthCheck": healthCheck,
+        "extraLabels": .value,
+        "maxRunners": .value,
+        "idleTimeout": .value,
+    ])
+
+    // overrides lines are checked on their own, so their messages can name the line and its type.
+    static let githubServer = ConfigKeys.map([
+        "name": .value,
+        "serverUrl": .value,
+        "appId": .value,
+        "privateKeyPath": .value,
+        "organizations": .value,
+        "repositories": .value,
+        "runnerGroup": .value,
+        "extraLabels": .value,
+        "maxRunners": .value,
+        "pollInterval": .value,
+        "registration": .value,
+        "offers": .value,
+        "overrides": .value,
+    ])
+
+    static let override = ConfigKeys.map([
+        "runnerType": .value,
+        "organizations": .value,
+        "repositories": .value,
+        "runnerGroup": .value,
+        "extraLabels": .value,
+        "warm": .value,
+        "maxRunners": .value,
+        "idleTimeout": .value,
+    ])
+
+    static func issues(yaml: String) -> [ConfigValidationIssue] {
+        guard let root = try? Yams.compose(yaml: yaml, Resolver.basic.appending(.merge)), let top = pairs(root) else {
+            return []
+        }
+        var issues: [ConfigValidationIssue] = []
+        for (key, value) in top {
+            if key.hasPrefix("x-") {
+                continue
+            }
+            guard topLevel.contains(key) else {
+                issues.append(unknown(key, known: topLevel, label: nil, severity: .warning))
+                continue
+            }
+            switch key {
+            case "runners":
+                let entry = ConfigKeys.map(Dictionary(uniqueKeysWithValues: runnerEntry.map { ($0, .value) }))
+                for (index, node) in items(value).enumerated() {
+                    let label = scalar(node, "name").map { "runner \($0)" } ?? "runners[\(index)]"
+                    issues += check(node, entry, label: label, severity: .warning)
+                }
+            case "defaults":
+                issues += check(value, defaults, label: "defaults", severity: .error)
+            case "runnerTypes":
+                for (index, node) in items(value).enumerated() {
+                    let label = scalar(node, "name").map { "runnerType \($0)" } ?? "runnerTypes[\(index)]"
+                    issues += check(node, runnerType, label: label, severity: .error)
+                }
+            case "github":
+                for (index, node) in items(value).enumerated() {
+                    let name = scalar(node, "name") ?? Config.githubHostName(serverUrl: scalar(node, "serverUrl"))
+                    let label = name.map { "github \($0)" } ?? "github[\(index)]"
+                    issues += check(node, githubServer, label: label, severity: .error)
+                    let lines = pairs(node)?.first { $0.key == "overrides" }.map { items($0.value) } ?? []
+                    for (lineIndex, line) in lines.enumerated() {
+                        let type = scalar(line, "runnerType").map { " (\($0))" } ?? ""
+                        issues += check(line, override, label: "\(label): overrides[\(lineIndex)]\(type)", severity: .error)
+                    }
+                }
+            default:
+                break
+            }
+        }
+        return issues
+    }
+
+    private static func check(_ node: Node, _ schema: ConfigKeys, label: String, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
+        switch schema {
+        case .value:
+            return []
+        case let .list(element):
+            return items(node).enumerated().flatMap { index, item in
+                check(item, element, label: label, severity: severity, path: "\(path)[\(index)]")
+            }
+        case let .map(known):
+            guard let entries = pairs(node) else {
+                return []
+            }
+            let prefix = path.isEmpty ? "" : "\(path)."
+            return entries.flatMap { key, value -> [ConfigValidationIssue] in
+                guard let child = known[key] else {
+                    return [unknown(key, known: Array(known.keys), label: label, severity: severity, prefix: prefix)]
+                }
+                return check(value, child, label: label, severity: severity, path: prefix + key)
+            }
+        }
+    }
+
+    private static func unknown(_ key: String, known: [String], label: String?, severity: ConfigValidationIssue.Severity, prefix: String = "") -> ConfigValidationIssue {
+        var message = "unknown key '\(prefix)\(key)'"
+        if let suggestion = closest(to: key, in: known) {
+            message += "; did you mean '\(prefix)\(suggestion)'?"
+        } else {
+            message += "."
+        }
+        return .init(severity: severity, message: label.map { "\($0): \(message)" } ?? message)
+    }
+
+    static func closest(to key: String, in known: [String]) -> String? {
+        let lowered = key.lowercased()
+        let ranked = known.map { ($0, distance(lowered, $0.lowercased())) }.sorted { ($0.1, $0.0) < ($1.1, $1.0) }
+        guard let (best, cost) = ranked.first, cost == 0 || (cost <= 2 && cost * 2 < best.count) else {
+            return nil
+        }
+        return best
+    }
+
+    // Edit distance where swapping two neighbouring letters is one edit, the most common typo.
+    private static func distance(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs)
+        let b = Array(rhs)
+        var table = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)
+        for i in 0...a.count {
+            table[i][0] = i
+        }
+        for j in 0...b.count {
+            table[0][j] = j
+        }
+        for i in stride(from: 1, through: a.count, by: 1) {
+            for j in stride(from: 1, through: b.count, by: 1) {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                table[i][j] = min(table[i - 1][j] + 1, table[i][j - 1] + 1, table[i - 1][j - 1] + cost)
+                if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
+                    table[i][j] = min(table[i][j], table[i - 2][j - 2] + 1)
+                }
+            }
+        }
+        return table[a.count][b.count]
+    }
+
+    // Keys pulled in with `<<: *anchor` count as written in the mapping itself, unless the mapping or an
+    // earlier merged map sets the same key. That is the one Yams decodes, so only it is checked.
+    private static func pairs(_ node: Node) -> [(key: String, value: Node)]? {
+        guard let mapping = node.mapping else {
+            return nil
+        }
+        var merged: [(key: String, value: Node)] = []
+        var written: [(key: String, value: Node)] = []
+        for (key, value) in mapping {
+            if key.tag.rawValue == Tag.Name.merge.rawValue {
+                let sources = value.sequence.map { Array($0.reversed()) } ?? [value]
+                merged += sources.flatMap { pairs($0) ?? [] }
+            } else {
+                written.append((key.string ?? "", value))
+            }
+        }
+        var seen = Set<String>()
+        return Array((merged + written).reversed().filter { seen.insert($0.key).inserted }.reversed())
+    }
+
+    private static func items(_ node: Node) -> [Node] {
+        node.sequence.map(Array.init) ?? []
+    }
+
+    private static func scalar(_ node: Node, _ key: String) -> String? {
+        pairs(node)?.first { $0.key == key }?.value.string
+    }
+}

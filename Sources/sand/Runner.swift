@@ -281,7 +281,10 @@ struct Runner: Sendable {
                     throw RunnerError.missingGitHub
                 }
                 logger.info("run github provisioner")
-                let token = try await github.runnerRegistrationToken()
+                var registrationToken: String?
+                if githubConfig.resolvedRegistration == .token {
+                    registrationToken = try await github.runnerRegistrationToken()
+                }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
                 await shutdownCoordinator.setDeregistration { [github, logger] in
@@ -293,14 +296,26 @@ struct Runner: Sendable {
                         logger.warning("failed to deregister runner \(runnerName): \(String(describing: error))")
                     }
                 }
-                try await installRunnerTarball(ssh: ssh)
-                let commands = provisioner.script(
-                    config: githubConfig,
-                    host: github.host,
-                    runnerName: runnerName,
-                    runnerToken: token
-                )
-                let outcome = await runProvisionerCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [token])
+                let platform = try await installRunnerTarball(ssh: ssh)
+                let commands: [String]
+                let secret: String
+                if let registrationToken {
+                    commands = provisioner.script(
+                        config: githubConfig,
+                        host: github.host,
+                        runnerName: runnerName,
+                        runnerToken: registrationToken
+                    )
+                    secret = registrationToken
+                } else {
+                    secret = try await github.jitRunnerConfig(
+                        name: runnerName,
+                        labels: GitHubProvisioner.labels(platform: platform, extraLabels: githubConfig.extraLabels),
+                        runnerGroup: githubConfig.runnerGroup
+                    )
+                    commands = provisioner.jitScript(encodedJITConfig: secret)
+                }
+                let outcome = await runProvisionerCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret])
                 switch outcome {
                 case .completed:
                     logger.warning("github provisioner completed; runner exited, restarting VM")
@@ -389,7 +404,7 @@ struct Runner: Sendable {
         )
     }
 
-    private func installRunnerTarball(ssh: SSHClient) async throws {
+    private func installRunnerTarball(ssh: SSHClient) async throws -> String {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
         let directory = config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
         try ensureDirectoryExists(directory)
@@ -411,6 +426,7 @@ struct Runner: Sendable {
             tarball = cached.path
         }
         _ = try await ssh.copy(localPath: tarball, remotePath: GitHubProvisioner.tarballRemotePath)
+        return platform
     }
 
     private func resolveRunnerPlatform(ssh: SSHClient) async throws -> String {
