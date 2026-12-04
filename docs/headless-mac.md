@@ -112,7 +112,15 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle.
+
+To apply a new sand version or a rotated key without losing a job, send sand SIGHUP instead:
+
+```
+sudo launchctl kill SIGHUP system/dev.sand.runner
+```
+
+sand then takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. Only a sand whose `sand run --help` lists `--watch-config` handles SIGHUP; an older one stops at once, and its running jobs are lost. A changed plist, wrapper or `~/.config/sand/env` still needs the restart above, because a reload keeps the arguments and environment the wrapper gave sand. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
 
 While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78, and `sand destroy` leaves the recorded runners alone and exits 1.
 
