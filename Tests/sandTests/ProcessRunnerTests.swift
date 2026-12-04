@@ -1,8 +1,10 @@
-import XCTest
+import Foundation
+import Testing
 @testable import sand
 
-final class ProcessRunnerTests: XCTestCase {
-    func testFailedErrorDescriptionOmitsArguments() {
+@Suite(.serialized)
+struct ProcessRunnerTests {
+    @Test func failedErrorDescriptionOmitsArguments() {
         let error = ProcessRunnerError.failed(
             exitCode: 255,
             stdout: "",
@@ -10,23 +12,23 @@ final class ProcessRunnerTests: XCTestCase {
             command: ["sshpass", "-p", "hunter2", "ssh", "admin@10.0.0.1", "config.sh --token SECRET"]
         )
         let description = String(describing: error)
-        XCTAssertEqual(description, "sshpass exited with code 255: ssh: connect to host 10.0.0.1 port 22: Connection refused")
-        XCTAssertFalse(description.contains("hunter2"))
-        XCTAssertFalse(description.contains("SECRET"))
+        #expect(description == "sshpass exited with code 255: ssh: connect to host 10.0.0.1 port 22: Connection refused")
+        #expect(!description.contains("hunter2"))
+        #expect(!description.contains("SECRET"))
     }
 
-    func testFailedErrorDescriptionWithoutStderr() {
+    @Test func failedErrorDescriptionWithoutStderr() {
         let error = ProcessRunnerError.failed(exitCode: 1, stdout: "out", stderr: " \n", command: ["tart", "clone", "a", "b"])
-        XCTAssertEqual(String(describing: error), "tart exited with code 1")
+        #expect(String(describing: error) == "tart exited with code 1")
     }
 
-    func testRedactReplacesSecrets() {
+    @Test func redactReplacesSecrets() {
         let command = "~/actions-runner/config.sh --url https://github.com/org --token ABC123 --ephemeral"
         let redacted = Runner.redact(command, secrets: ["ABC123", ""])
-        XCTAssertEqual(redacted, "~/actions-runner/config.sh --url https://github.com/org --token [REDACTED] --ephemeral")
+        #expect(redacted == "~/actions-runner/config.sh --url https://github.com/org --token [REDACTED] --ephemeral")
     }
 
-    func testWaitCollectsOutputLargerThanPipeBuffer() async throws {
+    @Test func waitCollectsOutputLargerThanPipeBuffer() async throws {
         let result = try await withTimeout(seconds: 10) {
             try await SystemProcessRunner().run(
                 executable: "sh",
@@ -34,11 +36,11 @@ final class ProcessRunnerTests: XCTestCase {
                 wait: true
             )
         }
-        XCTAssertEqual(result?.stdout.count, 200_000)
-        XCTAssertEqual(result?.stderr.count, 100_000)
+        #expect(result?.stdout.count == 200_000)
+        #expect(result?.stderr.count == 100_000)
     }
 
-    func testDetachedProcessIsNotBlockedByUnreadOutput() async throws {
+    @Test func detachedProcessIsNotBlockedByUnreadOutput() async throws {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
         defer { try? FileManager.default.removeItem(atPath: marker) }
         _ = try await SystemProcessRunner().run(
@@ -50,10 +52,10 @@ final class ProcessRunnerTests: XCTestCase {
         while !FileManager.default.fileExists(atPath: marker), Date() < deadline {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        #expect(FileManager.default.fileExists(atPath: marker))
     }
 
-    func testCancelledWaitCanLeaveProcessRunning() async throws {
+    @Test func cancelledWaitCanLeaveProcessRunning() async throws {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
         defer { try? FileManager.default.removeItem(atPath: marker) }
         let handle = try SystemProcessRunner().start(executable: "sh", arguments: ["-c", "sleep 0.5; touch '\(marker)'"])
@@ -62,8 +64,8 @@ final class ProcessRunnerTests: XCTestCase {
         waiter.cancel()
         _ = try? await waiter.value
         let result = try await withTimeout(seconds: 10) { try await handle.waitAsync() }
-        XCTAssertEqual(result.exitCode, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        #expect(result.exitCode == 0)
+        #expect(FileManager.default.fileExists(atPath: marker))
     }
 
     private func withTimeout<T: Sendable>(

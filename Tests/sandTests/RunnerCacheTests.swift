@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
 private final class FakeDownloader: @unchecked Sendable {
@@ -29,7 +29,7 @@ private final class FakeDownloader: @unchecked Sendable {
     }
 }
 
-final class RunnerCacheTests: XCTestCase {
+struct RunnerCacheTests {
     private let payload = Data("runner tarball".utf8)
     private var digest: String {
         SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
@@ -38,7 +38,6 @@ final class RunnerCacheTests: XCTestCase {
     private func makeDirectory() throws -> String {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url.path
     }
 
@@ -46,19 +45,17 @@ final class RunnerCacheTests: XCTestCase {
         try Data(contents.utf8).write(to: URL(fileURLWithPath: (directory as NSString).appendingPathComponent(name)))
     }
 
-    func testPlatformMapping() {
-        XCTAssertEqual(RunnerAsset.platform(os: "Darwin", arch: "arm64"), "osx-arm64")
-        XCTAssertEqual(RunnerAsset.platform(os: "Linux", arch: "aarch64"), "linux-arm64")
-        XCTAssertEqual(RunnerAsset.platform(os: "Linux", arch: "x86_64"), "linux-x64")
-        XCTAssertNil(RunnerAsset.platform(os: "FreeBSD", arch: "amd64"))
-        XCTAssertEqual(
-            RunnerAsset(platform: "osx-arm64", version: "2.331.0").url.absoluteString,
-            "https://github.com/actions/runner/releases/download/v2.331.0/actions-runner-osx-arm64-2.331.0.tar.gz"
-        )
+    @Test func platformMapping() {
+        #expect(RunnerAsset.platform(os: "Darwin", arch: "arm64") == "osx-arm64")
+        #expect(RunnerAsset.platform(os: "Linux", arch: "aarch64") == "linux-arm64")
+        #expect(RunnerAsset.platform(os: "Linux", arch: "x86_64") == "linux-x64")
+        #expect(RunnerAsset.platform(os: "FreeBSD", arch: "amd64") == nil)
+        #expect(RunnerAsset(platform: "osx-arm64", version: "2.331.0").url.absoluteString == "https://github.com/actions/runner/releases/download/v2.331.0/actions-runner-osx-arm64-2.331.0.tar.gz")
     }
 
-    func testDownloadsVerifiesAndReusesTarball() async throws {
+    @Test func downloadsVerifiesAndReusesTarball() async throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         let downloader = FakeDownloader(payload: payload)
         let cache = RunnerCache(download: downloader.download)
         let asset = RunnerAsset(platform: "osx-arm64", version: "2.331.0")
@@ -66,28 +63,30 @@ final class RunnerCacheTests: XCTestCase {
         let first = try await cache.verifiedTarball(directory: directory, asset: asset, digest: digest)
         let second = try await cache.verifiedTarball(directory: directory, asset: asset, digest: digest)
 
-        XCTAssertEqual(first, (directory as NSString).appendingPathComponent(asset.name))
-        XCTAssertEqual(second, first)
-        XCTAssertEqual(downloader.requested, [asset.url])
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: first)), payload)
-        XCTAssertEqual(try String(contentsOfFile: first + ".sha256", encoding: .utf8), digest)
+        #expect(first == (directory as NSString).appendingPathComponent(asset.name))
+        #expect(second == first)
+        #expect(downloader.requested == [asset.url])
+        #expect(try Data(contentsOf: URL(fileURLWithPath: first)) == payload)
+        #expect(try String(contentsOfFile: first + ".sha256", encoding: .utf8) == digest)
     }
 
-    func testDigestMismatchLeavesNothingInCache() async throws {
+    @Test func digestMismatchLeavesNothingInCache() async throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         let cache = RunnerCache(download: FakeDownloader(payload: Data("tampered".utf8)).download)
         let asset = RunnerAsset(platform: "osx-arm64", version: "2.331.0")
 
         do {
             _ = try await cache.verifiedTarball(directory: directory, asset: asset, digest: digest)
-            XCTFail("expected digest mismatch")
+            Issue.record("expected digest mismatch")
         } catch RunnerCacheError.digestMismatch {
         }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory) == [])
     }
 
-    func testTamperedCachedTarballIsReplaced() async throws {
+    @Test func tamperedCachedTarballIsReplaced() async throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         let asset = RunnerAsset(platform: "osx-arm64", version: "2.331.0")
         try write("tampered", to: directory, asset.name)
         try write(digest, to: directory, asset.name + ".sha256")
@@ -95,12 +94,13 @@ final class RunnerCacheTests: XCTestCase {
 
         let path = try await RunnerCache(download: downloader.download).verifiedTarball(directory: directory, asset: asset, digest: digest)
 
-        XCTAssertEqual(downloader.requested.count, 1)
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), payload)
+        #expect(downloader.requested.count == 1)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == payload)
     }
 
-    func testConcurrentRequestsShareOneDownload() async throws {
+    @Test func concurrentRequestsShareOneDownload() async throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         let downloader = FakeDownloader(payload: payload, delayNanoseconds: 100_000_000)
         let cache = RunnerCache(download: downloader.download)
         let asset = RunnerAsset(platform: "osx-arm64", version: "2.331.0")
@@ -113,12 +113,13 @@ final class RunnerCacheTests: XCTestCase {
             return try await group.reduce(into: [String]()) { $0.append($1) }
         }
 
-        XCTAssertEqual(Set(paths).count, 1)
-        XCTAssertEqual(downloader.requested.count, 1)
+        #expect(Set(paths).count == 1)
+        #expect(downloader.requested.count == 1)
     }
 
-    func testNewestVerifiedTarballSkipsUnverifiedEntries() throws {
+    @Test func newestVerifiedTarballSkipsUnverifiedEntries() throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         try write("runner tarball", to: directory, "actions-runner-osx-arm64-2.330.0.tar.gz")
         try write(digest, to: directory, "actions-runner-osx-arm64-2.330.0.tar.gz.sha256")
         try write("guest written", to: directory, "actions-runner-osx-arm64-2.331.0.tar.gz")
@@ -127,15 +128,16 @@ final class RunnerCacheTests: XCTestCase {
         try write("other platform", to: directory, "actions-runner-linux-x64-2.340.0.tar.gz")
 
         let newest = RunnerCache.newestVerifiedTarball(directory: directory, platform: "osx-arm64")
-        XCTAssertEqual(newest?.version, "2.332.0")
+        #expect(newest?.version == "2.332.0")
 
         try write("tampered", to: directory, "actions-runner-osx-arm64-2.332.0.tar.gz")
-        XCTAssertEqual(RunnerCache.newestVerifiedTarball(directory: directory, platform: "osx-arm64")?.version, "2.330.0")
-        XCTAssertNil(RunnerCache.newestVerifiedTarball(directory: directory, platform: "osx-x64"))
+        #expect(RunnerCache.newestVerifiedTarball(directory: directory, platform: "osx-arm64")?.version == "2.330.0")
+        #expect(RunnerCache.newestVerifiedTarball(directory: directory, platform: "osx-x64") == nil)
     }
 
-    func testPrunesOlderVersionsOfSamePlatform() async throws {
+    @Test func prunesOlderVersionsOfSamePlatform() async throws {
         let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
         for version in ["2.327.0", "2.328.0", "2.329.0", "2.330.0"] {
             try write("old", to: directory, "actions-runner-osx-arm64-\(version).tar.gz")
             try write("old", to: directory, "actions-runner-osx-arm64-\(version).tar.gz.sha256")
@@ -146,7 +148,7 @@ final class RunnerCacheTests: XCTestCase {
         _ = try await cache.verifiedTarball(directory: directory, asset: RunnerAsset(platform: "osx-arm64", version: "2.331.0"), digest: digest)
 
         let remaining = Set(try FileManager.default.contentsOfDirectory(atPath: directory))
-        XCTAssertEqual(remaining, [
+        #expect(remaining == [
             "actions-runner-osx-arm64-2.331.0.tar.gz", "actions-runner-osx-arm64-2.331.0.tar.gz.sha256",
             "actions-runner-osx-arm64-2.330.0.tar.gz", "actions-runner-osx-arm64-2.330.0.tar.gz.sha256",
             "actions-runner-osx-arm64-2.329.0.tar.gz", "actions-runner-osx-arm64-2.329.0.tar.gz.sha256",

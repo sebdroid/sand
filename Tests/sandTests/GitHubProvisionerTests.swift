@@ -1,8 +1,8 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
-final class GitHubProvisionerTests: XCTestCase {
+struct GitHubProvisionerTests {
     private func config(
         repository: String? = nil,
         extraLabels: [String]? = nil,
@@ -19,9 +19,9 @@ final class GitHubProvisionerTests: XCTestCase {
         )
     }
 
-    func testScriptExtractsCopiedTarballAndRegisters() {
+    @Test func scriptExtractsCopiedTarballAndRegisters() {
         let script = GitHubProvisioner().script(config: config(repository: "repo"), runnerName: "runner-1-0a1b2", runnerToken: "token")
-        XCTAssertEqual(script, [
+        #expect(script == [
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
             "echo \"Runner extracted\"",
@@ -31,29 +31,29 @@ final class GitHubProvisionerTests: XCTestCase {
         ])
     }
 
-    func testScriptNeverDownloadsInGuest() {
+    @Test func scriptNeverDownloadsInGuest() {
         let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
-        XCTAssertFalse(joined.contains("curl"))
-        XCTAssertTrue(joined.contains("--url https://github.com/org --name"))
+        #expect(!joined.contains("curl"))
+        #expect(joined.contains("--url https://github.com/org --name"))
     }
 
-    func testScriptWithExtraLabels() {
+    @Test func scriptWithExtraLabels() {
         let joined = GitHubProvisioner().script(config: config(extraLabels: ["fast", "arm64"]), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
-        XCTAssertTrue(joined.contains("--labels sand,fast,arm64"))
+        #expect(joined.contains("--labels sand,fast,arm64"))
     }
 
-    func testScriptRegistersIntoQuotedRunnerGroup() {
+    @Test func scriptRegistersIntoQuotedRunnerGroup() {
         let joined = GitHubProvisioner().script(config: config(runnerGroup: "Mac Fleet's"), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
-        XCTAssertTrue(joined.contains("--labels sand --runnergroup 'Mac Fleet'\\''s'"))
+        #expect(joined.contains("--labels sand --runnergroup 'Mac Fleet'\\''s'"))
     }
 
-    func testScriptOmitsRunnerGroupByDefault() {
+    @Test func scriptOmitsRunnerGroupByDefault() {
         let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
-        XCTAssertFalse(joined.contains("--runnergroup"))
+        #expect(!joined.contains("--runnergroup"))
     }
 
-    func testUniqueRunnerNameAppendsHexSuffix() {
+    @Test func uniqueRunnerNameAppendsHexSuffix() {
         let name = GitHubProvisioner.uniqueRunnerName(base: "runner-1")
-        XCTAssertNotNil(name.wholeMatch(of: /runner-1-[0-9a-f]{5}/))
+        #expect(name.wholeMatch(of: /runner-1-[0-9a-f]{5}/) != nil)
     }
 }

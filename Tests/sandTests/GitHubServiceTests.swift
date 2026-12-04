@@ -1,5 +1,5 @@
 import Foundation
-import XCTest
+import Testing
 @testable import sand
 
 final class MockAuth: GitHubAuthenticating, @unchecked Sendable {
@@ -24,23 +24,23 @@ final class MockSession: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
-final class GitHubServiceTests: XCTestCase {
-    func testRepoLevelPaths() async throws {
+struct GitHubServiceTests {
+    @Test func repoLevelPaths() async throws {
         let session = MockSession()
         session.responses["/repos/org/repo/installation"] = (Data("{\"id\":1}".utf8), 200)
         session.responses["/app/installations/1/access_tokens"] = (Data("{\"token\":\"access\"}".utf8), 200)
         session.responses["/repos/org/repo/actions/runners/registration-token"] = (Data("{\"token\":\"runner\"}".utf8), 200)
         let service = GitHubService(auth: MockAuth(), session: session, organization: "org", repository: "repo")
         let token = try await service.runnerRegistrationToken()
-        XCTAssertEqual(token, "runner")
-        XCTAssertEqual(session.requests.map { $0.url?.path ?? "" }, [
+        #expect(token == "runner")
+        #expect(session.requests.map { $0.url?.path ?? "" } == [
             "/repos/org/repo/installation",
             "/app/installations/1/access_tokens",
             "/repos/org/repo/actions/runners/registration-token"
         ])
     }
 
-    func testDeleteRunnerLooksUpByNameThenDeletes() async throws {
+    @Test func deleteRunnerLooksUpByNameThenDeletes() async throws {
         let session = MockSession()
         session.responses["/orgs/org/installation"] = (Data("{\"id\":1}".utf8), 200)
         session.responses["/app/installations/1/access_tokens"] = (Data("{\"token\":\"access\"}".utf8), 200)
@@ -48,20 +48,20 @@ final class GitHubServiceTests: XCTestCase {
         session.responses["/orgs/org/actions/runners/7"] = (Data(), 204)
         let service = GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil)
         let deleted = try await service.deleteRunner(named: "runner 1+x")
-        XCTAssertTrue(deleted)
-        XCTAssertEqual(session.requests[2].url?.query, "name=runner%201%2Bx")
-        XCTAssertEqual(session.requests[3].httpMethod, "DELETE")
-        XCTAssertEqual(session.requests[3].url?.path, "/orgs/org/actions/runners/7")
+        #expect(deleted)
+        #expect(session.requests[2].url?.query == "name=runner%201%2Bx")
+        #expect(session.requests[3].httpMethod == "DELETE")
+        #expect(session.requests[3].url?.path == "/orgs/org/actions/runners/7")
     }
 
-    func testDeleteRunnerSkipsMissingRunner() async throws {
+    @Test func deleteRunnerSkipsMissingRunner() async throws {
         let session = MockSession()
         session.responses["/repos/org/repo/installation"] = (Data("{\"id\":1}".utf8), 200)
         session.responses["/app/installations/1/access_tokens"] = (Data("{\"token\":\"access\"}".utf8), 200)
         session.responses["/repos/org/repo/actions/runners"] = (Data("{\"total_count\":0,\"runners\":[]}".utf8), 200)
         let service = GitHubService(auth: MockAuth(), session: session, organization: "org", repository: "repo")
         let deleted = try await service.deleteRunner(named: "runner-1-abcde")
-        XCTAssertFalse(deleted)
-        XCTAssertEqual(session.requests.count, 3)
+        #expect(!deleted)
+        #expect(session.requests.count == 3)
     }
 }

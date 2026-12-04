@@ -1,4 +1,5 @@
-import XCTest
+import Foundation
+import Testing
 @testable import sand
 
 private final class FailingCloneRunner: ProcessRunning, @unchecked Sendable {
@@ -28,8 +29,8 @@ private final class FailingCloneRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-final class RunnerRetryTests: XCTestCase {
-    func testEndlessSlotRetriesThenStopsOnCancel() async throws {
+struct RunnerRetryTests {
+    @Test func endlessSlotRetriesThenStopsOnCancel() async throws {
         let fake = FailingCloneRunner()
         let logger = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: fake, logger: logger)
@@ -47,17 +48,17 @@ final class RunnerRetryTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         let clones = fake.clones
-        XCTAssertGreaterThanOrEqual(clones, 2)
-        XCTAssertGreaterThanOrEqual(fake.deletes, clones, "every clone is preceded by a leftover-VM delete")
+        #expect(clones >= 2)
+        #expect(fake.deletes >= clones, "every clone is preceded by a leftover-VM delete")
         task.cancel()
         let started = Date()
         do {
             try await task.value
-            XCTFail("expected CancellationError")
+            Issue.record("expected CancellationError")
         } catch is CancellationError {
         }
         // The pending backoff is 2s, so ending well before that means cancellation cut the sleep short.
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
-        XCTAssertEqual(fake.clones, clones, "no further clone after cancel")
+        #expect(Date().timeIntervalSince(started) < 1.5)
+        #expect(fake.clones == clones, "no further clone after cancel")
     }
 }
