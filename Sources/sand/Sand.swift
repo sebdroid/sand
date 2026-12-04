@@ -16,6 +16,26 @@ struct Sand: AsyncParsableCommand {
         }
         await main(nil)
     }
+
+    // AsyncParsableCommand.main(_:) plus a catch for CommandFailure: the parser prints a message only with exit 1 or 64.
+    static func main(_ arguments: [String]?) async {
+        do {
+            var command = try parseAsRoot(arguments)
+            if var asyncCommand = command as? AsyncParsableCommand {
+                try await asyncCommand.run()
+            } else {
+                try command.run()
+            }
+        } catch let failure as CommandFailure {
+            var stderr = StderrOutputStream()
+            for problem in failure.problems {
+                print("Error: \(problem)", to: &stderr)
+            }
+            Darwin.exit(failure.exitCode)
+        } catch {
+            exit(withError: error)
+        }
+    }
 }
 
 @available(macOS 15.0, *)
@@ -37,17 +57,8 @@ struct Run: AsyncParsableCommand {
         if !missing.isEmpty {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
         }
-        let config = try Config.load(path: config)
-        let validator = ConfigValidator()
-        let issues = validator.validate(config)
-        let errors = issues.filter { $0.severity == .error }
-        if !errors.isEmpty {
-            let message = errors.map(\.message).joined(separator: " ")
-            throw ValidationError("Config validation failed: \(message)")
-        }
-        for warning in issues where warning.severity == .warning {
-            logger.warning("\(warning.message)")
-        }
+        let config = try Config.loadForCommand(path: config)
+        try ConfigValidator().validateForCommand(config, path: self.config, logger: logger)
         let processRunner = SystemProcessRunner()
         if dryRun {
             for (index, runnerConfig) in config.runners.enumerated() {

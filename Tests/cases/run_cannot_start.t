@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+
+source "$ROOT/Tests/lib/common.sh"
+
+init_defaults
+ensure_e2e_deps
+
+workdir=$(mktemp_dir)
+trap 'cleanup_dir "$workdir"' EXIT
+
+config="$workdir/bad.yml"
+cat >"$config" <<'EOF_CONFIG'
+runners:
+  - name: ""
+    vm:
+      source:
+        type: local
+        name: golden
+    provisioner:
+      type: script
+      config:
+        run: "true"
+EOF_CONFIG
+
+expect_exit() {
+  local expected="$1" pattern="$2"
+  shift 2
+  set +e
+  output=$("$SAND_BIN" "$@" 2>&1)
+  status=$?
+  set -e
+  assert_eq "$expected" "$status"
+  assert_match "$pattern" "$output"
+  if printf '%s' "$output" | grep -q "Usage:"; then
+    fail "expected no usage text from sand $*"
+  fi
+}
+
+for command in run "run --dry-run" destroy; do
+  expect_exit 78 "Error: $config: runner name must not be empty." $command --config "$config"
+  expect_exit 78 "Error: config file not found: $workdir/missing.yml" $command --config "$workdir/missing.yml"
+done

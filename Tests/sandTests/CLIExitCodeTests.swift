@@ -75,6 +75,58 @@ struct CLIExitCodeTests {
         }
     }
 
+    private func loadFailure(_ path: String) -> CommandFailure? {
+        #expect(throws: CommandFailure.self) { try Config.loadForCommand(path: path) }
+    }
+
+    @Test func loadForCommandReportsAMissingFile() {
+        #expect(loadFailure("/nonexistent/sand.yml") == CommandFailure(problems: ["config file not found: /nonexistent/sand.yml"]))
+    }
+
+    @Test func loadForCommandNamesTheFileThenTheKey() throws {
+        let wrongType = try writeConfig(runnerYAML().replacingOccurrences(of: "    provisioner:", with: "      ssh:\n        port: abc\n    provisioner:"))
+        #expect(loadFailure(wrongType)?.problems == ["\(wrongType): runners[0].vm.ssh.port: expected an integer"])
+        let missingKey = try writeConfig("runners:\n  - name: slot\n    vm:\n      source:\n        type: local\n        name: golden\n")
+        #expect(loadFailure(missingKey)?.problems == ["\(missingKey): runners[0].provisioner: required key is missing"])
+        let notYAML = try writeConfig("runners: [\n")
+        #expect(loadFailure(notYAML)?.problems.first?.hasPrefix("\(notYAML): line 2, column 1: not valid YAML (") == true)
+        let badValue = try writeConfig(runnerYAML().replacingOccurrences(of: "type: local", with: "type: banana"))
+        #expect(loadFailure(badValue)?.problems == ["\(badValue): runners[0].vm.source.type: expected oci or local, found banana"])
+        let empty = try writeConfig("")
+        #expect(loadFailure(empty)?.problems == ["\(empty): expected a mapping"])
+    }
+
+    @Test func loadForCommandReportsAFileItCannotRead() throws {
+        let unreadable = try writeConfig(runnerYAML())
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable)
+        #expect(loadFailure(unreadable)?.problems == ["cannot read \(unreadable): permission denied"])
+        let directory = URL(fileURLWithPath: unreadable).deletingLastPathComponent().path
+        #expect(loadFailure(directory)?.problems == ["cannot read \(directory): is a directory"])
+        let notUTF8 = try writeConfig("")
+        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).write(to: URL(fileURLWithPath: notUTF8))
+        #expect(loadFailure(notUTF8)?.problems == ["cannot read \(notUTF8): not UTF-8 text"])
+    }
+
+    @Test func validateForCommandReportsEachErrorWithThePath() throws {
+        let path = try writeConfig(runnerYAML(name: "") + "\n    preRun: \" \"")
+        let config = try Config.loadForCommand(path: path)
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        let failure = #expect(throws: CommandFailure.self) {
+            try ConfigValidator().validateForCommand(config, path: path, logger: logger)
+        }
+        #expect(failure?.problems == [
+            "\(path): runner name must not be empty.",
+            "\(path): runner <unnamed>: preRun must not be empty when provided.",
+        ])
+        #expect(failure?.exitCode == EX_CONFIG)
+    }
+
+    @Test func validateForCommandAcceptsWarnings() throws {
+        let path = try writeConfig(runnerYAML() + "\n    stopAfter: 0")
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        try ConfigValidator().validateForCommand(try Config.loadForCommand(path: path), path: path, logger: logger)
+    }
+
     @Test func describeLoadErrorNamesTheFailingKey() throws {
         let yaml = """
         runners:
@@ -199,5 +251,65 @@ struct CLIExitCodeTests {
         #expect(issues.count == 1)
         #expect(issues.first?.severity == .error)
         #expect(issues.first?.message.contains("The operation couldn") == false)
+    }
+}
+
+@Suite struct SandExitCodeTests {
+    // Runs in the exit test's child process, so it can change PATH and the environment freely.
+    static func prepareHost(config yaml: String?) throws -> String {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bin = dir.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        for tool in ["tart", "ssh", "scp"] {
+            let path = bin.appendingPathComponent(tool).path
+            #expect(FileManager.default.createFile(atPath: path, contents: Data("#!/bin/sh\nexit 1\n".utf8), attributes: [.posixPermissions: 0o755]))
+        }
+        setenv("PATH", bin.path, 1)
+        unsetenv("SAND_LOG_FILE")
+        let path = dir.appendingPathComponent("sand.yml").path
+        if let yaml {
+            try yaml.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        return path
+    }
+
+    static let invalidConfig = """
+    runners:
+      - name: ""
+        vm:
+          source:
+            type: local
+            name: golden
+        provisioner:
+          type: script
+          config:
+            run: "true"
+    """
+
+    static func stderr(_ result: ExitTest.Result?) -> String {
+        result.map { String(decoding: $0.standardErrorContent, as: UTF8.self) } ?? ""
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func configThatFailsValidationExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig)
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: /"))
+        #expect(output.hasSuffix("/sand.yml: runner name must not be empty.\n"))
+        #expect(!output.contains("Usage:"))
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func missingConfigExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: nil)
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: config file not found: /"))
+        #expect(output.split(separator: "\n").count == 1)
     }
 }
