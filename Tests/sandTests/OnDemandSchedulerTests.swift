@@ -645,6 +645,8 @@ struct OnDemandSchedulerTests {
 
         f.demand.setJobs([])
         try await f.advance(.seconds(30))
+        try await f.waitFor("the poll that no longer lists the job") { f.demand.pollCount == 2 }
+        try await f.settlePolls()
         try await f.advance(.seconds(270))
         try await f.waitFor("the idle stop") { f.log.count("DELETE") == 1 }
 
