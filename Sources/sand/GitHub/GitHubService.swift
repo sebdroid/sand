@@ -42,6 +42,7 @@ struct GitHubService: Sendable {
     let organization: String
     let repository: String?
     let host: GitHubHost
+    var log: (@Sendable (LogLevel, String) -> Void)? = nil
 
     func runnerRegistrationToken() async throws -> String {
         let installationId = try await installationID()
@@ -65,15 +66,30 @@ struct GitHubService: Sendable {
 
 
     private func installationID() async throws -> Int {
-        let token = try auth.token(now: Date())
-        let response: InstallationResponse = try await request(path: installationPath(), method: "GET", token: token)
+        let response: InstallationResponse = try await appRequest(path: installationPath(), method: "GET")
         return response.id
     }
 
     private func installationAccessToken(installationId: Int) async throws -> String {
-        let token = try auth.token(now: Date())
-        let response: AccessTokenResponse = try await request(path: "/app/installations/\(installationId)/access_tokens", method: "POST", token: token)
+        let response: AccessTokenResponse = try await appRequest(path: "/app/installations/\(installationId)/access_tokens", method: "POST")
         return response.token
+    }
+
+    // A 401 on a request signed with the App token can mean the key was deleted on GitHub, so the key is loaded again once.
+    private func appRequest<T: Decodable>(path: String, method: String) async throws -> T {
+        let generation = auth.keyGeneration
+        do {
+            return try await request(path: path, method: method, token: auth.token(now: Date()))
+        } catch GitHubServiceError.httpError(status: 401, let url, let body) {
+            let reload = await auth.reloadKey(rejectedGeneration: generation)
+            if let line = reload?.logLine {
+                log?(line.level, line.message)
+            }
+            guard reload?.outcome == .replaced else {
+                throw GitHubServiceError.httpError(status: 401, url: url, body: body)
+            }
+            return try await request(path: path, method: method, token: auth.token(now: Date()))
+        }
     }
 
     private func request<T: Decodable>(path: String, method: String, token: String) async throws -> T {

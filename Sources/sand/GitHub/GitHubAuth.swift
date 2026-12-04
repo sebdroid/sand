@@ -14,15 +14,38 @@ private struct GitHubClaims: Encodable {
 
 protocol GitHubAuthenticating: Sendable {
     func token(now: Date) throws -> String
+    var keyGeneration: Int { get }
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult?
+}
+
+extension GitHubAuthenticating {
+    var keyGeneration: Int { 0 }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        nil
+    }
 }
 
 struct GitHubAuth: GitHubAuthenticating, Sendable {
     let appId: Int
-    let privateKey: Data
+    let key: GitHubAppKeyHolder
+
+    init(appId: Int, key: GitHubAppKeyHolder) {
+        self.appId = appId
+        self.key = key
+    }
 
     init(appId: Int, privateKeyPath: String) throws {
-        self.appId = appId
-        self.privateKey = try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
+        let source = GitHubAppKeySource.file(privateKeyPath)
+        self.init(appId: appId, key: GitHubAppKeyHolder(source: source, key: try GitHubAppKeyLoader.loadFile(privateKeyPath)))
+    }
+
+    var keyGeneration: Int {
+        key.currentGeneration
+    }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        await key.reload(rejectedGeneration: rejectedGeneration)
     }
 
     func token(now: Date = Date()) throws -> String {
@@ -37,10 +60,9 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
         let payload = Self.base64URL(try encoder.encode(claims))
         let signingInput = "\(header).\(payload)"
 
-        let key = try RSAPrivateKeyPEM.secKey(from: privateKey)
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(
-            key,
+            key.current,
             .rsaSignatureMessagePKCS1v15SHA256,
             Data(signingInput.utf8) as CFData,
             &error

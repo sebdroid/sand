@@ -467,7 +467,11 @@ extension Config.Provisioner {
                 return self
             }
             var expanded = github
-            expanded.privateKeyPath = Config.expandPath(github.privateKeyPath)
+            expanded.privateKeyPath = github.privateKeyPath.map(Config.expandPath)
+            if var command = github.privateKeyCommand, let program = command.first {
+                command[0] = Config.expandPath(program)
+                expanded.privateKeyCommand = command
+            }
             return Config.Provisioner(type: type, script: nil, github: expanded)
         }
     }

@@ -19,7 +19,7 @@ struct Validate: ParsableCommand {
         } catch {
             throw ValidationError("Failed to load config at \(expandedPath): \(Config.describeLoadError(error))")
         }
-        let issues = ConfigValidator().validate(config)
+        let issues = ConfigValidator().validate(config) + ConfigFileSafety.issues(for: config, at: expandedPath)
         if issues.isEmpty {
             print("Config is valid.")
             return

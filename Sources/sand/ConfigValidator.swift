@@ -225,12 +225,7 @@ final class ConfigValidator {
             if github.runnerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
             }
-            let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if keyPath.isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
-            } else if !FileManager.default.fileExists(atPath: keyPath) {
-                issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
-            }
+            validatePrivateKeySource(github, issues: &issues)
             do {
                 let host = try GitHubHost(serverUrl: github.serverUrl)
                 if host.webURL.hasPrefix("http://") {
@@ -249,6 +244,28 @@ final class ConfigValidator {
                 if github.repository != nil {
                     issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."))
                 }
+            }
+        }
+    }
+
+    private func validatePrivateKeySource(_ github: GitHubProvisionerConfig, issues: inout [ConfigValidationIssue]) {
+        switch (github.privateKeyPath, github.privateKeyCommand) {
+        case (.some, .some):
+            issues.append(.init(severity: .error, message: "provisioner.config sets both privateKeyPath and privateKeyCommand; set exactly one."))
+        case (nil, nil):
+            issues.append(.init(severity: .error, message: "provisioner.config needs one of privateKeyPath or privateKeyCommand."))
+        case let (path?, nil):
+            let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            if keyPath.isEmpty {
+                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
+            } else if !FileManager.default.fileExists(atPath: keyPath) {
+                issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
+            }
+        case let (nil, command?):
+            if command.isEmpty {
+                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyCommand must not be empty."))
+            } else if command[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyCommand[0] (the program) must not be empty."))
             }
         }
     }
@@ -319,10 +336,10 @@ final class ConfigValidator {
     }
 
     private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        guard provisioner.type == .github, let github = provisioner.github else {
+        guard provisioner.type == .github, let github = provisioner.github, case let .file(path)? = github.privateKeySource else {
             return
         }
-        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         var info = stat()
         guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
             return

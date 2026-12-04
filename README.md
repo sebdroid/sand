@@ -115,10 +115,20 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
+3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it. To keep the key in a secrets manager or the Keychain instead of a file, use `privateKeyCommand` as described below.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
+
+#### Loading the key from a key store
+
+If the App's private key lives in a secrets manager or the macOS Keychain rather than in a file, set `privateKeyCommand` instead of `privateKeyPath`. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell when `sand run` starts and reads the key from what it prints:
+
+```
+privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/github-app-private-key, --query, SecretString, --output, text]
+```
+
+[docs/key-stores.md](docs/key-stores.md) has the commands for AWS, the Keychain and 1Password, and says how sand runs the command.
 
 #### GitHub Enterprise
 

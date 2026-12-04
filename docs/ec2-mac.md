@@ -57,6 +57,8 @@ The role only needs to read that prefix (plus `kms:Decrypt` if you use a custome
 
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
 
+Instead of the key file, sand can read the key from Parameter Store or Secrets Manager itself each time it starts: set `privateKeyCommand` in place of `privateKeyPath`, with the command from [key-stores.md](key-stores.md). The role above already allows the Parameter Store read. The `configure` phase still writes `~/.config/sand/github-app.pem`, which sand does not read when `privateKeyCommand` is set.
+
 ## The bootstrap script
 
 `docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.

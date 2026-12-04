@@ -52,7 +52,7 @@ struct Doctor: AsyncParsableCommand {
         }
         let configPath = Config.expandPath(config ?? Config.defaultPath)
         report("- config at \(configPath)")
-        issues.append(contentsOf: checkConfig(at: configPath, explicit: config != nil))
+        issues.append(contentsOf: await checkConfig(at: configPath, explicit: config != nil, report: report))
         return issues
     }
 
@@ -66,7 +66,7 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
+    func checkConfig(at path: String, explicit: Bool, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
         guard FileManager.default.fileExists(atPath: path) else {
             return [ConfigValidationIssue(
                 severity: explicit ? .error : .warning,
@@ -75,19 +75,38 @@ struct Doctor: AsyncParsableCommand {
                     : "No config file at \(path); pass --config to check one."
             )]
         }
-        return validateConfig(at: path)
+        return await validateConfig(at: path, report: report)
     }
 
-    private func validateConfig(at path: String) -> [ConfigValidationIssue] {
+    private func validateConfig(at path: String, report: (String) -> Void) async -> [ConfigValidationIssue] {
         do {
             let config = try Config.load(path: path)
             let validator = ConfigValidator()
             var issues = validator.validate(config)
+            issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
+            issues.append(contentsOf: await checkAppKeys(config, validationIssues: issues, report: report))
             return issues
         } catch {
             return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
         }
+    }
+
+    // Loads each key the way `sand run` does and discards it, so a key store problem shows up before the daemon starts.
+    func checkAppKeys(_ config: Config, validationIssues: [ConfigValidationIssue], report: (String) -> Void) async -> [ConfigValidationIssue] {
+        let runners = config.runners.filter { runner in
+            !validationIssues.contains { $0.severity == .error && $0.message.hasPrefix("runner \(runner.name): ") }
+        }
+        var issues: [ConfigValidationIssue] = []
+        for use in GitHubAppKeys.uses(in: runners) {
+            report("- GitHub App key for \(use.runners.joined(separator: ", ")) from \(use.source.setting) (\(use.source.location))")
+            do {
+                _ = try await GitHubAppKeyLoader.load(use.source)
+            } catch {
+                issues.append(.init(severity: .error, message: GitHubAppKeys.failureLine(for: use, error)))
+            }
+        }
+        return issues
     }
 
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {

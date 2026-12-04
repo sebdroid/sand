@@ -140,17 +140,17 @@ struct CLIExitCodeTests {
         #expect(fake.lists == 0)
     }
 
-    @Test func doctorWarnsWhenDefaultConfigIsMissing() throws {
+    @Test func doctorWarnsWhenDefaultConfigIsMissing() async throws {
         let doctor = try Doctor.parse([])
-        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
+        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
         #expect(issues.count == 1)
         #expect(issues.first?.severity == .warning)
     }
 
-    @Test func doctorFailsWhenExplicitConfigIsMissing() throws {
+    @Test func doctorFailsWhenExplicitConfigIsMissing() async throws {
         let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
         #expect(doctor.config == "/nonexistent/sand.yml")
-        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
+        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
         #expect(issues.count == 1)
         #expect(issues.first?.severity == .error)
     }
@@ -165,16 +165,16 @@ struct CLIExitCodeTests {
         #expect(doctor.config == nil)
     }
 
-    @Test func doctorAcceptsValidConfig() throws {
+    @Test func doctorAcceptsValidConfig() async throws {
         let path = try writeConfig(runnerYAML())
         let doctor = try Doctor.parse(["--config", path])
-        #expect(doctor.checkConfig(at: path, explicit: true).isEmpty)
+        #expect(await doctor.checkConfig(at: path, explicit: true).isEmpty)
     }
 
-    @Test func doctorReportsKeyPathForLoadErrors() throws {
+    @Test func doctorReportsKeyPathForLoadErrors() async throws {
         let path = try writeConfig("runners: [")
         let doctor = try Doctor.parse(["--config", path])
-        let issues = doctor.checkConfig(at: path, explicit: true)
+        let issues = await doctor.checkConfig(at: path, explicit: true)
         #expect(issues.count == 1)
         #expect(issues.first?.severity == .error)
         #expect(issues.first?.message.contains("The operation couldn") == false)

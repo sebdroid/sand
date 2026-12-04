@@ -3,7 +3,6 @@ import Foundation
 
 final class SignalHandler: @unchecked Sendable {
     private let lock = NSLock()
-    private let exitLock = NSLock()
     private var shutdownTask: Task<Void, Never>?
     private let logger: Logger
     private let timeout: TimeInterval
@@ -52,8 +51,17 @@ final class SignalHandler: @unchecked Sendable {
     }
 
     private func terminate(_ signalValue: Int32) -> Never {
-        // Never unlocked: the watchdog, a second signal and the finished shutdown must not run exit() at the same time.
-        exitLock.lock()
-        exit(128 + signalValue)
+        SignalExit.exit(signalValue)
+    }
+}
+
+enum SignalExit {
+    private static let lock = NSLock()
+
+    static func exit(_ signalValue: Int32) -> Never {
+        // Never unlocked: two signal paths must not run exit() at the same time.
+        lock.lock()
+        KeyCommandGroups.shared.stopAll()
+        Darwin.exit(128 + signalValue)
     }
 }
