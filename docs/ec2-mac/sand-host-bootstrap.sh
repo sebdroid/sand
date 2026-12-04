@@ -166,6 +166,10 @@ render() {
 # -C leaves a target that already has this content untouched. Recent install(1) always replaces a target through a
 # temporary file and -S makes older ones do the same, so a running process never finds it missing or half written.
 install_root_file() {
+  # install -C keeps the content of a file that matches but sets its owner and mode again, which moves its ctime.
+  if [[ -f $3 && ! -L $3 && $(stat -f '%u %g %Mp%Lp' "$3") == "0 0 ${(l:4::0:)1}" ]] && cmp -s "$2" "$3"; then
+    return 0
+  fi
   install -C -S -m "$1" -o root -g wheel "$2" "$3"
 }
 
