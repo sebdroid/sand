@@ -101,7 +101,7 @@ struct RunnerTypesValidatorTests {
             repositories: [other/web]
           - { name: "", appId: 0, privateKeyPath: KEY, organizations: [zed], runnerGroup: " ", maxRunners: 0, offers: [] }
         """)
-        #expect(found.contains("github bare: appId is required."))
+        #expect(found.contains("github bare: set one of appId and clientId."))
         #expect(found.contains("github bare: Private key not found at /does/not/exist.pem."))
         #expect(found.contains("github bare: list at least one organization or repository."))
         #expect(found.contains("github bare: runnerGroup needs an organization; repository runners always register in the default group."))

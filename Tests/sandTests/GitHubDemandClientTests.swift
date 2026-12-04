@@ -38,7 +38,7 @@ final class DemandFixture: Sendable {
     }
 
     func pollingKey(_ installation: Int) -> HoldKey {
-        HoldKey(apiURL: "https://api.example.ghe.com", appId: 1, installation: installation, counter: .polling)
+        HoldKey(apiURL: "https://api.example.ghe.com", app: .appId(1), installation: installation, counter: .polling)
     }
 
     func answerInstallation(_ id: Int, for target: String, permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#) {

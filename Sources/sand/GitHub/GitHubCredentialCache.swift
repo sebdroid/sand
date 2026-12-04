@@ -5,13 +5,13 @@ actor GitHubCredentialCache {
 
     struct Scope: Hashable, Sendable {
         let apiURL: String
-        let appId: Int
+        let app: GitHubApp
         let organization: String
         let repository: String?
 
-        init(apiURL: String, appId: Int, organization: String, repository: String?) {
+        init(apiURL: String, app: GitHubApp, organization: String, repository: String?) {
             self.apiURL = apiURL
-            self.appId = appId
+            self.app = app
             self.organization = organization.lowercased()
             self.repository = repository?.lowercased()
         }
@@ -19,7 +19,7 @@ actor GitHubCredentialCache {
 
     struct Installation: Hashable, Sendable {
         let apiURL: String
-        let appId: Int
+        let app: GitHubApp
         let id: Int
     }
 
@@ -78,7 +78,7 @@ actor GitHubCredentialCache {
     func dropInstallation(_ installation: Installation) {
         tokens[installation] = nil
         installationIDs = installationIDs.filter { scope, id in
-            !(scope.apiURL == installation.apiURL && scope.appId == installation.appId && id == installation.id)
+            !(scope.apiURL == installation.apiURL && scope.app == installation.app && id == installation.id)
         }
     }
 

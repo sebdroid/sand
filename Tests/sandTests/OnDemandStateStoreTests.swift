@@ -18,14 +18,14 @@ private func mode(of path: String) throws -> mode_t {
     return mode_t(try #require(attributes[.posixPermissions] as? NSNumber).uint16Value) & 0o777
 }
 
-private func record(vm: String, scope: RunnerScope, runnerId: Int? = nil) -> OnDemandRecord {
+private func record(vm: String, scope: RunnerScope, runnerId: Int? = nil, app: GitHubApp = .appId(42)) -> OnDemandRecord {
     OnDemandRecord(
         vm: vm,
         route: "macos-27 on work",
         type: "macos-27",
         guest: "macos",
         apiURL: "https://api.example.ghe.com",
-        appId: 42,
+        app: app,
         scope: scope,
         runnerName: "macos-27-1a2b3",
         runnerId: runnerId,
@@ -34,6 +34,23 @@ private func record(vm: String, scope: RunnerScope, runnerId: Int? = nil) -> OnD
         createdAt: Date(timeIntervalSince1970: 1_796_000_000),
         phaseSince: Date(timeIntervalSince1970: 1_796_000_060)
     )
+}
+
+// OnDemandRecord as it was before client IDs, with the encoding Swift derives.
+private struct RecordBeforeClientIds: Codable {
+    let vm: String
+    let route: String
+    let type: String
+    let guest: String
+    let apiURL: String
+    let appId: Int
+    let scope: RunnerScope
+    var runnerName: String?
+    var runnerId: Int?
+    var phase: String
+    var registrationGone: Bool
+    let createdAt: Date
+    var phaseSince: Date
 }
 
 private func state(_ runners: [OnDemandRecord]) -> OnDemandState {
@@ -206,6 +223,37 @@ struct OnDemandStateStoreTests {
         let text = try String(contentsOf: OnDemandStateStore.fileURL(directory: directory), encoding: .utf8)
         #expect(text.contains(#""organization" : "ios""#))
         #expect(text.contains(#""repository" : "ios/tool""#))
+    }
+
+    @Test func anAppNamedByNumberIsRecordedExactlyAsBeforeClientIds() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for current in [record(vm: "macos-27-od1", scope: .organization("ios"), runnerId: 17), record(vm: "macos-27-od2", scope: .repository("ios/tool"))] {
+            let before = RecordBeforeClientIds(
+                vm: current.vm, route: current.route, type: current.type, guest: current.guest, apiURL: current.apiURL, appId: 42,
+                scope: current.scope, runnerName: current.runnerName, runnerId: current.runnerId, phase: current.phase,
+                registrationGone: current.registrationGone, createdAt: current.createdAt, phaseSince: current.phaseSince
+            )
+
+            #expect(try encoder.encode(current) == encoder.encode(before))
+            #expect(try decoder.decode(OnDemandRecord.self, from: encoder.encode(before)) == current)
+        }
+    }
+
+    @Test func anAppNamedByClientIdIsRecordedUnderClientId() throws {
+        let directory = temporaryDirectory()
+        defer { removeAll(directory) }
+        let store = try OnDemandStateStore.open(directory: directory)
+        let written = state([record(vm: "macos-27-od1", scope: .organization("ios"), runnerId: 17, app: .clientId("Iv23liAbCdEfGhIjKlMn"))])
+        try store.write(written)
+
+        #expect(try store.read() == written)
+        let text = try String(contentsOf: OnDemandStateStore.fileURL(directory: directory), encoding: .utf8)
+        #expect(text.contains(#""clientId" : "Iv23liAbCdEfGhIjKlMn""#))
+        #expect(!text.contains("appId"))
     }
 
     @Test func anUnknownVersionOrBrokenJSONCannotBeRead() throws {

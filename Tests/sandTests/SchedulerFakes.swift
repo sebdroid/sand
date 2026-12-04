@@ -7,7 +7,7 @@ import Testing
 final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     let server: String
     let host: GitHubHost
-    let appId: Int
+    let app: GitHubApp
     let pollInterval: Duration
     let routes: [DemandRoute]
     private let clock: DemandClock
@@ -22,10 +22,10 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     private var polls = 0
     private var rechecks = 0
 
-    init(server: String = "work", host: GitHubHost = .dotCom, appId: Int = 1, pollInterval: Duration = .seconds(30), routes: [DemandRoute], clock: DemandClock) {
+    init(server: String = "work", host: GitHubHost = .dotCom, app: GitHubApp = .appId(1), pollInterval: Duration = .seconds(30), routes: [DemandRoute], clock: DemandClock) {
         self.server = server
         self.host = host
-        self.appId = appId
+        self.app = app
         self.pollInterval = pollInterval
         self.routes = routes
         self.clock = clock
@@ -211,7 +211,7 @@ final class SchedulerFixture: Sendable {
             return ScriptedDemand(
                 server: server.name ?? "work",
                 host: (try? GitHubHost(serverUrl: server.serverUrl)) ?? .dotCom,
-                appId: server.appId ?? 1,
+                app: server.app ?? .appId(1),
                 routes: DemandRoute.routes(config: config, entries: entries, guest: guest),
                 clock: manual.clock
             )
@@ -304,12 +304,12 @@ final class SchedulerFixture: Sendable {
         runnerId: Int? = 42,
         phase: String = "registered",
         apiURL: String = "https://api.github.com",
-        appId: Int = 1,
+        app: GitHubApp = .appId(1),
         registrationGone: Bool = false
     ) -> OnDemandRecord {
         let date = Date(timeIntervalSince1970: 1_799_999_000)
         return OnDemandRecord(
-            vm: vm, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: apiURL, appId: appId,
+            vm: vm, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: apiURL, app: app,
             scope: .organization("ios"), runnerName: runnerName, runnerId: runnerId, phase: phase,
             registrationGone: registrationGone, createdAt: date, phaseSince: date
         )

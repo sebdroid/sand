@@ -256,11 +256,11 @@ struct GitHubService: Sendable {
     }
 
     private func installationAccessToken() async throws -> (token: String, installation: Int) {
-        let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, appId: auth.appId, organization: organization, repository: repository)
+        let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, app: auth.app, organization: organization, repository: repository)
         let installationId = try await credentials.installationID(for: scope) {
             try await lookUpInstallationID()
         }
-        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: auth.appId, id: installationId)
+        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, app: auth.app, id: installationId)
         do {
             let token = try await credentials.accessToken(for: installation) {
                 try await mintAccessToken(installationId: installationId)
@@ -374,7 +374,7 @@ struct GitHubService: Sendable {
     }
 
     private func key(_ counter: GitHubCounter, _ installation: Int?) -> HoldKey {
-        HoldKey(apiURL: host.apiURL, appId: auth.appId, installation: installation, counter: counter)
+        HoldKey(apiURL: host.apiURL, app: auth.app, installation: installation, counter: counter)
     }
 
     private func runnerLookupPath(_ name: String) -> String {

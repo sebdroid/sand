@@ -52,7 +52,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
         lock.withLock { deleteGate = gate }
     }
 
-    func register(apiURL: String, appId: Int, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
+    func register(apiURL: String, app: GitHubApp, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
         log.append("register \(name)")
         let gate = lock.withLock { () -> (@Sendable () async -> Void)? in
             names.append(name)
@@ -86,7 +86,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
 final class FakeDemandSource: JobDemandSource, @unchecked Sendable {
     let server = "work"
     let host = GitHubHost.dotCom
-    let appId = 1
+    let app = GitHubApp.appId(1)
     let pollInterval: Duration = .seconds(30)
     let routes: [DemandRoute] = []
     private let answer: Mutex<JobRecheck?>
@@ -286,7 +286,7 @@ final class OnDemandFixture: Sendable {
         )
         let scope = RunnerScope.organization("ios")
         let record = OnDemandRecord(
-            vm: Self.vm, route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", appId: 1,
+            vm: Self.vm, route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", app: .appId(1),
             scope: scope, runnerName: nil, runnerId: nil, phase: "chosen", registrationGone: false,
             createdAt: manual.startDate, phaseSince: manual.startDate
         )
@@ -313,7 +313,7 @@ final class OnDemandFixture: Sendable {
             lifecycle: lifecycle,
             provisioner: GitHubProvisioner(),
             registrations: registrations,
-            registration: OnDemandRegistration(apiURL: "https://api.github.com", appId: 1, scope: scope, runnerGroup: nil, nameBase: "macos-27", extraLabels: ["macos-27"]),
+            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: scope, runnerGroup: nil, nameBase: "macos-27", extraLabels: ["macos-27"]),
             events: tracker
         )
     }

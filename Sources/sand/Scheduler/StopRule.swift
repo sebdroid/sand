@@ -63,7 +63,7 @@ enum StopRule {
             for id in ids {
                 let found = RecordedRegistration(
                     apiURL: registration.apiURL,
-                    appId: registration.appId,
+                    app: registration.app,
                     scope: registration.scope,
                     runnerName: registration.runnerName,
                     runnerId: id

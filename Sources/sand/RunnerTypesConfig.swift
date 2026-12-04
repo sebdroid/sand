@@ -101,6 +101,7 @@ extension Config {
         let name: String?
         let serverUrl: String?
         let appId: Int?
+        let clientId: String?
         var privateKeyPath: String?
         let organizations: [String]
         let repositories: [String]
@@ -117,6 +118,7 @@ extension Config {
             name = try container.decodeIfPresent(String.self, forKey: .name)
             serverUrl = try container.decodeIfPresent(String.self, forKey: .serverUrl)
             appId = try container.decodeIfPresent(Int.self, forKey: .appId)
+            clientId = try container.decodeIfPresent(String.self, forKey: .clientId)
             privateKeyPath = try container.decodeIfPresent(String.self, forKey: .privateKeyPath)
             organizations = try container.decodeIfPresent([String].self, forKey: .organizations) ?? []
             repositories = try container.decodeIfPresent([String].self, forKey: .repositories) ?? []
@@ -130,7 +132,7 @@ extension Config {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, serverUrl, appId, privateKeyPath, organizations, repositories, runnerGroup
+            case name, serverUrl, appId, clientId, privateKeyPath, organizations, repositories, runnerGroup
             case extraLabels, maxRunners, pollInterval, registration, offers, overrides
         }
 
@@ -140,6 +142,10 @@ extension Config {
 
         var resolvedRegistration: GitHubProvisionerConfig.Registration {
             registration ?? .jit
+        }
+
+        var app: GitHubApp? {
+            GitHubApp(appId: appId, clientId: clientId)
         }
     }
 
