@@ -7,12 +7,14 @@ struct DoctorJobsTests {
         await DoctorJobs.run(config: fixture.config, session: fixture.session, auth: auth, guest: { $0.guestOverride }, clock: fixture.manual.clock)
     }
 
-    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"], job: String? = nil) throws -> DemandFixture {
+    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"], job: String? = nil, answeringGroups: Bool = true) throws -> DemandFixture {
         let fixture = try DemandFixture(config)
         fixture.answerInstallation(1234, for: "ios", permissions: permissions)
         fixture.answerToken(1234)
         fixture.answerRepositories([(10, "ios/app"), (11, "ios/old")], archived: ["ios/old"])
-        fixture.answerGroups("ios")
+        if answeringGroups {
+            fixture.answerGroups("ios")
+        }
         fixture.answerRuns("ios/app", "queued", [runJSON(7)])
         fixture.answerRuns("ios/app", "in_progress")
         fixture.answerJobs("ios/app", run: 7, [job ?? jobJSON(456, run: 7, labels: labels)])
@@ -110,7 +112,59 @@ struct DoctorJobsTests {
 
         #expect(lines.contains("      runner groups in ios: macos (not found)"))
         #expect(issues.count == 1)
-        #expect(issues.first?.message.contains("no runner group macos in ios") == true)
+        #expect(issues.map(\.message) == ["github work: there is no runner group macos in ios, so jobs there never match the routes that use it; GitHub lists: Default"])
+    }
+
+    private func missingGroupIssues(_ pages: [[String]]) async throws -> (lines: [String], issues: [String]) {
+        let fixture = try organization(demandConfig(runnerGroup: "macos"), answeringGroups: false)
+        let total = pages.joined().count
+        var id = 1
+        for (index, names) in pages.enumerated() {
+            let groups = names.map { name -> String in
+                defer { id += 1 }
+                let encoded = String(data: try! JSONEncoder().encode(name), encoding: .utf8)!
+                return #"{"id":\#(id),"name":\#(encoded),"visibility":"all","default":\#(id == 1),"inherited":false,"allows_public_repositories":true}"#
+            }
+            let path = "/orgs/ios/actions/runner-groups?per_page=100" + (index == 0 ? "" : "&page=\(index + 1)")
+            let next = index + 1 < pages.count ? ["Link": #"<https://api.example.ghe.com/orgs/ios/actions/runner-groups?per_page=100&page=\#(index + 2)>; rel="next""#] : [:]
+            fixture.session.answer("GET", path, status: 200, headers: next, body: #"{"total_count":\#(total),"runner_groups":[\#(groups.joined(separator: ","))]}"#)
+        }
+        let (lines, issues) = await run(fixture)
+        return (lines, issues.map(\.message))
+    }
+
+    private let missingPrefix = "github work: there is no runner group macos in ios, so jobs there never match the routes that use it; "
+
+    @Test func aMissingRunnerGroupNamesEveryGroupGitHubListed() async throws {
+        let (lines, issues) = try await missingGroupIssues([["Default", "Linux", "macOS runners"]])
+
+        #expect(lines.contains("      runner groups in ios: macos (not found)"))
+        #expect(issues == [missingPrefix + "GitHub lists: Default, Linux, macOS runners"])
+    }
+
+    @Test func aMissingRunnerGroupSaysWhenGitHubListsNone() async throws {
+        let (_, issues) = try await missingGroupIssues([[]])
+
+        #expect(issues == [missingPrefix + "GitHub lists no runner groups"])
+    }
+
+    @Test func aMissingRunnerGroupListsAtMostTwentyNames() async throws {
+        let names = (1...21).map { "group-\($0)" }
+        let (_, issues) = try await missingGroupIssues([names])
+
+        #expect(issues == [missingPrefix + "GitHub lists: " + names.prefix(20).joined(separator: ", ") + " and 1 more"])
+    }
+
+    @Test func aMissingRunnerGroupWritesControlCharactersInListedNames() async throws {
+        let (_, issues) = try await missingGroupIssues([["Default", "mac\nos\u{7}"]])
+
+        #expect(issues == [missingPrefix + #"GitHub lists: Default, mac\x0aos\x07"#])
+    }
+
+    @Test func aMissingRunnerGroupListsNamesFromEveryPage() async throws {
+        let (_, issues) = try await missingGroupIssues([["Default", "Linux"], ["macOS runners"]])
+
+        #expect(issues == [missingPrefix + "GitHub lists: Default, Linux, macOS runners"])
     }
 
     @Test func aLapLongerThanFiveMinutesIsAWarning() async throws {

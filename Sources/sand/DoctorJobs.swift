@@ -242,7 +242,7 @@ enum DoctorJobs {
             let parts = names.map { name -> String in
                 guard let group = RunnerGroupAccess.group(named: name, in: found.groups) else {
                     let missing = name ?? "default"
-                    report.error("\(label): there is no runner group \(missing) in \(organization), so jobs there never match the routes that use it.")
+                    report.error("\(label): there is no runner group \(missing) in \(organization), so jobs there never match the routes that use it; \(GitHubRunnerGroupError.listing(found.groups.map(\.name)))")
                     return "\(missing) (not found)"
                 }
                 var detail: String
