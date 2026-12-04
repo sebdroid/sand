@@ -1,5 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
+# user-data.sh runs this under umask 077, and install -d makes every missing parent of a folder through the umask,
+# so a new /usr/local/libexec would be root-only and ec2-user could not run sand. Files that must stay private set
+# their own umask or live in the work directory, which mktemp makes 700.
+umask 022
 
 usage() {
   cat <<'EOF'
@@ -412,6 +416,7 @@ install_sand() {
     install_root_file 755 "$work/sand/sand" "$dir/sand"
     print -r -- "$sand_sha256" >"$dir/.sha256"
   fi
+  as_user "$dir/sand" --help >/dev/null 2>&1 || die "$run_user cannot run $dir/sand; every folder above it must be searchable by others"
   install -d -m 755 -o root -g wheel /usr/local/bin
   if [[ $(readlink /usr/local/bin/sand) != "$dir/sand" ]]; then
     ln -s "$dir/sand" "$work/sand-link"
