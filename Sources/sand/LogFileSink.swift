@@ -1,8 +1,15 @@
 import Foundation
 import os
 
-enum LogFileError: Error {
-    case openFailed(String)
+enum LogFileError: LocalizedError {
+    case openFailed(path: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .openFailed(path, reason):
+            return "cannot open log file \(path): \(reason)"
+        }
+    }
 }
 
 final class LogFileSink: @unchecked Sendable {
@@ -21,17 +28,25 @@ final class LogFileSink: @unchecked Sendable {
 
     convenience init(path: String) throws {
         let expandedPath = Config.expandPath(path)
-        let url = URL(fileURLWithPath: expandedPath)
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: expandedPath) {
-            FileManager.default.createFile(atPath: expandedPath, contents: nil, attributes: [.posixPermissions: 0o600])
+        let directory = URL(fileURLWithPath: expandedPath).deletingLastPathComponent()
+        var existing = directory
+        var isDirectory: ObjCBool = false
+        while !FileManager.default.fileExists(atPath: existing.path, isDirectory: &isDirectory) {
+            existing.deleteLastPathComponent()
         }
-        guard let handle = FileHandle(forWritingAtPath: expandedPath) else {
-            throw LogFileError.openFailed("Failed to open log file at \(expandedPath)")
+        guard isDirectory.boolValue else {
+            throw LogFileError.openFailed(path: expandedPath, reason: "\(existing.path) is not a directory")
         }
-        self.init(handle: handle)
-        try handle.seekToEnd()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw LogFileError.openFailed(path: expandedPath, reason: fileErrorReason(error))
+        }
+        let descriptor = open(expandedPath, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard descriptor >= 0 else {
+            throw LogFileError.openFailed(path: expandedPath, reason: String(cString: strerror(errno)).lowercased())
+        }
+        self.init(handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
     }
 
     deinit {

@@ -79,7 +79,7 @@ struct GitHubTransport: Sendable {
         }
         let (data, response) = try await session.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse else {
-            throw GitHubServiceError.invalidResponse
+            throw GitHubServiceError.invalidResponse(url: request.url.absoluteString)
         }
         var headers: [String: String] = [:]
         for (name, value) in httpResponse.allHeaderFields {

@@ -1,10 +1,24 @@
 import CryptoKit
 import Foundation
 
-enum RunnerCacheError: Error {
+enum RunnerCacheError: LocalizedError {
     case missingDigest(String)
-    case downloadFailed(url: String, status: Int?)
+    case downloadFailed(url: String, reason: String)
     case digestMismatch(asset: String, expected: String, actual: String)
+    case storeFailed(path: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .missingDigest(asset):
+            return "the latest runner release publishes no SHA-256 digest for \(asset)"
+        case let .downloadFailed(url, reason):
+            return "runner download from \(url) failed: \(reason)"
+        case let .digestMismatch(asset, expected, actual):
+            return "\(asset) has SHA-256 \(actual), expected \(expected)"
+        case let .storeFailed(path, reason):
+            return "cannot store the runner download at \(path): \(reason)"
+        }
+    }
 }
 
 struct RunnerAsset: Sendable, Equatable {
@@ -93,11 +107,17 @@ actor RunnerCache {
 
     @Sendable
     static func download(_ url: URL) async throws -> URL {
-        let (file, response) = try await URLSession.shared.download(from: url)
-        let status = (response as? HTTPURLResponse)?.statusCode
-        guard let status, (200..<300).contains(status) else {
+        let file: URL
+        let response: URLResponse
+        do {
+            (file, response) = try await URLSession.shared.download(from: url)
+        } catch let error as URLError where error.code != .cancelled {
+            throw RunnerCacheError.downloadFailed(url: url.absoluteString, reason: error.localizedDescription)
+        }
+        guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else {
             try? FileManager.default.removeItem(at: file)
-            throw RunnerCacheError.downloadFailed(url: url.absoluteString, status: status)
+            let reason = (response as? HTTPURLResponse).map { "HTTP \($0.statusCode)" } ?? "no HTTP response"
+            throw RunnerCacheError.downloadFailed(url: url.absoluteString, reason: reason)
         }
         return file
     }
@@ -112,7 +132,7 @@ actor RunnerCache {
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: path), (try? sha256(ofFileAt: path)) == digest {
             if readSidecar(for: path) != digest {
-                try writeSidecar(digest, for: path)
+                try storing(at: path) { try writeSidecar(digest, for: path) }
             }
             return path
         }
@@ -120,20 +140,30 @@ actor RunnerCache {
         defer {
             try? fileManager.removeItem(at: downloaded)
         }
-        let actual = try sha256(ofFileAt: downloaded.path)
+        let actual = try storing(at: path) { try sha256(ofFileAt: downloaded.path) }
         guard actual == digest else {
             throw RunnerCacheError.digestMismatch(asset: asset.name, expected: digest, actual: actual)
         }
         let staging = (directory as NSString).appendingPathComponent(".\(asset.name).\(UUID().uuidString)")
-        try fileManager.moveItem(atPath: downloaded.path, toPath: staging)
-        guard rename(staging, path) == 0 else {
-            let code = errno
-            try? fileManager.removeItem(atPath: staging)
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        try storing(at: path) {
+            try fileManager.moveItem(atPath: downloaded.path, toPath: staging)
+            guard rename(staging, path) == 0 else {
+                let code = errno
+                try? fileManager.removeItem(atPath: staging)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            try writeSidecar(digest, for: path)
         }
-        try writeSidecar(digest, for: path)
         prune(directory: directory, platform: asset.platform)
         return path
+    }
+
+    private static func storing<T>(at path: String, _ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch {
+            throw RunnerCacheError.storeFailed(path: path, reason: fileErrorReason(error))
+        }
     }
 
     private static func prune(directory: String, platform: String) {

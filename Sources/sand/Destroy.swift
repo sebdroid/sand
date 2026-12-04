@@ -23,7 +23,7 @@ struct Destroy: AsyncParsableCommand {
     static let recordsDeadline: Duration = .seconds(60)
 
     @Option(name: .shortAndLong)
-    var config: String = "sand.yml"
+    var config: String = Config.defaultPath
     @OptionGroup
     var logLevel: LogLevelOptions
 
@@ -31,14 +31,10 @@ struct Destroy: AsyncParsableCommand {
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand.destroy", minimumLevel: level, sink: logSink)
-        let missing = DependencyChecker.missingCommands(["tart"])
-        if !missing.isEmpty {
-            throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
-        }
-        let config = try Config.load(path: config)
-        let validator = ConfigValidator()
-        let issues = validator.validate(config)
-        let errors = issues.filter { $0.severity == .error }.map(\.message)
+        try DependencyChecker.requireCommands(["tart"])
+        let config = try Config.loadForCommand(path: config)
+        let issues = ConfigValidator().validate(config)
+        let errors = CommandFailure(configErrorsIn: issues, path: self.config)?.problems ?? []
         for warning in issues where errors.isEmpty && warning.severity == .warning {
             logger.warning("\(warning.message)")
         }
@@ -106,7 +102,7 @@ struct Destroy: AsyncParsableCommand {
             }
         }
         if !validationErrors.isEmpty {
-            throw ValidationError("Config validation failed: \(validationErrors.joined(separator: " "))")
+            throw CommandFailure(problems: validationErrors)
         }
         if let firstError {
             throw firstError

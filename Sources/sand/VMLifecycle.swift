@@ -761,7 +761,11 @@ struct VMLifecycle: Sendable {
             }
             return
         }
-        try fileManager.createDirectory(atPath: trimmed, withIntermediateDirectories: true)
+        do {
+            try fileManager.createDirectory(atPath: trimmed, withIntermediateDirectories: true)
+        } catch {
+            throw Runner.RunnerError.cannotCreateDirectory(path: trimmed, reason: fileErrorReason(error))
+        }
     }
 }
 

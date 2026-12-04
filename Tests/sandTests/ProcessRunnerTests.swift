@@ -9,11 +9,10 @@ struct ProcessRunnerTests {
             exitCode: 255,
             stdout: "",
             stderr: "ssh: connect to host 10.0.0.1 port 22: Connection refused\n",
-            command: ["sshpass", "-p", "hunter2", "ssh", "admin@10.0.0.1", "config.sh --token SECRET"]
+            command: ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.1", "/bin/bash -lc 'config.sh --token SECRET'"]
         )
         let description = String(describing: error)
-        #expect(description == "sshpass exited with code 255: ssh: connect to host 10.0.0.1 port 22: Connection refused")
-        #expect(!description.contains("hunter2"))
+        #expect(description == "ssh exited with code 255: ssh: connect to host 10.0.0.1 port 22: Connection refused")
         #expect(!description.contains("SECRET"))
     }
 

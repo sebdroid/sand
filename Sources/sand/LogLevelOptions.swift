@@ -37,6 +37,10 @@ struct LogLevelOptions: ParsableArguments {
         guard let path = resolvedLogFile() else {
             return nil
         }
-        return try LogFileSink(path: path)
+        do {
+            return try LogFileSink(path: path)
+        } catch {
+            throw CommandFailure(problems: [error.localizedDescription])
+        }
     }
 }

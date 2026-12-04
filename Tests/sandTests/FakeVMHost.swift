@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-/// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
+/// Answers the tart and ssh calls of `Runner.runOnce` so a Runner can run without a VM.
 /// SSH handlers are picked by a substring of the remote command and get the 1-based call number for it.
 /// With `tracksClones`, `tart list` shows only the VMs cloned and not deleted, each with its own running state;
 /// otherwise it always shows `vmName`, running while any VM runs.
@@ -139,6 +139,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             await hook(arguments)
         }
         let subcommand = arguments.first ?? ""
+        lock.withLock { calls["tart \(subcommand)", default: 0] += 1 }
         let name = subcommand == "clone" ? arguments.dropFirst(2).first : arguments.dropFirst().first
         log?.append((["tart", subcommand] + (subcommand == "list" ? [] : [name].compactMap { $0 })).joined(separator: " "))
         let fails = lock.withLock { () -> Bool in
@@ -242,7 +243,12 @@ func makeRunner(
     ssh: Config.SSH = .standard,
     provisioner: Config.Provisioner? = nil,
     github: GitHubService? = nil,
-    healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
+    healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
+    stopAfter: Int? = 1,
+    shutdownCoordinator: VMShutdownCoordinator? = nil,
+    control: RunnerControl = RunnerControl(),
+    logLevel: LogLevel = .critical,
+    logSink: LogFileSink? = nil
 ) -> Runner {
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
@@ -261,7 +267,7 @@ func makeRunner(
         provisioner: provisioner ?? .init(type: .script, script: .init(run: provisionerRun), github: nil),
         preRun: preRun,
         postRun: postRun,
-        stopAfter: 1,
+        stopAfter: stopAfter,
         healthCheck: healthCheck
     )
     return Runner(
@@ -271,12 +277,12 @@ func makeRunner(
         runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(),
         config: config,
-        shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-        control: RunnerControl(),
+        shutdownCoordinator: shutdownCoordinator ?? VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+        control: control,
         vmName: host.vmName,
         logLabel: host.vmName,
-        logLevel: .critical,
-        logSink: nil,
+        logLevel: logLevel,
+        logSink: logSink,
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: healthCheckProbeTimeout

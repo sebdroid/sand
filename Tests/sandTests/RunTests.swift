@@ -115,7 +115,7 @@ struct RunTests {
             .replacingOccurrences(of: "WORK_KEY", with: try s.key("work"))
         let config = try load(yaml)
 
-        let warnings = try Run.check(config, only: [], validator: ConfigValidator(detector: s.detector))
+        let warnings = try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector))
         let setup = try await s.make(config)
 
         #expect(warnings.allSatisfy { $0.severity == .warning })
@@ -124,14 +124,15 @@ struct RunTests {
     }
 
     @Test func aConfigThatServesNothingIsStillRefused() throws {
+        let s = try Setup()
         let config = try load("""
             runnerTypes:
               - { name: box, vm: { source: { type: local, name: golden } } }
             github:
-              - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [] }
+              - { appId: 1, privateKeyPath: \(try s.key("k")), organizations: [acme], offers: [] }
             """)
 
-        #expect(throws: ValidationError.self) { try Run.check(config, only: [], validator: ConfigValidator(detector: try Setup().detector)) }
+        #expect(throws: ValidationError.self) { try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector)) }
     }
 
     @Test func aWarmZeroEntryBuildsNoRunnerAndAddsTheScheduler() async throws {
@@ -296,7 +297,7 @@ struct RunTests {
             .replacingOccurrences(of: "~/.config/sand/other.pem", with: try s.key("other"))
         let config = try load(yaml)
 
-        _ = try Run.check(config, only: [], validator: ConfigValidator(detector: s.detector))
+        _ = try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector))
         let setup = try await s.make(config)
 
         #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1"])

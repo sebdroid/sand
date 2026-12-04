@@ -74,12 +74,18 @@ struct ConfigSafetyTests {
 }
 
 extension ConfigSafetyTests {
+    private static let privateKeyPath: String = {
+        let url = try! writeTempFile(contents: "key", suffix: ".pem")
+        try! FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url.path
+    }()
+
     private func githubRunner(name: String, mounts: [Config.DirectoryMount] = [], cacheHost: String?) -> Config.RunnerConfig {
         let github = GitHubProvisionerConfig(
             appId: 1,
             organization: "acme",
             repository: nil,
-            privateKeyPath: "/dev/null",
+            privateKeyPath: Self.privateKeyPath,
             runnerName: name,
             extraLabels: nil
         )

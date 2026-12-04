@@ -46,13 +46,33 @@ struct Runner: Sendable {
     static let defaultHealthCheckProbeTimeout: TimeInterval = 60
     static let healthCheckMaxProbeErrors = 3
 
-    enum RunnerError: Error {
+    enum RunnerError: LocalizedError {
         case missingGitHub
         case missingScript
         case invalidMountHostPath(String)
+        case cannotCreateDirectory(path: String, reason: String)
         case vmExitedBeforeIP
         case unsupportedRunnerPlatform(String)
         case iterationFailed(RestartReason)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingGitHub:
+                return "the github provisioner has no GitHub App configured"
+            case .missingScript:
+                return "the script provisioner has no run command"
+            case let .invalidMountHostPath(path):
+                return "mount host path is not a directory: \(path)"
+            case let .cannotCreateDirectory(path, reason):
+                return "cannot create directory \(path): \(reason)"
+            case .vmExitedBeforeIP:
+                return "the VM exited before it got an IP address"
+            case let .unsupportedRunnerPlatform(output):
+                return "unsupported runner platform: \(output.trimmingCharacters(in: .whitespacesAndNewlines))"
+            case let .iterationFailed(reason):
+                return "run did not complete: \(reason)"
+            }
+        }
     }
 
     init(

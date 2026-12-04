@@ -6,14 +6,34 @@ protocol URLSessionProtocol: Sendable {
 
 extension URLSession: URLSessionProtocol {}
 
-enum GitHubServiceError: Error {
-    case invalidResponse
+enum GitHubServiceError: LocalizedError {
+    case invalidResponse(url: String)
     case invalidURL(String)
     case httpError(status: Int, url: String, body: String)
+    case requestFailed(url: String, reason: String)
     case held(Hold)
     // A hold stopped a registration before its request went out, so GitHub made no runner.
     case heldBeforeSending(Hold)
     case missingRunnerID
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalidResponse(url):
+            return "GitHub API returned an unexpected response for \(url)"
+        case let .invalidURL(url):
+            return "not a valid GitHub API URL: \(url)"
+        case let .httpError(status, url, body):
+            struct Message: Decodable { let message: String }
+            guard let message = try? JSONDecoder().decode(Message.self, from: Data(body.utf8)).message else {
+                return "GitHub API returned \(status) for \(url)"
+            }
+            return "GitHub API returned \(status) for \(url): \(message.split(whereSeparator: \.isNewline).joined(separator: " "))"
+        case let .requestFailed(url, reason):
+            return "GitHub API request to \(url) failed: \(reason)"
+        case .held, .heldBeforeSending, .missingRunnerID:
+            return nil
+        }
+    }
 }
 
 struct JITRunner: Sendable, Equatable {
@@ -142,7 +162,7 @@ struct GitHubService: Sendable {
         guard let runner = response.runners.first(where: { $0.name == name }) else {
             return false
         }
-        _ = try await send(path: "\(runnersPath())/\(runner.id)", method: "DELETE", token: access.token, key: key(.registration, access.installation))
+        try await send(path: "\(runnersPath())/\(runner.id)", method: "DELETE", token: access.token, key: key(.registration, access.installation))
         return true
     }
 
@@ -205,6 +225,8 @@ struct GitHubService: Sendable {
             return "the server did not answer with an HTTP response"
         case GitHubServiceError.invalidURL(let url):
             return "\(url) is not a valid URL"
+        case GitHubServiceError.requestFailed(_, let reason):
+            return reason
         case GitHubServiceError.held(let hold), GitHubServiceError.heldBeforeSending(let hold):
             return "held until \(hold.untilDate)"
         case GitHubServiceError.missingRunnerID:
@@ -324,11 +346,15 @@ struct GitHubService: Sendable {
     }
 
     private func request<T: Decodable>(path: String, method: String, token: String, body: Data? = nil, key: HoldKey) async throws -> T {
-        let data = try await send(path: path, method: method, token: token, body: body, key: key)
-        return try Self.decoder().decode(T.self, from: data)
+        let (data, url) = try await send(path: path, method: method, token: token, body: body, key: key)
+        guard let value = try? Self.decoder().decode(T.self, from: data) else {
+            throw GitHubServiceError.invalidResponse(url: url.absoluteString)
+        }
+        return value
     }
 
-    private func send(path: String, method: String, token: String, body: Data? = nil, key: HoldKey) async throws -> Data {
+    @discardableResult
+    private func send(path: String, method: String, token: String, body: Data? = nil, key: HoldKey) async throws -> (Data, URL) {
         let exchange = try await exchange(path: path, method: method, token: token, body: body, key: key)
         if let hold = exchange.hold {
             throw GitHubServiceError.held(hold)
@@ -338,7 +364,7 @@ struct GitHubService: Sendable {
             let body = String(decoding: response.body.prefix(Self.maxErrorBodyBytes), as: UTF8.self)
             throw GitHubServiceError.httpError(status: response.status, url: exchange.url.absoluteString, body: body)
         }
-        return response.body
+        return (response.body, exchange.url)
     }
 
     // `hold` is the hold this answer placed: a rate limit, or a missing permission on a runner call, which
@@ -348,7 +374,12 @@ struct GitHubService: Sendable {
         if let holds, let hold = await holds.hold(for: key) {
             throw GitHubServiceError.held(hold)
         }
-        let response = try await transport.send(GitHubRequest(method: method, url: url, token: token, body: body))
+        let response: GitHubResponse
+        do {
+            response = try await transport.send(GitHubRequest(method: method, url: url, token: token, body: body))
+        } catch let error as URLError where error.code != .cancelled {
+            throw GitHubServiceError.requestFailed(url: url.absoluteString, reason: error.localizedDescription)
+        }
         if response.status == 401 {
             await credentials.dropToken(token)
         }

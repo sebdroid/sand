@@ -22,6 +22,8 @@ runners:
         run: ""
 EOF_CONFIG
 
-if "$SAND_BIN" validate --config "$config"; then
-  fail "expected validate to fail with invalid config"
-fi
+set +e
+"$SAND_BIN" validate --config "$config"
+status=$?
+set -e
+assert_eq 1 "$status"

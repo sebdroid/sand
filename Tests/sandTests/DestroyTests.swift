@@ -112,7 +112,7 @@ struct DestroyTests {
         let errors = ConfigValidator().validate(try Config.load(path: writeTempFile(contents: yaml).path)).filter { $0.severity == .error }.map(\.message)
         #expect(!errors.isEmpty)
 
-        await #expect(throws: ValidationError.self) { try await s.destroy(yaml, validationErrors: errors) }
+        await #expect(throws: CommandFailure(problems: errors)) { try await s.destroy(yaml, validationErrors: errors) }
 
         #expect(try s.index("DELETE 42") < s.index("tart stop \(Self.od1)"))
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.isEmpty == true)
