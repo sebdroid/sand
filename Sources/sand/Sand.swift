@@ -78,6 +78,8 @@ struct Run: AsyncParsableCommand {
         let runnerCache = RunnerCache()
         let githubCredentials = GitHubCredentialCache()
         let imageRefresh = ImageRefreshCoordinator(sources: runnerConfigs.map(\.vm.source))
+        let guestDetector = GuestOSDetector()
+        let macOSSlots = MacOSSlots(warmReservations: runnerConfigs.filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
         var runners: [Runner] = []
         var cleanupTargets: [VMShutdownCoordinator] = []
         var runnerControls: [RunnerControl] = []
@@ -109,7 +111,9 @@ struct Run: AsyncParsableCommand {
                 logLabel: logLabel,
                 logLevel: level,
                 logSink: logSink,
-                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil
+                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
+                macOSSlots: macOSSlots,
+                guestDetector: guestDetector
             )
             runners.append(runner)
         }

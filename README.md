@@ -118,6 +118,8 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 `vm.guest` (`macos` or `linux`) sets the guest's operating system. Without it sand reads it from the `config.json` Tart keeps for a pulled image or a local VM. `sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests, since a Mac runs at most two macOS VMs at a time. A `runners` entry whose guest sand cannot tell is not counted, but a runner type whose guest it cannot tell counts as macOS.
 
+If more than two warm entries boot macOS guests, `sand run` starts two of them in config order and the others wait for a free slot instead of failing to boot. Each entry takes its slot once its image is pulled and keeps it until the entry stops, so a waiting entry starts only after one of the first ones ends, for example after its `stopAfter` runs. For this count, an entry whose guest sand cannot tell is treated as macOS.
+
 ### GitHub Actions setup
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app

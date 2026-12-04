@@ -8,12 +8,14 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
     typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
     typealias LinesStartHandler = @Sendable (_ call: Int, _ lines: OutputLines?) -> ProcessHandle
+    typealias TartHook = @Sendable (_ arguments: [String]) async -> Void
 
     let vmName: String
     private let lock = NSLock()
     private var execHandlers: [(match: String, handler: ExecHandler)] = []
     private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
     private var ipHandlers: [Int: ExecHandler] = [:]
+    private var tartHooks: [String: TartHook] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
 
@@ -32,6 +34,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     /// The handler gets the command's line callback, so a fake run.sh can print lines.
     func onStart(_ match: String, withLines handler: @escaping LinesStartHandler) {
         lock.withLock { startHandlers.append((match, handler)) }
+    }
+
+    /// Runs before the fake answers a tart subcommand, such as "pull" or "clone".
+    func onTart(_ subcommand: String, _ hook: @escaping TartHook) {
+        lock.withLock { tartHooks[subcommand] = hook }
     }
 
     func onIP(wait: Int, _ handler: @escaping ExecHandler) {
@@ -100,6 +107,9 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     }
 
     private func tart(_ arguments: [String]) async throws -> ProcessResult {
+        if let hook = lock.withLock({ arguments.first.flatMap { tartHooks[$0] } }) {
+            await hook(arguments)
+        }
         switch arguments.first {
         case "list":
             let running = lock.withLock { vmRunning }

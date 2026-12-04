@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 struct Runner: Sendable {
     let tart: Tart
@@ -11,6 +12,9 @@ struct Runner: Sendable {
     let shutdownCoordinator: VMShutdownCoordinator
     let control: RunnerControl
     let vmName: String
+    let macOSSlots: MacOSSlots?
+    private let guestDetector: GuestOSDetector
+    private let slotSettled = SlotSettled()
     private let logger: Logger
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
@@ -46,7 +50,9 @@ struct Runner: Sendable {
         imageRefresh: ImageRefreshCoordinator? = nil,
         sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays,
         sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval,
-        healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
+        healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
+        macOSSlots: MacOSSlots? = nil,
+        guestDetector: GuestOSDetector = GuestOSDetector()
     ) {
         self.tart = tart
         self.github = github
@@ -58,6 +64,8 @@ struct Runner: Sendable {
         self.shutdownCoordinator = shutdownCoordinator
         self.control = control
         self.vmName = vmName
+        self.macOSSlots = macOSSlots
+        self.guestDetector = guestDetector
         let logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         let vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.logger = logger
@@ -79,6 +87,16 @@ struct Runner: Sendable {
     }
 
     func run() async throws {
+        do {
+            try await runIterations()
+        } catch {
+            await macOSSlots?.release(.warm(vmName))
+            throw error
+        }
+        await macOSSlots?.release(.warm(vmName))
+    }
+
+    private func runIterations() async throws {
         if let stopAfter = config.stopAfter {
             guard stopAfter > 0 else {
                 return
@@ -119,6 +137,15 @@ struct Runner: Sendable {
         }
     }
 
+    // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
+    private func takeMacOSSlot() async throws {
+        guard let macOSSlots, !slotSettled.value else {
+            return
+        }
+        _ = try await macOSSlots.acquireWarm(vmName, guest: guestDetector.guest(for: config.vm), logger: logger)
+        slotSettled.settle()
+    }
+
     private func runOnce() async throws {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
@@ -126,6 +153,7 @@ struct Runner: Sendable {
         let name = vmName
         let provisionerConfig = config.provisioner
         try await lifecycle.prepareSource()
+        try await takeMacOSSlot()
         let directoryMounts = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         let ssh: SSHClient
         switch try await lifecycle.boot(name: name, mounts: directoryMounts) {
@@ -381,5 +409,17 @@ struct Runner: Sendable {
             return
         }
         logger.error("\(stage) failed: \(String(describing: error))")
+    }
+}
+
+private final class SlotSettled: Sendable {
+    private let settled = Mutex(false)
+
+    var value: Bool {
+        settled.withLock { $0 }
+    }
+
+    func settle() {
+        settled.withLock { $0 = true }
     }
 }
