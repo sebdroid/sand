@@ -504,9 +504,11 @@ actor TrackedRunner: OnDemandRunnerEvents {
             await destroy()
             return
         }
-        if phase != .kept {
+        if record.phase != "kept" {
             stamp("kept")
             await records.put(record)
+        }
+        if phase != .kept {
             await setPhase(.kept)
         }
     }

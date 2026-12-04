@@ -179,7 +179,8 @@ final class SchedulerFixture: Sendable {
         warmReservations: [String] = [],
         warmRunners: [WarmRunnerInfo] = [],
         jitter: (@Sendable () -> Double)? = nil,
-        sleep: OnDemandScheduler.Sleep? = nil
+        sleep: OnDemandScheduler.Sleep? = nil,
+        listLimit: Duration = OnDemandScheduler.listLimit
     ) async throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("scheduler-\(UUID().uuidString)")
         let cache = try verifiedRunnerCache(in: directory)
@@ -239,6 +240,7 @@ final class SchedulerFixture: Sendable {
             clock: manual.clock,
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },
             jitter: jitter ?? { 0 },
+            listLimit: listLimit,
             logger: logger
         )
     }
@@ -287,6 +289,30 @@ final class SchedulerFixture: Sendable {
         }
         Issue.record("timed out waiting for \(what); phases \(await scheduler.runnerPhases.mapValues(\.name)), events: \(events)", sourceLocation: sourceLocation)
         throw CancellationError()
+    }
+
+    /// A VM that is cloned and running before the scheduler starts, as one a killed sand left behind.
+    func runVM(_ name: String) async throws {
+        let tart = Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical))
+        try await tart.clone(source: "golden", name: name)
+        _ = try tart.run(name: name)
+    }
+
+    static func record(
+        _ vm: String,
+        runnerName: String? = "macos-27-0a1b2",
+        runnerId: Int? = 42,
+        phase: String = "registered",
+        apiURL: String = "https://api.github.com",
+        appId: Int = 1,
+        registrationGone: Bool = false
+    ) -> OnDemandRecord {
+        let date = Date(timeIntervalSince1970: 1_799_999_000)
+        return OnDemandRecord(
+            vm: vm, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: apiURL, appId: appId,
+            scope: .organization("ios"), runnerName: runnerName, runnerId: runnerId, phase: phase,
+            registrationGone: registrationGone, createdAt: date, phaseSince: date
+        )
     }
 
     func recorded(_ vm: String) throws -> OnDemandRecord? {

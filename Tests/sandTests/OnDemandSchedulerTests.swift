@@ -365,6 +365,44 @@ struct OnDemandSchedulerTests {
 
     // MARK: Names
 
+    @Test func aRunningVMSandDidNotStartTakesASlotUntilItStops() async throws {
+        let f = try await SchedulerFixture()
+        try await f.runVM("by-hand")
+        f.demand.setJobs([f.job(7001), f.job(7002)])
+
+        await f.scheduler.step()
+        try await f.waitFor("one boot") { await f.phase(Self.od1) != nil }
+        try await f.settlePolls()
+        await f.scheduler.step()
+
+        #expect(await f.phase(Self.od2) == nil)
+        #expect(await f.slots.holders().contains(.foreign("by-hand")))
+        #expect(f.lines.count("no free macOS slot (held by ") >= 1)
+
+        try await Tart(processRunner: f.host, logger: Logger(label: "test", minimumLevel: .critical)).stop(name: "by-hand")
+        try await f.advance(.seconds(5))
+
+        try await f.waitFor("the second boot") { await f.phase(Self.od2) != nil }
+        #expect(!(await f.slots.holders().contains(.foreign("by-hand"))))
+    }
+
+    @Test func aTartListThatHangsHoldsABootBackOnlyForItsLimit() async throws {
+        let f = try await SchedulerFixture(listLimit: .milliseconds(50))
+        f.host.onTart("list") { _ in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the warning") { f.lines.count("not booting: cannot list VMs to pick a free name: tart list did not answer within") >= 1 }
+        try await f.advance(.seconds(5))
+
+        #expect(f.log.count("tart clone") == 0)
+        #expect(await f.phase(Self.od1) == nil)
+    }
+
     @Test func onDemandNamesSkipNumbersUsedByRecordsAndByTart() async throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let recorded = OnDemandRecord(

@@ -27,6 +27,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     static let imageRetry: Duration = .seconds(60)
     static let delayReloadLimit: Duration = .seconds(600)
     static let backoffReloadLimit: Duration = .seconds(300)
+    static let listLimit: Duration = .seconds(30)
 
     private struct Client {
         let source: JobDemandSource
@@ -52,6 +53,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         // What an idle stop charged, given back if the runner turns out busy after all.
         var idleStopCost: IdleStopCost?
         var ticking = false
+        // A recorded VM missing at start may still appear from a clone a killed sand left running.
+        var holdUntil: ContinuousClock.Instant?
+        // A record whose App the config no longer names: nothing is sent, deleted or destroyed for it.
+        var appMissing = false
+        var appErrorAt: ContinuousClock.Instant?
     }
 
     private struct IdleStopCost {
@@ -78,6 +84,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     private let routes: [ScheduledRoute]
     private let routesByIndex: [Int: ScheduledRoute]
+    private let apps: Set<AppIdentity>
     private let typeNames: [TypeKey: String]
     private let slots: MacOSSlots
     private let records: OnDemandRecords
@@ -87,6 +94,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let clock: DemandClock
     private let sleep: Sleep
     private let jitter: @Sendable () -> Double
+    private let listLimit: Duration
     private let logger: Logger
 
     private var clients: [Client]
@@ -110,12 +118,14 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var stepAgain = false
     private var shuttingDown = false
     private var shutdownTask: Task<Void, Never>?
+    private var lastForeignCheck: ContinuousClock.Instant?
 
     init(
         routes: [ScheduledRoute],
         clients: [JobDemandSource],
         warmRunners: [WarmRunnerInfo] = [],
         registrations: RunnerRegistrations,
+        apps: Set<AppIdentity>? = nil,
         records: OnDemandRecords,
         slots: MacOSSlots,
         environment: OnDemandEnvironment,
@@ -123,11 +133,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
         jitter: @escaping @Sendable () -> Double = { Double.random(in: 0..<BootPacing.jitterLimit) },
+        listLimit: Duration = OnDemandScheduler.listLimit,
         logger: Logger
     ) {
         self.routes = routes
         routesByIndex = Dictionary(routes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
         typeNames = Dictionary(routes.map { ($0.type, $0.typeName) }, uniquingKeysWith: { first, _ in first })
+        self.apps = apps ?? Set(routes.map { AppIdentity(apiURL: $0.apiURL, appId: $0.appId) })
         self.clients = clients.map { Client(source: $0, routes: Set($0.routes.map(\.index))) }
         let start = clock.instant()
         for info in warmRunners {
@@ -141,6 +153,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.clock = clock
         self.sleep = sleep
         self.jitter = jitter
+        self.listLimit = listLimit
         self.logger = logger
     }
 
@@ -154,10 +167,17 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // MARK: Running
 
+    // Cleanup of recorded runners starts here, in parallel and without holding up the warm runners. Without a
+    // served on-demand route, run returns once every record it can act on is resolved.
     func run() async {
         await loadIfNeeded()
+        await startCleanup()
+        let servesOnDemand = routes.contains { $0.served && $0.onDemand }
         while !Task.isCancelled, !shuttingDown {
             await tick()
+            if !servesOnDemand, runners.values.allSatisfy(\.appMissing) {
+                return
+            }
             do {
                 try await sleep(nextWake())
             } catch {
@@ -187,12 +207,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await loadIfNeeded()
         let now = clock.instant()
         await records.flush()
-        await checkForeignVMs()
         prepareImages(now: now)
         scopeHolds = scopeHolds.filter { $0.value.until > now }
         for vm in runners.keys {
             tickRunner(vm)
         }
+        repeatMissingApps(now: now)
+        await checkForeignVMs(now: now)
         await step()
     }
 
@@ -520,7 +541,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let listed: [Tart.ListedVM]
         do {
-            listed = try await environment.tart.list()
+            listed = try await listCountingForeign()
         } catch {
             logger.warning("not booting: cannot list VMs to pick a free name: \(String(describing: error))")
             return
@@ -639,7 +660,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     private func tickRunner(_ vm: String) {
-        guard let tracked = runners[vm], !tracked.ticking else {
+        guard let tracked = runners[vm], !tracked.ticking, !tracked.appMissing, tracked.holdUntil.map({ clock.instant() >= $0 }) ?? true else {
             return
         }
         runners[vm]?.ticking = true
@@ -765,29 +786,71 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // MARK: Foreign VMs and images
 
-    // Running macOS VMs this process did not start count against the slots of on-demand boots only.
-    private func checkForeignVMs() async {
-        guard routes.contains(where: { $0.served && $0.onDemand && countsAsMacOS($0) }) else {
+    // Running macOS VMs this process did not start count against the slots of on-demand boots only. Every boot
+    // lists them first, so a tick needs to list only to notice that a foreign VM ended, at most once per tick.
+    private func checkForeignVMs(now: ContinuousClock.Instant) async {
+        guard countsForeignVMs, lastForeignCheck.map({ now - $0 >= Self.tickInterval }) ?? true,
+              await slots.holders().contains(where: { if case .foreign = $0 { true } else { false } }) else {
             return
         }
-        let listed: [Tart.ListedVM]
+        lastForeignCheck = now
         do {
-            listed = try await environment.tart.list()
+            _ = try await listCountingForeign()
         } catch {
             logger.warning("cannot list VMs to count the macOS slots: \(String(describing: error))")
-            return
         }
-        let held = Set(await slots.holders().compactMap { holder -> String? in
+    }
+
+    private var countsForeignVMs: Bool {
+        routes.contains { $0.served && $0.onDemand && countsAsMacOS($0) }
+    }
+
+    private func listCountingForeign() async throws -> [Tart.ListedVM] {
+        // Names held before or after the list both count, so a VM that ends while the list runs is not taken for foreign.
+        let oursBefore = Set(runners.keys)
+        let heldBefore = await heldNames()
+        let listed = try await listVMs()
+        guard countsForeignVMs else {
+            return listed
+        }
+        let held = heldBefore.union(await heldNames())
+        let ours = oursBefore.union(runners.keys).union(warmRunners.keys)
+        let foreign = listed.filter { vm in
+            vm.running && !held.contains(vm.name) && !ours.contains(vm.name) && environment.guestDetector.guest(vmNamed: vm.name) != .linux
+        }
+        await slots.setForeign(Set(foreign.map(\.name)))
+        return listed
+    }
+
+    // tart list has no limit of its own, and a hung one must not stall the passes that retry deletes and teardowns.
+    private func listVMs() async throws -> [Tart.ListedVM] {
+        let tart = environment.tart
+        let limit = listLimit
+        return try await withThrowingTaskGroup(of: [Tart.ListedVM]?.self) { group in
+            group.addTask {
+                try await tart.list()
+            }
+            group.addTask {
+                try await Task.sleep(for: limit)
+                return nil
+            }
+            defer {
+                group.cancelAll()
+            }
+            guard let first = try await group.next(), let listed = first else {
+                throw ListTimeout(limit: limit)
+            }
+            return listed
+        }
+    }
+
+    private func heldNames() async -> Set<String> {
+        Set(await slots.holders().compactMap { holder -> String? in
             if case .foreign = holder {
                 return nil
             }
             return holder.name
         })
-        let ours = Set(runners.keys).union(warmRunners.keys)
-        let foreign = listed.filter { vm in
-            vm.running && !held.contains(vm.name) && !ours.contains(vm.name) && environment.guestDetector.guest(vmNamed: vm.name) != .linux
-        }
-        await slots.setForeign(Set(foreign.map(\.name)))
     }
 
     // Images are pulled one at a time outside any slot, so a first pull of a large image holds no slot.
@@ -1003,7 +1066,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         pollTasks = [:]
         preparerTask?.cancel()
-        let trackers = runners.values.map(\.tracker)
+        // A record still inside its wait for a missing clone stays for the next start, which waits again.
+        let now = clock.instant()
+        let trackers = runners.values.filter { !$0.appMissing && $0.holdUntil.map { now >= $0 } ?? true }.map(\.tracker)
         guard !trackers.isEmpty else {
             await records.flush()
             return
@@ -1025,7 +1090,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await records.flush()
     }
 
-    private static func wait(for task: Task<Void, Never>, atMost limit: Duration, sleep: @escaping Sleep) async {
+    static func wait(for task: Task<Void, Never>, atMost limit: Duration, sleep: @escaping Sleep) async {
         let sleeper = Task { try? await sleep(limit) }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let once = ResumeOnce(continuation)
@@ -1039,6 +1104,102 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
         }
         sleeper.cancel()
+    }
+
+    // MARK: Cleanup at start
+
+    // Kept slots were counted before the task group started, from a list of its own. Each record's tracker owns
+    // exactly the slot counted for it, and one that runs now but was not counted is added.
+    private func startCleanup() async {
+        let state = await records.state
+        let listed: [Tart.ListedVM]?
+        do {
+            listed = try await environment.tart.list()
+        } catch {
+            logger.warning("cannot list VMs before the cleanup of recorded runners: \(String(describing: error))")
+            listed = nil
+        }
+        if let listed {
+            warnUnrecorded(listed, state: state)
+        }
+        let now = clock.instant()
+        let counted = Set(await slots.holders())
+        let recorded = state.runners.filter { runners[$0.vm] == nil }
+        if !recorded.isEmpty {
+            logger.info("cleaning up \(recorded.count) recorded on-demand runners")
+        }
+        for record in recorded {
+            let phase = RecordCleanup.startPhase(record, listed: listed)
+            let runs = RecordCleanup.runs(record, listed: listed)
+            let client = clients.firstIndex { $0.source.host.apiURL == record.apiURL && $0.source.appId == record.appId }
+            let hostLogger = environment.logger("host.\(record.vm)")
+            let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(record.vm)"))
+            var slot: MacOSSlots.Holder?
+            if counted.contains(.kept(record.vm)) {
+                slot = .kept(record.vm)
+            } else if runs, record.guest != GuestOS.linux.rawValue {
+                await slots.addKept(record.vm)
+                slot = .kept(record.vm)
+            }
+            let tracker = TrackedRunner(
+                record: record,
+                phase: phase,
+                recordWritten: true,
+                slot: slot,
+                slots: slots,
+                records: records,
+                registrations: registrations,
+                teardown: VMTeardown(tart: tart, logger: hostLogger),
+                control: RunnerControl(),
+                delegate: self,
+                clock: clock,
+                retryInterval: client.map { clients[$0].source.pollInterval } ?? topLevelPollInterval,
+                logger: hostLogger
+            )
+            var tracked = Tracked(
+                tracker: tracker,
+                routeIndex: routes.first { $0.label == record.route }?.index,
+                client: client,
+                job: nil,
+                scope: record.scope,
+                startedAt: now,
+                view: TrackedRunnerView(phase: phase, record: record)
+            )
+            if RecordCleanup.needsRequest(record), !apps.contains(RecordCleanup.app(of: record)) {
+                tracked.appMissing = true
+                tracked.appErrorAt = now
+                logger.error(RecordCleanup.missingApp(record))
+            } else if record.runnerName == nil, !record.registrationGone, let listed, !listed.contains(where: { $0.name == record.vm }) {
+                tracked.holdUntil = now + RecordCleanup.missingCloneRecheck
+            }
+            runners[record.vm] = tracked
+            tickRunner(record.vm)
+        }
+    }
+
+    // sand never deletes a VM it did not record, but one that looks like its own is worth a word.
+    private func warnUnrecorded(_ listed: [Tart.ListedVM], state: OnDemandState) {
+        let recorded = Set(state.runners.map { $0.vm.lowercased() })
+        let prefixes = Set(routes.filter(\.served).map { "\($0.typeName.lowercased())-od" })
+        for vm in listed where !recorded.contains(vm.name.lowercased()) && runners[vm.name] == nil {
+            let name = vm.name.lowercased()
+            let looksOnDemand = prefixes.contains { prefix in
+                name.hasPrefix(prefix) && name.count > prefix.count && name.dropFirst(prefix.count).allSatisfy { $0.isASCII && $0.isWholeNumber }
+            }
+            if looksOnDemand {
+                logger.warning("VM \(vm.name) looks like an on-demand VM but has no record; sand leaves it alone. Delete it with tart delete and its runner in GitHub's runner settings if it is not yours.")
+            }
+        }
+    }
+
+    private func repeatMissingApps(now: ContinuousClock.Instant) {
+        for (vm, tracked) in runners where tracked.appMissing {
+            if let last = tracked.appErrorAt, now - last < RecordCleanup.missingAppRepeat {
+                continue
+            }
+            runners[vm]?.appErrorAt = now
+            logger.error(RecordCleanup.missingApp(tracked.view.record))
+        }
     }
 
     // MARK: Text
@@ -1071,6 +1232,14 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     private func date(of instant: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Date {
         clock.date().addingTimeInterval(-(now - instant).seconds)
+    }
+}
+
+struct ListTimeout: Error, CustomStringConvertible {
+    let limit: Duration
+
+    var description: String {
+        "tart list did not answer within \(DoctorJobs.describe(limit))"
     }
 }
 

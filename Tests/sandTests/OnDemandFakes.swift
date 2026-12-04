@@ -15,6 +15,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
     private var checkAnswers: [RunnerCheck] = [.gone]
     private var findAnswers: [NameLookup] = [.none]
     private var registerGate: (@Sendable () async -> Void)?
+    private var deleteGate: (@Sendable () async -> Void)?
     private var names: [String] = []
 
     init(log: EventLog) {
@@ -46,6 +47,11 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
         lock.withLock { registerGate = gate }
     }
 
+    /// Each DELETE waits in the gate after it is logged, as a request in flight does.
+    func holdDeletes(_ gate: @escaping @Sendable () async -> Void) {
+        lock.withLock { deleteGate = gate }
+    }
+
     func register(apiURL: String, appId: Int, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
         log.append("register \(name)")
         let gate = lock.withLock { () -> (@Sendable () async -> Void)? in
@@ -58,6 +64,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
 
     func delete(_ registration: RecordedRegistration) async -> DeleteAnswer {
         log.append("DELETE \(registration.runnerId ?? 0)")
+        await lock.withLock { deleteGate }?()
         return lock.withLock { next(&deleteAnswers) }
     }
 
