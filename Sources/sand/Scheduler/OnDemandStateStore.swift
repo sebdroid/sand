@@ -1,0 +1,280 @@
+import Foundation
+
+struct OnDemandRecord: Codable, Sendable, Equatable {
+    let vm: String
+    let route: String
+    let type: String
+    let guest: String
+    let apiURL: String
+    let appId: Int
+    let scope: RunnerScope
+    var runnerName: String?
+    var runnerId: Int?
+    var phase: String
+    var registrationGone: Bool
+    let createdAt: Date
+    var phaseSince: Date
+}
+
+struct RecordedBootDelay: Codable, Sendable, Equatable {
+    let route: String
+    let labels: [String]
+    let wasted: Int
+    let until: Date
+}
+
+struct RecordedBackoff: Codable, Sendable, Equatable {
+    let key: String
+    let failures: Int
+    let until: Date
+    let lastError: String
+}
+
+struct OnDemandState: Codable, Sendable, Equatable {
+    static let currentVersion = 1
+
+    var version = OnDemandState.currentVersion
+    var pid: Int32
+    var runners: [OnDemandRecord] = []
+    var bootDelays: [RecordedBootDelay] = []
+    var backoffs: [RecordedBackoff] = []
+}
+
+enum OnDemandStateError: Error, Equatable, CustomStringConvertible {
+    case locked(path: String, pid: Int32?)
+    case lockFailed(path: String, reason: String)
+    case unreadable(path: String, reason: String)
+    case unknownVersion(path: String, version: Int)
+    case writeFailed(path: String, reason: String)
+
+    var description: String {
+        switch self {
+        case let .locked(path, pid):
+            let holder = pid.map { "pid \($0)" } ?? "another process"
+            return "\(path) is locked by \(holder)"
+        case let .lockFailed(path, reason):
+            return "cannot lock \(path): \(reason)"
+        case let .unreadable(path, reason):
+            return "cannot read \(path): \(reason)"
+        case let .unknownVersion(path, version):
+            return "\(path) has version \(version); this sand reads version \(OnDemandState.currentVersion)"
+        case let .writeFailed(path, reason):
+            return "cannot write \(path): \(reason)"
+        }
+    }
+}
+
+// The calls that make a write durable, replaceable so a test can see their order.
+struct StateFileCalls: Sendable {
+    var fullSync: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
+    var rename: @Sendable (_ from: String, _ to: String) -> Int32
+    var syncDirectory: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
+
+    static let system = StateFileCalls(
+        // Plain fsync on macOS does not reach stable storage. F_FULLFSYNC fails on file systems that lack it,
+        // where fsync is the most there is.
+        fullSync: { descriptor, _ in
+            fcntl(descriptor, F_FULLFSYNC) == 0 ? 0 : fsync(descriptor)
+        },
+        rename: { from, to in Darwin.rename(from, to) },
+        syncDirectory: { descriptor, _ in fsync(descriptor) }
+    )
+}
+
+// The records of on-demand runners, owned by one sand process at a time through an flock on a lock file.
+// Every write replaces the whole file, so a crash leaves the old state or the new one.
+final class OnDemandStateStore: @unchecked Sendable {
+    static let fileName = "on-demand.json"
+    static let lockName = "on-demand.lock"
+    static let directoryMode: mode_t = 0o700
+    static let fileMode: mode_t = 0o600
+
+    let directory: URL
+    let lockDescriptor: Int32
+    private let calls: StateFileCalls
+    private let lock = NSLock()
+
+    private init(directory: URL, lockDescriptor: Int32, calls: StateFileCalls) {
+        self.directory = directory
+        self.lockDescriptor = lockDescriptor
+        self.calls = calls
+    }
+
+    deinit {
+        close(lockDescriptor)
+    }
+
+    static func defaultDirectory(home: URL) -> URL {
+        home.appendingPathComponent(".local/state/sand", isDirectory: true)
+    }
+
+    static func fileURL(directory: URL) -> URL {
+        directory.appendingPathComponent(fileName)
+    }
+
+    static func lockURL(directory: URL) -> URL {
+        directory.appendingPathComponent(lockName)
+    }
+
+    static func fileExists(directory: URL) -> Bool {
+        FileManager.default.fileExists(atPath: fileURL(directory: directory).path)
+    }
+
+    // O_CLOEXEC keeps tart and ssh children, which can outlive a killed sand, from holding the lock.
+    static func open(directory: URL, calls: StateFileCalls = .system) throws -> OnDemandStateStore {
+        let path = lockURL(directory: directory).path
+        do {
+            try prepareDirectory(directory)
+        } catch {
+            throw OnDemandStateError.lockFailed(path: path, reason: "\(error)")
+        }
+        let descriptor = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, fileMode)
+        guard descriptor >= 0 else {
+            throw OnDemandStateError.lockFailed(path: path, reason: lastError())
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(descriptor)
+            if code == EWOULDBLOCK {
+                throw OnDemandStateError.locked(path: path, pid: holderPID(lockPath: path))
+            }
+            throw OnDemandStateError.lockFailed(path: path, reason: String(cString: strerror(code)))
+        }
+        let pid = Data("\(getpid())\n".utf8)
+        guard fchmod(descriptor, fileMode) == 0, ftruncate(descriptor, 0) == 0,
+              pid.withUnsafeBytes({ pwrite(descriptor, $0.baseAddress, $0.count, 0) }) == pid.count else {
+            let reason = lastError()
+            close(descriptor)
+            throw OnDemandStateError.lockFailed(path: path, reason: reason)
+        }
+        return OnDemandStateStore(directory: directory, lockDescriptor: descriptor, calls: calls)
+    }
+
+    static func readWithoutLock(directory: URL) throws -> OnDemandState? {
+        try readState(at: fileURL(directory: directory))
+    }
+
+    func read() throws -> OnDemandState {
+        try Self.readState(at: Self.fileURL(directory: directory)) ?? OnDemandState(pid: getpid())
+    }
+
+    func write(_ state: OnDemandState) throws {
+        var state = state
+        state.pid = getpid()
+        let file = Self.fileURL(directory: directory).path
+        let data: Data
+        do {
+            data = try Self.encoder().encode(state)
+        } catch {
+            throw OnDemandStateError.writeFailed(path: file, reason: "\(error)")
+        }
+        try lock.withLock {
+            try replace(file: file, with: data)
+        }
+    }
+
+    private func replace(file: String, with data: Data) throws {
+        let temporary = file + ".tmp"
+        func failure(_ reason: String) -> OnDemandStateError {
+            .writeFailed(path: file, reason: reason)
+        }
+        do {
+            try Self.prepareDirectory(directory)
+        } catch {
+            throw failure("\(error)")
+        }
+        let descriptor = Darwin.open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, Self.fileMode)
+        guard descriptor >= 0 else {
+            throw failure("\(temporary): \(Self.lastError())")
+        }
+        do {
+            guard fchmod(descriptor, Self.fileMode) == 0 else {
+                throw failure("\(temporary): \(Self.lastError())")
+            }
+            do {
+                try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
+            } catch {
+                throw failure("\(temporary): \(error.localizedDescription)")
+            }
+            guard calls.fullSync(descriptor, temporary) == 0 else {
+                throw failure("\(temporary): \(Self.lastError())")
+            }
+        } catch {
+            close(descriptor)
+            throw error
+        }
+        close(descriptor)
+        guard calls.rename(temporary, file) == 0 else {
+            throw failure(Self.lastError())
+        }
+        let directoryPath = directory.path
+        let directoryDescriptor = Darwin.open(directoryPath, O_RDONLY | O_CLOEXEC)
+        guard directoryDescriptor >= 0 else {
+            throw failure("\(directoryPath): \(Self.lastError())")
+        }
+        defer { close(directoryDescriptor) }
+        guard calls.syncDirectory(directoryDescriptor, directoryPath) == 0 else {
+            throw failure("\(directoryPath): \(Self.lastError())")
+        }
+    }
+
+    private static func readState(at url: URL) throws -> OnDemandState? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        } catch {
+            throw OnDemandStateError.unreadable(path: url.path, reason: error.localizedDescription)
+        }
+        struct Version: Decodable { let version: Int }
+        let decoder = decoder()
+        do {
+            let version = try decoder.decode(Version.self, from: data).version
+            guard version == OnDemandState.currentVersion else {
+                throw OnDemandStateError.unknownVersion(path: url.path, version: version)
+            }
+            return try decoder.decode(OnDemandState.self, from: data)
+        } catch let error as OnDemandStateError {
+            throw error
+        } catch {
+            throw OnDemandStateError.unreadable(path: url.path, reason: "not a state file of this sand (\(error.localizedDescription))")
+        }
+    }
+
+    private static func prepareDirectory(_ directory: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !manager.fileExists(atPath: directory.path) {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: directoryMode])
+        }
+        let mode = (try manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        if mode.map({ mode_t($0) & 0o777 }) != directoryMode {
+            try manager.setAttributes([.posixPermissions: directoryMode], ofItemAtPath: directory.path)
+        }
+    }
+
+    private static func holderPID(lockPath: String) -> Int32? {
+        guard let text = try? String(contentsOfFile: lockPath, encoding: .utf8) else {
+            return nil
+        }
+        return Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func lastError() -> String {
+        String(cString: strerror(errno))
+    }
+
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}
