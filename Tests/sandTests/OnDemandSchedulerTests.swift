@@ -239,6 +239,66 @@ struct OnDemandSchedulerTests {
         #expect(f.manual.clock.instant() == f.manual.at(.seconds(30)))
     }
 
+    @Test func aWarmRunnersTakeHoldsTheJobItWasServingUntilAPollShowsIt() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        try await f.waitFor("the warm runner serving") { f.lines.count("[info] sand.on-demand job 7001: served by warm-a (listening)") == 1 }
+
+        await f.scheduler.warmRunner("warm-a", didEnter: .busy)
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: warm-a has just taken a job") == 1 }
+        try await f.advance(.seconds(5))
+        #expect(await f.phase(Self.od1) == nil)
+
+        try await f.advance(.seconds(25))
+        try await f.waitFor("the boot once a settled poll still lists the job") { f.demand.recheckCount == 1 }
+    }
+
+    @Test func aRunnerThatTookAJobAndEndedGivesItBackAtOnce() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.sessions.session(1).end(exitCode: 1)
+
+        try await f.waitFor("a boot for the job still queued") { f.demand.recheckCount == 2 }
+        #expect(f.log.count("tart delete \(Self.od1)") == 1)
+        #expect(f.manual.clock.instant() == f.manual.at(.zero))
+    }
+
+    @Test func aRunnerStoppedIdleThatTakesANewJobHoldsItFromABoot() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.demand.setJobs([])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(240))
+
+        let open = Mutex(false)
+        f.demand.holdPolls {
+            while !open.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([f.job(7002)])
+        f.registrations.onDelete(.busy("Runner is currently running a job and cannot be deleted."))
+        f.manual.advance(by: .seconds(30))
+        await f.scheduler.tick()
+        try await f.waitForPhase(Self.od1, "busy")
+        open.withLock { $0 = true }
+        try await f.settlePolls()
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7002: \(Self.od1) has just taken a job") == 1 }
+
+        #expect(await f.phase(Self.od2) == nil)
+        #expect(f.demand.recheckCount == 1)
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {
