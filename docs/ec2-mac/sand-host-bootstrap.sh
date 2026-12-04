@@ -70,9 +70,11 @@ readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
 readonly pf_marker=/private/var/db/sand/guest-imds-blocked
 readonly pf_marker_max_age=180
 
+# user-data.sh leaves Homebrew out of PATH, and on Amazon's macOS AMIs the AWS CLI can be only there.
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 work=
+aws_cli=
 trap '[[ -z $work ]] || rm -rf "$work"' EXIT
 
 note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
@@ -286,15 +288,20 @@ phase_install() {
   note "install done"
 }
 
+find_aws_cli() {
+  aws_cli=$(command -v aws) || die "the AWS CLI is not installed; looked for aws in ${PATH//:/, }"
+  note "using the AWS CLI at $aws_cli"
+}
+
 fetch_parameter() {
   local name=$1 out=$2
-  aws ssm get-parameter --region "$region" --name "$name" --with-decryption --query Parameter.Value --output text >"$out" || die "could not read parameter $name"
+  "$aws_cli" ssm get-parameter --region "$region" --name "$name" --with-decryption --query Parameter.Value --output text >"$out" || die "could not read parameter $name"
   [[ -s $out ]] || die "parameter $name is empty"
 }
 
 fetch_secret() {
   local name=$1 out=$2
-  aws secretsmanager get-secret-value --region "$region" --secret-id "$name" --query SecretString --output text >"$out" || die "could not read secret $name"
+  "$aws_cli" secretsmanager get-secret-value --region "$region" --secret-id "$name" --query SecretString --output text >"$out" || die "could not read secret $name"
   case $(<"$out") in
     None) die "secret $name has no string value; store it with --secret-string, not --secret-binary" ;;
     '') die "secret $name is empty" ;;
@@ -327,7 +334,7 @@ phase_configure() {
     [[ -n $region ]] || die "--region is required with $option"
     require_match --region "$region" '^[a-z0-9-]+$'
     require_match "$option" "$prefix" "$pattern"
-    command -v aws >/dev/null || die "the AWS CLI is not installed"
+    find_aws_cli
     [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
     note "reading ${kind}s under $prefix"
     fetch_$kind "$prefix/github-app-private-key" "$work/github-app.pem"
