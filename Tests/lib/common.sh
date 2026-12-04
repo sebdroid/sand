@@ -300,6 +300,10 @@ ssh_exec() {
   local ip="$1"
   shift
   SSH_ASKPASS="$SAND_BIN" SSH_ASKPASS_REQUIRE=force SAND_ASKPASS_PASSWORD="$SAND_E2E_SSH_PASSWORD" ssh \
+    -F none \
+    -o PreferredAuthentications=password \
+    -o PubkeyAuthentication=no \
+    -o IdentitiesOnly=yes \
     -o NumberOfPasswordPrompts=1 \
     -o ConnectTimeout=5 \
     -o LogLevel=ERROR \
