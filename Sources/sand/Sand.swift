@@ -55,7 +55,8 @@ struct Run: AsyncParsableCommand {
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
         try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
-        let config = try Config.loadForCommand(path: config)
+        let snapshot = try ConfigFile.readForCommand(path: config)
+        let config = try Config.loadForCommand(snapshot)
         let guestDetector = GuestOSDetector()
         for warning in try Self.check(config, path: self.config, only: only, validator: ConfigValidator(detector: guestDetector)) {
             logger.warning("\(warning.message)")

@@ -538,8 +538,11 @@ struct Config: Decodable, Sendable {
     }
 
     static func load(path: String) throws -> Config {
-        let expandedPath = expandPath(path)
-        guard let contents = String(data: try Data(contentsOf: URL(fileURLWithPath: expandedPath)), encoding: .utf8) else {
+        try load(data: Data(contentsOf: URL(fileURLWithPath: expandPath(path))))
+    }
+
+    static func load(data: Data) throws -> Config {
+        guard let contents = String(data: data, encoding: .utf8) else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
         let decoder = YAMLDecoder()
