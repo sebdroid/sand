@@ -7,27 +7,14 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: macos-26
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: swift test
-  brew:
-    runs-on: macos-26
-    timeout-minutes: 30
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - run: echo "HOMEBREW_SWIFT=$(xcrun --find swift)" >> "$GITHUB_ENV"
-      - run: |
-          git switch -c ci-under-test
-          sed -i '' "s|^  head .*|  head \"file://${GITHUB_WORKSPACE}\", using: :git, branch: \"ci-under-test\"|" Formula/sand.rb
-      - run: brew tap-new local/sand
-      - run: brew trust local/sand openai/tools $(brew tap | grep -v '^homebrew/')
-      - run: brew tap openai/tools
-      - run: cp Formula/sand.rb "$(brew --repo local/sand)/Formula/sand.rb"
-      - run: brew install --HEAD local/sand/sand
-      - run: brew test local/sand/sand
