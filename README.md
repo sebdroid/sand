@@ -120,6 +120,8 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
 
+Each runner gets its own single-use just-in-time config from GitHub, so the VM never sees a registration token. Sand sets its labels to `self-hosted`, the OS, the architecture, `sand`, then `extraLabels`. Set `registration: token` to register with `config.sh` and a registration token instead.
+
 #### GitHub Enterprise
 
 Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com instead of github.com:
@@ -175,6 +177,7 @@ runners:
         repository: my-repo
         privateKeyPath: ~/my-app.private-key.pem
         runnerName: runner-1
+        registration: jit   # or token
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30
