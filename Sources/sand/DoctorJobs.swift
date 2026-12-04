@@ -334,6 +334,27 @@ enum DoctorJobs {
         return formatter.string(from: date)
     }
 
+    // Job names, labels and error texts come from GitHub, and whoever can push a workflow chooses a job's name.
+    static func printable(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: isControl) else {
+            return text
+        }
+        var result = ""
+        for scalar in text.unicodeScalars {
+            if isControl(scalar) {
+                let hex = String(scalar.value, radix: 16)
+                result += hex.count == 1 ? "\\x0\(hex)" : "\\x\(hex)"
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    private static func isControl(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+    }
+
     private static func count(_ value: Int, _ one: String, _ many: String) -> String {
         "\(value) \(value == 1 ? one : many)"
     }
@@ -343,15 +364,15 @@ enum DoctorJobs {
         var issues: [ConfigValidationIssue] = []
 
         mutating func line(_ text: String) {
-            lines.append(text)
+            lines.append(DoctorJobs.printable(text))
         }
 
         mutating func error(_ message: String) {
-            issues.append(ConfigValidationIssue(severity: .error, message: message))
+            issues.append(ConfigValidationIssue(severity: .error, message: DoctorJobs.printable(message)))
         }
 
         mutating func warning(_ message: String) {
-            issues.append(ConfigValidationIssue(severity: .warning, message: message))
+            issues.append(ConfigValidationIssue(severity: .warning, message: DoctorJobs.printable(message)))
         }
     }
 }

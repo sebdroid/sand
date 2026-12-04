@@ -7,7 +7,7 @@ struct DoctorJobsTests {
         await DoctorJobs.run(config: fixture.config, session: fixture.session, auth: auth, guest: { $0.guestOverride }, clock: fixture.manual.clock)
     }
 
-    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"]) throws -> DemandFixture {
+    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"], job: String? = nil) throws -> DemandFixture {
         let fixture = try DemandFixture(config)
         fixture.answerInstallation(1234, for: "ios", permissions: permissions)
         fixture.answerToken(1234)
@@ -15,7 +15,7 @@ struct DoctorJobsTests {
         fixture.answerGroups("ios")
         fixture.answerRuns("ios/app", "queued", [runJSON(7)])
         fixture.answerRuns("ios/app", "in_progress")
-        fixture.answerJobs("ios/app", run: 7, [jobJSON(456, run: 7, labels: labels)])
+        fixture.answerJobs("ios/app", run: 7, [job ?? jobJSON(456, run: 7, labels: labels)])
         return fixture
     }
 
@@ -39,6 +39,20 @@ struct DoctorJobsTests {
         #expect(issues.isEmpty)
         let text = (lines + issues.map(\.message)).joined(separator: "\n")
         #expect(!text.contains("ghs_secret") && !text.contains("jwt") && !text.contains("Bearer"))
+    }
+
+    @Test func controlCharactersFromGitHubAreEscaped() async throws {
+        let job = jobJSON(456, run: 7, labels: ["self-hosted", #"mac\u001b[2J\nnext"#])
+            .replacingOccurrences(of: #""name":"build""#, with: #""name":"b\u001b[31mad\u0007\u009b""#)
+        let fixture = try organization(job: job)
+
+        let (lines, issues) = await run(fixture)
+
+        let text = (lines + issues.map(\.message)).joined(separator: "\n")
+        #expect(text.contains(#""b\x1b[31mad\x07\x9b""#))
+        #expect(text.contains(#"mac\x1b[2J\x0anext"#))
+        #expect(!text.unicodeScalars.contains { ($0.value < 0x20 && $0 != "\n") || (0x7F...0x9F).contains($0.value) })
+        #expect(DoctorJobs.printable("plain text, with spaces") == "plain text, with spaces")
     }
 
     @Test func onlyGetRequestsAreSentApartFromTheTokenMint() async throws {
