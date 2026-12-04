@@ -31,6 +31,7 @@ func demandRoute(
         index: index,
         typeIndex: typeIndex,
         entry: entry,
+        runner: nil,
         title: "route \(index)",
         labels: labels,
         organizations: organizations,
@@ -213,6 +214,32 @@ struct JobRoutingTests {
 
         context.visibilityFailures = ["ios/app": "no answer: timed out"]
         #expect(JobRouting.match(job, context: context) == .unmatched(.groupUnknown(group: "enterprise-macs", reason: "runner group enterprise-macs could not be checked for ios/app: no answer: timed out")))
+    }
+
+    @Test func servingRoutesLeaveOutARouteWhoseGroupDeniesTheRepository() {
+        let mac = ["self-hosted", "macOS", "ARM64", "sand", "macos-27"]
+        let routes = [
+            demandRoute(index: 0, labels: mac),
+            demandRoute(index: 1, typeIndex: 1, labels: mac, runnerGroup: "macos"),
+            demandRoute(index: 2, labels: mac + ["xcode"]),
+            demandRoute(index: 3, typeIndex: 2, labels: mac, organizations: [], repositories: ["ios/tool"]),
+        ]
+        let context = DemandContext(
+            routes: routes,
+            listedRepositories: ["ios/tool"],
+            repositories: ["ios/app": repositoryInfo("ios/app", id: 10), "ios/tool": repositoryInfo("ios/tool", id: 11)],
+            groups: ["ios": OrganizationGroups(
+                groups: [runnerGroup(1, "Default", isDefault: true), runnerGroup(2, "macos", visibility: "selected")],
+                selectedRepositories: [2: [99]],
+                unreadable: [:],
+                visibleGroups: [:]
+            )]
+        )
+
+        #expect(JobRouting.servingRoutes(queuedJob(["self-hosted", "MACOS-27"]), context: context) == [0, 2])
+        #expect(JobRouting.servingRoutes(queuedJob(["self-hosted", "xcode"]), context: context) == [2])
+        #expect(JobRouting.servingRoutes(queuedJob(["self-hosted"], repository: "ios/tool"), context: context) == [3])
+        #expect(JobRouting.servingRoutes(queuedJob([]), context: context) == [])
     }
 
     @Test func aRepositoryWhoseOwnerIsNotATargetIsNotMatched() {

@@ -366,7 +366,11 @@ struct GitHubDemandRecheckTests {
         let clients = try GitHubDemandClient.clients(
             config: fixture.config,
             session: fixture.session,
-            auth: { server in
+            auth: { credential in
+                guard case .server(let server) = credential else {
+                    Issue.record("expected a github entry's credential, got \(credential)")
+                    return MockAuth()
+                }
                 keys.withLock { $0.append(server.privateKeyPath ?? "") }
                 return MockAuth()
             },

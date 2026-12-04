@@ -62,23 +62,33 @@ struct QueuedJob: Sendable, Equatable, Hashable {
 struct DemandRoute: Sendable, Equatable {
     let index: Int
     let typeIndex: Int
-    let entry: Int
+    let entry: Int?
+    let runner: Int?
     let title: String
     let labels: [String]
     let organizations: Set<String>
     let repositories: Set<String>
     let runnerGroup: String?
 
-    // runners entries name a host instead of a github entry, so only runner type routes are taken here.
-    static func routes(config: Config, entries: [Int], guest: (Config.VM) -> GuestOS?) -> [DemandRoute] {
+    // A runners entry's typeIndex follows every runner type, so a type wins a tie and runners keep their order.
+    static func routes(config: Config, entries: [Int], runners: [Int] = [], guest: (Config.VM) -> GuestOS?) -> [DemandRoute] {
         config.routes(guest: guest).enumerated().compactMap { index, route in
-            guard case let .runnerType(type, server, _) = route.source, entries.contains(server) else {
+            let typeIndex: Int
+            let entry: Int?
+            let runner: Int?
+            switch route.source {
+            case let .runnerType(type, server, _) where entries.contains(server):
+                (typeIndex, entry, runner) = (type, server, nil)
+            case let .runner(position) where runners.contains(position):
+                (typeIndex, entry, runner) = (config.runnerTypes.count + position, nil, position)
+            default:
                 return nil
             }
             return DemandRoute(
                 index: index,
-                typeIndex: type,
-                entry: server,
+                typeIndex: typeIndex,
+                entry: entry,
+                runner: runner,
                 title: route.title,
                 labels: route.labels,
                 organizations: Set(route.organizations.map { $0.lowercased() }),

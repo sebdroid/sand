@@ -16,7 +16,7 @@ enum DoctorJobs {
         config: Config?,
         issues configIssues: [ConfigValidationIssue],
         session: URLSessionProtocol,
-        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
+        auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
@@ -29,31 +29,35 @@ enum DoctorJobs {
     static func run(
         config: Config,
         session: URLSessionProtocol,
-        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
+        auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
-        guard !config.github.isEmpty else {
-            return (["- github jobs: the config has no github entries, so there is nothing to read"], [])
-        }
-        let groups: [[Int]]
+        let keys: [DemandClientKey]
         do {
-            groups = try GitHubDemandClient.entryGroups(config: config)
+            keys = try GitHubDemandClient.clientKeys(config: config)
         } catch {
             return ([], [ConfigValidationIssue(severity: .error, message: "github jobs: serverUrl \(error)")])
         }
+        guard !keys.isEmpty else {
+            return (["- github jobs: the config has no github entries and no runners with a github provisioner, so there is nothing to read"], [])
+        }
         var report = Report()
         report.line("- github jobs:")
-        for entries in groups {
-            let first = config.github[entries[0]]
-            let name = first.resolvedName ?? "github[\(entries[0])]"
+        for key in keys {
+            guard let credential = GitHubDemandClient.credential(for: key, config: config) else {
+                continue
+            }
+            let name = key.githubEntries.first.map { config.github[$0].resolvedName ?? "github[\($0)]" }
+                ?? key.runnerEntries.first.map { "runner \(config.runners[$0].name)" } ?? "?"
             let client: GitHubDemandClient
             do {
                 client = try GitHubDemandClient(
                     config: config,
-                    entries: entries,
+                    entries: key.githubEntries,
+                    runnerEntries: key.runnerEntries,
                     session: session,
-                    auth: try auth(first),
+                    auth: try auth(credential),
                     guest: guest,
                     credentials: GitHubCredentialCache(now: clock.date),
                     holds: GitHubHolds(clock: clock),
@@ -61,7 +65,7 @@ enum DoctorJobs {
                 )
             } catch {
                 report.line("  github \(name): the App's private key could not be read")
-                report.error("github \(name): the private key of App \(first.appId.map(String.init) ?? "?") could not be read: \(error.localizedDescription)")
+                report.error("github \(name): the private key of App \(key.appId.map(String.init) ?? "?") could not be read: \(error.localizedDescription)")
                 continue
             }
             await check(client, clock: clock, report: &report)
@@ -69,8 +73,13 @@ enum DoctorJobs {
         return (report.lines, report.issues)
     }
 
-    static func appAuth(_ server: Config.GitHubServer) throws -> GitHubAuthenticating {
-        try GitHubAuth(appId: server.appId ?? 0, privateKeyPath: server.privateKeyPath ?? "")
+    static func appAuth(_ credential: DemandCredential) throws -> GitHubAuthenticating {
+        switch credential {
+        case .server(let server):
+            return try GitHubAuth(appId: server.appId ?? 0, privateKeyPath: server.privateKeyPath ?? "")
+        case .runner(let github):
+            return try GitHubAuth(appId: github.appId, privateKeyPath: github.privateKeyPath)
+        }
     }
 
     private static func check(_ client: GitHubDemandClient, clock: DemandClock, report: inout Report) async {

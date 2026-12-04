@@ -18,6 +18,7 @@ struct InstallationStatus: Sendable, Equatable {
 
     let id: Int?
     let targets: [String]
+    let scopes: [RunnerScope]
     let state: State
     let watchedRepositories: Int
     let notReached: Int
@@ -42,6 +43,7 @@ struct InstallationLists: Sendable, Equatable {
 struct DemandJob: Sendable, Equatable {
     let job: QueuedJob
     let match: RouteMatch
+    let servingRoutes: Set<Int>
     let observedAt: ContinuousClock.Instant
 }
 
@@ -64,49 +66,79 @@ enum JobRecheck: Sendable, Equatable {
 
 protocol JobDemandSource: Sendable {
     var server: String { get }
+    var host: GitHubHost { get }
+    var appId: Int { get }
+    var pollInterval: Duration { get }
+    var routes: [DemandRoute] { get }
     func poll() async -> DemandSnapshot
     func recheck(_ job: QueuedJob) async -> JobRecheck
 }
 
 extension GitHubDemandClient: JobDemandSource {}
 
+// The github entries and runners entries with a GitHub provisioner that share an API URL and App ID.
+struct DemandClientKey: Sendable, Equatable {
+    let apiURL: String
+    let appId: Int?
+    var githubEntries: [Int] = []
+    var runnerEntries: [Int] = []
+}
+
+enum DemandCredential {
+    case server(Config.GitHubServer)
+    case runner(GitHubProvisionerConfig)
+}
+
 extension GitHubDemandClient {
-    private struct EntryKey: Hashable {
-        let apiURL: String
-        let appId: Int?
+    // In config order, github entries first, so entries that share an API URL and App ID share one client.
+    static func clientKeys(config: Config) throws -> [DemandClientKey] {
+        var keys: [DemandClientKey] = []
+        func position(apiURL: String, appId: Int?) -> Int {
+            if let found = keys.firstIndex(where: { $0.apiURL == apiURL && $0.appId == appId }) {
+                return found
+            }
+            keys.append(DemandClientKey(apiURL: apiURL, appId: appId))
+            return keys.count - 1
+        }
+        for (index, server) in config.github.enumerated() {
+            keys[position(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)].githubEntries.append(index)
+        }
+        for (index, runner) in config.runners.enumerated() {
+            guard runner.provisioner.type == .github, let github = runner.provisioner.github else {
+                continue
+            }
+            keys[position(apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL, appId: github.appId)].runnerEntries.append(index)
+        }
+        return keys
     }
 
-    // github entries that share an API URL and App ID, in config order, so they share one client.
-    static func entryGroups(config: Config) throws -> [[Int]] {
-        var groups: [[Int]] = []
-        var positions: [EntryKey: Int] = [:]
-        for (index, server) in config.github.enumerated() {
-            let key = EntryKey(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)
-            if let position = positions[key] {
-                groups[position].append(index)
-            } else {
-                positions[key] = groups.count
-                groups.append([index])
-            }
+    // The first github entry of a key gives its credential, else its first runners entry.
+    static func credential(for key: DemandClientKey, config: Config) -> DemandCredential? {
+        if let entry = key.githubEntries.first {
+            return .server(config.github[entry])
         }
-        return groups
+        return key.runnerEntries.first.flatMap { config.runners[$0].provisioner.github }.map { .runner($0) }
     }
 
     static func clients(
         config: Config,
         session: URLSessionProtocol,
-        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
+        auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock
     ) throws -> [GitHubDemandClient] {
-        try entryGroups(config: config).map { entries in
-            try GitHubDemandClient(
+        try clientKeys(config: config).compactMap { key in
+            guard let credential = credential(for: key, config: config) else {
+                return nil
+            }
+            return try GitHubDemandClient(
                 config: config,
-                entries: entries,
+                entries: key.githubEntries,
+                runnerEntries: key.runnerEntries,
                 session: session,
-                auth: auth(config.github[entries[0]]),
+                auth: auth(credential),
                 guest: guest,
                 credentials: credentials,
                 holds: holds,
@@ -164,6 +196,7 @@ actor GitHubDemandClient {
     init(
         config: Config,
         entries: [Int],
+        runnerEntries: [Int] = [],
         session: URLSessionProtocol,
         auth: GitHubAuthenticating,
         guest: (Config.VM) -> GuestOS?,
@@ -171,18 +204,26 @@ actor GitHubDemandClient {
         holds: GitHubHolds,
         clock: DemandClock
     ) throws {
-        precondition(!entries.isEmpty, "a demand client needs at least one github entry")
         let servers = entries.map { config.github[$0] }
-        host = try GitHubHost(serverUrl: servers[0].serverUrl)
+        let runners = runnerEntries.compactMap { index in config.runners[index].provisioner.github.map { (name: config.runners[index].name, github: $0) } }
+        precondition(!servers.isEmpty || !runners.isEmpty, "a demand client needs a github entry or a runners entry with a github provisioner")
+        host = try GitHubHost(serverUrl: servers.first.map(\.serverUrl) ?? runners[0].github.serverUrl)
         appId = auth.appId
-        server = zip(entries, servers).map { $1.resolvedName ?? "github[\($0)]" }.joined(separator: ", ")
+        if servers.isEmpty {
+            server = runners.map { "runner \($0.name)" }.joined(separator: ", ")
+        } else {
+            server = zip(entries, servers).map { $1.resolvedName ?? "github[\($0)]" }.joined(separator: ", ")
+        }
         let fallback = ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
-        let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? fallback
+        let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? fallback
+        let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? topLevel
         pollInterval = .seconds(shortest)
-        routes = DemandRoute.routes(config: config, entries: entries, guest: guest)
-        listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } })
-        organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } })
-        repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } })
+        routes = DemandRoute.routes(config: config, entries: entries, runners: runnerEntries, guest: guest)
+        let runnerRepositories = runners.compactMap { runner in runner.github.repository.map { "\(runner.github.organization)/\($0)".lowercased() } }
+        let runnerOrganizations = runners.filter { $0.github.repository == nil }.map { $0.github.organization.lowercased() }
+        listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } } + runnerRepositories)
+        organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } } + runnerOrganizations)
+        repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } } + runnerRepositories)
         self.auth = auth
         transport = GitHubTransport.demand(host: host, session: session)
         self.credentials = credentials
@@ -314,6 +355,7 @@ actor GitHubDemandClient {
                 statuses.append(InstallationStatus(
                     id: nil,
                     targets: [target.description],
+                    scopes: [target.scope],
                     state: failure.state,
                     watchedRepositories: 0,
                     notReached: 0,
@@ -494,6 +536,7 @@ actor GitHubDemandClient {
         return InstallationStatus(
             id: id,
             targets: targets.map(\.description),
+            scopes: targets.map(\.scope),
             state: state,
             watchedRepositories: watched,
             notReached: notReached ?? watched,
@@ -936,7 +979,12 @@ actor GitHubDemandClient {
                     if let known = jobs[job.id], known.observedAt >= observedAt {
                         continue
                     }
-                    jobs[job.id] = DemandJob(job: job, match: JobRouting.match(job, context: context), observedAt: observedAt)
+                    jobs[job.id] = DemandJob(
+                        job: job,
+                        match: JobRouting.match(job, context: context),
+                        servingRoutes: JobRouting.servingRoutes(job, context: context),
+                        observedAt: observedAt
+                    )
                 }
             }
         }
@@ -1192,6 +1240,10 @@ private enum Target: Hashable, CustomStringConvertible {
 
     var fullName: String? {
         repository.map { "\(owner)/\($0)" }
+    }
+
+    var scope: RunnerScope {
+        fullName.map { .repository($0) } ?? .organization(owner)
     }
 
     var description: String {

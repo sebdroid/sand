@@ -552,6 +552,156 @@ struct GitHubDemandClientTests {
         #expect(Set(1...1_000).subtracting(remembered).count == 100)
     }
 
+    private static let runnersEntryConfig = """
+    pollInterval: 45s
+    runnerTypes:
+      - name: macos-27
+        vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+    github:
+      - name: work
+        serverUrl: https://example.ghe.com
+        appId: 42
+        privateKeyPath: /tmp/work.pem
+        organizations: [ios]
+        pollInterval: 20s
+    runners:
+      - name: tool
+        vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+        warm: 0
+        provisioner:
+          type: github
+          config:
+            appId: 7
+            organization: Someone
+            repository: Tool
+            privateKeyPath: /tmp/dotcom.pem
+            runnerName: tool
+    """
+
+    private func clients(_ fixture: DemandFixture) throws -> (clients: [GitHubDemandClient], credentials: [DemandCredential]) {
+        var given: [DemandCredential] = []
+        let clients = try GitHubDemandClient.clients(
+            config: fixture.config,
+            session: fixture.session,
+            auth: { credential in
+                given.append(credential)
+                return MockAuth()
+            },
+            guest: { $0.guestOverride },
+            credentials: fixture.credentials,
+            holds: fixture.holds,
+            clock: fixture.manual.clock
+        )
+        return (clients, given)
+    }
+
+    @Test func aRunnersEntryWithoutAGithubEntryOfItsPairGetsItsOwnClientWithTheTopLevelPollInterval() throws {
+        let fixture = try DemandFixture(Self.runnersEntryConfig)
+
+        let (clients, given) = try clients(fixture)
+
+        #expect(clients.map(\.server) == ["work", "runner tool"])
+        #expect(clients.map(\.pollInterval) == [.seconds(20), .seconds(45)])
+        let tool = clients[1]
+        #expect(tool.host.apiURL == "https://api.github.com")
+        #expect(tool.organizationTargets.isEmpty)
+        #expect(tool.repositoryTargets == ["someone/tool"])
+        #expect(tool.listedRepositories == ["someone/tool"])
+        #expect(tool.routes.map(\.runner) == [0])
+        #expect(tool.routes.first?.entry == nil)
+        #expect(tool.routes.first?.typeIndex == 1)
+        #expect(clients[0].routes.allSatisfy { $0.runner == nil })
+        guard given.count == 2, case .server(let server) = given[0], case .runner(let github) = given[1] else {
+            Issue.record("unexpected credentials \(given)")
+            return
+        }
+        #expect(server.appId == 42)
+        #expect(github.appId == 7)
+
+        let withoutTopLevel = try DemandFixture(Self.runnersEntryConfig.replacingOccurrences(of: "pollInterval: 45s\n", with: ""))
+        #expect(try self.clients(withoutTopLevel).clients.map(\.pollInterval) == [.seconds(20), .seconds(30)])
+        #expect(fixture.session.requests.isEmpty)
+    }
+
+    @Test func aRunnersEntryOfAGithubEntrysPairJoinsItsClient() throws {
+        let yaml = Self.runnersEntryConfig
+            .replacingOccurrences(of: "appId: 7", with: "appId: 42\n        serverUrl: https://example.ghe.com")
+            .replacingOccurrences(of: "organization: Someone", with: "organization: iOS")
+        let fixture = try DemandFixture(yaml)
+
+        let clients = try clients(fixture).clients
+
+        #expect(clients.map(\.server) == ["work"])
+        let client = try #require(clients.first)
+        #expect(client.pollInterval == .seconds(20))
+        #expect(client.organizationTargets == ["ios"])
+        #expect(client.repositoryTargets == ["ios/tool"])
+        #expect(client.listedRepositories == ["ios/tool"])
+        #expect(client.routes.map(\.runner) == [nil, 0])
+    }
+
+    @Test func aRunnersEntrysJobsGetItsScopeAndItsRouteSortsAfterEveryType() async throws {
+        let fixture = try DemandFixture("""
+        runnerTypes:
+          - name: macos-27
+            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+        github:
+          - name: work
+            serverUrl: https://example.ghe.com
+            appId: 42
+            privateKeyPath: /tmp/work.pem
+            organizations: [ios]
+        runners:
+          - name: tool
+            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+            warm: 0
+            provisioner:
+              type: github
+              config: { appId: 42, serverUrl: https://example.ghe.com, organization: ios, repository: tool, privateKeyPath: /tmp/work.pem, runnerName: tool }
+          - name: burst
+            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+            provisioner:
+              type: github
+              config: { appId: 42, serverUrl: https://example.ghe.com, organization: ios, privateKeyPath: /tmp/work.pem, runnerName: burst, extraLabels: [macos-27] }
+        """)
+        fixture.answerInstallation(1234, for: "ios")
+        fixture.answerInstallation(1234, for: "ios/tool")
+        fixture.answerToken(1234)
+        fixture.answerRepositories([(10, "ios/app"), (11, "ios/tool")])
+        fixture.answerGroups("ios")
+        fixture.answerRuns("ios/app", "queued", [runJSON(7)])
+        fixture.answerRuns("ios/app", "in_progress")
+        fixture.answerJobs("ios/app", run: 7, [jobJSON(456, run: 7)])
+        fixture.answerRuns("ios/tool", "queued", [runJSON(8)])
+        fixture.answerRuns("ios/tool", "in_progress")
+        fixture.answerJobs("ios/tool", run: 8, [jobJSON(457, run: 8, labels: ["self-hosted", "macOS"]), jobJSON(458, run: 8)])
+        let client = try #require(try clients(fixture).clients.first)
+        #expect(client.routes.map(\.index) == [0, 1, 2])
+        #expect(client.routes.map(\.typeIndex) == [0, 1, 2])
+
+        let snapshot = await client.poll()
+
+        #expect(snapshot.installations.map(\.scopes) == [[.organization("ios"), .repository("ios/tool")]])
+        let jobs = Dictionary(uniqueKeysWithValues: snapshot.jobs.map { ($0.job.id, $0) })
+        #expect(jobs[456]?.match == .matched(routeIndex: 0, scope: .organization("ios")))
+        #expect(jobs[456]?.servingRoutes == [0, 2])
+        #expect(jobs[457]?.match == .matched(routeIndex: 1, scope: .repository("ios/tool")))
+        #expect(jobs[457]?.servingRoutes == [1])
+        #expect(jobs[458]?.match == .unmatched(.noRouteWithLabels(["self-hosted", "macos-27"])))
+        #expect(jobs[458]?.servingRoutes == [])
+    }
+
+    @Test func aTargetThatFailsCarriesItsScope() async throws {
+        let fixture = try DemandFixture(demandConfig(repositories: ["someone/tool"]))
+        fixture.session.answer("GET", "/orgs/ios/installation", status: 404, body: #"{"message":"Not Found"}"#)
+        fixture.session.answer("GET", "/repos/someone/tool/installation", status: 404, body: #"{"message":"Not Found"}"#)
+        let client = try fixture.client()
+
+        let statuses = await client.poll().installations
+
+        #expect(statuses.map(\.scopes) == [[.organization("ios")], [.repository("someone/tool")]])
+    }
+
     @Test func twoConcurrentPollsSendEachRequestOnceAndShareTheResult() async throws {
         let fixture = try healthyOrganization()
         fixture.answerGroups("ios")

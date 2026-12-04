@@ -45,6 +45,24 @@ enum JobRouting {
         return .unmatched(refusal ?? .notATarget)
     }
 
+    // Every route that could take the job, not only the best one, so a runner of another route counts as supply.
+    static func servingRoutes(_ job: QueuedJob, context: DemandContext) -> Set<Int> {
+        guard !job.labels.isEmpty else {
+            return []
+        }
+        let scope = scope(repository: job.repository, context: context)
+        let candidates = routes(covering: scope, in: context.routes).filter { hasEveryLabel(of: job, route: $0) }
+        guard case let .organization(organization) = scope else {
+            return Set(candidates.map(\.index))
+        }
+        let repository = context.repositories[job.repository.lowercased()]
+        let groups = context.groups[organization]
+        let visibilityFailure = context.visibilityFailures[job.repository.lowercased()]
+        return Set(candidates.filter {
+            RunnerGroupAccess.access(route: $0, organization: organization, repository: repository, groups: groups, visibilityFailure: visibilityFailure) == .allowed
+        }.map(\.index))
+    }
+
     static func owner(of repository: String) -> String {
         repository.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? repository
     }

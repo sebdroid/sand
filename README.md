@@ -256,7 +256,7 @@ Sand does not boot VMs on demand yet, so `sand run` refuses a file that uses run
 
 ### Checking the job queue
 
-If you use `runnerTypes` and `github` and want to see what sand will read from GitHub before it boots anything on demand, run `sand doctor --jobs --config config.yml`. Once the config passes its checks, sand reads the queue of every server under `github` once, the way the scheduler will. For each App installation it prints whether it is reachable, the permissions it was granted next to the ones sand needs, how many repositories it watches, the runner groups the routes use, and every queued job with the route it would get or the reason it gets none.
+If you want to see what sand will read from GitHub before it boots anything on demand, run `sand doctor --jobs --config config.yml`. Once the config passes its checks, sand reads the queue once for every server and App that a `github` entry or a `runners` entry with a GitHub provisioner names, the way the scheduler will. A `runners` entry reads with the `github` entry of the same server and App when there is one. For each App installation it prints whether it is reachable, the permissions it was granted next to the ones sand needs, how many repositories it watches, the runner groups the routes use, and every queued job with the route it would get or the reason it gets none.
 
 It also estimates how long one round through all the watched repositories takes at the server's `pollInterval`, and warns when that is longer than five minutes, because a queued job can wait that long before sand sees it. Narrowing the App's repository selection shortens the round.
 
