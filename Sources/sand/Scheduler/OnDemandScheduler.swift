@@ -834,7 +834,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // A client wants to poll when one of its served on-demand routes has room, or while any on-demand runner
     // here could still take a job, since stopping it needs fresh demand from every server. While draining nothing
-    // boots, so only a runner that could hold a job, or whose removal waits out the veto window, needs a poll.
+    // boots, so only a runner that could hold a job, or whose removal waits out the veto window, needs a poll, and each
+    // take still gets its poll 10 s after it, as `startPolls` says.
     private func updatePolling(now: ContinuousClock.Instant, routes pickerRoutes: [PickerRoute], runners pickerRunners: [PickerRunner], freeSlots: Int) {
         var counts = CapCounts()
         let byIndex = Dictionary(pickerRoutes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
