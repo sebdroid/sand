@@ -14,6 +14,16 @@ enum GitHubAppKeySource: Hashable, Sendable {
             return "privateKeyCommand"
         }
     }
+
+    var location: String {
+        switch self {
+        case let .file(path):
+            return path
+        case let .command(command):
+            let program = command.first ?? ""
+            return (try? PrivateKeyCommand.resolve(program)) ?? program
+        }
+    }
 }
 
 enum GitHubAppKeyError: Error, Equatable, CustomStringConvertible {

@@ -106,4 +106,10 @@ struct KeyCommandSignalTests {
         }
         try await expectSignalStopsTheKeyCommand(["run"], signal: signalValue, extraPath: [bin.path])
     }
+
+    // Without tart on PATH, sand doctor skips the tart check and goes on to load the key.
+    @Test(arguments: stoppingSignals)
+    func signalDuringDoctorStopsTheKeyCommand(signal signalValue: Int32) async throws {
+        try await expectSignalStopsTheKeyCommand(["doctor"], signal: signalValue)
+    }
 }
