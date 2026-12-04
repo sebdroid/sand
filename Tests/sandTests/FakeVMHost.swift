@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-/// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
+/// Answers the tart and ssh calls of `Runner.runOnce` so a Runner can run without a VM.
 /// SSH handlers are picked by a substring of the remote command and get the 1-based call number for it.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult

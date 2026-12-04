@@ -75,9 +75,9 @@ private final class RejectedLoginRunner: ProcessRunning, @unchecked Sendable {
 }
 
 struct SSHAskpassTests {
-    private let helperPath = "/opt/homebrew/bin/sand"
+    private let helperPath = "/usr/local/bin/sand"
     private let expectedEnvironment = [
-        "SSH_ASKPASS": "/opt/homebrew/bin/sand",
+        "SSH_ASKPASS": "/usr/local/bin/sand",
         "SSH_ASKPASS_REQUIRE": "force",
         "SAND_ASKPASS_PASSWORD": "pw"
     ]

@@ -39,7 +39,7 @@ struct ProvisionerRetryTests {
         }
 
         guard case let .failed(exitCode, _, _, _) = error else {
-            Issue.record("expected a failed sshpass call, got \(String(describing: error))")
+            Issue.record("expected a failed ssh call, got \(String(describing: error))")
             return
         }
         #expect(exitCode == 255)

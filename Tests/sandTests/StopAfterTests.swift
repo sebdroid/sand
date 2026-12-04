@@ -26,7 +26,7 @@ struct StopAfterTests {
         func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
             if executable == "ssh" || executable == "scp" {
                 if case .sshNeverReady = scenario {
-                    throw ProcessRunnerError.failed(exitCode: 5, stdout: "", stderr: "denied", command: [executable] + arguments)
+                    throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "ssh: connect to host 10.0.0.2 port 22: Connection refused\n", command: [executable] + arguments)
                 }
                 return ProcessResult(stdout: "", stderr: "", exitCode: 0)
             }

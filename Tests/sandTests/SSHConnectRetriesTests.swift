@@ -49,7 +49,7 @@ struct SSHConnectRetriesTests {
 
     @Test func sshWaitGivesUpAfter120AttemptsWhenUnset() async {
         let host = FakeVMHost(vmName: "slot")
-        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let runner = makeRunner(host: host, provisionerRun: "run-job")
 
@@ -60,7 +60,7 @@ struct SSHConnectRetriesTests {
 
     @Test func sshWaitUsesAnExplicitLimit() async {
         let host = FakeVMHost(vmName: "slot")
-        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
         let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh)
