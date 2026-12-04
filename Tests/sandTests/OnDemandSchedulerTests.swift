@@ -299,6 +299,65 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 1)
     }
 
+    // Two macOS jobs on a real host with both slots free. The first job's runner took it and finished it within nine
+    // seconds while the last poll still listed it as queued, and the second job got three boots in two minutes.
+    @Test func aJobItsRunnerTookAndFinishedBeforeAPollShowedItBootsNoThirdVM() async throws {
+        let f = try await SchedulerFixture()
+        let first = f.job(2022269652, queuedFor: 18)
+        let booted = Mutex(false)
+        f.host.onIP(wait: 180) { call in
+            while call > 1, !booted.withLock({ $0 }) {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return succeeded("10.0.0.2\n")
+        }
+        f.demand.setJobs([first])
+        await f.scheduler.step()
+        try await f.waitFor("run.sh on od1") { f.sessions.count == 1 }
+        try await f.advance(.seconds(30))
+        let second = f.job(2022275072, queuedFor: 0)
+        f.demand.setJobs([first, second])
+        try await f.advance(.seconds(30))
+        try await f.waitForPhase(Self.od2, "booting")
+        let secondBoots = "for job \(second.job.id) ("
+
+        try await f.advance(.seconds(16))
+        try await f.listen(session: 1, vm: Self.od1)
+        try await f.advance(.seconds(2))
+        f.sessions.session(1).print("Running job: probe")
+        let heldByOD1 = "[info] sand.on-demand job \(second.job.id): \(Self.od1) has just taken a job"
+        try await f.waitFor("the take") { f.lines.count(heldByOD1) == 1 }
+        #expect(f.lines.count(secondBoots) == 1)
+
+        f.manual.advance(by: .milliseconds(8_500))
+        let polling = Mutex(false)
+        f.demand.holdPolls {
+            while !polling.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([second])
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("a boot for the job the booting od2 serves") { f.demand.recheckCount == 3 }
+        try await f.waitForPhase(Self.od1, "booting")
+        polling.withLock { $0 = true }
+        try await f.settlePolls()
+        try await f.waitFor("the stop of one of two booting runners") { f.lines.count("stop macos-27-od") == 1 }
+
+        booted.withLock { $0 = true }
+        try await f.listen(session: 2, vm: Self.od1)
+        f.sessions.session(2).print("Running job: hello")
+        try await f.waitFor("the take of the second job") { f.lines.count(heldByOD1) == 2 }
+        #expect(f.demand.recheckCount == 3)
+
+        await withKnownIssue("a take goes with its runner, so the job it took and finished takes od2 as supply again") {
+            #expect(f.lines.count(secondBoots) == 1)
+        }
+        await withKnownIssue("of two booting runners the one booted first is stopped") {
+            #expect(f.lines.count("stop \(Self.od2)") == 0)
+        }
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {
