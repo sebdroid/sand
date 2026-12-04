@@ -146,7 +146,7 @@ struct StopAfterTests {
 
     @Test func cancellingAnEarlyEndingRunnerReportsCancellationNotAFailedRun() async throws {
         let fake = VMFake(.sshNeverReady)
-        let task = Task { try await makeRunner(fake, stopAfter: 3, connectMaxRetries: nil).run() }
+        let task = Task { try await makeRunner(fake, stopAfter: 3, connectMaxRetries: 1_000_000).run() }
         for _ in 0..<200 where fake.clones < 1 {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
