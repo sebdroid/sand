@@ -18,12 +18,13 @@ enum DoctorJobs {
         session: URLSessionProtocol,
         auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
-        clock: DemandClock
+        clock: DemandClock,
+        stateDirectory: URL? = nil
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         guard let config, !configIssues.contains(where: { $0.severity == .error }) else {
             return ([skippedLine], [])
         }
-        return await run(config: config, session: session, auth: auth, guest: guest, clock: clock)
+        return await run(config: config, session: session, auth: auth, guest: guest, clock: clock, stateDirectory: stateDirectory)
     }
 
     static func run(
@@ -31,18 +32,43 @@ enum DoctorJobs {
         session: URLSessionProtocol,
         auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
-        clock: DemandClock
+        clock: DemandClock,
+        stateDirectory: URL? = nil,
+        isRunning: (Int32) -> Bool = DoctorJobs.isRunning
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
+        let saved = stateDirectory.map { SavedState.read(directory: $0, isRunning: isRunning) }
+        var report = Report()
+        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, report: &report)
+        if let saved, let stateDirectory {
+            describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), report: &report)
+        }
+        return (report.lines, report.issues)
+    }
+
+    private static func checkJobs(
+        config: Config,
+        session: URLSessionProtocol,
+        auth: (DemandCredential) throws -> GitHubAuthenticating,
+        guest: @Sendable (Config.VM) -> GuestOS?,
+        clock: DemandClock,
+        saved: SavedState?,
+        report: inout Report
+    ) async {
         let keys: [DemandClientKey]
         do {
             keys = try GitHubDemandClient.clientKeys(config: config)
         } catch {
-            return ([], [ConfigValidationIssue(severity: .error, message: "github jobs: serverUrl \(error)")])
+            report.error("github jobs: serverUrl \(error)")
+            return
         }
         guard !keys.isEmpty else {
-            return (["- github jobs: the config has no github entries and no runners with a github provisioner, so there is nothing to read"], [])
+            report.line("- github jobs: the config has no github entries and no runners with a github provisioner, so there is nothing to read")
+            return
         }
-        var report = Report()
+        var pacing: Pacing?
+        if case let .found(state, writerRunning: true) = saved {
+            pacing = Pacing(state: state, routes: config.routes(guest: guest))
+        }
         report.line("- github jobs:")
         for key in keys {
             guard let credential = GitHubDemandClient.credential(for: key, config: config) else {
@@ -68,9 +94,8 @@ enum DoctorJobs {
                 report.error("github \(name): the private key of App \(key.appId.map(String.init) ?? "?") could not be read: \(error.localizedDescription)")
                 continue
             }
-            await check(client, clock: clock, report: &report)
+            await check(client, clock: clock, pacing: pacing, report: &report)
         }
-        return (report.lines, report.issues)
     }
 
     static func appAuth(_ credential: DemandCredential) throws -> GitHubAuthenticating {
@@ -82,7 +107,7 @@ enum DoctorJobs {
         }
     }
 
-    private static func check(_ client: GitHubDemandClient, clock: DemandClock, report: inout Report) async {
+    private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, report: inout Report) async {
         report.line("  github \(client.server) (\(client.host.apiURL)), App \(client.appId)")
         var snapshot = await client.poll(pollsLeft: 1)
         var reached: [Int: Int] = [:]
@@ -172,7 +197,8 @@ enum DoctorJobs {
         } else {
             report.line("    queued jobs:")
             for job in snapshot.jobs {
-                report.line("      " + describe(job, client: client, now: clock.date()))
+                let now = clock.date()
+                report.line("      " + describe(job, client: client, now: now) + (pacing?.notes(for: job, apiURL: client.host.apiURL, now: now) ?? ""))
             }
         }
     }
@@ -266,6 +292,71 @@ enum DoctorJobs {
         case .unmatched(let reason):
             return "\(head) -> none: \(describe(reason))"
         }
+    }
+
+    // Delays and backoffs hold boots back only while their sand run lives, so a dead writer's are left out.
+    private static func describe(_ saved: SavedState, path: String, now: Date, report: inout Report) {
+        let state: OnDemandState
+        let writerRunning: Bool
+        switch saved {
+        case .missing:
+            return
+        case .unreadable(let error):
+            report.line("- sand run state: \(error)")
+            report.warning("sand run state: \(error)")
+            return
+        case let .found(found, running):
+            (state, writerRunning) = (found, running)
+        }
+        if writerRunning {
+            report.line("- sand run state (\(path)), written by sand run pid \(state.pid):")
+        } else {
+            report.line("- sand run state (\(path)): from a sand run (pid \(state.pid)) that is no longer running, so its boot delays and backoffs are left out")
+        }
+        if state.runners.isEmpty {
+            report.line("    on-demand runners: none")
+        } else {
+            report.line("    on-demand runners:")
+            for record in state.runners.sorted(by: { $0.vm < $1.vm }) {
+                var line = "      \(record.vm): \(record.phase) since \(clockTime(record.phaseSince)), \(record.route), \(describe(record.scope))"
+                if let name = record.runnerName {
+                    line += ", runner \(name)" + (record.runnerId.map { " (id \($0))" } ?? "")
+                }
+                if record.registrationGone {
+                    line += ", registration gone"
+                }
+                report.line(line)
+            }
+        }
+        guard writerRunning else {
+            return
+        }
+        func until(_ date: Date) -> String {
+            date > now ? "until \(clockTime(date))" : "ended \(clockTime(date))"
+        }
+        if state.bootDelays.isEmpty {
+            report.line("    boot delays: none")
+        } else {
+            report.line("    boot delays:")
+            for delay in state.bootDelays {
+                report.line("      \(delay.route) [\(delay.labels.joined(separator: ", "))]: \(until(delay.until)) (\(delay.wasted) wasted boots)")
+            }
+        }
+        if state.backoffs.isEmpty {
+            report.line("    backoffs: none")
+        } else {
+            report.line("    backoffs:")
+            for backoff in state.backoffs {
+                report.line("      \(backoff.key): \(until(backoff.until)) after \(count(backoff.failures, "failure", "failures")): \(backoff.lastError)")
+            }
+        }
+    }
+
+    static func isRunning(_ pid: Int32) -> Bool {
+        guard pid > 0 else {
+            return false
+        }
+        return kill(pid, 0) == 0 || errno != ESRCH
     }
 
     static func describe(_ scope: RunnerScope) -> String {
@@ -383,6 +474,53 @@ enum DoctorJobs {
         mutating func warning(_ message: String) {
             issues.append(ConfigValidationIssue(severity: .warning, message: DoctorJobs.printable(message)))
         }
+    }
+}
+
+private enum SavedState {
+    case missing
+    case unreadable(String)
+    case found(OnDemandState, writerRunning: Bool)
+
+    static func read(directory: URL, isRunning: (Int32) -> Bool) -> SavedState {
+        do {
+            guard let state = try OnDemandStateStore.readWithoutLock(directory: directory) else {
+                return .missing
+            }
+            return .found(state, writerRunning: isRunning(state.pid))
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+}
+
+// The boot delays and backoffs a running sand run holds, to show next to the jobs they hold back.
+private struct Pacing {
+    let state: OnDemandState
+    let routes: [RunnerRoute]
+
+    func notes(for job: DemandJob, apiURL: String, now: Date) -> String {
+        guard case let .matched(index, scope) = job.match, routes.indices.contains(index) else {
+            return ""
+        }
+        let route = routes[index]
+        var notes: [String] = []
+        let labels = BootDelayKey(routeIndex: index, labels: job.job.labels).labels
+        if let delay = state.bootDelays.first(where: { $0.route == route.label && $0.labels == labels && $0.until > now }) {
+            notes.append("boot delayed until \(DoctorJobs.clockTime(delay.until)) (\(delay.wasted) wasted boots)")
+        }
+        if let backoff = active(PacingKey.type(route.name), now: now) {
+            notes.append("type \(route.name) backs off until \(DoctorJobs.clockTime(backoff.until)): \(backoff.lastError)")
+        }
+        let registration = PacingKey.registration(route.name, scope: ScopeKey(apiURL: apiURL, scope: scope.lowercased))
+        if let backoff = active(registration, now: now) {
+            notes.append("registration at \(DoctorJobs.describe(scope)) backs off until \(DoctorJobs.clockTime(backoff.until)): \(backoff.lastError)")
+        }
+        return notes.map { "; " + $0 }.joined()
+    }
+
+    private func active(_ key: String, now: Date) -> RecordedBackoff? {
+        state.backoffs.first { $0.key == key && $0.until > now }
     }
 }
 

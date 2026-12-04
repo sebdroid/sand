@@ -247,4 +247,142 @@ struct DoctorJobsTests {
     @Test func doctorWithoutJobsDoesNotAskForThem() throws {
         #expect(try Doctor.parse([]).jobs == false)
     }
+
+    // The state file of a sand run, written under a temporary folder. The manual clock reads 08:00Z.
+    private func stateDirectory(_ state: OnDemandState) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sand-doctor-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("sand", isDirectory: true)
+        try OnDemandStateStore.open(directory: directory).write(state)
+        return directory
+    }
+
+    private func at(_ minutes: Double) -> Date {
+        Date(timeIntervalSince1970: 1_800_000_000 + minutes * 60)
+    }
+
+    private func pacedState() -> OnDemandState {
+        OnDemandState(
+            pid: getpid(),
+            runners: [OnDemandRecord(
+                vm: "macos-27-od1",
+                route: "github work: macos-27",
+                type: "macos-27",
+                guest: "macos",
+                apiURL: "https://api.example.ghe.com",
+                appId: 42,
+                scope: .organization("ios"),
+                runnerName: "macos-27-1a2b3",
+                runnerId: 99,
+                phase: "kept",
+                registrationGone: false,
+                createdAt: at(-10),
+                phaseSince: at(-4)
+            )],
+            bootDelays: [
+                RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted"], wasted: 2, until: at(5)),
+                RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted", "xcode"], wasted: 1, until: at(-1)),
+            ],
+            backoffs: [
+                RecordedBackoff(key: "registration macos-27 https://api.example.ghe.com organization ios", failures: 1, until: at(3), lastError: "422 Validation Failed"),
+                RecordedBackoff(key: "type macos-27", failures: 3, until: at(2), lastError: "tart run failed"),
+            ]
+        )
+    }
+
+    private func run(_ fixture: DemandFixture, state directory: URL, running: Bool) async -> (lines: [String], issues: [ConfigValidationIssue]) {
+        await DoctorJobs.run(
+            config: fixture.config,
+            session: fixture.session,
+            auth: { _ in MockAuth() },
+            guest: { $0.guestOverride },
+            clock: fixture.manual.clock,
+            stateDirectory: directory,
+            isRunning: { _ in running }
+        )
+    }
+
+    @Test func aRunningSandRunsDelaysAndBackoffsAreAddedToTheMatchedJobAndListed() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, issues) = await run(fixture, state: directory, running: true)
+
+        #expect(lines.contains(#"      ios/app job 456 "build" [self-hosted, macos-27], group none shown, 1h old -> macos-27 on work (ios), organization ios"#
+            + "; boot delayed until 08:05Z (2 wasted boots); type macos-27 backs off until 08:02Z: tart run failed"
+            + "; registration at organization ios backs off until 08:03Z: 422 Validation Failed"))
+        let block = Array(lines.drop { !$0.hasPrefix("- sand run state") })
+        #expect(block == [
+            "- sand run state (\(OnDemandStateStore.fileURL(directory: directory).path)), written by sand run pid \(getpid()):",
+            "    on-demand runners:",
+            "      macos-27-od1: kept since 07:56Z, github work: macos-27, organization ios, runner macos-27-1a2b3 (id 99)",
+            "    boot delays:",
+            "      github work: macos-27 [macos-27, self-hosted]: until 08:05Z (2 wasted boots)",
+            "      github work: macos-27 [macos-27, self-hosted, xcode]: ended 07:59Z (1 wasted boots)",
+            "    backoffs:",
+            "      registration macos-27 https://api.example.ghe.com organization ios: until 08:03Z after 1 failure: 422 Validation Failed",
+            "      type macos-27: until 08:02Z after 3 failures: tart run failed",
+        ])
+        #expect(issues.isEmpty)
+    }
+
+    @Test func endedDelaysAndBackoffsAreNotAddedToAJob() async throws {
+        let fixture = try organization()
+        var state = pacedState()
+        state.bootDelays = [RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted"], wasted: 2, until: at(-1))]
+        state.backoffs = [RecordedBackoff(key: "type macos-27", failures: 3, until: at(0), lastError: "tart run failed")]
+        let directory = try stateDirectory(state)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, _) = await run(fixture, state: directory, running: true)
+
+        #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios") })
+    }
+
+    @Test func aStateFromASandRunThatNoLongerRunsListsItsRunnersOnly() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, issues) = await run(fixture, state: directory, running: false)
+
+        #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios") })
+        let block = Array(lines.drop { !$0.hasPrefix("- sand run state") })
+        #expect(block == [
+            "- sand run state (\(OnDemandStateStore.fileURL(directory: directory).path)): from a sand run (pid \(getpid())) that is no longer running, so its boot delays and backoffs are left out",
+            "    on-demand runners:",
+            "      macos-27-od1: kept since 07:56Z, github work: macos-27, organization ios, runner macos-27-1a2b3 (id 99)",
+        ])
+        #expect(issues.isEmpty)
+    }
+
+    @Test func noStateFileAddsNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+
+        let (lines, issues) = await run(try organization(), state: directory, running: true)
+        let (plain, _) = await run(try organization())
+
+        #expect(lines == plain)
+        #expect(issues.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().path))
+    }
+
+    @Test func anUnreadableStateFileIsAWarning() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+        try Data("not json".utf8).write(to: OnDemandStateStore.fileURL(directory: directory))
+
+        let (lines, issues) = await run(try organization(), state: directory, running: true)
+
+        #expect(lines.last?.hasPrefix("- sand run state: cannot read ") == true)
+        #expect(issues.map(\.severity) == [.warning])
+    }
+
+    @Test func aProcessIsRunningUnlessKillFindsNoSuchProcess() {
+        #expect(DoctorJobs.isRunning(getpid()))
+        #expect(!DoctorJobs.isRunning(0))
+        #expect(!DoctorJobs.isRunning(-1))
+    }
 }
