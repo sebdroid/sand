@@ -194,7 +194,7 @@ actor ProcessHandle {
     }
 }
 
-enum ProcessRunnerError: Error, CustomStringConvertible {
+enum ProcessRunnerError: LocalizedError, CustomStringConvertible {
     case failed(exitCode: Int32, stdout: String, stderr: String, command: [String])
     case invalidCommand
 
@@ -210,6 +210,10 @@ enum ProcessRunnerError: Error, CustomStringConvertible {
         case .invalidCommand:
             return "invalid command"
         }
+    }
+
+    var errorDescription: String? {
+        description.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "; ")
     }
 }
 

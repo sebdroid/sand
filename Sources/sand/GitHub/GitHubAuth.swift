@@ -1,9 +1,21 @@
 import Foundation
 import Security
 
-enum GitHubAuthError: Error, Equatable {
+enum GitHubAuthError: LocalizedError, Equatable {
     case invalidPrivateKey(String)
+    case invalidPrivateKeyFile(path: String, reason: String)
     case signingFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalidPrivateKey(reason):
+            return "invalid GitHub App private key: \(reason)"
+        case let .invalidPrivateKeyFile(path, reason):
+            return "invalid GitHub App private key \(path): \(reason)"
+        case let .signingFailed(reason):
+            return "signing the GitHub App token failed: \(reason)"
+        }
+    }
 }
 
 private struct GitHubClaims: Encodable {
@@ -18,10 +30,12 @@ protocol GitHubAuthenticating: Sendable {
 
 struct GitHubAuth: GitHubAuthenticating, Sendable {
     let appId: Int
+    let privateKeyPath: String
     let privateKey: Data
 
     init(appId: Int, privateKeyPath: String) throws {
         self.appId = appId
+        self.privateKeyPath = privateKeyPath
         self.privateKey = try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
     }
 
@@ -37,7 +51,12 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
         let payload = Self.base64URL(try encoder.encode(claims))
         let signingInput = "\(header).\(payload)"
 
-        let key = try RSAPrivateKeyPEM.secKey(from: privateKey)
+        let key: SecKey
+        do {
+            key = try RSAPrivateKeyPEM.secKey(from: privateKey)
+        } catch let GitHubAuthError.invalidPrivateKey(reason) {
+            throw GitHubAuthError.invalidPrivateKeyFile(path: privateKeyPath, reason: reason)
+        }
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(
             key,

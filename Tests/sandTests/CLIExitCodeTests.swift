@@ -54,6 +54,27 @@ struct CLIExitCodeTests {
         #expect(String(describing: error!).contains("runners[0].vm.ssh.port"))
     }
 
+    @Test func runtimeErrorsPrintOneLineAndExitOne() {
+        let cases: [(Error, String)] = [
+            (Runner.RunnerError.iterationFailed(.ipNotReady), "Error: run did not complete: ip not ready"),
+            (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "boom\n", command: ["tart", "pull"]), "Error: tart exited with code 1: boom"),
+            (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "first\n  second\n\n", command: ["tart", "pull"]), "Error: tart exited with code 1: first; second"),
+            (GitHubAuthError.invalidPrivateKeyFile(path: "/k.pem", reason: "no PEM BEGIN line found"), "Error: invalid GitHub App private key /k.pem: no PEM BEGIN line found"),
+            (Runner.RunnerError.cannotCreateDirectory(path: "/a/b", reason: "read-only file system"), "Error: cannot create directory /a/b: read-only file system"),
+            (GitHubServiceError.httpError(status: 401, url: "https://api.github.com/x", body: #"{"message":"Bad credentials"}"#), "Error: GitHub API returned 401 for https://api.github.com/x: Bad credentials"),
+            (GitHubServiceError.httpError(status: 502, url: "https://api.github.com/x", body: "<html>\n</html>"), "Error: GitHub API returned 502 for https://api.github.com/x"),
+            (GitHubServiceError.invalidResponse(url: "https://api.github.com/x"), "Error: GitHub API returned an unexpected response for https://api.github.com/x"),
+            (RunnerCacheError.downloadFailed(url: "https://x/y.tar.gz", reason: "HTTP 404"), "Error: runner download from https://x/y.tar.gz failed: HTTP 404"),
+            (RunnerCacheError.storeFailed(path: "/c/r.tar.gz", reason: "input/output error"), "Error: cannot store the runner download at /c/r.tar.gz: input/output error"),
+            (TartError.emptyIP, "Error: tart ip returned no IP address"),
+            (GitHubRunnerVersionResolverError.httpStatus(403), "Error: looking up the latest runner release failed: HTTP 403"),
+        ]
+        for (error, message) in cases {
+            #expect(Sand.fullMessage(for: error) == message)
+            #expect(Sand.exitCode(for: error) == .failure)
+        }
+    }
+
     @Test func describeLoadErrorNamesTheFailingKey() throws {
         let yaml = """
         runners:

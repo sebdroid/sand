@@ -1,10 +1,26 @@
 import Foundation
 
-enum GitHubRunnerVersionResolverError: Error {
+enum GitHubRunnerVersionResolverError: LocalizedError {
     case invalidResponse
     case httpStatus(Int)
+    case requestFailed(String)
     case missingTag
     case invalidTag(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse:
+            return "looking up the latest runner release failed: unexpected response"
+        case let .httpStatus(status):
+            return "looking up the latest runner release failed: HTTP \(status)"
+        case let .requestFailed(reason):
+            return "looking up the latest runner release failed: \(reason)"
+        case .missingTag:
+            return "the latest runner release has no tag"
+        case let .invalidTag(tag):
+            return "the latest runner release has a tag that is not a version: \(tag)"
+        }
+    }
 }
 
 struct RunnerRelease: Sendable, Equatable {
@@ -54,14 +70,24 @@ actor GitHubRunnerVersionResolver: Sendable {
         var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("sand", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            throw GitHubRunnerVersionResolverError.requestFailed(error.localizedDescription)
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GitHubRunnerVersionResolverError.invalidResponse
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw GitHubRunnerVersionResolverError.httpStatus(httpResponse.statusCode)
         }
-        return try Self.parseRelease(data)
+        do {
+            return try Self.parseRelease(data)
+        } catch is DecodingError {
+            throw GitHubRunnerVersionResolverError.invalidResponse
+        }
     }
 
     static func parseRelease(_ data: Data) throws -> RunnerRelease {

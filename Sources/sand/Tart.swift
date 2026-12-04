@@ -1,8 +1,17 @@
 import Foundation
 
-enum TartError: Error {
+enum TartError: LocalizedError {
     case emptyIP
     case invalidListOutput
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyIP:
+            return "tart ip returned no IP address"
+        case .invalidListOutput:
+            return "tart list returned output that is not a JSON list of VMs"
+        }
+    }
 }
 
 struct Tart: Sendable {
