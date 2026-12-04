@@ -40,7 +40,7 @@ struct GitHubAuthTests {
         let token = try auth.token(now: now)
         let claims = try decodeJWTClaims(token)
         #expect(claims["iss"] as? String == "123")
-        #expect((claims["iat"] as? NSNumber)?.intValue == 990)
+        #expect((claims["iat"] as? NSNumber)?.intValue == 940)
         #expect((claims["exp"] as? NSNumber)?.intValue == 1060)
     }
 }

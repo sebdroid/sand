@@ -29,7 +29,7 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
     func token(now: Date = Date()) throws -> String {
         let claims = GitHubClaims(
             iss: app.description,
-            iat: Int(now.addingTimeInterval(-10).timeIntervalSince1970),
+            iat: Int(now.addingTimeInterval(-60).timeIntervalSince1970),
             exp: Int(now.addingTimeInterval(60).timeIntervalSince1970)
         )
         let header = Self.base64URL(Data(#"{"alg":"RS256","typ":"JWT"}"#.utf8))

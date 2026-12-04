@@ -78,7 +78,7 @@ private func verifies(token: String, publicKey: SecKey) throws -> Bool {
         #expect(header == ["alg": "RS256", "typ": "JWT"])
         let claims = try decodeJWTClaims(jwt)
         #expect(claims["iss"] as? String == "123")
-        #expect((claims["iat"] as? NSNumber)?.intValue == 990)
+        #expect((claims["iat"] as? NSNumber)?.intValue == 940)
         #expect((claims["exp"] as? NSNumber)?.intValue == 1060)
     }
 
