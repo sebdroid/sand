@@ -202,7 +202,7 @@ enum ProcessRunnerError: Error, CustomStringConvertible {
         switch self {
         case let .failed(exitCode, _, stderr, command):
             let program = command.first ?? "process"
-            let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines).escapingControlCharacters()
             if detail.isEmpty {
                 return "\(program) exited with code \(exitCode)"
             }
