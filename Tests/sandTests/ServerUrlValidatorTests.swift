@@ -26,9 +26,9 @@ struct ServerUrlValidatorTests {
         .init(testDescription: "http", serverUrl: "http://ghes.internal", severity: .warning, message: "provisioner.config.serverUrl uses http; the GitHub App token and the runner registration token are sent unencrypted.")
     ]
 
-    private func issues(serverUrl: String?) throws -> [ConfigValidationIssue] {
+    private func issues(serverUrl: String?, keyPermissions: Int = 0o600) throws -> [ConfigValidationIssue] {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: keyPermissions], ofItemAtPath: keyURL.path)
         let vm = Config.VM(
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
@@ -69,5 +69,12 @@ struct ServerUrlValidatorTests {
         #expect(try issues(serverUrl: testCase.serverUrl) == [
             ConfigValidationIssue(severity: testCase.severity, message: "runner runner-1: \(testCase.message)")
         ])
+    }
+
+    @Test func reportsHTTPServerUrlAndLooseKeyTogether() throws {
+        let found = try issues(serverUrl: "http://ghes.internal", keyPermissions: 0o644)
+        #expect(found.map(\.severity) == [.warning, .warning])
+        #expect(found.first?.message == "runner runner-1: provisioner.config.serverUrl uses http; the GitHub App token and the runner registration token are sent unencrypted.")
+        #expect(found.last?.message.contains("provisioner.config.privateKeyPath is accessible by other users (mode 644)") == true)
     }
 }
