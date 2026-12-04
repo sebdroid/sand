@@ -34,6 +34,11 @@ struct InstallationDetails: Sendable, Equatable {
     let suspendedAt: String?
 }
 
+struct InstallationLists: Sendable, Equatable {
+    let archivedLeftOut: Int
+    let groups: [String: OrganizationGroups]
+}
+
 struct DemandJob: Sendable, Equatable {
     let job: QueuedJob
     let match: RouteMatch
@@ -189,6 +194,16 @@ actor GitHubDemandClient {
 
     func installationDetails(_ id: Int) -> InstallationDetails? {
         details[id]
+    }
+
+    func installationLists(_ id: Int) -> InstallationLists? {
+        guard let memory = memories[id], let repositories = memory.repositories else {
+            return nil
+        }
+        let ownedBy = Set(memory.organizations)
+        let listed = Set(memory.repositoryTargets)
+        let archived = repositories.values.filter { $0.archived && (ownedBy.contains($0.owner.lowercased()) || listed.contains($0.fullName.lowercased())) }
+        return InstallationLists(archivedLeftOut: archived.count, groups: memory.groups)
     }
 
     func poll() async -> DemandSnapshot {
