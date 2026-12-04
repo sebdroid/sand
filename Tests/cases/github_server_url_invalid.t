@@ -33,7 +33,9 @@ runners:
         runnerName: ${runner}
 EOF_CONFIG
 
-if output=$("$SAND_BIN" validate --config "$config" 2>&1); then
-  fail "expected validate to fail with a serverUrl that contains a path"
-fi
+set +e
+output=$("$SAND_BIN" validate --config "$config" 2>&1)
+status=$?
+set -e
+assert_eq 1 "$status"
 assert_match "provisioner.config.serverUrl must be the root of the instance without a path (got '/acme')" "$output"

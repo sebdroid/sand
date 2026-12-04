@@ -9,15 +9,12 @@ struct Validate: ParsableCommand {
     var logLevel: LogLevelOptions
 
     func run() throws {
-        let expandedPath = Config.expandPath(config)
-        guard FileManager.default.fileExists(atPath: expandedPath) else {
-            throw ValidationError("Config file not found at \(expandedPath).")
-        }
         let config: Config
         do {
-            config = try Config.load(path: expandedPath)
-        } catch {
-            throw ValidationError("Failed to load config at \(expandedPath): \(Config.describeLoadError(error))")
+            config = try Config.loadForCommand(path: self.config)
+        } catch var failure as CommandFailure {
+            failure.exitCode = EXIT_FAILURE
+            throw failure
         }
         let issues = ConfigValidator().validate(config)
         if issues.isEmpty {

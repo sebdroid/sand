@@ -50,8 +50,16 @@ struct CLIExitCodeTests {
         """
         let path = try writeConfig(yaml)
         var command = try Validate.parse(["--config", path])
-        let error = #expect(throws: ValidationError.self) { try command.run() }
-        #expect(String(describing: error!).contains("runners[0].vm.ssh.port"))
+        #expect(throws: CommandFailure(problems: ["\(path): runners[0].vm.ssh.port: expected an integer"], exitCode: 1)) {
+            try command.run()
+        }
+    }
+
+    @Test func validateExitsOneWhenConfigIsMissing() throws {
+        let command = try Validate.parse(["--config", "/nonexistent/sand.yml"])
+        #expect(throws: CommandFailure(problems: ["config file not found: /nonexistent/sand.yml"], exitCode: 1)) {
+            try command.run()
+        }
     }
 
     @Test func runtimeErrorsPrintOneLineAndExitOne() {
@@ -248,8 +256,7 @@ struct CLIExitCodeTests {
         let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
         #expect(doctor.config == "/nonexistent/sand.yml")
         let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
-        #expect(issues.count == 1)
-        #expect(issues.first?.severity == .error)
+        #expect(issues == [ConfigValidationIssue(severity: .error, message: "config file not found: /nonexistent/sand.yml")])
     }
 
     @Test func doctorAcceptsShortConfigFlag() throws {
@@ -269,12 +276,11 @@ struct CLIExitCodeTests {
     }
 
     @Test func doctorReportsKeyPathForLoadErrors() throws {
-        let path = try writeConfig("runners: [")
+        let path = try writeConfig("runners: [\n")
         let doctor = try Doctor.parse(["--config", path])
         let issues = doctor.checkConfig(at: path, explicit: true)
-        #expect(issues.count == 1)
-        #expect(issues.first?.severity == .error)
-        #expect(issues.first?.message.contains("The operation couldn") == false)
+        #expect(issues == [ConfigValidationIssue(severity: .error, message: loadFailure(path)?.problems.first ?? "")])
+        #expect(issues.first?.message.hasPrefix("\(path): line 2, column 1: not valid YAML") == true)
     }
 }
 
@@ -367,5 +373,25 @@ struct CLIExitCodeTests {
             setenv("SAND_LOG_FILE", URL(fileURLWithPath: path).deletingLastPathComponent().path, 1)
             await Sand.main(["run", "--config", path])
         }
+    }
+
+    @Test func validateExitsOneWithOneErrorLineWhenConfigIsMissing() async {
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardOutputContent, \.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            await Sand.main(["validate", "--config", path])
+        }
+        #expect(result?.standardOutputContent.isEmpty == true)
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: config file not found: /"))
+        #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test func doctorExitsOneWhenConfigIsMissing() async {
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            await Sand.main(["doctor", "--config", path])
+        }
+        #expect(Self.stderr(result).contains("- [error] required commands not found in PATH: tart, ssh, scp\n"))
+        #expect(Self.stderr(result).contains("- [error] config file not found: /"))
     }
 }
