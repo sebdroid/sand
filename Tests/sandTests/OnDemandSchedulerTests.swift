@@ -505,6 +505,75 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 2)
     }
 
+    private static let warmMix = """
+        runnerTypes:
+          - name: macos-27
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+            maxRunners: 2
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: /dev/null
+            organizations: [ios]
+            overrides: [{ runnerType: macos-27, warm: 1, maxRunners: 2 }]
+        """
+    private static let warm1 = WarmRunnerInfo(vm: "macos-27-warm1", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+
+    // One macOS route on a real host with a warm runner and room for one on-demand runner. Two jobs started at once:
+    // the warm runner took the first, and od1 booted for the second. The warm runner's next VM registered before
+    // unpacking the runner, so it read starting while od1, ready for SSH 18 s earlier and unpacking, read booting.
+    @Test func aWarmRunnerThatRegisteredBeforeUnpackingLeavesTheOnDemandRunnerAheadOfItRunning() async throws {
+        let f = try await SchedulerFixture(yaml: Self.warmMix, warmReservations: [Self.warm1.vm], warmRunners: [Self.warm1])
+        let extracts = Sessions(log: f.log)
+        f.host.onStart("tar xzf", withLines: { _, lines in extracts.handle(lines) })
+        let warm = Self.warm1.vm
+        let job = f.job(2022726727, queuedFor: 6)
+        let boots = "for job \(job.job.id) ("
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-a0001"))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        await f.scheduler.step()
+        try await f.settlePolls()
+
+        f.demand.setJobs([job])
+        f.demand.setBusy(["macos-27-a0001"])
+        await f.scheduler.warmRunner(warm, didEnter: .busy)
+        try await f.advance(.seconds(10))
+        try await f.waitFor("od1 unpacking the runner") { extracts.count == 1 }
+        #expect(f.lines.count("\(boots)ios/app, queued 16s): oldest unmet job; 1 of 2 macOS slots free; VM \(Self.od1)") == 1)
+        #expect(await f.phase(Self.od1) == "booting")
+
+        f.manual.advance(by: .milliseconds(16_730))
+        f.demand.setBusy([])
+        await f.scheduler.warmRunner(warm, didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.settlePolls()
+        f.manual.advance(by: .milliseconds(540))
+        await f.scheduler.warmRunner(warm, didEnter: .booting)
+        try await f.advance(.milliseconds(23_470))
+        let decisions = f.decisionLines(job: job.job.id)
+        await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-27bf4"))
+        try await f.waitFor("the pass after warm1 started") { f.decisionLines(job: job.job.id) > decisions || f.lines.count("stop \(Self.od1)") > 0 }
+        withKnownIssue("rule 1 reads a warm runner that is starting as further along than an on-demand one that is booting") {
+            #expect(f.lines.count("stop \(Self.od1)") == 0)
+            #expect(f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (starting)") == 0)
+        }
+
+        try await f.advance(.milliseconds(52_544))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        try await f.waitFor("warm1 serving the job") { f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (listening)") == 1 }
+        f.manual.advance(by: .milliseconds(1_471))
+        await f.scheduler.warmRunner(warm, didEnter: .busy)
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): \(warm) has just taken a job") == 1 }
+        f.demand.setJobs([])
+        f.demand.setBusy(["macos-27-27bf4"])
+        try await f.advance(.seconds(10))
+
+        #expect(f.lines.count(boots) == 1)
+        #expect(f.demand.recheckCount == 1)
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {
