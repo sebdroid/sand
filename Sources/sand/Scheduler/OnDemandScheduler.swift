@@ -73,6 +73,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let info: WarmRunnerInfo
         var phase: RunnerPhase = .gone
         var since: ContinuousClock.Instant
+        var bootedAt: ContinuousClock.Instant
         var runnerName: String?
         var take: JobTake?
     }
@@ -153,7 +154,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.clients = clients.map { Client(source: $0, routes: Set($0.routes.map(\.index))) }
         let start = clock.instant()
         for info in warmRunners {
-            self.warmRunners[info.vm] = WarmState(info: info, since: start)
+            self.warmRunners[info.vm] = WarmState(info: info, since: start, bootedAt: start)
         }
         self.registrations = registrations
         self.records = records
@@ -369,6 +370,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .booting:
             warm.phase = .booting
             warm.since = now
+            warm.bootedAt = now
             warm.runnerName = nil
         case .started(let runnerName):
             warm.phase = .starting
@@ -509,7 +511,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             runnerName: tracked.view.record.runnerName,
             scope: tracked.view.record.scope,
             // A runner whose stop is under way serves no job, though one still registering stays in that phase.
-            phase: phase ?? (tracked.stopRequested && tracked.view.phase.progress != nil ? .removing : tracked.view.phase),
+            phase: phase ?? (tracked.stopRequested && tracked.view.phase.canTakeJob ? .removing : tracked.view.phase),
             warm: false,
             bootedFor: tracked.job.map { BootDelayKey(routeIndex: routeIndex, labels: $0.labels) },
             startedAt: tracked.startedAt,
@@ -569,7 +571,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             phase: phase,
             warm: true,
             bootedFor: nil,
-            startedAt: warm.since,
+            startedAt: warm.bootedAt,
             take: warm.take
         )
     }
@@ -827,7 +829,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 counts.add(route, 1)
             }
         }
-        let comingUp = pickerRunners.contains { !$0.warm && $0.phase.progress != nil }
+        let comingUp = pickerRunners.contains { !$0.warm && $0.phase.canTakeJob }
         let watched = pickerRunners.contains { runner in
             switch runner.phase {
             case .starting, .listening, .removing, .busy:

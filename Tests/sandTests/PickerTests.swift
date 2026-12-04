@@ -714,6 +714,102 @@ struct PickerTests {
         #expect(reason(decision, job: 4) == "no free macOS slot")
     }
 
+    // The real host: warm1 read starting 23 s into its boot, od1 read booting 41 s into its own and was unpacking.
+    @Test func aWarmRunnerThatIsStartingIsAsFarAlongAsItsBootAndOnlyAheadMakesAnOnDemandRunnerSurplus() {
+        let routes = [route(0, warm: 1, maxRunners: 2)]
+        let jobs = [job(2022726727, route: 0, age: 57)]
+        let behind = pick(
+            routes: routes,
+            jobs: jobs,
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_559),
+                runner("type0-warm1", route: 0, .starting, warm: true, name: "type0-27bf4", started: 3_577),
+            ],
+            free: 1
+        )
+
+        #expect(reason(behind, job: 2022726727) == "served by type0-od1 (booting)")
+        #expect(behind.stops.isEmpty)
+        #expect(behind.boots.isEmpty)
+
+        let ahead = pick(
+            routes: routes,
+            jobs: jobs,
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_577),
+                runner("type0-warm1", route: 0, .starting, warm: true, name: "type0-27bf4", started: 3_559),
+            ],
+            free: 1
+        )
+
+        #expect(reason(ahead, job: 2022726727) == "served by type0-warm1 (starting)")
+        #expect(ahead.stops == [PickerDecision.Stop(
+            runnerID: "type0-od1",
+            kind: .notNeeded,
+            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 2022726727 goes to type0-warm1 (starting, started 41s ago), not to this one (booting, started 23s ago)"
+        )])
+
+        let tied = pick(
+            routes: routes,
+            jobs: jobs,
+            runners: [
+                runner("type0-warm1", route: 0, .booting, warm: true, started: 3_570),
+                runner("type0-od1", route: 0, .booting, started: 3_570),
+            ],
+            free: 1
+        )
+
+        #expect(reason(tied, job: 2022726727) == "served by type0-od1 (booting)")
+        #expect(tied.stops.isEmpty)
+    }
+
+    @Test func anOnDemandRunnerThatHasUnpackedTheRunnerIsAheadOfAWarmOneThatIsStartingUntilThatOneListens() {
+        let routes = [route(0, warm: 1, maxRunners: 2)]
+        let jobs = [job(1, route: 0, age: 90)]
+        func decide(warm phase: RunnerPhase) -> PickerDecision {
+            pick(
+                routes: routes,
+                jobs: jobs,
+                runners: [
+                    runner("type0-od1", route: 0, .registering, name: "type0-aaaaa", started: 3_540),
+                    runner("type0-warm1", route: 0, phase, warm: true, name: "type0-wwwww", started: 3_500),
+                ],
+                free: 1
+            )
+        }
+
+        #expect(reason(decide(warm: .starting), job: 1) == "served by type0-od1 (registering)")
+        #expect(decide(warm: .starting).stops.isEmpty)
+        #expect(reason(decide(warm: idle(for: 1)), job: 1) == "served by type0-warm1 (listening)")
+        #expect(decide(warm: idle(for: 1)).stops.map(\.runnerID) == ["type0-od1"])
+    }
+
+    @Test func anOnDemandRunnerOfAnotherRouteAheadOfTheOneServingTheJobIsKept() {
+        let routes = [route(0), route(1, type: 1)]
+        let decision = pick(
+            routes: routes,
+            jobs: [job(1, route: 1, age: 60, serving: [0, 1])],
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_550),
+                runner("type1-od1", route: 1, .cloning, started: 3_590),
+            ]
+        )
+
+        #expect(reason(decision, job: 1) == "served by type1-od1 (cloning)")
+        #expect(decision.stops.isEmpty)
+
+        let behind = pick(
+            routes: routes,
+            jobs: [job(1, route: 1, age: 60, serving: [0, 1])],
+            runners: [
+                runner("type0-od1", route: 0, .cloning, started: 3_590),
+                runner("type1-od1", route: 1, .booting, started: 3_550),
+            ]
+        )
+
+        #expect(behind.stops.map(\.runnerID) == ["type0-od1"])
+    }
+
     @Test func aWarmRunnerThatIsBootingOrListeningIsSupply() {
         let decision = pick(
             routes: [route(0, warm: 1, maxRunners: 2)],

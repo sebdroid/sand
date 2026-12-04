@@ -22,16 +22,11 @@ enum RunnerPhase: Sendable, Equatable {
         }
     }
 
-    // How far a runner that can still take a job has come, from chosen to listening.
-    var progress: Int? {
+    // From chosen to listening, an on-demand runner can still take a job.
+    var canTakeJob: Bool {
         switch self {
-        case .chosen: 0
-        case .cloning: 1
-        case .booting: 2
-        case .registering: 3
-        case .starting: 4
-        case .listening: 5
-        case .busy, .removing, .kept, .vmGone, .destroying, .gone: nil
+        case .chosen, .cloning, .booting, .registering, .starting, .listening: true
+        case .busy, .removing, .kept, .vmGone, .destroying, .gone: false
         }
     }
 
@@ -107,6 +102,29 @@ struct JobTake: Sendable, Equatable {
     let bootedForJob: Int?
 }
 
+// The steps of a boot in the order an on-demand runner passes them. A warm runner registers before it unpacks the
+// runner, and an on-demand runner after, so a warm runner that is starting has shown only that its VM booted.
+enum BootMilestone: Int, Sendable, Comparable {
+    case chosen, cloning, vmBooted, runnerUnpacked, runnerStarting, listening
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+// How far a runner that can still take a job has come, on one scale for warm and on-demand runners. Of two at one
+// milestone the earlier boot is further along, and then the on-demand runner, since a warm slot boots its next VM
+// whatever happens.
+struct BootProgress: Sendable, Comparable {
+    let milestone: BootMilestone
+    let bootedAt: ContinuousClock.Instant
+    let warm: Bool
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.milestone, rhs.bootedAt, lhs.warm ? 0 : 1) < (rhs.milestone, lhs.bootedAt, rhs.warm ? 0 : 1)
+    }
+}
+
 struct PickerRunner: Sendable, Equatable {
     let id: String
     let routeIndex: Int
@@ -117,8 +135,23 @@ struct PickerRunner: Sendable, Equatable {
     let phase: RunnerPhase
     let warm: Bool
     let bootedFor: BootDelayKey?
+    // When the runner began its VM: an on-demand runner when it was chosen, a warm one when it reported booting.
     let startedAt: ContinuousClock.Instant
     var take: JobTake? = nil
+
+    // nil in a phase that takes no job.
+    var progress: BootProgress? {
+        let milestone: BootMilestone? = switch (phase, warm) {
+        case (.chosen, false): .chosen
+        case (.cloning, false): .cloning
+        case (.booting, _), (.starting, true): .vmBooted
+        case (.registering, false): .runnerUnpacked
+        case (.starting, false): .runnerStarting
+        case (.listening, _): .listening
+        default: nil
+        }
+        return milestone.map { BootProgress(milestone: $0, bootedAt: startedAt, warm: warm) }
+    }
 }
 
 struct PickerInput: Sendable {
@@ -226,6 +259,8 @@ private struct PickerPass {
     let blockedScopes: [ScopeKey: String]
     let busyNames: Set<String>
     var serving: [String: Int] = [:]
+    // Jobs a take holds: a runner has most likely taken each one.
+    var held: Set<Int> = []
     var unmet: [(job: PickerJob, route: PickerRoute)] = []
     var waiting: [PickerDecision.Waiting] = []
     var boots: [PickerDecision.Boot] = []
@@ -257,8 +292,8 @@ private struct PickerPass {
     }
 
     // Rule 1: runners that are coming up or idle take the oldest jobs they can serve, on any route. The job's own
-    // route comes first, then the runner further along, by phase and then by the earlier boot, so of the runners on a
-    // route a stop takes the ones least far along.
+    // route comes first, then the runner further along by `BootProgress`, so of the runners on a route a stop takes
+    // the ones least far along.
     mutating func assignSupply() {
         for job in jobs {
             guard case let .matched(routeIndex, _) = job.match else {
@@ -267,12 +302,13 @@ private struct PickerPass {
                 }
                 continue
             }
-            let candidates = input.runners.filter { serving[$0.id] == nil && isSupply($0) && canServe($0, job) }
+            let candidates = input.runners.compactMap { runner in
+                runner.progress.map { (runner: runner, progress: $0) }
+            }.filter { serving[$0.runner.id] == nil && isSupply($0.runner) && canServe($0.runner, job) }
             let best = candidates.min { lhs, rhs in
-                let left = (lhs.routeIndex == routeIndex ? 0 : 1, -(lhs.phase.progress ?? 0), lhs.startedAt, lhs.routeIndex)
-                let right = (rhs.routeIndex == routeIndex ? 0 : 1, -(rhs.phase.progress ?? 0), rhs.startedAt, rhs.routeIndex)
-                return left != right ? left < right : lhs.id < rhs.id
-            }
+                (lhs.runner.routeIndex == routeIndex ? 0 : 1, rhs.progress, lhs.runner.routeIndex, lhs.runner.id)
+                    < (rhs.runner.routeIndex == routeIndex ? 0 : 1, lhs.progress, rhs.runner.routeIndex, rhs.runner.id)
+            }?.runner
             if let best {
                 serving[best.id] = job.job.id
                 waiting.append(.init(jobID: job.job.id, reason: "served by \(best.id) (\(best.phase.name))"))
@@ -314,7 +350,7 @@ private struct PickerPass {
             let taken = ended ? "took a job and ended" : "has just taken a job"
             let reason = "\(runner.id) \(taken), likely this one; no boot until a poll shows which, at the latest \(time(take.until))"
             if let own = candidates.first(where: { unmet[$0].job.job.id == take.bootedForJob }) {
-                waiting.append(.init(jobID: unmet.remove(at: own).job.job.id, reason: reason))
+                hold(unmet.remove(at: own).job.job.id, reason: reason)
                 continue
             }
             if let own = take.bootedForJob, let ownJob = jobs.first(where: { $0.job.id == own }), unsettled(ownJob),
@@ -324,11 +360,16 @@ private struct PickerPass {
                 serving[server.id] = job.job.id
                 waiting.removeAll { $0.jobID == own }
                 waiting.append(.init(jobID: job.job.id, reason: "served by \(server.id) (\(server.phase.name))"))
-                waiting.append(.init(jobID: own, reason: reason))
+                hold(own, reason: reason)
                 continue
             }
-            waiting.append(.init(jobID: unmet.remove(at: oldest).job.job.id, reason: reason))
+            hold(unmet.remove(at: oldest).job.job.id, reason: reason)
         }
+    }
+
+    private mutating func hold(_ jobID: Int, reason: String) {
+        held.insert(jobID)
+        waiting.append(.init(jobID: jobID, reason: reason))
     }
 
     // Rule 4: macOS slots go one at a time to the oldest bootable job; Linux routes boot up to their caps.
@@ -391,7 +432,7 @@ private struct PickerPass {
 
         let unneeded = onDemand
             .filter { serving[$0.id] == nil && [.chosen, .cloning, .booting, .registering].contains($0.phase) }
-            .filter { $0.phase != .registering || !isBlocked($0) }
+            .filter { ($0.phase != .registering || !isBlocked($0)) && isSurplus($0) }
             .sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
         for runner in unneeded {
             stops.append(.init(runnerID: runner.id, kind: .notNeeded, reason: notNeededReason(runner)))
@@ -442,7 +483,25 @@ private struct PickerPass {
                 return false
             }
         }
-        return runner.phase.progress != nil
+        return runner.phase.canTakeJob
+    }
+
+    // Boot progress is never thrown away: an on-demand runner is not needed only when every queued job it could
+    // serve is held by a take or goes to a runner at least as far along. Rule 1 makes that so on a route; it matters
+    // for a runner left over on another route.
+    private func isSurplus(_ runner: PickerRunner) -> Bool {
+        guard let progress = runner.progress else {
+            return false
+        }
+        return jobs.allSatisfy { job in
+            guard canServe(runner, job), !held.contains(job.job.id) else {
+                return true
+            }
+            guard let server = input.runners.first(where: { serving[$0.id] == job.job.id }), let ahead = server.progress else {
+                return false
+            }
+            return ahead >= progress
+        }
     }
 
     private func canServe(_ runner: PickerRunner, _ job: PickerJob) -> Bool {
@@ -625,12 +684,12 @@ private struct PickerPass {
             guard canServe(runner, job), let server = input.runners.first(where: { serving[$0.id] == job.job.id && isSupply($0) }) else {
                 return nil
             }
-            return "job \(job.job.id) goes to \(server.id) (\(progress(server)))"
+            return "job \(job.job.id) goes to \(server.id) (\(describeProgress(server)))"
         }
-        return kept.isEmpty ? reason : "\(reason); \(kept.joined(separator: ", ")), not to this one (\(progress(runner)))"
+        return kept.isEmpty ? reason : "\(reason); \(kept.joined(separator: ", ")), not to this one (\(describeProgress(runner)))"
     }
 
-    private func progress(_ runner: PickerRunner) -> String {
+    private func describeProgress(_ runner: PickerRunner) -> String {
         "\(runner.phase.name), started \(DoctorJobs.describe(runner.startedAt.duration(to: input.now))) ago"
     }
 

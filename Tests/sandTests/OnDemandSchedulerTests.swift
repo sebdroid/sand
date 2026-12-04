@@ -524,7 +524,8 @@ struct OnDemandSchedulerTests {
 
     // One macOS route on a real host with a warm runner and room for one on-demand runner. Two jobs started at once:
     // the warm runner took the first, and od1 booted for the second. The warm runner's next VM registered before
-    // unpacking the runner, so it read starting while od1, ready for SSH 18 s earlier and unpacking, read booting.
+    // unpacking the runner, so it read starting while od1, ready for SSH 18 s earlier and unpacking, read booting,
+    // and od1 was stopped. Kept, od1 takes the job, and warm1 comes up idle for the next one.
     @Test func aWarmRunnerThatRegisteredBeforeUnpackingLeavesTheOnDemandRunnerAheadOfItRunning() async throws {
         let f = try await SchedulerFixture(yaml: Self.warmMix, warmReservations: [Self.warm1.vm], warmRunners: [Self.warm1])
         let extracts = Sessions(log: f.log)
@@ -552,24 +553,31 @@ struct OnDemandSchedulerTests {
         f.manual.advance(by: .milliseconds(540))
         await f.scheduler.warmRunner(warm, didEnter: .booting)
         try await f.advance(.milliseconds(23_470))
-        let decisions = f.decisionLines(job: job.job.id)
+        let passes = f.lines.count("job \(job.job.id): ")
         await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-27bf4"))
-        try await f.waitFor("the pass after warm1 started") { f.decisionLines(job: job.job.id) > decisions || f.lines.count("stop \(Self.od1)") > 0 }
-        withKnownIssue("rule 1 reads a warm runner that is starting as further along than an on-demand one that is booting") {
-            #expect(f.lines.count("stop \(Self.od1)") == 0)
-            #expect(f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (starting)") == 0)
-        }
+        try await f.waitFor("the pass after warm1 started") { f.lines.count("job \(job.job.id): ") > passes }
+        #expect(f.lines.count("stop \(Self.od1)") == 0)
+        #expect(f.lines.count("served by \(warm)") == 0)
+        #expect(f.lines.lines.last { $0.contains("job \(job.job.id): ") }?.hasSuffix("served by \(Self.od1) (booting)") == true)
 
-        try await f.advance(.milliseconds(52_544))
-        await f.scheduler.warmRunner(warm, didEnter: .listening)
-        try await f.waitFor("warm1 serving the job") { f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (listening)") == 1 }
-        f.manual.advance(by: .milliseconds(1_471))
-        await f.scheduler.warmRunner(warm, didEnter: .busy)
-        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): \(warm) has just taken a job") == 1 }
+        try await f.advance(.milliseconds(31_260))
+        extracts.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, "starting")
+        try await f.advance(.seconds(3))
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: hello")
+        try await f.waitForPhase(Self.od1, "busy")
+        try await f.waitFor("the pass after the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (starting)") == 1 }
         f.demand.setJobs([])
-        f.demand.setBusy(["macos-27-27bf4"])
+        f.demand.setBusy([f.registrations.registeredNames[0]])
         try await f.advance(.seconds(10))
 
+        try await f.advance(.milliseconds(8_284))
+        await f.scheduler.warmRunner(warm, didEnter: .listening)
+        try await f.advance(.seconds(30))
+
+        #expect(f.lines.count("stop \(Self.od1)") == 0)
+        #expect(await f.phase(Self.od1) == "busy")
         #expect(f.lines.count(boots) == 1)
         #expect(f.demand.recheckCount == 1)
     }
