@@ -1235,11 +1235,15 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 }
 
-struct ListTimeout: Error, CustomStringConvertible {
+struct ListTimeout: LocalizedError, CustomStringConvertible {
     let limit: Duration
 
     var description: String {
         "tart list did not answer within \(DoctorJobs.describe(limit))"
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 

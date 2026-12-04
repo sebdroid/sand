@@ -1270,7 +1270,7 @@ private struct DemandFailure: Error {
         if let failure = error as? DemandFailure {
             self = failure
         } else {
-            self.init(.failed(String(describing: error)))
+            self.init(.failed(error.localizedDescription))
         }
     }
 }

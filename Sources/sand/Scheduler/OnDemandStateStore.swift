@@ -40,7 +40,7 @@ struct OnDemandState: Codable, Sendable, Equatable {
     var backoffs: [RecordedBackoff] = []
 }
 
-enum OnDemandStateError: Error, Equatable, CustomStringConvertible {
+enum OnDemandStateError: LocalizedError, Equatable, CustomStringConvertible {
     case locked(path: String, pid: Int32?)
     case lockFailed(path: String, reason: String)
     case unreadable(path: String, reason: String)
@@ -61,6 +61,10 @@ enum OnDemandStateError: Error, Equatable, CustomStringConvertible {
         case let .writeFailed(path, reason):
             return "cannot write \(path): \(reason)"
         }
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 
@@ -126,7 +130,7 @@ final class OnDemandStateStore: @unchecked Sendable {
         do {
             try prepareDirectory(directory)
         } catch {
-            throw OnDemandStateError.lockFailed(path: path, reason: "\(error)")
+            throw OnDemandStateError.lockFailed(path: path, reason: fileErrorReason(error))
         }
         let descriptor = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, fileMode)
         guard descriptor >= 0 else {
@@ -166,7 +170,7 @@ final class OnDemandStateStore: @unchecked Sendable {
         do {
             data = try Self.encoder().encode(state)
         } catch {
-            throw OnDemandStateError.writeFailed(path: file, reason: "\(error)")
+            throw OnDemandStateError.writeFailed(path: file, reason: error.localizedDescription)
         }
         try lock.withLock {
             try replace(file: file, with: data)
@@ -181,7 +185,7 @@ final class OnDemandStateStore: @unchecked Sendable {
         do {
             try Self.prepareDirectory(directory)
         } catch {
-            throw failure("\(error)")
+            throw failure(fileErrorReason(error))
         }
         let descriptor = Darwin.open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, Self.fileMode)
         guard descriptor >= 0 else {
@@ -194,7 +198,7 @@ final class OnDemandStateStore: @unchecked Sendable {
             do {
                 try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
             } catch {
-                throw failure("\(temporary): \(error.localizedDescription)")
+                throw failure("\(temporary): \(fileErrorReason(error))")
             }
             guard calls.fullSync(descriptor, temporary) == 0 else {
                 throw failure("\(temporary): \(Self.lastError())")
@@ -225,7 +229,7 @@ final class OnDemandStateStore: @unchecked Sendable {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         } catch {
-            throw OnDemandStateError.unreadable(path: url.path, reason: error.localizedDescription)
+            throw OnDemandStateError.unreadable(path: url.path, reason: fileErrorReason(error))
         }
         struct Version: Decodable { let version: Int }
         let decoder = decoder()

@@ -27,11 +27,19 @@ enum GitHubServiceError: LocalizedError {
             guard let message = try? JSONDecoder().decode(Message.self, from: Data(body.utf8)).message else {
                 return "GitHub API returned \(status) for \(url)"
             }
-            return "GitHub API returned \(status) for \(url): \(message.split(whereSeparator: \.isNewline).joined(separator: " "))"
+            return "GitHub API returned \(status) for \(url): \(message.split(whereSeparator: \.isNewline).joined(separator: " ").escapingControlCharacters())"
         case let .requestFailed(url, reason):
             return "GitHub API request to \(url) failed: \(reason)"
-        case .held, .heldBeforeSending, .missingRunnerID:
-            return nil
+        case let .held(hold), let .heldBeforeSending(hold):
+            switch hold.reason {
+            case .rateLimited:
+                return "GitHub's rate limit holds these requests until \(DoctorJobs.clockTime(hold.untilDate))"
+            case let .missingPermission(message):
+                let reason = message.split(whereSeparator: \.isNewline).joined(separator: " ").escapingControlCharacters()
+                return "GitHub refused a request for a missing permission (\(reason)); sand tries again at \(DoctorJobs.clockTime(hold.untilDate))"
+            }
+        case .missingRunnerID:
+            return "GitHub's answer to generate-jitconfig has no runner id"
         }
     }
 }
@@ -436,7 +444,7 @@ struct GitHubService: Sendable {
 
 }
 
-enum GitHubRunnerGroupError: Error, CustomStringConvertible {
+enum GitHubRunnerGroupError: LocalizedError, CustomStringConvertible {
     case notFound(name: String?, organization: String)
 
     var description: String {
@@ -446,5 +454,9 @@ enum GitHubRunnerGroupError: Error, CustomStringConvertible {
         case let .notFound(nil, organization):
             return "no default runner group in organization \(organization)"
         }
+    }
+
+    var errorDescription: String? {
+        description
     }
 }

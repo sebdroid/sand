@@ -1,7 +1,7 @@
 import ArgumentParser
 import Foundation
 
-enum DestroyError: Error, Equatable, CustomStringConvertible {
+enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
     case runLocked(pid: Int32?)
     case stateUnreadable(String)
     case recordsLeft([String])
@@ -15,6 +15,10 @@ enum DestroyError: Error, Equatable, CustomStringConvertible {
         case .recordsLeft(let vms):
             return "these on-demand runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
         }
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 
@@ -98,7 +102,7 @@ struct Destroy: AsyncParsableCommand {
             } catch OnDemandStateError.locked(_, let pid) {
                 recordsError = .runLocked(pid: pid)
             } catch {
-                recordsError = .stateUnreadable(String(describing: error))
+                recordsError = .stateUnreadable(error.localizedDescription)
             }
         }
         if !validationErrors.isEmpty {

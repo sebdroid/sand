@@ -72,19 +72,19 @@ enum RunState {
             throw RunStateError.locked(holder: holder)
         } catch {
             guard servesOnDemand else {
-                logger.error("\(String(describing: error)); \(recovery(path: path))")
+                logger.error("\(error.localizedDescription); \(recovery(path: path))")
                 return nil
             }
-            throw RunStateError.unusable("\(String(describing: error)); \(recovery(path: path))")
+            throw RunStateError.unusable("\(error.localizedDescription); \(recovery(path: path))")
         }
         do {
             return (store, try store.read())
         } catch {
             guard servesOnDemand else {
-                logger.error("\(String(describing: error)); \(recovery(path: path))")
+                logger.error("\(error.localizedDescription); \(recovery(path: path))")
                 return nil
             }
-            throw RunStateError.unusable("\(String(describing: error)); \(recovery(path: path))")
+            throw RunStateError.unusable("\(error.localizedDescription); \(recovery(path: path))")
         }
     }
 
@@ -93,7 +93,7 @@ enum RunState {
     }
 }
 
-enum RunStateError: Error, Equatable, CustomStringConvertible {
+enum RunStateError: LocalizedError, Equatable, CustomStringConvertible {
     case locked(holder: String)
     case unusable(String)
 
@@ -104,6 +104,10 @@ enum RunStateError: Error, Equatable, CustomStringConvertible {
         case .unusable(let message):
             return "sand run cannot tell which on-demand VMs and runners are its own: \(message)"
         }
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 

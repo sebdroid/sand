@@ -27,7 +27,7 @@ struct OnDemandRegistration: Sendable {
     let extraLabels: [String]
 }
 
-enum OnDemandRunnerError: Error, CustomStringConvertible {
+enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
     case ipNotReady
     case sshNotReady
 
@@ -38,6 +38,10 @@ enum OnDemandRunnerError: Error, CustomStringConvertible {
         case .sshNotReady:
             return "SSH to the VM did not become ready"
         }
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 
@@ -95,7 +99,7 @@ struct OnDemandRunner: Sendable {
             await events.sessionEnded(exitCode: exitCode)
         } catch {
             healthCheck?.cancel()
-            await events.failed(stage: stage, error: String(describing: error))
+            await events.failed(stage: stage, error: error.localizedDescription)
         }
     }
 

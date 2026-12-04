@@ -33,7 +33,7 @@ enum RecordCleanup {
             do {
                 return RegistrationApp(host: try GitHubHost(serverUrl: serverUrl), auth: try DoctorJobs.appAuth(credential))
             } catch {
-                logger.error("cannot use App \(key.appId.map(String.init) ?? "?") on \(key.apiURL): \(String(describing: error))")
+                logger.error("cannot use App \(key.appId.map(String.init) ?? "?") on \(key.apiURL): \(error.localizedDescription)")
                 return nil
             }
         }

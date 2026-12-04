@@ -1,10 +1,14 @@
 import Foundation
 
-enum SSHClientError: Error, CustomStringConvertible {
+enum SSHClientError: LocalizedError, CustomStringConvertible {
     case askpassHelperUnavailable
 
     var description: String {
         "could not find the path of the sand executable to use as the ssh askpass helper"
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 
