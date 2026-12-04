@@ -91,7 +91,7 @@ enum DoctorJobs {
                 )
             } catch {
                 report.line("  github \(name): the App's private key could not be read")
-                report.error("github \(name): the private key of App \(key.appId.map(String.init) ?? "?") could not be read: \(error.localizedDescription)")
+                report.error("github \(name): the private key of App \(key.app?.description ?? "?") could not be read: \(error.localizedDescription)")
                 continue
             }
             await check(client, clock: clock, pacing: pacing, report: &report)
@@ -101,14 +101,14 @@ enum DoctorJobs {
     static func appAuth(_ credential: DemandCredential) throws -> GitHubAuthenticating {
         switch credential {
         case .server(let server):
-            return try GitHubAuth(appId: server.appId ?? 0, privateKeyPath: server.privateKeyPath ?? "")
+            return try GitHubAuth(app: server.app ?? .appId(0), privateKeyPath: server.privateKeyPath ?? "")
         case .runner(let github):
-            return try GitHubAuth(appId: github.appId, privateKeyPath: github.privateKeyPath)
+            return try GitHubAuth(app: github.app, privateKeyPath: github.privateKeyPath)
         }
     }
 
     private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, report: inout Report) async {
-        report.line("  github \(client.server) (\(client.host.apiURL)), App \(client.appId)")
+        report.line("  github \(client.server) (\(client.host.apiURL)), App \(client.app)")
         var snapshot = await client.poll(pollsLeft: 1)
         var reached: [Int: Int] = [:]
         var requests: [Int: RequestCount] = [:]

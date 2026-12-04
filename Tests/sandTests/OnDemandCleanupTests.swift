@@ -114,7 +114,7 @@ struct OnDemandCleanupTests {
     }
 
     @Test func aRecordWhoseAppTheConfigNoLongerNamesIsKeptAndRepeatsItsError() async throws {
-        let record = SchedulerFixture.record(Self.od1, apiURL: "https://api.example.ghe.com", appId: 9)
+        let record = SchedulerFixture.record(Self.od1, apiURL: "https://api.example.ghe.com", app: .appId(9))
         let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [record]))
         try await f.runVM(Self.od1)
         let error = "record \(Self.od1) needs App 9 on https://api.example.ghe.com, which this config does not name"

@@ -32,14 +32,14 @@ enum RegistrationAnswer: Sendable, Equatable {
 
 struct RecordedRegistration: Codable, Sendable, Equatable {
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
     let scope: RunnerScope
     let runnerName: String
     let runnerId: Int?
 }
 
 protocol RunnerRegistrations: Sendable {
-    func register(apiURL: String, appId: Int, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer
+    func register(apiURL: String, app: GitHubApp, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer
     func delete(_ registration: RecordedRegistration) async -> DeleteAnswer
     func check(_ registration: RecordedRegistration) async -> RunnerCheck
     func find(_ registration: RecordedRegistration) async -> NameLookup
@@ -55,7 +55,7 @@ struct RegistrationApp: Sendable {
 actor GitHubRegistrations: RunnerRegistrations {
     private struct AppKey: Hashable {
         let apiURL: String
-        let appId: Int
+        let app: GitHubApp
     }
 
     private struct ServiceKey: Hashable {
@@ -71,15 +71,15 @@ actor GitHubRegistrations: RunnerRegistrations {
 
     // The session is the demand session, so no URL cache can answer a runner lookup.
     init(apps: [RegistrationApp], session: URLSessionProtocol, credentials: GitHubCredentialCache, holds: GitHubHolds) {
-        self.apps = Dictionary(apps.map { (AppKey(apiURL: $0.host.apiURL, appId: $0.auth.appId), $0) }, uniquingKeysWith: { first, _ in first })
+        self.apps = Dictionary(apps.map { (AppKey(apiURL: $0.host.apiURL, app: $0.auth.app), $0) }, uniquingKeysWith: { first, _ in first })
         self.session = session
         self.credentials = credentials
         self.holds = holds
     }
 
-    func register(apiURL: String, appId: Int, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
-        guard let service = service(apiURL: apiURL, appId: appId, scope: scope) else {
-            return .failed(Self.unknownApp(apiURL: apiURL, appId: appId))
+    func register(apiURL: String, app: GitHubApp, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
+        guard let service = service(apiURL: apiURL, app: app, scope: scope) else {
+            return .failed(Self.unknownApp(apiURL: apiURL, app: app))
         }
         do {
             return .registered(try await service.jitRunner(name: name, labels: labels, runnerGroup: runnerGroup))
@@ -99,7 +99,7 @@ actor GitHubRegistrations: RunnerRegistrations {
             return .failed("runner \(registration.runnerName) has no recorded id")
         }
         guard let service = service(for: registration) else {
-            return .failed(Self.unknownApp(apiURL: registration.apiURL, appId: registration.appId))
+            return .failed(Self.unknownApp(apiURL: registration.apiURL, app: registration.app))
         }
         return await service.deleteRunner(id: id)
     }
@@ -109,29 +109,29 @@ actor GitHubRegistrations: RunnerRegistrations {
             return .failed("runner \(registration.runnerName) has no recorded id")
         }
         guard let service = service(for: registration) else {
-            return .failed(Self.unknownApp(apiURL: registration.apiURL, appId: registration.appId))
+            return .failed(Self.unknownApp(apiURL: registration.apiURL, app: registration.app))
         }
         return await service.runner(id: id)
     }
 
     func find(_ registration: RecordedRegistration) async -> NameLookup {
         guard let service = service(for: registration) else {
-            return .failed(Self.unknownApp(apiURL: registration.apiURL, appId: registration.appId))
+            return .failed(Self.unknownApp(apiURL: registration.apiURL, app: registration.app))
         }
         return await service.runnerIDs(named: registration.runnerName)
     }
 
     private func service(for registration: RecordedRegistration) -> GitHubService? {
-        service(apiURL: registration.apiURL, appId: registration.appId, scope: registration.scope)
+        service(apiURL: registration.apiURL, app: registration.app, scope: registration.scope)
     }
 
-    private func service(apiURL: String, appId: Int, scope: RunnerScope) -> GitHubService? {
-        let app = AppKey(apiURL: apiURL, appId: appId)
-        let key = ServiceKey(app: app, scope: scope)
+    private func service(apiURL: String, app: GitHubApp, scope: RunnerScope) -> GitHubService? {
+        let appKey = AppKey(apiURL: apiURL, app: app)
+        let key = ServiceKey(app: appKey, scope: scope)
         if let service = services[key] {
             return service
         }
-        guard let registrationApp = apps[app] else {
+        guard let registrationApp = apps[appKey] else {
             return nil
         }
         let organization: String
@@ -157,7 +157,7 @@ actor GitHubRegistrations: RunnerRegistrations {
         return service
     }
 
-    private static func unknownApp(apiURL: String, appId: Int) -> String {
-        "this config names no App \(appId) on \(apiURL)"
+    private static func unknownApp(apiURL: String, app: GitHubApp) -> String {
+        "this config names no App \(app) on \(apiURL)"
     }
 }

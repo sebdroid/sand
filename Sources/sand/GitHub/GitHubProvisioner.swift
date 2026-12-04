@@ -18,6 +18,10 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         registration ?? .jit
     }
 
+    var app: GitHubApp {
+        .appId(appId)
+    }
+
     init(
         appId: Int,
         organization: String,

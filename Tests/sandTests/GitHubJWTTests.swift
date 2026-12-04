@@ -28,7 +28,7 @@ private func pem(label: String, base64: String) -> String {
 
 private func token(pem: String, appId: Int = 123, now: Double = 1000) throws -> String {
     let url = try writeTempFile(contents: pem, suffix: ".pem")
-    return try GitHubAuth(appId: appId, privateKeyPath: url.path).token(now: Date(timeIntervalSince1970: now))
+    return try GitHubAuth(app: .appId(appId), privateKeyPath: url.path).token(now: Date(timeIntervalSince1970: now))
 }
 
 private func rejection(of pem: String) -> GitHubAuthError? {
@@ -87,6 +87,16 @@ private func verifies(token: String, publicKey: SecKey) throws -> Bool {
             let jwt = try token(pem: pkcs1PEM, appId: Int(now) * 7, now: now)
             #expect(jwt.allSatisfy { $0.isLetter || $0.isNumber || "-_.".contains($0) })
         }
+    }
+
+    @Test func theIssuerIsTheClientIdWhenTheAppIsNamedByIt() throws {
+        let url = try writeTempFile(contents: pkcs1PEM, suffix: ".pem")
+        let byClientId = try GitHubAuth(app: .clientId("Iv23liAbCdEfGhIjKlMn"), privateKeyPath: url.path).token(now: Date(timeIntervalSince1970: 1000))
+        let byNumber = try GitHubAuth(app: .appId(123), privateKeyPath: url.path).token(now: Date(timeIntervalSince1970: 1000))
+
+        #expect(try decodeJWTClaims(byClientId)["iss"] as? String == "Iv23liAbCdEfGhIjKlMn")
+        #expect(try decodeJWTClaims(byNumber)["iss"] as? String == "123")
+        #expect(try verifies(token: byClientId, publicKey: publicKey(of: pkcs1PEM)))
     }
 
     @Test func pemWithCRLFAndLeadingTextIsAccepted() throws {

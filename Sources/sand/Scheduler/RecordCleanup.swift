@@ -2,7 +2,7 @@ import Foundation
 
 struct AppIdentity: Sendable, Hashable {
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
 }
 
 // How a record found in the state file at start is handled, by sand run's cleanup and by sand destroy alike.
@@ -15,7 +15,7 @@ enum RecordCleanup {
     // Every github entry and runners entry with a GitHub provisioner, served or not, gives its App.
     static func apps(config: Config) -> Set<AppIdentity> {
         let keys = (try? GitHubDemandClient.clientKeys(config: config)) ?? []
-        return Set(keys.compactMap { key in key.appId.map { AppIdentity(apiURL: key.apiURL, appId: $0) } })
+        return Set(keys.compactMap { key in key.app.map { AppIdentity(apiURL: key.apiURL, app: $0) } })
     }
 
     static func registrationApps(config: Config, logger: Logger) -> [RegistrationApp] {
@@ -33,14 +33,14 @@ enum RecordCleanup {
             do {
                 return RegistrationApp(host: try GitHubHost(serverUrl: serverUrl), auth: try DoctorJobs.appAuth(credential))
             } catch {
-                logger.error("cannot use App \(key.appId.map(String.init) ?? "?") on \(key.apiURL): \(String(describing: error))")
+                logger.error("cannot use App \(key.app?.description ?? "?") on \(key.apiURL): \(String(describing: error))")
                 return nil
             }
         }
     }
 
     static func app(of record: OnDemandRecord) -> AppIdentity {
-        AppIdentity(apiURL: record.apiURL, appId: record.appId)
+        AppIdentity(apiURL: record.apiURL, app: record.app)
     }
 
     static func needsRequest(_ record: OnDemandRecord) -> Bool {
@@ -80,7 +80,7 @@ enum RecordCleanup {
     }
 
     static func missingApp(_ record: OnDemandRecord) -> String {
-        "record \(record.vm) needs App \(record.appId) on \(record.apiURL), which this config does not name"
+        "record \(record.vm) needs App \(record.app) on \(record.apiURL), which this config does not name"
     }
 }
 

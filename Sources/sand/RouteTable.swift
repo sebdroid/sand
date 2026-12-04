@@ -19,8 +19,8 @@ enum RouteTable {
             if let host = try? GitHubHost(serverUrl: server.serverUrl) {
                 header += "  \(host.webURL)"
             }
-            if let appId = server.appId {
-                header += ", app \(appId)"
+            if let app = server.app {
+                header += ", app \(app)"
             }
             header += ", polls every \(config.pollInterval(for: server))"
             lines += ["", header] + block(rows.map { ($0, $0.targetsText) })

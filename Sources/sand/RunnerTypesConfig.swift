@@ -141,6 +141,10 @@ extension Config {
         var resolvedRegistration: GitHubProvisionerConfig.Registration {
             registration ?? .jit
         }
+
+        var app: GitHubApp? {
+            appId.map(GitHubApp.appId)
+        }
     }
 
     struct ResolvedRunnerType: Sendable {

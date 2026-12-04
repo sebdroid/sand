@@ -13,22 +13,22 @@ private struct GitHubClaims: Encodable {
 }
 
 protocol GitHubAuthenticating: Sendable {
-    var appId: Int { get }
+    var app: GitHubApp { get }
     func token(now: Date) throws -> String
 }
 
 struct GitHubAuth: GitHubAuthenticating, Sendable {
-    let appId: Int
+    let app: GitHubApp
     let privateKey: Data
 
-    init(appId: Int, privateKeyPath: String) throws {
-        self.appId = appId
+    init(app: GitHubApp, privateKeyPath: String) throws {
+        self.app = app
         self.privateKey = try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
     }
 
     func token(now: Date = Date()) throws -> String {
         let claims = GitHubClaims(
-            iss: String(appId),
+            iss: app.description,
             iat: Int(now.addingTimeInterval(-10).timeIntervalSince1970),
             exp: Int(now.addingTimeInterval(60).timeIntervalSince1970)
         )
