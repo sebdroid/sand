@@ -442,8 +442,16 @@ struct PickerTests {
 
         #expect(reason(decision, job: 1) == "served by type0-od3 (registering)")
         #expect(decision.stops == [
-            PickerDecision.Stop(runnerID: "type0-od2", kind: .notNeeded, reason: "stop type0-od2: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners)"),
-            PickerDecision.Stop(runnerID: "type0-od1", kind: .notNeeded, reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners)"),
+            PickerDecision.Stop(
+                runnerID: "type0-od2",
+                kind: .notNeeded,
+                reason: "stop type0-od2: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners); job 1 goes to type0-od3 (registering, started 59m 55s ago), not to this one (booting, started 59m 40s ago)"
+            ),
+            PickerDecision.Stop(
+                runnerID: "type0-od1",
+                kind: .notNeeded,
+                reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners); job 1 goes to type0-od3 (registering, started 59m 55s ago), not to this one (booting, started 59m 50s ago)"
+            ),
         ])
 
         let registeringLeftOver = pick(
@@ -456,6 +464,66 @@ struct PickerTests {
         )
         #expect(registeringLeftOver.stops.map(\.runnerID) == ["type0-od2"])
         #expect(registeringLeftOver.stops.map(\.kind) == [.notNeeded])
+    }
+
+    // The real host: od2 had booted for 28 s when od1 started for the same job, and both read booting.
+    @Test func ofTwoRunnersInOnePhaseTheOneBootedLastIsStoppedWhateverTheirNames() {
+        let decision = pick(
+            routes: [route(0)],
+            jobs: [job(2022275072, route: 0, age: 57)],
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_600),
+                runner("type0-od2", route: 0, .booting, started: 3_572),
+            ]
+        )
+
+        #expect(reason(decision, job: 2022275072) == "served by type0-od2 (booting)")
+        #expect(decision.stops == [PickerDecision.Stop(
+            runnerID: "type0-od1",
+            kind: .notNeeded,
+            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 2022275072 goes to type0-od2 (booting, started 28s ago), not to this one (booting, started 0s ago)"
+        )])
+
+        let phaseFirst = pick(
+            routes: [route(0)],
+            jobs: [job(1, route: 0, age: 57)],
+            runners: [
+                runner("type0-od1", route: 0, .registering, name: "type0-aaaaa", started: 3_590),
+                runner("type0-od2", route: 0, .booting, started: 3_500),
+            ]
+        )
+        #expect(reason(phaseFirst, job: 1) == "served by type0-od1 (registering)")
+        #expect(phaseFirst.stops.map(\.runnerID) == ["type0-od2"])
+    }
+
+    @Test func aRunnerWhoseJobWasCancelledServesTheJobLeftWhenItIsFurtherAlong() {
+        let decision = pick(
+            routes: [route(0, macOS: false, maxRunners: 2)],
+            jobs: [job(2, route: 0, age: 30)],
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_570),
+                runner("type0-od2", route: 0, .booting, started: 3_550),
+            ]
+        )
+
+        #expect(reason(decision, job: 2) == "served by type0-od2 (booting)")
+        #expect(decision.stops.map(\.runnerID) == ["type0-od1"])
+    }
+
+    @Test func aListeningRunnerIsNotStoppedForAWaiterWhileARunnerThatFreesTheSameSlotStops() {
+        let decision = pick(
+            routes: [route(0), route(1, type: 1)],
+            jobs: [job(7, route: 1, age: 150)],
+            runners: [
+                runner("type0-od1", route: 0, idle(for: 90), name: "type0-aaaaa"),
+                runner("type0-od2", route: 0, .booting, started: 3_590),
+            ],
+            free: 0
+        )
+
+        #expect(decision.stops.map(\.runnerID) == ["type0-od2"])
+        #expect(decision.stops.map(\.kind) == [.notNeeded])
+        #expect(reason(decision, job: 7) == "no free macOS slot")
     }
 
     @Test func aBusyRunnerIsNeitherSupplyNorStoppedAndAFinishedWarmRunnerIsNotSupply() {
