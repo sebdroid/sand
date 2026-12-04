@@ -145,11 +145,16 @@ struct RouteTableTests {
         #expect(throws: ExitCode(1)) { try command.run() }
     }
 
-    @Test func onlyLetsSandRunStartTheOtherEntries() throws {
+    @Test func onlyLimitsWhatSandRunStarts() throws {
         let config = try fixture("sample_runner_types_config.yml")
-        #expect(Run.onDemandRefusal(config, only: ["lint"]) == nil)
-        let refusal = try #require(Run.onDemandRefusal(config, only: ["ubuntu", "lint"]))
-        #expect(refusal == "sand run does not start runner types or on-demand runners entries yet, and this config uses them in github github.com: ubuntu, github work: ubuntu. sand validate shows how they resolve. To start the other runners entries now, name them with --only: --only lint.")
+        let lint = RunPlan(config: config, only: ["lint"], guest: { $0.guestOverride })
+        #expect(!lint.servesOnDemand)
+        #expect(lint.warm.map(\.config.name) == ["lint"])
+        let ubuntu = RunPlan(config: config, only: ["ubuntu", "lint"], guest: { $0.guestOverride })
+        #expect(ubuntu.servesOnDemand)
+        #expect(ubuntu.warm.map(\.config.name) == ["lint"])
+        let mac = RunPlan(config: config, only: ["macos-15"], guest: { $0.guestOverride })
+        #expect(mac.warm.map(\.config.name) == ["macos-15-warm1"])
     }
 
     @Test func typesNoServerOffersLeaveNothingToServe() throws {
@@ -160,7 +165,6 @@ struct RouteTableTests {
           - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [] }
         """).path)
         #expect(RouteTable.lines(config, routes: config.routes()).isEmpty)
-        #expect(Run.onDemandRefusal(config) == nil)
         #expect(Run.nothingToServe(config) == "Nothing to serve: no github entry offers box, and this config has no runners entries. sand validate shows how the config resolves.")
         #expect(Run.nothingToServe(try fixture("sample_runner_types_config.yml"), only: ["lint"]) == nil)
     }

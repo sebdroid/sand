@@ -118,7 +118,7 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 `vm.guest` (`macos` or `linux`) sets the guest's operating system. Without it sand reads it from the `config.json` Tart keeps for a pulled image or a local VM. `sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests, since a Mac runs at most two macOS VMs at a time. A `runners` entry whose guest sand cannot tell is not counted, but a runner type whose guest it cannot tell counts as macOS.
 
-If more than two warm entries boot macOS guests, `sand run` starts two of them in config order and the others wait for a free slot instead of failing to boot. Each entry takes its slot once its image is pulled and keeps it until the entry stops, so a waiting entry starts only after one of the first ones ends, for example after its `stopAfter` runs. For this count, an entry whose guest sand cannot tell is treated as macOS.
+If more than two warm VMs boot macOS guests, `sand run` starts two of them and the others wait for a free slot instead of failing to boot. Warm `runners` entries come first in config order, then the warm VMs of runner types. A VM whose image still has to be pulled joins that line only once the pull is done, because only then can sand tell which guest it boots. Each one keeps its slot until it stops, so a waiting VM starts only after one of the first ones ends, for example after its `stopAfter` runs. A VM whose guest sand still cannot tell after the pull is treated as macOS. On-demand VMs share whatever slots the warm ones leave free.
 
 ### GitHub Actions setup
 
@@ -252,17 +252,31 @@ Each type takes whatever it leaves out from `defaults`. A server offers every ty
 
 Every runner of a type carries the labels `self-hosted`, the OS, `ARM64`, `sand` and the type name, followed by any `extraLabels`. `sand validate` prints each type on each server with its targets, labels, warm VMs and caps. To limit a Mac to some types and `runners` entries, pass `--only <name>` once for each. A `runners` entry can also move to on demand with `warm: 0`, or keep one VM warm and allow more with `maxRunners`.
 
-Sand does not boot VMs on demand yet, so `sand run` refuses a file that uses runner types or asks for on-demand VMs, and `--only` lets it start the other entries in the meantime. [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key and says what each one does. Because `defaults`, `runnerTypes`, `github` and `pollInterval` are now sections of their own, a YAML anchor kept under one of those names has to move under a key that starts with `x-`.
+A warm VM of a type runs the same loop as a warm `runners` entry. It is named `<type>-warm<n>`, numbered from 1 for each type across the whole file, so `--only` never renumbers it, and its runner registers as `<type>-<5 hex chars>` with exactly the labels of its route. `sand destroy` removes these VMs along with those of the `runners` entries, and `sand validate` refuses another name that could clash with these VM names. [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key and says what each one does. Because `defaults`, `runnerTypes`, `github` and `pollInterval` are now sections of their own, a YAML anchor kept under one of those names has to move under a key that starts with `x-`.
+
+### On-demand runners
+
+If a route has no warm VMs, or allows more VMs than it keeps warm, sand boots its VMs only when GitHub has a queued job for them. It reads each server's queue at most every `pollInterval`, gives each queued job to the one route whose labels hold all of the job's labels, and lets idle or booting sand runners take the oldest jobs first. A job that is left over gets a VM if its route has room under every cap that applies and a macOS slot is free. When several routes wait for one slot, the route whose oldest job has waited longest gets it. Just before it boots, sand reads the job again and boots only if it is still queued. Every boot, stop and waiting job is logged with its reason.
+
+Each on-demand VM is named `<type>-od<n>`, or `<name>-od<n>` for a `runners` entry, and registers a [just-in-time runner](https://docs.github.com/en/rest/actions/self-hosted-runners) at the scope of the job it was booted for, so it runs one job and goes. GitHub, not sand, picks which runner takes a job, so a VM may run another matching job than the one it was booted for. A VM that takes no job is removed after its `idleTimeout`, or after one minute when another route waits for the slot it holds. When sand removes a runner it deletes the registration first and stops the VM only once GitHub agrees. If GitHub answers that the runner is running a job, the VM keeps running until the job ends.
+
+Some queued jobs cannot start yet, for example the held legs of a matrix with `max-parallel`. A VM booted for such a job is removed idle, and each such boot delays the next boot for the same labels on that route by one minute, doubling up to ten, until a runner of that route finishes a job. A type whose VMs fail to boot, or whose registration fails at a scope, backs off from 10 seconds, doubling up to five minutes, while the slot goes to the next route.
+
+Sand records every on-demand VM in `~/.local/state/sand/on-demand.json` before it creates it, and only one `sand run` with on-demand routes can use that file at a time, so a second one on the same Mac refuses to start. A config with only warm `runners` entries never takes this lock unless the file exists, and then only to clean up what an earlier run left. At start, sand removes the registration and then the VM of every recorded runner, while the warm runners start at once. A recorded VM whose runner may still be running a job is kept, and it holds its slot until GitHub lets sand delete the registration. `sand destroy` does the same for every record, then exits 1 if a record stays or another `sand run` holds the file. If the file cannot be read, a `sand run` with on-demand routes refuses to start and says how to recover.
+
+On shutdown, sand deletes the registration of every idle on-demand runner first and then stops every VM. As with warm runners, a job that is still running is lost.
 
 ### Checking the job queue
 
-If you want to see what sand will read from GitHub before it boots anything on demand, run `sand doctor --jobs --config config.yml`. Once the config passes its checks, sand reads the queue once for every server and App that a `github` entry or a `runners` entry with a GitHub provisioner names, the way the scheduler will. A `runners` entry reads with the `github` entry of the same server and App when there is one. For each App installation it prints whether it is reachable, the permissions it was granted next to the ones sand needs, how many repositories it watches, the runner groups the routes use, and every queued job with the route it would get or the reason it gets none.
+If you want to see what sand reads from GitHub to boot runners on demand, run `sand doctor --jobs --config config.yml`. Once the config passes its checks, sand reads the queue once for every server and App that a `github` entry or a `runners` entry with a GitHub provisioner names, the way the scheduler will. A `runners` entry reads with the `github` entry of the same server and App when there is one. For each App installation it prints whether it is reachable, the permissions it was granted next to the ones sand needs, how many repositories it watches, the runner groups the routes use, and every queued job with the route it would get or the reason it gets none.
 
 It also estimates how long one round through all the watched repositories takes at the server's `pollInterval`, and warns when that is longer than five minutes, because a queued job can wait that long before sand sees it. Narrowing the App's repository selection shortens the round.
 
 The check fails when a server cannot be reached, the App is not installed on a target, an installation is suspended or lacks a permission, GitHub asks sand to wait, a watched repository cannot be read, or a route names a runner group that does not exist. A job that matches no route is not a failure, since jobs for GitHub-hosted runners and other self-hosted runners wait in the same queue. Every installation needs Actions read, organizations need Self-hosted runners write, and repositories with a repository runner need Administration write, as [permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) lists for the endpoints sand uses.
 
 The check changes nothing on GitHub. Apart from the installation token that every sand run requests, it only sends GET requests to the [workflow runs](https://docs.github.com/en/rest/actions/workflow-runs), [workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) and [runner groups](https://docs.github.com/en/rest/actions/self-hosted-runner-groups) endpoints.
+
+When a `sand run` has left a state file on this Mac, the check also prints its recorded on-demand runners, boot delays and backoffs, and adds to a job's line what holds its boot back. Delays and backoffs only matter while that `sand run` is running, so when it has stopped the check says so and leaves them out.
 
 ### Caching
 
@@ -314,7 +328,7 @@ If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s 
 
 ### Stopping after a number of runs
 
-Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run.
+Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished, and a run that ends early stops every other runner as a shutdown would before sand exits with code 1.
 
 ### VM run options
 

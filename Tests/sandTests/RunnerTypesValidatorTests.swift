@@ -335,7 +335,7 @@ struct RunnerTypesValidatorTests {
         let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
         let warnings = ConfigValidator(detector: detector).validateMacOSGuests(config, detector: detector).map(\.message)
         #expect(warnings == [
-            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time, so some of them cannot boot.",
+            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time; sand run boots 2 of them and the others wait for a free slot.",
             "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never get one.",
         ])
     }

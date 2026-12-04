@@ -1,0 +1,292 @@
+import Foundation
+
+// What sand run serves for a config: the warm loops, whether a route boots on demand, and every image it uses.
+struct RunPlan {
+    struct Warm {
+        let config: Config.RunnerConfig
+        let routeIndex: Int?
+    }
+
+    let warm: [Warm]
+    let servesOnDemand: Bool
+    let sources: [Config.VMSource]
+
+    // Warm runners entries keep their order and come first, so a config that works today reserves the same slots.
+    init(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) {
+        let routes = config.routes(guest: guest)
+        let served = routes.enumerated().filter { Config.serves($0.element.name, only: only) }
+        let entries = config.runners.enumerated().filter { $0.element.resolvedWarm > 0 && Config.serves($0.element.name, only: only) }
+        warm = entries.map { index, runner in
+            Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) })
+        } + config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
+            Warm(config: $0.config, routeIndex: $0.routeIndex)
+        }
+        let onDemand = served.filter(\.element.isOnDemand)
+        servesOnDemand = !onDemand.isEmpty
+        let types = config.resolvedRunnerTypes
+        sources = warm.map(\.config.vm.source) + onDemand.compactMap { _, route in
+            switch route.source {
+            case let .runnerType(type, _, _):
+                return types[type].vm?.source
+            case let .runner(index):
+                return config.runners[index].vm.source
+            }
+        }
+    }
+
+    // Every served runners entry as today, then each served type's image once.
+    static func dryRunSources(config: Config, only: [String]) -> [(label: String, source: Config.VMSource)] {
+        var sources = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }.map { index, runner in
+            (label: runner.name.isEmpty ? "runner\(index + 1)" : runner.name, source: runner.vm.source)
+        }
+        var seen = Set(sources.map { $0.source.resolvedSource })
+        let types = config.resolvedRunnerTypes
+        for route in config.routes() where Config.serves(route.name, only: only) {
+            guard case let .runnerType(type, _, _) = route.source, let source = types[type].vm?.source,
+                  seen.insert(source.resolvedSource).inserted else {
+                continue
+            }
+            sources.append((label: types[type].name, source: source))
+        }
+        return sources
+    }
+}
+
+// The state file as sand run holds it. A config with an on-demand route always takes the lock; any other takes it
+// only when the file exists, so two warm-only sand runs on one Mac still work and nothing is created for them.
+enum RunState {
+    static func open(directory: URL, servesOnDemand: Bool, logger: Logger) throws -> (store: OnDemandStateStore, state: OnDemandState)? {
+        guard servesOnDemand || OnDemandStateStore.fileExists(directory: directory) else {
+            return nil
+        }
+        let path = OnDemandStateStore.fileURL(directory: directory).path
+        let store: OnDemandStateStore
+        do {
+            store = try OnDemandStateStore.open(directory: directory)
+        } catch OnDemandStateError.locked(_, let pid) {
+            let holder = pid.map { "pid \($0)" } ?? "pid unknown"
+            guard servesOnDemand else {
+                logger.info("on-demand runners on this Mac belong to sand run (\(holder)); leaving them to it")
+                return nil
+            }
+            throw RunStateError.locked(holder: holder)
+        } catch {
+            guard servesOnDemand else {
+                logger.error("\(String(describing: error)); \(recovery(path: path))")
+                return nil
+            }
+            throw RunStateError.unusable("\(String(describing: error)); \(recovery(path: path))")
+        }
+        do {
+            return (store, try store.read())
+        } catch {
+            guard servesOnDemand else {
+                logger.error("\(String(describing: error)); \(recovery(path: path))")
+                return nil
+            }
+            throw RunStateError.unusable("\(String(describing: error)); \(recovery(path: path))")
+        }
+    }
+
+    static func recovery(path: String) -> String {
+        "move \(path) aside, delete leftover <name>-od<n> VMs with tart delete, and remove their runners in GitHub's runner settings"
+    }
+}
+
+enum RunStateError: Error, Equatable, CustomStringConvertible {
+    case locked(holder: String)
+    case unusable(String)
+
+    var description: String {
+        switch self {
+        case .locked(let holder):
+            return "another sand run (\(holder)) runs on-demand runners on this Mac; one of them per Mac keeps one count of macOS slots"
+        case .unusable(let message):
+            return "sand run cannot tell which on-demand VMs and runners are its own: \(message)"
+        }
+    }
+}
+
+// Everything sand run starts, built apart from Run so a test can look at it without booting anything.
+@available(macOS 15.0, *)
+struct RunSetup: Sendable {
+    let runners: [Runner]
+    let controls: [RunnerControl]
+    let coordinators: [VMShutdownCoordinator]
+    let scheduler: OnDemandScheduler?
+    let servesOnDemand: Bool
+
+    static func make(
+        config: Config,
+        only: [String],
+        level: LogLevel,
+        logSink: LogFileSink?,
+        processRunner: ProcessRunning,
+        guestDetector: GuestOSDetector,
+        stateDirectory: URL,
+        demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
+        logger: Logger
+    ) async throws -> RunSetup {
+        let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
+        let plan = RunPlan(config: config, only: only, guest: guest)
+        let opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
+        let records = opened.flatMap { opened in
+            plan.servesOnDemand || !opened.state.runners.isEmpty ? opened : nil
+        }
+        // Only a guest known to be macOS reserves at start. One known only after its pull, such as a Linux image not
+        // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
+        let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
+        let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
+        if let records, !records.state.runners.isEmpty {
+            let listed = try? await Tart(processRunner: processRunner, logger: makeLogger("tart.sand")).list()
+            for vm in RecordCleanup.keptSlots(state: records.state, listed: listed) {
+                await slots.addKept(vm)
+            }
+        }
+        let imageRefresh = ImageRefreshCoordinator(sources: plan.sources)
+        let provisioner = GitHubProvisioner()
+        let runnerVersionResolver = GitHubRunnerVersionResolver()
+        let runnerCache = RunnerCache()
+        let credentials = GitHubCredentialCache()
+
+        var scheduler: OnDemandScheduler?
+        if let records {
+            let session = demandSession()
+            let holds = GitHubHolds()
+            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
+            var clients: [JobDemandSource] = []
+            for key in try GitHubDemandClient.clientKeys(config: config) {
+                let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
+                guard keyRoutes.contains(where: { onDemand.contains($0.index) }),
+                      let credential = GitHubDemandClient.credential(for: key, config: config) else {
+                    continue
+                }
+                clients.append(try GitHubDemandClient(
+                    config: config,
+                    entries: key.githubEntries,
+                    runnerEntries: key.runnerEntries,
+                    session: session,
+                    auth: try DoctorJobs.appAuth(credential),
+                    guest: guest,
+                    credentials: credentials,
+                    holds: holds,
+                    clock: .system
+                ))
+            }
+            let schedulerLogger = makeLogger("sand.scheduler")
+            let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
+            scheduler = OnDemandScheduler(
+                routes: routes,
+                clients: clients,
+                warmRunners: plan.warm.compactMap { warm in
+                    guard let routeIndex = warm.routeIndex, let github = warm.config.provisioner.github,
+                          let apiURL = try? GitHubHost(serverUrl: github.serverUrl).apiURL else {
+                        return nil
+                    }
+                    let scope: RunnerScope = github.repository.map { .repository("\(github.organization)/\($0)") } ?? .organization(github.organization)
+                    return WarmRunnerInfo(vm: warm.config.name, routeIndex: routeIndex, apiURL: apiURL, scope: scope)
+                },
+                registrations: GitHubRegistrations(
+                    apps: RecordCleanup.registrationApps(config: config, logger: schedulerLogger),
+                    session: session,
+                    credentials: credentials,
+                    holds: holds
+                ),
+                apps: RecordCleanup.apps(config: config),
+                records: OnDemandRecords(store: records.store, state: records.state, logger: schedulerLogger),
+                slots: slots,
+                environment: OnDemandEnvironment(
+                    tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand")),
+                    imageRefresh: imageRefresh,
+                    runnerVersionResolver: runnerVersionResolver,
+                    runnerCache: runnerCache,
+                    provisioner: provisioner,
+                    guestDetector: guestDetector,
+                    logger: makeLogger
+                ),
+                topLevelPollInterval: .seconds(topLevel),
+                logger: schedulerLogger
+            )
+        }
+
+        var runners: [Runner] = []
+        var coordinators: [VMShutdownCoordinator] = []
+        var controls: [RunnerControl] = []
+        for (index, warm) in plan.warm.enumerated() {
+            let runnerConfig = warm.config
+            let runnerIndex = index + 1
+            let logLabel = runnerConfig.name.isEmpty ? "runner\(runnerIndex)" : runnerConfig.name
+            let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"))
+            let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
+            let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger), logger: shutdownLogger)
+            let control = RunnerControl()
+            coordinators.append(coordinator)
+            controls.append(control)
+            let github = try githubService(for: runnerConfig.provisioner, credentials: credentials)
+            if let github {
+                logger.info("\(logLabel): GitHub host \(github.host)")
+            }
+            runners.append(Runner(
+                tart: tart,
+                github: github,
+                provisioner: provisioner,
+                runnerVersionResolver: runnerVersionResolver,
+                runnerCache: runnerCache,
+                config: runnerConfig,
+                shutdownCoordinator: coordinator,
+                control: control,
+                vmName: runnerConfig.name,
+                logLabel: logLabel,
+                logLevel: level,
+                logSink: logSink,
+                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
+                macOSSlots: slots,
+                guestDetector: guestDetector,
+                observer: scheduler
+            ))
+        }
+        return RunSetup(runners: runners, controls: controls, coordinators: coordinators, scheduler: scheduler, servesOnDemand: plan.servesOnDemand)
+    }
+
+    // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
+    // the scheduler never ends on its own, so the first failed entry ends the group as a signal would, and the
+    // scheduler stops its runners through the stop rule.
+    func run() async throws {
+        let runners = self.runners
+        let scheduler = self.scheduler
+        let servesOnDemand = self.servesOnDemand
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for runner in runners {
+                group.addTask {
+                    try await runner.run()
+                }
+            }
+            if let scheduler {
+                group.addTask {
+                    await scheduler.run()
+                }
+            }
+            guard servesOnDemand else {
+                try await group.waitForAll()
+                return
+            }
+            while try await group.next() != nil {}
+        }
+    }
+
+    private static func githubService(for provisioner: Config.Provisioner?, credentials: GitHubCredentialCache) throws -> GitHubService? {
+        guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
+            return nil
+        }
+        let auth = try GitHubAuth(appId: githubConfig.appId, privateKeyPath: githubConfig.privateKeyPath)
+        return GitHubService(
+            auth: auth,
+            session: URLSession.shared,
+            organization: githubConfig.organization,
+            repository: githubConfig.repository,
+            host: try GitHubHost(serverUrl: githubConfig.serverUrl),
+            credentials: credentials
+        )
+    }
+}

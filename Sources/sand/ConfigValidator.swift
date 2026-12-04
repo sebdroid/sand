@@ -146,7 +146,7 @@ final class ConfigValidator {
         if total > Self.macOSGuestsPerHost {
             let message = warmRoutes.isEmpty
                 ? "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; sand run boots \(Self.macOSGuestsPerHost) of them and the others wait for a free slot."
-                : "warm macOS VMs (\(names)) add up to \(total), but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time, so some of them cannot boot."
+                : "warm macOS VMs (\(names)) add up to \(total), but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; sand run boots \(Self.macOSGuestsPerHost) of them and the others wait for a free slot."
             issues.append(.init(severity: .warning, message: message))
         }
         let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))

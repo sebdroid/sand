@@ -40,129 +40,66 @@ struct Run: AsyncParsableCommand {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
         }
         let config = try Config.load(path: config)
-        let validator = ConfigValidator(detector: GuestOSDetector())
-        let issues = validator.validate(config) + validator.validateOnly(only, config: config)
-        let errors = issues.filter { $0.severity == .error }
-        if !errors.isEmpty {
-            let message = errors.map(\.message).joined(separator: " ")
-            throw ValidationError("Config validation failed: \(message)")
-        }
-        for warning in issues where warning.severity == .warning {
+        let guestDetector = GuestOSDetector()
+        for warning in try Self.check(config, only: only, validator: ConfigValidator(detector: guestDetector)) {
             logger.warning("\(warning.message)")
         }
-        if let refusal = Self.onDemandRefusal(config, only: only) ?? Self.nothingToServe(config, only: only) {
-            throw ValidationError(refusal)
-        }
-        let runnerConfigs = config.runners.filter { Config.serves($0.name, only: only) }
         let processRunner = SystemProcessRunner()
         if dryRun {
-            for (index, runnerConfig) in runnerConfigs.enumerated() {
-                let runnerIndex = index + 1
-                let runnerName = runnerConfig.name
-                let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
-                let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(logLabel)", minimumLevel: level, sink: logSink))
-                let source = runnerConfig.vm.source.resolvedSource
-                if runnerConfig.vm.source.type == .oci {
-                    logger.info("dry-run: prepare source \(source) for \(logLabel)")
-                    try await tart.prepare(source: source)
-                } else {
-                    logger.info("dry-run: local source \(source) for \(logLabel); skipping registry pull")
-                }
-            }
-            logger.info("dry-run complete")
+            try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger)
             return
         }
 
-        let provisioner = GitHubProvisioner()
-        let runnerVersionResolver = GitHubRunnerVersionResolver()
-        let runnerCache = RunnerCache()
-        let githubCredentials = GitHubCredentialCache()
-        let imageRefresh = ImageRefreshCoordinator(sources: runnerConfigs.map(\.vm.source))
-        let guestDetector = GuestOSDetector()
-        let macOSSlots = MacOSSlots(warmReservations: runnerConfigs.filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
-        var runners: [Runner] = []
-        var cleanupTargets: [VMShutdownCoordinator] = []
-        var runnerControls: [RunnerControl] = []
-        for (index, runnerConfig) in runnerConfigs.enumerated() {
-            let runnerIndex = index + 1
-            let runnerName = runnerConfig.name
-            let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
-            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(logLabel)", minimumLevel: level, sink: logSink))
-            let shutdownLogger = Logger(label: "sand.shutdown.\(runnerIndex)", minimumLevel: level, sink: logSink)
-            let destroyer = VMDestroyer(tart: tart, logger: shutdownLogger)
-            let shutdownCoordinator = VMShutdownCoordinator(destroyer: destroyer, logger: shutdownLogger)
-            let runnerControl = RunnerControl()
-            cleanupTargets.append(shutdownCoordinator)
-            runnerControls.append(runnerControl)
-            let github = try githubService(for: runnerConfig.provisioner, credentials: githubCredentials)
-            if let github {
-                logger.info("\(logLabel): GitHub host \(github.host)")
-            }
-            let runner = Runner(
-                tart: tart,
-                github: github,
-                provisioner: provisioner,
-                runnerVersionResolver: runnerVersionResolver,
-                runnerCache: runnerCache,
-                config: runnerConfig,
-                shutdownCoordinator: shutdownCoordinator,
-                control: runnerControl,
-                vmName: runnerName,
-                logLabel: logLabel,
-                logLevel: level,
-                logSink: logSink,
-                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
-                macOSSlots: macOSSlots,
-                guestDetector: guestDetector
-            )
-            runners.append(runner)
-        }
-        let work = Task { [runners] in
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                for runner in runners {
-                    group.addTask {
-                        try await runner.run()
-                    }
-                }
-                try await group.waitForAll()
-            }
-        }
+        let setup = try await RunSetup.make(
+            config: config,
+            only: only,
+            level: level,
+            logSink: logSink,
+            processRunner: processRunner,
+            guestDetector: guestDetector,
+            stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
+            logger: logger
+        )
+        let work = Task { try await setup.run() }
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) { [runnerControls, cleanupTargets] in
-            await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
+        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
+            await Run.stopRunners(work, controls: setup.controls, coordinators: setup.coordinators, scheduler: setup.scheduler)
         }
         let result = await work.result
         await signalHandler.waitForShutdown()
         try result.get()
     }
 
-    // Routes of runner types are refused even when warm, since nothing boots their VMs yet.
-    static func onDemandRefusal(_ config: Config, only: [String] = []) -> String? {
-        let refused = config.routes().filter { route in
-            guard Config.serves(route.name, only: only) else {
-                return false
-            }
-            if case .runnerType = route.source {
-                return true
-            }
-            return route.isOnDemand
+    // The checks sand run makes before it starts anything. Returns the warnings to log.
+    static func check(_ config: Config, only: [String], validator: ConfigValidator) throws -> [ConfigValidationIssue] {
+        let issues = validator.validate(config) + validator.validateOnly(only, config: config)
+        let errors = issues.filter { $0.severity == .error }
+        if !errors.isEmpty {
+            throw ValidationError("Config validation failed: \(errors.map(\.message).joined(separator: " "))")
         }
-        guard !refused.isEmpty else {
-            return nil
+        if let refusal = nothingToServe(config, only: only) {
+            throw ValidationError(refusal)
         }
-        let labels = refused.map(\.label).joined(separator: ", ")
-        var message = "sand run does not start runner types or on-demand runners entries yet, and this config uses them in \(labels). sand validate shows how they resolve."
-        let refusedNames = Set(refused.map { $0.name.lowercased() })
-        let others = config.runners.map(\.name).filter { Config.serves($0, only: only) && !refusedNames.contains($0.lowercased()) }
-        if !others.isEmpty {
-            message += " To start the other runners entries now, name them with --only: \(others.map { "--only \($0)" }.joined(separator: " "))."
-        }
-        return message
+        return issues.filter { $0.severity == .warning }
     }
 
-    // Checked after onDemandRefusal, so runner types left here are ones no github entry offers.
+    static func dryRun(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {
+        for (label, source) in RunPlan.dryRunSources(config: config, only: only) {
+            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink))
+            if source.type == .oci {
+                logger.info("dry-run: prepare source \(source.resolvedSource) for \(label)")
+                try await tart.prepare(source: source.resolvedSource)
+            } else {
+                logger.info("dry-run: local source \(source.resolvedSource) for \(label); skipping registry pull")
+            }
+        }
+        logger.info("dry-run complete")
+    }
+
+    // Runner types left here are ones no github entry offers, or ones --only leaves out.
     static func nothingToServe(_ config: Config, only: [String] = []) -> String? {
-        guard !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
+        let servesRoute = config.routes().contains { Config.serves($0.name, only: only) }
+        guard !servesRoute, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
             return nil
         }
         let types = config.runnerTypes.map(\.name).filter { Config.serves($0, only: only) }
@@ -170,10 +107,15 @@ struct Run: AsyncParsableCommand {
         return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
     }
 
-    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {
+    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil) async {
         // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
         work.cancel()
         await withTaskGroup(of: Void.self) { group in
+            if let scheduler {
+                group.addTask {
+                    await scheduler.shutdown()
+                }
+            }
             for control in controls {
                 group.addTask {
                     await control.terminateProvisioning()
@@ -195,20 +137,5 @@ struct Run: AsyncParsableCommand {
         for coordinator in coordinators {
             await coordinator.cleanup(reason: "signal shutdown")
         }
-    }
-
-    private func githubService(for provisioner: Config.Provisioner?, credentials: GitHubCredentialCache) throws -> GitHubService? {
-        guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
-            return nil
-        }
-        let auth = try GitHubAuth(appId: githubConfig.appId, privateKeyPath: githubConfig.privateKeyPath)
-        return GitHubService(
-            auth: auth,
-            session: URLSession.shared,
-            organization: githubConfig.organization,
-            repository: githubConfig.repository,
-            host: try GitHubHost(serverUrl: githubConfig.serverUrl),
-            credentials: credentials
-        )
     }
 }
