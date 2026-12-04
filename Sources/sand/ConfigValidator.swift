@@ -134,19 +134,20 @@ final class ConfigValidator {
 
     // runners entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
     // A runner type whose guest is unknown counts as macOS, as the scheduler will count it.
-    func validateMacOSGuests(_ config: Config, detector: GuestOSDetector) -> [ConfigValidationIssue] {
-        let routes = config.routes(guest: detector.guest(for:))
+    func validateMacOSGuests(_ config: Config, detector: GuestOSDetector, only: [String] = []) -> [ConfigValidationIssue] {
+        let routes = config.routes(guest: detector.guest(for:)).filter { Config.serves($0.name, only: only) }
+        let runners = config.runners.filter { Config.serves($0.name, only: only) }
         let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
-        let warm = config.runners.filter { $0.resolvedWarm > 0 && detector.guest(for: $0.vm) == .macos }.map { (name: $0.name, count: $0.resolvedWarm) }
-            + typeRoutes.filter { $0.warm > 0 && $0.guest != .linux }.map { (name: $0.title, count: $0.warm) }
-        let total = warm.reduce(0) { $0 + $1.count }
-        let names = warm.map(\.name).joined(separator: ", ")
+        let warmRunners = runners.filter { $0.resolvedWarm > 0 && detector.guest(for: $0.vm) == .macos }
+        let warmRoutes = typeRoutes.filter { $0.warm > 0 && $0.guest != .linux }
+        let total = warmRunners.reduce(0) { $0 + $1.resolvedWarm } + warmRoutes.reduce(0) { $0 + $1.warm }
+        let names = (warmRoutes.isEmpty ? warmRunners.map(\.name) : warmRunners.map { "runner \($0.name)" } + warmRoutes.map(\.title)).joined(separator: ", ")
         var issues: [ConfigValidationIssue] = []
         if total > Self.macOSGuestsPerHost {
-            issues.append(.init(
-                severity: .warning,
-                message: "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
-            ))
+            let message = warmRoutes.isEmpty
+                ? "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; the others fail to boot and keep retrying."
+                : "warm macOS VMs (\(names)) add up to \(total), but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time, so some of them cannot boot."
+            issues.append(.init(severity: .warning, message: message))
         }
         let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
         if total >= Self.macOSGuestsPerHost, !onDemand.isEmpty {

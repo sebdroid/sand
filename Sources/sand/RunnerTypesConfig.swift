@@ -169,6 +169,10 @@ extension Config {
         }
     }
 
+    static func serves(_ name: String, only: [String]) -> Bool {
+        only.isEmpty || only.contains { $0.lowercased() == name.lowercased() }
+    }
+
     func githubLabel(_ index: Int) -> String {
         guard let name = github[index].resolvedName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return "github[\(index)]"

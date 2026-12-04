@@ -103,7 +103,7 @@ struct RunnerCapacityTests {
 
     @Test func sandRunRefusesOnDemandCapacityAndRunnerTypes() throws {
         #expect(Run.onDemandRefusal(try load(entry("plain"), entry("lint", provisioner: "{ type: script, config: { run: \"true\" } }"))) == nil)
-        #expect(Run.onDemandRefusal(try load(entry("mac", "warm: 0"), entry("plain"))) == "sand run does not support on-demand runners yet, and this config asks for them in runner mac. sand validate shows how they resolve.")
+        #expect(Run.onDemandRefusal(try load(entry("mac", "warm: 0"), entry("plain"))) == "sand run does not start runner types or on-demand runners entries yet, and this config uses them in runner mac. sand validate shows how they resolve. To start the other runners entries now, name them with --only: --only plain.")
 
         let owner = try Config.load(path: writeTempFile(contents: ownerExampleYAML).path)
         let refusal = try #require(Run.onDemandRefusal(owner))

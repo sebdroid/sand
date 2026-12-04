@@ -26,6 +26,8 @@ struct Run: AsyncParsableCommand {
     var logLevel: LogLevelOptions
     @Flag(name: .long, help: "Validate configuration and prepare VM images without booting.")
     var dryRun: Bool = false
+    @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
+    var only: [String] = []
 
     mutating func run() async throws {
         let level = logLevel.resolvedLevel()
@@ -39,7 +41,7 @@ struct Run: AsyncParsableCommand {
         }
         let config = try Config.load(path: config)
         let validator = ConfigValidator(detector: GuestOSDetector())
-        let issues = validator.validate(config)
+        let issues = validator.validate(config) + validator.validateOnly(only, config: config)
         let errors = issues.filter { $0.severity == .error }
         if !errors.isEmpty {
             let message = errors.map(\.message).joined(separator: " ")
@@ -48,12 +50,13 @@ struct Run: AsyncParsableCommand {
         for warning in issues where warning.severity == .warning {
             logger.warning("\(warning.message)")
         }
-        if let refusal = Self.onDemandRefusal(config) {
+        if let refusal = Self.onDemandRefusal(config, only: only) ?? Self.nothingToServe(config, only: only) {
             throw ValidationError(refusal)
         }
+        let runnerConfigs = config.runners.filter { Config.serves($0.name, only: only) }
         let processRunner = SystemProcessRunner()
         if dryRun {
-            for (index, runnerConfig) in config.runners.enumerated() {
+            for (index, runnerConfig) in runnerConfigs.enumerated() {
                 let runnerIndex = index + 1
                 let runnerName = runnerConfig.name
                 let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
@@ -74,11 +77,11 @@ struct Run: AsyncParsableCommand {
         let runnerVersionResolver = GitHubRunnerVersionResolver()
         let runnerCache = RunnerCache()
         let githubCredentials = GitHubCredentialCache()
-        let imageRefresh = ImageRefreshCoordinator(sources: config.runners.map(\.vm.source))
+        let imageRefresh = ImageRefreshCoordinator(sources: runnerConfigs.map(\.vm.source))
         var runners: [Runner] = []
         var cleanupTargets: [VMShutdownCoordinator] = []
         var runnerControls: [RunnerControl] = []
-        for (index, runnerConfig) in config.runners.enumerated() {
+        for (index, runnerConfig) in runnerConfigs.enumerated() {
             let runnerIndex = index + 1
             let runnerName = runnerConfig.name
             let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
@@ -130,8 +133,11 @@ struct Run: AsyncParsableCommand {
     }
 
     // Routes of runner types are refused even when warm, since nothing boots their VMs yet.
-    static func onDemandRefusal(_ config: Config) -> String? {
+    static func onDemandRefusal(_ config: Config, only: [String] = []) -> String? {
         let refused = config.routes().filter { route in
+            guard Config.serves(route.name, only: only) else {
+                return false
+            }
             if case .runnerType = route.source {
                 return true
             }
@@ -141,7 +147,23 @@ struct Run: AsyncParsableCommand {
             return nil
         }
         let labels = refused.map(\.label).joined(separator: ", ")
-        return "sand run does not support on-demand runners yet, and this config asks for them in \(labels). sand validate shows how they resolve."
+        var message = "sand run does not start runner types or on-demand runners entries yet, and this config uses them in \(labels). sand validate shows how they resolve."
+        let refusedNames = Set(refused.map { $0.name.lowercased() })
+        let others = config.runners.map(\.name).filter { Config.serves($0, only: only) && !refusedNames.contains($0.lowercased()) }
+        if !others.isEmpty {
+            message += " To start the other runners entries now, name them with --only: \(others.map { "--only \($0)" }.joined(separator: " "))."
+        }
+        return message
+    }
+
+    // Checked after onDemandRefusal, so runner types left here are ones no github entry offers.
+    static func nothingToServe(_ config: Config, only: [String] = []) -> String? {
+        guard !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
+            return nil
+        }
+        let types = config.runnerTypes.map(\.name).filter { Config.serves($0, only: only) }
+        let entries = only.isEmpty ? "this config has no runners entries" : "--only names no runners entry"
+        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
     }
 
     static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {

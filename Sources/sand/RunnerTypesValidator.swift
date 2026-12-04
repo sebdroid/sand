@@ -22,6 +22,14 @@ extension ConfigValidator {
         return issues
     }
 
+    func validateOnly(_ only: [String], config: Config) -> [ConfigValidationIssue] {
+        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name)
+        let lowered = Set(known.map { $0.lowercased() })
+        return only.filter { !lowered.contains($0.lowercased()) }.map { name in
+            .init(severity: .error, message: "--only: unknown runner type or runners entry '\(name)'; known: \(Self.list(known)).")
+        }
+    }
+
     private func validateTypes(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var owners: [String: String] = [:]
@@ -113,7 +121,7 @@ extension ConfigValidator {
             if keyPath.isEmpty {
                 error("privateKeyPath is required.")
             } else if !FileManager.default.fileExists(atPath: keyPath) {
-                error("private key not found at \(keyPath).")
+                error("Private key not found at \(keyPath).")
             } else {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }

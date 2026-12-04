@@ -102,7 +102,7 @@ struct RunnerTypesValidatorTests {
           - { name: "", appId: 0, privateKeyPath: KEY, organizations: [zed], runnerGroup: " ", maxRunners: 0, offers: [] }
         """)
         #expect(found.contains("github bare: appId is required."))
-        #expect(found.contains("github bare: private key not found at /does/not/exist.pem."))
+        #expect(found.contains("github bare: Private key not found at /does/not/exist.pem."))
         #expect(found.contains("github bare: list at least one organization or repository."))
         #expect(found.contains("github bare: runnerGroup needs an organization; repository runners always register in the default group."))
         #expect(found.contains("github repos: organizations[1]: 'acme/app' is not an organization name; list repositories under repositories."))
@@ -312,8 +312,8 @@ struct RunnerTypesValidatorTests {
         let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
         let warnings = ConfigValidator(detector: detector).validateMacOSGuests(config, detector: detector).map(\.message)
         #expect(warnings == [
-            "runners mac, macos-27 on work (ios), macos-26 on work (ios) boot macOS guests, but a Mac runs at most 2 macOS VMs at a time; the others fail to boot and keep retrying.",
-            "warm macOS VMs (mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never get one.",
+            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time, so some of them cannot boot.",
+            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never get one.",
         ])
     }
 }

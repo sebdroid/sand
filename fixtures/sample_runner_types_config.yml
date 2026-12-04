@@ -1,0 +1,39 @@
+defaults:
+  vm:
+    hardware: { ramGb: 8, cpuCores: 4 }
+    cache: { host: ~/.cache/sand/actions-runner }
+  healthCheck:
+    command: pgrep -fl /Users/admin/actions-runner/run.sh
+
+runnerTypes:
+  - name: macos-27
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+  - name: macos-26
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest } }
+  - name: macos-15
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-sequoia-xcode:latest } }
+  - name: ubuntu
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    maxRunners: 4
+
+github:
+  - appId: 111111
+    privateKeyPath: ~/.config/sand/dotcom.pem
+    organizations: [my-org]
+    repositories: [someone/tool]
+    offers: [macos-27, macos-26, ubuntu]
+  - name: work
+    serverUrl: https://example.ghe.com
+    appId: 42
+    privateKeyPath: ~/.config/sand/work.pem
+    organizations: [ios, platform]
+    runnerGroup: macos
+    pollInterval: 15s
+    overrides:
+      - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      - { runnerType: macos-15, organizations: [ios], warm: 1 }
+
+runners:
+  - name: lint
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
+    provisioner: { type: script, config: { run: ./lint.sh } }
