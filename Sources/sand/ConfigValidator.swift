@@ -71,6 +71,7 @@ final class ConfigValidator {
                 )
             })
         }
+        issues.append(contentsOf: validateSharedImageRefresh(runners))
 
         return issues
     }
@@ -84,6 +85,18 @@ final class ConfigValidator {
         case .local:
             if (vm.source.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(.init(severity: .error, message: "vm.source.name is required for local sources."))
+            }
+        }
+        if let refresh = vm.source.refresh {
+            if let policy = vm.source.refreshPolicy {
+                if vm.source.type == .local, policy != .never {
+                    issues.append(.init(severity: .warning, message: "vm.source.refresh only applies to oci sources and is ignored for local sources."))
+                }
+            } else {
+                issues.append(.init(
+                    severity: .error,
+                    message: "vm.source.refresh must be never, always or an interval, not '\(refresh)'. An interval is \(ConfigDuration.acceptedForms)"
+                ))
             }
         }
 
@@ -136,6 +149,30 @@ final class ConfigValidator {
                     message: "vm.mounts \(resolvedName) has no mode and defaults to rw; jobs can leave files that later jobs read. Set mode: ro, or mode: rw to share writes on purpose."
                 ))
             }
+        }
+    }
+
+    private func validateSharedImageRefresh(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+        var images: [String] = []
+        var runnersByImage: [String: [Config.RunnerConfig]] = [:]
+        for runner in runners where runner.vm.source.type == .oci {
+            let image = Tart.normalizeOCI(runner.vm.source.resolvedSource)
+            if runnersByImage[image] == nil {
+                images.append(image)
+            }
+            runnersByImage[image, default: []].append(runner)
+        }
+        return images.compactMap { image in
+            let sharing = runnersByImage[image] ?? []
+            let policies = sharing.compactMap(\.vm.source.refreshPolicy)
+            guard policies.count == sharing.count, let first = policies.first, policies.contains(where: { $0 != first }) else {
+                return nil
+            }
+            let settings = sharing.map { "\($0.name): \($0.vm.source.refresh ?? Config.VMSource.defaultRefresh)" }.joined(separator: ", ")
+            return .init(
+                severity: .warning,
+                message: "runners sharing image \(image) set different vm.source.refresh values (\(settings)); they share one schedule, so the most frequent one applies to all of them."
+            )
         }
     }
 

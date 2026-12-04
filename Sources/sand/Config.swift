@@ -59,14 +59,49 @@ struct Config: Decodable, Sendable {
             case local
         }
 
+        enum Refresh: Equatable, Sendable {
+            case never
+            case always
+            case every(ConfigDuration)
+
+            init?(_ text: String) {
+                switch text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                case "never":
+                    self = .never
+                case "always":
+                    self = .always
+                default:
+                    guard let interval = ConfigDuration(text) else {
+                        return nil
+                    }
+                    self = .every(interval)
+                }
+            }
+
+            func moreFrequent(_ other: Refresh) -> Refresh {
+                switch (self, other) {
+                case (.always, _), (_, .always):
+                    return .always
+                case let (.every(lhs), .every(rhs)):
+                    return .every(min(lhs, rhs))
+                case (.every, .never):
+                    return self
+                case (.never, _):
+                    return other
+                }
+            }
+        }
+
         let type: SourceType
         let image: String?
         let name: String?
+        let refresh: String?
 
-        init(type: SourceType, image: String?, name: String?) {
+        init(type: SourceType, image: String?, name: String?, refresh: String? = nil) {
             self.type = type
             self.image = image
             self.name = name
+            self.refresh = refresh
         }
 
         var resolvedSource: String {
@@ -78,11 +113,18 @@ struct Config: Decodable, Sendable {
             }
         }
 
+        static let defaultRefresh = "1h"
+
+        var refreshPolicy: Refresh? {
+            Refresh(refresh ?? Self.defaultRefresh)
+        }
+
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.type = try container.decode(SourceType.self, forKey: .type)
             self.image = try container.decodeIfPresent(String.self, forKey: .image)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
+            self.refresh = try container.decodeIfPresent(String.self, forKey: .refresh)
 
             switch type {
             case .oci:
@@ -100,6 +142,7 @@ struct Config: Decodable, Sendable {
             case type
             case image
             case name
+            case refresh
         }
     }
 

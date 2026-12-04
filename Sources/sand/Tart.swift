@@ -166,17 +166,17 @@ struct Tart: Sendable {
         return .stopped
     }
 
-    private func hasOCI(source: String) async throws -> Bool {
+    func hasOCI(source: String) async throws -> Bool {
         let result = try await run(arguments: ["list", "--source", "oci", "--quiet"], wait: true)
         let output = result?.stdout ?? ""
-        let expected = normalizeOCI(source)
+        let expected = Self.normalizeOCI(source)
         return output
             .split(separator: "\n")
-            .map { normalizeOCI(String($0)) }
+            .map { Self.normalizeOCI(String($0)) }
             .contains(expected)
     }
 
-    private func normalizeOCI(_ source: String) -> String {
+    static func normalizeOCI(_ source: String) -> String {
         let prefix = "oci://"
         if source.hasPrefix(prefix) {
             return String(source.dropFirst(prefix.count))
