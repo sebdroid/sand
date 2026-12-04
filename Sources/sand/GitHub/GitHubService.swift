@@ -6,10 +6,28 @@ protocol URLSessionProtocol: Sendable {
 
 extension URLSession: URLSessionProtocol {}
 
-enum GitHubServiceError: Error {
-    case invalidResponse
+enum GitHubServiceError: LocalizedError {
+    case invalidResponse(url: String)
     case invalidURL(String)
     case httpError(status: Int, url: String, body: String)
+    case requestFailed(url: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalidResponse(url):
+            return "GitHub API returned an unexpected response for \(url)"
+        case let .invalidURL(url):
+            return "not a valid GitHub API URL: \(url)"
+        case let .httpError(status, url, body):
+            struct Message: Decodable { let message: String }
+            guard let message = try? JSONDecoder().decode(Message.self, from: Data(body.utf8)).message else {
+                return "GitHub API returned \(status) for \(url)"
+            }
+            return "GitHub API returned \(status) for \(url): \(message.split(whereSeparator: \.isNewline).joined(separator: " "))"
+        case let .requestFailed(url, reason):
+            return "GitHub API request to \(url) failed: \(reason)"
+        }
+    }
 }
 
 struct GitHubService: Sendable {
@@ -59,7 +77,7 @@ struct GitHubService: Sendable {
         guard let runner = response.runners.first(where: { $0.name == name }) else {
             return false
         }
-        _ = try await send(path: "\(runnersPath())/\(runner.id)", method: "DELETE", token: accessToken)
+        try await send(path: "\(runnersPath())/\(runner.id)", method: "DELETE", token: accessToken)
         return true
     }
 
@@ -77,28 +95,38 @@ struct GitHubService: Sendable {
     }
 
     private func request<T: Decodable>(path: String, method: String, token: String) async throws -> T {
-        let data = try await send(path: path, method: method, token: token)
+        let (data, url) = try await send(path: path, method: method, token: token)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(T.self, from: data)
+        guard let value = try? decoder.decode(T.self, from: data) else {
+            throw GitHubServiceError.invalidResponse(url: url.absoluteString)
+        }
+        return value
     }
 
-    private func send(path: String, method: String, token: String) async throws -> Data {
+    @discardableResult
+    private func send(path: String, method: String, token: String) async throws -> (Data, URL) {
         let url = try host.endpoint(path)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("sand", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            throw GitHubServiceError.requestFailed(url: url.absoluteString, reason: error.localizedDescription)
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
-            throw GitHubServiceError.invalidResponse
+            throw GitHubServiceError.invalidResponse(url: url.absoluteString)
         }
         if !(200...299).contains(httpResponse.statusCode) {
             let body = String(decoding: data.prefix(Self.maxErrorBodyBytes), as: UTF8.self)
             throw GitHubServiceError.httpError(status: httpResponse.statusCode, url: url.absoluteString, body: body)
         }
-        return data
+        return (data, url)
     }
 
     private func installationPath() -> String {

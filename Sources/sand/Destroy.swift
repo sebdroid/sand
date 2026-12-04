@@ -4,7 +4,7 @@ import Foundation
 @available(macOS 15.0, *)
 struct Destroy: AsyncParsableCommand {
     @Option(name: .shortAndLong)
-    var config: String = "sand.yml"
+    var config: String = Config.defaultPath
     @OptionGroup
     var logLevel: LogLevelOptions
 
@@ -12,21 +12,9 @@ struct Destroy: AsyncParsableCommand {
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand.destroy", minimumLevel: level, sink: logSink)
-        let missing = DependencyChecker.missingCommands(["tart"])
-        if !missing.isEmpty {
-            throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
-        }
-        let config = try Config.load(path: config)
-        let validator = ConfigValidator()
-        let issues = validator.validate(config)
-        let errors = issues.filter { $0.severity == .error }
-        if !errors.isEmpty {
-            let message = errors.map(\.message).joined(separator: " ")
-            throw ValidationError("Config validation failed: \(message)")
-        }
-        for warning in issues where warning.severity == .warning {
-            logger.warning("\(warning.message)")
-        }
+        try DependencyChecker.requireCommands(["tart"])
+        let config = try Config.loadForCommand(path: config)
+        try ConfigValidator().validateForCommand(config, path: self.config, logger: logger)
         let tart = Tart(processRunner: SystemProcessRunner(), logger: Logger(label: "tart.destroy", minimumLevel: level, sink: logSink))
         let destroyer = VMDestroyer(tart: tart, logger: logger)
         var firstError: Error?

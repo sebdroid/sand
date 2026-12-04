@@ -50,8 +50,113 @@ struct CLIExitCodeTests {
         """
         let path = try writeConfig(yaml)
         var command = try Validate.parse(["--config", path])
-        let error = #expect(throws: ValidationError.self) { try command.run() }
-        #expect(String(describing: error!).contains("runners[0].vm.ssh.port"))
+        #expect(throws: CommandFailure(problems: ["\(path): runners[0].vm.ssh.port: expected an integer"], exitCode: 1)) {
+            try command.run()
+        }
+    }
+
+    @Test func validateExitsOneWhenConfigIsMissing() throws {
+        let command = try Validate.parse(["--config", "/nonexistent/sand.yml"])
+        #expect(throws: CommandFailure(problems: ["config file not found: /nonexistent/sand.yml"], exitCode: 1)) {
+            try command.run()
+        }
+    }
+
+    @Test func runtimeErrorsPrintOneLineAndExitOne() {
+        let cases: [(Error, String)] = [
+            (Runner.RunnerError.iterationFailed(.ipNotReady), "Error: run did not complete: ip not ready"),
+            (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "boom\n", command: ["tart", "pull"]), "Error: tart exited with code 1: boom"),
+            (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "first\n  second\n\n", command: ["tart", "pull"]), "Error: tart exited with code 1: first; second"),
+            (GitHubAuthError.invalidPrivateKeyFile(path: "/k.pem", reason: "no PEM BEGIN line found"), "Error: invalid GitHub App private key /k.pem: no PEM BEGIN line found"),
+            (Runner.RunnerError.cannotCreateDirectory(path: "/a/b", reason: "read-only file system"), "Error: cannot create directory /a/b: read-only file system"),
+            (GitHubServiceError.httpError(status: 401, url: "https://api.github.com/x", body: #"{"message":"Bad credentials"}"#), "Error: GitHub API returned 401 for https://api.github.com/x: Bad credentials"),
+            (GitHubServiceError.httpError(status: 502, url: "https://api.github.com/x", body: "<html>\n</html>"), "Error: GitHub API returned 502 for https://api.github.com/x"),
+            (GitHubServiceError.invalidResponse(url: "https://api.github.com/x"), "Error: GitHub API returned an unexpected response for https://api.github.com/x"),
+            (RunnerCacheError.downloadFailed(url: "https://x/y.tar.gz", reason: "HTTP 404"), "Error: runner download from https://x/y.tar.gz failed: HTTP 404"),
+            (RunnerCacheError.storeFailed(path: "/c/r.tar.gz", reason: "input/output error"), "Error: cannot store the runner download at /c/r.tar.gz: input/output error"),
+            (TartError.emptyIP, "Error: tart ip returned no IP address"),
+            (GitHubRunnerVersionResolverError.httpStatus(403), "Error: looking up the latest runner release failed: HTTP 403"),
+        ]
+        for (error, message) in cases {
+            #expect(Sand.fullMessage(for: error) == message)
+            #expect(Sand.exitCode(for: error) == .failure)
+        }
+    }
+
+    private func loadFailure(_ path: String) -> CommandFailure? {
+        #expect(throws: CommandFailure.self) { try Config.loadForCommand(path: path) }
+    }
+
+    @Test func loadForCommandReportsAMissingFile() {
+        #expect(loadFailure("/nonexistent/sand.yml") == CommandFailure(problems: ["config file not found: /nonexistent/sand.yml"]))
+    }
+
+    @Test func loadForCommandNamesTheFileThenTheKey() throws {
+        let wrongType = try writeConfig(runnerYAML().replacingOccurrences(of: "    provisioner:", with: "      ssh:\n        port: abc\n    provisioner:"))
+        #expect(loadFailure(wrongType)?.problems == ["\(wrongType): runners[0].vm.ssh.port: expected an integer"])
+        let missingKey = try writeConfig("runners:\n  - name: slot\n    vm:\n      source:\n        type: local\n        name: golden\n")
+        #expect(loadFailure(missingKey)?.problems == ["\(missingKey): runners[0].provisioner: required key is missing"])
+        let notYAML = try writeConfig("runners: [\n")
+        #expect(loadFailure(notYAML)?.problems.first?.hasPrefix("\(notYAML): line 2, column 1: not valid YAML (") == true)
+        let badValue = try writeConfig(runnerYAML().replacingOccurrences(of: "type: local", with: "type: banana"))
+        #expect(loadFailure(badValue)?.problems == ["\(badValue): runners[0].vm.source.type: expected oci or local, found banana"])
+        let empty = try writeConfig("")
+        #expect(loadFailure(empty)?.problems == ["\(empty): expected a mapping"])
+    }
+
+    @Test func loadForCommandReportsAFileItCannotRead() throws {
+        let unreadable = try writeConfig(runnerYAML())
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable)
+        #expect(loadFailure(unreadable)?.problems == ["cannot read \(unreadable): permission denied"])
+        let directory = URL(fileURLWithPath: unreadable).deletingLastPathComponent().path
+        #expect(loadFailure(directory)?.problems == ["cannot read \(directory): is a directory"])
+        let notUTF8 = try writeConfig("")
+        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).write(to: URL(fileURLWithPath: notUTF8))
+        #expect(loadFailure(notUTF8)?.problems == ["cannot read \(notUTF8): not UTF-8 text"])
+    }
+
+    @Test func validateForCommandReportsEachErrorWithThePath() throws {
+        let path = try writeConfig(runnerYAML(name: "") + "\n    preRun: \" \"")
+        let config = try Config.loadForCommand(path: path)
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        let failure = #expect(throws: CommandFailure.self) {
+            try ConfigValidator().validateForCommand(config, path: path, logger: logger)
+        }
+        #expect(failure?.problems == [
+            "\(path): runner name must not be empty.",
+            "\(path): runner <unnamed>: preRun must not be empty when provided.",
+        ])
+        #expect(failure?.exitCode == EX_CONFIG)
+    }
+
+    @Test func validateForCommandAcceptsWarnings() throws {
+        let path = try writeConfig(runnerYAML() + "\n    stopAfter: 0")
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        try ConfigValidator().validateForCommand(try Config.loadForCommand(path: path), path: path, logger: logger)
+    }
+
+    @Test func logFileThatCannotBeOpenedNamesThePathAndReason() throws {
+        let readOnly = try writeConfig("")
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: readOnly)
+        let directory = URL(fileURLWithPath: readOnly).deletingLastPathComponent().path
+        let cases = [
+            (readOnly, "permission denied"),
+            (directory, "is a directory"),
+            (readOnly + "/sand.log", "\(readOnly) is not a directory"),
+            (readOnly + "/deeper/sand.log", "\(readOnly) is not a directory"),
+        ]
+        for (path, reason) in cases {
+            let error = #expect(throws: LogFileError.self) { try LogFileSink(path: path) }
+            #expect(error?.localizedDescription == "cannot open log file \(path): \(reason)")
+        }
+    }
+
+    @Test func logFileKeepsWhatIsAlreadyThere() throws {
+        let path = try writeConfig("earlier\n")
+        try LogFileSink(path: path).write(level: .info, label: "test", message: "later")
+        let contents = try String(contentsOfFile: path, encoding: .utf8)
+        #expect(contents.hasPrefix("earlier\n"))
+        #expect(contents.hasSuffix("[info] test later\n"))
     }
 
     @Test func describeLoadErrorNamesTheFailingKey() throws {
@@ -151,8 +256,13 @@ struct CLIExitCodeTests {
         let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
         #expect(doctor.config == "/nonexistent/sand.yml")
         let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
-        #expect(issues.count == 1)
-        #expect(issues.first?.severity == .error)
+        #expect(issues == [ConfigValidationIssue(severity: .error, message: "config file not found: /nonexistent/sand.yml")])
+    }
+
+    @Test func everyCommandDefaultsToTheSameConfig() throws {
+        #expect(try Run.parse([]).config == Config.defaultPath)
+        #expect(try Destroy.parse([]).config == Config.defaultPath)
+        #expect(try Validate.parse([]).config == Config.defaultPath)
     }
 
     @Test func doctorAcceptsShortConfigFlag() throws {
@@ -172,11 +282,146 @@ struct CLIExitCodeTests {
     }
 
     @Test func doctorReportsKeyPathForLoadErrors() throws {
-        let path = try writeConfig("runners: [")
+        let path = try writeConfig("runners: [\n")
         let doctor = try Doctor.parse(["--config", path])
         let issues = doctor.checkConfig(at: path, explicit: true)
-        #expect(issues.count == 1)
-        #expect(issues.first?.severity == .error)
-        #expect(issues.first?.message.contains("The operation couldn") == false)
+        #expect(issues == [ConfigValidationIssue(severity: .error, message: loadFailure(path)?.problems.first ?? "")])
+        #expect(issues.first?.message.hasPrefix("\(path): line 2, column 1: not valid YAML") == true)
+    }
+}
+
+@Suite struct SandExitCodeTests {
+    // Runs in the exit test's child process, so it can change PATH and the environment freely.
+    static func prepareHost(config yaml: String?, tools: [String] = ["tart", "ssh", "scp"]) throws -> String {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bin = dir.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        for tool in tools {
+            let path = bin.appendingPathComponent(tool).path
+            #expect(FileManager.default.createFile(atPath: path, contents: Data("#!/bin/sh\nexit 1\n".utf8), attributes: [.posixPermissions: 0o755]))
+        }
+        setenv("PATH", bin.path, 1)
+        unsetenv("SAND_LOG_FILE")
+        let path = dir.appendingPathComponent("sand.yml").path
+        if let yaml {
+            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        return path
+    }
+
+    static let invalidConfig = """
+    runners:
+      - name: ""
+        vm:
+          source:
+            type: local
+            name: golden
+        provisioner:
+          type: script
+          config:
+            run: "true"
+    """
+
+    static func stderr(_ result: ExitTest.Result?) -> String {
+        result.map { String(decoding: $0.standardErrorContent, as: UTF8.self) } ?? ""
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func configThatFailsValidationExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig)
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: /"))
+        #expect(output.hasSuffix("/sand.yml: runner name must not be empty.\n"))
+        #expect(!output.contains("Usage:"))
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func missingConfigExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: nil)
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: config file not found: /"))
+        #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test(arguments: [
+        (["run"], ["tart"], "ssh, scp"),
+        (["run", "--dry-run"], [], "tart"),
+        (["destroy"], [], "tart"),
+    ])
+    func missingToolsExitConfig(_ command: [String], tools: [String], missing: String) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], tools = tools as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig, tools: tools)
+            await Sand.main(command + ["--config", path])
+        }
+        #expect(Self.stderr(result) == "Error: required commands not found in PATH: \(missing)\n")
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    func logFileThatCannotBeOpenedExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            await Sand.main(command + ["--config", path, "--log-file", directory])
+        }
+        #expect(Self.stderr(result).hasSuffix(": is a directory\n"))
+        #expect(Self.stderr(result).hasPrefix("Error: cannot open log file /"))
+    }
+
+    @Test func logFileFromTheEnvironmentThatCannotBeOpenedExitsConfig() async {
+        await #expect(processExitsWith: .exitCode(EX_CONFIG)) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            setenv("SAND_LOG_FILE", URL(fileURLWithPath: path).deletingLastPathComponent().path, 1)
+            await Sand.main(["run", "--config", path])
+        }
+    }
+
+    @Test func validateExitsOneWithOneErrorLineWhenConfigIsMissing() async {
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardOutputContent, \.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            await Sand.main(["validate", "--config", path])
+        }
+        #expect(result?.standardOutputContent.isEmpty == true)
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: config file not found: /"))
+        #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test func doctorExitsOneWhenConfigIsMissing() async {
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+            await Sand.main(["doctor", "--config", path])
+        }
+        #expect(Self.stderr(result).contains("- [error] required commands not found in PATH: tart, ssh, scp\n"))
+        #expect(Self.stderr(result).contains("- [error] config file not found: /"))
+    }
+
+    @Test func unreadableGitHubKeyExitsConfigBeforeItIsRead() async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: """
+            runners:
+              - name: slot
+                vm:
+                  source:
+                    type: oci
+                    image: ghcr.io/acme/vm:latest
+                provisioner:
+                  type: github
+                  config:
+                    appId: 1
+                    organization: acme
+                    privateKeyPath: @DIR@/key.pem
+                    runnerName: slot
+            """)
+            let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
+            #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
+            await Sand.main(["run", "--config", path])
+        }
+        #expect(Self.stderr(result).hasSuffix("/key.pem cannot be read.\n"))
     }
 }

@@ -42,10 +42,7 @@ struct Doctor: AsyncParsableCommand {
         report("- dependencies: \(dependencies.joined(separator: ", "))")
         let missing = DependencyChecker.missingCommands(dependencies)
         if !missing.isEmpty {
-            issues.append(.init(
-                severity: .error,
-                message: "Missing required dependencies in PATH: \(missing.joined(separator: ", "))."
-            ))
+            issues.append(.init(severity: .error, message: DependencyChecker.missingMessage(missing)))
         } else {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())
@@ -67,26 +64,17 @@ struct Doctor: AsyncParsableCommand {
     }
 
     func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
-        guard FileManager.default.fileExists(atPath: path) else {
-            return [ConfigValidationIssue(
-                severity: explicit ? .error : .warning,
-                message: explicit
-                    ? "Config file not found at \(path)."
-                    : "No config file at \(path); pass --config to check one."
-            )]
+        if !explicit, !FileManager.default.fileExists(atPath: path) {
+            return [ConfigValidationIssue(severity: .warning, message: "No config file at \(path); pass --config to check one.")]
         }
-        return validateConfig(at: path)
-    }
-
-    private func validateConfig(at path: String) -> [ConfigValidationIssue] {
         do {
-            let config = try Config.load(path: path)
-            let validator = ConfigValidator()
-            var issues = validator.validate(config)
+            let config = try Config.loadForCommand(path: path)
+            var issues = ConfigValidator().validate(config)
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             return issues
         } catch {
-            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
+            let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
+            return problems.map { ConfigValidationIssue(severity: .error, message: $0) }
         }
     }
 

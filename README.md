@@ -47,7 +47,15 @@ sand doctor --config config.yml
 
 `--config` defaults to `./sand.yml`.
 
-sand exits 0 on success, 1 on errors (including a failed `stopAfter` run), 64 for bad arguments or missing dependencies, and 128 plus the signal number after a signal.
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | work failed, or `validate` or `doctor` found an error |
+| 64 | bad command line |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid. A restart fails the same way until that is fixed |
+| 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM) |
 
 On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits (130 or 143). It gives up on cleanup after 45 seconds, and a second signal exits at once.
 

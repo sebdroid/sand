@@ -54,7 +54,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct VMSource: Decodable, Sendable {
-        enum SourceType: String, Decodable, Sendable {
+        enum SourceType: String, ConfigEnum, Sendable {
             case oci
             case local
         }
@@ -154,7 +154,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct Display: Decodable, Sendable {
-        enum Unit: String, Decodable, Sendable {
+        enum Unit: String, ConfigEnum, Sendable {
             case pt
             case px
         }
@@ -166,7 +166,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct DirectoryMount: Decodable, Sendable {
-        enum Mode: String, Decodable, Sendable {
+        enum Mode: String, ConfigEnum, Sendable {
             case ro
             case rw
         }
@@ -332,7 +332,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct Provisioner: Decodable, Sendable {
-        enum ProvisionerType: String, Decodable, Sendable {
+        enum ProvisionerType: String, ConfigEnum, Sendable {
             case script
             case github
         }
@@ -390,7 +390,9 @@ struct Config: Decodable, Sendable {
 
     static func load(path: String) throws -> Config {
         let expandedPath = expandPath(path)
-        let contents = try String(contentsOfFile: expandedPath, encoding: .utf8)
+        guard let contents = String(data: try Data(contentsOf: URL(fileURLWithPath: expandedPath)), encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
         let decoder = YAMLDecoder()
         let decoded = try decoder.decode(Config.self, from: contents)
         return decoded.expanded()

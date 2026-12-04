@@ -226,10 +226,15 @@ final class ConfigValidator {
                 issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
             }
             let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            var isDirectory: ObjCBool = false
             if keyPath.isEmpty {
                 issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
-            } else if !FileManager.default.fileExists(atPath: keyPath) {
+            } else if !FileManager.default.fileExists(atPath: keyPath, isDirectory: &isDirectory) {
                 issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
+            } else if isDirectory.boolValue {
+                issues.append(.init(severity: .error, message: "Private key at \(keyPath) is a directory."))
+            } else if !FileManager.default.isReadableFile(atPath: keyPath) {
+                issues.append(.init(severity: .error, message: "Private key at \(keyPath) cannot be read."))
             }
             do {
                 let host = try GitHubHost(serverUrl: github.serverUrl)
@@ -324,7 +329,7 @@ final class ConfigValidator {
         }
         let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
         var info = stat()
-        guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
+        guard !keyPath.isEmpty, stat(keyPath, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             return
         }
         let permissions = info.st_mode & 0o777
