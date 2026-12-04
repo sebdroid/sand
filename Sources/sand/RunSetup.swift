@@ -119,6 +119,45 @@ struct RunSetup: Sendable {
     let coordinators: [VMShutdownCoordinator]
     let scheduler: OnDemandScheduler?
     let servesOnDemand: Bool
+    var store: OnDemandStateStore? = nil
+
+    var holdsStateLock: Bool {
+        store != nil
+    }
+
+    // The parts of make that can throw, with no side effect but a lock taken and given back: what a reload checks
+    // before it gives up any runner. A process that holds the state file cannot take its lock a second time.
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) throws {
+        let plan = RunPlan(config: config, only: only, guest: guest)
+        if plan.servesOnDemand {
+            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            for (_, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
+                _ = try DoctorJobs.appAuth(credential)
+            }
+        }
+        for warm in plan.warm {
+            _ = try githubService(for: warm.config.provisioner, credentials: GitHubCredentialCache())
+        }
+        if plan.servesOnDemand, !holdsStateLock {
+            do {
+                _ = try RunState.open(directory: stateDirectory, servesOnDemand: true, logger: logger)
+            } catch let refusal as RunStateError {
+                throw CommandFailure(problems: [refusal.description])
+            }
+        }
+    }
+
+    // Each demand client's key and credential, for the clients that serve an on-demand route.
+    private static func demandCredentials(config: Config, routes: [ScheduledRoute], guest: @Sendable (Config.VM) -> GuestOS?) throws -> [(DemandClientKey, DemandCredential)] {
+        let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
+        return try GitHubDemandClient.clientKeys(config: config).compactMap { key in
+            let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
+            guard keyRoutes.contains(where: { onDemand.contains($0.index) }), let credential = GitHubDemandClient.credential(for: key, config: config) else {
+                return nil
+            }
+            return (key, credential)
+        }
+    }
 
     static func make(
         config: Config,
@@ -163,14 +202,8 @@ struct RunSetup: Sendable {
             let session = demandSession()
             let holds = GitHubHolds()
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
-            let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
             var clients: [JobDemandSource] = []
-            for key in try GitHubDemandClient.clientKeys(config: config) {
-                let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
-                guard keyRoutes.contains(where: { onDemand.contains($0.index) }),
-                      let credential = GitHubDemandClient.credential(for: key, config: config) else {
-                    continue
-                }
+            for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
                 clients.append(try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
@@ -255,7 +288,7 @@ struct RunSetup: Sendable {
                 observer: scheduler
             ))
         }
-        return RunSetup(runners: runners, controls: controls, coordinators: coordinators, scheduler: scheduler, servesOnDemand: plan.servesOnDemand)
+        return RunSetup(runners: runners, controls: controls, coordinators: coordinators, scheduler: scheduler, servesOnDemand: plan.servesOnDemand, store: records?.store)
     }
 
     // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,

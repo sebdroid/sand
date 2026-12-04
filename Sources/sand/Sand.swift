@@ -90,15 +90,17 @@ struct Run: AsyncParsableCommand {
     // The checks sand run makes before it starts anything. Returns the warnings to log. An --only name the config
     // does not know is a bad command line; a config that leaves nothing to serve cannot start.
     static func check(_ config: Config, path: String, only: [String], validator: ConfigValidator) throws -> [ConfigValidationIssue] {
-        let warnings = try validator.validateForCommand(config, path: path)
-        let unknown = validator.validateOnly(only, config: config)
-        if !unknown.isEmpty {
-            throw ValidationError(unknown.map(\.message).joined(separator: " "))
+        let result = StartCheck(config, only: only, validator: validator)
+        if let failure = CommandFailure(configErrorsIn: result.errors, path: path) {
+            throw failure
         }
-        if let refusal = nothingToServe(config, only: only) {
+        if !result.unknownOnly.isEmpty {
+            throw ValidationError(result.unknownOnly.map(\.message).joined(separator: " "))
+        }
+        if let refusal = result.nothingToServe {
             throw CommandFailure(problems: ["\(Config.expandPath(path)): \(refusal)"])
         }
-        return warnings
+        return result.warnings
     }
 
     static func dryRun(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {

@@ -1,0 +1,177 @@
+import Foundation
+import Testing
+@testable import sand
+
+@Suite struct ReloadCheckTests {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-check-\(UUID().uuidString)")
+
+    private static let script = """
+        runners:
+          - name: slot
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+        """
+
+    private func onDemand() throws -> String {
+        let key = root.appendingPathComponent("app.pem")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("not a real key".utf8).write(to: key)
+        return """
+            runnerTypes:
+              - name: macos-27
+                vm: { source: { type: local, name: golden } }
+            github:
+              - appId: 1
+                privateKeyPath: \(key.path)
+                organizations: [ios]
+            """
+    }
+
+    private func checker(only: [String] = [], missing: [String] = []) -> ReloadCheck {
+        ReloadCheck(
+            only: only,
+            guestDetector: GuestOSDetector(tartHome: root.appendingPathComponent("tart")),
+            stateDirectory: root.appendingPathComponent("state/sand"),
+            logger: Logger(label: "test", minimumLevel: .critical),
+            missingCommands: { _ in missing }
+        )
+    }
+
+    private func snapshot(_ yaml: String) -> ConfigSnapshot {
+        ConfigSnapshot(path: "/etc/sand.yml", data: Data(yaml.utf8))
+    }
+
+    @Test func aValidCandidatePasses() {
+        guard case .valid(let config) = checker().check(snapshot(Self.script), holdsStateLock: false) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+        #expect(config.runners.map(\.name) == ["slot"])
+    }
+
+    @Test func validatorErrorsComeBackAsTheTextsValidatePrints() {
+        let verdict = checker().check(snapshot(Self.script + "\n    preRun: \" \""), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(!problems.isEmpty)
+        #expect(problems.allSatisfy { $0.hasPrefix("[error] ") })
+    }
+
+    @Test func anUnparseableFileComesBackWithTheLoadText() {
+        let verdict = checker().check(snapshot("runners: [\n"), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems.first?.hasPrefix("/etc/sand.yml: line 2, column 1: not valid YAML (") == true)
+    }
+
+    @Test func anOnlyNameTheCandidateLacksIsAProblem() {
+        let verdict = checker(only: ["gone"]).check(snapshot(Self.script), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems.count == 1)
+        #expect(problems.first?.hasPrefix("[error] ") == true)
+        #expect(problems.first?.contains("gone") == true)
+    }
+
+    @Test func aCandidateThatServesNothingIsAProblem() throws {
+        let yaml = try onDemand() + "\n    offers: []"
+        let verdict = checker().check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems.count == 1)
+        #expect(problems.first?.hasPrefix("[error] Nothing to serve: ") == true)
+    }
+
+    @Test func aMissingToolIsAnEnvironmentProblem() {
+        let verdict = checker(missing: ["tart"]).check(snapshot(Self.script), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected an environment problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["required commands not found in PATH: tart"])
+    }
+
+    private static func keyCheck(_ root: URL, key: String, extra: String = "") -> ReloadVerdict {
+        let yaml = """
+            runnerTypes:
+              - name: macos-27
+                vm: { source: { type: local, name: golden } }
+            github:
+              - appId: 1
+                privateKeyPath: \(root.appendingPathComponent(key).path)
+                organizations: [ios]\(extra)
+            """
+        let checker = ReloadCheck(
+            only: [],
+            guestDetector: GuestOSDetector(tartHome: root.appendingPathComponent("tart")),
+            stateDirectory: root.appendingPathComponent("state/sand"),
+            logger: Logger(label: "test", minimumLevel: .critical),
+            missingCommands: { _ in [] }
+        )
+        return checker.check(ConfigSnapshot(path: "/etc/sand.yml", data: Data(yaml.utf8)), holdsStateLock: false)
+    }
+
+    @Test func aMissingKeyFileIsAnEnvironmentProblemThatComesRightOnceTheKeyLands() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-key-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let key = root.appendingPathComponent("app.pem")
+        guard case .invalid(.environment, let problems) = Self.keyCheck(root, key: "app.pem") else {
+            Issue.record("expected an environment problem")
+            return
+        }
+        #expect(problems == ["[error] github github.com: Private key not found at \(key.path)."])
+
+        try Data("not a real key".utf8).write(to: key)
+        guard case .valid = Self.keyCheck(root, key: "app.pem") else {
+            Issue.record("expected the candidate to pass once the key is there")
+            return
+        }
+    }
+
+    @Test func aMissingKeyFileNextToAnotherErrorIsAContentProblem() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-key-\(UUID().uuidString)")
+        guard case .invalid(.content, _) = Self.keyCheck(root, key: "gone.pem", extra: "\n    runnerGroup: \" \"") else {
+            Issue.record("expected a content problem")
+            return
+        }
+    }
+
+    @Test func aCandidateThatStartsServingOnDemandWhileAnotherHolderHasTheLockIsAProblem() throws {
+        let yaml = try onDemand()
+        let holder = try OnDemandStateStore.open(directory: root.appendingPathComponent("state/sand"))
+        let verdict = checker().check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected an environment problem, got \(verdict)")
+            return
+        }
+        #expect(problems.first?.hasPrefix("another sand run (pid \(getpid())) runs on-demand runners on this Mac") == true)
+        withExtendedLifetime(holder) {}
+    }
+
+    @Test func aProcessThatHoldsTheLockIsNotRefusedByItsOwnLock() throws {
+        let yaml = try onDemand()
+        let holder = try OnDemandStateStore.open(directory: root.appendingPathComponent("state/sand"))
+        guard case .valid = checker().check(snapshot(yaml), holdsStateLock: true) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+        withExtendedLifetime(holder) {}
+    }
+
+    @Test func theLockIsGivenBackAfterTheCheck() throws {
+        let yaml = try onDemand()
+        guard case .valid = checker().check(snapshot(yaml), holdsStateLock: false) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+        _ = try OnDemandStateStore.open(directory: root.appendingPathComponent("state/sand"))
+    }
+}
