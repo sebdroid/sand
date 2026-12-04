@@ -52,19 +52,14 @@ keychain=$HOME/Library/Keychains/login.keychain-db
 step="making the folder for the login keychain"
 trap 'st=$?; (( st == 0 )) || print -u2 "sand-launch: stopped with status $st while $step"' EXIT
 (umask 077; mkdir -p "${keychain:h}")
-created=0
 if [[ ! -e $keychain ]]; then
   step="creating the login keychain"
   security create-keychain -p '' "$keychain"
-  created=1
 fi
 step="unlocking the login keychain"
 security unlock-keychain -p '' "$keychain"
 # A new keychain locks itself after five minutes and on sleep, and tart needs it unlocked for every VM it starts.
 security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
-if (( created )); then
-  security login-keychain -s "$keychain" || print -u2 "sand-launch: could not make $keychain the login keychain (status $?); going on"
-fi
 trap - EXIT
 
 exec /usr/local/bin/sand run --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
