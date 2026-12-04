@@ -42,10 +42,7 @@ struct Doctor: AsyncParsableCommand {
         report("- dependencies: \(dependencies.joined(separator: ", "))")
         let missing = DependencyChecker.missingCommands(dependencies)
         if !missing.isEmpty {
-            issues.append(.init(
-                severity: .error,
-                message: "Missing required dependencies in PATH: \(missing.joined(separator: ", "))."
-            ))
+            issues.append(.init(severity: .error, message: DependencyChecker.missingMessage(missing)))
         } else {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())

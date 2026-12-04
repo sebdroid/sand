@@ -256,11 +256,11 @@ struct CLIExitCodeTests {
 
 @Suite struct SandExitCodeTests {
     // Runs in the exit test's child process, so it can change PATH and the environment freely.
-    static func prepareHost(config yaml: String?) throws -> String {
+    static func prepareHost(config yaml: String?, tools: [String] = ["tart", "ssh", "scp"]) throws -> String {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let bin = dir.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        for tool in ["tart", "ssh", "scp"] {
+        for tool in tools {
             let path = bin.appendingPathComponent(tool).path
             #expect(FileManager.default.createFile(atPath: path, contents: Data("#!/bin/sh\nexit 1\n".utf8), attributes: [.posixPermissions: 0o755]))
         }
@@ -311,5 +311,18 @@ struct CLIExitCodeTests {
         let output = Self.stderr(result)
         #expect(output.hasPrefix("Error: config file not found: /"))
         #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test(arguments: [
+        (["run"], ["tart"], "ssh, scp"),
+        (["run", "--dry-run"], [], "tart"),
+        (["destroy"], [], "tart"),
+    ])
+    func missingToolsExitConfig(_ command: [String], tools: [String], missing: String) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], tools = tools as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig, tools: tools)
+            await Sand.main(command + ["--config", path])
+        }
+        #expect(Self.stderr(result) == "Error: required commands not found in PATH: \(missing)\n")
     }
 }

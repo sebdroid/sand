@@ -52,11 +52,7 @@ struct Run: AsyncParsableCommand {
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
-        let requiredDependencies = dryRun ? ["tart"] : ["tart", "ssh", "scp"]
-        let missing = DependencyChecker.missingCommands(requiredDependencies)
-        if !missing.isEmpty {
-            throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
-        }
+        try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
         let config = try Config.loadForCommand(path: config)
         try ConfigValidator().validateForCommand(config, path: self.config, logger: logger)
         let processRunner = SystemProcessRunner()

@@ -27,7 +27,7 @@ expect_exit() {
   local expected="$1" pattern="$2"
   shift 2
   set +e
-  output=$("$SAND_BIN" "$@" 2>&1)
+  output=$(env PATH="$sand_path" "$SAND_BIN" "$@" 2>&1)
   status=$?
   set -e
   assert_eq "$expected" "$status"
@@ -37,7 +37,17 @@ expect_exit() {
   fi
 }
 
+sand_path=$PATH
 for command in run "run --dry-run" destroy; do
   expect_exit 78 "Error: $config: runner name must not be empty." $command --config "$config"
   expect_exit 78 "Error: config file not found: $workdir/missing.yml" $command --config "$workdir/missing.yml"
 done
+
+mkdir "$workdir/bin"
+printf '#!/bin/sh\nexit 1\n' >"$workdir/bin/tart"
+chmod +x "$workdir/bin/tart"
+sand_path="$workdir/bin"
+expect_exit 78 "Error: required commands not found in PATH: ssh, scp" run --config "$config"
+sand_path="$workdir/empty"
+expect_exit 78 "Error: required commands not found in PATH: tart" run --dry-run --config "$config"
+expect_exit 78 "Error: required commands not found in PATH: tart" destroy --config "$config"

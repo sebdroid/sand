@@ -12,10 +12,7 @@ struct Destroy: AsyncParsableCommand {
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand.destroy", minimumLevel: level, sink: logSink)
-        let missing = DependencyChecker.missingCommands(["tart"])
-        if !missing.isEmpty {
-            throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
-        }
+        try DependencyChecker.requireCommands(["tart"])
         let config = try Config.loadForCommand(path: config)
         try ConfigValidator().validateForCommand(config, path: self.config, logger: logger)
         let tart = Tart(processRunner: SystemProcessRunner(), logger: Logger(label: "tart.destroy", minimumLevel: level, sink: logSink))
