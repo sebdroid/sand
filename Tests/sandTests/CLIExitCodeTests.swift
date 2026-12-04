@@ -259,6 +259,12 @@ struct CLIExitCodeTests {
         #expect(issues == [ConfigValidationIssue(severity: .error, message: "config file not found: /nonexistent/sand.yml")])
     }
 
+    @Test func everyCommandDefaultsToTheSameConfig() throws {
+        #expect(try Run.parse([]).config == Config.defaultPath)
+        #expect(try Destroy.parse([]).config == Config.defaultPath)
+        #expect(try Validate.parse([]).config == Config.defaultPath)
+    }
+
     @Test func doctorAcceptsShortConfigFlag() throws {
         let doctor = try Doctor.parse(["-c", "other.yml"])
         #expect(doctor.config == "other.yml")
