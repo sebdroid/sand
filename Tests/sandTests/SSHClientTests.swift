@@ -36,11 +36,15 @@ struct SSHClientTests {
         let handle = try ssh.start(command: "echo hi")
         _ = try await handle.waitAsync()
         let expected = SSHProcessRunner.Call(
-            executable: "sshpass",
+            executable: "ssh",
             arguments: [
-                "-p", "pw",
-                "ssh",
+                "-F", "none",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "SendEnv=LANG LC_*",
                 "-o", "PreferredAuthentications=password",
+                "-o", "NumberOfPasswordPrompts=1",
                 "-o", "PubkeyAuthentication=no",
                 "-o", "IdentitiesOnly=yes",
                 "-o", "StrictHostKeyChecking=no",

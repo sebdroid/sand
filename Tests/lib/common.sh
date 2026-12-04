@@ -113,7 +113,6 @@ ensure_e2e_deps() {
   require_file "$SAND_BIN"
   require_cmd tart
   require_cmd ssh
-  require_cmd sshpass
   require_cmd python3
 }
 
@@ -296,7 +295,8 @@ vm_ip() {
 ssh_exec() {
   local ip="$1"
   shift
-  sshpass -p "$SAND_E2E_SSH_PASSWORD" ssh \
+  SSH_ASKPASS="$SAND_BIN" SSH_ASKPASS_REQUIRE=force SAND_ASKPASS_PASSWORD="$SAND_E2E_SSH_PASSWORD" ssh \
+    -o NumberOfPasswordPrompts=1 \
     -o ConnectTimeout=5 \
     -o LogLevel=ERROR \
     -o StrictHostKeyChecking=no \

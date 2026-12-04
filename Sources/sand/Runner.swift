@@ -389,6 +389,7 @@ struct Runner: Sendable {
         var lastStatus: Tart.VMStatus?
         var lastStatusError: String?
         var lastSSHError: String?
+        var loginRejectionLogged = false
         logger.debug("waitForSSH start (vm=\(vmName), maxRetries=\(maxRetries.map(String.init) ?? "nil"))")
         while true {
             if let maxRetries, attempt >= maxRetries {
@@ -436,6 +437,10 @@ struct Runner: Sendable {
             } catch {
                 lastSSHError = String(describing: error)
                 logger.debug("SSH checkConnection failed (attempt \(attempt)): \(String(describing: error))")
+                if !loginRejectionLogged, Self.isSSHLoginRejected(error) {
+                    loginRejectionLogged = true
+                    logger.warning("SSH login rejected for \(ssh.config.user)@\(ssh.host), check vm.ssh.user and vm.ssh.password")
+                }
                 if let maxRetries {
                     logger.info("SSH not ready, retrying in 1s (attempt \(attempt)/\(maxRetries))")
                 } else {
@@ -785,7 +790,7 @@ struct Runner: Sendable {
     }
 
     private func retrySSHIfNeeded(error: Error, stage: String, attempt: inout Int) async -> Bool {
-        guard shouldRetrySSH(error), attempt < sshRetryDelays.count else {
+        guard Self.shouldRetrySSH(error), attempt < sshRetryDelays.count else {
             return false
         }
         let delay = sshRetryDelays[attempt]
@@ -804,19 +809,20 @@ struct Runner: Sendable {
         return true
     }
 
-    private func shouldRetrySSH(_ error: Error) -> Bool {
-        guard let runnerError = error as? ProcessRunnerError else {
+    static func shouldRetrySSH(_ error: Error) -> Bool {
+        guard case let .failed(exitCode, _, _, command)? = error as? ProcessRunnerError,
+              exitCode == 255,
+              ["ssh", "scp"].contains(command.first) else {
             return false
         }
-        switch runnerError {
-        case let .failed(exitCode, _, _, command):
-            guard exitCode == 255 else {
-                return false
-            }
-            return command.first == "sshpass"
-        case .invalidCommand:
+        return !isSSHLoginRejected(error)
+    }
+
+    static func isSSHLoginRejected(_ error: Error) -> Bool {
+        guard case let .failed(exitCode, _, stderr, _)? = error as? ProcessRunnerError else {
             return false
         }
+        return exitCode == 255 && stderr.contains("Permission denied")
     }
 
     private func scheduleRestart(reason: RestartReason) async {
