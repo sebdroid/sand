@@ -101,6 +101,27 @@ private func runner(
     )
 }
 
+private func taker(
+    _ id: String,
+    route: Int,
+    tookAgo seconds: Int,
+    bootedFor job: Int? = nil,
+    warm: Bool = false,
+    name: String? = nil,
+    scope: RunnerScope = ios,
+    pollInterval: Int = 30
+) -> PickerRunner {
+    var runner = runner(id, route: route, .busy, warm: warm, name: name, scope: scope)
+    runner.take = JobTake(at: now - .seconds(seconds), until: now - .seconds(seconds) + .seconds(pollInterval), bootedForJob: job)
+    return runner
+}
+
+private func polled(_ job: PickerJob, secondsAgo seconds: Int) -> PickerJob {
+    var job = job
+    job.polledAt = now - .seconds(seconds)
+    return job
+}
+
 private func idle(for seconds: Int) -> RunnerPhase {
     .listening(since: now - .seconds(seconds), fromMarker: true)
 }
@@ -464,8 +485,16 @@ struct PickerTests {
 
         #expect(reason(decision, job: 1) == "served by type0-od3 (registering)")
         #expect(decision.stops == [
-            PickerDecision.Stop(runnerID: "type0-od2", kind: .notNeeded, reason: "stop type0-od2: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners)"),
-            PickerDecision.Stop(runnerID: "type0-od1", kind: .notNeeded, reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners)"),
+            PickerDecision.Stop(
+                runnerID: "type0-od2",
+                kind: .notNeeded,
+                reason: "stop type0-od2: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners); job 1 goes to type0-od3 (registering, started 59m 55s ago), not to this one (booting, started 59m 40s ago)"
+            ),
+            PickerDecision.Stop(
+                runnerID: "type0-od1",
+                kind: .notNeeded,
+                reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 3 booting or idle runners); job 1 goes to type0-od3 (registering, started 59m 55s ago), not to this one (booting, started 59m 50s ago)"
+            ),
         ])
 
         let registeringLeftOver = pick(
@@ -478,6 +507,66 @@ struct PickerTests {
         )
         #expect(registeringLeftOver.stops.map(\.runnerID) == ["type0-od2"])
         #expect(registeringLeftOver.stops.map(\.kind) == [.notNeeded])
+    }
+
+    // The real host: od2 had booted for 28 s when od1 started for the same job, and both read booting.
+    @Test func ofTwoRunnersInOnePhaseTheOneBootedLastIsStoppedWhateverTheirNames() {
+        let decision = pick(
+            routes: [route(0)],
+            jobs: [job(2022275072, route: 0, age: 57)],
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_600),
+                runner("type0-od2", route: 0, .booting, started: 3_572),
+            ]
+        )
+
+        #expect(reason(decision, job: 2022275072) == "served by type0-od2 (booting)")
+        #expect(decision.stops == [PickerDecision.Stop(
+            runnerID: "type0-od1",
+            kind: .notNeeded,
+            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 2022275072 goes to type0-od2 (booting, started 28s ago), not to this one (booting, started 0s ago)"
+        )])
+
+        let phaseFirst = pick(
+            routes: [route(0)],
+            jobs: [job(1, route: 0, age: 57)],
+            runners: [
+                runner("type0-od1", route: 0, .registering, name: "type0-aaaaa", started: 3_590),
+                runner("type0-od2", route: 0, .booting, started: 3_500),
+            ]
+        )
+        #expect(reason(phaseFirst, job: 1) == "served by type0-od1 (registering)")
+        #expect(phaseFirst.stops.map(\.runnerID) == ["type0-od2"])
+    }
+
+    @Test func aRunnerWhoseJobWasCancelledServesTheJobLeftWhenItIsFurtherAlong() {
+        let decision = pick(
+            routes: [route(0, macOS: false, maxRunners: 2)],
+            jobs: [job(2, route: 0, age: 30)],
+            runners: [
+                runner("type0-od1", route: 0, .booting, started: 3_570),
+                runner("type0-od2", route: 0, .booting, started: 3_550),
+            ]
+        )
+
+        #expect(reason(decision, job: 2) == "served by type0-od2 (booting)")
+        #expect(decision.stops.map(\.runnerID) == ["type0-od1"])
+    }
+
+    @Test func aListeningRunnerIsNotStoppedForAWaiterWhileARunnerThatFreesTheSameSlotStops() {
+        let decision = pick(
+            routes: [route(0), route(1, type: 1)],
+            jobs: [job(7, route: 1, age: 150)],
+            runners: [
+                runner("type0-od1", route: 0, idle(for: 90), name: "type0-aaaaa"),
+                runner("type0-od2", route: 0, .booting, started: 3_590),
+            ],
+            free: 0
+        )
+
+        #expect(decision.stops.map(\.runnerID) == ["type0-od2"])
+        #expect(decision.stops.map(\.kind) == [.notNeeded])
+        #expect(reason(decision, job: 7) == "no free macOS slot")
     }
 
     @Test func aBusyRunnerIsNeitherSupplyNorStoppedAndAFinishedWarmRunnerIsNotSupply() {
@@ -493,6 +582,136 @@ struct PickerTests {
 
         #expect(decision.stops.isEmpty)
         #expect(decision.boots.map(\.job.id) == [1, 2])
+    }
+
+    @Test func aRunnerThatHasJustTakenItsJobHoldsItFromABootOnAMacOSRouteWithASlotFree() {
+        let decision = pick(
+            routes: [route(0)],
+            jobs: [polled(job(1, route: 0, age: 43), secondsAgo: 15)],
+            runners: [taker("type0-od1", route: 0, tookAgo: 1, bootedFor: 1, name: "type0-aaaaa")],
+            free: 1
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.stops.isEmpty)
+        #expect(reason(decision, job: 1) == "type0-od1 has just taken a job, likely this one; no boot until a poll shows which, at the latest \(clock(29))")
+    }
+
+    @Test func aTakeEndsWithASnapshotNamingTheRunnerBusyASettledPollOrOnePollInterval() {
+        func decide(tookAgo: Int, polledAgo: Int, busy: Set<String> = []) -> PickerDecision {
+            pick(
+                routes: [route(0, macOS: false, maxRunners: 2)],
+                jobs: [polled(job(1, route: 0, age: 60), secondsAgo: polledAgo)],
+                runners: [taker("type0-od1", route: 0, tookAgo: tookAgo, bootedFor: 1, name: "type0-aaaaa")],
+                busy: busy
+            )
+        }
+
+        #expect(decide(tookAgo: 1, polledAgo: 15).boots.isEmpty)
+        #expect(decide(tookAgo: 8, polledAgo: 2).boots.isEmpty)
+        #expect(decide(tookAgo: 30, polledAgo: 25).boots.isEmpty)
+        #expect(decide(tookAgo: 1, polledAgo: 15, busy: ["type0-aaaaa"]).boots.map(\.job.id) == [1])
+        #expect(decide(tookAgo: 12, polledAgo: 1).boots.map(\.job.id) == [1])
+        #expect(decide(tookAgo: 31, polledAgo: 25).boots.map(\.job.id) == [1])
+    }
+
+    @Test func aTakeHoldsOneJobBackAndPrefersTheOneTheRunnerWasBootedFor() {
+        let twoQueued = pick(
+            routes: [route(0, macOS: false, maxRunners: 3)],
+            jobs: [job(1, route: 0, age: 90), job(2, route: 0, age: 60), job(3, route: 0, age: 30)],
+            runners: [taker("type0-od1", route: 0, tookAgo: 2, bootedFor: 2)]
+        )
+
+        #expect(twoQueued.boots.map(\.job.id) == [1, 3])
+        #expect(reason(twoQueued, job: 2)?.hasPrefix("type0-od1 has just taken a job") == true)
+
+        let bootedForGone = pick(
+            routes: [route(0, macOS: false, maxRunners: 3)],
+            jobs: [job(2, route: 0, age: 60), job(3, route: 0, age: 30)],
+            runners: [taker("type0-od1", route: 0, tookAgo: 2, bootedFor: 1)]
+        )
+
+        #expect(bootedForGone.boots.map(\.job.id) == [3])
+    }
+
+    @Test func aTakeHoldsItsOwnJobFromTheRunnerServingItWhenThatRunnerCanServeAnotherAndStopsNothing() {
+        let decision = pick(
+            routes: [route(0)],
+            jobs: [job(1, route: 0, age: 90), job(2, route: 0, age: 60)],
+            runners: [
+                taker("type0-od1", route: 0, tookAgo: 1, bootedFor: 1),
+                runner("type0-od2", route: 0, .booting, started: 50),
+            ]
+        )
+
+        #expect(reason(decision, job: 1)?.hasPrefix("type0-od1 has just taken a job") == true)
+        #expect(reason(decision, job: 2) == "served by type0-od2 (booting)")
+        #expect(decision.boots.isEmpty)
+        #expect(decision.stops.isEmpty)
+
+        let serverCannotServeIt = pick(
+            routes: [route(0), route(1, type: 1)],
+            jobs: [job(1, route: 0, age: 90, serving: [0, 1]), job(3, route: 0, age: 30)],
+            runners: [
+                taker("type0-od1", route: 0, tookAgo: 1, bootedFor: 1),
+                runner("type1-od1", route: 1, .booting, started: 50),
+            ]
+        )
+
+        #expect(reason(serverCannotServeIt, job: 1) == "served by type1-od1 (booting)")
+        #expect(reason(serverCannotServeIt, job: 3)?.hasPrefix("type0-od1 has just taken a job") == true)
+        #expect(serverCannotServeIt.boots.isEmpty)
+        #expect(serverCannotServeIt.stops.isEmpty)
+    }
+
+    @Test func aRunnerThatEndedHoldsAJobForItsTakeAndNothingElse() {
+        func ended(tookAgo: Int) -> PickerRunner {
+            var runner = runner("type0-od1", route: 0, .gone, name: "type0-aaaaa")
+            runner.take = taker("type0-od1", route: 0, tookAgo: tookAgo, bootedFor: 1).take
+            return runner
+        }
+        let decision = pick(
+            routes: [route(0, maxRunners: 2)],
+            jobs: [polled(job(1, route: 0, age: 60), secondsAgo: 2), polled(job(2, route: 0, age: 30), secondsAgo: 2)],
+            runners: [ended(tookAgo: 9), runner("type0-od2", route: 0, .booting, started: 40)],
+            free: 1
+        )
+
+        #expect(reason(decision, job: 1) == "type0-od1 took a job and ended, likely this one; no boot until a poll shows which, at the latest \(clock(21))")
+        #expect(reason(decision, job: 2) == "served by type0-od2 (booting)")
+        #expect(decision.boots.isEmpty)
+        #expect(decision.stops.isEmpty)
+
+        func decide(tookAgo: Int, polledAgo: Int) -> PickerDecision {
+            pick(routes: [route(0, maxRunners: 1)], jobs: [polled(job(2, route: 0, age: 30), secondsAgo: polledAgo)], runners: [ended(tookAgo: tookAgo)], free: 1)
+        }
+        #expect(decide(tookAgo: 9, polledAgo: 2).boots.isEmpty)
+        #expect(decide(tookAgo: 12, polledAgo: 1).boots.map(\.job.id) == [2])
+        #expect(decide(tookAgo: 31, polledAgo: 25).boots.map(\.job.id) == [2])
+    }
+
+    @Test func aWarmRunnerBootingItsNextVMSaysItsTakeEnded() {
+        var warm = runner("type0-warm1", route: 0, .booting, warm: true, started: 3_598)
+        warm.take = taker("type0-warm1", route: 0, tookAgo: 5, warm: true).take
+        let jobs = [polled(job(1, route: 0, age: 60), secondsAgo: 2), polled(job(2, route: 0, age: 30), secondsAgo: 2)]
+        let decision = pick(routes: [route(0, warm: 1, maxRunners: 2)], jobs: jobs, runners: [warm])
+
+        #expect(reason(decision, job: 1) == "served by type0-warm1 (booting)")
+        #expect(reason(decision, job: 2)?.hasPrefix("type0-warm1 took a job and ended, likely this one") == true)
+        #expect(decision.boots.isEmpty)
+    }
+
+    @Test func aWarmRunnersTakeHoldsOnlyAJobItCouldHaveServed() {
+        let platform = RunnerScope.organization("platform")
+        let decision = pick(
+            routes: [route(0, warm: 1, maxRunners: 3), route(1, type: 1)],
+            jobs: [job(1, route: 1, age: 120), job(2, route: 0, age: 90, scope: platform), job(3, route: 0, age: 60), job(4, route: 0, age: 30)],
+            runners: [taker("type0-warm1", route: 0, tookAgo: 3, warm: true, name: "type0-wwwww")]
+        )
+
+        #expect(reason(decision, job: 3)?.hasPrefix("type0-warm1 has just taken a job") == true)
+        #expect(decision.boots.map(\.job.id) == [1, 2])
+        #expect(reason(decision, job: 4) == "no free macOS slot")
     }
 
     @Test func aWarmRunnerThatIsBootingOrListeningIsSupply() {

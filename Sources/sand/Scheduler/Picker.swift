@@ -94,6 +94,17 @@ struct PickerJob: Sendable, Equatable {
     let apiURL: String
     let match: RouteMatch
     let servingRoutes: Set<Int>
+    // When GitHub last confirmed the job, by reading it or by listing its queued run unchanged, which a poll that
+    // did neither leaves as it was; nil counts as before any take.
+    var polledAt: ContinuousClock.Instant? = nil
+}
+
+// A runner sand saw take a job, from Running job: or a busy answer, before GitHub's queue shows which job.
+struct JobTake: Sendable, Equatable {
+    let at: ContinuousClock.Instant
+    // One poll interval of the runner's client after `at`: the longest a take keeps a job from a boot.
+    let until: ContinuousClock.Instant
+    let bootedForJob: Int?
 }
 
 struct PickerRunner: Sendable, Equatable {
@@ -101,11 +112,13 @@ struct PickerRunner: Sendable, Equatable {
     let routeIndex: Int
     let runnerName: String?
     let scope: RunnerScope?
-    // A warm runner is supply only in booting, starting or listening; any other phase leaves it out.
+    // A warm runner is supply only in booting, starting or listening; any other phase leaves it out. A runner that
+    // ended while its take still holds is passed as gone, for that take only.
     let phase: RunnerPhase
     let warm: Bool
     let bootedFor: BootDelayKey?
     let startedAt: ContinuousClock.Instant
+    var take: JobTake? = nil
 }
 
 struct PickerInput: Sendable {
@@ -167,10 +180,14 @@ struct PickerDecision: Sendable, Equatable {
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
 enum Picker {
     static let idleWhileWaiting: Duration = .seconds(60)
+    // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in the live tests), so
+    // only a listing confirmed this long after a take is trusted to show it.
+    static let takeSettle: Duration = .seconds(10)
 
     static func pick(_ input: PickerInput) -> PickerDecision {
         var pass = PickerPass(input)
         pass.assignSupply()
+        pass.cancelTakes()
         pass.boot()
         pass.explainWaits()
         let stops = pass.stops()
@@ -239,22 +256,21 @@ private struct PickerPass {
         }
     }
 
-    // Rule 1: runners that are coming up or idle take the oldest jobs they can serve, on any route.
+    // Rule 1: runners that are coming up or idle take the oldest jobs they can serve, on any route. The job's own
+    // route comes first, then the runner further along, by phase and then by the earlier boot, so of the runners on a
+    // route a stop takes the ones least far along.
     mutating func assignSupply() {
         for job in jobs {
-            guard case let .matched(routeIndex, scope) = job.match else {
+            guard case let .matched(routeIndex, _) = job.match else {
                 if case let .unmatched(reason) = job.match {
                     waiting.append(.init(jobID: job.job.id, reason: DoctorJobs.describe(reason)))
                 }
                 continue
             }
-            let candidates = input.runners.filter { runner in
-                serving[runner.id] == nil && isSupply(runner) && job.servingRoutes.contains(runner.routeIndex)
-                    && runner.scope?.lowercased == scope.lowercased
-            }
+            let candidates = input.runners.filter { serving[$0.id] == nil && isSupply($0) && canServe($0, job) }
             let best = candidates.min { lhs, rhs in
-                let left = (lhs.routeIndex == routeIndex ? 0 : 1, -(lhs.phase.progress ?? 0), lhs.routeIndex)
-                let right = (rhs.routeIndex == routeIndex ? 0 : 1, -(rhs.phase.progress ?? 0), rhs.routeIndex)
+                let left = (lhs.routeIndex == routeIndex ? 0 : 1, -(lhs.phase.progress ?? 0), lhs.startedAt, lhs.routeIndex)
+                let right = (rhs.routeIndex == routeIndex ? 0 : 1, -(rhs.phase.progress ?? 0), rhs.startedAt, rhs.routeIndex)
                 return left != right ? left < right : lhs.id < rhs.id
             }
             if let best {
@@ -273,6 +289,45 @@ private struct PickerPass {
                 continue
             }
             unmet.append((job, route))
+        }
+    }
+
+    // A take cancels out one job its runner could have served, so until a poll shows which job it took, that job gets
+    // no runner and no other job looks unmet in its place. It holds the job the runner was booted for when that one
+    // is unmet, or takes it back from the runner serving it when that runner can serve an unmet job instead, and
+    // otherwise holds the oldest unmet job. A take holds nothing once a snapshot names its runner busy or after its
+    // `until`, never a job whose listing was confirmed `takeSettle` or more after it, and outlives a runner that ends.
+    // It never leaves a runner without a job, so it stops nothing.
+    mutating func cancelTakes() {
+        let takers = input.runners
+            .compactMap { runner in runner.take.map { (runner: runner, take: $0) } }
+            .filter { input.now <= $0.take.until && !isBusy($0.runner) }
+            .sorted { ($0.take.at, $0.runner.id) < ($1.take.at, $1.runner.id) }
+        for (runner, take) in takers {
+            let unsettled = { (job: PickerJob) in job.polledAt.map { $0 < take.at + Picker.takeSettle } ?? true }
+            let candidates = unmet.indices.filter { canServe(runner, unmet[$0].job) && unsettled(unmet[$0].job) }
+            guard let oldest = candidates.first else {
+                continue
+            }
+            // A warm runner whose take outlived its VM is passed again as its next VM boots.
+            let ended = runner.phase == .gone || runner.startedAt > take.at
+            let taken = ended ? "took a job and ended" : "has just taken a job"
+            let reason = "\(runner.id) \(taken), likely this one; no boot until a poll shows which, at the latest \(time(take.until))"
+            if let own = candidates.first(where: { unmet[$0].job.job.id == take.bootedForJob }) {
+                waiting.append(.init(jobID: unmet.remove(at: own).job.job.id, reason: reason))
+                continue
+            }
+            if let own = take.bootedForJob, let ownJob = jobs.first(where: { $0.job.id == own }), unsettled(ownJob),
+               let server = input.runners.first(where: { serving[$0.id] == own && isSupply($0) }),
+               let instead = candidates.first(where: { canServe(server, unmet[$0].job) }) {
+                let job = unmet.remove(at: instead).job
+                serving[server.id] = job.job.id
+                waiting.removeAll { $0.jobID == own }
+                waiting.append(.init(jobID: job.job.id, reason: "served by \(server.id) (\(server.phase.name))"))
+                waiting.append(.init(jobID: own, reason: reason))
+                continue
+            }
+            waiting.append(.init(jobID: unmet.remove(at: oldest).job.job.id, reason: reason))
         }
     }
 
@@ -357,8 +412,9 @@ private struct PickerPass {
             }
         }
 
-        let freeing = onDemand.filter { $0.phase == .removing || $0.phase == .destroying }
+        // A runner this pass stops frees its limit too, so a listening runner never goes for a waiter as well.
         let stopped = Set(stops.map(\.runnerID))
+        let freeing = onDemand.filter { $0.phase == .removing || $0.phase == .destroying || stopped.contains($0.id) }
         for (runner, since) in idle where !stopped.contains(runner.id) && since.duration(to: input.now) >= Picker.idleWhileWaiting {
             let waiter = waitingOnLimits.first { waiter in
                 waiter.route.index != runner.routeIndex
@@ -387,6 +443,13 @@ private struct PickerPass {
             }
         }
         return runner.phase.progress != nil
+    }
+
+    private func canServe(_ runner: PickerRunner, _ job: PickerJob) -> Bool {
+        guard case let .matched(_, scope) = job.match else {
+            return false
+        }
+        return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
     }
 
     private func isBusy(_ runner: PickerRunner) -> Bool {
@@ -557,7 +620,18 @@ private struct PickerPass {
             return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
         }.count
         let supply = input.runners.filter { $0.routeIndex == runner.routeIndex && isSupply($0) }.count
-        return "stop \(runner.id): no queued job left for it on \(title) (\(queued) queued, \(supply) booting or idle runners)"
+        let reason = "stop \(runner.id): no queued job left for it on \(title) (\(queued) queued, \(supply) booting or idle runners)"
+        let kept = jobs.compactMap { job -> String? in
+            guard canServe(runner, job), let server = input.runners.first(where: { serving[$0.id] == job.job.id && isSupply($0) }) else {
+                return nil
+            }
+            return "job \(job.job.id) goes to \(server.id) (\(progress(server)))"
+        }
+        return kept.isEmpty ? reason : "\(reason); \(kept.joined(separator: ", ")), not to this one (\(progress(runner)))"
+    }
+
+    private func progress(_ runner: PickerRunner) -> String {
+        "\(runner.phase.name), started \(DoctorJobs.describe(runner.startedAt.duration(to: input.now))) ago"
     }
 
     private func scopeText(_ job: PickerJob) -> String {

@@ -134,7 +134,7 @@ struct GitHubDemandPollTests {
         #expect(ifNoneMatch(fixture, runsPath("ios/app", "queued")) == [nil, #""q1""#])
         #expect(ifNoneMatch(fixture, runsPath("ios/app", "in_progress")) == [nil, #""p1""#])
         #expect(fixture.sent("GET \(jobsPath("ios/app", run: 7))").count == 1)
-        #expect(second.jobs == first.jobs)
+        #expect(second.jobs.map(\.job) == first.jobs.map(\.job))
         #expect(second.installations.first?.requests == RequestCount(sent: 2, ok: 0, notModified: 2, other: 0))
 
         fixture.manual.advance(by: .seconds(240))
@@ -159,6 +159,39 @@ struct GitHubDemandPollTests {
         fixture.manual.advance(by: .seconds(30))
         _ = await client.poll()
         #expect(fixture.sent("GET \(jobsPath("ios/app", run: 7))").count == 2)
+    }
+
+    @Test func aQueuedRunListedUnchangedConfirmsItsJobsAtThatListing() async throws {
+        let fixture = try organization(["ios/app"])
+        fixture.answerRuns("ios/app", "queued", [runJSON(7)], headers: ["ETag": #""q1""#])
+        fixture.answerRuns("ios/app", "queued", code: 304)
+        fixture.answerRuns("ios/app", "in_progress")
+        fixture.answerJobs("ios/app", run: 7, [jobJSON(456, run: 7)])
+        let client = try fixture.client()
+
+        _ = await client.poll()
+        fixture.manual.advance(by: .seconds(30))
+        let second = await client.poll()
+
+        #expect(fixture.sent("GET \(jobsPath("ios/app", run: 7))").count == 1)
+        #expect(second.jobs.map(\.observedAt) == [fixture.manual.at(.seconds(30))])
+    }
+
+    @Test func aChangedQueuedRunWhoseJobsWereNotReadAgainKeepsTheirEarlierObservation() async throws {
+        let fixture = try organization(["ios/app"])
+        fixture.answerRuns("ios/app", "queued", [runJSON(7)])
+        fixture.answerRuns("ios/app", "queued", [runJSON(7, updated: 99)])
+        fixture.answerRuns("ios/app", "in_progress")
+        fixture.answerJobs("ios/app", run: 7, [jobJSON(456, run: 7)])
+        fixture.answerJobs("ios/app", run: 7, [], code: 500)
+        let client = try fixture.client()
+
+        _ = await client.poll()
+        fixture.manual.advance(by: .seconds(30))
+        let second = await client.poll()
+
+        #expect(fixture.sent("GET \(jobsPath("ios/app", run: 7))").count == 2)
+        #expect(second.jobs.map(\.observedAt) == [fixture.manual.at(.zero)])
     }
 
     @Test func aFirstPageAnswered304WithoutALinkStillLeadsToPageTwoWithItsOwnETag() async throws {

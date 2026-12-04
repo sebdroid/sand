@@ -157,6 +157,354 @@ struct OnDemandSchedulerTests {
         try await f.waitFor("the boot after the hold") { f.demand.recheckCount == 2 }
     }
 
+    // MARK: Taken jobs
+
+    private static let linuxTypes = """
+        runnerTypes:
+          - name: linux
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+              guest: linux
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+            maxRunners: 2
+        """
+
+    // The first on-demand job on a real host: run.sh printed Running job: a second after Listening for Jobs, the
+    // pass that followed still had the poll from before the boot, and the recheck still answered queued.
+    @Test func aPassRightAfterTheRunnerTakesItsJobBootsNoSecondVM() async throws {
+        let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
+        f.demand.setJobs([f.job(2022015062, queuedFor: 29, labels: ["self-hosted", "linux"])])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: "linux-od1")
+        try await f.waitFor("the pass after listening") { f.lines.count("[info] sand.on-demand job 2022015062: served by linux-od1 (listening)") == 1 }
+        let decisions = f.decisionLines(job: 2022015062)
+
+        f.sessions.session(1).print("Running job: hello")
+        try await f.waitForPhase("linux-od1", "busy")
+        try await f.waitFor("the pass after the take") { f.decisionLines(job: 2022015062) > decisions }
+
+        #expect(await f.phase("linux-od2") == nil)
+        #expect(f.lines.count("VM linux-od2") == 0)
+        #expect(f.demand.recheckCount == 1)
+        #expect(f.lines.count("[info] sand.on-demand job 2022015062: linux-od1 has just taken a job, likely this one; no boot until a poll shows which") == 1)
+
+        f.manual.advance(by: .seconds(5))
+        await f.scheduler.step()
+        #expect(await f.phase("linux-od2") == nil)
+
+        f.demand.setJobs([])
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        try await f.advance(.seconds(25))
+        #expect(await f.phase("linux-od2") == nil)
+        #expect(f.demand.recheckCount == 1)
+    }
+
+    @Test func aPollThatDidNotReadTheJobAgainKeepsTheTakeUntilItsEnd() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        try await f.advance(.seconds(15))
+
+        f.sessions.session(1).print("Running job: deploy")
+        try await f.waitForPhase(Self.od1, "busy")
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
+        f.demand.setSucceeds(false)
+        try await f.advance(.seconds(15))
+        #expect(await f.phase(Self.od2) == nil)
+        #expect(f.demand.recheckCount == 1)
+
+        try await f.advance(.seconds(15))
+        #expect(f.demand.recheckCount == 1)
+        try await f.advance(.milliseconds(100))
+        try await f.waitFor("the boot once the take ended") { f.demand.recheckCount == 2 }
+    }
+
+    @Test func aSuccessfulPollThatDidNotReadTheJobAgainKeepsTheTakeUntilItsEnd() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.sessions.session(1).print("Running job: deploy")
+        try await f.waitForPhase(Self.od1, "busy")
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
+        f.demand.setUnread([7001])
+        try await f.advance(.seconds(10))
+        #expect(f.demand.pollCount == 2)
+        try await f.advance(.seconds(20))
+        #expect(f.demand.recheckCount == 1)
+
+        try await f.advance(.milliseconds(100))
+        try await f.waitFor("the boot once the take ended") { f.demand.recheckCount == 2 }
+    }
+
+    @Test func aRunnerThatTookAnotherJobLeavesItsOwnJobWaitingForThePollTenSecondsLater() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.sessions.session(1).print("Running job: deploy")
+        try await f.waitForPhase(Self.od1, "busy")
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
+        try await f.advance(.seconds(9))
+        #expect(f.demand.pollCount == 1)
+        #expect(f.demand.recheckCount == 1)
+
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        try await f.advance(.seconds(1))
+        try await f.waitFor("the boot for the job still queued") { f.demand.recheckCount == 2 }
+        #expect(f.demand.pollCount == 2)
+        #expect(f.manual.clock.instant() == f.manual.at(.seconds(10)))
+    }
+
+    @Test func aWarmRunnersTakeHoldsTheJobItWasServingUntilAPollShowsIt() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        try await f.waitFor("the warm runner serving") { f.lines.count("[info] sand.on-demand job 7001: served by warm-a (listening)") == 1 }
+
+        await f.scheduler.warmRunner("warm-a", didEnter: .busy)
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: warm-a has just taken a job") == 1 }
+        try await f.advance(.seconds(5))
+        #expect(await f.phase(Self.od1) == nil)
+
+        try await f.advance(.seconds(25))
+        try await f.waitFor("the boot once a settled poll still lists the job") { f.demand.recheckCount == 1 }
+    }
+
+    @Test func aRunnerThatTookAJobAndEndedHoldsItUntilThePollTenSecondsLater() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.manual.advance(by: .seconds(1))
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("the take outliving its runner") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) took a job and ended") == 1 }
+        try await f.settlePolls()
+        #expect(f.demand.pollCount == 2)
+        try await f.advance(.seconds(8))
+        #expect(f.demand.recheckCount == 1)
+
+        try await f.advance(.seconds(1))
+        try await f.waitFor("the boot once that poll still lists the job") { f.demand.recheckCount == 2 }
+        #expect(f.demand.pollCount == 3)
+    }
+
+    @Test func aTakeASnapshotShowedBusyHoldsNothingAfterItsRunnerFinishesAndEnds() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        try await f.advance(.seconds(29))
+        f.sessions.session(1).print("Running job: deploy")
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
+        f.demand.setJobs([])
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        try await f.advance(.seconds(1))
+        #expect(f.demand.pollCount == 2)
+
+        f.demand.setBusy([])
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(2))
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("the poll the end started") { f.demand.pollCount == 3 }
+        try await f.waitFor("the boot for the new job") { f.demand.recheckCount == 2 }
+        #expect(f.lines.count("took a job and ended") == 0)
+    }
+
+    @Test func aWarmRunnersTakeOutlivesItsVM() async throws {
+        let warm = WarmRunnerInfo(vm: "warm-a", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
+        let f = try await SchedulerFixture(warmReservations: ["warm-a"], warmRunners: [warm])
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.warmRunner("warm-a", didEnter: .started(runnerName: "macos-27-warm1"))
+        await f.scheduler.warmRunner("warm-a", didEnter: .listening)
+        await f.scheduler.warmRunner("warm-a", didEnter: .busy)
+        f.manual.advance(by: .seconds(2))
+        await f.scheduler.warmRunner("warm-a", didEnter: .finished(jobSeen: true, exitCode: 0))
+        try await f.waitFor("the take of the finished warm runner") { f.lines.count("[info] sand.on-demand job 7001: warm-a took a job and ended") == 1 }
+        try await f.settlePolls()
+        try await f.advance(.seconds(7))
+        #expect(await f.phase(Self.od1) == nil)
+
+        try await f.advance(.seconds(1))
+        try await f.waitFor("the boot once the poll ten seconds after the take still lists the job") { f.demand.recheckCount == 1 }
+    }
+
+    @Test func aTakesClientPollsTenSecondsAfterItWhileNoRouteHasRoom() async throws {
+        let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
+        f.demand.setJobs([f.job(7001, labels: ["self-hosted", "linux"]), f.job(7002, labels: ["self-hosted", "linux"])])
+        await f.scheduler.step()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
+        for session in 1...2 {
+            f.sessions.session(session).print("√ Listening for Jobs")
+            f.sessions.session(session).print("Running job: hello")
+        }
+        try await f.waitForPhase("linux-od1", "busy")
+        try await f.waitForPhase("linux-od2", "busy")
+        try await f.settlePolls()
+        let polls = f.demand.pollCount
+
+        try await f.advance(.seconds(9))
+        #expect(f.demand.pollCount == polls)
+        try await f.advance(.seconds(1))
+        try await f.waitFor("the poll ten seconds after the takes") { f.demand.pollCount == polls + 1 }
+        try await f.settlePolls()
+        try await f.advance(.seconds(30))
+        #expect(f.demand.pollCount == polls + 1)
+        #expect(f.demand.recheckCount == 2)
+    }
+
+    // Three Linux jobs on a real host under a cap of two. Both runners took their jobs while nothing polled, so when
+    // the first one ended the pass still read all three as queued and made four more boot decisions: two stopped only
+    // by the recheck, one for the third job, and one more when that job's runner took it.
+    @Test func threeLinuxJobsUnderACapOfTwoGetOneBootEachAndNoRecheckThatIsNotQueued() async throws {
+        let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
+        let labels = ["self-hosted", "linux"]
+        let jobs = [
+            f.job(2022067987, queuedFor: 6, labels: labels),
+            f.job(2022068042, queuedFor: 5, labels: labels),
+            f.job(2022068107, queuedFor: 4, labels: labels),
+        ]
+        f.demand.setJobs(jobs)
+        await f.scheduler.step()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
+        f.demand.setRecheck(.notQueued(status: "completed", conclusion: "success"), forJob: jobs[0].job.id)
+        f.demand.setRecheck(.notQueued(status: "in_progress", conclusion: nil), forJob: jobs[1].job.id)
+
+        try await f.advance(.seconds(16))
+        f.sessions.session(1).print("√ Listening for Jobs")
+        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.advance(.seconds(2))
+        f.sessions.session(1).print("Running job: hello")
+        try await f.waitFor("the first take") { await f.scheduler.runnerPhases.values.filter { $0 == .busy }.count == 1 }
+        try await f.advance(.seconds(1))
+        f.sessions.session(2).print("Running job: hello")
+        try await f.waitForPhase("linux-od1", "busy")
+        try await f.waitForPhase("linux-od2", "busy")
+        try await f.advance(.seconds(5))
+        f.demand.setJobs([jobs[2]])
+        f.demand.setBusy(Set(f.registrations.registeredNames))
+        try await f.advance(.seconds(4))
+        try await f.advance(.seconds(1))
+
+        try await f.advance(.seconds(20))
+        f.manual.advance(by: .milliseconds(600))
+        f.sessions.session(2).end(exitCode: 0)
+        try await f.waitFor("the boot for the third job") { f.demand.recheckCount == 3 }
+        f.manual.advance(by: .milliseconds(1_700))
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("run.sh for the third job") { f.sessions.count == 3 }
+        try await f.advance(.seconds(14))
+        f.sessions.session(3).print("√ Listening for Jobs")
+        f.sessions.session(3).print("Running job: hello")
+        try await f.waitFor("the take of the third job") {
+            f.lines.lines.contains { $0.contains("[info] sand.on-demand job \(jobs[2].job.id): linux-od") && $0.contains("has just taken a job") }
+        }
+        f.demand.setJobs([])
+        try await f.advance(.seconds(10))
+
+        #expect(f.lines.count("; VM linux-od") == 3)
+        #expect(f.demand.recheckCount == 3)
+        #expect(f.lines.count("no boot for job") == 0)
+    }
+
+    @Test func aRunnerStoppedIdleThatTakesANewJobHoldsItFromABoot() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.demand.setJobs([])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(240))
+
+        let open = Mutex(false)
+        f.demand.holdPolls {
+            while !open.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([f.job(7002)])
+        f.registrations.onDelete(.busy("Runner is currently running a job and cannot be deleted."))
+        f.manual.advance(by: .seconds(30))
+        await f.scheduler.tick()
+        try await f.waitForPhase(Self.od1, "busy")
+        open.withLock { $0 = true }
+        try await f.settlePolls()
+        try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7002: \(Self.od1) has just taken a job") == 1 }
+
+        #expect(await f.phase(Self.od2) == nil)
+        #expect(f.demand.recheckCount == 1)
+    }
+
+    // Two macOS jobs on a real host with both slots free. The first job's runner took it and finished it within nine
+    // seconds while the last poll still listed it as queued, and the second job got three boots in two minutes.
+    @Test func aJobItsRunnerTookAndFinishedBeforeAPollShowedItBootsNoThirdVM() async throws {
+        let f = try await SchedulerFixture()
+        let first = f.job(2022269652, queuedFor: 18)
+        let booted = Mutex(false)
+        f.host.onIP(wait: 180) { call in
+            while call > 1, !booted.withLock({ $0 }) {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return succeeded("10.0.0.2\n")
+        }
+        f.demand.setJobs([first])
+        await f.scheduler.step()
+        try await f.waitFor("run.sh on od1") { f.sessions.count == 1 }
+        try await f.advance(.seconds(30))
+        let second = f.job(2022275072, queuedFor: 0)
+        f.demand.setJobs([first, second])
+        try await f.advance(.seconds(30))
+        try await f.waitForPhase(Self.od2, "booting")
+        let secondBoots = "for job \(second.job.id) ("
+        let decisions: @Sendable () -> Int = { f.decisionLines(job: first.job.id) + f.decisionLines(job: second.job.id) }
+
+        try await f.advance(.seconds(16))
+        try await f.listen(session: 1, vm: Self.od1)
+        try await f.advance(.seconds(2))
+        let beforeTake = decisions()
+        f.sessions.session(1).print("Running job: probe")
+        try await f.waitFor("the pass after the take") { decisions() > beforeTake }
+        #expect(f.lines.count("[info] sand.on-demand job \(first.job.id): \(Self.od1) has just taken a job") == 1)
+        #expect(f.lines.count(secondBoots) == 1)
+        #expect(f.lines.count("[info] sand.on-demand job \(second.job.id): served by \(Self.od2) (booting)") == 1)
+
+        f.manual.advance(by: .milliseconds(8_500))
+        let polling = Mutex(false)
+        f.demand.holdPolls {
+            while !polling.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([second])
+        let beforeEnd = decisions()
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitFor("the pass after od1 ended") { decisions() > beforeEnd }
+        #expect(f.lines.count(secondBoots) == 1)
+        #expect(f.lines.count("[info] sand.on-demand job \(first.job.id): \(Self.od1) took a job and ended") == 1)
+        polling.withLock { $0 = true }
+        try await f.settlePolls()
+        try await f.advance(.milliseconds(1_500))
+        #expect(f.lines.count("stop macos-27-od") == 0)
+
+        booted.withLock { $0 = true }
+        try await f.listen(session: 2, vm: Self.od2)
+        f.sessions.session(2).print("Running job: hello")
+        try await f.waitFor("the take of the second job") { f.lines.count("[info] sand.on-demand job \(second.job.id): \(Self.od2) has just taken a job") == 1 }
+
+        #expect(f.lines.count(secondBoots) == 1)
+        #expect(f.lines.count("stop macos-27-od") == 0)
+        #expect(f.demand.recheckCount == 2)
+    }
+
     // MARK: Registration
 
     @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {
@@ -297,6 +645,8 @@ struct OnDemandSchedulerTests {
 
         f.demand.setJobs([])
         try await f.advance(.seconds(30))
+        try await f.waitFor("the poll that no longer lists the job") { f.demand.pollCount == 2 }
+        try await f.settlePolls()
         try await f.advance(.seconds(270))
         try await f.waitFor("the idle stop") { f.log.count("DELETE") == 1 }
 
