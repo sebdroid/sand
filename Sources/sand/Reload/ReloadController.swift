@@ -147,6 +147,7 @@ actor ReloadController {
     }
 
     let path: String
+    private let watch: Bool
     private let read: @Sendable (String) -> ConfigRead
     private let checker: ReloadChecking
     private let launchPath: String
@@ -163,9 +164,11 @@ actor ReloadController {
     private var contentRejected: Set<String> = []
     private var environmentRejection: EnvironmentRejection?
     private var lastWaitingLine: ContinuousClock.Instant?
+    private var unreadReads = 0
 
     init(
         running: ConfigSnapshot,
+        watch: Bool = false,
         read: @escaping @Sendable (String) -> ConfigRead = { ConfigFile.read(path: $0) },
         checker: ReloadChecking,
         launchPath: String,
@@ -176,6 +179,7 @@ actor ReloadController {
     ) {
         path = running.path
         self.running = running
+        self.watch = watch
         self.read = read
         self.checker = checker
         self.launchPath = launchPath
@@ -273,6 +277,9 @@ actor ReloadController {
     }
 
     private func tick() async -> Outcome? {
+        if watch {
+            await watchFile()
+        }
         switch state {
         case .serving:
             await retryEnvironment()
@@ -293,6 +300,36 @@ actor ReloadController {
     }
 
     // MARK: Triggers
+
+    // A file that is missing or unreadable for a moment is no change; after two reads in a row it is worth a word.
+    private func watchFile() async {
+        if case .restarting = state {
+            return
+        }
+        switch read(path) {
+        case .missing:
+            unreadReads += 1
+            if unreadReads == 2 {
+                logger.warning("config file \(path) is missing; keeping the running config")
+            }
+        case .unreadable(let reason):
+            unreadReads += 1
+            if unreadReads == 2 {
+                logger.warning("cannot read config file \(path): \(reason); keeping the running config")
+            }
+        case .present(let first):
+            unreadReads = 0
+            guard first.sha256 != lastSeen else {
+                return
+            }
+            try? await sleep(Self.settle)
+            guard case .present(let again) = read(path), again.sha256 == first.sha256 else {
+                return
+            }
+            lastSeen = again.sha256
+            await consider(again, trigger: .fileChanged)
+        }
+    }
 
     private func receivedHangup() async {
         switch state {

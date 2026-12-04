@@ -48,6 +48,8 @@ struct Run: AsyncParsableCommand {
     var dryRun: Bool = false
     @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
     var only: [String] = []
+    @Flag(name: .long, help: "Check the config file every few seconds and reload when its content changes. Running jobs finish first.")
+    var watchConfig: Bool = false
 
     mutating func run() async throws {
         // First, so a SIGHUP during start is kept for the reload instead of ending sand.
@@ -86,6 +88,7 @@ struct Run: AsyncParsableCommand {
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let controller = ReloadController(
             running: snapshot,
+            watch: watchConfig,
             checker: FullReloadCheck(
                 base: ReloadCheck(only: only, guestDetector: guestDetector, stateDirectory: stateDirectory, logger: reloadLogger),
                 child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner) }
