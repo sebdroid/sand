@@ -42,7 +42,9 @@ final class LogFileSink: @unchecked Sendable {
         } catch {
             throw LogFileError.openFailed(path: expandedPath, reason: fileErrorReason(error))
         }
-        let descriptor = open(expandedPath, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        // O_CLOEXEC keeps tart and ssh children from holding the log, and a restart that replaces the process image
+        // from inheriting a second descriptor for it.
+        let descriptor = open(expandedPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
             throw LogFileError.openFailed(path: expandedPath, reason: String(cString: strerror(errno)).lowercased())
         }

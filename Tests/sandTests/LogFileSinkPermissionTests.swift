@@ -26,4 +26,22 @@ struct LogFileSinkPermissionTests {
         _ = try LogFileSink(path: path)
         #expect(try mode(of: path) == 0o644)
     }
+
+    @Test func theLogFileIsClosedOnExec() throws {
+        let path = try makeDirectory().appendingPathComponent("sand.log").path
+        let sink = try LogFileSink(path: path)
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        var flags: [Int32] = []
+        for descriptor in 0..<getdtablesize() {
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(descriptor, F_GETPATH, &buffer) == 0,
+                  URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path == resolved else {
+                continue
+            }
+            flags.append(fcntl(descriptor, F_GETFD))
+        }
+        #expect(flags.count == 1)
+        #expect(flags.allSatisfy { $0 & FD_CLOEXEC != 0 })
+        withExtendedLifetime(sink) {}
+    }
 }
