@@ -9,7 +9,7 @@ Turns a Mac into a sand host. Run as root. Every phase can be re-run.
 
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
-  configure  config and GitHub App key from SSM Parameter Store, then validate and pull missing images
+  configure  config and GitHub App key from SSM Parameter Store or Secrets Manager, then validate and pull missing images
   start      load the launchd jobs
   verify     sand doctor, job state, wait for a VM that accepts ssh
   all        install, configure, start, verify (the default)
@@ -28,8 +28,10 @@ options:
                         and make the runner refuse to start unless they are in force
   --guest-if IF         interface of tart's NAT bridge (default bridge100)
   --guest-net CIDR      subnet of tart's NAT (default 192.168.64.0/24)
-  --region REGION       AWS region, needed with --ssm-prefix
-  --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key
+  --region REGION       AWS region, needed with --ssm-prefix or --secrets-prefix
+  --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key from Parameter Store
+  --secrets-prefix PREFIX
+                        read them from Secrets Manager instead; give only one of the two
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
   --min-free-gb N       fail install below this much free disk (default 50)
   --verify-timeout SEC  how long verify waits for a VM (default 900)
@@ -52,6 +54,7 @@ guest_if=bridge100
 guest_net=192.168.64.0/24
 region=
 ssm_prefix=
+secrets_prefix=
 runner_prefix=
 min_free_gb=50
 verify_timeout=900
@@ -80,7 +83,7 @@ while (( $# > 0 )); do
     -h|--help) usage; exit 0 ;;
     --softnet) softnet=1; shift ;;
     --block-imds) block_imds=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -95,6 +98,7 @@ while (( $# > 0 )); do
         --guest-net) guest_net=$2 ;;
         --region) region=$2 ;;
         --ssm-prefix) ssm_prefix=$2 ;;
+        --secrets-prefix) secrets_prefix=$2 ;;
         --runner-prefix) runner_prefix=$2 ;;
         --min-free-gb) min_free_gb=$2 ;;
         --verify-timeout) verify_timeout=$2 ;;
@@ -288,6 +292,15 @@ fetch_parameter() {
   [[ -s $out ]] || die "parameter $name is empty"
 }
 
+fetch_secret() {
+  local name=$1 out=$2
+  aws secretsmanager get-secret-value --region "$region" --secret-id "$name" --query SecretString --output text >"$out" || die "could not read secret $name"
+  case $(<"$out") in
+    None) die "secret $name has no string value; store it with --secret-string, not --secret-binary" ;;
+    '') die "secret $name is empty" ;;
+  esac
+}
+
 fill_runner_prefix() {
   local file=$1
   grep -q '@RUNNER_PREFIX@' "$file" || return 0
@@ -303,21 +316,27 @@ place_file() {
 phase_configure() {
   local config_dir=$run_home/.config/sand
   local config=$run_home/sand.yml
-  as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
+  local option= prefix= pattern= kind=
   if [[ -n $ssm_prefix ]]; then
-    [[ -n $region ]] || die "--region is required with --ssm-prefix"
+    option=--ssm-prefix prefix=$ssm_prefix pattern='^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$' kind=parameter
+  elif [[ -n $secrets_prefix ]]; then
+    option=--secrets-prefix prefix=$secrets_prefix pattern='^[A-Za-z0-9/_+=.@-]*[A-Za-z0-9_+=.@-]$' kind=secret
+  fi
+  as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
+  if [[ -n $prefix ]]; then
+    [[ -n $region ]] || die "--region is required with $option"
     require_match --region "$region" '^[a-z0-9-]+$'
-    require_match --ssm-prefix "$ssm_prefix" '^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
+    require_match "$option" "$prefix" "$pattern"
     command -v aws >/dev/null || die "the AWS CLI is not installed"
     [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
-    note "reading parameters under $ssm_prefix"
-    fetch_parameter "$ssm_prefix/github-app-private-key" "$work/github-app.pem"
-    fetch_parameter "$ssm_prefix/sand.yml" "$work/sand.yml"
+    note "reading ${kind}s under $prefix"
+    fetch_$kind "$prefix/github-app-private-key" "$work/github-app.pem"
+    fetch_$kind "$prefix/sand.yml" "$work/sand.yml"
     fill_runner_prefix "$work/sand.yml"
     place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
     place_file "$work/sand.yml" "$config" 600
   else
-    [[ -f $config ]] || die "$config does not exist and no --ssm-prefix was given"
+    [[ -f $config ]] || die "$config does not exist and neither --ssm-prefix nor --secrets-prefix was given"
   fi
   note "validating $config"
   as_user sand validate --config "$config"
@@ -400,6 +419,7 @@ case $phase in
   install|configure|start|verify|all) ;;
   *) usage >&2; die "unknown phase $phase" ;;
 esac
+[[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
 
 prepare
 case $phase in
