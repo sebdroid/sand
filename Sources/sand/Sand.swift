@@ -48,6 +48,9 @@ struct Run: AsyncParsableCommand {
         for warning in issues where warning.severity == .warning {
             logger.warning("\(warning.message)")
         }
+        if !config.runnerTypes.isEmpty || !config.github.isEmpty {
+            throw ValidationError("sand run does not support runnerTypes and github yet; sand validate shows what they resolve to.")
+        }
         let processRunner = SystemProcessRunner()
         if dryRun {
             for (index, runnerConfig) in config.runners.enumerated() {

@@ -1,0 +1,192 @@
+import Foundation
+
+extension Config {
+    static let defaultPollInterval = "30s"
+    static let defaultIdleTimeout = "5m"
+
+    struct Defaults: Decodable, Sendable {
+        let vm: PartialVM?
+        let preRun: String?
+        let postRun: String?
+        let healthCheck: HealthCheck?
+        let extraLabels: [String]?
+        let idleTimeout: String?
+    }
+
+    struct RunnerType: Decodable, Sendable {
+        let name: String
+        let vm: PartialVM?
+        let preRun: String?
+        let postRun: String?
+        let healthCheck: HealthCheck?
+        let extraLabels: [String]?
+        let maxRunners: Int?
+        let idleTimeout: String?
+
+        init(
+            name: String,
+            vm: PartialVM?,
+            preRun: String? = nil,
+            postRun: String? = nil,
+            healthCheck: HealthCheck? = nil,
+            extraLabels: [String]? = nil,
+            maxRunners: Int? = nil,
+            idleTimeout: String? = nil
+        ) {
+            self.name = name
+            self.vm = vm
+            self.preRun = preRun
+            self.postRun = postRun
+            self.healthCheck = healthCheck
+            self.extraLabels = extraLabels
+            self.maxRunners = maxRunners
+            self.idleTimeout = idleTimeout
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+                vm: try container.decodeIfPresent(PartialVM.self, forKey: .vm),
+                preRun: try container.decodeIfPresent(String.self, forKey: .preRun),
+                postRun: try container.decodeIfPresent(String.self, forKey: .postRun),
+                healthCheck: try container.decodeIfPresent(HealthCheck.self, forKey: .healthCheck),
+                extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
+                maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
+                idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+            )
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout
+        }
+    }
+
+    struct GitHubServer: Decodable, Sendable {
+        struct Override: Decodable, Sendable {
+            let runnerType: String
+            let organizations: [String]?
+            let repositories: [String]?
+            let runnerGroup: String?
+            let extraLabels: [String]?
+            let warm: Int?
+            let maxRunners: Int?
+            let idleTimeout: String?
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                runnerType = try container.decodeIfPresent(String.self, forKey: .runnerType) ?? ""
+                organizations = try container.decodeIfPresent([String].self, forKey: .organizations)
+                repositories = try container.decodeIfPresent([String].self, forKey: .repositories)
+                runnerGroup = try container.decodeIfPresent(String.self, forKey: .runnerGroup)
+                extraLabels = try container.decodeIfPresent([String].self, forKey: .extraLabels)
+                warm = try container.decodeIfPresent(Int.self, forKey: .warm)
+                maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
+                idleTimeout = try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+            }
+
+            private enum CodingKeys: String, CodingKey {
+                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout
+            }
+
+            // Setting either target list narrows the line to what it names; leaving both out covers the server's.
+            func targets(serverOrganizations: [String], serverRepositories: [String]) -> (organizations: [String], repositories: [String]) {
+                if organizations == nil, repositories == nil {
+                    return (serverOrganizations, serverRepositories)
+                }
+                return (organizations ?? [], repositories ?? [])
+            }
+        }
+
+        let name: String?
+        let serverUrl: String?
+        let appId: Int?
+        var privateKeyPath: String?
+        let organizations: [String]
+        let repositories: [String]
+        let runnerGroup: String?
+        let extraLabels: [String]?
+        let maxRunners: Int?
+        let pollInterval: String?
+        let registration: GitHubProvisionerConfig.Registration?
+        let offers: [String]?
+        let overrides: [Override]
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            serverUrl = try container.decodeIfPresent(String.self, forKey: .serverUrl)
+            appId = try container.decodeIfPresent(Int.self, forKey: .appId)
+            privateKeyPath = try container.decodeIfPresent(String.self, forKey: .privateKeyPath)
+            organizations = try container.decodeIfPresent([String].self, forKey: .organizations) ?? []
+            repositories = try container.decodeIfPresent([String].self, forKey: .repositories) ?? []
+            runnerGroup = try container.decodeIfPresent(String.self, forKey: .runnerGroup)
+            extraLabels = try container.decodeIfPresent([String].self, forKey: .extraLabels)
+            maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
+            pollInterval = try container.decodeIfPresent(String.self, forKey: .pollInterval)
+            registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
+            offers = try container.decodeIfPresent([String].self, forKey: .offers)
+            overrides = try container.decodeIfPresent([Override].self, forKey: .overrides) ?? []
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name, serverUrl, appId, privateKeyPath, organizations, repositories, runnerGroup
+            case extraLabels, maxRunners, pollInterval, registration, offers, overrides
+        }
+
+        var resolvedName: String? {
+            name ?? Config.githubHostName(serverUrl: serverUrl)
+        }
+
+        var resolvedRegistration: GitHubProvisionerConfig.Registration {
+            registration ?? .jit
+        }
+    }
+
+    struct ResolvedRunnerType: Sendable {
+        let name: String
+        let vm: VM?
+        let preRun: String?
+        let postRun: String?
+        let healthCheck: HealthCheck?
+        let extraLabels: [String]
+        let maxRunners: Int?
+        let idleTimeout: String
+    }
+
+    var resolvedRunnerTypes: [ResolvedRunnerType] {
+        runnerTypes.map { type in
+            ResolvedRunnerType(
+                name: type.name,
+                vm: (type.vm ?? PartialVM()).overlaid(on: defaults?.vm).resolved,
+                preRun: type.preRun ?? defaults?.preRun,
+                postRun: type.postRun ?? defaults?.postRun,
+                healthCheck: type.healthCheck ?? defaults?.healthCheck,
+                extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
+                maxRunners: type.maxRunners,
+                idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout
+            )
+        }
+    }
+
+    func githubLabel(_ index: Int) -> String {
+        github[index].resolvedName.map { "github \($0)" } ?? "github[\(index)]"
+    }
+
+    func pollInterval(for server: GitHubServer) -> String {
+        server.pollInterval ?? pollInterval ?? Self.defaultPollInterval
+    }
+
+    // offers and overrides refer to types by name ignoring case, as labels do.
+    func runnerTypeIndex(named name: String) -> Int? {
+        runnerTypes.firstIndex { $0.name.lowercased() == name.lowercased() }
+    }
+
+    func offeredTypeIndices(_ server: GitHubServer) -> [Int] {
+        guard let offers = server.offers else {
+            return Array(runnerTypes.indices)
+        }
+        let offered = Set(offers.compactMap(runnerTypeIndex(named:)))
+        return runnerTypes.indices.filter(offered.contains)
+    }
+}

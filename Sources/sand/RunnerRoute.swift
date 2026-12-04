@@ -1,0 +1,87 @@
+import Foundation
+
+// One type on one GitHub server for some of its targets, with its own labels, group and caps.
+struct RunnerRoute: Sendable, Equatable {
+    enum Source: Sendable, Equatable {
+        case runnerType(type: Int, server: Int, override: Int?)
+    }
+
+    let source: Source
+    let label: String
+    let name: String
+    let server: String
+    let organizations: [String]
+    let repositories: [String]
+    let runnerGroup: String?
+    let labels: [String]
+    let guest: GuestOS?
+    let warm: Int
+    let maxRunners: Int?
+    let typeMaxRunners: Int?
+    let serverMaxRunners: Int?
+    let idleTimeout: String
+
+    var targets: [String] {
+        organizations + repositories
+    }
+
+    var isOnDemand: Bool {
+        maxRunners.map { $0 > warm } ?? true
+    }
+
+    // Apple silicon hosts only run arm64 guests. A guest sand cannot tell counts as macOS.
+    static func platform(_ guest: GuestOS?) -> String {
+        guest == .linux ? "linux-arm64" : "osx-arm64"
+    }
+}
+
+extension Config {
+    func routes(guest: (VM) -> GuestOS? = { $0.guestOverride }) -> [RunnerRoute] {
+        let types = resolvedRunnerTypes
+        var routes: [RunnerRoute] = []
+        for (serverIndex, server) in github.enumerated() {
+            let serverName = server.resolvedName ?? "github[\(serverIndex)]"
+            let serverLabel = githubLabel(serverIndex)
+            for typeIndex in offeredTypeIndices(server) {
+                let type = types[typeIndex]
+                let typeGuest = type.vm.flatMap(guest)
+                func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
+                    let line = override.map { server.overrides[$0] }
+                    let warm = line?.warm ?? 0
+                    let extras = [type.name] + type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? [])
+                    return RunnerRoute(
+                        source: .runnerType(type: typeIndex, server: serverIndex, override: override),
+                        label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
+                        name: type.name,
+                        server: serverName,
+                        organizations: organizations,
+                        repositories: repositories,
+                        runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? server.runnerGroup,
+                        labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(typeGuest), extraLabels: extras),
+                        guest: typeGuest,
+                        warm: warm,
+                        maxRunners: line?.maxRunners ?? (warm > 0 ? warm : nil),
+                        typeMaxRunners: type.maxRunners,
+                        serverMaxRunners: server.maxRunners,
+                        idleTimeout: line?.idleTimeout ?? type.idleTimeout
+                    )
+                }
+                let lines = server.overrides.indices.filter { runnerTypeIndex(named: server.overrides[$0].runnerType) == typeIndex }
+                let covered = lines.map {
+                    server.overrides[$0].targets(serverOrganizations: server.organizations, serverRepositories: server.repositories)
+                }
+                let coveredOrganizations = Set(covered.flatMap(\.organizations).map { $0.lowercased() })
+                let coveredRepositories = Set(covered.flatMap(\.repositories).map { $0.lowercased() })
+                let organizations = server.organizations.filter { !coveredOrganizations.contains($0.lowercased()) }
+                let repositories = server.repositories.filter { !coveredRepositories.contains($0.lowercased()) }
+                if !organizations.isEmpty || !repositories.isEmpty {
+                    routes.append(route(organizations: organizations, repositories: repositories, override: nil))
+                }
+                for (line, targets) in zip(lines, covered) {
+                    routes.append(route(organizations: targets.organizations, repositories: targets.repositories, override: line))
+                }
+            }
+        }
+        return routes
+    }
+}

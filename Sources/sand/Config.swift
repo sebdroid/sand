@@ -457,20 +457,45 @@ struct Config: Decodable, Sendable {
     }
 
     let runners: [RunnerConfig]
+    let defaults: Defaults?
+    let runnerTypes: [RunnerType]
+    let github: [GitHubServer]
+    let pollInterval: String?
     let keyIssues: [ConfigValidationIssue]
 
-    init(runners: [RunnerConfig], keyIssues: [ConfigValidationIssue] = []) {
+    init(
+        runners: [RunnerConfig],
+        defaults: Defaults? = nil,
+        runnerTypes: [RunnerType] = [],
+        github: [GitHubServer] = [],
+        pollInterval: String? = nil,
+        keyIssues: [ConfigValidationIssue] = []
+    ) {
         self.runners = runners
+        self.defaults = defaults
+        self.runnerTypes = runnerTypes
+        self.github = github
+        self.pollInterval = pollInterval
         self.keyIssues = keyIssues
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(runners: try container.decode([RunnerConfig].self, forKey: .runners))
+        self.init(
+            runners: try container.decodeIfPresent([RunnerConfig].self, forKey: .runners) ?? [],
+            defaults: try container.decodeIfPresent(Defaults.self, forKey: .defaults),
+            runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
+            github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
+            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval)
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
         case runners
+        case defaults
+        case runnerTypes
+        case github
+        case pollInterval
     }
 
     static func load(path: String) throws -> Config {
@@ -500,28 +525,70 @@ struct Config: Decodable, Sendable {
                 healthCheck: runner.healthCheck
             )
         }
-        return Config(runners: expandedRunners, keyIssues: keyIssues)
+        let expandedDefaults = defaults.map { defaults in
+            Defaults(
+                vm: defaults.vm.map(expandPartialVM),
+                preRun: defaults.preRun,
+                postRun: defaults.postRun,
+                healthCheck: defaults.healthCheck,
+                extraLabels: defaults.extraLabels,
+                idleTimeout: defaults.idleTimeout
+            )
+        }
+        let expandedTypes = runnerTypes.map { type in
+            RunnerType(
+                name: type.name,
+                vm: type.vm.map(expandPartialVM),
+                preRun: type.preRun,
+                postRun: type.postRun,
+                healthCheck: type.healthCheck,
+                extraLabels: type.extraLabels,
+                maxRunners: type.maxRunners,
+                idleTimeout: type.idleTimeout
+            )
+        }
+        let expandedGitHub = github.map { server in
+            var expanded = server
+            expanded.privateKeyPath = server.privateKeyPath.map(Config.expandPath)
+            return expanded
+        }
+        return Config(
+            runners: expandedRunners,
+            defaults: expandedDefaults,
+            runnerTypes: expandedTypes,
+            github: expandedGitHub,
+            pollInterval: pollInterval,
+            keyIssues: keyIssues
+        )
+    }
+
+    private func expandPartialVM(_ vm: PartialVM) -> PartialVM {
+        PartialVM(
+            source: vm.source,
+            hardware: vm.hardware,
+            mounts: vm.mounts.map(expandMounts),
+            cache: vm.cache.map(expandCache),
+            run: vm.run,
+            diskSizeGb: vm.diskSizeGb,
+            ssh: vm.ssh,
+            guest: vm.guest
+        )
+    }
+
+    private func expandMounts(_ mounts: [DirectoryMount]) -> [DirectoryMount] {
+        mounts.map { DirectoryMount(hostPath: Config.expandPath($0.hostPath), name: $0.name, mode: $0.mode) }
+    }
+
+    private func expandCache(_ cache: Cache) -> Cache {
+        Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name)
     }
 
     private func expandVM(_ vm: VM) -> VM {
-        let mounts = vm.mounts.map { mount in
-            DirectoryMount(
-                hostPath: Config.expandPath(mount.hostPath),
-                name: mount.name,
-                mode: mount.mode
-            )
-        }
-        let cache = vm.cache.map { cache in
-            Cache(
-                hostPath: Config.expandPath(cache.hostPath),
-                name: cache.name
-            )
-        }
-        return VM(
+        VM(
             source: vm.source,
             hardware: vm.hardware,
-            mounts: mounts,
-            cache: cache,
+            mounts: expandMounts(vm.mounts),
+            cache: vm.cache.map(expandCache),
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
             ssh: vm.ssh,

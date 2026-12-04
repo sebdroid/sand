@@ -68,7 +68,7 @@ struct ConfigKeysTests {
             vm:
               source: { type: oci, image: ghcr.io/acme/macos:27 }
               mounts:
-                - { hots: /tmp, mode: ro }
+                - { host: /tmp, mode: ro, nmae: tmp }
             maxRunner: 2
         github:
           - name: work
@@ -82,7 +82,7 @@ struct ConfigKeysTests {
         #expect(try issues(yaml) == [
             .init(severity: .error, message: "defaults: unknown key 'vm.hardwre'; did you mean 'vm.hardware'?"),
             .init(severity: .error, message: "defaults: unknown key 'idleTimout'; did you mean 'idleTimeout'?"),
-            .init(severity: .error, message: "runnerType macos-27: unknown key 'vm.mounts[0].hots'; did you mean 'vm.mounts[0].host'?"),
+            .init(severity: .error, message: "runnerType macos-27: unknown key 'vm.mounts[0].nmae'; did you mean 'vm.mounts[0].name'?"),
             .init(severity: .error, message: "runnerType macos-27: unknown key 'maxRunner'; did you mean 'maxRunners'?"),
             .init(severity: .error, message: "github work: unknown key 'offer'; did you mean 'offers'?"),
             .init(severity: .error, message: "github work: overrides[0] (macos-27): unknown key 'warn'; did you mean 'warm'?"),

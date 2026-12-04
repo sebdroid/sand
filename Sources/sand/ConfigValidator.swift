@@ -15,7 +15,7 @@ final class ConfigValidator {
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues = config.keyIssues
-        if config.runners.isEmpty {
+        if config.runners.isEmpty, config.runnerTypes.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
         }
