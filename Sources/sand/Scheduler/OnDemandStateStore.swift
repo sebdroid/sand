@@ -6,7 +6,7 @@ struct OnDemandRecord: Codable, Sendable, Equatable {
     let type: String
     let guest: String
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
     let scope: RunnerScope
     var runnerName: String?
     var runnerId: Int?
@@ -14,6 +14,76 @@ struct OnDemandRecord: Codable, Sendable, Equatable {
     var registrationGone: Bool
     let createdAt: Date
     var phaseSince: Date
+
+    init(
+        vm: String,
+        route: String,
+        type: String,
+        guest: String,
+        apiURL: String,
+        app: GitHubApp,
+        scope: RunnerScope,
+        runnerName: String?,
+        runnerId: Int?,
+        phase: String,
+        registrationGone: Bool,
+        createdAt: Date,
+        phaseSince: Date
+    ) {
+        self.vm = vm
+        self.route = route
+        self.type = type
+        self.guest = guest
+        self.apiURL = apiURL
+        self.app = app
+        self.scope = scope
+        self.runnerName = runnerName
+        self.runnerId = runnerId
+        self.phase = phase
+        self.registrationGone = registrationGone
+        self.createdAt = createdAt
+        self.phaseSince = phaseSince
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vm, route, type, guest, apiURL, scope, runnerName, runnerId, phase, registrationGone, createdAt, phaseSince
+    }
+
+    // The App sits beside the other keys as appId or clientId, so a record of an App named by number is
+    // written exactly as before client IDs and an older sand still reads it.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        vm = try container.decode(String.self, forKey: .vm)
+        route = try container.decode(String.self, forKey: .route)
+        type = try container.decode(String.self, forKey: .type)
+        guest = try container.decode(String.self, forKey: .guest)
+        apiURL = try container.decode(String.self, forKey: .apiURL)
+        app = try GitHubApp(from: decoder)
+        scope = try container.decode(RunnerScope.self, forKey: .scope)
+        runnerName = try container.decodeIfPresent(String.self, forKey: .runnerName)
+        runnerId = try container.decodeIfPresent(Int.self, forKey: .runnerId)
+        phase = try container.decode(String.self, forKey: .phase)
+        registrationGone = try container.decode(Bool.self, forKey: .registrationGone)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        phaseSince = try container.decode(Date.self, forKey: .phaseSince)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(vm, forKey: .vm)
+        try container.encode(route, forKey: .route)
+        try container.encode(type, forKey: .type)
+        try container.encode(guest, forKey: .guest)
+        try container.encode(apiURL, forKey: .apiURL)
+        try app.encode(to: encoder)
+        try container.encode(scope, forKey: .scope)
+        try container.encodeIfPresent(runnerName, forKey: .runnerName)
+        try container.encodeIfPresent(runnerId, forKey: .runnerId)
+        try container.encode(phase, forKey: .phase)
+        try container.encode(registrationGone, forKey: .registrationGone)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(phaseSince, forKey: .phaseSince)
+    }
 }
 
 struct RecordedBootDelay: Codable, Sendable, Equatable {

@@ -139,7 +139,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.routes = routes
         routesByIndex = Dictionary(routes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
         typeNames = Dictionary(routes.map { ($0.type, $0.typeName) }, uniquingKeysWith: { first, _ in first })
-        self.apps = apps ?? Set(routes.map { AppIdentity(apiURL: $0.apiURL, appId: $0.appId) })
+        self.apps = apps ?? Set(routes.map { AppIdentity(apiURL: $0.apiURL, app: $0.app) })
         self.clients = clients.map { Client(source: $0, routes: Set($0.routes.map(\.index))) }
         let start = clock.instant()
         for info in warmRunners {
@@ -583,7 +583,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             type: route.typeName,
             guest: boot.usesMacOSSlot ? GuestOS.macos.rawValue : GuestOS.linux.rawValue,
             apiURL: route.apiURL,
-            appId: route.appId,
+            app: route.app,
             scope: boot.scope,
             runnerName: nil,
             runnerId: nil,
@@ -638,7 +638,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             // Repository runners always register in the default group.
             registration: OnDemandRegistration(
                 apiURL: route.apiURL,
-                appId: route.appId,
+                app: route.app,
                 scope: boot.scope,
                 runnerGroup: isOrganization ? route.runnerGroup : nil,
                 nameBase: route.nameBase,
@@ -1131,7 +1131,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         for record in recorded {
             let phase = RecordCleanup.startPhase(record, listed: listed)
             let runs = RecordCleanup.runs(record, listed: listed)
-            let client = clients.firstIndex { $0.source.host.apiURL == record.apiURL && $0.source.appId == record.appId }
+            let client = clients.firstIndex { $0.source.host.apiURL == record.apiURL && $0.source.app == record.app }
             let hostLogger = environment.logger("host.\(record.vm)")
             let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(record.vm)"))
             var slot: MacOSSlots.Holder?

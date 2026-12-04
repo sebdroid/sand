@@ -10,7 +10,7 @@ enum GitHubCounter: Sendable, Hashable {
 
 struct HoldKey: Sendable, Hashable {
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
     let installation: Int?
     let counter: GitHubCounter
 }
@@ -33,7 +33,7 @@ actor GitHubHolds {
         guard key.counter == .registration else {
             return own
         }
-        let pollingKey = HoldKey(apiURL: key.apiURL, appId: key.appId, installation: key.installation, counter: .polling)
+        let pollingKey = HoldKey(apiURL: key.apiURL, app: key.app, installation: key.installation, counter: .polling)
         guard let shared = activeHold(for: pollingKey), shared.reason == .rateLimited, !hasSeparateCounter(key, from: pollingKey) else {
             return own
         }

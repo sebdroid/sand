@@ -388,7 +388,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         guard let name = record.runnerName, !record.registrationGone else {
             return nil
         }
-        return RecordedRegistration(apiURL: record.apiURL, appId: record.appId, scope: record.scope, runnerName: name, runnerId: record.runnerId)
+        return RecordedRegistration(apiURL: record.apiURL, app: record.app, scope: record.scope, runnerName: name, runnerId: record.runnerId)
     }
 
     private func isDue(_ now: ContinuousClock.Instant) -> Bool {

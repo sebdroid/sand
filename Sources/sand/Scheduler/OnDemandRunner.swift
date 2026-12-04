@@ -20,7 +20,7 @@ protocol OnDemandRunnerEvents: Sendable {
 
 struct OnDemandRegistration: Sendable {
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
     let scope: RunnerScope
     let runnerGroup: String?
     let nameBase: String
@@ -112,7 +112,7 @@ struct OnDemandRunner: Sendable {
             }
             let answer = await registrations.register(
                 apiURL: registration.apiURL,
-                appId: registration.appId,
+                app: registration.app,
                 scope: registration.scope,
                 name: name,
                 labels: labels,

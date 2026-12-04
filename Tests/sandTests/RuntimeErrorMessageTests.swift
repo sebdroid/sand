@@ -76,7 +76,7 @@ struct RuntimeErrorMessageTests {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pem").path
         try "not a pem\n".write(toFile: path, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(atPath: path) }
-        let auth = try GitHubAuth(appId: 1, privateKeyPath: path)
+        let auth = try GitHubAuth(app: .appId(1), privateKeyPath: path)
         #expect(throws: GitHubAuthError.invalidPrivateKeyFile(path: path, reason: "no PEM BEGIN line found")) { try auth.token() }
     }
 }

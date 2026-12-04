@@ -109,14 +109,7 @@ extension ConfigValidator {
                     names[name.lowercased()] = "github[\(index)]"
                 }
             }
-            switch server.appId {
-            case nil:
-                error("appId is required.")
-            case let appId? where appId <= 0:
-                error("appId must be greater than 0.")
-            default:
-                break
-            }
+            Self.appIssues(appId: server.appId, clientId: server.clientId, prefix: "").forEach(error)
             let keyPath = server.privateKeyPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if keyPath.isEmpty {
                 error("privateKeyPath is required.")

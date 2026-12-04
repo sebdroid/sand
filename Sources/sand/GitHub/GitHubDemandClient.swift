@@ -67,7 +67,7 @@ enum JobRecheck: Sendable, Equatable {
 protocol JobDemandSource: Sendable {
     var server: String { get }
     var host: GitHubHost { get }
-    var appId: Int { get }
+    var app: GitHubApp { get }
     var pollInterval: Duration { get }
     var routes: [DemandRoute] { get }
     func poll() async -> DemandSnapshot
@@ -76,10 +76,10 @@ protocol JobDemandSource: Sendable {
 
 extension GitHubDemandClient: JobDemandSource {}
 
-// The github entries and runners entries with a GitHub provisioner that share an API URL and App ID.
+// The github entries and runners entries with a GitHub provisioner that share an API URL and App.
 struct DemandClientKey: Sendable, Equatable {
     let apiURL: String
-    let appId: Int?
+    let app: GitHubApp?
     var githubEntries: [Int] = []
     var runnerEntries: [Int] = []
 }
@@ -90,24 +90,24 @@ enum DemandCredential {
 }
 
 extension GitHubDemandClient {
-    // In config order, github entries first, so entries that share an API URL and App ID share one client.
+    // In config order, github entries first, so entries that share an API URL and App share one client.
     static func clientKeys(config: Config) throws -> [DemandClientKey] {
         var keys: [DemandClientKey] = []
-        func position(apiURL: String, appId: Int?) -> Int {
-            if let found = keys.firstIndex(where: { $0.apiURL == apiURL && $0.appId == appId }) {
+        func position(apiURL: String, app: GitHubApp?) -> Int {
+            if let found = keys.firstIndex(where: { $0.apiURL == apiURL && $0.app == app }) {
                 return found
             }
-            keys.append(DemandClientKey(apiURL: apiURL, appId: appId))
+            keys.append(DemandClientKey(apiURL: apiURL, app: app))
             return keys.count - 1
         }
         for (index, server) in config.github.enumerated() {
-            keys[position(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)].githubEntries.append(index)
+            keys[position(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, app: server.app)].githubEntries.append(index)
         }
         for (index, runner) in config.runners.enumerated() {
             guard runner.provisioner.type == .github, let github = runner.provisioner.github else {
                 continue
             }
-            keys[position(apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL, appId: github.appId)].runnerEntries.append(index)
+            keys[position(apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL, app: github.app)].runnerEntries.append(index)
         }
         return keys
     }
@@ -148,7 +148,7 @@ extension GitHubDemandClient {
     }
 }
 
-// One client per API URL and App ID, so an installation is polled once and a repository is watched once
+// One client per API URL and App, so an installation is polled once and a repository is watched once
 // however many github entries name it.
 actor GitHubDemandClient {
     static let refreshInterval: Duration = .seconds(600)
@@ -160,7 +160,7 @@ actor GitHubDemandClient {
 
     nonisolated let server: String
     nonisolated let host: GitHubHost
-    nonisolated let appId: Int
+    nonisolated let app: GitHubApp
     nonisolated let pollInterval: Duration
     nonisolated let routes: [DemandRoute]
     nonisolated let listedRepositories: Set<String>
@@ -208,7 +208,7 @@ actor GitHubDemandClient {
         let runners = runnerEntries.compactMap { index in config.runners[index].provisioner.github.map { (name: config.runners[index].name, github: $0) } }
         precondition(!servers.isEmpty || !runners.isEmpty, "a demand client needs a github entry or a runners entry with a github provisioner")
         host = try GitHubHost(serverUrl: servers.first.map(\.serverUrl) ?? runners[0].github.serverUrl)
-        appId = auth.appId
+        app = auth.app
         if servers.isEmpty {
             server = runners.map { "runner \($0.name)" }.joined(separator: ", ")
         } else {
@@ -280,7 +280,7 @@ actor GitHubDemandClient {
         if let hold = await holds.hold(for: pollingKey(id)) {
             return .held(hold)
         }
-        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id)
+        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, app: app, id: id)
         let token: String
         do {
             token = try await credentials.accessToken(for: installation) { [self] in
@@ -406,7 +406,7 @@ actor GitHubDemandClient {
 
     // A target whose installation is cached resolves without a request even when sendLookup is false.
     private func resolve(_ target: Target, sendLookup: Bool) async -> Result<Int, DemandFailure> {
-        let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, appId: appId, organization: target.owner, repository: target.repository)
+        let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, app: app, organization: target.owner, repository: target.repository)
         let server = server
         do {
             let id = try await credentials.installationID(for: scope) { [self] in
@@ -489,7 +489,7 @@ actor GitHubDemandClient {
         if let deadlines = memories[id]?.notBefore {
             memories[id]?.notBefore = deadlines.filter { $0.value > started }
         }
-        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id)
+        let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, app: app, id: id)
         let token: String
         do {
             token = try await credentials.accessToken(for: installation) { [self] in
@@ -560,7 +560,7 @@ actor GitHubDemandClient {
         let started = clock.instant()
         let repositoriesRead = await readPages(RepositoriesPage.self, id: id, path: "/installation/repositories?per_page=100", owner: .refresh, token: token, progress: &progress)
         if case .notFound(let message) = repositoriesRead.stop {
-            await credentials.dropInstallation(GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id))
+            await credentials.dropInstallation(GitHubCredentialCache.Installation(apiURL: host.apiURL, app: app, id: id))
             memories[id] = nil
             return .failed("the repository list of installation \(id) answered 404 \(message), so its targets are looked up again at the next poll")
         }
@@ -655,7 +655,7 @@ actor GitHubDemandClient {
                 movedDrops[target] = id
                 if !dropped {
                     dropped = true
-                    await credentials.dropInstallation(GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id))
+                    await credentials.dropInstallation(GitHubCredentialCache.Installation(apiURL: host.apiURL, app: app, id: id))
                 }
             }
         }
@@ -1176,11 +1176,11 @@ actor GitHubDemandClient {
     }
 
     private var appKey: HoldKey {
-        HoldKey(apiURL: host.apiURL, appId: appId, installation: nil, counter: .app)
+        HoldKey(apiURL: host.apiURL, app: app, installation: nil, counter: .app)
     }
 
     private func pollingKey(_ id: Int) -> HoldKey {
-        HoldKey(apiURL: host.apiURL, appId: appId, installation: id, counter: .polling)
+        HoldKey(apiURL: host.apiURL, app: app, installation: id, counter: .polling)
     }
 
     private func permissionHold(_ message: String) -> Hold {

@@ -5,6 +5,10 @@ import Testing
 private struct FixedAuth: GitHubAuthenticating {
     let appId: Int
 
+    var app: GitHubApp {
+        .appId(appId)
+    }
+
     func token(now: Date) throws -> String {
         "jwt-\(appId)"
     }
@@ -129,6 +133,18 @@ struct GitHubCredentialCacheTests {
             "POST https://ghes.example.com/api/v3/app/installations/1/access_tokens",
             "POST \(Self.api)/app/installations/2/access_tokens"
         ])
+    }
+
+    @Test func anAppNamedByClientIdIsNotTheAppWithThatNumber() async throws {
+        let cache = makeCache()
+        let byNumber = GitHubCredentialCache.Installation(apiURL: Self.api, app: .appId(1), id: 1)
+        let byClientId = GitHubCredentialCache.Installation(apiURL: Self.api, app: .clientId("1"), id: 1)
+        let expiresAt = clock.now.addingTimeInterval(3600)
+
+        let first = try await cache.accessToken(for: byNumber) { .init(value: "number", expiresAt: expiresAt) }
+        let second = try await cache.accessToken(for: byClientId) { .init(value: "client", expiresAt: expiresAt) }
+
+        #expect([first, second] == ["number", "client"])
     }
 
     @Test func aTokenIsMintedAgainShortlyBeforeItExpires() async throws {
