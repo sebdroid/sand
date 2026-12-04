@@ -41,6 +41,7 @@ brew install openai/tools/tart
 sand run --config config.yml
 sand destroy --config config.yml
 sand run --dry-run --config config.yml
+sand doctor --config config.yml
 ```
 
 ## Local test suite
@@ -202,6 +203,10 @@ runners:
 ```
 
 If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s delay.
+
+### Stopping after a number of runs
+
+Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run.
 
 ### VM run options
 

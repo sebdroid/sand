@@ -13,6 +13,8 @@ struct StderrOutputStream: TextOutputStream {
 struct Doctor: AsyncParsableCommand {
     @OptionGroup
     var logLevel: LogLevelOptions
+    @Option(name: .shortAndLong, help: "Config file to check (default: \(Config.defaultPath)).")
+    var config: String?
 
     func run() async throws {
         var stderr = StderrOutputStream()
@@ -48,9 +50,9 @@ struct Doctor: AsyncParsableCommand {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())
         }
-        let defaultPath = Config.expandPath(Config.defaultPath)
-        report("- config at \(defaultPath)")
-        issues.append(contentsOf: checkConfig(at: defaultPath))
+        let configPath = Config.expandPath(config ?? Config.defaultPath)
+        report("- config at \(configPath)")
+        issues.append(contentsOf: checkConfig(at: configPath, explicit: config != nil))
         return issues
     }
 
@@ -64,9 +66,14 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    private func checkConfig(at path: String) -> [ConfigValidationIssue] {
+    func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
         guard FileManager.default.fileExists(atPath: path) else {
-            return []
+            return [ConfigValidationIssue(
+                severity: explicit ? .error : .warning,
+                message: explicit
+                    ? "Config file not found at \(path)."
+                    : "No config file at \(path); pass --config to check one."
+            )]
         }
         return validateConfig(at: path)
     }
@@ -79,7 +86,7 @@ struct Doctor: AsyncParsableCommand {
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             return issues
         } catch {
-            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(error.localizedDescription)")]
+            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
         }
     }
 

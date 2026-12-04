@@ -47,27 +47,25 @@ struct SSHConnectRetriesTests {
         #expect(Config.SSH.standard.resolvedConnectMaxRetries == Config.SSH.defaultConnectMaxRetries)
     }
 
-    @Test func sshWaitGivesUpAfter120AttemptsWhenUnset() async throws {
+    @Test func sshWaitGivesUpAfter120AttemptsWhenUnset() async {
         let host = FakeVMHost(vmName: "slot")
         host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let runner = makeRunner(host: host, provisionerRun: "run-job")
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == .sshNotReady)
         #expect(host.callCount(sshCheck) == 120)
         #expect(host.callCount("run-job") == 0)
     }
 
-    @Test func sshWaitUsesAnExplicitLimit() async throws {
+    @Test func sshWaitUsesAnExplicitLimit() async {
         let host = FakeVMHost(vmName: "slot")
         host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
         let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh)
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == .sshNotReady)
         #expect(host.callCount(sshCheck) == 3)
         #expect(host.callCount("run-job") == 0)
     }

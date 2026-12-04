@@ -20,6 +20,7 @@ private final class Recorder: @unchecked Sendable {
 }
 
 private let healthCheckMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
+private let threeProbeErrors = RestartReason.healthCheckFailed("probe failed 3 times in a row")
 private let fastHealthCheck = Config.HealthCheck(command: "true", interval: 0.05, delay: 0)
 
 @Suite(.timeLimit(.minutes(1)))
@@ -75,20 +76,19 @@ struct ProbeTimeoutTests {
         #expect(!alive)
     }
 
-    @Test func probeErrorsFailTheHealthCheckAfterThreeInARow() async throws {
+    @Test func probeErrorsFailTheHealthCheckAfterThreeInARow() async {
         let host = FakeVMHost(vmName: "slot")
         let job = LongRunningCommand()
         host.onStart("run-job") { _ in job.handle() }
         host.onExec(healthCheckMarker) { _ in throw sshFailure(exitCode: 255) }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
     }
 
-    @Test func probesThatHangAreTimedOutAndCounted() async throws {
+    @Test func probesThatHangAreTimedOutAndCounted() async {
         let host = FakeVMHost(vmName: "slot")
         let job = LongRunningCommand()
         let recorder = Recorder()
@@ -109,8 +109,7 @@ struct ProbeTimeoutTests {
             healthCheckProbeTimeout: 0.1
         )
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
         #expect(recorder.cancellations == 3)
@@ -132,8 +131,7 @@ struct ProbeTimeoutTests {
             healthCheck: Config.HealthCheck(command: "true", interval: interval, delay: 0)
         )
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 0)
         let times = recorder.times
@@ -142,7 +140,7 @@ struct ProbeTimeoutTests {
         #expect(times[2].timeIntervalSince(times[1]) >= interval)
     }
 
-    @Test func aSuccessfulProbeResetsTheErrorCount() async throws {
+    @Test func aSuccessfulProbeResetsTheErrorCount() async {
         let host = FakeVMHost(vmName: "slot")
         let job = LongRunningCommand()
         host.onStart("run-job") { _ in job.handle() }
@@ -154,8 +152,7 @@ struct ProbeTimeoutTests {
         }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        try await runner.run()
-
+        #expect(await earlyEndReason(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 6)
     }

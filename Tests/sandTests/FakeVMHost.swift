@@ -1,4 +1,5 @@
 import Foundation
+import Testing
 @testable import sand
 
 /// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
@@ -134,6 +135,18 @@ final class LongRunningCommand: @unchecked Sendable {
 
 func sshFailure(exitCode: Int32) -> ProcessRunnerError {
     .failed(exitCode: exitCode, stdout: "", stderr: "", command: ["ssh"])
+}
+
+func earlyEndReason(_ runner: Runner) async -> RestartReason? {
+    do {
+        try await runner.run()
+        Issue.record("expected the run to end early")
+    } catch Runner.RunnerError.iterationFailed(let reason) {
+        return reason
+    } catch {
+        Issue.record("expected Runner.RunnerError.iterationFailed, got \(error)")
+    }
+    return nil
 }
 
 func succeeded(_ stdout: String = "") -> ProcessResult {
