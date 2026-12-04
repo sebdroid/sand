@@ -1,0 +1,575 @@
+import Foundation
+
+enum RunnerPhase: Sendable, Equatable {
+    case chosen, cloning, booting, registering, starting
+    case listening(since: ContinuousClock.Instant, fromMarker: Bool)
+    case busy, removing, kept, vmGone, destroying, gone
+
+    var name: String {
+        switch self {
+        case .chosen: "chosen"
+        case .cloning: "cloning"
+        case .booting: "booting"
+        case .registering: "registering"
+        case .starting: "starting"
+        case .listening: "listening"
+        case .busy: "busy"
+        case .removing: "removing"
+        case .kept: "kept"
+        case .vmGone: "vmGone"
+        case .destroying: "destroying"
+        case .gone: "gone"
+        }
+    }
+
+    // How far a runner that can still take a job has come, from chosen to listening.
+    var progress: Int? {
+        switch self {
+        case .chosen: 0
+        case .cloning: 1
+        case .booting: 2
+        case .registering: 3
+        case .starting: 4
+        case .listening: 5
+        case .busy, .removing, .kept, .vmGone, .destroying, .gone: nil
+        }
+    }
+
+    var idleSince: ContinuousClock.Instant? {
+        if case let .listening(since, _) = self {
+            return since
+        }
+        return nil
+    }
+}
+
+enum TypeKey: Sendable, Hashable {
+    case runnerType(Int)
+    case runner(Int)
+}
+
+struct ScopeKey: Sendable, Hashable {
+    let apiURL: String
+    let scope: RunnerScope
+}
+
+struct RegistrationKey: Sendable, Hashable {
+    let type: TypeKey
+    let scope: ScopeKey
+}
+
+struct BootDelayKey: Sendable, Hashable {
+    let routeIndex: Int
+    let labels: [String]
+
+    init(routeIndex: Int, labels: [String]) {
+        self.routeIndex = routeIndex
+        self.labels = Set(labels.map { $0.lowercased() }).sorted()
+    }
+}
+
+struct PickerRoute: Sendable, Equatable {
+    let index: Int
+    let title: String
+    let typeName: String
+    let serverName: String?
+    let image: String
+    let apiURL: String
+    let type: TypeKey
+    let server: Int?
+    let countsAsMacOS: Bool
+    let served: Bool
+    let onDemand: Bool
+    let imageReady: Bool
+    // Warm VMs of this route that this Mac runs. They count against every cap whether or not they are booted right now.
+    let warm: Int
+    let maxRunners: Int?
+    let typeMaxRunners: Int?
+    let serverMaxRunners: Int?
+    let idleTimeout: Duration
+}
+
+struct PickerJob: Sendable, Equatable {
+    let job: QueuedJob
+    let apiURL: String
+    let match: RouteMatch
+    let servingRoutes: Set<Int>
+}
+
+struct PickerRunner: Sendable, Equatable {
+    let id: String
+    let routeIndex: Int
+    let runnerName: String?
+    let scope: RunnerScope?
+    // A warm runner is supply only in booting, starting or listening; any other phase leaves it out.
+    let phase: RunnerPhase
+    let warm: Bool
+    let bootedFor: BootDelayKey?
+    let startedAt: ContinuousClock.Instant
+}
+
+struct PickerInput: Sendable {
+    let now: ContinuousClock.Instant
+    // The wall clock at `now`, for job ages and the times in waiting reasons.
+    let date: Date
+    let routes: [PickerRoute]
+    let jobs: [PickerJob]
+    let runners: [PickerRunner]
+    let macOSHolders: [MacOSSlots.Holder]
+    let freeMacOSSlots: Int
+    let bootDelays: [BootDelayKey: BootDelay]
+    let typeBackoffs: [TypeKey: Backoff]
+    let registrationBackoffs: [RegistrationKey: Backoff]
+    let blockedScopes: [ScopeKey: String]
+    let notBefore: [Int: (until: ContinuousClock.Instant, reason: String)]
+    let busyRunnerNames: Set<String>
+    let canRecord: Bool
+}
+
+enum StopKind: Sendable, Equatable {
+    case idleTimeout, idleWhileRouteWaits, notNeeded
+}
+
+struct PickerDecision: Sendable, Equatable {
+    struct Boot: Sendable, Equatable {
+        let routeIndex: Int
+        let job: QueuedJob
+        let scope: RunnerScope
+        let usesMacOSSlot: Bool
+        let reason: String
+    }
+
+    struct Stop: Sendable, Equatable {
+        let runnerID: String
+        let kind: StopKind
+        let reason: String
+    }
+
+    struct Waiting: Sendable, Equatable {
+        let jobID: Int
+        let reason: String
+    }
+
+    let boots: [Boot]
+    let stops: [Stop]
+    let waiting: [Waiting]
+}
+
+// Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
+enum Picker {
+    static let idleWhileWaiting: Duration = .seconds(60)
+
+    static func pick(_ input: PickerInput) -> PickerDecision {
+        var pass = PickerPass(input)
+        pass.assignSupply()
+        pass.boot()
+        pass.explainWaits()
+        let stops = pass.stops()
+        let order = Dictionary(pass.jobs.enumerated().map { ($1.job.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let waiting = pass.waiting.sorted { (order[$0.jobID] ?? 0) < (order[$1.jobID] ?? 0) }
+        return PickerDecision(boots: pass.boots, stops: stops, waiting: waiting)
+    }
+}
+
+private enum Limit: Hashable {
+    case slot
+    case route(Int)
+    case type(TypeKey)
+    case server(Int)
+}
+
+private enum Blocker {
+    case stateFile
+    case linuxWithoutCap
+    case slot
+    case routeCap(Int)
+    case typeCap(Int)
+    case serverCap(Int)
+    case image
+    case delay(BootDelay)
+    case typeBackoff(Backoff)
+    case registrationBackoff(Backoff)
+    case blocked(String)
+    case notBefore(String)
+}
+
+private struct PickerPass {
+    let input: PickerInput
+    let jobs: [PickerJob]
+    let routes: [Int: PickerRoute]
+    let blockedScopes: [ScopeKey: String]
+    let busyNames: Set<String>
+    var serving: [String: Int] = [:]
+    var unmet: [(job: PickerJob, route: PickerRoute)] = []
+    var waiting: [PickerDecision.Waiting] = []
+    var boots: [PickerDecision.Boot] = []
+    var routeCount: [Int: Int] = [:]
+    var typeCount: [TypeKey: Int] = [:]
+    var serverCount: [Int: Int] = [:]
+    var freeSlots: Int
+    var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
+
+    init(_ input: PickerInput) {
+        self.input = input
+        jobs = input.jobs.sorted { ($0.job.createdAt, $0.job.id) < ($1.job.createdAt, $1.job.id) }
+        routes = Dictionary(input.routes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
+        blockedScopes = Dictionary(
+            input.blockedScopes.map { (ScopeKey(apiURL: $0.key.apiURL, scope: $0.key.scope.lowercased), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        busyNames = Set(input.busyRunnerNames.map { $0.lowercased() })
+        freeSlots = max(0, input.freeMacOSSlots)
+        for route in input.routes where route.warm > 0 {
+            count(route, by: route.warm)
+        }
+        for runner in input.runners where !runner.warm && Self.holdsAVM(runner.phase) {
+            if let route = routes[runner.routeIndex] {
+                count(route, by: 1)
+            }
+        }
+    }
+
+    // Rule 1: runners that are coming up or idle take the oldest jobs they can serve, on any route.
+    mutating func assignSupply() {
+        for job in jobs {
+            guard case let .matched(routeIndex, scope) = job.match else {
+                if case let .unmatched(reason) = job.match {
+                    waiting.append(.init(jobID: job.job.id, reason: DoctorJobs.describe(reason)))
+                }
+                continue
+            }
+            let candidates = input.runners.filter { runner in
+                serving[runner.id] == nil && isSupply(runner) && job.servingRoutes.contains(runner.routeIndex)
+                    && runner.scope?.lowercased == scope.lowercased
+            }
+            let best = candidates.min { lhs, rhs in
+                let left = (lhs.routeIndex == routeIndex ? 0 : 1, -(lhs.phase.progress ?? 0), lhs.routeIndex)
+                let right = (rhs.routeIndex == routeIndex ? 0 : 1, -(rhs.phase.progress ?? 0), rhs.routeIndex)
+                return left != right ? left < right : lhs.id < rhs.id
+            }
+            if let best {
+                serving[best.id] = job.job.id
+                waiting.append(.init(jobID: job.job.id, reason: "served by \(best.id) (\(best.phase.name))"))
+                continue
+            }
+            // Rule 2: the job is unmet for its matched route.
+            guard let route = routes[routeIndex], route.served else {
+                let title = routes[routeIndex]?.title ?? "route \(routeIndex)"
+                waiting.append(.init(jobID: job.job.id, reason: "route \(title) is not served on this Mac (--only)"))
+                continue
+            }
+            guard route.onDemand else {
+                waiting.append(.init(jobID: job.job.id, reason: "route \(route.title) has no on-demand VMs; it waits for its warm runner"))
+                continue
+            }
+            unmet.append((job, route))
+        }
+    }
+
+    // Rule 4: macOS slots go one at a time to the oldest bootable job; Linux routes boot up to their caps.
+    mutating func boot() {
+        guard input.canRecord else {
+            return
+        }
+        while freeSlots > 0 {
+            let next = unmet.indices
+                .filter { unmet[$0].route.countsAsMacOS && blockers(unmet[$0].job, unmet[$0].route).isEmpty }
+                .min { lhs, rhs in
+                    (unmet[lhs].job.job.createdAt, unmet[lhs].route.index, unmet[lhs].job.job.id)
+                        < (unmet[rhs].job.job.createdAt, unmet[rhs].route.index, unmet[rhs].job.job.id)
+                }
+            guard let next else {
+                break
+            }
+            let (job, route) = unmet.remove(at: next)
+            let free = freeSlots
+            freeSlots -= 1
+            count(route, by: 1)
+            append(job, route, detail: "\(free) of \(MacOSSlots.capacity) macOS slots free")
+        }
+        var index = 0
+        while index < unmet.count {
+            let (job, route) = unmet[index]
+            guard !route.countsAsMacOS, blockers(job, route).isEmpty else {
+                index += 1
+                continue
+            }
+            unmet.remove(at: index)
+            count(route, by: 1)
+            append(job, route, detail: linuxDetail(route))
+        }
+    }
+
+    // Rule 5: every unmet job not booted gets the first reason that applies.
+    mutating func explainWaits() {
+        for (job, route) in unmet {
+            let found = blockers(job, route)
+            if let first = found.first {
+                waiting.append(.init(jobID: job.job.id, reason: describe(first, job: job, route: route)))
+            }
+            let limits = found.compactMap { limit($0, of: route) }
+            if !limits.isEmpty, limits.count == found.count {
+                waitingOnLimits.append((job, route, Set(limits)))
+            }
+        }
+    }
+
+    // Rule 3. A stop frees nothing until it finishes, so it never changes this pass's boots.
+    func stops() -> [PickerDecision.Stop] {
+        var stops: [PickerDecision.Stop] = []
+        let onDemand = input.runners.filter { !$0.warm }
+
+        let unneeded = onDemand
+            .filter { serving[$0.id] == nil && [.chosen, .cloning, .booting, .registering].contains($0.phase) }
+            .filter { $0.phase != .registering || !isBlocked($0) }
+            .sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
+        for runner in unneeded {
+            stops.append(.init(runnerID: runner.id, kind: .notNeeded, reason: notNeededReason(runner)))
+        }
+
+        let idle = onDemand
+            .compactMap { runner in runner.phase.idleSince.map { (runner: runner, since: $0) } }
+            .filter { !isBusy($0.runner) && !isBlocked($0.runner) }
+            .sorted { ($0.since, $0.runner.id) < ($1.since, $1.runner.id) }
+        for (runner, since) in idle {
+            guard let route = routes[runner.routeIndex] else {
+                continue
+            }
+            let idleFor = since.duration(to: input.now)
+            if idleFor >= route.idleTimeout {
+                let reason = "stop \(runner.id): idle \(DoctorJobs.describe(idleFor)) (idleTimeout \(DoctorJobs.describe(route.idleTimeout)))"
+                stops.append(.init(runnerID: runner.id, kind: .idleTimeout, reason: reason))
+            }
+        }
+
+        let freeing = onDemand.filter { $0.phase == .removing || $0.phase == .destroying }
+        let stopped = Set(stops.map(\.runnerID))
+        for (runner, since) in idle where !stopped.contains(runner.id) && since.duration(to: input.now) >= Picker.idleWhileWaiting {
+            let waiter = waitingOnLimits.first { waiter in
+                waiter.route.index != runner.routeIndex
+                    && waiter.limits.allSatisfy { frees(runner, $0) }
+                    && !freeing.contains { other in waiter.limits.allSatisfy { frees(other, $0) } }
+            }
+            if let waiter {
+                let reason = "stop \(runner.id): idle \(DoctorJobs.describe(since.duration(to: input.now))) while \(waiter.route.title) waits (oldest job \(waiter.job.job.id), \(age(of: waiter.job)))"
+                stops.append(.init(runnerID: runner.id, kind: .idleWhileRouteWaits, reason: reason))
+                break
+            }
+        }
+        return stops
+    }
+
+    private func isSupply(_ runner: PickerRunner) -> Bool {
+        guard !isBusy(runner) else {
+            return false
+        }
+        if runner.warm {
+            switch runner.phase {
+            case .booting, .starting, .listening:
+                return true
+            default:
+                return false
+            }
+        }
+        return runner.phase.progress != nil
+    }
+
+    private func isBusy(_ runner: PickerRunner) -> Bool {
+        runner.runnerName.map { busyNames.contains($0.lowercased()) } ?? false
+    }
+
+    private func isBlocked(_ runner: PickerRunner) -> Bool {
+        guard let route = routes[runner.routeIndex], let scope = runner.scope else {
+            return false
+        }
+        return blockedScopes[ScopeKey(apiURL: route.apiURL, scope: scope.lowercased)] != nil
+    }
+
+    private static func holdsAVM(_ phase: RunnerPhase) -> Bool {
+        phase != .gone && phase != .vmGone
+    }
+
+    private mutating func count(_ route: PickerRoute, by amount: Int) {
+        routeCount[route.index, default: 0] += amount
+        typeCount[route.type, default: 0] += amount
+        if let server = route.server {
+            serverCount[server, default: 0] += amount
+        }
+    }
+
+    private mutating func append(_ job: PickerJob, _ route: PickerRoute, detail: String) {
+        guard case let .matched(_, scope) = job.match else {
+            return
+        }
+        let reason = "boot \(route.title) for job \(job.job.id) (\(job.job.repository), queued \(age(of: job))): oldest unmet job; \(detail)"
+        boots.append(.init(routeIndex: route.index, job: job.job, scope: scope, usesMacOSSlot: route.countsAsMacOS, reason: reason))
+    }
+
+    private func linuxDetail(_ route: PickerRoute) -> String {
+        let caps: [(count: Int, cap: Int)] = [
+            route.maxRunners.map { (routeCount[route.index] ?? 0, $0) },
+            route.typeMaxRunners.map { (typeCount[route.type] ?? 0, $0) },
+            route.server.flatMap { server in route.serverMaxRunners.map { (serverCount[server] ?? 0, $0) } },
+        ].compactMap { $0 }
+        guard let tightest = caps.min(by: { $0.cap - $0.count < $1.cap - $1.count }) else {
+            return "Linux"
+        }
+        return "Linux, \(tightest.count) of \(tightest.cap)"
+    }
+
+    private func blockers(_ job: PickerJob, _ route: PickerRoute) -> [Blocker] {
+        guard case let .matched(_, scope) = job.match else {
+            return []
+        }
+        var found: [Blocker] = []
+        if !input.canRecord {
+            found.append(.stateFile)
+        }
+        if !route.countsAsMacOS, route.maxRunners == nil, route.typeMaxRunners == nil, route.serverMaxRunners == nil {
+            found.append(.linuxWithoutCap)
+        }
+        if route.countsAsMacOS, freeSlots <= 0 {
+            found.append(.slot)
+        }
+        if let cap = route.maxRunners, routeCount[route.index] ?? 0 >= cap {
+            found.append(.routeCap(cap))
+        }
+        if let cap = route.typeMaxRunners, typeCount[route.type] ?? 0 >= cap {
+            found.append(.typeCap(cap))
+        }
+        if let server = route.server, let cap = route.serverMaxRunners, serverCount[server] ?? 0 >= cap {
+            found.append(.serverCap(cap))
+        }
+        if !route.imageReady {
+            found.append(.image)
+        }
+        if let delay = input.bootDelays[BootDelayKey(routeIndex: route.index, labels: job.job.labels)], delay.until > input.now {
+            found.append(.delay(delay))
+        }
+        if let backoff = input.typeBackoffs[route.type], backoff.until > input.now {
+            found.append(.typeBackoff(backoff))
+        }
+        let scopeKey = ScopeKey(apiURL: job.apiURL, scope: scope.lowercased)
+        if let backoff = registrationBackoff(type: route.type, scope: scopeKey), backoff.until > input.now {
+            found.append(.registrationBackoff(backoff))
+        }
+        if let reason = blockedScopes[scopeKey] {
+            found.append(.blocked(reason))
+        }
+        if let mark = input.notBefore[job.job.id], mark.until > input.now {
+            found.append(.notBefore(mark.reason))
+        }
+        return found
+    }
+
+    private func registrationBackoff(type: TypeKey, scope: ScopeKey) -> Backoff? {
+        input.registrationBackoffs.first { $0.key.type == type && $0.key.scope.apiURL == scope.apiURL && $0.key.scope.scope.lowercased == scope.scope }?.value
+    }
+
+    private func limit(_ blocker: Blocker, of route: PickerRoute) -> Limit? {
+        switch blocker {
+        case .slot:
+            return .slot
+        case .routeCap:
+            return .route(route.index)
+        case .typeCap:
+            return .type(route.type)
+        case .serverCap:
+            return route.server.map(Limit.server)
+        default:
+            return nil
+        }
+    }
+
+    private func frees(_ runner: PickerRunner, _ limit: Limit) -> Bool {
+        guard let route = routes[runner.routeIndex] else {
+            return false
+        }
+        switch limit {
+        case .slot:
+            return route.countsAsMacOS
+        case .route(let index):
+            return route.index == index
+        case .type(let type):
+            return route.type == type
+        case .server(let server):
+            return route.server == server
+        }
+    }
+
+    private func describe(_ blocker: Blocker, job: PickerJob, route: PickerRoute) -> String {
+        switch blocker {
+        case .stateFile:
+            return "the state file cannot be written"
+        case .linuxWithoutCap:
+            return "route \(route.title) runs Linux and has no cap"
+        case .slot:
+            let holders = input.macOSHolders.map { holder in
+                if case let .foreign(name) = holder {
+                    return "\(name), which sand did not start"
+                }
+                return holder.name
+            }
+            return holders.isEmpty ? "no free macOS slot" : "no free macOS slot (held by \(holders.joined(separator: ", ")))"
+        case .routeCap(let cap):
+            return "\(route.title) cap \(cap) reached"
+        case .typeCap(let cap):
+            return "type \(route.typeName) cap \(cap) reached"
+        case .serverCap(let cap):
+            return "server \(route.serverName ?? route.title) cap \(cap) reached"
+        case .image:
+            return "image \(route.image) is not pulled yet"
+        case .delay(let delay):
+            let labels = BootDelayKey(routeIndex: route.index, labels: job.job.labels).labels
+            return "boot delay for [\(labels.joined(separator: ", "))] until \(time(delay.until)) (\(delay.wasted) wasted boots)"
+        case .typeBackoff(let backoff):
+            return "type \(route.typeName) backs off until \(time(backoff.until)) after \(backoff.failures) failures: \(backoff.lastError)"
+        case .registrationBackoff(let backoff):
+            return "registration at \(scopeText(job)) backs off until \(time(backoff.until)): \(backoff.lastError)"
+        case .blocked(let reason):
+            return "\(scopeText(job)) blocked: \(reason)"
+        case .notBefore(let answer):
+            return "recheck answered \(answer); waits for the next poll"
+        }
+    }
+
+    private func notNeededReason(_ runner: PickerRunner) -> String {
+        let title = routes[runner.routeIndex]?.title ?? "route \(runner.routeIndex)"
+        let queued = jobs.filter { job in
+            guard case let .matched(_, scope) = job.match else {
+                return false
+            }
+            return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
+        }.count
+        let supply = input.runners.filter { $0.routeIndex == runner.routeIndex && isSupply($0) }.count
+        return "stop \(runner.id): no queued job left for it on \(title) (\(queued) queued, \(supply) booting or idle runners)"
+    }
+
+    private func scopeText(_ job: PickerJob) -> String {
+        guard case let .matched(_, scope) = job.match else {
+            return "an unknown scope"
+        }
+        return DoctorJobs.describe(scope)
+    }
+
+    private func age(of job: PickerJob) -> String {
+        DoctorJobs.describe(.seconds(max(0, Int(input.date.timeIntervalSince(job.job.createdAt)))))
+    }
+
+    private func time(_ instant: ContinuousClock.Instant) -> String {
+        let remaining = input.now.duration(to: instant)
+        let seconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+        return DoctorJobs.clockTime(input.date.addingTimeInterval(seconds))
+    }
+}
+
+extension RunnerScope {
+    var lowercased: RunnerScope {
+        switch self {
+        case .organization(let organization):
+            return .organization(organization.lowercased())
+        case .repository(let repository):
+            return .repository(repository.lowercased())
+        }
+    }
+}

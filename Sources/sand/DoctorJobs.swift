@@ -268,7 +268,7 @@ enum DoctorJobs {
         }
     }
 
-    private static func describe(_ scope: RunnerScope) -> String {
+    static func describe(_ scope: RunnerScope) -> String {
         switch scope {
         case .organization(let organization):
             return "organization \(organization)"
@@ -277,7 +277,7 @@ enum DoctorJobs {
         }
     }
 
-    private static func describe(_ reason: UnmatchedReason) -> String {
+    static func describe(_ reason: UnmatchedReason) -> String {
         switch reason {
         case .noLabels:
             return "the job has no labels"
@@ -335,7 +335,7 @@ enum DoctorJobs {
         return minutes == 0 ? "\(seconds / 3_600)h" : "\(seconds / 3_600)h \(minutes)m"
     }
 
-    private static func clockTime(_ date: Date) -> String {
+    static func clockTime(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "GMT")
