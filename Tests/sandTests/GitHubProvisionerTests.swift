@@ -20,7 +20,7 @@ struct GitHubProvisionerTests {
     }
 
     @Test func scriptExtractsCopiedTarballAndRegisters() {
-        let script = GitHubProvisioner().script(config: config(repository: "repo"), runnerName: "runner-1-0a1b2", runnerToken: "token")
+        let script = GitHubProvisioner().script(config: config(repository: "repo"), host: .dotCom, runnerName: "runner-1-0a1b2", runnerToken: "token")
         #expect(script == [
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
@@ -32,23 +32,23 @@ struct GitHubProvisionerTests {
     }
 
     @Test func scriptNeverDownloadsInGuest() {
-        let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         #expect(!joined.contains("curl"))
         #expect(joined.contains("--url https://github.com/org --name"))
     }
 
     @Test func scriptWithExtraLabels() {
-        let joined = GitHubProvisioner().script(config: config(extraLabels: ["fast", "arm64"]), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(extraLabels: ["fast", "arm64"]), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         #expect(joined.contains("--labels sand,fast,arm64"))
     }
 
     @Test func scriptRegistersIntoQuotedRunnerGroup() {
-        let joined = GitHubProvisioner().script(config: config(runnerGroup: "Mac Fleet's"), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(runnerGroup: "Mac Fleet's"), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         #expect(joined.contains("--labels sand --runnergroup 'Mac Fleet'\\''s'"))
     }
 
     @Test func scriptOmitsRunnerGroupByDefault() {
-        let joined = GitHubProvisioner().script(config: config(), runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
+        let joined = GitHubProvisioner().script(config: config(), host: .dotCom, runnerName: "runner-1", runnerToken: "token").joined(separator: "\n")
         #expect(!joined.contains("--runnergroup"))
     }
 

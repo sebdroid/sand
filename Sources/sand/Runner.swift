@@ -263,7 +263,7 @@ struct Runner: Sendable {
                 logger.info("run github provisioner")
                 let token = try await github.runnerRegistrationToken()
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
-                logger.info("register runner as \(runnerName)")
+                logger.info("register runner as \(runnerName) on \(github.host.webURL)")
                 await shutdownCoordinator.setDeregistration { [github, logger] in
                     do {
                         if try await github.deleteRunner(named: runnerName) {
@@ -276,6 +276,7 @@ struct Runner: Sendable {
                 try await installRunnerTarball(ssh: ssh)
                 let commands = provisioner.script(
                     config: githubConfig,
+                    host: github.host,
                     runnerName: runnerName,
                     runnerToken: token
                 )

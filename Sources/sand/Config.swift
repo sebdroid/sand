@@ -411,15 +411,8 @@ extension Config.Provisioner {
             guard let github else {
                 return self
             }
-            let expanded = GitHubProvisionerConfig(
-                appId: github.appId,
-                organization: github.organization,
-                repository: github.repository,
-                privateKeyPath: Config.expandPath(github.privateKeyPath),
-                runnerName: github.runnerName,
-                extraLabels: github.extraLabels,
-                runnerGroup: github.runnerGroup
-            )
+            var expanded = github
+            expanded.privateKeyPath = Config.expandPath(github.privateKeyPath)
             return Config.Provisioner(type: type, script: nil, github: expanded)
         }
     }

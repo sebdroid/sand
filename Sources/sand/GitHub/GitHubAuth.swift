@@ -1,20 +1,15 @@
 import Foundation
-import SwiftJWT
+import Security
 
-struct GitHubClaims: Claims, Sendable {
+enum GitHubAuthError: Error, Equatable {
+    case invalidPrivateKey(String)
+    case signingFailed(String)
+}
+
+private struct GitHubClaims: Encodable {
     let iss: String
-    let iat: Date
-    let exp: Date
-
-    func encode() throws -> String {
-        let jsonEncoder = JSONEncoder()
-        jsonEncoder.dateEncodingStrategy = .custom { date, encoder in
-            var container = encoder.singleValueContainer()
-            try container.encode(Int(date.timeIntervalSince1970))
-        }
-        let data = try jsonEncoder.encode(self)
-        return JWTEncoder.base64urlEncodedString(data: data)
-    }
+    let iat: Int
+    let exp: Int
 }
 
 protocol GitHubAuthenticating: Sendable {
@@ -31,11 +26,35 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
     }
 
     func token(now: Date = Date()) throws -> String {
-        let issuedAt = now.addingTimeInterval(-10)
-        let expiresAt = now.addingTimeInterval(60)
-        let claims = GitHubClaims(iss: String(appId), iat: issuedAt, exp: expiresAt)
-        var jwt = JWT(claims: claims)
-        let signer = JWTSigner.rs256(privateKey: privateKey)
-        return try jwt.sign(using: signer)
+        let claims = GitHubClaims(
+            iss: String(appId),
+            iat: Int(now.addingTimeInterval(-10).timeIntervalSince1970),
+            exp: Int(now.addingTimeInterval(60).timeIntervalSince1970)
+        )
+        let header = Self.base64URL(Data(#"{"alg":"RS256","typ":"JWT"}"#.utf8))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let payload = Self.base64URL(try encoder.encode(claims))
+        let signingInput = "\(header).\(payload)"
+
+        let key = try RSAPrivateKeyPEM.secKey(from: privateKey)
+        var error: Unmanaged<CFError>?
+        guard let signature = SecKeyCreateSignature(
+            key,
+            .rsaSignatureMessagePKCS1v15SHA256,
+            Data(signingInput.utf8) as CFData,
+            &error
+        ) else {
+            let reason = error.map { String(describing: $0.takeRetainedValue()) } ?? "unknown error"
+            throw GitHubAuthError.signingFailed(reason)
+        }
+        return "\(signingInput).\(Self.base64URL(signature as Data))"
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 }

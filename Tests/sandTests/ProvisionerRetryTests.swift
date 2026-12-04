@@ -88,7 +88,7 @@ struct ProvisionerRetryTests {
             host: host,
             provisionerRun: "",
             provisioner: .init(type: .github, script: nil, github: github),
-            github: GitHubService(auth: MockAuth(), session: FakeGitHubAPI(), organization: "org", repository: nil)
+            github: GitHubService(auth: MockAuth(), session: FakeGitHubAPI(), organization: "org", repository: nil, host: .dotCom)
         )
 
         let error = await #expect(throws: Runner.RunnerError.self) {

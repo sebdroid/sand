@@ -85,6 +85,9 @@ struct Run: AsyncParsableCommand {
             cleanupTargets.append(shutdownCoordinator)
             runnerControls.append(runnerControl)
             let github = try githubService(for: runnerConfig.provisioner)
+            if let github {
+                logger.info("\(logLabel): GitHub host \(github.host)")
+            }
             let runner = Runner(
                 tart: tart,
                 github: github,
@@ -156,7 +159,8 @@ struct Run: AsyncParsableCommand {
             auth: auth,
             session: URLSession.shared,
             organization: githubConfig.organization,
-            repository: githubConfig.repository
+            repository: githubConfig.repository,
+            host: try GitHubHost(serverUrl: githubConfig.serverUrl)
         )
     }
 }

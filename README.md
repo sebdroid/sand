@@ -105,6 +105,43 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
 
+#### GitHub Enterprise
+
+Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com instead of github.com:
+
+```
+    provisioner:
+      type: github
+      config:
+        serverUrl: https://github.example.com   # the instance's web URL, without a path
+        appId: 12
+        organization: platform
+        privateKeyPath: ~/ghes-app.private-key.pem
+        runnerName: mac-ghes
+```
+
+The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
+
+Runners that use the same app can share its settings with a YAML anchor:
+
+```
+x-ghes: &ghes
+  serverUrl: https://github.example.com
+  appId: 12
+  organization: platform
+  privateKeyPath: ~/ghes-app.private-key.pem
+
+runners:
+  - name: mac-1
+    provisioner:
+      type: github
+      config: {<<: *ghes, runnerName: mac-1}
+  - name: mac-2
+    provisioner:
+      type: github
+      config: {<<: *ghes, runnerName: mac-2}
+```
+
 ### GitHub Actions runner provisioner
 ```
 runners:
