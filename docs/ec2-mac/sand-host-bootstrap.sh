@@ -5,12 +5,12 @@ usage() {
   cat <<'EOF'
 usage: sudo sand-host-bootstrap.sh --phase PHASE --sand-tag TAG --sand-sha256 SHA [options]
 
-Turns a Mac into a sand host. Run as root. Every phase can be re-run.
+Turns a Mac into a sand host. Run as root. Every phase can be re-run, and a re-run changes only what differs.
 
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager, then validate and pull missing images
-  start      load the launchd jobs
+  start      load the launchd jobs, and reload one whose files changed since it was loaded
   verify     sand doctor, job state, wait for a VM that accepts ssh
   all        install, configure, start, verify (the default)
 
@@ -33,7 +33,9 @@ options:
   --secrets-prefix PREFIX
                         read them from Secrets Manager instead; give only one of the two
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
-  --min-free-gb N       fail install below this much free disk (default 50)
+  --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
+                        or key changed; this stops its VMs and any job in them
+  --min-free-gb N       fail the first install below this much free disk (default 50)
   --verify-timeout SEC  how long verify waits for a VM (default 900)
 EOF
 }
@@ -56,6 +58,7 @@ region=
 ssm_prefix=
 secrets_prefix=
 runner_prefix=
+restart=0
 min_free_gb=50
 verify_timeout=900
 
@@ -69,6 +72,7 @@ readonly pf_anchor=com.apple/050.sand-guest-imds
 readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
 readonly pf_marker=/private/var/db/sand/guest-imds-blocked
 readonly pf_marker_max_age=180
+readonly unload_timeout=120
 
 # user-data.sh leaves Homebrew out of PATH, and on Amazon's macOS AMIs the AWS CLI can be only there.
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -77,6 +81,7 @@ work=
 aws_cli=
 store_prefix=
 store_kind=
+store_read=0
 trap '[[ -z $work ]] || rm -rf "$work"' EXIT
 
 note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
@@ -87,6 +92,7 @@ while (( $# > 0 )); do
     -h|--help) usage; exit 0 ;;
     --softnet) softnet=1; shift ;;
     --block-imds) block_imds=1; shift ;;
+    --restart) restart=1; shift ;;
     --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
@@ -133,12 +139,26 @@ render() {
   print -r -- "$content"
 }
 
+# -C leaves a target that already has this content untouched. Recent install(1) always replaces a target through a
+# temporary file and -S makes older ones do the same, so a running process never finds it missing or half written.
 install_root_file() {
-  install -m "$1" -o root -g wheel "$2" "$3"
+  install -C -S -m "$1" -o root -g wheel "$2" "$3"
 }
 
 as_user() {
   sudo -u "$run_user" -H env "PATH=$PATH" "$@"
+}
+
+file_sha() {
+  if [[ -f $1 ]]; then
+    shasum -a 256 <"$1" | cut -c1-64
+  else
+    print -r -- none
+  fi
+}
+
+user_file_sha() {
+  sudo -u "$1" -H env "PATH=$PATH" zsh -c 'if [[ -f $1 ]]; then shasum -a 256 <"$1" | cut -c1-64; else print -r -- none; fi' _ "$2"
 }
 
 require_root_only_dir() {
@@ -158,6 +178,111 @@ job_loaded() {
   launchctl print "system/$1" >/dev/null 2>&1
 }
 
+unload_job() {
+  launchctl bootout "system/$1" || true
+  local waited=0
+  while job_loaded "$1"; do
+    (( waited < unload_timeout )) || die "$1 is still loaded ${unload_timeout}s after launchctl bootout"
+    sleep 2
+    (( waited += 2 ))
+  done
+}
+
+render_runner_plist() {
+  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds"
+}
+
+installed_sand() {
+  local target sha=none
+  target=$(readlink /usr/local/bin/sand) || { print -r -- none; return 0; }
+  [[ ! -f ${target:h}/.sha256 ]] || sha=$(<"${target:h}/.sha256")
+  print -r -- "$target $sha"
+}
+
+# What the running sand was started from, one "name value" line each, read as the user the installed plist names.
+runner_state() {
+  local user home
+  user=$(plutil -extract UserName raw -o - "$runner_plist" 2>/dev/null) || user=$run_user
+  home=$(plutil -extract EnvironmentVariables.HOME raw -o - "$runner_plist" 2>/dev/null) || home=$run_home
+  print -r -- "plist $(file_sha "$runner_plist")"
+  print -r -- "sand-launch.sh $(file_sha "$libexec_dir/sand-launch.sh")"
+  print -r -- "sand $(installed_sand)"
+  print -r -- "sand.yml $(user_file_sha "$user" "$home/sand.yml")"
+  print -r -- "github-app.pem $(user_file_sha "$user" "$home/.config/sand/github-app.pem")"
+}
+
+# runner_state as it will be once this run's install and configure are done.
+planned_runner_state() {
+  render_runner_plist >"$work/runner.plist"
+  print -r -- "plist $(file_sha "$work/runner.plist")"
+  print -r -- "sand-launch.sh $(file_sha "$files_dir/sand-launch.sh")"
+  print -r -- "sand $libexec_dir/$sand_tag/sand $sand_sha256"
+  if [[ -f $work/sand.yml ]]; then
+    print -r -- "sand.yml $(file_sha "$work/sand.yml")"
+  else
+    print -r -- "sand.yml $(user_file_sha "$run_user" "$run_home/sand.yml")"
+  fi
+  if [[ -f $work/github-app.pem ]]; then
+    print -r -- "github-app.pem $(file_sha "$work/github-app.pem")"
+  else
+    print -r -- "github-app.pem $(user_file_sha "$run_user" "$run_home/.config/sand/github-app.pem")"
+  fi
+}
+
+pf_state() {
+  print -r -- "plist $(file_sha "$pf_plist")"
+  print -r -- "rules $(file_sha "$pf_rules")"
+}
+
+boot_session() {
+  sysctl -n kern.bootsessionuuid
+}
+
+record_loaded() {
+  local file=$state_dir/loaded-$1
+  (umask 077; print -r -- "boot $(boot_session)"$'\n'"$2" >"$file.tmp")
+  mv -f "$file.tmp" "$file"
+}
+
+# Prints the state recorded when the job was loaded in this boot, and fails if there is none.
+loaded_state() {
+  local file=$state_dir/loaded-$1
+  [[ -f $file ]] || return 1
+  local -a lines
+  lines=("${(@f)$(<"$file")}")
+  [[ ${lines[1]} == "boot $(boot_session)" ]] || return 1
+  print -r -- "${(F)lines[2,-1]}"
+}
+
+changed_parts() {
+  local -A was
+  local -a changed=()
+  local line name
+  for line in ${(f)1}; do
+    was[${line%% *}]=${line#* }
+  done
+  for line in ${(f)2}; do
+    name=${line%% *}
+    [[ ${was[$name]-} == "${line#* }" ]] || changed+=($name)
+  done
+  print -r -- ${(j:, :)changed}
+}
+
+# A job loaded at boot, by hand or by an older copy of this script has no record for this boot. As far as this script
+# can tell it was loaded from the files as they are now, and recording that lets start see what this run changes.
+record_jobs_loaded_elsewhere() {
+  if job_loaded "$runner_label" && ! loaded_state "$runner_label" >/dev/null; then
+    record_loaded "$runner_label" "$(runner_state)"
+  fi
+  if job_loaded "$pf_label" && ! loaded_state "$pf_label" >/dev/null; then
+    record_loaded "$pf_label" "$(pf_state)"
+  fi
+}
+
+restart_refusal() {
+  print -r -- "$runner_label is running and $1; run again with --restart to restart it, which stops its VMs and any job in them"
+}
+
 prepare() {
   [[ $EUID -eq 0 ]] || die "run as root"
   [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "needs macOS on Apple silicon"
@@ -172,6 +297,7 @@ prepare() {
   done
   install -d -m 755 -o root -g wheel "$state_dir"
   work=$(mktemp -d "$state_dir/work.XXXXXX")
+  record_jobs_loaded_elsewhere
 }
 
 require_sand_pin() {
@@ -217,7 +343,7 @@ install_softnet() {
   major=$(sw_vers -productVersion | cut -d. -f1)
   (( major >= 26 )) || die "softnet needs macOS 26 or later"
   local marker=$state_dir/softnet-version
-  if [[ -f /usr/local/bin/softnet && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
+  if [[ -f /usr/local/bin/softnet && $(stat -f '%u %Mp%Lp' /usr/local/bin/softnet) == "0 4755" && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
     note "softnet $softnet_version already installed"
     return
   fi
@@ -225,7 +351,7 @@ install_softnet() {
   fetch "https://github.com/openai/softnet/releases/download/$softnet_version/softnet.tar.gz" "$softnet_sha256" "$work/softnet.tar.gz"
   mkdir "$work/softnet"
   tar -xzf "$work/softnet.tar.gz" --no-same-owner -C "$work/softnet" softnet
-  install -m 4755 -o root -g wheel "$work/softnet/softnet" /usr/local/bin/softnet
+  install_root_file 4755 "$work/softnet/softnet" /usr/local/bin/softnet
   chmod 4755 /usr/local/bin/softnet
   print -r -- "$softnet_version" >"$marker"
 }
@@ -245,18 +371,29 @@ install_sand() {
     print -r -- "$sand_sha256" >"$dir/.sha256"
   fi
   install -d -m 755 -o root -g wheel /usr/local/bin
-  ln -sfn "$dir/sand" /usr/local/bin/sand
+  if [[ $(readlink /usr/local/bin/sand) != "$dir/sand" ]]; then
+    ln -s "$dir/sand" "$work/sand-link"
+    mv -fh "$work/sand-link" /usr/local/bin/sand
+  fi
 }
 
+# -dict-add keeps the other keys in bootpd, which -dict would replace.
 set_dhcp_lease() {
-  defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
+  local plist=/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist
+  if [[ $(plutil -extract bootpd.DHCPLeaseTimeSecs raw -expect integer -o - "$plist" 2>/dev/null) != 600 ]]; then
+    defaults write "$plist" bootpd -dict-add DHCPLeaseTimeSecs -int 600
+  fi
+}
+
+require_runner_files() {
+  [[ -f $files_dir/sand-launch.sh && -f $files_dir/dev.sand.runner.plist ]] || die "sand-launch.sh and dev.sand.runner.plist not found in $files_dir"
 }
 
 install_runner_job() {
-  [[ -f $files_dir/sand-launch.sh && -f $files_dir/dev.sand.runner.plist ]] || die "sand-launch.sh and dev.sand.runner.plist not found in $files_dir"
+  require_runner_files
   install -d -m 755 -o root -g wheel "$libexec_dir"
   install_root_file 755 "$files_dir/sand-launch.sh" "$libexec_dir/sand-launch.sh"
-  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds" >"$work/runner.plist"
+  render_runner_plist >"$work/runner.plist"
   plutil -lint "$work/runner.plist" >/dev/null || die "rendered $runner_plist is not a valid plist"
   install_root_file 644 "$work/runner.plist" "$runner_plist"
 }
@@ -277,10 +414,15 @@ install_pf_rules() {
   install_root_file 644 "$files_dir/dev.sand.pf-guest-imds.plist" "$pf_plist"
 }
 
-phase_install() {
+check_install_options() {
   require_sand_pin
   [[ $block_imds == 1 || ! -f $pf_plist ]] || die "$pf_plist is installed, so pass --block-imds again; to drop the metadata block, remove that job first"
-  check_disk
+}
+
+phase_install() {
+  check_install_options
+  # After the first install, the images that this check leaves room for take up that space.
+  [[ -f $state_dir/tart-version ]] || check_disk
   install_tart
   (( softnet == 0 )) || install_softnet
   install_sand
@@ -333,24 +475,44 @@ fill_runner_prefix() {
   mv "$file.filled" "$file"
 }
 
+# Leaves a file that already has this content and mode alone, and otherwise replaces it in one rename.
 place_file() {
-  as_user zsh -c 'umask 077; tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"' _ "$2" "$3" <"$1"
+  local result
+  result=$(as_user zsh -c '
+    umask 077
+    tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" || exit 1
+    if [[ -f $1 && ! -L $1 && $(stat -f %Lp "$1") == $2 ]] && cmp -s "$tmp" "$1"; then
+      rm -f "$tmp"
+      print -r -- unchanged
+    else
+      chmod "$2" "$tmp" && mv -f "$tmp" "$1"
+    fi' _ "$2" "$3" <"$1")
+  [[ $result != unchanged ]] || note "$2 is already up to date"
+}
+
+# Reads the store into the work directory once, so that phase all can see what configure will change before install.
+read_store() {
+  (( store_read == 0 )) || return 0
+  store_read=1
+  if [[ -z $store_prefix ]]; then
+    [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist and neither --ssm-prefix nor --secrets-prefix was given"
+    return 0
+  fi
+  find_aws_cli
+  note "reading ${store_kind}s under $store_prefix"
+  fetch_$store_kind "$store_prefix/github-app-private-key" "$work/github-app.pem"
+  fetch_$store_kind "$store_prefix/sand.yml" "$work/sand.yml"
+  fill_runner_prefix "$work/sand.yml"
 }
 
 phase_configure() {
   local config_dir=$run_home/.config/sand
   local config=$run_home/sand.yml
+  read_store
   as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
   if [[ -n $store_prefix ]]; then
-    find_aws_cli
-    note "reading ${store_kind}s under $store_prefix"
-    fetch_$store_kind "$store_prefix/github-app-private-key" "$work/github-app.pem"
-    fetch_$store_kind "$store_prefix/sand.yml" "$work/sand.yml"
-    fill_runner_prefix "$work/sand.yml"
     place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
     place_file "$work/sand.yml" "$config" 600
-  else
-    [[ -f $config ]] || die "$config does not exist and neither --ssm-prefix nor --secrets-prefix was given"
   fi
   note "validating $config"
   as_user sand validate --config "$config"
@@ -375,18 +537,53 @@ pf_marker_fresh() {
   [[ $(<"$pf_marker") == "$(sysctl -n kern.bootsessionuuid)" ]]
 }
 
+# For phase all: refuses before install when start would have to restart sand and --restart was not given.
+refuse_unasked_restart() {
+  (( restart == 0 )) || return 0
+  job_loaded "$runner_label" || return 0
+  require_runner_files
+  local was changes
+  was=$(loaded_state "$runner_label") || return 0
+  changes=$(changed_parts "$was" "$(planned_runner_state)")
+  [[ -z $changes ]] || die "$(restart_refusal "this run changes its $changes")"
+}
+
 phase_start() {
   [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
+  local runner_changes= pf_changes= was
+  if job_loaded "$runner_label"; then
+    was=$(loaded_state "$runner_label") || was=$(runner_state)
+    runner_changes=$(changed_parts "$was" "$(runner_state)")
+    [[ -z $runner_changes || $restart == 1 ]] || die "$(restart_refusal "its $runner_changes changed since it was started")"
+  fi
   if [[ -f $pf_plist ]]; then
+    if job_loaded "$pf_label"; then
+      was=$(loaded_state "$pf_label") || was=$(pf_state)
+      pf_changes=$(changed_parts "$was" "$(pf_state)")
+    fi
+    if [[ $pf_changes == *rules* ]]; then
+      note "loading the changed $pf_rules into anchor $pf_anchor"
+      pfctl -q -a "$pf_anchor" -f "$pf_rules"
+    fi
     "$libexec_dir/sand-pf-load.sh" || die "the pf rules could not be put in force; see the lines above"
+    if [[ $pf_changes == *plist* ]]; then
+      note "reloading $pf_label, whose plist changed"
+      unload_job "$pf_label"
+    fi
     job_loaded "$pf_label" || launchctl bootstrap system "$pf_plist"
+    record_loaded "$pf_label" "$(pf_state)"
+  fi
+  if [[ -n $runner_changes ]]; then
+    note "restarting $runner_label, whose $runner_changes changed; this stops its VMs and any job in them"
+    unload_job "$runner_label"
   fi
   if job_loaded "$runner_label"; then
-    note "$runner_label is already loaded; to restart it, launchctl bootout it first"
+    note "$runner_label is already loaded and up to date"
   else
     launchctl bootstrap system "$runner_plist"
+    record_loaded "$runner_label" "$(runner_state)"
   fi
   note "start done"
 }
@@ -442,5 +639,13 @@ case $phase in
   configure) phase_configure ;;
   start) phase_start ;;
   verify) phase_verify ;;
-  all) phase_install; phase_configure; phase_start; phase_verify ;;
+  all)
+    check_install_options
+    read_store
+    refuse_unasked_restart
+    phase_install
+    phase_configure
+    phase_start
+    phase_verify
+    ;;
 esac
