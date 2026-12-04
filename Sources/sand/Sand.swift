@@ -70,6 +70,7 @@ struct Run: AsyncParsableCommand {
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
         let runnerCache = RunnerCache()
+        let githubCredentials = GitHubCredentialCache()
         let imageRefresh = ImageRefreshCoordinator(sources: config.runners.map(\.vm.source))
         var runners: [Runner] = []
         var cleanupTargets: [VMShutdownCoordinator] = []
@@ -85,7 +86,7 @@ struct Run: AsyncParsableCommand {
             let runnerControl = RunnerControl()
             cleanupTargets.append(shutdownCoordinator)
             runnerControls.append(runnerControl)
-            let github = try githubService(for: runnerConfig.provisioner)
+            let github = try githubService(for: runnerConfig.provisioner, credentials: githubCredentials)
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
@@ -152,7 +153,7 @@ struct Run: AsyncParsableCommand {
         }
     }
 
-    private func githubService(for provisioner: Config.Provisioner?) throws -> GitHubService? {
+    private func githubService(for provisioner: Config.Provisioner?, credentials: GitHubCredentialCache) throws -> GitHubService? {
         guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
             return nil
         }
@@ -162,7 +163,8 @@ struct Run: AsyncParsableCommand {
             session: URLSession.shared,
             organization: githubConfig.organization,
             repository: githubConfig.repository,
-            host: try GitHubHost(serverUrl: githubConfig.serverUrl)
+            host: try GitHubHost(serverUrl: githubConfig.serverUrl),
+            credentials: credentials
         )
     }
 }

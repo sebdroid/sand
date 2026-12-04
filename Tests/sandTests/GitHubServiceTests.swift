@@ -3,6 +3,8 @@ import Testing
 @testable import sand
 
 final class MockAuth: GitHubAuthenticating, @unchecked Sendable {
+    let appId = 1
+
     func token(now: Date) throws -> String {
         return "jwt"
     }
