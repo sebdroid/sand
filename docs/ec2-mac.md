@@ -101,14 +101,14 @@ shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds
 
 ## Instance metadata protection
 
-CI guests must not reach the instance role's credentials at `169.254.169.254`. IMDSv2 with a hop limit of 1 is the first layer. On top of it, use `pf`, Softnet or both:
+CI guests must not reach the instance role's credentials at `169.254.169.254`. IMDSv2 with a hop limit of 1 is the first layer. On top of it there are two protections. Softnet is the recommended one. Use `pf` by itself where the host cannot run Softnet, or next to Softnet for the runners that do not use it:
 
 | | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
 | --- | --- | --- |
 | Blocks | the metadata address only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs |
 | Scope | every guest on Tart's default network | each runner that sets it |
 | Needs | root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
-| Pick it when | the host cannot run Softnet, or as a backstop for runners without it | jobs should reach nothing but the internet |
+| Pick it when | the host cannot run Softnet, or some runners do not use it | you can: jobs then reach nothing but the internet |
 
 With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops guest traffic to the metadata address on Tart's NAT bridge (`--guest-if`, default `bridge100`) and subnet (`--guest-net`, default `192.168.64.0/24`); check both while a VM runs and override them if they differ. Softnet guests get their own vmnet bridge and a random private `/29`, so these rules may not match them; Softnet's own filter is what blocks them.
 
