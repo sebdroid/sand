@@ -71,6 +71,10 @@ sand run --config config.yml --log-file /tmp/sand.log
 
 New log files are created with mode 0600. An existing log file keeps its mode.
 
+Control characters in log messages are written as `\xNN` escapes, so output from a VM cannot act on a terminal that is following the log.
+
+sand keeps only the last 1 MiB of stdout and of stderr from each command it runs in the VM. Longer output starts with a `[sand: dropped N bytes of earlier output]` line.
+
 ## Configuration
 
 Create a `config.yml` and run the CLI with `--config`. 
