@@ -155,8 +155,12 @@ struct Tart: Sendable {
         return try processRunner.start(executable: "tart", arguments: arguments)
     }
 
-    func ip(name: String, wait: Int) async throws -> String {
-        let result = try await run(arguments: ["ip", name, "--wait", String(wait)], wait: true)
+    /// tart looks an address up in the host's DHCP leases by default. Softnet hands out addresses itself, so a
+    /// Softnet VM is never in those leases, and tart answers with an old lease of the same MAC address or with
+    /// nothing. Only the guest agent knows the address then.
+    func ip(name: String, wait: Int, viaGuestAgent: Bool = false) async throws -> String {
+        let resolver = viaGuestAgent ? ["--resolver", "agent"] : []
+        let result = try await run(arguments: ["ip", name] + resolver + ["--wait", String(wait)], wait: true)
         let value = result?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if value.isEmpty {
             throw TartError.emptyIP

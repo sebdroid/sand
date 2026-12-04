@@ -378,7 +378,7 @@ Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virt
 
 Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
 
-Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](https://github.com/openai/softnet) keeps the VM away from other VMs and from private addresses. It needs macOS 26 on the host and the `softnet` binary with the SUID bit set (or passwordless sudo). `softnetAllow` and `softnetBlock` take CIDRs; anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry.
+Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](https://github.com/openai/softnet) keeps the VM away from other VMs and from private addresses. It needs macOS 26 on the host and the `softnet` binary with the SUID bit set (or passwordless sudo). `softnetAllow` and `softnetBlock` take CIDRs; anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry. A Softnet VM gets its address from Softnet and not from the Mac's DHCP server, so sand asks the [Tart guest agent](https://github.com/cirruslabs/tart-guest-agent) inside the VM for it (`tart ip --resolver agent`). The image therefore has to include the agent, which the Cirrus Labs images do.
 
 ### Directory mounts
 
