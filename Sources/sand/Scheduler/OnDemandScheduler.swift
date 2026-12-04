@@ -111,6 +111,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var imageReady: Set<String> = []
     private var imagesPrepared: Set<String> = []
     private var nextPrepare: [String: ContinuousClock.Instant] = [:]
+    private var imagesToPrepare: [Config.VMSource] = []
     private var preparerTask: Task<Void, Never>?
     private var pollTasks: [Int: Task<Void, Never>] = [:]
     private var loaded = false
@@ -853,7 +854,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         })
     }
 
-    // Images are pulled one at a time outside any slot, so a first pull of a large image holds no slot.
+    // Images are pulled one at a time outside any slot, so a first pull of a large image holds no slot. Every due
+    // image already on the host is ready before the first pull starts, so no job waits for another image's pull.
     private func prepareImages(now: ContinuousClock.Instant) {
         guard preparerTask == nil, !shuttingDown else {
             return
@@ -873,22 +875,38 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         guard !due.isEmpty else {
             return
         }
+        imagesToPrepare = due
         preparerTask = Task {
-            for source in due where !Task.isCancelled {
+            await self.markPresent(due)
+            while !Task.isCancelled, let source = self.nextImage() {
                 await self.prepare(source)
             }
             self.preparerFinished()
         }
     }
 
+    private func markPresent(_ sources: [Config.VMSource]) async {
+        var found = false
+        for source in sources where !Task.isCancelled {
+            let key = Tart.normalizeOCI(source.resolvedSource)
+            if !imageReady.contains(key), (try? await environment.tart.hasOCI(source: source.resolvedSource)) == true {
+                imageReady.insert(key)
+                found = true
+            }
+        }
+        if found {
+            requestStep()
+        }
+    }
+
+    private func nextImage() -> Config.VMSource? {
+        imagesToPrepare.isEmpty ? nil : imagesToPrepare.removeFirst()
+    }
+
     private func prepare(_ source: Config.VMSource) async {
         let image = source.resolvedSource
         let key = Tart.normalizeOCI(image)
         let tart = environment.tart
-        if !imageReady.contains(key), (try? await tart.hasOCI(source: image)) == true {
-            imageReady.insert(key)
-            requestStep()
-        }
         do {
             if let imageRefresh = environment.imageRefresh, imageRefresh.refreshes(source) {
                 try await imageRefresh.prepare(tart: tart, source: image, logger: logger)
@@ -914,6 +932,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     private func preparerFinished() {
         preparerTask = nil
+        imagesToPrepare = []
     }
 
     // MARK: Delays and backoffs

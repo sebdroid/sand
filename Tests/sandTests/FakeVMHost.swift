@@ -24,6 +24,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var vmRunning = false
     private var vms: [String: Bool] = [:]
     private var tartFailures: [String: Int] = [:]
+    private var ociImages: Set<String>?
 
     init(vmName: String, tracksClones: Bool = false, log: EventLog? = nil) {
         self.vmName = vmName
@@ -34,6 +35,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     /// The next `times` calls of a tart subcommand, such as "delete", fail without doing anything.
     func failTart(_ subcommand: String, times: Int) {
         lock.withLock { tartFailures[subcommand] = times }
+    }
+
+    /// From now on `tart list --source oci` shows these images and every image pulled since.
+    func cacheOCI(_ images: [String]) {
+        lock.withLock { ociImages = Set(images) }
     }
 
     func isListed(_ name: String) -> Bool {
@@ -152,6 +158,16 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "tart \(subcommand) failed", command: ["tart"] + arguments)
         }
         switch subcommand {
+        case "pull":
+            if let name {
+                lock.withLock { _ = ociImages?.insert(name) }
+            }
+            return succeeded()
+        case "list" where arguments.contains("oci"):
+            if let images = lock.withLock({ ociImages }) {
+                return succeeded(images.sorted().joined(separator: "\n"))
+            }
+            fallthrough
         case "list":
             if tracksClones {
                 let listed = lock.withLock { vms.sorted { $0.key < $1.key } }
