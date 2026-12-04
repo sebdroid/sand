@@ -16,7 +16,7 @@ struct HoldKey: Sendable, Hashable {
 }
 
 actor GitHubHolds {
-    private let clock: DemandClock
+    nonisolated let clock: DemandClock
     private var holds: [HoldKey: Hold] = [:]
     private var rateLimits: [HoldKey: RateLimit] = [:]
     private var rateLimitHoldCounts: [HoldKey: Int] = [:]

@@ -99,9 +99,33 @@ struct DemandRoute: Sendable, Equatable {
     }
 }
 
-enum RunnerScope: Sendable, Hashable {
+enum RunnerScope: Sendable, Hashable, Codable {
     case organization(String)
     case repository(String)
+
+    private enum CodingKeys: String, CodingKey {
+        case organization
+        case repository
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let organization = try container.decodeIfPresent(String.self, forKey: .organization) {
+            self = .organization(organization)
+        } else {
+            self = .repository(try container.decode(String.self, forKey: .repository))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .organization(let organization):
+            try container.encode(organization, forKey: .organization)
+        case .repository(let repository):
+            try container.encode(repository, forKey: .repository)
+        }
+    }
 }
 
 struct RepositoryInfo: Sendable, Equatable {
