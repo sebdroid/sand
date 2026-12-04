@@ -54,9 +54,30 @@ final class DemandFixture: Sendable {
         session.answer("GET", "/installation/repositories?per_page=100", status: 200, headers: headers, body: repositoriesJSON(repositories, archived: archived))
     }
 
+    func answerRuns(_ repository: String, _ status: String, _ runs: [String] = [], code: Int = 200, headers: [String: String] = [:], page: Int? = nil) {
+        session.answer("GET", runsPath(repository, status, page: page), status: code, headers: headers, body: #"{"total_count":\#(runs.count),"workflow_runs":[\#(runs.joined(separator: ","))]}"#)
+    }
+
+    func answerJobs(_ repository: String, run: Int, _ jobs: [String], code: Int = 200, headers: [String: String] = [:]) {
+        session.answer("GET", jobsPath(repository, run: run), status: code, headers: headers, body: #"{"total_count":\#(jobs.count),"jobs":[\#(jobs.joined(separator: ","))]}"#)
+    }
+
+    func answerNoRuns(_ repository: String) {
+        answerRuns(repository, "queued")
+        answerRuns(repository, "in_progress")
+    }
+
     func answerGroups(_ organization: String, _ groups: String = defaultGroupJSON) {
         session.answer("GET", "/orgs/\(organization)/actions/runner-groups?per_page=100", status: 200, body: #"{"total_count":1,"runner_groups":[\#(groups)]}"#)
     }
+}
+
+func runsPath(_ repository: String, _ status: String, page: Int? = nil) -> String {
+    "/repos/\(repository)/actions/runs?status=\(status)&per_page=100&exclude_pull_requests=true" + (page.map { "&page=\($0)" } ?? "")
+}
+
+func jobsPath(_ repository: String, run: Int) -> String {
+    "/repos/\(repository)/actions/runs/\(run)/jobs?filter=latest&per_page=100"
 }
 
 let defaultGroupJSON = #"{"id":1,"name":"Default","visibility":"all","default":true,"inherited":false,"allows_public_repositories":true}"#
@@ -108,6 +129,7 @@ struct GitHubDemandClientTests {
         fixture.answerInstallation(1234, for: "ios")
         fixture.answerToken(1234)
         fixture.answerRepositories([(10, "ios/app")])
+        fixture.answerNoRuns("ios/app")
         return fixture
     }
 
@@ -117,7 +139,7 @@ struct GitHubDemandClientTests {
         fixture.session.answer("GET", "/orgs/ios/actions/runner-groups/2/repositories?per_page=100", status: 200, body: #"{"total_count":1,"repositories":[{"id":10}]}"#)
         let client = try fixture.client()
 
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
 
         #expect(fixture.sent == [
             "GET /orgs/ios/installation",
@@ -125,6 +147,8 @@ struct GitHubDemandClientTests {
             "GET /installation/repositories?per_page=100",
             "GET /orgs/ios/actions/runner-groups?per_page=100",
             "GET /orgs/ios/actions/runner-groups/2/repositories?per_page=100",
+            "GET \(runsPath("ios/app", "queued"))",
+            "GET \(runsPath("ios/app", "in_progress"))",
         ])
         let status = try #require(statuses.first)
         #expect(statuses.count == 1)
@@ -132,7 +156,7 @@ struct GitHubDemandClientTests {
         #expect(status.targets == ["organization ios"])
         #expect(status.state == .ok)
         #expect(status.watchedRepositories == 1)
-        #expect(status.requests == RequestCount(sent: 3, ok: 3, notModified: 0, other: 0))
+        #expect(status.requests == RequestCount(sent: 5, ok: 5, notModified: 0, other: 0))
         #expect(await client.installationDetails(1234) == InstallationDetails(permissions: ["actions": "read", "organization_self_hosted_runners": "write"], suspendedAt: nil))
         #expect(fixture.sent("GET /installation/repositories?per_page=100").first?.value(forHTTPHeaderField: "Authorization") == "Bearer ghs_secret1234")
         #expect(fixture.sent("GET /orgs/ios/installation").first?.value(forHTTPHeaderField: "Authorization") == "Bearer jwt")
@@ -194,7 +218,7 @@ struct GitHubDemandClientTests {
 
         _ = await client.poll()
         fixture.manual.advance(by: .seconds(600))
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
 
         let asked = fixture.sent("GET /installation/repositories?per_page=100")
         #expect(asked.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, #""r1""#])
@@ -211,7 +235,7 @@ struct GitHubDemandClientTests {
 
         _ = await client.poll()
         fixture.manual.advance(by: .seconds(600))
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
 
         let hold = try #require(await fixture.holds.hold(for: fixture.pollingKey(1234)))
         #expect(hold.until == fixture.manual.at(.seconds(660)))
@@ -231,9 +255,9 @@ struct GitHubDemandClientTests {
         fixture.session.answer("GET", "/orgs/ios/actions/runner-groups?per_page=100", status: 403, body: #"{"message":"Resource not accessible by integration"}"#)
         let client = try fixture.client()
 
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
         let hold = try #require(await fixture.holds.hold(for: fixture.pollingKey(1234)))
-        #expect(hold.reason == .missingPermission("Resource not accessible by integration"))
+        #expect(hold.reason == .missingPermission("the runner group list of ios answered 403 Resource not accessible by integration"))
         #expect(hold.until == fixture.manual.at(.seconds(600)))
         #expect(statuses.first?.state == .held(hold))
 
@@ -247,11 +271,12 @@ struct GitHubDemandClientTests {
         fixture.session.answer("GET", "/installation/repositories?per_page=100", status: 502, body: "bad gateway")
         fixture.session.answer("GET", "/installation/repositories?per_page=100", status: 200, body: repositoriesJSON([(10, "ios/app"), (11, "ios/lib")]))
         fixture.answerGroups("ios")
+        fixture.answerNoRuns("ios/lib")
         let client = try fixture.client()
 
         _ = await client.poll()
         fixture.manual.advance(by: .seconds(600))
-        let failed = await client.poll()
+        let failed = await client.poll().installations
         guard case .failed(let message) = failed.first?.state else {
             Issue.record("expected a failed refresh, got \(String(describing: failed.first?.state))")
             return
@@ -260,7 +285,7 @@ struct GitHubDemandClientTests {
         #expect(failed.first?.watchedRepositories == 1)
 
         fixture.manual.advance(by: .seconds(30))
-        let refreshed = await client.poll()
+        let refreshed = await client.poll().installations
         #expect(refreshed.first?.state == .ok)
         #expect(refreshed.first?.watchedRepositories == 2)
     }
@@ -272,7 +297,7 @@ struct GitHubDemandClientTests {
         fixture.session.answerWithoutHTTP("GET", "/installation/repositories?per_page=100")
         let client = try fixture.client()
 
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
         guard case .failed(let message) = statuses.first?.state else {
             Issue.record("expected a failure, got \(String(describing: statuses.first?.state))")
             return
@@ -288,9 +313,10 @@ struct GitHubDemandClientTests {
         fixture.session.answer("GET", "/installation/repositories?per_page=100", status: 401, body: #"{"message":"Bad credentials"}"#)
         fixture.answerRepositories([(10, "ios/app")])
         fixture.answerGroups("ios")
+        fixture.answerNoRuns("ios/app")
         let client = try fixture.client()
 
-        let first = await client.poll()
+        let first = await client.poll().installations
         guard case .failed(let message) = first.first?.state else {
             Issue.record("expected a failure, got \(String(describing: first.first?.state))")
             return
@@ -298,7 +324,7 @@ struct GitHubDemandClientTests {
         #expect(message.contains("401"))
         #expect(!message.contains("ghs_secret"))
 
-        let second = await client.poll()
+        let second = await client.poll().installations
         #expect(second.first?.state == .ok)
         #expect(fixture.sent("POST /app/installations/1234/access_tokens").count == 2)
     }
@@ -312,7 +338,7 @@ struct GitHubDemandClientTests {
         fixture.answerGroups("ios")
         let client = try fixture.client()
 
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
         #expect(statuses.count == 1)
         #expect(statuses.first?.targets == ["organization ios", "repository tools/cli"])
         #expect(statuses.first?.watchedRepositories == 2)
@@ -327,16 +353,40 @@ struct GitHubDemandClientTests {
         fixture.answerToken(1234)
         fixture.answerRepositories([(10, "ios/app")])
         fixture.answerGroups("ios")
+        fixture.answerNoRuns("ios/app")
         let client = try fixture.client()
 
-        let first = await client.poll()
+        let first = await client.poll().installations
         guard case .notInstalled = first.first?.state else {
             Issue.record("expected not installed, got \(String(describing: first.first?.state))")
             return
         }
-        let second = await client.poll()
+        let second = await client.poll().installations
         #expect(second.first?.state == .ok)
         #expect(fixture.sent("GET /orgs/ios/installation").count == 2)
+    }
+
+    @Test func aRepositoryListAnswered404DropsTheInstallationAndTheNextPollLooksItUpAgain() async throws {
+        let fixture = try DemandFixture(demandConfig())
+        fixture.answerInstallation(1234, for: "ios")
+        fixture.answerToken(1234)
+        fixture.session.answer("GET", "/installation/repositories?per_page=100", status: 404, body: #"{"message":"Not Found"}"#)
+        fixture.answerRepositories([(10, "ios/app")])
+        fixture.answerGroups("ios")
+        fixture.answerNoRuns("ios/app")
+        let client = try fixture.client()
+
+        let first = await client.poll()
+        guard case .failed(let message) = first.installations.first?.state else {
+            Issue.record("expected a failure, got \(String(describing: first.installations.first?.state))")
+            return
+        }
+        #expect(message.contains("404"))
+        #expect(first.lastSuccessfulPoll == nil)
+        let second = await client.poll().installations
+        #expect(second.first?.state == .ok)
+        #expect(fixture.sent("GET /orgs/ios/installation").count == 2)
+        #expect(fixture.sent("POST /app/installations/1234/access_tokens").count == 2)
     }
 
     @Test func aRepositoryTargetThatMovesToAnotherInstallationIsWatchedThereAfterOneRefresh() async throws {
@@ -349,12 +399,12 @@ struct GitHubDemandClientTests {
         fixture.answerRepositories([(11, "ios/tool")])
         let client = try fixture.client()
 
-        let first = await client.poll()
+        let first = await client.poll().installations
         #expect(first.first?.id == 1)
         #expect(first.first?.watchedRepositories == 0)
         #expect(first.first?.skippedRepositories["ios/tool"] == "not returned by the repository list of installation 1")
 
-        let second = await client.poll()
+        let second = await client.poll().installations
         #expect(second.map(\.id) == [2])
         #expect(second.first?.watchedRepositories == 1)
         #expect(second.first?.skippedRepositories == [:])
@@ -371,7 +421,7 @@ struct GitHubDemandClientTests {
         _ = await client.poll()
         _ = await client.poll()
         fixture.manual.advance(by: .seconds(600))
-        let third = await client.poll()
+        let third = await client.poll().installations
         #expect(fixture.sent("GET /repos/ios/tool/installation").count == 2)
         #expect(fixture.sent("GET /installation/repositories?per_page=100").count == 2)
         #expect(third.first?.skippedRepositories["ios/tool"] != nil)
@@ -386,7 +436,7 @@ struct GitHubDemandClientTests {
         ], body: #"{"message":"API rate limit exceeded"}"#)
         let client = try fixture.client()
 
-        let first = await client.poll()
+        let first = await client.poll().installations
         guard case .held(let hold) = first.first?.state else {
             Issue.record("expected held, got \(String(describing: first.first?.state))")
             return
@@ -396,7 +446,7 @@ struct GitHubDemandClientTests {
         #expect(hold.until == fixture.manual.at(.seconds(1_800)))
 
         fixture.manual.advance(by: .seconds(60))
-        let second = await client.poll()
+        let second = await client.poll().installations
         #expect(second.first?.state == .held(hold))
         #expect(fixture.sent.count == 1)
     }
@@ -407,7 +457,7 @@ struct GitHubDemandClientTests {
         fixture.session.answer("GET", "/repos/someone/tool/installation", status: 301, headers: ["Location": "https://api.example.ghe.com/repositories/5/installation"])
         let client = try fixture.client()
 
-        let statuses = await client.poll()
+        let statuses = await client.poll().installations
         #expect(statuses.map(\.targets) == [["organization ios"], ["repository someone/tool"]])
         guard case .notInstalled(let message) = statuses[0].state, case .moved = statuses[1].state else {
             Issue.record("unexpected states \(statuses.map(\.state))")
@@ -431,6 +481,8 @@ struct GitHubDemandClientTests {
             "POST /app/installations/1234/access_tokens",
             "GET /installation/repositories?per_page=100",
             "GET /orgs/ios/actions/runner-groups?per_page=100",
+            "GET \(runsPath("ios/app", "queued"))",
+            "GET \(runsPath("ios/app", "in_progress"))",
         ])
     }
 }

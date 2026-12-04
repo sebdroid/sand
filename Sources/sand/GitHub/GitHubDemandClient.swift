@@ -20,7 +20,11 @@ struct InstallationStatus: Sendable, Equatable {
     let targets: [String]
     let state: State
     let watchedRepositories: Int
+    let notReached: Int
     let skippedRepositories: [String: String]
+    let unreadRepositories: [String: String]
+    let cappedListings: [String]
+    let lapPolls: Int
     let requests: RequestCount
     let rateLimit: RateLimit?
 }
@@ -30,10 +34,30 @@ struct InstallationDetails: Sendable, Equatable {
     let suspendedAt: String?
 }
 
+struct DemandJob: Sendable, Equatable {
+    let job: QueuedJob
+    let match: RouteMatch
+    let observedAt: ContinuousClock.Instant
+}
+
+struct DemandSnapshot: Sendable, Equatable {
+    let server: String
+    let takenAt: Date
+    let jobs: [DemandJob]
+    let busyRunnerNames: Set<String>
+    let installations: [InstallationStatus]
+    let lastSuccessfulPoll: ContinuousClock.Instant?
+}
+
 // One client per API URL and App ID, so an installation is polled once and a repository is watched once
 // however many github entries name it.
 actor GitHubDemandClient {
     static let refreshInterval: Duration = .seconds(600)
+    static let visibilityInterval: Duration = .seconds(600)
+    static let jobsETagLifetime: Duration = .seconds(300)
+    static let jobsConfirmationAge: Duration = .seconds(300)
+    static let maxListingPages = 10
+    static let maxRememberedRuns = 2_000
 
     nonisolated let server: String
     nonisolated let host: GitHubHost
@@ -53,7 +77,8 @@ actor GitHubDemandClient {
     private var memories: [Int: InstallationMemory] = [:]
     private var details: [Int: InstallationDetails] = [:]
     private var movedDrops: [String: Int] = [:]
-    private var runningPoll: Task<[InstallationStatus], Never>?
+    private var lastSuccessfulPoll: ContinuousClock.Instant?
+    private var runningPoll: Task<DemandSnapshot, Never>?
     private var gateBusy = false
     private var urgentWaiters: [CheckedContinuation<Void, Never>] = []
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -98,21 +123,22 @@ actor GitHubDemandClient {
         details[id]
     }
 
-    // A call while a poll runs joins it, so two polls never advance the memory at once.
-    func poll() async -> [InstallationStatus] {
+    // A call while a poll runs joins it, so two polls never advance the cursor or write memory at once.
+    func poll(pollsLeft: Int? = nil) async -> DemandSnapshot {
         if let running = runningPoll {
             return await running.value
         }
         let task = Task {
-            let statuses = await runPoll()
+            let snapshot = await runPoll(pollsLeft: pollsLeft)
             runningPoll = nil
-            return statuses
+            return snapshot
         }
         runningPoll = task
         return await task.value
     }
 
-    private func runPoll() async -> [InstallationStatus] {
+    private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
+        let started = clock.instant()
         var statuses: [InstallationStatus] = []
         var installations: [Int: [Target]] = [:]
         for target in targets {
@@ -125,19 +151,43 @@ actor GitHubDemandClient {
                     targets: [target.description],
                     state: failure.state,
                     watchedRepositories: 0,
+                    notReached: 0,
                     skippedRepositories: [:],
+                    unreadRepositories: [:],
+                    cappedListings: [],
+                    lapPolls: 0,
                     requests: RequestCount(),
                     rateLimit: nil
                 ))
             }
         }
+        var busy = Set<String>()
         for id in installations.keys.sorted() {
-            statuses.append(await pollInstallation(id, targets: installations[id] ?? []))
+            var progress = PollProgress()
+            statuses.append(await pollInstallation(id, targets: installations[id] ?? [], pollsLeft: pollsLeft, progress: &progress))
+            busy.formUnion(progress.busy)
         }
-        return statuses
+        boundRememberedRuns()
+        let healthy = statuses.allSatisfy { status in
+            switch status.state {
+            case .held, .failed:
+                return false
+            case .ok, .notInstalled, .moved:
+                return status.unreadRepositories.isEmpty
+            }
+        }
+        if healthy {
+            lastSuccessfulPoll = started
+        }
+        return DemandSnapshot(
+            server: server,
+            takenAt: clock.date(),
+            jobs: rememberedJobs(),
+            busyRunnerNames: busy,
+            installations: statuses,
+            lastSuccessfulPoll: lastSuccessfulPoll
+        )
     }
-
-    // MARK: installations
 
     private var targets: [Target] {
         organizationTargets.map { Target.organization($0) } + repositoryTargets.map { name in
@@ -215,9 +265,13 @@ actor GitHubDemandClient {
         return await send(GitHubRequest(method: method, url: url, token: jwt), key: appKey)
     }
 
-    private func pollInstallation(_ id: Int, targets: [Target]) async -> InstallationStatus {
+    private func pollInstallation(_ id: Int, targets: [Target], pollsLeft: Int?, progress: inout PollProgress) async -> InstallationStatus {
+        let started = clock.instant()
+        memories[id]?.unread = [:]
+        if let deadlines = memories[id]?.notBefore {
+            memories[id]?.notBefore = deadlines.filter { $0.value > started }
+        }
         let installation = GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id)
-        var progress = PollProgress()
         let token: String
         do {
             token = try await credentials.accessToken(for: installation) { [self] in
@@ -237,6 +291,7 @@ actor GitHubDemandClient {
         if let hold = await holds.hold(for: pollingKey(id)) {
             return await status(id, targets: targets, state: .held(hold), progress: progress)
         }
+        let cap = RequestBudget.cap(rateLimit: await holds.rateLimit(for: pollingKey(id)), now: clock.instant(), pollInterval: pollInterval, pollsLeft: pollsLeft)
         var state = InstallationStatus.State.ok
         if isRefreshDue(id) {
             switch await refresh(id, token: token, progress: &progress) {
@@ -251,22 +306,29 @@ actor GitHubDemandClient {
                 state = .failed("\(message); the lists read before are used until a refresh succeeds")
             }
         }
-        return await status(id, targets: targets, state: state, progress: progress)
+        let (stopped, notReached) = await readWatchList(id, token: token, cap: cap, progress: &progress)
+        return await status(id, targets: targets, state: stopped ?? state, progress: progress, notReached: notReached)
     }
 
-    private func status(_ id: Int, targets: [Target], state: InstallationStatus.State, progress: PollProgress) async -> InstallationStatus {
+    private func status(_ id: Int, targets: [Target], state: InstallationStatus.State, progress: PollProgress, notReached: Int? = nil) async -> InstallationStatus {
         let memory = memories[id]
+        let watched = memory?.watchList.count ?? 0
+        let rateLimit = await holds.rateLimit(for: pollingKey(id))
+        let normalCap = RequestBudget.cap(rateLimit: rateLimit, now: clock.instant(), pollInterval: pollInterval)
         return InstallationStatus(
             id: id,
             targets: targets.map(\.description),
             state: state,
-            watchedRepositories: memory?.watchList.count ?? 0,
+            watchedRepositories: watched,
+            notReached: notReached ?? watched,
             skippedRepositories: (memory?.missingTargets ?? [:]).merging(memory?.skipped ?? [:]) { first, _ in first },
+            unreadRepositories: memory?.unread ?? [:],
+            cappedListings: progress.cappedListings,
+            lapPolls: watched == 0 ? 0 : Int((Double(2 * watched) / Double(max(normalCap, 1))).rounded(.up)),
             requests: progress.requests,
-            rateLimit: await holds.rateLimit(for: pollingKey(id))
+            rateLimit: rateLimit
         )
     }
-
 
     private func isRefreshDue(_ id: Int) -> Bool {
         guard let memory = memories[id], let lastRefresh = memory.lastRefresh, !memory.refreshDue else {
@@ -277,16 +339,21 @@ actor GitHubDemandClient {
 
     private func refresh(_ id: Int, token: String, progress: inout PollProgress) async -> RefreshOutcome {
         let started = clock.instant()
-        let repositoriesRead = await readPages(RepositoriesPage.self, id: id, path: "/installation/repositories?per_page=100", token: token, progress: &progress)
-        if let outcome = await refreshFailure(repositoriesRead, id: id) {
+        let repositoriesRead = await readPages(RepositoriesPage.self, id: id, path: "/installation/repositories?per_page=100", owner: .refresh, token: token, progress: &progress)
+        if case .notFound(let message) = repositoriesRead.stop {
+            await credentials.dropInstallation(GitHubCredentialCache.Installation(apiURL: host.apiURL, appId: appId, id: id))
+            memories[id] = nil
+            return .failed("the repository list of installation \(id) answered 404 \(message), so its targets are looked up again at the next poll")
+        }
+        if let outcome = await refreshFailure(repositoriesRead, id: id, list: "the repository list of installation \(id)") {
             return outcome
         }
         let repositories = repositoriesRead.pages.flatMap(\.repositories).map(\.info)
         let organizations = memories[id]?.organizations ?? []
         var groups: [String: OrganizationGroups] = [:]
         for organization in organizations where routes.contains(where: { $0.organizations.contains(organization) }) {
-            let groupsRead = await readPages(RunnerGroupsPage.self, id: id, path: "/orgs/\(organization)/actions/runner-groups?per_page=100", token: token, progress: &progress)
-            if let outcome = await refreshFailure(groupsRead, id: id) {
+            let groupsRead = await readPages(RunnerGroupsPage.self, id: id, path: "/orgs/\(organization)/actions/runner-groups?per_page=100", owner: .refresh, token: token, progress: &progress)
+            if let outcome = await refreshFailure(groupsRead, id: id, list: "the runner group list of \(organization)") {
                 return outcome
             }
             let found = groupsRead.pages.flatMap(\.runnerGroups).map(\.info)
@@ -294,7 +361,7 @@ actor GitHubDemandClient {
             var unreadable: [Int: String] = [:]
             for group in RunnerGroupAccess.groupsToRead(routes: routes, organization: organization, groups: found) {
                 let path = "/orgs/\(organization)/actions/runner-groups/\(group.id)/repositories?per_page=100"
-                let read = await readPages(GroupRepositoriesPage.self, id: id, path: path, token: token, progress: &progress)
+                let read = await readPages(GroupRepositoriesPage.self, id: id, path: path, owner: .refresh, token: token, progress: &progress)
                 if case .held(let hold) = read.stop {
                     return .held(hold)
                 }
@@ -313,6 +380,8 @@ actor GitHubDemandClient {
         memory.lastRefresh = started
         memory.refreshDue = false
         memory.skipped = [:]
+        memory.forbidden = []
+        memory.answeredSinceRefresh = false
         let ownedBy = Set(memory.organizations)
         let listed = Set(memory.repositoryTargets)
         memory.watchList = repositories
@@ -320,17 +389,20 @@ actor GitHubDemandClient {
             .map { $0.fullName.lowercased() }
             .sorted()
         memories[id] = memory
+        for name in Set(memory.repositoryMemories.keys).subtracting(memory.watchList) {
+            dropRepository(id, name)
+        }
         return .refreshed
     }
 
-    private func refreshFailure<Page>(_ read: PageRead<Page>, id: Int) async -> RefreshOutcome? {
+    private func refreshFailure<Page>(_ read: PageRead<Page>, id: Int, list: String) async -> RefreshOutcome? {
         switch read.stop {
         case nil:
-            return read.complete ? nil : .failed("a list read during the refresh of installation \(id) did not reach its last page")
+            return read.complete ? nil : .failed("\(list) did not reach its last page")
         case .held(let hold):
             return .held(hold)
         case .missingPermission(let message):
-            let hold = permissionHold(message)
+            let hold = permissionHold("\(list) answered 403 \(message)")
             await holds.place(hold, for: pollingKey(id))
             return .held(hold)
         case .failed(422, _):
@@ -342,7 +414,7 @@ actor GitHubDemandClient {
             await holds.place(hold, for: pollingKey(id))
             return .held(hold)
         case .some(let stop):
-            return .failed("the refresh of installation \(id) failed: \(stop.message)")
+            return .failed("\(list): \(stop.message)")
         }
     }
 
@@ -371,21 +443,354 @@ actor GitHubDemandClient {
         memories[id]?.missingTargets = missing
     }
 
+    private func readWatchList(_ id: Int, token: String, cap: Int, progress: inout PollProgress) async -> (stopped: InstallationStatus.State?, notReached: Int) {
+        let cursor = memories[id]?.cursor
+        let order = RequestBudget.order(memories[id]?.watchList ?? [], startingAt: cursor?.repository)
+        for (position, name) in order.enumerated() {
+            guard memories[id]?.skipped[name] == nil, let repository = memories[id]?.repositories?[name] else {
+                continue
+            }
+            let resume = position == 0 && cursor?.repository == name ? cursor?.resume : nil
+            guard cap - progress.requests.sent >= (resume == nil ? 2 : 1) else {
+                memories[id]?.cursor = Cursor(repository: name, resume: resume)
+                return (nil, order.count - position)
+            }
+            let sentBefore = progress.requests.sent
+            switch await readRepository(id, repository, resume: resume, token: token, cap: cap, progress: &progress) {
+            case .done:
+                continue
+            case .cut(let resume):
+                memories[id]?.cursor = Cursor(repository: name, resume: resume)
+                return (nil, order.count - position)
+            // The next poll starts with this repository and its whole cap. Listings that did not fit even
+            // in a whole cap are passed over, or they would hold the cursor for good.
+            case .listingCut where sentBefore > 0:
+                memories[id]?.cursor = Cursor(repository: name, resume: nil)
+                return (nil, order.count - position)
+            case .listingCut:
+                memories[id]?.cursor = position + 1 < order.count ? Cursor(repository: order[position + 1], resume: nil) : nil
+                return (nil, order.count - position - 1)
+            case .stopped(let state):
+                memories[id]?.cursor = Cursor(repository: name, resume: nil)
+                return (state, order.count - position)
+            }
+        }
+        memories[id]?.cursor = nil
+        return (nil, 0)
+    }
+
+    private func readRepository(_ id: Int, _ repository: RepositoryInfo, resume: Resume?, token: String, cap: Int, progress: inout PollProgress) async -> RepositoryOutcome {
+        let name = repository.fullName.lowercased()
+        let pending: [Int]
+        var page = resume?.page
+        var gathered = resume?.gathered ?? []
+        if let resume {
+            pending = resume.runs
+        } else {
+            var listed = Set<Int>()
+            var complete = true
+            for status in ["queued", "in_progress"] {
+                let path = "/repos/\(repository.fullName)/actions/runs?status=\(status)&per_page=100&exclude_pull_requests=true"
+                let read = await readPages(RunsPage.self, id: id, path: path, owner: .repository(name), token: token, maxPages: Self.maxListingPages, cap: cap, progress: &progress)
+                if let stop = read.stop, let outcome = await repositoryStop(stop, id: id, name: name, run: nil) {
+                    return outcome
+                }
+                let now = clock.instant()
+                for run in read.pages.flatMap(\.workflowRuns) {
+                    listed.insert(run.id)
+                    remember(run, listedAs: status, in: repository, id: id, at: now)
+                }
+                if read.capped, let first = read.first {
+                    progress.cappedListings.append(first.absoluteString)
+                }
+                if read.cutAt != nil {
+                    return .listingCut
+                }
+                complete = complete && read.complete
+            }
+            if complete, let runs = memories[id]?.repositoryMemories[name]?.runs.keys {
+                for run in Set(runs).subtracting(listed) {
+                    dropRun(id, name, run)
+                }
+            }
+            pending = runsNeedingJobs(id, name)
+        }
+
+        for (index, runId) in pending.enumerated() {
+            guard let run = memories[id]?.repositoryMemories[name]?.runs[runId] else {
+                page = nil
+                gathered = []
+                continue
+            }
+            if progress.requests.sent >= cap {
+                return .cut(Resume(runs: Array(pending[index...]), page: page, gathered: gathered))
+            }
+            let path = "/repos/\(repository.fullName)/actions/runs/\(runId)/jobs?filter=latest&per_page=100"
+            let read = await readPages(JobsPage.self, id: id, path: path, from: page, owner: .run(runId), token: token, etagLifetime: Self.jobsETagLifetime, cap: cap, progress: &progress)
+            let readJobs = read.pages.flatMap(\.jobs)
+            progress.busy.formUnion(readJobs.filter { $0.status == "in_progress" }.compactMap(\.runnerName).filter { !$0.isEmpty })
+            let jobs = gathered + readJobs
+            page = nil
+            gathered = []
+            if let cutAt = read.cutAt {
+                return .cut(Resume(runs: Array(pending[index...]), page: cutAt, gathered: jobs))
+            }
+            if let stop = read.stop, let outcome = await repositoryStop(stop, id: id, name: name, run: runId) {
+                return outcome
+            }
+            if read.complete {
+                let now = clock.instant()
+                memories[id]?.repositoryMemories[name]?.runs[runId]?.jobs = jobs
+                memories[id]?.repositoryMemories[name]?.runs[runId]?.jobsConfirmedAt = now
+                memories[id]?.repositoryMemories[name]?.runs[runId]?.jobsReadFor = RunVersion(run.run)
+                memories[id]?.repositoryMemories[name]?.runs[runId]?.confirmedAt = now
+            }
+        }
+        return await readVisibility(id, repository, token: token, cap: cap, progress: &progress) ?? .done
+    }
+
+    private func remember(_ run: GitHubRun, listedAs status: String, in repository: RepositoryInfo, id: Int, at now: ContinuousClock.Instant) {
+        let name = repository.fullName.lowercased()
+        if memories[id]?.repositoryMemories[name] == nil {
+            memories[id]?.repositoryMemories[name] = RepositoryMemory(fullName: repository.fullName)
+        }
+        if memories[id]?.repositoryMemories[name]?.runs[run.id] == nil {
+            memories[id]?.repositoryMemories[name]?.runs[run.id] = RunMemory(run: run, status: status, confirmedAt: now)
+        } else {
+            memories[id]?.repositoryMemories[name]?.runs[run.id]?.run = run
+            memories[id]?.repositoryMemories[name]?.runs[run.id]?.status = status
+            memories[id]?.repositoryMemories[name]?.runs[run.id]?.confirmedAt = now
+        }
+    }
+
+    // Queued runs only when they are new, changed, or their jobs were last confirmed 5 minutes ago, since
+    // most new demand arrives with a new run. In-progress runs every poll, because a needs: job or a
+    // released matrix leg can become queued without the run showing it.
+    private func runsNeedingJobs(_ id: Int, _ name: String) -> [Int] {
+        let runs = memories[id]?.repositoryMemories[name]?.runs.values.map { $0 } ?? []
+        let now = clock.instant()
+        let oldestFirst: (RunMemory, RunMemory) -> Bool = { ($0.run.createdAt, $0.run.id) < ($1.run.createdAt, $1.run.id) }
+        let queued = runs.filter { run in
+            guard run.status == "queued" else {
+                return false
+            }
+            guard let confirmed = run.jobsConfirmedAt, run.jobsReadFor == RunVersion(run.run) else {
+                return true
+            }
+            return now - confirmed >= Self.jobsConfirmationAge
+        }
+        let inProgress = runs.filter { $0.status == "in_progress" }
+        return (queued.sorted(by: oldestFirst) + inProgress.sorted(by: oldestFirst)).map(\.run.id)
+    }
+
+    // Groups inherited from the enterprise are judged by GitHub's own visible_to_repository filter.
+    private func readVisibility(_ id: Int, _ repository: RepositoryInfo, token: String, cap: Int, progress: inout PollProgress) async -> RepositoryOutcome? {
+        let name = repository.fullName.lowercased()
+        let now = clock.instant()
+        if let answer = memories[id]?.visibility[name], now - answer.at < Self.visibilityInterval {
+            return nil
+        }
+        let context = demandContext(installations: [id])
+        let jobs = queuedJobs(in: memories[id]?.repositoryMemories[name])
+        guard jobs.contains(where: { RunnerGroupAccess.needsVisibility($0.job, context: context) }), progress.requests.sent < cap else {
+            return nil
+        }
+        let path = "/orgs/\(repository.owner)/actions/runner-groups?visible_to_repository=\(repository.name)&per_page=100"
+        let read = await readPages(RunnerGroupsPage.self, id: id, path: path, owner: .visibility(name), token: token, cap: cap, progress: &progress)
+        let what = "the runner groups visible to \(name)"
+        switch read.stop {
+        case .held(let hold):
+            return .stopped(.held(hold))
+        case .failed(401, let message):
+            return .stopped(.failed("\(what) answered 401 \(message)"))
+        case .failed(nil, let message):
+            return .stopped(.failed("\(what) got no answer: \(message)"))
+        case .skipped:
+            return nil
+        default:
+            break
+        }
+        guard read.cutAt == nil else {
+            return nil
+        }
+        guard read.complete else {
+            memories[id]?.visibility[name] = nil
+            noteUnread(id, name, "\(what): \(read.stop?.message ?? "the list did not reach its last page")")
+            return nil
+        }
+        memories[id]?.visibility[name] = VisibilityAnswer(groups: Set(read.pages.flatMap(\.runnerGroups).map(\.id)), at: now)
+        return nil
+    }
+
+    // A request that got no usable answer leaves the repository's earlier memory in use, and the poll is
+    // not counted as successful.
+    private func noteUnread(_ id: Int, _ name: String, _ reason: String) {
+        if memories[id]?.unread[name] == nil {
+            memories[id]?.unread[name] = reason
+        }
+    }
+
+    private func repositoryStop(_ stop: PageStop, id: Int, name: String, run: Int?) async -> RepositoryOutcome? {
+        let what = run.map { "the jobs of run \($0) of \(name)" } ?? "the run listings of \(name)"
+        switch stop {
+        case .held(let hold):
+            return .stopped(.held(hold))
+        case .redirected(let status):
+            dropRepository(id, name)
+            memories[id]?.skipped[name] = "answered \(status); the repository was renamed or transferred"
+            memories[id]?.refreshDue = true
+            return .done
+        case .notFound(let message):
+            if let run {
+                dropRun(id, name, run)
+                return nil
+            }
+            dropRepository(id, name)
+            memories[id]?.skipped[name] = "404 \(message)"
+            return .done
+        // Actions: read is granted per installation, so a missing permission shows on every repository,
+        // while one repository's 403 must not stop the others.
+        case .missingPermission(let message):
+            memories[id]?.skipped[name] = "403 \(message)"
+            memories[id]?.forbidden.insert(name)
+            if let memory = memories[id], memory.forbidden.count >= 2, !memory.answeredSinceRefresh {
+                let hold = permissionHold(message)
+                await holds.place(hold, for: pollingKey(id))
+                return .stopped(.held(hold))
+            }
+            return .done
+        case .failed(401, let message):
+            return .stopped(.failed("\(what) answered 401 \(message)"))
+        // A host that does not answer would cost a timeout for every later request, so the installation's
+        // poll ends here and the next one starts with this repository.
+        case .failed(nil, let message):
+            return .stopped(.failed("\(what) got no answer: \(message)"))
+        case .failed:
+            noteUnread(id, name, "\(what): \(stop.message)")
+            return nil
+        case .skipped:
+            return nil
+        }
+    }
+
+    private func dropRepository(_ id: Int, _ name: String) {
+        let runs = Set(memories[id]?.repositoryMemories[name]?.runs.keys.map { $0 } ?? [])
+        memories[id]?.repositoryMemories[name] = nil
+        memories[id]?.visibility[name] = nil
+        let kept = memories[id]?.pages.filter { _, page in
+            switch page.owner {
+            case .repository(let owner), .visibility(let owner):
+                return owner != name
+            case .run(let run):
+                return !runs.contains(run)
+            case .refresh:
+                return true
+            }
+        }
+        memories[id]?.pages = kept ?? [:]
+    }
+
+    private func dropRun(_ id: Int, _ name: String, _ run: Int) {
+        memories[id]?.repositoryMemories[name]?.runs[run] = nil
+        let kept = memories[id]?.pages.filter { $0.value.owner != .run(run) }
+        memories[id]?.pages = kept ?? [:]
+    }
+
+    private func boundRememberedRuns() {
+        var remembered: [(confirmedAt: ContinuousClock.Instant, id: Int, name: String, run: Int)] = []
+        for (id, memory) in memories {
+            for (name, repository) in memory.repositoryMemories {
+                remembered += repository.runs.values.map { ($0.confirmedAt, id, name, $0.run.id) }
+            }
+        }
+        guard remembered.count > Self.maxRememberedRuns else {
+            return
+        }
+        for run in remembered.sorted(by: { $0.confirmedAt < $1.confirmedAt }).prefix(remembered.count - Self.maxRememberedRuns) {
+            dropRun(run.id, run.name, run.run)
+        }
+    }
+
+    private func queuedJobs(in repository: RepositoryMemory?) -> [(job: QueuedJob, observedAt: ContinuousClock.Instant)] {
+        guard let repository else {
+            return []
+        }
+        return repository.runs.values.flatMap { run -> [(job: QueuedJob, observedAt: ContinuousClock.Instant)] in
+            guard let observedAt = run.jobsConfirmedAt else {
+                return []
+            }
+            return run.jobs.compactMap { QueuedJob.demand(from: $0, repository: repository.fullName) }.map { ($0, observedAt) }
+        }
+    }
+
+    private func rememberedJobs() -> [DemandJob] {
+        let context = demandContext(installations: Array(memories.keys))
+        var jobs: [Int: DemandJob] = [:]
+        for memory in memories.values {
+            for repository in memory.repositoryMemories.values {
+                for (job, observedAt) in queuedJobs(in: repository) {
+                    if let known = jobs[job.id], known.observedAt >= observedAt {
+                        continue
+                    }
+                    jobs[job.id] = DemandJob(job: job, match: JobRouting.match(job, context: context), observedAt: observedAt)
+                }
+            }
+        }
+        return jobs.values.sorted { ($0.job.createdAt, $0.job.id) < ($1.job.createdAt, $1.job.id) }
+    }
+
+    private func demandContext(installations: [Int]) -> DemandContext {
+        var repositories: [String: RepositoryInfo] = [:]
+        var groups: [String: OrganizationGroups] = [:]
+        for id in installations {
+            guard let memory = memories[id] else {
+                continue
+            }
+            repositories.merge(memory.repositories ?? [:]) { first, _ in first }
+            for (organization, found) in memory.groups {
+                var visible: [Int: Set<Int>] = [:]
+                for (name, answer) in memory.visibility where JobRouting.owner(of: name) == organization {
+                    if let repository = memory.repositories?[name] {
+                        visible[repository.id] = answer.groups
+                    }
+                }
+                groups[organization] = OrganizationGroups(
+                    groups: found.groups,
+                    selectedRepositories: found.selectedRepositories,
+                    unreadable: found.unreadable,
+                    visibleGroups: visible
+                )
+            }
+        }
+        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups)
+    }
 
     private func readPages<Page: Decodable>(
         _ type: Page.Type,
         id: Int,
         path: String,
+        from start: URL? = nil,
+        owner: PageOwner,
         token: String,
+        maxPages: Int? = nil,
+        etagLifetime: Duration? = nil,
+        cap: Int? = nil,
         progress: inout PollProgress
     ) async -> PageRead<Page> {
         var read = PageRead<Page>()
-        guard var url = try? host.endpoint(path) else {
+        guard let first = try? host.endpoint(path) else {
             read.stop = .failed(status: nil, message: "\(path) is not a valid URL")
             return read
         }
+        read.first = first
+        var url = start ?? first
         var visited = Set<String>()
         while true {
+            if let cap, progress.requests.sent >= cap {
+                read.cutAt = url
+                read.capped = true
+                return read
+            }
             let key = url.absoluteString
             visited.insert(key)
             let now = clock.instant()
@@ -394,7 +799,8 @@ actor GitHubDemandClient {
                 return read
             }
             let remembered = memories[id]?.pages[key]
-            let request = GitHubRequest(method: "GET", url: url, token: token, ifNoneMatch: remembered?.etag)
+            let usable = remembered.flatMap { page in etagLifetime.map { now - page.deliveredAt < $0 } ?? true } ?? false
+            let request = GitHubRequest(method: "GET", url: url, token: token, ifNoneMatch: usable ? remembered?.etag : nil)
             let exchange = await send(request, key: pollingKey(id))
             progress.count(exchange)
             if let response = exchange.response {
@@ -413,11 +819,11 @@ actor GitHubDemandClient {
                 next = GitHubTransport.nextPage(link: link, host: host)
                 leftHost = next == nil && Self.hasNextLink(link)
                 memories[id]?.pages[key] = response.header("etag").map {
-                    PageMemory(etag: $0, body: response.body, next: next, leftHost: leftHost, deliveredAt: now, confirmedAt: now)
+                    PageMemory(etag: $0, body: response.body, next: next, leftHost: leftHost, owner: owner, deliveredAt: now, confirmedAt: now)
                 }
                 read.pages.append(page)
             case .notModified:
-                guard let remembered, let response = exchange.response, let page = try? Self.decoder().decode(Page.self, from: remembered.body) else {
+                guard usable, let remembered, let response = exchange.response, let page = try? Self.decoder().decode(Page.self, from: remembered.body) else {
                     memories[id]?.pages[key] = nil
                     read.stop = .failed(status: 304, message: "\(url.path) answered 304 without a remembered body")
                     return read
@@ -439,8 +845,17 @@ actor GitHubDemandClient {
                 read.stop = PageStop(exchange)
                 return read
             }
+            if owner != .refresh {
+                memories[id]?.answeredSinceRefresh = true
+            }
+            // Listings with status return at most 1,000 runs, so one that reaches page 10 may be missing some.
+            if let maxPages, read.pages.count >= maxPages {
+                read.capped = true
+                return read
+            }
             guard let next else {
                 read.complete = !leftHost
+                read.capped = leftHost
                 return read
             }
             guard !visited.contains(next.absoluteString) else {
@@ -646,11 +1061,19 @@ private enum Exchange {
     }
 }
 
+private enum PageOwner: Hashable {
+    case refresh
+    case repository(String)
+    case run(Int)
+    case visibility(String)
+}
+
 private struct PageMemory {
     let etag: String
     let body: Data
     var next: URL?
     var leftHost: Bool
+    let owner: PageOwner
     let deliveredAt: ContinuousClock.Instant
     var confirmedAt: ContinuousClock.Instant
 }
@@ -701,13 +1124,18 @@ private enum PageStop {
 }
 
 private struct PageRead<Page> {
+    var first: URL?
     var pages: [Page] = []
     var complete = false
+    var capped = false
+    var cutAt: URL?
     var stop: PageStop?
 }
 
 private struct PollProgress {
     var requests = RequestCount()
+    var busy = Set<String>()
+    var cappedListings: [String] = []
 
     mutating func count(_ exchange: Exchange) {
         switch exchange {
@@ -736,6 +1164,61 @@ private enum RefreshOutcome {
     case failed(String)
 }
 
+private enum RepositoryOutcome {
+    case done
+    case cut(Resume)
+    case listingCut
+    case stopped(InstallationStatus.State)
+}
+
+// Where the cap stopped a repository: the runs whose jobs are still to read, the page of the first one,
+// and the jobs its earlier pages gave.
+private struct Resume {
+    let runs: [Int]
+    let page: URL?
+    let gathered: [GitHubJob]
+}
+
+private struct Cursor {
+    let repository: String
+    let resume: Resume?
+}
+
+private struct RunVersion: Equatable {
+    let updatedAt: Date
+    let runAttempt: Int?
+
+    init(_ run: GitHubRun) {
+        updatedAt = run.updatedAt
+        runAttempt = run.runAttempt
+    }
+}
+
+private struct RunMemory {
+    var run: GitHubRun
+    var status: String
+    var jobs: [GitHubJob] = []
+    var jobsConfirmedAt: ContinuousClock.Instant?
+    var jobsReadFor: RunVersion?
+    var confirmedAt: ContinuousClock.Instant
+
+    init(run: GitHubRun, status: String, confirmedAt: ContinuousClock.Instant) {
+        self.run = run
+        self.status = status
+        self.confirmedAt = confirmedAt
+    }
+}
+
+private struct RepositoryMemory {
+    let fullName: String
+    var runs: [Int: RunMemory] = [:]
+}
+
+private struct VisibilityAnswer {
+    let groups: Set<Int>
+    let at: ContinuousClock.Instant
+}
+
 private struct InstallationMemory {
     var organizations: [String] = []
     var repositoryTargets: [String] = []
@@ -745,7 +1228,13 @@ private struct InstallationMemory {
     var lastRefresh: ContinuousClock.Instant?
     var refreshDue = false
     var skipped: [String: String] = [:]
+    var unread: [String: String] = [:]
     var missingTargets: [String: String] = [:]
+    var forbidden = Set<String>()
+    var answeredSinceRefresh = false
+    var cursor: Cursor?
+    var repositoryMemories: [String: RepositoryMemory] = [:]
+    var visibility: [String: VisibilityAnswer] = [:]
     var pages: [String: PageMemory] = [:]
     var notBefore: [String: ContinuousClock.Instant] = [:]
 }
@@ -816,4 +1305,12 @@ private struct GroupRepositoriesPage: Decodable {
     }
 
     let repositories: [Repository]
+}
+
+private struct RunsPage: Decodable {
+    let workflowRuns: [GitHubRun]
+}
+
+private struct JobsPage: Decodable {
+    let jobs: [GitHubJob]
 }

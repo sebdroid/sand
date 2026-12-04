@@ -17,6 +17,14 @@ struct GitHubJob: Decodable, Sendable {
     let htmlUrl: String?
 }
 
+struct GitHubRun: Decodable, Sendable {
+    let id: Int
+    let status: String?
+    let createdAt: Date
+    let updatedAt: Date
+    let runAttempt: Int?
+}
+
 struct QueuedJob: Sendable, Equatable, Hashable {
     let id: Int
     let runId: Int
