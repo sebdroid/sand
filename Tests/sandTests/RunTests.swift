@@ -132,7 +132,28 @@ struct RunTests {
               - { appId: 1, privateKeyPath: \(try s.key("k")), organizations: [acme], offers: [] }
             """)
 
-        #expect(throws: ValidationError.self) { try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector)) }
+        let failure = #expect(throws: CommandFailure.self) { try Run.check(config, path: "/x/sand.yml", only: [], validator: ConfigValidator(detector: s.detector)) }
+
+        #expect(failure?.exitCode == EX_CONFIG)
+        #expect(failure?.problems == ["/x/sand.yml: \(Run.nothingToServe(config) ?? "")"])
+    }
+
+    @Test func anOnlyNameTheConfigDoesNotKnowIsABadCommandLine() throws {
+        let s = try Setup()
+        let config = try s.config(Self.warmOnly)
+
+        let error = #expect(throws: ValidationError.self) { try Run.check(config, path: "sand.yml", only: ["plain", "nope"], validator: ConfigValidator(detector: s.detector)) }
+
+        #expect(error?.message == "--only: unknown runner type or runners entry 'nope'; known: plain.")
+    }
+
+    @Test func configErrorsComeBeforeAnUnknownOnlyName() throws {
+        let s = try Setup()
+        let config = try load(Self.warmOnly.replacingOccurrences(of: "KEY", with: "/nonexistent/key.pem"))
+
+        let failure = #expect(throws: CommandFailure.self) { try Run.check(config, path: "/x/sand.yml", only: ["nope"], validator: ConfigValidator(detector: s.detector)) }
+
+        #expect(failure?.problems == ["/x/sand.yml: runner plain: Private key not found at /nonexistent/key.pem."])
     }
 
     @Test func aWarmZeroEntryBuildsNoRunnerAndAddsTheScheduler() async throws {
@@ -166,16 +187,13 @@ struct RunTests {
         let slots = try #require(setup.runners.first?.macOSSlots)
         let quiet = Logger(label: "test", minimumLevel: .critical)
 
+        // If lin-1 held a reservation, mac-2 would wait for it and the suite's time limit would end the test.
         let first = Task { try await slots.acquireWarm("mac-1", guest: .macos, logger: quiet) }
         let second = Task { try await slots.acquireWarm("mac-2", guest: .macos, logger: quiet) }
-        for _ in 0..<500 where await slots.holders().count < 2 {
-            try await Task.sleep(nanoseconds: 2_000_000)
-        }
-        let holders = await slots.holders()
-        first.cancel()
-        second.cancel()
+        #expect(try await first.value)
+        #expect(try await second.value)
 
-        #expect(holders == [.warm("mac-1"), .warm("mac-2")])
+        #expect(await slots.holders() == [.warm("mac-1"), .warm("mac-2")])
         #expect(try await slots.acquireWarm("lin-1", guest: .linux, logger: quiet) == false)
     }
 
@@ -223,10 +241,11 @@ struct RunTests {
         let s = try Setup()
         let holder = try OnDemandStateStore.open(directory: s.stateDirectory)
 
-        let error = await #expect(throws: RunStateError.self) { try await s.make(try s.config(Self.mixed)) }
+        let failure = await #expect(throws: CommandFailure.self) { try await s.make(try s.config(Self.mixed)) }
 
-        #expect(error == .locked(holder: "pid \(getpid())"))
-        #expect(String(describing: error!) == "another sand run (pid \(getpid())) runs on-demand runners on this Mac; one of them per Mac keeps one count of macOS slots")
+        #expect(failure == CommandFailure(problems: [RunStateError.locked(holder: "pid \(getpid())").description]))
+        #expect(failure?.problems == ["another sand run (pid \(getpid())) runs on-demand runners on this Mac; one of them per Mac keeps one count of macOS slots"])
+        #expect(failure?.exitCode == EX_CONFIG)
         _ = holder
     }
 
@@ -237,10 +256,13 @@ struct RunTests {
         try Data("not json".utf8).write(to: URL(fileURLWithPath: path))
         let recovery = "move \(path) aside, delete leftover <name>-od<n> VMs with tart delete, and remove their runners in GitHub's runner settings"
 
-        let error = await #expect(throws: RunStateError.self) { try await s.make(try s.config(Self.mixed)) }
+        let failure = await #expect(throws: CommandFailure.self) { try await s.make(try s.config(Self.mixed)) }
         let warm = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(String(describing: error!).hasSuffix(recovery))
+        #expect(failure?.exitCode == EX_CONFIG)
+        #expect(failure?.problems.count == 1)
+        #expect(failure?.problems.first?.hasPrefix("sand run cannot tell which on-demand VMs and runners are its own: ") == true)
+        #expect(failure?.problems.first?.hasSuffix(recovery) == true)
         #expect(warm.runners.map(\.vmName) == ["plain"] && warm.scheduler == nil)
         #expect(s.lines.count(recovery) == 1)
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "not json")

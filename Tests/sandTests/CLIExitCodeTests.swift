@@ -373,6 +373,36 @@ struct CLIExitCodeTests {
         #expect(Self.stderr(result).hasPrefix("Error: cannot open log file /"))
     }
 
+    @Test(arguments: [["run"], ["run", "--dry-run"]])
+    func anUnknownOnlyNameExitsUsage(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_USAGE), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig.replacingOccurrences(of: #"name: """#, with: "name: slot"))
+            await Sand.main(command + ["--config", path, "--only", "nope"])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: --only: unknown runner type or runners entry 'nope'; known: slot.\n"))
+        #expect(output.contains("Usage:"))
+    }
+
+    @Test(arguments: [["run"], ["run", "--dry-run"]])
+    func aConfigThatServesNothingExitsConfig(_ command: [String]) async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
+            let path = try SandExitCodeTests.prepareHost(config: """
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden } } }
+            github:
+              - { appId: 1, privateKeyPath: @DIR@/key.pem, organizations: [acme], offers: [] }
+            """)
+            let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
+            #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o600]))
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: /"))
+        #expect(output.hasSuffix("/sand.yml: Nothing to serve: no github entry offers box, and this config has no runners entries. sand validate shows how the config resolves.\n"))
+        #expect(!output.contains("Usage:"))
+    }
+
     @Test func logFileFromTheEnvironmentThatCannotBeOpenedExitsConfig() async {
         await #expect(processExitsWith: .exitCode(EX_CONFIG)) {
             let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])

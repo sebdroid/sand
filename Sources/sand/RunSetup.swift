@@ -129,7 +129,12 @@ struct RunSetup: Sendable {
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
         let plan = RunPlan(config: config, only: only, guest: guest)
-        let opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
+        let opened: (store: OnDemandStateStore, state: OnDemandState)?
+        do {
+            opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
+        } catch let refusal as RunStateError {
+            throw CommandFailure(problems: [refusal.description])
+        }
         let records = opened.flatMap { opened in
             plan.servesOnDemand || !opened.state.runners.isEmpty ? opened : nil
         }
