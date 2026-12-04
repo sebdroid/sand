@@ -1,20 +1,19 @@
 # Running sand on an EC2 Mac
 
-What is specific to EC2 Mac instances. The launchd job, the wrapper and how to restart them are in [headless-mac.md](headless-mac.md).
+This guide covers what is specific to EC2 Mac instances. [headless-mac.md](headless-mac.md) explains the launchd job, the wrapper and how to restart them.
 
-Mac instances run on Dedicated Hosts with a 24 hour minimum allocation, and a stopped or terminated instance leaves the host scrubbing for up to 4.5 hours. Debug on a live instance by re-running bootstrap phases rather than relaunching.
+Mac instances run on Dedicated Hosts with a 24 hour minimum allocation, and the host can spend up to 4.5 hours scrubbing after you stop or terminate an instance, so debug on a live instance by re-running bootstrap phases rather than relaunching it.
 
 ## Launch settings
 
-Any Apple silicon Mac instance type works; `mac1.metal` does not, because it is Intel and Tart needs Apple silicon. See [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/) for the current list. Memory is shared by the host and its VMs, so size for both.
+Any Apple silicon Mac instance type works; `mac1.metal` does not, because it is Intel and Tart needs Apple silicon. See [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/) for the current list. The host and its VMs share memory, so pick an instance with enough for both.
 
 | Setting | Value |
 | --- | --- |
 | AMI | an Amazon macOS AMI (Softnet needs macOS 26 or later) |
 | Root volume | gp3, encrypted, 10,000 IOPS, 400 MiB/s, sized for your images |
-| Metadata options | `HttpTokens=required`, `HttpPutResponseHopLimit=1`, `HttpEndpoint=enabled` |
 | Security group | no inbound rules; egress on 443 |
-| Instance profile | the role below |
+| Instance profile | the role below, if the config and key come from Parameter Store |
 
 ```
 aws ec2 allocate-hosts --instance-type mac-m4pro.metal --availability-zone <az> --quantity 1
@@ -24,12 +23,13 @@ aws ec2 run-instances \
   --placement Tenancy=host,HostId=<host-id> \
   --subnet-id <subnet> --security-group-ids <sg> \
   --iam-instance-profile Name=<profile> \
-  --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled \
   --block-device-mappings 'DeviceName=<root-device>,Ebs={VolumeSize=500,VolumeType=gp3,Iops=10000,Throughput=400,Encrypted=true}' \
   --user-data file://docs/ec2-mac/user-data.sh
 ```
 
 Leave out `--user-data` the first time and run the phases by hand.
+
+None of the settings under [Hardening](#hardening) are needed for sand to work, and all of them can be applied to a running instance later.
 
 ## Instance role and parameters
 
@@ -40,7 +40,7 @@ aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureStri
 aws ssm put-parameter --name /sand/prod/sand.yml --type String --value file://sand.yml
 ```
 
-The role only needs to read that prefix (plus `kms:Decrypt` if you use a customer managed key, and `AmazonSSMManagedInstanceCore` for Session Manager):
+The role only needs to read that prefix:
 
 ```json
 {
@@ -55,6 +55,8 @@ The role only needs to read that prefix (plus `kms:Decrypt` if you use a custome
 }
 ```
 
+Add `kms:Decrypt` if you use a customer managed key, and attach `AmazonSSMManagedInstanceCore` if you want Session Manager.
+
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
 
 ## The bootstrap script
@@ -64,9 +66,9 @@ Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` 
 | Phase | What it does |
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
-| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store, validates the config and pulls the images |
+| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store, validates the config and pulls missing images |
 | `start` | loads the pf job if installed, then the sand job |
-| `verify` | runs `sand doctor` and `sand validate`, checks the pf rules and the job, and waits for a VM that accepts SSH |
+| `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH |
 
 ```
 sudo ./sand-host-bootstrap.sh --phase install \
@@ -99,20 +101,48 @@ shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds
   sand-host-bootstrap.sh sand-launch.sh sand-pf-load.sh > SHA256SUMS
 ```
 
-## Instance metadata protection
+## Hardening
 
-CI guests must not reach the instance role's credentials at `169.254.169.254`. IMDSv2 with a hop limit of 1 is the first layer. On top of it, use `pf`, Softnet or both:
+Nothing in this section is needed for sand to work. It limits what a CI job can reach from inside a guest, and how much of it you want depends on whether the host keeps an instance role.
+
+### Instance metadata
+
+An instance role's credentials are not stored on the Mac. Anything on the instance fetches them from the metadata service at `169.254.169.254`, and a guest's traffic reaches that address through the host. So what matters is whether there is anything behind that address worth taking:
+
+| The host needs | Setup | What a guest could take |
+| --- | --- | --- |
+| no AWS access | no instance profile, and the metadata service turned off after the first boot | nothing |
+| the role only to fetch the config and key | run `install` and `configure`, turn the metadata service off, then run `start` | nothing |
+| the role while sand runs | require tokens, keep the hop limit at 1, and block guests as described below | the role's credentials, if the block fails |
+
+You can set the [metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html) at launch with `--metadata-options`, or [change them on a running instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-existing-instances.html), where they take effect without a restart:
+
+```
+aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1 --http-endpoint enabled
+aws ec2 modify-instance-metadata-options --instance-id <id> --http-endpoint disabled
+```
+
+- `HttpTokens=required` turns off the older protocol, in which one plain request returns the role's credentials. A client then has to ask for a session token first. The AWS CLI, EC2 macOS Init and SSM Agent already do, so nothing on the host changes.
+- `HttpPutResponseHopLimit=1` lets the response that carries the token travel one network hop. AWS describes this for containers and not for VMs behind a host's NAT, so do not count on it alone to stop a guest.
+- `HttpEndpoint=disabled` turns the service off. User data and the key pair's public key are [delivered through it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html), so leave it on for the first boot. With it off, the AWS CLI and Session Manager have no credentials, so the `configure` phase cannot read Parameter Store and you put the config and the key in place by hand, as in [headless-mac.md](headless-mac.md).
+
+User data runs every phase in one go, so with that flow the service is still on when sand starts. Use the block below as well, which `user-data.sh` turns on by default.
+
+### Blocking guests from the metadata address
+
+If the host keeps its instance role, CI guests must not reach the role's credentials. There are two ways to block them. Softnet is the recommended one. Use `pf` on its own where the host cannot run Softnet, or alongside Softnet for the runners that do not use it:
 
 | | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
 | --- | --- | --- |
 | Blocks | the metadata address only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs |
 | Scope | every guest on Tart's default network | each runner that sets it |
 | Needs | root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
-| Pick it when | the host cannot run Softnet, or as a backstop for runners without it | jobs should reach nothing but the internet |
 
-With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops guest traffic to the metadata address on Tart's NAT bridge (`--guest-if`, default `bridge100`) and subnet (`--guest-net`, default `192.168.64.0/24`); check both while a VM runs and override them if they differ. Softnet guests get their own vmnet bridge and a random private `/29`, so these rules may not match them; Softnet's own filter is what blocks them.
+With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops guest traffic to the metadata address on Tart's NAT bridge and subnet. The bridge defaults to `bridge100` and the subnet to `192.168.64.0/24`. Check both while a VM runs, and override them with `--guest-if` and `--guest-net` if they differ. Softnet guests get their own vmnet bridge and a random private `/29`, so these rules may not match them, and Softnet's own filter blocks them instead.
 
-A root job (`dev.sand.pf-guest-imds`) re-checks the rules every 10 seconds (pf has no way to report a change), reloads them if needed, and writes a marker only while they are in force. With `--block-imds` the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the job also sends sand SIGTERM, so it stops its VMs and the jobs in them, and the wrapper keeps it stopped until the rules are back.
+Because pf cannot report a change, a root job (`dev.sand.pf-guest-imds`) re-checks the rules every 10 seconds, reloads them if needed, and writes a marker only while they are in force. With `--block-imds` the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the root job also sends sand SIGTERM so that sand stops its VMs and the CI jobs in them, and the wrapper keeps sand stopped until the rules are back.
+
+### Letting jobs use the instance role
 
 To let jobs use the instance role on purpose, leave out `--block-imds` (`BLOCK_IMDS=0` in `user-data.sh`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
 
@@ -120,12 +150,12 @@ To let jobs use the instance role on purpose, leave out `--block-imds` (`BLOCK_I
 aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2
 ```
 
-Every job can then act as the instance role, which here can read the config and the GitHub App key. `aws-actions/configure-aws-credentials` does not need this: OIDC and keys from secrets only talk to GitHub and AWS STS (on Softnet, allow your STS endpoint's subnet if the VPC resolves it to a private address). Only its "AssumeRole using existing credentials" mode, which starts from the runner's own credentials, reads instance metadata.
+Every job can then act as the instance role, which in this setup can read the config and the GitHub App key. [`aws-actions/configure-aws-credentials`](https://github.com/aws-actions/configure-aws-credentials) does not need this, because with OIDC or keys from secrets it only talks to GitHub and AWS STS. Only its "AssumeRole using existing credentials" mode, which starts from the runner's own credentials, reads instance metadata. On Softnet, if the VPC resolves your STS endpoint to a private address, allow that subnet.
 
 ## Logs
 
-`/var/log/sand-bootstrap.log`, `~ec2-user/Library/Logs/sand.log`, `~ec2-user/Library/Logs/sand-launchd.log`, `/var/log/sand-pf-guest-imds.log` and `/var/log/amazon/ec2/ec2-macos-init.log`.
+Look in `/var/log/sand-bootstrap.log`, `~ec2-user/Library/Logs/sand.log`, `~ec2-user/Library/Logs/sand-launchd.log`, `/var/log/sand-pf-guest-imds.log` and `/var/log/amazon/ec2/ec2-macos-init.log`.
 
 ## Next steps
 
-A Terraform module for the host and instance, a baked AMI with the `install` phase done, and Systems Manager documents for day-2 steps are not built yet.
+There is no Terraform module for the host and instance yet, no AMI with the `install` phase baked in, and no Systems Manager documents for day-to-day tasks.

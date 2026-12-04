@@ -19,6 +19,7 @@ runners:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
+        refresh: never
       ssh:
         user: ${SAND_E2E_SSH_USER}
         password: ${SAND_E2E_SSH_PASSWORD}
@@ -44,10 +45,10 @@ cleanup() {
 trap cleanup EXIT
 
 register_e2e_artifacts "$config" "$log"
-sand_pid=$(start_sand_run "$config" "$log")
+start_sand_run "$config" "$log"
 
 wait_for_vm_running "$runner" 180
 wait_for_vm_restarted "$runner" 180
 
-stop_process "$sand_pid" TERM 20
+stop_process "$sand_pid" TERM 60
 wait_for_vm_stopped_or_absent "$runner" 180

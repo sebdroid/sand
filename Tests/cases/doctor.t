@@ -11,4 +11,6 @@ if [ -n "${SAND_E2E_SKIP_DOCTOR:-}" ]; then
   exit 0
 fi
 
-"$SAND_BIN" doctor
+workdir=$(mktemp_dir)
+trap 'cleanup_dir "$workdir"' EXIT
+(cd "$workdir" && "$SAND_BIN" doctor)

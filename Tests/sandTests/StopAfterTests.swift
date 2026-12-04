@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.timeLimit(.minutes(1)))
 struct StopAfterTests {
     private enum Scenario {
         case sshNeverReady
@@ -26,7 +27,7 @@ struct StopAfterTests {
         func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
             if executable == "ssh" || executable == "scp" {
                 if case .sshNeverReady = scenario {
-                    throw ProcessRunnerError.failed(exitCode: 5, stdout: "", stderr: "denied", command: [executable] + arguments)
+                    throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "ssh: connect to host 10.0.0.2 port 22: Connection refused\n", command: [executable] + arguments)
                 }
                 return ProcessResult(stdout: "", stderr: "", exitCode: 0)
             }
@@ -146,7 +147,7 @@ struct StopAfterTests {
 
     @Test func cancellingAnEarlyEndingRunnerReportsCancellationNotAFailedRun() async throws {
         let fake = VMFake(.sshNeverReady)
-        let task = Task { try await makeRunner(fake, stopAfter: 3, connectMaxRetries: nil).run() }
+        let task = Task { try await makeRunner(fake, stopAfter: 3, connectMaxRetries: 1_000_000).run() }
         for _ in 0..<200 where fake.clones < 1 {
             try await Task.sleep(nanoseconds: 50_000_000)
         }

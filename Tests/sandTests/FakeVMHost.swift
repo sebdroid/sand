@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-/// Answers the tart and sshpass calls of `Runner.runOnce` so a Runner can run without a VM.
+/// Answers the tart and ssh calls of `Runner.runOnce` so a Runner can run without a VM.
 /// SSH handlers are picked by a substring of the remote command and get the 1-based call number for it.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
@@ -90,6 +90,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     }
 
     private func tart(_ arguments: [String]) async throws -> ProcessResult {
+        lock.withLock { calls["tart \(arguments.first ?? "")", default: 0] += 1 }
         switch arguments.first {
         case "list":
             let running = lock.withLock { vmRunning }
@@ -162,7 +163,12 @@ func makeRunner(
     ssh: Config.SSH = .standard,
     provisioner: Config.Provisioner? = nil,
     github: GitHubService? = nil,
-    healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
+    healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
+    stopAfter: Int? = 1,
+    shutdownCoordinator: VMShutdownCoordinator? = nil,
+    control: RunnerControl = RunnerControl(),
+    logLevel: LogLevel = .critical,
+    logSink: LogFileSink? = nil
 ) -> Runner {
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
@@ -181,7 +187,7 @@ func makeRunner(
         provisioner: provisioner ?? .init(type: .script, script: .init(run: provisionerRun), github: nil),
         preRun: preRun,
         postRun: postRun,
-        stopAfter: 1,
+        stopAfter: stopAfter,
         healthCheck: healthCheck
     )
     return Runner(
@@ -191,12 +197,12 @@ func makeRunner(
         runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(),
         config: config,
-        shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-        control: RunnerControl(),
+        shutdownCoordinator: shutdownCoordinator ?? VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+        control: control,
         vmName: host.vmName,
         logLabel: host.vmName,
-        logLevel: .critical,
-        logSink: nil,
+        logLevel: logLevel,
+        logSink: logSink,
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: healthCheckProbeTimeout
