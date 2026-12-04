@@ -70,6 +70,21 @@ struct PrivateKeyPermissionTests {
         #expect(issues(privateKeyPath: looseLink.path).count == 1)
     }
 
+    @Test func keyThatIsADirectoryIsOnlyAnError() throws {
+        let directory = try makeKey(mode: 0o600).deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        #expect(issues(privateKeyPath: directory.path) == [
+            ConfigValidationIssue(severity: .error, message: "runner runner-1: Private key at \(directory.path) is a directory.")
+        ])
+    }
+
+    @Test func keyThatCannotBeReadIsAnError() throws {
+        let key = try makeKey(mode: 0o200)
+        #expect(issues(privateKeyPath: key.path) == [
+            ConfigValidationIssue(severity: .error, message: "runner runner-1: Private key at \(key.path) cannot be read.")
+        ])
+    }
+
     @Test func missingKeyOnlyReportsTheMissingFileError() {
         let result = issues(privateKeyPath: "/nonexistent/sand-key.pem")
         #expect(result.count == 1)

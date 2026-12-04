@@ -298,7 +298,7 @@ struct CLIExitCodeTests {
         unsetenv("SAND_LOG_FILE")
         let path = dir.appendingPathComponent("sand.yml").path
         if let yaml {
-            try yaml.write(toFile: path, atomically: true, encoding: .utf8)
+            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).write(toFile: path, atomically: true, encoding: .utf8)
         }
         return path
     }
@@ -393,5 +393,29 @@ struct CLIExitCodeTests {
         }
         #expect(Self.stderr(result).contains("- [error] required commands not found in PATH: tart, ssh, scp\n"))
         #expect(Self.stderr(result).contains("- [error] config file not found: /"))
+    }
+
+    @Test func unreadableGitHubKeyExitsConfigBeforeItIsRead() async {
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) {
+            let path = try SandExitCodeTests.prepareHost(config: """
+            runners:
+              - name: slot
+                vm:
+                  source:
+                    type: oci
+                    image: ghcr.io/acme/vm:latest
+                provisioner:
+                  type: github
+                  config:
+                    appId: 1
+                    organization: acme
+                    privateKeyPath: @DIR@/key.pem
+                    runnerName: slot
+            """)
+            let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
+            #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
+            await Sand.main(["run", "--config", path])
+        }
+        #expect(Self.stderr(result).hasSuffix("/key.pem cannot be read.\n"))
     }
 }
