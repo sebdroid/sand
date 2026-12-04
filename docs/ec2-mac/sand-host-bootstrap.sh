@@ -93,14 +93,21 @@ store_kind=
 key_source=
 config_source=
 store_read=0
-trap '[[ -z $work ]] || rm -rf "$work"' EXIT
+last_note=
+explained=0
+# A command that fails without a message of its own would otherwise end the script in silence.
+finish() {
+  [[ -z $work ]] || rm -rf "$work"
+  (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
+}
+trap 'finish $?' EXIT
 # zsh skips the EXIT trap when a signal kills it, and the work directory can hold the key.
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
-die() { print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
+note() { last_note="$*"; print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
+die() { explained=1; print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
 
 while (( $# > 0 )); do
   case $1 in
