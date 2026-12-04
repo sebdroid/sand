@@ -50,15 +50,11 @@ struct ReloadCarry: Codable, Sendable, Equatable {
     let sha256: String
     let runs: [String: Int]
 
-    static func fileURL(directory: URL) -> URL {
-        directory.appendingPathComponent(fileName)
-    }
-
     // Replaced in one rename, so a reader never sees half of it.
-    static func write(_ snapshot: ConfigSnapshot, directory: URL) throws -> URL {
+    static func write(_ snapshot: ConfigSnapshot, directory: URL, name: String = fileName) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let url = fileURL(directory: directory)
-        let temporary = directory.appendingPathComponent(".\(fileName).\(getpid())")
+        let url = directory.appendingPathComponent(name)
+        let temporary = directory.appendingPathComponent(".\(name).\(getpid())")
         unlink(temporary.path)
         let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {

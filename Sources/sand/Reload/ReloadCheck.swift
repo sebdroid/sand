@@ -51,14 +51,11 @@ struct ReloadCheck: Sendable {
 
     func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) -> ReloadVerdict {
         let config: Config
-        do {
-            config = try Config.loadForCommand(snapshot)
-        } catch {
-            return .invalid(.content, Self.describe(error))
-        }
-        let start = StartCheck(config, only: only, validator: ConfigValidator(detector: guestDetector))
-        guard start.problems.isEmpty else {
-            return .invalid(Self.onlyKeyFileProblems(start, config: config) ? .environment : .content, start.problems)
+        switch Self.startChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
+        case .valid(let checked):
+            config = checked
+        case let invalid:
+            return invalid
         }
         let missing = missingCommands(["tart", "ssh", "scp"])
         guard missing.isEmpty else {
@@ -69,6 +66,21 @@ struct ReloadCheck: Sendable {
             try RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
         } catch {
             return .invalid(.environment, Self.describe(error))
+        }
+        return .valid(config)
+    }
+
+    // The checks a start makes of the file itself: it loads, and the validator, --only and nothing to serve pass.
+    static func startChecks(_ snapshot: ConfigSnapshot, only: [String], validator: ConfigValidator) -> ReloadVerdict {
+        let config: Config
+        do {
+            config = try Config.loadForCommand(snapshot)
+        } catch {
+            return .invalid(.content, describe(error))
+        }
+        let start = StartCheck(config, only: only, validator: validator)
+        guard start.problems.isEmpty else {
+            return .invalid(onlyKeyFileProblems(start, config: config) ? .environment : .content, start.problems)
         }
         return .valid(config)
     }

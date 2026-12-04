@@ -118,3 +118,42 @@ final class SignalHandler: @unchecked Sendable {
         exit(128 + signalValue)
     }
 }
+
+// SIGHUP asks sand run to reload. It is ignored from the start, so one that comes before the handler is attached is
+// kept for it instead of ending sand.
+final class HangupSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+    private var pending = 0
+    private let source: DispatchSourceSignal
+
+    init() {
+        signal(SIGHUP, SIG_IGN)
+        source = DispatchSource.makeSignalSource(signal: SIGHUP, queue: DispatchQueue.global())
+        source.setEventHandler { [weak self] in
+            self?.received()
+        }
+        source.resume()
+    }
+
+    func attach(_ handler: @escaping @Sendable () -> Void) {
+        let pending = lock.withLock { () -> Int in
+            self.handler = handler
+            defer { self.pending = 0 }
+            return self.pending
+        }
+        for _ in 0..<pending {
+            handler()
+        }
+    }
+
+    private func received() {
+        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+            if self.handler == nil {
+                pending += 1
+            }
+            return self.handler
+        }
+        handler?()
+    }
+}

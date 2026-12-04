@@ -50,20 +50,25 @@ struct Run: AsyncParsableCommand {
     var only: [String] = []
 
     mutating func run() async throws {
+        // First, so a SIGHUP during start is kept for the reload instead of ending sand.
+        let hangups = dryRun ? nil : HangupSignal()
         let carry = dryRun ? nil : ReloadCarry.take()
+        let launchPath = LaunchPath.current()
+        let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
-        if let carry {
+        if carry != nil {
             logger.info("started by a reload")
-            carry.remove()
         }
         try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
-        let snapshot = try ConfigFile.readForCommand(path: config)
-        let config = try Config.loadForCommand(snapshot)
         let guestDetector = GuestOSDetector()
-        for warning in try Self.check(config, path: self.config, only: only, validator: ConfigValidator(detector: guestDetector)) {
+        let reloadLogger = Logger(label: "sand.reload", minimumLevel: level, sink: logSink)
+        let start = try Self.startConfig(path: self.config, only: only, validator: ConfigValidator(detector: guestDetector), carry: carry, logger: reloadLogger)
+        let (snapshot, config) = (start.snapshot, start.config)
+        carry?.remove()
+        for warning in start.warnings {
             logger.warning("\(warning.message)")
         }
         let processRunner = SystemProcessRunner()
@@ -72,25 +77,94 @@ struct Run: AsyncParsableCommand {
             return
         }
 
-        let setup = try await RunSetup.make(
-            config: config,
-            only: only,
-            level: level,
-            logSink: logSink,
-            processRunner: processRunner,
-            guestDetector: guestDetector,
-            stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
-            carriedRuns: carry?.runs ?? [:],
-            logger: logger
+        // The bootstrap script reads what runs from this line.
+        let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
+            logger.info("running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)")
+        }
+        started(snapshot)
+        let only = only
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let controller = ReloadController(
+            running: snapshot,
+            checker: FullReloadCheck(
+                base: ReloadCheck(only: only, guestDetector: guestDetector, stateDirectory: stateDirectory, logger: reloadLogger),
+                child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner) }
+            ),
+            launchPath: launchPath ?? CommandLine.arguments.first ?? "sand",
+            rejected: start.rejected,
+            logger: reloadLogger
         )
-        let work = Task { try await setup.run() }
+        hangups?.attach { controller.hangup() }
+        let current = CurrentRun()
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
         let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
-            await Run.stopRunners(work, controls: setup.controls, coordinators: setup.coordinators, scheduler: setup.scheduler)
+            await current.stop()
         }
-        let result = await work.result
-        await signalHandler.waitForShutdown()
-        try result.get()
+        let loop = ServeLoop(
+            controller: controller,
+            makeSetup: { config, carriedRuns in
+                try await RunSetup.make(
+                    config: config,
+                    only: only,
+                    level: level,
+                    logSink: logSink,
+                    processRunner: processRunner,
+                    guestDetector: guestDetector,
+                    stateDirectory: stateDirectory,
+                    carriedRuns: carriedRuns,
+                    logger: logger
+                )
+            },
+            current: current,
+            replacer: PosixSpawnReplacement(),
+            guardReplacement: { signalHandler.replaceProcess($0) },
+            waitForShutdown: { await signalHandler.waitForShutdown() },
+            launchPath: launchPath,
+            arguments: CommandLine.arguments,
+            environment: ProcessInfo.processInfo.environment,
+            stateDirectory: stateDirectory,
+            started: started,
+            logger: reloadLogger
+        )
+        try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
+        withExtendedLifetime(hangups) {}
+    }
+
+    struct StartConfig {
+        let snapshot: ConfigSnapshot
+        let config: Config
+        let warnings: [ConfigValidationIssue]
+        var rejected: ReloadRejection?
+    }
+
+    // The config sand starts on. A process started by a reload whose file no longer passes serves the content the
+    // reload checked, so a file broken during the restart cannot leave the host without sand. The file's problems
+    // are logged as the reload logs them, and handed to the controller so it does not log them a second time.
+    static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
+        var file: ConfigSnapshot?
+        do {
+            let snapshot = try ConfigFile.readForCommand(path: path)
+            file = snapshot
+            let config = try Config.loadForCommand(snapshot)
+            return StartConfig(snapshot: snapshot, config: config, warnings: try check(config, path: path, only: only, validator: validator))
+        } catch {
+            guard let carried = carry?.snapshot(path: path), let config = try? Config.loadForCommand(carried),
+                  let warnings = try? check(config, path: path, only: only, validator: validator) else {
+                throw error
+            }
+            var rejected: ReloadRejection?
+            if let file, case .invalid(let kind, let problems) = ReloadCheck.startChecks(file, only: only, validator: validator) {
+                let rejection = ReloadRejection(snapshot: file, kind: kind, problems: problems)
+                ReloadController.logRejection(rejection, logger: logger)
+                rejected = rejection
+            } else {
+                for problem in ReloadCheck.describe(error) {
+                    logger.error("config \(carried.path) not applied: \(problem)")
+                }
+            }
+            logger.warning("serving the config the reload checked (sha256 \(carried.shortSHA)) until \(carried.path) changes again or sand gets SIGHUP")
+            return StartConfig(snapshot: carried, config: config, warnings: warnings, rejected: rejected)
+        }
     }
 
     // The checks sand run makes before it starts anything. Returns the warnings to log. An --only name the config
