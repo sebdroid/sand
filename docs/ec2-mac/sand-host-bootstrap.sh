@@ -146,6 +146,10 @@ while (( $# > 0 )); do
   esac
 done
 
+# user-data.sh starts this from a folder only root can enter, and the run user's commands inherit the folder.
+files_dir=${files_dir:A}
+cd /
+
 require_match() {
   [[ $2 =~ $3 ]] || die "$1 has an unexpected format: $2"
 }
