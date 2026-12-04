@@ -1,0 +1,490 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+@Suite(.timeLimit(.minutes(1)))
+struct OnDemandSchedulerTests {
+    private static let od1 = "macos-27-od1"
+    private static let od2 = "macos-27-od2"
+    private static let type = TypeKey.runnerType(0)
+    private static let scope = ScopeKey(apiURL: "https://api.github.com", scope: .organization("ios"))
+
+    // MARK: Polling
+
+    @Test func aClientPollsNoSoonerThanItsInterval() async throws {
+        let f = try await SchedulerFixture()
+
+        await f.scheduler.step()
+        try await f.settlePolls()
+        #expect(f.demand.pollCount == 1)
+
+        try await f.advance(.seconds(29))
+        #expect(f.demand.pollCount == 1)
+
+        try await f.advance(.seconds(1))
+        #expect(f.demand.pollCount == 2)
+    }
+
+    @Test func aVMThatEndsMakesItsClientPollAtOnce() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        let polls = f.demand.pollCount
+
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.demand.setJobs([])
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+
+        try await f.waitFor("a poll after the VM ended") { f.demand.pollCount > polls }
+        #expect(try f.index("tart delete \(Self.od1)") < f.log.last("tart list") ?? 0)
+    }
+
+    @Test func nothingPollsWhileNoSlotCouldTakeABoot() async throws {
+        let f = try await SchedulerFixture(warmReservations: ["warm-a", "warm-b"])
+        f.demand.setSucceeds(false)
+
+        await f.scheduler.step()
+        for _ in 0..<10 {
+            try await f.advance(.seconds(30))
+        }
+
+        #expect(f.demand.pollCount == 0)
+        #expect(f.lines.count("no successful poll") == 0)
+    }
+
+    @Test func aStalledPollOfOneClientDelaysNeitherABootNorAStopForAnother() async throws {
+        let f = try await SchedulerFixture(
+            yaml: SchedulerFixture.defaultTypes + """
+
+                github:
+                  - name: work
+                    appId: 1
+                    privateKeyPath: /dev/null
+                    organizations: [ios]
+                  - name: other
+                    serverUrl: https://example.ghe.com
+                    appId: 2
+                    privateKeyPath: /dev/null
+                    organizations: [platform]
+                """,
+            clientEntries: [[0], [1]]
+        )
+        let stalled = f.clients[0]
+        let other = f.clients[1]
+        stalled.holdPolls { try? await Task.sleep(for: .seconds(3_600)) }
+        other.setJobs([f.job(8001, route: 1, scope: .organization("platform"))])
+
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        #expect(f.registrations.registeredNames.count == 1)
+
+        f.manual.advance(by: .seconds(300))
+        await f.scheduler.tick()
+        try await f.waitFor("the idle stop") { f.log.count("DELETE 42") == 1 }
+
+        #expect(stalled.pollCount == 1)
+        #expect(await f.scheduler.pollsInFlight == 1)
+    }
+
+    @Test func aStalePollWarnsOnceAfterTwoAndAHalfIntervalsAndRecoversOnce() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setSucceeds(false)
+
+        await f.scheduler.step()
+        try await f.settlePolls()
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(30))
+        #expect(f.lines.count("no successful poll of work") == 0)
+
+        try await f.advance(.seconds(15))
+        #expect(f.lines.count("no successful poll of work for 1m 15s (none since sand started)") == 1)
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(30))
+        #expect(f.lines.count("no successful poll of work") == 1)
+
+        f.demand.setSucceeds(true)
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(30))
+        #expect(f.lines.count("polls of work succeed again") == 1)
+        #expect(f.lines.count("no successful poll of work") == 1)
+    }
+
+    // MARK: Rechecks
+
+    @Test(arguments: [JobRecheck.gone, .notQueued(status: "completed", conclusion: "cancelled")])
+    func aRecheckThatIsNotQueuedReleasesTheSlotAndWaitsForTheNextPoll(_ answer: JobRecheck) async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        f.demand.setRecheck(answer)
+
+        await f.scheduler.step()
+        try await f.waitFor("the recheck") { f.demand.recheckCount == 1 }
+        try await f.waitForPhase(Self.od1, nil)
+        try await f.settlePolls()
+        #expect(await f.slots.holders().isEmpty)
+        #expect(f.log.count("tart clone") == 0)
+
+        try await f.advance(.seconds(10))
+        try await f.advance(.seconds(10))
+        #expect(f.demand.recheckCount == 1)
+        #expect(f.lines.count("no boot for job 7001: \(OnDemandScheduler.describe(answer))") == 1)
+
+        try await f.advance(.seconds(10))
+        try await f.waitFor("the second recheck") { f.demand.recheckCount == 2 }
+    }
+
+    @Test func aHeldRecheckBlocksTheScopeUntilTheHoldEnds() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        let hold = Hold(until: f.manual.at(.seconds(120)), untilDate: f.manual.startDate.addingTimeInterval(120), reason: .rateLimited)
+        f.demand.setRecheck(.held(hold))
+
+        await f.scheduler.step()
+        try await f.waitFor("the recheck") { f.demand.recheckCount == 1 }
+        try await f.waitForPhase(Self.od1, nil)
+        f.demand.setRecheck(nil)
+
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(30))
+        #expect(f.demand.recheckCount == 1)
+        #expect(f.lines.count("[info] sand.on-demand job 7001: organization ios blocked: rate limited until") == 1)
+
+        try await f.advance(.seconds(60))
+        try await f.waitFor("the boot after the hold") { f.demand.recheckCount == 2 }
+    }
+
+    // MARK: Registration
+
+    @Test func a409RetriesOnceWithANewNameWrittenFirst() async throws {
+        let f = try await SchedulerFixture()
+        f.registrations.onRegister({ _ in .nameTaken }, { name in .registered(JITRunner(id: 42, name: name, encodedConfig: "jit")) })
+        let written = Mutex<[String?]>([])
+        f.registrations.holdRegistration { [store = f.store] in
+            let name = try? store.read().runners.first { $0.vm == Self.od1 }?.runnerName
+            written.withLock { $0.append(name ?? nil) }
+        }
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        let names = f.registrations.registeredNames
+        #expect(names.count == 2 && names[0] != names[1])
+        #expect(written.withLock { $0 } == names.map(Optional.some))
+        #expect(await f.scheduler.registrationBackoffs.isEmpty)
+    }
+
+    @Test func aSecond409AddsARegistrationBackoffAndLooksNothingUp() async throws {
+        let f = try await SchedulerFixture()
+        f.registrations.onRegister({ _ in .nameTaken })
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("two registrations") { f.registrations.registeredNames.count == 2 }
+        try await f.waitForPhase(Self.od1, nil)
+
+        let key = RegistrationKey(type: Self.type, scope: Self.scope)
+        let backoff = try #require(await f.scheduler.registrationBackoffs[key])
+        #expect(backoff.failures == 1)
+        #expect(backoff.until == f.manual.at(.seconds(10)))
+        #expect(f.log.count("find") == 0 && f.log.count("DELETE") == 0)
+        #expect(await f.scheduler.typeBackoffs.isEmpty)
+        #expect(!f.host.isListed(Self.od1))
+    }
+
+    // MARK: Listening
+
+    @Test func noMarkerWithinTwoMinutesListensWithOneWarningPerTypeAndAnIdleRemovalIsATypeFailure() async throws {
+        let earlier = OnDemandState(pid: 1, backoffs: [
+            RecordedBackoff(key: "type macos-27", failures: 2, until: Date(timeIntervalSince1970: 1_799_999_000), lastError: "earlier"),
+        ])
+        let f = try await SchedulerFixture(state: earlier)
+        f.demand.setJobs([f.job(7001), f.job(7002)])
+
+        await f.scheduler.step()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
+        try await f.waitForPhase(Self.od1, "starting")
+        try await f.waitForPhase(Self.od2, "starting")
+
+        f.manual.advance(by: .seconds(120))
+        await f.scheduler.tick()
+        try await f.waitForPhase(Self.od1, "listening")
+        try await f.waitForPhase(Self.od2, "listening")
+        try await f.waitFor("the warning") { f.lines.count("printed no 'Listening for Jobs' within 2m") == 1 }
+        #expect(await f.scheduler.typeBackoffs[Self.type]?.failures == 2)
+
+        try await f.advance(.seconds(300))
+        try await f.waitFor("the idle removals") { f.log.count("DELETE") == 2 }
+
+        #expect(await f.scheduler.typeBackoffs[Self.type]?.failures == 4)
+        #expect(f.lines.count("printed no 'Listening for Jobs' within 2m") == 1)
+    }
+
+    // MARK: Delays and backoffs
+
+    @Test func wastedBootsDelayTheLabelSetForOneTwoFourEightAndThenTenMinutes() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        let key = BootDelayKey(routeIndex: 0, labels: ["self-hosted", "macos-27"])
+
+        await f.scheduler.step()
+        for (round, minutes) in [1, 2, 4, 8, 10, 10].enumerated() {
+            try await f.listen(session: round + 1, vm: Self.od1)
+            try await f.advance(.seconds(300))
+            try await f.waitFor("the idle stop") { (try? f.recorded(Self.od1)?.registrationGone) == true }
+
+            let delay = try #require(await f.scheduler.bootDelays[key])
+            #expect(delay.wasted == round + 1)
+            #expect(delay.until == f.manual.clock.instant() + .seconds(minutes * 60))
+
+            try await f.advance(.seconds(10))
+            try await f.waitForPhase(Self.od1, nil)
+            try await f.advance(.seconds(minutes * 60 - 10))
+            #expect(f.sessions.count == round + 1)
+            try await f.advance(.seconds(10))
+        }
+        #expect(try f.store.read().bootDelays.first?.wasted == 6)
+    }
+
+    @Test func anIdleStopThatFindsTheRunnerBusyIsNoWastedBoot() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.registrations.onDelete(.busy("Runner macos-27-0a1b2 is currently running a job and cannot be deleted."))
+
+        try await f.advance(.seconds(300))
+        try await f.waitForPhase(Self.od1, "busy")
+
+        #expect(await f.scheduler.bootDelays.isEmpty)
+        try await f.waitFor("the refund in the file") { (try? f.store.read().bootDelays.isEmpty) == true }
+        #expect(f.log.count("tart stop") == 0)
+    }
+
+    @Test func aRunnerStoppedWhileItRegistersServesNoNewJob() async throws {
+        let f = try await SchedulerFixture()
+        let open = Mutex(false)
+        f.registrations.holdRegistration {
+            while !open.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.waitFor("the registration") { f.registrations.registeredNames.count == 1 }
+
+        f.demand.setJobs([])
+        try await f.advance(.seconds(30))
+        try await f.waitFor("the stop") { f.lines.count("stop \(Self.od1): no queued job left") == 1 }
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+
+        try await f.waitFor("a boot for the new job") { await f.phase(Self.od2) != nil }
+        open.withLock { $0 = true }
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.od1)"))
+    }
+
+    @Test func anIdleRemovalIsNoWastedBootWhenItsJobLeftTheQueue() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.demand.setJobs([])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(270))
+        try await f.waitFor("the idle stop") { f.log.count("DELETE") == 1 }
+
+        #expect(await f.scheduler.bootDelays.isEmpty)
+    }
+
+    @Test func typeFailuresBackOffTenSecondsDoublingToFiveMinutes() async throws {
+        let f = try await SchedulerFixture()
+        f.host.failTart("clone", times: 7)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        for (failure, seconds) in [10, 20, 40, 80, 160, 300, 300].enumerated() {
+            try await f.waitFor("failure \(failure + 1)") { await f.scheduler.typeBackoffs[Self.type]?.failures == failure + 1 }
+            let backoff = try #require(await f.scheduler.typeBackoffs[Self.type])
+            #expect(backoff.until == f.manual.clock.instant() + .seconds(seconds))
+            try await f.waitForPhase(Self.od1, nil)
+            try await f.advance(.seconds(seconds))
+        }
+        try await f.listen(session: 1, vm: Self.od1)
+        #expect(await f.scheduler.typeBackoffs.isEmpty)
+    }
+
+    @Test func aBackoffsJitterOnlyLengthensItByLessThanTenPercent() async throws {
+        let f = try await SchedulerFixture(jitter: { Double.random(in: 0..<BootPacing.jitterLimit) })
+        f.host.failTart("clone", times: 3)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        for (failure, seconds) in [10.0, 20.0, 40.0].enumerated() {
+            try await f.waitFor("failure \(failure + 1)") { await f.scheduler.typeBackoffs[Self.type]?.failures == failure + 1 }
+            let backoff = try #require(await f.scheduler.typeBackoffs[Self.type])
+            let length = (backoff.until - f.manual.clock.instant()).seconds
+            #expect(length >= seconds && length < seconds * 1.1)
+            try await f.waitForPhase(Self.od1, nil)
+            try await f.advance(.seconds(seconds * 1.1))
+        }
+    }
+
+    @Test func delaysAndBackoffsReloadFromTheFileWithTheirCaps() async throws {
+        let label = "github work: macos-27"
+        let later = Date(timeIntervalSince1970: 1_800_003_600)
+        let past = Date(timeIntervalSince1970: 1_799_999_000)
+        let state = OnDemandState(
+            pid: 1,
+            bootDelays: [
+                RecordedBootDelay(route: label, labels: ["macos-27", "self-hosted"], wasted: 3, until: later),
+                RecordedBootDelay(route: label, labels: ["macos-27", "self-hosted", "xl"], wasted: 2, until: past),
+            ],
+            backoffs: [
+                RecordedBackoff(key: "type macos-27", failures: 5, until: later, lastError: "clone failed"),
+                RecordedBackoff(key: "registration macos-27 https://api.github.com organization ios", failures: 2, until: Date(timeIntervalSince1970: 1_800_000_100), lastError: "group not found"),
+            ]
+        )
+        let f = try await SchedulerFixture(state: state)
+
+        await f.scheduler.step()
+
+        let now = f.manual.clock.instant()
+        let delays = await f.scheduler.bootDelays
+        #expect(delays[BootDelayKey(routeIndex: 0, labels: ["self-hosted", "macos-27"])] == BootDelay(wasted: 3, until: now + .seconds(600)))
+        #expect(delays[BootDelayKey(routeIndex: 0, labels: ["self-hosted", "macos-27", "xl"])] == BootDelay(wasted: 2, until: now))
+        #expect(await f.scheduler.typeBackoffs[Self.type] == Backoff(failures: 5, until: now + .seconds(300), lastError: "clone failed"))
+        #expect(await f.scheduler.registrationBackoffs[RegistrationKey(type: Self.type, scope: Self.scope)] == Backoff(failures: 2, until: now + .seconds(100), lastError: "group not found"))
+    }
+
+    // MARK: Names
+
+    @Test func aRunningVMSandDidNotStartTakesASlotUntilItStops() async throws {
+        let f = try await SchedulerFixture()
+        try await f.runVM("by-hand")
+        f.demand.setJobs([f.job(7001), f.job(7002)])
+
+        await f.scheduler.step()
+        try await f.waitFor("one boot") { await f.phase(Self.od1) != nil }
+        try await f.settlePolls()
+        await f.scheduler.step()
+
+        #expect(await f.phase(Self.od2) == nil)
+        #expect(await f.slots.holders().contains(.foreign("by-hand")))
+        #expect(f.lines.count("no free macOS slot (held by ") >= 1)
+
+        try await Tart(processRunner: f.host, logger: Logger(label: "test", minimumLevel: .critical)).stop(name: "by-hand")
+        try await f.advance(.seconds(5))
+
+        try await f.waitFor("the second boot") { await f.phase(Self.od2) != nil }
+        #expect(!(await f.slots.holders().contains(.foreign("by-hand"))))
+    }
+
+    @Test func aTartListThatHangsHoldsABootBackOnlyForItsLimit() async throws {
+        let f = try await SchedulerFixture(listLimit: .milliseconds(50))
+        f.host.onTart("list") { _ in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the warning") { f.lines.count("not booting: cannot list VMs to pick a free name: tart list did not answer within") >= 1 }
+        try await f.advance(.seconds(5))
+
+        #expect(f.log.count("tart clone") == 0)
+        #expect(await f.phase(Self.od1) == nil)
+    }
+
+    @Test func onDemandNamesSkipNumbersUsedByRecordsAndByTart() async throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let recorded = OnDemandRecord(
+            vm: Self.od1, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", appId: 1,
+            scope: .organization("ios"), runnerName: nil, runnerId: nil, phase: "cloning", registrationGone: false, createdAt: date, phaseSince: date
+        )
+        let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [recorded]))
+        try await Tart(processRunner: f.host, logger: Logger(label: "test", minimumLevel: .critical)).clone(source: "golden", name: Self.od2)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+
+        try await f.waitFor("the clone") { f.log.count("tart clone macos-27-od3") == 1 }
+        #expect(OnDemandScheduler.vmName(prefix: "ubuntu", taken: ["ubuntu-od1", "ubuntu-od3"]) == "ubuntu-od2")
+    }
+
+    // MARK: Shutdown
+
+    @Test func shutdownDeletesIdleRunnersBeforeEveryStopAndStopsABusyOneWithoutADelete() async throws {
+        let f = try await SchedulerFixture()
+        f.registrations.onRegister(
+            { name in .registered(JITRunner(id: 41, name: name, encodedConfig: "jit-1")) },
+            { name in .registered(JITRunner(id: 42, name: name, encodedConfig: "jit-2")) }
+        )
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+        try await f.listen(session: 2, vm: Self.od2)
+
+        work.cancel()
+        await work.value
+
+        let delete = try f.index("DELETE 42")
+        #expect(f.log.count("DELETE") == 1)
+        #expect(delete < (try f.index("tart stop \(Self.od1)")))
+        #expect(delete < (try f.index("tart stop \(Self.od2)")))
+        #expect(delete < f.log.first("run.sh terminated") ?? Int.max)
+        #expect(!f.host.isListed(Self.od1) && !f.host.isListed(Self.od2))
+        #expect(try f.recorded(Self.od2) == nil)
+        let busy = try #require(try f.recorded(Self.od1))
+        #expect(busy.phase == "vmGone" && busy.runnerId == 41 && !busy.registrationGone)
+        #expect(await f.slots.holders().isEmpty)
+    }
+
+    @Test func aFailingStopAfterEntryShutsTheSchedulerDownThroughTheRule() async throws {
+        struct WarmEntryFailed: Error {}
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+
+        let result = await Task {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { await f.scheduler.run() }
+                group.addTask {
+                    try await f.listen(session: 1, vm: Self.od1)
+                    throw WarmEntryFailed()
+                }
+                // The first failure ends the body, which cancels the other children.
+                while try await group.next() != nil {}
+            }
+        }.result
+
+        #expect(throws: WarmEntryFailed.self) { try result.get() }
+        #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.od1)"))
+        #expect(!f.host.isListed(Self.od1))
+        #expect(try f.recorded(Self.od1) == nil)
+    }
+
+    @Test func aSecondShutdownWaitsForTheFirst() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        async let first: Void = f.scheduler.shutdown()
+        async let second: Void = f.scheduler.shutdown()
+        _ = await (first, second)
+
+        #expect(f.log.count("DELETE") == 1)
+        #expect(f.log.count("tart delete \(Self.od1)") == 1)
+    }
+}

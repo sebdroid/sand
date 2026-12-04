@@ -67,9 +67,11 @@ struct GitHubProvisioner: Sendable {
     }
 
     func jitScript(encodedJITConfig: String) -> [String] {
-        extractCommands + [
-            "~/actions-runner/run.sh --jitconfig \(Self.shellQuote(encodedJITConfig))"
-        ]
+        extractCommands + [runCommand(encodedJITConfig: encodedJITConfig)]
+    }
+
+    func runCommand(encodedJITConfig: String) -> String {
+        "~/actions-runner/run.sh --jitconfig \(Self.shellQuote(encodedJITConfig))"
     }
 
     // config.sh adds self-hosted, OS and architecture itself and splits --labels on commas, dropping empty and
@@ -87,7 +89,7 @@ struct GitHubProvisioner: Sendable {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
-    private var extractCommands: [String] {
+    var extractCommands: [String] {
         [
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/\(Self.tarballRemotePath) -C ~/actions-runner",

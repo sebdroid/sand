@@ -166,11 +166,68 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
         api.on("GET", "https://api.github.com/orgs/org/actions/runner-groups?per_page=100&page=1", body: groupsPage1)
         let service = try makeService(api: api)
 
-        await #expect(throws: GitHubRunnerGroupError.self) {
+        let error = await #expect(throws: GitHubRunnerGroupError.self) {
             _ = try await service.jitRunnerConfig(name: "runner-1", labels: ["self-hosted"], runnerGroup: "linux fleet")
         }
 
+        #expect(error?.description == "no runner group named 'linux fleet' in organization org; GitHub lists: Default, Mac Fleet")
         #expect(!api.urls.contains { $0.hasSuffix("/generate-jitconfig") })
+    }
+
+    private func missingGroupMessage(pages: [String], runnerGroup: String? = "linux fleet") async throws -> String? {
+        let api = RecordingGitHubAPI()
+        answerTokenExchange(api)
+        for (index, body) in pages.enumerated() {
+            api.on("GET", "https://api.github.com/orgs/org/actions/runner-groups?per_page=100&page=\(index + 1)", body: body)
+        }
+        let service = try makeService(api: api)
+        let error = await #expect(throws: GitHubRunnerGroupError.self) {
+            _ = try await service.jitRunnerConfig(name: "runner-1", labels: ["self-hosted"], runnerGroup: runnerGroup)
+        }
+        return error?.description
+    }
+
+    private func groupsPage(total: Int, _ names: [String], firstID: Int = 1) -> String {
+        let groups = names.enumerated().map { index, name in
+            let encoded = String(data: try! JSONEncoder().encode(name), encoding: .utf8)!
+            return #"{"id":\#(firstID + index),"name":\#(encoded),"default":false}"#
+        }
+        return #"{"total_count":\#(total),"runner_groups":[\#(groups.joined(separator: ","))]}"#
+    }
+
+    @Test func aMissingGroupSaysWhenGitHubListsNone() async throws {
+        let message = try await missingGroupMessage(pages: [groupsPage(total: 0, [])])
+
+        #expect(message == "no runner group named 'linux fleet' in organization org; GitHub lists no runner groups")
+    }
+
+    @Test func aMissingDefaultGroupNamesTheListedGroups() async throws {
+        let message = try await missingGroupMessage(pages: [groupsPage(total: 2, ["Mac Fleet", "Linux"])], runnerGroup: nil)
+
+        #expect(message == "no default runner group in organization org; GitHub lists: Mac Fleet, Linux")
+    }
+
+    @Test func aMissingGroupListsAtMostTwentyNames() async throws {
+        let names = (1...23).map { "group-\($0)" }
+        let message = try await missingGroupMessage(pages: [groupsPage(total: 23, names)])
+
+        let shown = names.prefix(20).joined(separator: ", ")
+        #expect(message == "no runner group named 'linux fleet' in organization org; GitHub lists: \(shown) and 3 more")
+    }
+
+    @Test func aMissingGroupWritesControlCharactersInListedNames() async throws {
+        let message = try await missingGroupMessage(pages: [groupsPage(total: 2, ["Default", "mac\nos\u{1B}[31m"])])
+
+        #expect(message == #"no runner group named 'linux fleet' in organization org; GitHub lists: Default, mac\x0aos\x1b[31m"#)
+    }
+
+    @Test func aMissingGroupListsNamesFromEveryPage() async throws {
+        let message = try await missingGroupMessage(pages: [
+            groupsPage(total: 3, ["Default", "Mac Fleet"]),
+            groupsPage(total: 3, ["Linux"], firstID: 3)
+        ])
+
+        #expect(message == "no runner group named 'linux fleet' in organization org; GitHub lists: Default, Mac Fleet, Linux")
     }
 
     @Test func runnerGroupLookupStopsAtAnEmptyPage() async throws {

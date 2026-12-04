@@ -52,7 +52,7 @@ final class MacOSGuestLimitTests {
             runner("c", source: "mac"),
             runner("d", source: "ubuntu", guest: "macos")
         ])
-        #expect(messages == ["runners a, c, d boot macOS guests, but a Mac runs at most 2 macOS VMs at a time; the others fail to boot and keep retrying."])
+        #expect(messages == ["runners a, c, d boot macOS guests, but a Mac runs at most 2 macOS VMs at a time; sand run boots 2 of them and the others wait for a free slot."])
     }
 
     @Test func twoMacOSEntriesAndAnyNumberOfOthersAreFine() {

@@ -18,6 +18,7 @@ struct InstallationStatus: Sendable, Equatable {
 
     let id: Int?
     let targets: [String]
+    let scopes: [RunnerScope]
     let state: State
     let watchedRepositories: Int
     let notReached: Int
@@ -42,6 +43,7 @@ struct InstallationLists: Sendable, Equatable {
 struct DemandJob: Sendable, Equatable {
     let job: QueuedJob
     let match: RouteMatch
+    let servingRoutes: Set<Int>
     let observedAt: ContinuousClock.Instant
 }
 
@@ -64,49 +66,79 @@ enum JobRecheck: Sendable, Equatable {
 
 protocol JobDemandSource: Sendable {
     var server: String { get }
+    var host: GitHubHost { get }
+    var appId: Int { get }
+    var pollInterval: Duration { get }
+    var routes: [DemandRoute] { get }
     func poll() async -> DemandSnapshot
     func recheck(_ job: QueuedJob) async -> JobRecheck
 }
 
 extension GitHubDemandClient: JobDemandSource {}
 
+// The github entries and runners entries with a GitHub provisioner that share an API URL and App ID.
+struct DemandClientKey: Sendable, Equatable {
+    let apiURL: String
+    let appId: Int?
+    var githubEntries: [Int] = []
+    var runnerEntries: [Int] = []
+}
+
+enum DemandCredential {
+    case server(Config.GitHubServer)
+    case runner(GitHubProvisionerConfig)
+}
+
 extension GitHubDemandClient {
-    private struct EntryKey: Hashable {
-        let apiURL: String
-        let appId: Int?
+    // In config order, github entries first, so entries that share an API URL and App ID share one client.
+    static func clientKeys(config: Config) throws -> [DemandClientKey] {
+        var keys: [DemandClientKey] = []
+        func position(apiURL: String, appId: Int?) -> Int {
+            if let found = keys.firstIndex(where: { $0.apiURL == apiURL && $0.appId == appId }) {
+                return found
+            }
+            keys.append(DemandClientKey(apiURL: apiURL, appId: appId))
+            return keys.count - 1
+        }
+        for (index, server) in config.github.enumerated() {
+            keys[position(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)].githubEntries.append(index)
+        }
+        for (index, runner) in config.runners.enumerated() {
+            guard runner.provisioner.type == .github, let github = runner.provisioner.github else {
+                continue
+            }
+            keys[position(apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL, appId: github.appId)].runnerEntries.append(index)
+        }
+        return keys
     }
 
-    // github entries that share an API URL and App ID, in config order, so they share one client.
-    static func entryGroups(config: Config) throws -> [[Int]] {
-        var groups: [[Int]] = []
-        var positions: [EntryKey: Int] = [:]
-        for (index, server) in config.github.enumerated() {
-            let key = EntryKey(apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL, appId: server.appId)
-            if let position = positions[key] {
-                groups[position].append(index)
-            } else {
-                positions[key] = groups.count
-                groups.append([index])
-            }
+    // The first github entry of a key gives its credential, else its first runners entry.
+    static func credential(for key: DemandClientKey, config: Config) -> DemandCredential? {
+        if let entry = key.githubEntries.first {
+            return .server(config.github[entry])
         }
-        return groups
+        return key.runnerEntries.first.flatMap { config.runners[$0].provisioner.github }.map { .runner($0) }
     }
 
     static func clients(
         config: Config,
         session: URLSessionProtocol,
-        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
+        auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock
     ) throws -> [GitHubDemandClient] {
-        try entryGroups(config: config).map { entries in
-            try GitHubDemandClient(
+        try clientKeys(config: config).compactMap { key in
+            guard let credential = credential(for: key, config: config) else {
+                return nil
+            }
+            return try GitHubDemandClient(
                 config: config,
-                entries: entries,
+                entries: key.githubEntries,
+                runnerEntries: key.runnerEntries,
                 session: session,
-                auth: auth(config.github[entries[0]]),
+                auth: auth(credential),
                 guest: guest,
                 credentials: credentials,
                 holds: holds,
@@ -147,6 +179,7 @@ actor GitHubDemandClient {
     private var lastSuccessfulPoll: ContinuousClock.Instant?
     private var runningPoll: Task<DemandSnapshot, Never>?
     private var rechecked: [Int: RecheckMark] = [:]
+    private var lookupStart = 0
     private var answers = 0
     private var gateBusy = false
     private var urgentWaiters: [CheckedContinuation<Void, Never>] = []
@@ -156,9 +189,14 @@ actor GitHubDemandClient {
         urgentWaiters.count + waiters.count
     }
 
+    var rememberedRunIDs: Set<Int> {
+        Set(memories.values.flatMap { $0.repositoryMemories.values.flatMap(\.runs.keys) })
+    }
+
     init(
         config: Config,
         entries: [Int],
+        runnerEntries: [Int] = [],
         session: URLSessionProtocol,
         auth: GitHubAuthenticating,
         guest: (Config.VM) -> GuestOS?,
@@ -166,18 +204,26 @@ actor GitHubDemandClient {
         holds: GitHubHolds,
         clock: DemandClock
     ) throws {
-        precondition(!entries.isEmpty, "a demand client needs at least one github entry")
         let servers = entries.map { config.github[$0] }
-        host = try GitHubHost(serverUrl: servers[0].serverUrl)
+        let runners = runnerEntries.compactMap { index in config.runners[index].provisioner.github.map { (name: config.runners[index].name, github: $0) } }
+        precondition(!servers.isEmpty || !runners.isEmpty, "a demand client needs a github entry or a runners entry with a github provisioner")
+        host = try GitHubHost(serverUrl: servers.first.map(\.serverUrl) ?? runners[0].github.serverUrl)
         appId = auth.appId
-        server = zip(entries, servers).map { $1.resolvedName ?? "github[\($0)]" }.joined(separator: ", ")
+        if servers.isEmpty {
+            server = runners.map { "runner \($0.name)" }.joined(separator: ", ")
+        } else {
+            server = zip(entries, servers).map { $1.resolvedName ?? "github[\($0)]" }.joined(separator: ", ")
+        }
         let fallback = ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
-        let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? fallback
+        let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? fallback
+        let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? topLevel
         pollInterval = .seconds(shortest)
-        routes = DemandRoute.routes(config: config, entries: entries, guest: guest)
-        listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } })
-        organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } })
-        repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } })
+        routes = DemandRoute.routes(config: config, entries: entries, runners: runnerEntries, guest: guest)
+        let runnerRepositories = runners.compactMap { runner in runner.github.repository.map { "\(runner.github.organization)/\($0)".lowercased() } }
+        let runnerOrganizations = runners.filter { $0.github.repository == nil }.map { $0.github.organization.lowercased() }
+        listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } } + runnerRepositories)
+        organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } } + runnerOrganizations)
+        repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } } + runnerRepositories)
         self.auth = auth
         transport = GitHubTransport.demand(host: host, session: session)
         self.credentials = credentials
@@ -284,16 +330,32 @@ actor GitHubDemandClient {
 
     private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
         let started = clock.instant()
+        let targets = self.targets
+        var resolved: [Int: Result<Int, DemandFailure>] = [:]
+        var silent = false
+        // A host that has stopped answering costs one timeout per poll, not one per target, and the next
+        // poll starts after the target that got no answer so every target is reached in turn.
+        for index in Array(lookupStart..<targets.count) + Array(0..<min(lookupStart, targets.count)) {
+            let result = await resolve(targets[index], sendLookup: !silent)
+            if case .failure(let failure) = result, failure.noAnswer, !silent {
+                silent = true
+                lookupStart = (index + 1) % targets.count
+            }
+            resolved[index] = result
+        }
         var statuses: [InstallationStatus] = []
         var installations: [Int: [Target]] = [:]
-        for target in targets {
-            switch await resolve(target) {
+        for (index, target) in targets.enumerated() {
+            switch resolved[index] {
+            case nil:
+                continue
             case .success(let id):
                 installations[id, default: []].append(target)
             case .failure(let failure):
                 statuses.append(InstallationStatus(
                     id: nil,
                     targets: [target.description],
+                    scopes: [target.scope],
                     state: failure.state,
                     watchedRepositories: 0,
                     notReached: 0,
@@ -342,11 +404,16 @@ actor GitHubDemandClient {
         }
     }
 
-    private func resolve(_ target: Target) async -> Result<Int, DemandFailure> {
+    // A target whose installation is cached resolves without a request even when sendLookup is false.
+    private func resolve(_ target: Target, sendLookup: Bool) async -> Result<Int, DemandFailure> {
         let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, appId: appId, organization: target.owner, repository: target.repository)
+        let server = server
         do {
             let id = try await credentials.installationID(for: scope) { [self] in
-                try await lookUp(target)
+                guard sendLookup else {
+                    throw DemandFailure(.failed("not tried: \(server) did not answer"))
+                }
+                return try await lookUp(target)
             }
             return .success(id)
         } catch {
@@ -375,7 +442,11 @@ actor GitHubDemandClient {
         case .notFound:
             throw DemandFailure(.notInstalled("the App is not installed on \(target) (404 \(exchange.message))"))
         default:
-            throw DemandFailure(exchange.failureState(doing: "the installation lookup for \(target)"))
+            var failure = DemandFailure(exchange.failureState(doing: "the installation lookup for \(target)"))
+            if case .noResponse = exchange {
+                failure.noAnswer = true
+            }
+            throw failure
         }
     }
 
@@ -414,6 +485,7 @@ actor GitHubDemandClient {
     private func pollInstallation(_ id: Int, targets: [Target], pollsLeft: Int?, progress: inout PollProgress) async -> InstallationStatus {
         let started = clock.instant()
         memories[id]?.unread = [:]
+        memories[id]?.visibilityFailures = [:]
         if let deadlines = memories[id]?.notBefore {
             memories[id]?.notBefore = deadlines.filter { $0.value > started }
         }
@@ -464,6 +536,7 @@ actor GitHubDemandClient {
         return InstallationStatus(
             id: id,
             targets: targets.map(\.description),
+            scopes: targets.map(\.scope),
             state: state,
             watchedRepositories: watched,
             notReached: notReached ?? watched,
@@ -751,10 +824,13 @@ actor GitHubDemandClient {
         let what = "the runner groups visible to \(name)"
         switch read.stop {
         case .held(let hold):
+            memories[id]?.visibilityFailures[name] = read.stop?.message
             return .stopped(.held(hold))
         case .failed(401, let message):
+            memories[id]?.visibilityFailures[name] = "401 \(message)"
             return .stopped(.failed("\(what) answered 401 \(message)"))
         case .failed(nil, let message):
+            memories[id]?.visibilityFailures[name] = "no answer: \(message)"
             return .stopped(.failed("\(what) got no answer: \(message)"))
         case .skipped:
             return nil
@@ -765,8 +841,10 @@ actor GitHubDemandClient {
             return nil
         }
         guard read.complete else {
+            let failure = read.stop?.message ?? "the list did not reach its last page"
             memories[id]?.visibility[name] = nil
-            noteUnread(id, name, "\(what): \(read.stop?.message ?? "the list did not reach its last page")")
+            memories[id]?.visibilityFailures[name] = failure
+            noteUnread(id, name, "\(what): \(failure)")
             return nil
         }
         memories[id]?.visibility[name] = VisibilityAnswer(groups: Set(read.pages.flatMap(\.runnerGroups).map(\.id)), at: now)
@@ -901,7 +979,12 @@ actor GitHubDemandClient {
                     if let known = jobs[job.id], known.observedAt >= observedAt {
                         continue
                     }
-                    jobs[job.id] = DemandJob(job: job, match: JobRouting.match(job, context: context), observedAt: observedAt)
+                    jobs[job.id] = DemandJob(
+                        job: job,
+                        match: JobRouting.match(job, context: context),
+                        servingRoutes: JobRouting.servingRoutes(job, context: context),
+                        observedAt: observedAt
+                    )
                 }
             }
         }
@@ -911,11 +994,13 @@ actor GitHubDemandClient {
     private func demandContext(installations: [Int]) -> DemandContext {
         var repositories: [String: RepositoryInfo] = [:]
         var groups: [String: OrganizationGroups] = [:]
+        var visibilityFailures: [String: String] = [:]
         for id in installations {
             guard let memory = memories[id] else {
                 continue
             }
             repositories.merge(memory.repositories ?? [:]) { first, _ in first }
+            visibilityFailures.merge(memory.visibilityFailures) { first, _ in first }
             for (organization, found) in memory.groups {
                 var visible: [Int: Set<Int>] = [:]
                 for (name, answer) in memory.visibility where JobRouting.owner(of: name) == organization {
@@ -931,7 +1016,7 @@ actor GitHubDemandClient {
                 )
             }
         }
-        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups)
+        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups, visibilityFailures: visibilityFailures)
     }
 
     private func readPages<Page: Decodable>(
@@ -1157,6 +1242,10 @@ private enum Target: Hashable, CustomStringConvertible {
         repository.map { "\(owner)/\($0)" }
     }
 
+    var scope: RunnerScope {
+        fullName.map { .repository($0) } ?? .organization(owner)
+    }
+
     var description: String {
         switch self {
         case .organization(let organization):
@@ -1170,6 +1259,7 @@ private enum Target: Hashable, CustomStringConvertible {
 private struct DemandFailure: Error {
     let state: InstallationStatus.State
     var dropsInstallation = false
+    var noAnswer = false
 
     init(_ state: InstallationStatus.State, dropsInstallation: Bool = false) {
         self.state = state
@@ -1424,6 +1514,7 @@ private struct InstallationMemory {
     var cursor: Cursor?
     var repositoryMemories: [String: RepositoryMemory] = [:]
     var visibility: [String: VisibilityAnswer] = [:]
+    var visibilityFailures: [String: String] = [:]
     var pages: [String: PageMemory] = [:]
     var notBefore: [String: ContinuousClock.Instant] = [:]
 }

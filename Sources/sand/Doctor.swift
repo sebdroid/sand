@@ -65,7 +65,8 @@ struct Doctor: AsyncParsableCommand {
                 session: session,
                 auth: DoctorJobs.appAuth,
                 guest: { detector.guest(for: $0) },
-                clock: .system
+                clock: .system,
+                stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
             )
             session.finishTasksAndInvalidate()
             checked.lines.forEach(report)

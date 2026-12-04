@@ -1,0 +1,348 @@
+import ArgumentParser
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+@Suite(.timeLimit(.minutes(1)))
+struct RunTests {
+    private static let fixtures = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("fixtures")
+
+    private static let designExample = """
+        runnerTypes:
+          - name: macos-27
+            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+        github:
+          - appId: 111111
+            privateKeyPath: DOTCOM_KEY
+            organizations: [my-org]
+          - serverUrl: https://example.ghe.com
+            appId: 42
+            privateKeyPath: WORK_KEY
+            organizations: [ios, platform]
+        """
+
+    private static let warmOnly = """
+        runners:
+          - name: plain
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: plain } }
+        """
+
+    private static let mixed = """
+        runners:
+          - name: plain
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: plain } }
+          - name: burst
+            vm: { source: { type: oci, image: ghcr.io/acme/burst:latest } }
+            warm: 0
+            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: burst } }
+        """
+
+    // A temporary state folder, Tart home and log for one sand run, with Tart answered by a fake host.
+    private final class Setup: Sendable {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("run-\(UUID().uuidString)")
+        let log = EventLog()
+        let lines: LogLines
+        let host: FakeVMHost
+
+        init() throws {
+            lines = try LogLines()
+            host = FakeVMHost(vmName: "unused", tracksClones: true, log: log)
+        }
+
+        var stateDirectory: URL {
+            root.appendingPathComponent("state/sand", isDirectory: true)
+        }
+
+        var detector: GuestOSDetector {
+            GuestOSDetector(tartHome: root.appendingPathComponent("tart"))
+        }
+
+        var logger: Logger {
+            Logger(label: "sand", minimumLevel: .debug, sink: lines.sink)
+        }
+
+        func key(_ name: String) throws -> String {
+            let url = root.appendingPathComponent("keys/\(name).pem")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("not a real key".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return url.path
+        }
+
+        // KEY stands for a key file that exists, since the warm entries and demand clients read it.
+        func config(_ yaml: String) throws -> Config {
+            try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: try key("app"))).path)
+        }
+
+        func make(_ config: Config, only: [String] = []) async throws -> RunSetup {
+            try await RunSetup.make(
+                config: config,
+                only: only,
+                level: .critical,
+                logSink: nil,
+                processRunner: host,
+                guestDetector: detector,
+                stateDirectory: stateDirectory,
+                demandSession: FakeGitHubSession(),
+                logger: logger
+            )
+        }
+
+        func writeState(_ state: OnDemandState) throws {
+            try OnDemandStateStore.open(directory: stateDirectory).write(state)
+        }
+
+        deinit {
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func load(_ yaml: String) throws -> Config {
+        try Config.load(path: writeTempFile(contents: yaml).path)
+    }
+
+    @Test func theDesignExampleWithOnlyRunnerTypesAndGithubPassesRunsChecks() async throws {
+        let s = try Setup()
+        let yaml = Self.designExample
+            .replacingOccurrences(of: "DOTCOM_KEY", with: try s.key("dotcom"))
+            .replacingOccurrences(of: "WORK_KEY", with: try s.key("work"))
+        let config = try load(yaml)
+
+        let warnings = try Run.check(config, only: [], validator: ConfigValidator(detector: s.detector))
+        let setup = try await s.make(config)
+
+        #expect(warnings.allSatisfy { $0.severity == .warning })
+        #expect(setup.runners.isEmpty)
+        #expect(setup.scheduler != nil && setup.servesOnDemand)
+    }
+
+    @Test func aConfigThatServesNothingIsStillRefused() throws {
+        let config = try load("""
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden } } }
+            github:
+              - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [] }
+            """)
+
+        #expect(throws: ValidationError.self) { try Run.check(config, only: [], validator: ConfigValidator(detector: try Setup().detector)) }
+    }
+
+    @Test func aWarmZeroEntryBuildsNoRunnerAndAddsTheScheduler() async throws {
+        let s = try Setup()
+
+        let setup = try await s.make(try s.config(Self.mixed))
+
+        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.scheduler != nil && setup.servesOnDemand)
+        #expect(setup.runners.allSatisfy { $0.observer != nil })
+        #expect(FileManager.default.fileExists(atPath: OnDemandStateStore.lockURL(directory: s.stateDirectory).path))
+    }
+
+    @Test func aWarmEntryWhoseImageIsNotPulledYetReservesNoSlotAheadOfTheMacOSEntries() async throws {
+        let s = try Setup()
+        let golden = s.root.appendingPathComponent("tart/vms/golden")
+        try FileManager.default.createDirectory(at: golden, withIntermediateDirectories: true)
+        try Data(#"{"os":"darwin"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
+        let setup = try await s.make(try s.config("""
+            runners:
+              - name: lin-1
+                vm: { source: { type: oci, image: ghcr.io/acme/ubuntu:latest } }
+                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: lin } }
+              - name: mac-1
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: mac } }
+              - name: mac-2
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: mac } }
+            """))
+        let slots = try #require(setup.runners.first?.macOSSlots)
+        let quiet = Logger(label: "test", minimumLevel: .critical)
+
+        let first = Task { try await slots.acquireWarm("mac-1", guest: .macos, logger: quiet) }
+        let second = Task { try await slots.acquireWarm("mac-2", guest: .macos, logger: quiet) }
+        for _ in 0..<500 where await slots.holders().count < 2 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let holders = await slots.holders()
+        first.cancel()
+        second.cancel()
+
+        #expect(Set(holders) == [.warm("mac-1"), .warm("mac-2")])
+        #expect(try await slots.acquireWarm("lin-1", guest: .linux, logger: quiet) == false)
+    }
+
+    @Test func aWarmOnlyConfigWithNoStateFileCreatesNoSchedulerAndNoFile() async throws {
+        let s = try Setup()
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.scheduler == nil && !setup.servesOnDemand)
+        #expect(setup.runners.allSatisfy { $0.observer == nil })
+        #expect(!FileManager.default.fileExists(atPath: s.stateDirectory.deletingLastPathComponent().path))
+        #expect(s.log.entries.isEmpty)
+    }
+
+    @Test func aWarmOnlyConfigLeavesRecordsToTheSandRunThatHoldsTheLock() async throws {
+        let s = try Setup()
+        let holder = try OnDemandStateStore.open(directory: s.stateDirectory)
+        try holder.write(OnDemandState(pid: getpid(), runners: [SchedulerFixture.record("macos-27-od1")]))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.scheduler == nil)
+        #expect(s.lines.count("on-demand runners on this Mac belong to sand run (pid \(getpid())); leaving them to it") == 1)
+        #expect(try OnDemandStateStore.readWithoutLock(directory: s.stateDirectory)?.runners.count == 1)
+        _ = holder
+    }
+
+    @Test func aWarmOnlyConfigCleansUpRecordsWhenItGetsTheLock() async throws {
+        let s = try Setup()
+        let tart = Tart(processRunner: s.host, logger: s.logger)
+        try await tart.clone(source: "golden", name: "macos-27-od1")
+        _ = try tart.run(name: "macos-27-od1")
+        try s.writeState(OnDemandState(pid: 1, runners: [SchedulerFixture.record("macos-27-od1")]))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.scheduler != nil && !setup.servesOnDemand)
+        #expect(s.log.count("tart list") == 1)
+    }
+
+    @Test func aSecondSandRunWithOnDemandRoutesRefuses() async throws {
+        let s = try Setup()
+        let holder = try OnDemandStateStore.open(directory: s.stateDirectory)
+
+        let error = await #expect(throws: RunStateError.self) { try await s.make(try s.config(Self.mixed)) }
+
+        #expect(error == .locked(holder: "pid \(getpid())"))
+        #expect(String(describing: error!) == "another sand run (pid \(getpid())) runs on-demand runners on this Mac; one of them per Mac keeps one count of macOS slots")
+        _ = holder
+    }
+
+    @Test func anUnreadableStateFileRefusesOnDemandAndIsOnlyLoggedForWarmEntries() async throws {
+        let s = try Setup()
+        try FileManager.default.createDirectory(at: s.stateDirectory, withIntermediateDirectories: true)
+        let path = OnDemandStateStore.fileURL(directory: s.stateDirectory).path
+        try Data("not json".utf8).write(to: URL(fileURLWithPath: path))
+        let recovery = "move \(path) aside, delete leftover <name>-od<n> VMs with tart delete, and remove their runners in GitHub's runner settings"
+
+        let error = await #expect(throws: RunStateError.self) { try await s.make(try s.config(Self.mixed)) }
+        let warm = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(String(describing: error!).hasSuffix(recovery))
+        #expect(warm.runners.map(\.vmName) == ["plain"] && warm.scheduler == nil)
+        #expect(s.lines.count(recovery) == 1)
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == "not json")
+    }
+
+    @Test func dryRunPreparesEachServedTypesImageOnce() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: mac, vm: { source: { type: oci, image: ghcr.io/acme/mac:latest } } }
+              - { name: mac-big, vm: { source: { type: oci, image: ghcr.io/acme/mac:latest } } }
+              - { name: tool, vm: { source: { type: oci, image: ghcr.io/acme/tool:latest } } }
+              - { name: box, vm: { source: { type: local, name: golden } } }
+            github:
+              - { name: one, appId: 1, privateKeyPath: /dev/null, organizations: [acme] }
+              - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /dev/null, organizations: [ios] }
+            runners:
+              - name: lint
+                vm: { source: { type: oci, image: ghcr.io/acme/tool:latest } }
+                provisioner: { type: script, config: { run: "true" } }
+            """)
+
+        try await Run.dryRun(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger)
+
+        #expect(s.log.count("tart pull ghcr.io/acme/mac:latest") == 1)
+        #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
+        #expect(s.log.count("tart pull") == 2)
+        #expect(s.lines.count("dry-run: local source golden for box; skipping registry pull") == 1)
+        #expect(s.lines.count("dry-run: prepare source ghcr.io/acme/tool:latest for lint") == 1)
+    }
+
+    @Test func theImageCoordinatorCoversTheSourcesOfServedTypes() throws {
+        let config = try load("""
+            runnerTypes:
+              - { name: mac, vm: { source: { type: oci, image: ghcr.io/acme/mac:latest } } }
+              - { name: other, vm: { source: { type: oci, image: ghcr.io/acme/other:latest } } }
+            github:
+              - { appId: 1, privateKeyPath: /dev/null, organizations: [acme] }
+            """)
+        let types = config.resolvedRunnerTypes
+
+        let plan = RunPlan(config: config, only: ["mac"], guest: { $0.guestOverride })
+        let coordinator = try #require(ImageRefreshCoordinator(sources: plan.sources))
+
+        #expect(coordinator.refreshes(try #require(types[0].vm?.source)))
+        #expect(!coordinator.refreshes(try #require(types[1].vm?.source)))
+    }
+
+    @Test func theFullRunnerTypesFixtureStarts() async throws {
+        let s = try Setup()
+        let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)
+            .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: try s.key("dotcom"))
+            .replacingOccurrences(of: "~/.config/sand/work.pem", with: try s.key("work"))
+            .replacingOccurrences(of: "~/.config/sand/other.pem", with: try s.key("other"))
+        let config = try load(yaml)
+
+        _ = try Run.check(config, only: [], validator: ConfigValidator(detector: s.detector))
+        let setup = try await s.make(config)
+
+        #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1"])
+        #expect(setup.scheduler != nil && setup.servesOnDemand)
+        #expect(setup.runners.allSatisfy { $0.observer != nil })
+    }
+
+    @Test func aFailedStopAfterEntryEndsTheGroupAndTheSchedulerStopsItsRunnersByTheRule() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        let warmHost = FakeVMHost(vmName: "slot")
+        let release = Flag()
+        warmHost.failTart("clone", times: 1)
+        warmHost.onTart("clone") { _ in
+            while !release.isSet {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let setup = RunSetup(
+            runners: [makeRunner(host: warmHost, provisionerRun: "true")],
+            controls: [],
+            coordinators: [],
+            scheduler: f.scheduler,
+            servesOnDemand: true
+        )
+
+        let work = Task { try await setup.run() }
+        try await f.listen(session: 1, vm: "macos-27-od1")
+        release.set()
+        let result = await work.result
+
+        #expect(throws: (any Error).self) { try result.get() }
+        #expect(try f.index("DELETE 42") < f.index("tart stop macos-27-od1"))
+        #expect(!f.host.isListed("macos-27-od1"))
+        #expect(try f.recorded("macos-27-od1") == nil)
+    }
+}
+
+private final class Flag: Sendable {
+    private let value = Mutex(false)
+
+    var isSet: Bool {
+        value.withLock { $0 }
+    }
+
+    func set() {
+        value.withLock { $0 = true }
+    }
+}

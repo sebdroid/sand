@@ -101,14 +101,18 @@ struct RunnerCapacityTests {
         #expect(!(try messages(entry("mac"), entry("mac-od1"))).contains { $0.contains("could clash") })
     }
 
-    @Test func sandRunRefusesOnDemandCapacityAndRunnerTypes() throws {
-        #expect(Run.onDemandRefusal(try load(entry("plain"), entry("lint", provisioner: "{ type: script, config: { run: \"true\" } }"))) == nil)
-        #expect(Run.onDemandRefusal(try load(entry("mac", "warm: 0"), entry("plain"))) == "sand run does not start runner types or on-demand runners entries yet, and this config uses them in runner mac. sand validate shows how they resolve. To start the other runners entries now, name them with --only: --only plain.")
+    @Test func sandRunAcceptsOnDemandCapacityAndRunnerTypes() throws {
+        let mixed = try load(entry("mac", "warm: 0"), entry("plain"))
+        #expect(Run.nothingToServe(mixed) == nil)
+        let plan = RunPlan(config: mixed, only: [], guest: { $0.guestOverride })
+        #expect(plan.servesOnDemand)
+        #expect(plan.warm.map(\.config.name) == ["plain"])
 
         let owner = try Config.load(path: writeTempFile(contents: ownerExampleYAML).path)
-        let refusal = try #require(Run.onDemandRefusal(owner))
-        #expect(refusal.contains("github github.com: macos-27, "))
-        #expect(refusal.contains("github work: overrides[1] (macos-15)"))
+        #expect(Run.nothingToServe(owner) == nil)
+        let ownerPlan = RunPlan(config: owner, only: [], guest: { $0.guestOverride })
+        #expect(ownerPlan.servesOnDemand)
+        #expect(ownerPlan.warm.map(\.config.name) == ["lint", "macos-15-warm1"])
     }
 
     @Test func fixturesRunAsBefore() throws {
@@ -122,7 +126,9 @@ struct RunnerCapacityTests {
             guard config.runnerTypes.isEmpty else {
                 continue
             }
-            #expect(Run.onDemandRefusal(config) == nil, "\(file)")
+            let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+            #expect(!plan.servesOnDemand, "\(file)")
+            #expect(plan.warm.map(\.config.name) == config.runners.map(\.name), "\(file)")
             #expect(config.runners.allSatisfy { !$0.isOnDemand }, "\(file)")
         }
     }

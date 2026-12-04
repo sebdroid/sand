@@ -79,6 +79,7 @@ struct Logger: Sendable {
         guard level >= minimumLevel else {
             return
         }
+        let message = message.escapingControlCharacters()
         switch level {
         case .trace:
             logger.debug("\(message, privacy: .public)")
@@ -96,5 +97,40 @@ struct Logger: Sendable {
             logger.fault("\(message, privacy: .public)")
         }
         fileSink?.write(level: level, label: label, message: message)
+    }
+}
+
+extension String {
+    func escapingControlCharacters() -> String {
+        guard unicodeScalars.contains(where: \.needsEscaping) else {
+            return self
+        }
+        let scalars = Array(unicodeScalars)
+        var escaped = ""
+        for (index, scalar) in scalars.enumerated() {
+            if scalar == "\r", index + 1 < scalars.count, scalars[index + 1] == "\n" {
+                continue
+            }
+            if scalar.needsEscaping {
+                let hex = String(scalar.value, radix: 16)
+                escaped += hex.count == 1 ? "\\x0\(hex)" : "\\x\(hex)"
+            } else {
+                escaped.unicodeScalars.append(scalar)
+            }
+        }
+        return escaped
+    }
+}
+
+private extension Unicode.Scalar {
+    var needsEscaping: Bool {
+        switch value {
+        case 0x09, 0x0A:
+            return false
+        case 0x00..<0x20, 0x7F...0x9F:
+            return true
+        default:
+            return false
+        }
     }
 }

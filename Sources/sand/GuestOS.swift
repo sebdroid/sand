@@ -36,6 +36,11 @@ struct GuestOSDetector: Sendable {
         configURL(for: source).flatMap(Self.guest(configAt:))
     }
 
+    // A VM in Tart's list, read the way a local source is.
+    func guest(vmNamed name: String) -> GuestOS? {
+        guest(for: Config.VMSource(type: .local, image: nil, name: name))
+    }
+
     func configURL(for source: Config.VMSource) -> URL? {
         let components: [String]
         switch source.type {

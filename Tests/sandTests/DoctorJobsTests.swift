@@ -3,16 +3,18 @@ import Testing
 @testable import sand
 
 struct DoctorJobsTests {
-    private func run(_ fixture: DemandFixture, auth: (Config.GitHubServer) throws -> GitHubAuthenticating = { _ in MockAuth() }) async -> (lines: [String], issues: [ConfigValidationIssue]) {
+    private func run(_ fixture: DemandFixture, auth: (DemandCredential) throws -> GitHubAuthenticating = { _ in MockAuth() }) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         await DoctorJobs.run(config: fixture.config, session: fixture.session, auth: auth, guest: { $0.guestOverride }, clock: fixture.manual.clock)
     }
 
-    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"], job: String? = nil) throws -> DemandFixture {
+    private func organization(_ config: String = demandConfig(), permissions: String = #"{"actions":"read","organization_self_hosted_runners":"write"}"#, labels: [String] = ["self-hosted", "macos-27"], job: String? = nil, answeringGroups: Bool = true) throws -> DemandFixture {
         let fixture = try DemandFixture(config)
         fixture.answerInstallation(1234, for: "ios", permissions: permissions)
         fixture.answerToken(1234)
         fixture.answerRepositories([(10, "ios/app"), (11, "ios/old")], archived: ["ios/old"])
-        fixture.answerGroups("ios")
+        if answeringGroups {
+            fixture.answerGroups("ios")
+        }
         fixture.answerRuns("ios/app", "queued", [runJSON(7)])
         fixture.answerRuns("ios/app", "in_progress")
         fixture.answerJobs("ios/app", run: 7, [job ?? jobJSON(456, run: 7, labels: labels)])
@@ -110,7 +112,59 @@ struct DoctorJobsTests {
 
         #expect(lines.contains("      runner groups in ios: macos (not found)"))
         #expect(issues.count == 1)
-        #expect(issues.first?.message.contains("no runner group macos in ios") == true)
+        #expect(issues.map(\.message) == ["github work: there is no runner group macos in ios, so jobs there never match the routes that use it; GitHub lists: Default"])
+    }
+
+    private func missingGroupIssues(_ pages: [[String]]) async throws -> (lines: [String], issues: [String]) {
+        let fixture = try organization(demandConfig(runnerGroup: "macos"), answeringGroups: false)
+        let total = pages.joined().count
+        var id = 1
+        for (index, names) in pages.enumerated() {
+            let groups = names.map { name -> String in
+                defer { id += 1 }
+                let encoded = String(data: try! JSONEncoder().encode(name), encoding: .utf8)!
+                return #"{"id":\#(id),"name":\#(encoded),"visibility":"all","default":\#(id == 1),"inherited":false,"allows_public_repositories":true}"#
+            }
+            let path = "/orgs/ios/actions/runner-groups?per_page=100" + (index == 0 ? "" : "&page=\(index + 1)")
+            let next = index + 1 < pages.count ? ["Link": #"<https://api.example.ghe.com/orgs/ios/actions/runner-groups?per_page=100&page=\#(index + 2)>; rel="next""#] : [:]
+            fixture.session.answer("GET", path, status: 200, headers: next, body: #"{"total_count":\#(total),"runner_groups":[\#(groups.joined(separator: ","))]}"#)
+        }
+        let (lines, issues) = await run(fixture)
+        return (lines, issues.map(\.message))
+    }
+
+    private let missingPrefix = "github work: there is no runner group macos in ios, so jobs there never match the routes that use it; "
+
+    @Test func aMissingRunnerGroupNamesEveryGroupGitHubListed() async throws {
+        let (lines, issues) = try await missingGroupIssues([["Default", "Linux", "macOS runners"]])
+
+        #expect(lines.contains("      runner groups in ios: macos (not found)"))
+        #expect(issues == [missingPrefix + "GitHub lists: Default, Linux, macOS runners"])
+    }
+
+    @Test func aMissingRunnerGroupSaysWhenGitHubListsNone() async throws {
+        let (_, issues) = try await missingGroupIssues([[]])
+
+        #expect(issues == [missingPrefix + "GitHub lists no runner groups"])
+    }
+
+    @Test func aMissingRunnerGroupListsAtMostTwentyNames() async throws {
+        let names = (1...21).map { "group-\($0)" }
+        let (_, issues) = try await missingGroupIssues([names])
+
+        #expect(issues == [missingPrefix + "GitHub lists: " + names.prefix(20).joined(separator: ", ") + " and 1 more"])
+    }
+
+    @Test func aMissingRunnerGroupWritesControlCharactersInListedNames() async throws {
+        let (_, issues) = try await missingGroupIssues([["Default", "mac\nos\u{7}"]])
+
+        #expect(issues == [missingPrefix + #"GitHub lists: Default, mac\x0aos\x07"#])
+    }
+
+    @Test func aMissingRunnerGroupListsNamesFromEveryPage() async throws {
+        let (_, issues) = try await missingGroupIssues([["Default", "Linux"], ["macOS runners"]])
+
+        #expect(issues == [missingPrefix + "GitHub lists: Default, Linux, macOS runners"])
     }
 
     @Test func aLapLongerThanFiveMinutesIsAWarning() async throws {
@@ -167,6 +221,41 @@ struct DoctorJobsTests {
         #expect(fixture.session.requests.isEmpty)
     }
 
+    @Test func aRunnersEntryRouteIsPrintedUnderItsOwnKey() async throws {
+        let fixture = try organization("""
+        runners:
+          - name: build
+            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+            warm: 0
+            provisioner:
+              type: github
+              config:
+                appId: 42
+                serverUrl: https://example.ghe.com
+                organization: iOS
+                privateKeyPath: /tmp/work.pem
+                runnerName: build
+                extraLabels: [xcode]
+        """, labels: ["self-hosted", "xcode"])
+        var given: [DemandCredential] = []
+
+        let (lines, issues) = await run(fixture, auth: { credential in
+            given.append(credential)
+            return MockAuth()
+        })
+
+        #expect(lines.first == "- github jobs:")
+        #expect(lines.contains("  github runner build (https://api.example.ghe.com), App 1"))
+        #expect(lines.contains("      permissions: actions read (needs read), organization_self_hosted_runners write (needs write)"))
+        #expect(lines.contains(#"      ios/app job 456 "build" [self-hosted, xcode], group none shown, 1h old -> build on example.ghe.com (iOS), organization ios"#))
+        #expect(issues.isEmpty)
+        guard given.count == 1, case .runner(let github) = given[0] else {
+            Issue.record("expected the runners entry's credential, got \(given)")
+            return
+        }
+        #expect(github.appId == 42)
+    }
+
     @Test func aConfigWithoutGithubEntriesHasNothingToRead() async throws {
         let fixture = try DemandFixture("""
         runners:
@@ -211,5 +300,143 @@ struct DoctorJobsTests {
 
     @Test func doctorWithoutJobsDoesNotAskForThem() throws {
         #expect(try Doctor.parse([]).jobs == false)
+    }
+
+    // The state file of a sand run, written under a temporary folder. The manual clock reads 08:00Z.
+    private func stateDirectory(_ state: OnDemandState) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sand-doctor-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("sand", isDirectory: true)
+        try OnDemandStateStore.open(directory: directory).write(state)
+        return directory
+    }
+
+    private func at(_ minutes: Double) -> Date {
+        Date(timeIntervalSince1970: 1_800_000_000 + minutes * 60)
+    }
+
+    private func pacedState() -> OnDemandState {
+        OnDemandState(
+            pid: getpid(),
+            runners: [OnDemandRecord(
+                vm: "macos-27-od1",
+                route: "github work: macos-27",
+                type: "macos-27",
+                guest: "macos",
+                apiURL: "https://api.example.ghe.com",
+                appId: 42,
+                scope: .organization("ios"),
+                runnerName: "macos-27-1a2b3",
+                runnerId: 99,
+                phase: "kept",
+                registrationGone: false,
+                createdAt: at(-10),
+                phaseSince: at(-4)
+            )],
+            bootDelays: [
+                RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted"], wasted: 2, until: at(5)),
+                RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted", "xcode"], wasted: 1, until: at(-1)),
+            ],
+            backoffs: [
+                RecordedBackoff(key: "registration macos-27 https://api.example.ghe.com organization ios", failures: 1, until: at(3), lastError: "422 Validation Failed"),
+                RecordedBackoff(key: "type macos-27", failures: 3, until: at(2), lastError: "tart run failed"),
+            ]
+        )
+    }
+
+    private func run(_ fixture: DemandFixture, state directory: URL, running: Bool) async -> (lines: [String], issues: [ConfigValidationIssue]) {
+        await DoctorJobs.run(
+            config: fixture.config,
+            session: fixture.session,
+            auth: { _ in MockAuth() },
+            guest: { $0.guestOverride },
+            clock: fixture.manual.clock,
+            stateDirectory: directory,
+            isRunning: { _ in running }
+        )
+    }
+
+    @Test func aRunningSandRunsDelaysAndBackoffsAreAddedToTheMatchedJobAndListed() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, issues) = await run(fixture, state: directory, running: true)
+
+        #expect(lines.contains(#"      ios/app job 456 "build" [self-hosted, macos-27], group none shown, 1h old -> macos-27 on work (ios), organization ios"#
+            + "; boot delayed until 08:05Z (2 wasted boots); type macos-27 backs off until 08:02Z: tart run failed"
+            + "; registration at organization ios backs off until 08:03Z: 422 Validation Failed"))
+        let block = Array(lines.drop { !$0.hasPrefix("- sand run state") })
+        #expect(block == [
+            "- sand run state (\(OnDemandStateStore.fileURL(directory: directory).path)), written by sand run pid \(getpid()):",
+            "    on-demand runners:",
+            "      macos-27-od1: kept since 07:56Z, github work: macos-27, organization ios, runner macos-27-1a2b3 (id 99)",
+            "    boot delays:",
+            "      github work: macos-27 [macos-27, self-hosted]: until 08:05Z (2 wasted boots)",
+            "      github work: macos-27 [macos-27, self-hosted, xcode]: ended 07:59Z (1 wasted boots)",
+            "    backoffs:",
+            "      registration macos-27 https://api.example.ghe.com organization ios: until 08:03Z after 1 failure: 422 Validation Failed",
+            "      type macos-27: until 08:02Z after 3 failures: tart run failed",
+        ])
+        #expect(issues.isEmpty)
+    }
+
+    @Test func endedDelaysAndBackoffsAreNotAddedToAJob() async throws {
+        let fixture = try organization()
+        var state = pacedState()
+        state.bootDelays = [RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted"], wasted: 2, until: at(-1))]
+        state.backoffs = [RecordedBackoff(key: "type macos-27", failures: 3, until: at(0), lastError: "tart run failed")]
+        let directory = try stateDirectory(state)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, _) = await run(fixture, state: directory, running: true)
+
+        #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios") })
+    }
+
+    @Test func aStateFromASandRunThatNoLongerRunsListsItsRunnersOnly() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, issues) = await run(fixture, state: directory, running: false)
+
+        #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios") })
+        let block = Array(lines.drop { !$0.hasPrefix("- sand run state") })
+        #expect(block == [
+            "- sand run state (\(OnDemandStateStore.fileURL(directory: directory).path)): from a sand run (pid \(getpid())) that is no longer running, so its boot delays and backoffs are left out",
+            "    on-demand runners:",
+            "      macos-27-od1: kept since 07:56Z, github work: macos-27, organization ios, runner macos-27-1a2b3 (id 99)",
+        ])
+        #expect(issues.isEmpty)
+    }
+
+    @Test func noStateFileAddsNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+
+        let (lines, issues) = await run(try organization(), state: directory, running: true)
+        let (plain, _) = await run(try organization())
+
+        #expect(lines == plain)
+        #expect(issues.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().path))
+    }
+
+    @Test func anUnreadableStateFileIsAWarning() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+        try Data("not json".utf8).write(to: OnDemandStateStore.fileURL(directory: directory))
+
+        let (lines, issues) = await run(try organization(), state: directory, running: true)
+
+        #expect(lines.last?.hasPrefix("- sand run state: cannot read ") == true)
+        #expect(issues.map(\.severity) == [.warning])
+    }
+
+    @Test func aProcessIsRunningUnlessKillFindsNoSuchProcess() {
+        #expect(DoctorJobs.isRunning(getpid()))
+        #expect(!DoctorJobs.isRunning(0))
+        #expect(!DoctorJobs.isRunning(-1))
     }
 }
