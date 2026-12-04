@@ -11,8 +11,9 @@ phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager, then validate and pull missing images
   start      load the launchd jobs, and reload one whose files changed since it was loaded
-  verify     sand doctor, job state, wait for a VM that accepts ssh
-  all        install, configure, start, verify (the default)
+  verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
+             for sand to poll GitHub without a failed poll
+  all       install, configure, start, verify (the default)
 
 required for install and all:
   --sand-tag TAG        release tag of the sand binary to install
@@ -36,7 +37,8 @@ options:
   --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
                         or key changed; this stops its VMs and any job in them
   --min-free-gb N       fail the first install below this much free disk (default 50)
-  --verify-timeout SEC  how long verify waits for a VM (default 900)
+  --verify-timeout SEC  how long verify waits for a VM (default 900); with no warm runner it waits
+                        at least long enough for 2.5 poll intervals
 EOF
 }
 
@@ -588,21 +590,124 @@ phase_start() {
   note "start done"
 }
 
+job_pid() {
+  local pid
+  pid=$(launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = / && !found { print $3; found = 1 }') || return 1
+  [[ -n $pid ]] || return 1
+  print -r -- "$pid"
+}
+
+process_started() {
+  local started
+  started=$(LC_ALL=C ps -o lstart= -p "$1" | sed 's/[[:space:]]*$//')
+  [[ -n $started ]] || return 1
+  LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s
+}
+
+utc_time() {
+  date -u -r "$1" +%Y-%m-%dT%H:%M:%S
+}
+
 job_started_at() {
   local pid started
-  pid=$(launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = / && !found { print $3; found = 1 }')
-  [[ -n $pid ]] || return 1
-  started=$(LC_ALL=C ps -o lstart= -p "$pid" | sed 's/[[:space:]]*$//')
-  [[ -n $started ]] || return 1
-  date -u -r "$(LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s)" +%Y-%m-%dT%H:%M:%S
+  pid=$(job_pid "$1") || return 1
+  started=$(process_started "$pid") || return 1
+  utc_time "$started"
 }
 
 ssh_ready_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 ~ /^host\./ && /SSH ready after [0-9]/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
 }
 
+# Without a Routes table every runners entry keeps one VM warm; with one, a route row reads "  NAME  TARGETS  warm N  max ...".
+has_warm_runner() {
+  local line
+  [[ $'\n'$1 == *$'\n'Routes:* ]] || return 0
+  for line in ${(f)1}; do
+    [[ $line != '  '*'  warm '<1->'  max '* ]] || return 0
+  done
+  return 1
+}
+
+duration_seconds() {
+  local -A unit=(s 1 sec 1 second 1 seconds 1 m 60 min 60 minute 60 minutes 60 h 3600 hr 3600 hour 3600 hours 3600
+    d 86400 day 86400 days 86400 w 604800 week 604800 weeks 604800 month 2592000 months 2592000)
+  [[ $1 =~ '^([0-9]+)[[:space:]]*([a-z]+)$' && -n ${unit[${match[2]}]-} ]] || return 1
+  print -r -- $(( match[1] * unit[${match[2]}] ))
+}
+
+# The longest poll interval sand can use: each github server's from the Routes table, the top-level pollInterval that
+# a client made only of runners entries uses, and sand's default of 30s.
+longest_poll() {
+  local -a intervals
+  local line interval seconds longest=30
+  intervals=(${(f)"$(as_user awk '/^pollInterval:/ { v = $0; sub(/^pollInterval:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/["\047]/, "", v); print v }' "$2" 2>/dev/null || true)"})
+  for line in ${(f)1}; do
+    [[ $line != *', polls every '* ]] || intervals+=("${line##*, polls every }")
+  done
+  for interval in $intervals; do
+    seconds=$(duration_seconds "$interval") || continue
+    (( seconds <= longest )) || longest=$seconds
+  done
+  print -r -- "$longest"
+}
+
+# The scheduler logs "no successful poll of SERVER ..." once no poll of a server has succeeded for 2.5 poll intervals,
+# and "polls of SERVER succeed again" when one does. Prints the last warning not followed by its recovery.
+failed_poll_since() {
+  as_user awk -v since="$1" '
+    $1 < since || $3 != "sand.scheduler" { next }
+    $2 == "[warning]" && sub(/^.* no successful poll of /, "") { server = $0; sub(/ for [0-9][^(]*\([^)]*\)$/, "", server); failed[server] = "no successful poll of " $0; next }
+    $2 == "[info]" && sub(/^.* polls of /, "") && sub(/ succeed again$/, "") { delete failed[$0] }
+    END { for (server in failed) { print failed[server]; exit 0 } exit 1 }' "$2" 2>/dev/null
+}
+
+run_started_since() {
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
+}
+
+wait_for_ssh() {
+  local log_file=$1 since waited=0
+  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
+  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
+    (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
+    sleep 10
+    (( waited += 10 ))
+  done
+}
+
+# With no warm runner nothing boots until a job waits, so verify instead waits until sand has run for 2.5 poll
+# intervals (and a margin) holding the on-demand lock, without logging a failed poll.
+wait_for_polls() {
+  local log_file=$1 poll=$2 lock=$run_home/.local/state/sand/on-demand.lock
+  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem
+  limit=$(( verify_timeout > quiet + 60 ? verify_timeout : quiet + 60 ))
+  note "no runner is warm, so waiting up to ${limit}s for sand to poll GitHub for ${quiet}s without a failed poll in $log_file"
+  while true; do
+    problem="$runner_label is not running"
+    if pid=$(job_pid "$runner_label") && started=$(process_started "$pid"); then
+      since=$(utc_time "$started")
+      if failed=$(failed_poll_since "$since" "$log_file"); then
+        die "sand cannot read GitHub's queue; it logged: $failed"
+      fi
+      if ! run_started_since "$since" "$log_file"; then
+        problem="no '=== sand run start ===' line in $log_file since $runner_label started"
+      elif [[ $(as_user cat "$lock" 2>/dev/null) != "$pid" ]]; then
+        problem="$lock does not hold the pid of $runner_label, so it serves no on-demand runner"
+      elif (( $(date +%s) - started < quiet )); then
+        problem="$runner_label did not keep running for ${quiet}s"
+      else
+        return 0
+      fi
+    fi
+    (( waited < limit )) || die "$problem after ${limit}s"
+    sleep 10
+    (( waited += 10 ))
+  done
+}
+
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log since job_state anchor_rules
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules routes
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   note "sand doctor"
   as_user sand doctor --config "$config"
@@ -615,13 +720,12 @@ phase_verify() {
   fi
   job_state=$(launchctl print "system/$runner_label" 2>/dev/null) || true
   [[ $job_state =~ $'(^|\n)[[:space:]]*state = running' ]] || die "$runner_label is not running; see launchctl print system/$runner_label and $run_home/Library/Logs/sand-launchd.log"
-  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
-  local waited=0
-  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
-    (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
-    sleep 10
-    (( waited += 10 ))
-  done
+  routes=$(as_user sand validate --config "$config") || { print -u2 -r -- "$routes"; die "sand validate failed for $config"; }
+  if has_warm_runner "$routes"; then
+    wait_for_ssh "$log_file"
+  else
+    wait_for_polls "$log_file" "$(longest_poll "$routes" "$config")"
+  fi
   : >"$state_dir/ready"
   note "verify done"
 }
