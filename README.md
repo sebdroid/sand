@@ -68,6 +68,8 @@ You can also write logs to a file:
 sand run --config config.yml --log-file /tmp/sand.log
 ```
 
+New log files are created with mode 0600. An existing log file keeps its mode.
+
 ## Configuration
 
 Create a `config.yml` and run the CLI with `--config`. 
@@ -100,7 +102,7 @@ For `local` sources sand skips the registry pull and clones the named VM directl
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config.
+3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
@@ -219,6 +221,22 @@ runners:
 Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virtualization inside the guest. This requires an Apple Silicon host and guest that support it (see the [Tart docs](https://tart.run/)).
 
 Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
+
+### Directory mounts
+
+```
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/ci-data   # host directory
+          name: data        # optional; defaults to the directory name
+          mode: ro          # ro or rw; defaults to rw
+```
+
+`sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
+
+It also warns when a writable mount contains the runner cache (`vm.cache.host`), since a job could then replace the runner that later VMs use.
 
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 

@@ -27,6 +27,9 @@ final class ConfigValidator {
         // Each runner's VM is named after the runner and deleted before every clone,
         // so it must never share a name with a local source image. Tart VMs are directories,
         // and macOS volumes are case-insensitive by default, so names are compared lowercased.
+        let runnerCacheDirs = runners.filter { $0.provisioner.type == .github }.map {
+            $0.vm.cache?.hostPath ?? Config.Cache.defaultHostPath
+        }
         let localSourceNames = Set(runners.compactMap { $0.vm.source.type == .local ? $0.vm.source.name?.lowercased() : nil })
 
         for runner in runners {
@@ -59,6 +62,8 @@ final class ConfigValidator {
                 validateHealthCheck(healthCheck, issues: &runnerIssues)
             }
             validateRunnerCache(runner, issues: &runnerIssues)
+            validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
+            validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
                 ConfigValidationIssue(
                     severity: $0.severity,
@@ -125,6 +130,12 @@ final class ConfigValidator {
             }
             let resolvedName = Config.resolveMountName(hostPath: mount.hostPath, name: mount.name)
             validateMountName(resolvedName, label: "vm.mounts.name", issues: &issues)
+            if mount.mode == nil {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "vm.mounts \(resolvedName) has no mode and defaults to rw; jobs can leave files that later jobs read. Set mode: ro, or mode: rw to share writes on purpose."
+                ))
+            }
         }
     }
 
@@ -215,6 +226,60 @@ final class ConfigValidator {
             issues.append(.init(
                 severity: .warning,
                 message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
+            ))
+        }
+    }
+
+    private func validateMountsAvoidRunnerCache(
+        _ mounts: [Config.DirectoryMount],
+        cacheDirs: [String],
+        issues: inout [ConfigValidationIssue]
+    ) {
+        var seen = Set<[String]>()
+        let uniqueCacheDirs = cacheDirs.filter { seen.insert(Self.resolvedComponents($0)).inserted }
+        for mount in mounts where mount.mode != .ro {
+            for cacheDir in uniqueCacheDirs where Self.path(mount.hostPath, contains: cacheDir) {
+                let expandedCacheDir = Config.expandPath(cacheDir)
+                issues.append(.init(
+                    severity: .warning,
+                    message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
+                ))
+            }
+        }
+    }
+
+    private static func path(_ ancestor: String, contains path: String) -> Bool {
+        resolvedComponents(path).starts(with: resolvedComponents(ancestor))
+    }
+
+    // Symlinks are resolved on the longest existing prefix, so a cache directory that is
+    // not created yet is still compared by its real location.
+    private static func resolvedComponents(_ path: String) -> [String] {
+        let url = URL(fileURLWithPath: Config.expandPath(path)).standardizedFileURL
+        var existing = url
+        var missing: [String] = []
+        while existing.pathComponents.count > 1, !FileManager.default.fileExists(atPath: existing.path) {
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
+    }
+
+    private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
+        guard provisioner.type == .github, let github = provisioner.github else {
+            return
+        }
+        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var info = stat()
+        guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
+            return
+        }
+        let permissions = info.st_mode & 0o777
+        if permissions & 0o077 != 0 {
+            let mode = String(permissions, radix: 8)
+            issues.append(.init(
+                severity: .warning,
+                message: "provisioner.config.privateKeyPath is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
             ))
         }
     }

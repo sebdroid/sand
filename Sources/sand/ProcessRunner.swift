@@ -145,8 +145,8 @@ actor ProcessHandle {
         }
         let stdoutData = stdoutDrain.finish()
         let stderrData = stderrDrain.finish()
-        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
-        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        let stdout = String(decoding: stdoutData, as: UTF8.self)
+        let stderr = String(decoding: stderrData, as: UTF8.self)
         let exitCode = process.terminationStatus
         let result: Result<ProcessResult, Error>
         if exitCode != 0 {

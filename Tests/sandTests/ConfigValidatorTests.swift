@@ -5,6 +5,7 @@ import Testing
 struct ConfigValidatorTests {
     @Test func validConfigHasNoIssues() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         let vm = Config.VM(
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
@@ -164,6 +165,7 @@ struct ConfigValidatorTests {
 
     @Test func runnerGroupValidation() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         func issues(repository: String?, runnerGroup: String?) -> [ConfigValidationIssue] {
             let github = GitHubProvisionerConfig(
                 appId: 1,
