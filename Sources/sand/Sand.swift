@@ -93,7 +93,10 @@ struct Run: AsyncParsableCommand {
             let runnerControl = RunnerControl()
             cleanupTargets.append(shutdownCoordinator)
             runnerControls.append(runnerControl)
-            let github = try githubService(for: runnerConfig.provisioner, keys: appKeys)
+            var github = try githubService(for: runnerConfig.provisioner, keys: appKeys)
+            github?.log = { [logger] level, message in
+                logger.log(level, "runner \(runnerName): \(message)")
+            }
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
@@ -126,6 +129,8 @@ struct Run: AsyncParsableCommand {
         }
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
         let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) { [runnerControls, cleanupTargets] in
+            // A key reload runs in its own process group, which the signal does not reach.
+            KeyCommandGroups.shared.cancelAll()
             await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
         }
         let result = await work.result

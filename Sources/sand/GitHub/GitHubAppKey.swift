@@ -166,14 +166,60 @@ enum GitHubAppKeyLoader {
     }
 }
 
+enum GitHubAppKeyReload: Equatable, Sendable {
+    case replaced
+    case unchanged
+    case failed(GitHubAppKeyError)
+    case tooSoon
+}
+
+struct GitHubAppKeyReloadResult: Equatable, Sendable {
+    let outcome: GitHubAppKeyReload
+    let ranHere: Bool
+    let setting: String
+
+    // Only the caller that ran the reload logs it, so concurrent rejections give one line.
+    var logLine: (level: LogLevel, message: String)? {
+        let rejected = "GitHub rejected the App token (401)"
+        switch outcome {
+        case .replaced where ranHere:
+            return (.info, "\(rejected); loaded a new key from \(GitHubAppKeys.settingPrefix).\(setting)")
+        case .unchanged where ranHere:
+            return (.warning, "\(rejected); \(GitHubAppKeys.settingPrefix).\(setting) gave the same key, so the key is not the cause")
+        case let .failed(error) where ranHere:
+            return (.warning, "\(rejected) and loading the key again failed, so sand keeps the current key: \(GitHubAppKeys.settingPrefix).\(setting): \(error)")
+        case .tooSoon:
+            return (.debug, "\(rejected); the key was loaded again less than 5 minutes ago, so sand does not load it now")
+        default:
+            return nil
+        }
+    }
+}
+
 final class GitHubAppKeyHolder: @unchecked Sendable {
+    typealias Loader = @Sendable (GitHubAppKeySource) async throws(GitHubAppKeyError) -> SecKey
+
+    static let minimumReloadInterval: Duration = .seconds(300)
+
     let source: GitHubAppKeySource
+    private let loader: Loader
+    private let minimumReloadInterval: Duration
     private let lock = NSLock()
     private var key: SecKey
+    private var generation = 0
+    private var reloading: Task<GitHubAppKeyReload, Never>?
+    private var lastReload: ContinuousClock.Instant?
 
-    init(source: GitHubAppKeySource, key: SecKey) {
+    init(
+        source: GitHubAppKeySource,
+        key: SecKey,
+        minimumReloadInterval: Duration = GitHubAppKeyHolder.minimumReloadInterval,
+        loader: @escaping Loader = { source async throws(GitHubAppKeyError) in try await GitHubAppKeyLoader.load(source) }
+    ) {
         self.source = source
         self.key = key
+        self.minimumReloadInterval = minimumReloadInterval
+        self.loader = loader
     }
 
     static func load(_ source: GitHubAppKeySource) async throws(GitHubAppKeyError) -> GitHubAppKeyHolder {
@@ -182,6 +228,69 @@ final class GitHubAppKeyHolder: @unchecked Sendable {
 
     var current: SecKey {
         lock.withLock { key }
+    }
+
+    var currentGeneration: Int {
+        lock.withLock { generation }
+    }
+
+    func reload(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult {
+        enum Step {
+            case done(GitHubAppKeyReload)
+            case wait(Task<GitHubAppKeyReload, Never>, ranHere: Bool)
+        }
+        let step: Step = lock.withLock {
+            if generation != rejectedGeneration {
+                return .done(.replaced)
+            }
+            if let reloading {
+                return .wait(reloading, ranHere: false)
+            }
+            let now = ContinuousClock.now
+            if let lastReload, now - lastReload < minimumReloadInterval {
+                return .done(.tooSoon)
+            }
+            let task = Task { await self.loadAgain() }
+            reloading = task
+            lastReload = now
+            return .wait(task, ranHere: true)
+        }
+        switch step {
+        case let .done(outcome):
+            return GitHubAppKeyReloadResult(outcome: outcome, ranHere: false, setting: source.setting)
+        case let .wait(task, ranHere):
+            return GitHubAppKeyReloadResult(outcome: await task.value, ranHere: ranHere, setting: source.setting)
+        }
+    }
+
+    private func loadAgain() async -> GitHubAppKeyReload {
+        let old = current
+        let outcome: GitHubAppKeyReload
+        do {
+            let new = try await loader(source)
+            if Self.samePublicKey(old, new) {
+                outcome = .unchanged
+            } else {
+                lock.withLock {
+                    key = new
+                    generation += 1
+                }
+                outcome = .replaced
+            }
+        } catch {
+            outcome = .failed(error)
+        }
+        lock.withLock { reloading = nil }
+        return outcome
+    }
+
+    private static func samePublicKey(_ lhs: SecKey, _ rhs: SecKey) -> Bool {
+        guard let lhsPublic = SecKeyCopyPublicKey(lhs), let rhsPublic = SecKeyCopyPublicKey(rhs),
+              let lhsData = SecKeyCopyExternalRepresentation(lhsPublic, nil) as Data?,
+              let rhsData = SecKeyCopyExternalRepresentation(rhsPublic, nil) as Data? else {
+            return false
+        }
+        return lhsData == rhsData
     }
 }
 

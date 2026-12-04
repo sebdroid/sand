@@ -14,6 +14,16 @@ private struct GitHubClaims: Encodable {
 
 protocol GitHubAuthenticating: Sendable {
     func token(now: Date) throws -> String
+    var keyGeneration: Int { get }
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult?
+}
+
+extension GitHubAuthenticating {
+    var keyGeneration: Int { 0 }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        nil
+    }
 }
 
 struct GitHubAuth: GitHubAuthenticating, Sendable {
@@ -28,6 +38,14 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
     init(appId: Int, privateKeyPath: String) throws {
         let source = GitHubAppKeySource.file(privateKeyPath)
         self.init(appId: appId, key: GitHubAppKeyHolder(source: source, key: try GitHubAppKeyLoader.loadFile(privateKeyPath)))
+    }
+
+    var keyGeneration: Int {
+        key.currentGeneration
+    }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        await key.reload(rejectedGeneration: rejectedGeneration)
     }
 
     func token(now: Date = Date()) throws -> String {

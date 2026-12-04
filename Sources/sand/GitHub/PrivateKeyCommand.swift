@@ -272,6 +272,14 @@ final class KeyCommandGroups: @unchecked Sendable {
         }
     }
 
+    // For a graceful shutdown: running commands stop their groups and return, and no new one starts.
+    func cancelAll() {
+        lock.withLock {
+            closed = true
+            running.values.forEach { $0.flag.cancel() }
+        }
+    }
+
     // For a path that exits right after. The lock is held throughout, so no leader is reaped while its group is signalled.
     func stopAll(grace: TimeInterval = PrivateKeyCommand.defaultKillGrace) {
         lock.withLock {
