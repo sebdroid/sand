@@ -9,11 +9,12 @@ Turns a Mac into a sand host. Run as root. Every phase can be re-run, and a re-r
 
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
-  configure  config and GitHub App key from SSM Parameter Store or Secrets Manager, then validate and pull missing images
+  configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
+             from Secrets Manager), then validate and pull missing images
   start      load the launchd jobs, and reload one whose files changed since it was loaded
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
              for sand to poll GitHub without a failed poll
-  all       install, configure, start, verify (the default)
+  all        install, configure, start, verify (the default)
 
 required for install and all:
   --sand-tag TAG        release tag of the sand binary to install
@@ -29,10 +30,13 @@ options:
                         and make the runner refuse to start unless they are in force
   --guest-if IF         interface of tart's NAT bridge (default bridge100)
   --guest-net CIDR      subnet of tart's NAT (default 192.168.64.0/24)
-  --region REGION       AWS region, needed with --ssm-prefix or --secrets-prefix
+  --region REGION       AWS region, needed with any of the four options below
   --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key from Parameter Store
   --secrets-prefix PREFIX
                         read them from Secrets Manager instead; give only one of the two
+  --key-secret ID       read only the GitHub App key from this Secrets Manager secret (a name or an ARN)
+  --config-secret ID    read only sand.yml from this Secrets Manager secret (a name or an ARN);
+                        either one works alone, and together they replace --secrets-prefix
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
   --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
                         or key changed; this stops its VMs and any job in them
@@ -59,6 +63,8 @@ guest_net=192.168.64.0/24
 region=
 ssm_prefix=
 secrets_prefix=
+key_secret=
+config_secret=
 runner_prefix=
 restart=0
 min_free_gb=50
@@ -83,6 +89,8 @@ work=
 aws_cli=
 store_prefix=
 store_kind=
+key_source=
+config_source=
 store_read=0
 trap '[[ -z $work ]] || rm -rf "$work"' EXIT
 
@@ -95,7 +103,7 @@ while (( $# > 0 )); do
     --softnet) softnet=1; shift ;;
     --block-imds) block_imds=1; shift ;;
     --restart) restart=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -111,6 +119,8 @@ while (( $# > 0 )); do
         --region) region=$2 ;;
         --ssm-prefix) ssm_prefix=$2 ;;
         --secrets-prefix) secrets_prefix=$2 ;;
+        --key-secret) key_secret=$2 ;;
+        --config-secret) config_secret=$2 ;;
         --runner-prefix) runner_prefix=$2 ;;
         --min-free-gb) min_free_gb=$2 ;;
         --verify-timeout) verify_timeout=$2 ;;
@@ -460,12 +470,22 @@ select_store() {
     option=--ssm-prefix store_prefix=$ssm_prefix store_kind=parameter pattern='^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
   elif [[ -n $secrets_prefix ]]; then
     option=--secrets-prefix store_prefix=$secrets_prefix store_kind=secret pattern='^[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]*[A-Za-z0-9_+=.@-]$'
+  elif [[ -n $key_secret$config_secret ]]; then
+    option=--key-secret store_kind=secret pattern='^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:)?[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]*$'
+    [[ -n $key_secret ]] || option=--config-secret
   else
     return 0
   fi
   [[ -n $region ]] || die "--region is required with $option"
   require_match --region "$region" '^[a-z0-9-]+$'
-  require_match "$option" "$store_prefix" "$pattern"
+  if [[ -n $store_prefix ]]; then
+    require_match "$option" "$store_prefix" "$pattern"
+    key_source=$store_prefix/github-app-private-key config_source=$store_prefix/sand.yml
+  else
+    [[ -z $key_secret ]] || require_match --key-secret "$key_secret" "$pattern"
+    [[ -z $config_secret ]] || require_match --config-secret "$config_secret" "$pattern"
+    key_source=$key_secret config_source=$config_secret
+  fi
   [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
 }
 
@@ -496,15 +516,22 @@ place_file() {
 read_store() {
   (( store_read == 0 )) || return 0
   store_read=1
-  if [[ -z $store_prefix ]]; then
-    [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist and neither --ssm-prefix nor --secrets-prefix was given"
-    return 0
+  if [[ -z $config_source && ! -f $run_home/sand.yml ]]; then
+    [[ -z $key_source ]] || die "$run_home/sand.yml does not exist and --key-secret reads only the key; put sand.yml there first, or give --config-secret as well"
+    die "$run_home/sand.yml does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
   fi
+  [[ -n $store_kind ]] || return 0
   find_aws_cli
-  note "reading ${store_kind}s under $store_prefix"
-  fetch_$store_kind "$store_prefix/github-app-private-key" "$work/github-app.pem"
-  fetch_$store_kind "$store_prefix/sand.yml" "$work/sand.yml"
-  fill_runner_prefix "$work/sand.yml"
+  [[ -z $store_prefix ]] || note "reading ${store_kind}s under $store_prefix"
+  if [[ -n $key_source ]]; then
+    [[ -n $store_prefix ]] || note "reading the GitHub App key from secret $key_source"
+    fetch_$store_kind "$key_source" "$work/github-app.pem"
+  fi
+  if [[ -n $config_source ]]; then
+    [[ -n $store_prefix ]] || note "reading sand.yml from secret $config_source"
+    fetch_$store_kind "$config_source" "$work/sand.yml"
+    fill_runner_prefix "$work/sand.yml"
+  fi
 }
 
 phase_configure() {
@@ -512,10 +539,8 @@ phase_configure() {
   local config=$run_home/sand.yml
   read_store
   as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
-  if [[ -n $store_prefix ]]; then
-    place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
-    place_file "$work/sand.yml" "$config" 600
-  fi
+  [[ -z $key_source ]] || place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
+  [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
   as_user sand validate --config "$config"
   note "pulling missing images (sand run --dry-run)"
@@ -731,6 +756,7 @@ phase_verify() {
 }
 
 [[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
+[[ -z $key_secret$config_secret || -z $ssm_prefix$secrets_prefix ]] || die "--key-secret and --config-secret cannot be used with --ssm-prefix or --secrets-prefix; --secrets-prefix is the short form of both"
 case $phase in
   install|start|verify) ;;
   configure|all) select_store ;;
