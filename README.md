@@ -160,6 +160,18 @@ If more than two warm VMs boot macOS guests, `sand run` starts two of them and t
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 5) Optionally set `extraLabels` to add labels next to the default `sand` label.
 
+What each permission and setting is for:
+
+| What to set | Set it to | Why |
+| --- | --- | --- |
+| Organization permission `Self-hosted runners` | Read and write | Sand registers a runner for each VM, deletes it again at teardown, and looks up the runner group it belongs in. The permission covers the whole organization, whichever repositories the App is installed on. |
+| Repository permission `Administration` | Read and write | The same, for a runner registered on one `repository` instead of the organization. It is not needed otherwise. |
+| Repository permission `Actions` | Read-only | Sand reads the queue of waiting jobs. Only [on-demand runners](#on-demand-runners) and `sand doctor --jobs` need it. A runner that is kept warm does not. |
+| Repositories the App is installed on | The repositories sand should serve | These are the queues sand can read, so they decide which jobs sand boots a VM for. They do not limit which jobs a runner may take. |
+| Runner group (`runnerGroup`) | A group with access to the repositories that may use the runners | GitHub, not sand, hands jobs to runners: a runner is offered any waiting job whose labels match and whose repository its [runner group](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) allows. Without `runnerGroup` a runner joins the organization's default group, which every repository in the organization can use unless an owner has restricted it (public repositories are left out by default). |
+
+So installing the App on one repository does not keep other repositories' jobs off the runners. The runner group does that. `sand doctor --jobs` prints the permissions an installation has next to the ones sand needs.
+
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
 
 Each runner gets its own single-use just-in-time config from GitHub, so the VM never sees a registration token. Sand sets its labels to `self-hosted`, the OS, the architecture, `sand`, then `extraLabels`. Set `registration: token` to register with `config.sh` and a registration token instead.
