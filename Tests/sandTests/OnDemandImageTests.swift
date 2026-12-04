@@ -98,4 +98,133 @@ struct OnDemandImageTests {
         #expect(pulls.started == [Self.imageA])
         pulls.finish(Self.imageA)
     }
+
+    // The first `tart list` is the check of the first image in config order, since nothing boots before the checks end.
+    @Test func aFailedCheckStopsNoOtherCheckAndItsImageOnDiskIsStillServedWithoutAPull() async throws {
+        let (f, pulls) = try await Self.fixture(["b", "c", "a"], cached: [Self.imageA, Self.imageB])
+        f.host.failTart("list", times: 1)
+        f.demand.setJobs([Self.job(f, 7001, image: "b", route: 0), Self.job(f, 7002, image: "a", route: 2)])
+
+        await f.scheduler.tick()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count >= 2 }
+        f.sessions.session(1).print("√ Listening for Jobs")
+        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.waitForPhase("macos-a-od1", "listening")
+        try await f.waitForPhase("macos-b-od1", "listening")
+
+        try await f.waitFor("the pull of c") { pulls.started == [Self.imageC] }
+        pulls.finish(Self.imageC)
+        #expect(pulls.started == [Self.imageC])
+    }
+
+    @Test func withNoJobWaitingImagesDownloadInConfigOrderOneAtATime() async throws {
+        let (f, pulls) = try await Self.fixture(["a", "b", "c"])
+
+        await f.scheduler.tick()
+        try await f.waitFor("the pull of a") { pulls.started == [Self.imageA] }
+        pulls.finish(Self.imageA)
+        try await f.waitFor("the pull of b") { pulls.started == [Self.imageA, Self.imageB] }
+        pulls.finish(Self.imageB)
+        try await f.waitFor("the pull of c") { pulls.started == [Self.imageA, Self.imageB, Self.imageC] }
+        pulls.finish(Self.imageC)
+
+        #expect(pulls.mostAtOnce == 1)
+        #expect(f.lines.count(" first: job ") == 0)
+    }
+
+    @Test func theImageAWaitingJobNeedsIsDownloadedFirstAndItsJobBootsTheMomentItIsReady() async throws {
+        let (f, pulls) = try await Self.fixture()
+        f.demand.setJobs([Self.job(f, 7001, image: "b", route: 1)])
+        await f.scheduler.step()
+        try await f.waitFor("the job to wait for its image") {
+            f.lines.count("job 7001: image \(Self.imageB) is not pulled yet") >= 1
+        }
+
+        await f.scheduler.tick()
+        try await f.waitFor("the pull of b") { pulls.started == [Self.imageB] }
+        #expect(f.lines.count("prepare image \(Self.imageB) first: job 7001 is waiting for it") == 1)
+        #expect(f.log.count("tart clone") == 0)
+
+        pulls.finish(Self.imageB)
+        try await f.listen(session: 1, vm: "macos-b-od1")
+        try await f.waitFor("the pull of a") { pulls.started == [Self.imageB, Self.imageA] }
+        pulls.finish(Self.imageA)
+
+        #expect(pulls.mostAtOnce == 1)
+    }
+
+    @Test func aJobThatArrivesDuringADownloadGetsItsImageNext() async throws {
+        let (f, pulls) = try await Self.fixture(["a", "b", "c"])
+        await f.scheduler.tick()
+        try await f.waitFor("the pull of a") { pulls.started == [Self.imageA] }
+
+        f.demand.setJobs([Self.job(f, 7001, image: "c", route: 2)])
+        try await f.advance(.seconds(30))
+        try await f.waitFor("the job to wait for its image") {
+            f.lines.count("job 7001: image \(Self.imageC) is not pulled yet") >= 1
+        }
+        #expect(pulls.started == [Self.imageA])
+
+        pulls.finish(Self.imageA)
+        try await f.waitFor("the pull of c") { pulls.started == [Self.imageA, Self.imageC] }
+        #expect(f.lines.count("prepare image \(Self.imageC) first: job 7001 is waiting for it") == 1)
+        pulls.finish(Self.imageC)
+        try await f.listen(session: 1, vm: "macos-c-od1")
+        try await f.waitFor("the pull of b") { pulls.started == [Self.imageA, Self.imageC, Self.imageB] }
+        pulls.finish(Self.imageB)
+
+        #expect(pulls.mostAtOnce == 1)
+    }
+
+    @Test func aFailedDownloadDoesNotHoldUpAnImageAJobWaitsFor() async throws {
+        let (f, pulls) = try await Self.fixture()
+        f.host.failTart("pull", times: 1)
+        f.demand.setJobs([Self.job(f, 7001, image: "a", route: 0, queuedFor: 120), Self.job(f, 7002, image: "b", route: 1)])
+        await f.scheduler.step()
+        try await f.waitFor("both jobs to wait for their images") {
+            f.lines.count("job 7001: image \(Self.imageA) is not pulled yet") >= 1
+                && f.lines.count("job 7002: image \(Self.imageB) is not pulled yet") >= 1
+        }
+
+        await f.scheduler.tick()
+        try await f.waitFor("the pull of a") { pulls.started == [Self.imageA] }
+        #expect(f.lines.count("prepare image \(Self.imageA) first: job 7001 is waiting for it") == 1)
+        pulls.finish(Self.imageA)
+
+        try await f.waitFor("the pull of b") { pulls.started == [Self.imageA, Self.imageB] }
+        #expect(f.lines.count("prepare image \(Self.imageA) failed") == 1)
+        #expect(f.lines.count("prepare image \(Self.imageB) first: job 7002 is waiting for it") == 1)
+        pulls.finish(Self.imageB)
+        try await f.listen(session: 1, vm: "macos-b-od1")
+
+        #expect(pulls.started == [Self.imageA, Self.imageB])
+        #expect(pulls.mostAtOnce == 1)
+        #expect(f.lines.count("job 7001: image \(Self.imageA) is not pulled yet") >= 1)
+    }
+
+    @Test func aRetryThatComesDueDuringADownloadGoesBeforeImagesNoJobNeeds() async throws {
+        let (f, pulls) = try await Self.fixture(["a", "b", "c"])
+        f.host.failTart("pull", times: 1)
+        f.demand.setJobs([Self.job(f, 7001, image: "a", route: 0)])
+        await f.scheduler.step()
+        try await f.waitFor("the job to wait for its image") {
+            f.lines.count("job 7001: image \(Self.imageA) is not pulled yet") >= 1
+        }
+
+        await f.scheduler.tick()
+        try await f.waitFor("the pull of a") { pulls.started == [Self.imageA] }
+        pulls.finish(Self.imageA)
+        try await f.waitFor("the pull of b") { pulls.started == [Self.imageA, Self.imageB] }
+        #expect(f.lines.count("prepare image \(Self.imageA) failed") == 1)
+
+        try await f.advance(OnDemandScheduler.imageRetry + .seconds(1))
+        #expect(pulls.started == [Self.imageA, Self.imageB])
+        pulls.finish(Self.imageB)
+        try await f.waitFor("the retry of a, then the pull of c") { pulls.started.count == 4 }
+        #expect(pulls.started == [Self.imageA, Self.imageB, Self.imageA, Self.imageC])
+        #expect(f.lines.count("prepare image \(Self.imageA) first: job 7001 is waiting for it") == 2)
+        try await f.listen(session: 1, vm: "macos-a-od1")
+        pulls.finish(Self.imageC)
+        #expect(pulls.mostAtOnce == 1)
+    }
 }
