@@ -11,6 +11,8 @@ enum GitHubServiceError: Error {
     case invalidURL(String)
     case httpError(status: Int, url: String, body: String)
     case held(Hold)
+    // A hold stopped a registration before its request went out, so GitHub made no runner.
+    case heldBeforeSending(Hold)
     case missingRunnerID
 }
 
@@ -203,7 +205,7 @@ struct GitHubService: Sendable {
             return "the server did not answer with an HTTP response"
         case GitHubServiceError.invalidURL(let url):
             return "\(url) is not a valid URL"
-        case GitHubServiceError.held(let hold):
+        case GitHubServiceError.held(let hold), GitHubServiceError.heldBeforeSending(let hold):
             return "held until \(hold.untilDate)"
         case GitHubServiceError.missingRunnerID:
             return "the generate-jitconfig answer has no runner id"
@@ -215,11 +217,17 @@ struct GitHubService: Sendable {
     }
 
     private func generateJITConfig(name: String, labels: [String], runnerGroup: String?) async throws -> JITConfigResponse {
-        let access = try await installationAccessToken()
-        if let holds, let hold = await holds.hold(for: key(.registration, access.installation)) {
-            throw GitHubServiceError.held(hold)
+        let access: (token: String, installation: Int)
+        let runnerGroupId: Int
+        do {
+            access = try await installationAccessToken()
+            if let holds, let hold = await holds.hold(for: key(.registration, access.installation)) {
+                throw GitHubServiceError.held(hold)
+            }
+            runnerGroupId = try await runnerGroupID(named: runnerGroup, token: access.token, installation: access.installation)
+        } catch GitHubServiceError.held(let hold) {
+            throw GitHubServiceError.heldBeforeSending(hold)
         }
-        let runnerGroupId = try await runnerGroupID(named: runnerGroup, token: access.token, installation: access.installation)
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let body = try encoder.encode(JITConfigRequest(name: name, runnerGroupId: runnerGroupId, labels: labels))

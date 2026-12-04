@@ -123,7 +123,7 @@ struct GitHubRegistrationsTests {
         #expect(await registrations.delete(recorded(23)) == .held(hold))
         #expect(await registrations.check(recorded(23)) == .held(hold))
         #expect(await registrations.find(recorded(nil)) == .held(hold))
-        #expect(await register(registrations) == .held(hold))
+        #expect(await register(registrations) == .heldBeforeSending(hold))
         #expect(fixture.sent.count == sentBefore)
     }
 
@@ -156,6 +156,18 @@ struct GitHubRegistrationsTests {
         let hold = try #require(await fixture.holds.hold(for: registrationKey()))
         #expect(answer == .held(hold))
         #expect(hold == Hold(until: fixture.manual.at(.seconds(60)), untilDate: fixture.manual.startDate.addingTimeInterval(60), reason: .rateLimited))
+    }
+
+    @Test func aRateLimitAnswerToTheRegistrationIsHeldAfterSending() async throws {
+        let (fixture, registrations) = try setUp()
+        answerGroups(fixture)
+        fixture.session.answer("POST", "\(Self.runners)/generate-jitconfig", status: 429)
+
+        let answer = await register(registrations)
+
+        let hold = try #require(await fixture.holds.hold(for: registrationKey()))
+        #expect(answer == .held(hold))
+        #expect(fixture.sent("POST \(Self.runners)/generate-jitconfig").count == 1)
     }
 
     @Test func registerDecodesTheRunnerAndAConflictIsANameTaken() async throws {
@@ -194,12 +206,12 @@ struct GitHubRegistrationsTests {
 
         let lookupHeld = await register(registrations)
         let appHold = try #require(await fixture.holds.hold(for: appKey))
-        #expect(lookupHeld == .held(appHold))
+        #expect(lookupHeld == .heldBeforeSending(appHold))
 
         fixture.manual.advance(by: .seconds(60))
         let groupsHeld = await register(registrations)
         let pollingHold = try #require(await fixture.holds.hold(for: fixture.pollingKey(1234)))
-        #expect(groupsHeld == .held(pollingHold))
+        #expect(groupsHeld == .heldBeforeSending(pollingHold))
         #expect(fixture.sent("POST \(Self.runners)/generate-jitconfig").isEmpty)
     }
 

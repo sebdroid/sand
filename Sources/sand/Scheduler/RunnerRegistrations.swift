@@ -26,6 +26,7 @@ enum RegistrationAnswer: Sendable, Equatable {
     case registered(JITRunner)
     case nameTaken
     case held(Hold)
+    case heldBeforeSending(Hold)
     case failed(String)
 }
 
@@ -86,6 +87,8 @@ actor GitHubRegistrations: RunnerRegistrations {
             return .nameTaken
         } catch GitHubServiceError.held(let hold) {
             return .held(hold)
+        } catch GitHubServiceError.heldBeforeSending(let hold) {
+            return .heldBeforeSending(hold)
         } catch {
             return .failed("the registration of \(name) failed: \(GitHubService.describe(error))")
         }

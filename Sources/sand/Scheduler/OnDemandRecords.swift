@@ -40,6 +40,16 @@ actor OnDemandRecords {
     }
 
     @discardableResult
+    func setPacing(bootDelays: [RecordedBootDelay], backoffs: [RecordedBackoff]) -> Bool {
+        guard bootDelays != state.bootDelays || backoffs != state.backoffs else {
+            return canRecord
+        }
+        state.bootDelays = bootDelays
+        state.backoffs = backoffs
+        return save()
+    }
+
+    @discardableResult
     func flush() -> Bool {
         canRecord || save()
     }

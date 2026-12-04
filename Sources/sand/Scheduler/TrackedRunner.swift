@@ -19,6 +19,11 @@ protocol TrackedRunnerDelegate: Sendable {
     func runner(_ vm: String, reported report: RunnerReport) async
 }
 
+struct TrackedRunnerView: Sendable {
+    let phase: RunnerPhase
+    let record: OnDemandRecord
+}
+
 // One on-demand runner's state from the scheduler's side: its phase, its record, its slot and every way it stops.
 // The registration is always deleted before the VM is stopped, and a VM is gone only when Tart no longer lists it.
 actor TrackedRunner: OnDemandRunnerEvents {
@@ -57,6 +62,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var nextRetry: ContinuousClock.Instant?
     private var lastAnswer = "no answer yet"
     private var namesTaken = 0
+    private var shuttingDown = false
+    private var registrationWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         record: OnDemandRecord,
@@ -89,6 +96,10 @@ actor TrackedRunner: OnDemandRunnerEvents {
         self.logger = logger
     }
 
+    var view: TrackedRunnerView {
+        TrackedRunnerView(phase: phase, record: record)
+    }
+
     func attach(_ task: Task<Void, Never>) {
         self.task = task
     }
@@ -96,13 +107,14 @@ actor TrackedRunner: OnDemandRunnerEvents {
     // MARK: Events from the OnDemandRunner
 
     func rechecked(_ answer: JobRecheck) async -> Bool {
-        guard phase == .chosen, !stopWanted else {
+        guard phase == .chosen, !stopWanted, !shuttingDown else {
             return false
         }
         guard case .queued = answer else {
+            // Reported before gone, since the scheduler forgets a runner once it is gone.
             await releaseSlot()
-            await setPhase(.gone)
             await report(.rechecked(answer))
+            await setPhase(.gone)
             return false
         }
         stamp("cloning")
@@ -129,7 +141,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func failed(stage: String, error: String) async {
-        guard phase == .cloning || phase == .booting, !stopWanted else {
+        guard phase == .cloning || phase == .booting, !stopWanted, !shuttingDown else {
             return
         }
         logger.warning("\(vm) failed during \(stage): \(error)")
@@ -138,6 +150,9 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func healthCheckFailed(_ message: String) async {
+        guard !shuttingDown else {
+            return
+        }
         switch phase {
         case .cloning, .booting:
             logger.warning("health check of \(vm) failed: \(message)")
@@ -159,7 +174,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func registering(name: String) async -> Bool {
-        guard phase == .booting || phase == .registering, !stopWanted else {
+        guard phase == .booting || phase == .registering, !stopWanted, !shuttingDown else {
+            await giveUpRegistering()
             return false
         }
         record.runnerName = name
@@ -169,7 +185,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             await destroy()
             return false
         }
-        guard phase == .booting || phase == .registering, !stopWanted else {
+        guard phase == .booting || phase == .registering, !stopWanted, !shuttingDown else {
             await giveUpRegistering()
             return false
         }
@@ -180,7 +196,14 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext {
+        defer {
+            resumeRegistrationWaiters()
+        }
         guard phase == .registering else {
+            return .end
+        }
+        if shuttingDown {
+            await registeredDuringShutdown(answer)
             return .end
         }
         switch answer {
@@ -217,6 +240,12 @@ actor TrackedRunner: OnDemandRunnerEvents {
             await report(.scopeHeld(hold))
             await remove()
             return .end
+        case .heldBeforeSending(let hold):
+            // No runner exists, so there is nothing to delete before the VM goes.
+            await report(.scopeHeld(hold))
+            record.runnerName = nil
+            await destroy()
+            return .end
         case .failed(let message):
             logger.warning("registration on \(vm) failed: \(message)")
             await report(.registrationFailed(message))
@@ -246,6 +275,9 @@ actor TrackedRunner: OnDemandRunnerEvents {
     func sessionEnded(exitCode: Int32?) async {
         sessionAlive = false
         sessionEnded = true
+        guard !shuttingDown else {
+            return
+        }
         let code = exitCode.map(String.init) ?? "unknown"
         if exitCode == 255 {
             logger.warning("session to \(vm) lost; runner state unknown")
@@ -275,6 +307,9 @@ actor TrackedRunner: OnDemandRunnerEvents {
     // MARK: Calls from the scheduler
 
     func stop() async {
+        guard !shuttingDown else {
+            return
+        }
         switch phase {
         case .chosen:
             stopWanted = true
@@ -298,7 +333,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func tick() async {
-        guard !operating else {
+        guard !operating, !shuttingDown else {
             return
         }
         let now = clock.instant()
@@ -343,7 +378,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     // else to end the VM, while a stop in booting ends it itself.
     private func giveUpRegistering() async {
         record.runnerName = nil
-        if phase == .registering {
+        resumeRegistrationWaiters()
+        if phase == .registering, !shuttingDown {
             await destroy()
         }
     }
@@ -409,6 +445,10 @@ actor TrackedRunner: OnDemandRunnerEvents {
         let endedBeforeDelete = sessionEnded && !retriedSoonAfterEnd
         let outcome = await StopRule.apply(registration, registrations: registrations)
         operating = false
+        if shuttingDown {
+            await recordDuringShutdown(outcome, of: registration)
+            return
+        }
         switch outcome {
         case .gone:
             lastAnswer = "deleted"
@@ -503,6 +543,117 @@ actor TrackedRunner: OnDemandRunnerEvents {
             await records.remove(vm: vm)
         }
         await setPhase(.gone)
+    }
+
+    // MARK: Shutdown
+
+    // One DELETE for a runner with an ID that holds no job. A runner still registering is left to its answer,
+    // which the caller waits for no longer than its own limit.
+    func shutdownDelete() async {
+        shuttingDown = true
+        if phase == .registering {
+            await withCheckedContinuation { registrationWaiters.append($0) }
+            return
+        }
+        guard phase != .busy, !operating, let registration = pendingRegistration, registration.runnerId != nil else {
+            return
+        }
+        operating = true
+        let outcome = await StopRule.apply(registration, registrations: registrations)
+        operating = false
+        await recordDuringShutdown(outcome, of: registration)
+    }
+
+    // Every VM goes at shutdown, whatever its registration answered. A record that still names a registration
+    // stays for the next start.
+    func shutdownTeardown() async {
+        shuttingDown = true
+        defer {
+            resumeRegistrationWaiters()
+        }
+        switch phase {
+        case .gone:
+            return
+        case .vmGone:
+            if pendingRegistration == nil {
+                await records.remove(vm: vm)
+                await setPhase(.gone)
+            }
+            return
+        case .chosen:
+            task?.cancel()
+            await releaseSlot()
+            await setPhase(.gone)
+            return
+        case .cloning, .booting:
+            task?.cancel()
+            await task?.value
+        default:
+            break
+        }
+        if phase != .destroying {
+            await setPhase(.destroying)
+        }
+        if recordWritten, record.phase != "destroying" {
+            stamp("destroying")
+            await records.put(record)
+        }
+        guard await teardown.destroy(vm) else {
+            logger.warning("VM \(vm) is still listed after its teardown at shutdown")
+            return
+        }
+        await releaseSlot()
+        await control.terminateProvisioning()
+        if pendingRegistration != nil {
+            stamp("vmGone")
+            await records.put(record)
+            await setPhase(.vmGone)
+        } else {
+            if recordWritten {
+                await records.remove(vm: vm)
+            }
+            await setPhase(.gone)
+        }
+    }
+
+    private func registeredDuringShutdown(_ answer: RegistrationAnswer) async {
+        switch answer {
+        case .registered(let runner):
+            record.runnerId = runner.id
+            stamp("registered")
+            await records.put(record)
+            await remove()
+        case .nameTaken, .heldBeforeSending:
+            record.runnerName = nil
+            await records.put(record)
+        case .held, .failed:
+            return
+        }
+    }
+
+    private func recordDuringShutdown(_ outcome: StopOutcome, of registration: RecordedRegistration) async {
+        switch outcome {
+        case .gone:
+            logger.info("deleted runner \(registration.runnerName) of \(vm)")
+            record.registrationGone = true
+            if phase == .vmGone {
+                await records.remove(vm: vm)
+                await setPhase(.gone)
+            } else {
+                await records.put(record)
+            }
+        case .busy(let message), .retry(let message):
+            lastAnswer = message
+            logger.warning("runner \(registration.runnerName) of \(vm) is not deleted at shutdown: \(message)")
+        }
+    }
+
+    private func resumeRegistrationWaiters() {
+        let waiters = registrationWaiters
+        registrationWaiters = []
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     // MARK: Helpers

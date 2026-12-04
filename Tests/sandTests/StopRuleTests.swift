@@ -258,6 +258,40 @@ struct StopRuleTests {
         #expect(f.log.count("run.sh started") == 0)
     }
 
+    @Test func aHoldFoundBeforeTheRegistrationWasSentDestroysTheVMWithNoRequest() async throws {
+        let f = try await OnDemandFixture()
+        let hold = Hold(until: f.manual.at(.seconds(3_600)), untilDate: f.manual.startDate.addingTimeInterval(3_600), reason: .rateLimited)
+        f.registrations.onRegister({ _ in .heldBeforeSending(hold) })
+
+        await f.start()
+        try await f.waitForPhase("gone")
+
+        #expect(f.reports.all.contains(.scopeHeld(hold)))
+        #expect(f.log.count("find") == 0 && f.log.count("DELETE") == 0)
+        #expect(!f.host.isListed(Self.vm))
+        #expect(!(await f.holdsSlot()))
+        #expect(try f.recorded() == nil)
+    }
+
+    @Test func aHoldPlacedByTheRegistrationsAnswerKeepsTheVMUntilItsNameCanBeLookedUp() async throws {
+        let f = try await OnDemandFixture()
+        let hold = Hold(until: f.manual.at(.seconds(60)), untilDate: f.manual.startDate.addingTimeInterval(60), reason: .rateLimited)
+        f.registrations.onRegister({ _ in .held(hold) })
+        f.registrations.onFind(.held(hold), .none)
+
+        await f.start()
+        try await f.waitForPhase("kept")
+        #expect(f.log.count("tart stop") == 0)
+        #expect(await f.holdsSlot())
+
+        f.manual.advance(by: .seconds(60))
+        await f.tracker.tick()
+
+        #expect(await f.tracker.phase == .gone)
+        #expect(try #require(f.log.last("find")) < f.index("tart stop \(Self.vm)"))
+        #expect(try f.recorded() == nil)
+    }
+
     @Test func aFailedHealthCheckWhileListeningDeletesBeforeTheStopAndLeavesRunShAlone() async throws {
         let f = try await OnDemandFixture(healthCheckDelay: 0)
         try await f.startListening()
