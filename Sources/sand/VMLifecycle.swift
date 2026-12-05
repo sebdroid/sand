@@ -53,6 +53,7 @@ struct VMLifecycle: Sendable {
     let logger: Logger
     let vmLogger: Logger
     var sshFiles: SSHFileStore? = nil
+    var runningVMs = RunningVMs.shared
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
 
@@ -138,10 +139,12 @@ struct VMLifecycle: Sendable {
         // Tart ends at once when it refuses a disk image. Only a start without the disk that gets further shows the
         // disk was the cause, so only then is the image left off for later boots.
         if case let .endedEarly(refused) = started, let disk = attachments.toolCache {
-            if Task.isCancelled {
-                await logTartRunExit(refused, name: name)
-            } else {
-                let output = await tartRunOutput(refused)
+            var output: String?
+            if !Task.isCancelled {
+                output = await tartRunOutput(refused)
+            }
+            // A stop can land while the output is read, so the check is made again before starting again.
+            if let output, !Task.isCancelled {
                 logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM had an address with \(disk.path) attached (\(output)); starting \(name) again without it")
                 try? FileManager.default.removeItem(atPath: disk.path)
                 attachments.toolCache = nil
@@ -149,6 +152,8 @@ struct VMLifecycle: Sendable {
                 if case .resolved = started, toolCache.refusals.record(disk) {
                     logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again")
                 }
+            } else {
+                await logTartRunExit(refused, name: name)
             }
         }
         let tartRun: ProcessHandle
@@ -215,6 +220,12 @@ struct VMLifecycle: Sendable {
             logger.error("tart run failed for \(name): \(String(describing: error))")
             await coordinator.cleanup(reason: "tart run failed")
             throw error
+        }
+        // Counted apart from the exit log, which a refused start never gets.
+        runningVMs.started(name)
+        _ = Task { [runningVMs] in
+            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+            runningVMs.stopped(name)
         }
         // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
         let watchExit: () -> Void = {

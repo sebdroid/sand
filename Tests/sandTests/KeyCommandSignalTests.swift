@@ -20,15 +20,15 @@ private final class ReturnedFlag: Sendable {
 
 private let stoppingSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
 
+private func sandExecutable() throws -> URL {
+    let url = Bundle(for: TestBundleLocator.self).bundleURL.deletingLastPathComponent().appendingPathComponent("sand")
+    try #require(FileManager.default.isExecutableFile(atPath: url.path), "sand executable not found at \(url.path)")
+    return url
+}
+
 // The signal reaches a real process whose key command is still running: the sand binary, or an exit test's own.
 @Suite(.removesTemporaryFolders)
 struct KeyCommandSignalTests {
-    private func sandExecutable() throws -> URL {
-        let url = Bundle(for: TestBundleLocator.self).bundleURL.deletingLastPathComponent().appendingPathComponent("sand")
-        try #require(FileManager.default.isExecutableFile(atPath: url.path), "sand executable not found at \(url.path)")
-        return url
-    }
-
     private func readPid(_ url: URL) async throws -> pid_t {
         var pid: pid_t?
         try await waitUntil("the key command's pid", every: .milliseconds(10)) {
@@ -39,10 +39,21 @@ struct KeyCommandSignalTests {
     }
 
     // Foundation starts the binary with default signal dispositions, as launchd and a login shell do. `first` is sent
-    // before the signal that should stop sand.
-    private func expectSignalStopsTheKeyCommand(_ arguments: [String], signal signalValue: Int32, first: Int32? = nil, extraPath: [String] = []) async throws {
+    // before the signal that should stop sand; with `firstLogs`, sand and the key command must both go on after it,
+    // until that line is in the log. `logs` is a line the log must hold once sand has exited. With `terminal`, sand's
+    // standard input is a terminal, and the drain's request must be there after the first signal and gone at the end.
+    private func expectSignalStopsTheKeyCommand(
+        _ arguments: [String],
+        signal signalValue: Int32,
+        first: Int32? = nil,
+        firstLogs: String? = nil,
+        logs: String? = nil,
+        terminal: Bool = false,
+        extraPath: [String] = []
+    ) async throws {
         let directory = try TemporaryFolders.make("key-signal")
         let pidFile = directory.appendingPathComponent("sleep.pid")
+        let log = directory.appendingPathComponent("sand.log")
         let config = directory.appendingPathComponent("sand.yml")
         let yaml = """
         runners:
@@ -64,7 +75,7 @@ struct KeyCommandSignalTests {
 
         let process = Process()
         process.executableURL = try sandExecutable()
-        process.arguments = arguments + ["--config", config.path]
+        process.arguments = arguments + ["--config", config.path, "--log-file", log.path]
         process.environment = [
             "HOME": directory.path,
             "CFFIXED_USER_HOME": directory.path,
@@ -72,21 +83,44 @@ struct KeyCommandSignalTests {
         ]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let pty = terminal ? try PseudoTerminal() : nil
+        if let pty {
+            process.standardInput = pty.secondary
+        }
         try process.run()
         defer {
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
         }
+        let request = StopRequest(directory: directory.appendingPathComponent(".local/state/sand"))
         let sleepPid = try await readPid(pidFile)
+        func logged(_ line: String) -> Bool {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").contains(line)
+        }
         if let first {
             kill(process.processIdentifier, first)
+        }
+        if let firstLogs {
+            try await waitUntil("the line after the first signal", every: .milliseconds(10)) { logged(firstLogs) }
+            #expect(process.isRunning)
+            #expect(kill(sleepPid, 0) == 0, "the first signal stopped the key command")
+            if terminal {
+                #expect(request.exists)
+            }
         }
         kill(process.processIdentifier, signalValue)
 
         try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
         #expect(process.terminationReason == .exit)
         #expect(process.terminationStatus == 128 + signalValue)
+        if let logs {
+            #expect(logged(logs), "the log does not hold: \(logs)")
+        }
+        if terminal {
+            #expect(!request.exists, "the request outlived a sand started from a terminal")
+        }
+        withExtendedLifetime(pty) {}
         let gone = try await eventually(every: .milliseconds(10)) { kill(sleepPid, 0) != 0 }
         #expect(gone, "the key command's sleep is still running")
         if !gone {
@@ -105,9 +139,41 @@ struct KeyCommandSignalTests {
         return bin.path
     }
 
-    @Test(arguments: [SIGINT, SIGTERM])
-    func signalDuringStartStopsTheKeyCommand(signal signalValue: Int32) async throws {
-        try await expectSignalStopsTheKeyCommand(["run"], signal: signalValue, extraPath: [try fakeTools()])
+    @Test func aSIGTERMDuringStartStopsTheKeyCommand() async throws {
+        try await expectSignalStopsTheKeyCommand(["run"], signal: SIGTERM, extraPath: [try fakeTools()])
+    }
+
+    // The first SIGINT drains: sand goes on loading its key, and no runner will start. The second stops now.
+    @Test func aSIGINTDuringStartDrainsAndASecondStopsTheKeyCommand() async throws {
+        try await expectSignalStopsTheKeyCommand(
+            ["run"],
+            signal: SIGINT,
+            first: SIGINT,
+            firstLogs: "drain to stop: started by SIGINT while no runner serves; no runner starts; a second Ctrl-C stops now",
+            extraPath: [try fakeTools()]
+        )
+    }
+
+    // From a terminal, a second Ctrl-C ends the run before its drain does, and the request goes with it.
+    @Test func aSecondSIGINTFromATerminalTakesTheRequestAway() async throws {
+        try await expectSignalStopsTheKeyCommand(
+            ["run"],
+            signal: SIGINT,
+            first: SIGINT,
+            firstLogs: "drain to stop: started by SIGINT while no runner serves; no runner starts; a second Ctrl-C stops now",
+            terminal: true,
+            extraPath: [try fakeTools()]
+        )
+    }
+
+    // SIGQUIT leaves VMs as a kill does, but sand still stops the key command it started, which no signal reaches.
+    @Test func aSIGQUITDuringStartExitsAtOnceAndStopsTheKeyCommand() async throws {
+        try await expectSignalStopsTheKeyCommand(
+            ["run"],
+            signal: SIGQUIT,
+            logs: "sand.shutdown received signal 3, exiting at once without cleanup; no VM is running",
+            extraPath: [try fakeTools()]
+        )
     }
 
     // sand run keeps a SIGHUP for the reload, so it neither exits nor stops the key command, and a SIGTERM after it
@@ -188,6 +254,86 @@ struct KeyCommandSignalTests {
             signal(SIGTERM, SIG_IGN)
             groups.exitOnSignal(SIGTERM)
             exit(51)
+        }
+    }
+}
+
+// A pseudo terminal whose secondary side stands in for the terminal a person starts sand from.
+private final class PseudoTerminal {
+    let primary: Int32
+    let secondary: FileHandle
+
+    init() throws {
+        primary = posix_openpt(O_RDWR | O_NOCTTY)
+        guard primary >= 0, grantpt(primary) == 0, unlockpt(primary) == 0, let name = ptsname(primary) else {
+            throw POSIXError(.ENOTTY)
+        }
+        let fd = open(name, O_RDWR | O_NOCTTY)
+        guard fd >= 0 else {
+            close(primary)
+            throw POSIXError(.ENOTTY)
+        }
+        secondary = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    deinit {
+        close(primary)
+    }
+}
+
+// A pull runs in its own process group, as every process Foundation starts does, so a terminal's Ctrl-C does not reach
+// it, and sand has to stop it.
+@Suite(.removesTemporaryFolders)
+struct DryRunSignalTests {
+    @Test func aSIGINTDuringADryRunPullStopsThePullAndExits130() async throws {
+        let directory = try TemporaryFolders.make("dry-run-signal")
+        let pidFile = directory.appendingPathComponent("pull.pid")
+        let bin = directory.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let tart = bin.appendingPathComponent("tart")
+        try """
+            #!/bin/sh
+            [ "$1" = pull ] || exit 0
+            echo $$ > '\(pidFile.path)'
+            exec /bin/sleep 600
+            """.write(to: tart, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tart.path)
+        let config = directory.appendingPathComponent("sand.yml")
+        try """
+            runners:
+              - name: mac-1
+                vm: { source: { type: oci, image: "ghcr.io/acme/macos:1" } }
+                provisioner: { type: script, config: { run: "true" } }
+            """.write(to: config, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+
+        let process = Process()
+        process.executableURL = try sandExecutable()
+        process.arguments = ["run", "--dry-run", "--config", config.path]
+        process.environment = ["HOME": directory.path, "CFFIXED_USER_HOME": directory.path, "PATH": "\(bin.path):/usr/bin:/bin"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        var pullPid: pid_t?
+        try await waitUntil("the pull's pid", every: .milliseconds(10)) {
+            pullPid = (try? String(contentsOf: pidFile, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return pullPid != nil
+        }
+        let pull = try #require(pullPid)
+        kill(process.processIdentifier, SIGINT)
+
+        try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 128 + SIGINT)
+        let gone = try await eventually(every: .milliseconds(10)) { kill(pull, 0) != 0 }
+        #expect(gone, "the pull is still running")
+        if !gone {
+            kill(pull, SIGKILL)
         }
     }
 }

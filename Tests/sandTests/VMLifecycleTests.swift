@@ -12,7 +12,8 @@ private func makeLifecycle(
     toolCache: Config.ToolCache? = nil,
     preRun: String? = nil,
     clone: @escaping ToolCacheDisk.Clone = ToolCacheDisk.systemClone,
-    logger: Logger = Logger(label: "test", minimumLevel: .critical)
+    logger: Logger = Logger(label: "test", minimumLevel: .critical),
+    runningVMs: RunningVMs = RunningVMs()
 ) -> VMLifecycle {
     let tart = Tart(processRunner: host, logger: logger)
     let vm = Config.VM(
@@ -49,7 +50,8 @@ private func makeLifecycle(
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: 1,
         logger: logger,
-        vmLogger: logger
+        vmLogger: logger,
+        runningVMs: runningVMs
     )
 }
 
@@ -78,6 +80,31 @@ private final class ShortCommand: @unchecked Sendable {
 
 @Suite(.removesTemporaryFolders)
 struct VMLifecycleTests {
+    // The line sand logs when SIGQUIT ends it names these, so a VM counts from its tart run until that tart run exits.
+    @Test func aBootedVMIsRunningUntilItsTartRunExits() async throws {
+        let host = FakeVMHost(vmName: "lifecycle")
+        let running = RunningVMs()
+        let lifecycle = makeLifecycle(host: host, control: RunnerControl(), runningVMs: running)
+        #expect(running.names.isEmpty)
+        _ = try await lifecycle.boot(name: host.vmName, attachments: BootAttachments())
+        #expect(running.names == ["lifecycle"])
+
+        try await lifecycle.tart.stop(name: host.vmName)
+        try await waitUntil("the tart run to exit") { running.names.isEmpty }
+    }
+
+    @Test func aNameStartedTwiceStaysUntilBothHaveStopped() {
+        let running = RunningVMs()
+        running.started("b")
+        running.started("a")
+        running.started("b")
+        running.stopped("b")
+        #expect(running.names == ["a", "b"])
+        running.stopped("b")
+        running.stopped("a")
+        #expect(running.names.isEmpty)
+    }
+
     private func addressLookups(run: Config.RunOptions) async throws -> [[String]] {
         let host = FakeVMHost(vmName: "lifecycle")
         let lookups = Mutex<[[String]]>([])

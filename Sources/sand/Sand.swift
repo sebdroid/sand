@@ -43,21 +43,27 @@ struct Run: AsyncParsableCommand {
     // The EC2 setup script looks for SIGUSR1 here before it sends one, since an older sand would die of it.
     static let configuration = CommandConfiguration(
         discussion: """
-            Four ways to end or change a running sand run, and what each does to a
-            running job:
+            Ways to end or change a running sand run, and what each does to a running
+            job:
 
-              SIGINT, SIGTERM  stop now: sand stops its VMs and removes their runners
-                               within 45s, then exits 130 or 143. The job is lost.
-              SIGKILL          kill: no cleanup. The VMs go on; the next start waits
-                               for an on-demand runner's job but replaces a warm VM.
-              SIGHUP           reload: no new jobs, running jobs finish, then sand
-                               stops its VMs and restarts on the config file.
               SIGUSR1          drain to a stop: no new jobs, running jobs finish, then
                                sand stops its VMs and exits 0. Without a terminal, for
                                example under launchd, it waits to be stopped instead,
                                and a sand started again without a terminal drains to
                                a stop too, until ~/.local/state/sand/drain-to-stop is
                                deleted.
+              SIGINT (Ctrl-C)  the first drains to a stop as SIGUSR1 does, and a
+                               second stops now as SIGTERM does. Either way, sand
+                               exits 130.
+              SIGTERM          stop now: sand stops its VMs and removes their runners
+                               within 45s, then exits 143. The job is lost. One more
+                               signal during that stop exits at once.
+              SIGQUIT (Ctrl-\\) quit: sand exits 131 at once without cleanup, and its
+                               VMs go on as after a kill.
+              SIGKILL          kill: no cleanup. The VMs go on; the next start waits
+                               for an on-demand runner's job but replaces a warm VM.
+              SIGHUP           reload: no new jobs, running jobs finish, then sand
+                               stops its VMs and restarts on the config file.
             """
     )
 
@@ -82,6 +88,19 @@ struct Run: AsyncParsableCommand {
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
+        // Until the drain is attached, before sand serves, a SIGINT has nothing to drain and stops now.
+        let current = CurrentRun()
+        let signalHandler = SignalHandler(
+            signals: [SIGINT, SIGTERM],
+            quit: SIGQUIT,
+            logger: Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink),
+            timeout: 45,
+            runningVMs: { RunningVMs.shared.names }
+        ) {
+            // A key reload runs in its own process group, which the signal does not reach.
+            KeyCommandGroups.shared.cancelAll()
+            await current.stop()
+        }
         logger.info("=== sand run start ===")
         if carry != nil {
             logger.info("started by a reload")
@@ -108,7 +127,15 @@ struct Run: AsyncParsableCommand {
             if case .found = location {
                 logger.info("dry-run: config \(snapshot.path)")
             }
-            try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger)
+            let only = only
+            // A pull runs in its own process group, so only a cancel stops it.
+            guard let work = await current.start({ try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger) }) else {
+                await signalHandler.waitForShutdown()
+                return
+            }
+            let result = await work.result
+            await signalHandler.waitForShutdown()
+            try result.get()
             return
         }
 
@@ -133,13 +160,6 @@ struct Run: AsyncParsableCommand {
             logger: reloadLogger
         )
         hangups?.attach { controller.hangup() }
-        let current = CurrentRun()
-        let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
-            // A key reload runs in its own process group, which the signal does not reach.
-            KeyCommandGroups.shared.cancelAll()
-            await current.stop()
-        }
         let loop = ServeLoop(
             controller: controller,
             makeSetup: { config, carriedRuns in
@@ -177,6 +197,8 @@ struct Run: AsyncParsableCommand {
         )
         loop.takeLeftRequest(startedByReload: carry != nil)
         stopRequests?.attach { loop.requestStop() }
+        signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
+        signalHandler.atExit { loop.removeRequestFromTerminal() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
         withExtendedLifetime((hangups, stopRequests)) {}
     }

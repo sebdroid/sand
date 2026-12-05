@@ -138,8 +138,9 @@ struct ReloadRejection: Sendable {
 
 // Decides when sand reloads its config. Serving, a valid change or a SIGHUP starts a drain; once no job runs and
 // the file passes a last check, serve returns the config to restart on. A change back to the running config, or
-// to an invalid one, calls the drain off and sand serves on as before. SIGUSR1 starts a drain to stop at once, which
-// takes over a reload under way, cannot be called off, and ends with serve returning `.stop` once no job runs.
+// to an invalid one, calls the drain off and sand serves on as before. SIGUSR1 or the first SIGINT starts a drain to
+// stop at once, which takes over a reload under way, cannot be called off, and ends with serve returning `.stop` once
+// no job runs.
 actor ReloadController {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -159,7 +160,7 @@ actor ReloadController {
     enum Event: Sendable {
         case tick
         case hangup
-        case drainToStop
+        case drainToStop(StopSignal)
         case workEnded
     }
 
@@ -178,23 +179,27 @@ actor ReloadController {
     static let stoppedReminder: Duration = .seconds(3_600)
 
     // The drain to stop is a flag as well as an event: an event sent between two serve calls would be lost, and the
-    // serve loop reads the flag before it restarts.
+    // serve loop reads the flag before it restarts. The SIGINT handler reads the rest without waiting for the actor.
     private final class Events: Sendable {
         private struct Current {
             var continuation: AsyncStream<Event>.Continuation?
             var drain: ReloadDrain?
             var pendingHangups = 0
             var stopRequested = false
+            var stopSignal: StopSignal?
             var stopAnnounced = false
+            var interrupted = false
+            var interruptAnnounced = false
+            var ended = false
         }
 
         private let state = Mutex(Current())
 
-        func attach(_ continuation: AsyncStream<Event>.Continuation) -> (hangups: Int, stopRequested: Bool) {
+        func attach(_ continuation: AsyncStream<Event>.Continuation) -> (hangups: Int, stop: StopSignal?) {
             state.withLock { current in
                 current.continuation = continuation
                 defer { current.pendingHangups = 0 }
-                return (current.pendingHangups, current.stopRequested)
+                return (current.pendingHangups, current.stopRequested ? current.stopSignal : nil)
             }
         }
 
@@ -217,6 +222,39 @@ actor ReloadController {
             state.withLock { $0.stopAnnounced }
         }
 
+        var stopSignal: StopSignal? {
+            state.withLock { $0.stopSignal }
+        }
+
+        var interrupted: Bool {
+            state.withLock { $0.interrupted }
+        }
+
+        func takeInterrupt() -> Bool {
+            state.withLock { current in
+                guard !current.interrupted, !current.ended else {
+                    return false
+                }
+                current.interrupted = true
+                return true
+            }
+        }
+
+        // True once for a SIGINT whose line has not been logged.
+        func takeInterruptAnnouncement() -> Bool {
+            state.withLock { current in
+                guard current.interrupted, !current.interruptAnnounced else {
+                    return false
+                }
+                current.interruptAnnounced = true
+                return true
+            }
+        }
+
+        func end() {
+            state.withLock { $0.ended = true }
+        }
+
         func send(_ event: Event) {
             state.withLock {
                 if let continuation = $0.continuation {
@@ -228,17 +266,26 @@ actor ReloadController {
         }
 
         // The drain begins here and not when the event's turn comes, which can be after a check or a settle sleep
-        // already under way, so no runner takes a job after the request.
-        func requestStop(announced: Bool) {
-            state.withLock {
-                if !$0.stopRequested {
-                    $0.stopAnnounced = announced
+        // already under way, so no runner takes a job after the request. True when the first request comes while
+        // nothing serves, which no event answers until a setup is served, so the caller logs its start line now.
+        func requestStop(announced: Bool, signal: StopSignal) -> Bool {
+            state.withLock { current in
+                let first = !current.stopRequested
+                let unanswered = first && !announced && current.drain == nil
+                if first {
+                    current.stopAnnounced = announced || unanswered
+                    current.stopSignal = signal
                 }
-                $0.stopRequested = true
-                if let drain = $0.drain {
+                current.stopRequested = true
+                if signal == .sigint {
+                    current.interrupted = true
+                    current.interruptAnnounced = current.interruptAnnounced || unanswered
+                }
+                if let drain = current.drain {
                     Task { await drain.begin(.stop) }
                 }
-                $0.continuation?.yield(.drainToStop)
+                current.continuation?.yield(.drainToStop(signal))
+                return unanswered
             }
         }
     }
@@ -321,14 +368,42 @@ actor ReloadController {
         events.send(.hangup)
     }
 
-    // From the SIGUSR1 handler, or at the start for a request an earlier sand kept, whose start line is logged already.
-    // Nothing in this process serves again once it has come.
-    nonisolated func drainToStop(announced: Bool = false) {
-        events.requestStop(announced: announced)
+    // From the SIGUSR1 or SIGINT handler, or at the start for a request an earlier sand kept, whose start line is
+    // logged already. Nothing in this process serves again once it has come.
+    nonisolated func drainToStop(announced: Bool = false, signal: StopSignal = .sigusr1) {
+        if events.requestStop(announced: announced, signal: signal) {
+            let second = signal == .sigint ? Self.secondInterrupt(jobs: 0) : ""
+            logger.info("drain to stop: started by \(signal.rawValue) while no runner serves; no runner starts\(second)")
+        }
     }
 
     nonisolated var stopRequested: Bool {
         events.stopRequested
+    }
+
+    // The signal of the first drain to stop request, if one has come.
+    nonisolated var stopSignal: StopSignal? {
+        events.stopSignal
+    }
+
+    // A SIGINT has started or joined the drain to stop.
+    nonisolated var interrupted: Bool {
+        events.interrupted
+    }
+
+    // From the SIGINT handler: true when this SIGINT is the drain's, and false when the drain has had one already or the
+    // runners have ended, and the SIGINT stops now.
+    nonisolated func takeInterrupt() -> Bool {
+        events.takeInterrupt()
+    }
+
+    // Once the runners have ended or are stopping for good, so a SIGINT has nothing left to drain.
+    nonisolated func drainEnded() {
+        events.end()
+    }
+
+    private static func secondInterrupt(jobs: Int) -> String {
+        jobs > 0 ? "; a second Ctrl-C stops now and loses them" : "; a second Ctrl-C stops now"
     }
 
     // MARK: Serving
@@ -337,8 +412,8 @@ actor ReloadController {
         attach(drain: drain, holdsStateLock: holdsStateLock)
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         let pending = events.attach(continuation)
-        if pending.stopRequested {
-            continuation.yield(.drainToStop)
+        if let signal = pending.stop {
+            continuation.yield(.drainToStop(signal))
             if pending.hangups > 0 {
                 logIgnoredHangup()
             }
@@ -390,6 +465,17 @@ actor ReloadController {
     }
 
     func handle(_ event: Event) async -> Outcome? {
+        let outcome = await outcome(of: event)
+        switch outcome {
+        case .ended, .stop:
+            events.end()
+        case .restart, nil:
+            break
+        }
+        return outcome
+    }
+
+    private func outcome(of event: Event) async -> Outcome? {
         switch event {
         case .workEnded:
             if isDrainingToStop {
@@ -408,9 +494,12 @@ actor ReloadController {
                 await receivedHangup()
             }
             return nil
-        case .drainToStop:
-            await receivedDrainToStop()
-            return nil
+        case .drainToStop(let signal):
+            // With no job running, the drain ends now instead of at the next tick.
+            guard await receivedDrainToStop(signal) else {
+                return nil
+            }
+            return await checkDrainToStop()
         case .tick:
             return await tick()
         }
@@ -662,36 +751,51 @@ actor ReloadController {
 
     // MARK: Draining to stop
 
-    private func receivedDrainToStop() async {
+    // True when this request began the drain to stop. A SIGINT's line says that a second one stops now.
+    private func receivedDrainToStop(_ signal: StopSignal) async -> Bool {
+        var began = false
         switch state {
         case .serving, .draining:
             let duringReload = isDraining
             state = .drainingToStop
+            began = true
             await drain?.begin(.stop)
             let jobs = await drain?.status().runningJobs ?? 0
             if !events.stopAnnounced {
-                let started = duringReload ? "started by SIGUSR1 during a reload, which is dropped" : "started by SIGUSR1"
-                logger.info("drain to stop: \(started); no new jobs, \(jobs) running jobs finish first")
+                let started = "started by \(signal.rawValue)" + (duringReload ? " during a reload, which is dropped" : "")
+                let second = signal == .sigint && events.takeInterruptAnnouncement() ? Self.secondInterrupt(jobs: jobs) : ""
+                logger.info("drain to stop: \(started); no new jobs, \(jobs) running jobs finish first\(second)")
             }
             lastWaitingLine = clock.instant()
             // Only a change after this point is news; the content a dropped reload targeted was logged already.
             if case .present(let current) = read(path) {
                 lastSeen = current.sha256
             }
-        case .drainingToStop:
+        case .drainingToStop where signal == .sigusr1:
             let jobs = await drain?.status().runningJobs ?? 0
             logger.info("drain to stop: SIGUSR1 again; \(jobs) running jobs left")
-        case .stopped:
+        case .stopped where signal == .sigusr1:
             logger.info("drain to stop: SIGUSR1 again; sand is already stopped")
-        case .restarting:
+        case .drainingToStop, .stopped:
             break
+        case .restarting:
+            return false
         }
+        if events.takeInterruptAnnouncement() {
+            let jobs = await drain?.status().runningJobs ?? 0
+            logger.info("drain to stop: SIGINT; \(jobs) running jobs left\(Self.secondInterrupt(jobs: jobs))")
+        }
+        return began
     }
 
     private func tickDrainingToStop() async -> Outcome? {
         if watch {
             await noteIgnoredChange()
         }
+        return await checkDrainToStop()
+    }
+
+    private func checkDrainToStop() async -> Outcome? {
         guard let drain else {
             return nil
         }
@@ -747,8 +851,8 @@ actor ReloadController {
             switch event {
             case .hangup:
                 logIgnoredHangup()
-            case .drainToStop:
-                await receivedDrainToStop()
+            case .drainToStop(let signal):
+                _ = await receivedDrainToStop(signal)
             case .tick:
                 let now = clock.instant()
                 if let lastReminder, now - lastReminder >= Self.stoppedReminder {

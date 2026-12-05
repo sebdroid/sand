@@ -64,12 +64,28 @@ extension RunSetup: RunningSetup {
 // Whatever setup is served now, for the signal handler to stop.
 actor CurrentRun {
     private var stopAction: (@Sendable () async -> Void)?
+    private var stopped = false
 
     func set(_ action: @escaping @Sendable () async -> Void) {
         stopAction = action
     }
 
+    // Starts work that a stop cancels and waits for. Nil once a stop has come, which then ends the process, so that
+    // nothing starts that would outlive it.
+    func start(_ body: @escaping @Sendable () async throws -> Void) -> Task<Void, Error>? {
+        guard !stopped else {
+            return nil
+        }
+        let work = Task { try await body() }
+        stopAction = {
+            work.cancel()
+            _ = await work.result
+        }
+        return work
+    }
+
     func stop() async {
+        stopped = true
         await stopAction?()
     }
 }
@@ -77,8 +93,8 @@ actor CurrentRun {
 // sand run's work: serve a setup until it ends, a reload restarts it or a drain to stop ends it. A restart stops the
 // runners as a signal shutdown does, gives the state file's lock back and replaces the process image; if that fails,
 // it starts again in this process on the checked config. A drain to stop stops the runners the same way and then
-// exits, or, unless sand runs from a terminal, waits to be stopped, since a supervisor such as launchd with KeepAlive
-// would start it again.
+// exits, 130 when a SIGINT asked for it, or, unless sand runs from a terminal, waits to be stopped, since a supervisor
+// such as launchd with KeepAlive would start it again.
 struct ServeLoop: Sendable {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -104,15 +120,33 @@ struct ServeLoop: Sendable {
         StopRequest(directory: stateDirectory)
     }
 
-    // From the SIGUSR1 handler. The file goes first, so a sand that a reload's restart starts in the next instant
-    // finds it.
-    func requestStop() {
+    // From the SIGUSR1 handler, or for a SIGINT that the drain takes. The file goes first, so a sand that a reload's
+    // restart starts in the next instant finds it.
+    func requestStop(_ signal: StopSignal = .sigusr1) {
         do {
-            try stopRequest.record()
+            try stopRequest.record(signal)
         } catch {
             logger.warning("drain to stop: cannot keep the request in \(stopRequest.url.path): \(fileErrorReason(error)); a sand started again before the drain ends would serve")
         }
-        controller.drainToStop()
+        controller.drainToStop(signal: signal)
+    }
+
+    // From the SIGINT handler: the first one drains to a stop as SIGUSR1 does. False tells the handler to stop now,
+    // for a second SIGINT or once the runners have ended.
+    func interrupt() -> Bool {
+        guard controller.takeInterrupt() else {
+            return false
+        }
+        requestStop(.sigint)
+        return true
+    }
+
+    // A request from a terminal is this run's own and ends with it, however it ends, or a sand that launchd starts
+    // later would take it up and serve nothing. The signal handler calls this before it exits.
+    func removeRequestFromTerminal() {
+        if exitsAfterStop() {
+            stopRequest.remove()
+        }
     }
 
     // Before the SIGUSR1 handler is attached. A request an earlier sand kept stands for a sand that a supervisor or a
@@ -129,10 +163,12 @@ struct ServeLoop: Sendable {
             return
         }
         logger.info("drain to stop: started by the request an earlier sand left in \(request.url.path); no new jobs, and sand serves again only once that file is deleted")
-        controller.drainToStop(announced: true)
+        // A SIGINT that came just before a reload replaced the process is still this process's own.
+        controller.drainToStop(announced: true, signal: startedByReload ? request.signal ?? .sigusr1 : .sigusr1)
     }
 
     func run(config: Config, carriedRuns: [String: Int]) async throws {
+        defer { removeRequestFromTerminal() }
         var config = config
         var carriedRuns = carriedRuns
         while true {
@@ -164,7 +200,7 @@ struct ServeLoop: Sendable {
                 carriedRuns = await setup.reloadDrain.completedRuns()
                 let (stopping, stopped) = await stop(setup, work: work)
                 if controller.stopRequested {
-                    logger.info("drain to stop: SIGUSR1 during the reload's restart; sand stops once its VMs have stopped, without restarting")
+                    logger.info("drain to stop: \((controller.stopSignal ?? .sigusr1).rawValue) during the reload's restart; sand stops once its VMs have stopped, without restarting")
                     try await endStopped(setup, stopping: stopping, stopped: stopped, result: nil)
                     return
                 }
@@ -194,6 +230,7 @@ struct ServeLoop: Sendable {
     // for the next start. The lock goes back only once the runners have stopped, or in the foreground when sand gives up
     // on them and exits.
     private func endStopped(_ setup: any RunningSetup, stopping: Task<Void, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
+        controller.drainEnded()
         let exits = exitsAfterStop()
         if exits {
             stopRequest.remove()
@@ -220,6 +257,9 @@ struct ServeLoop: Sendable {
             return
         }
         try result?.get()
+        if controller.interrupted {
+            throw ExitCode(128 + SIGINT)
+        }
     }
 
     static func describe(_ left: LeftBehind) -> String {

@@ -15,13 +15,24 @@ struct StopRequest: Sendable {
         FileManager.default.fileExists(atPath: url.path)
     }
 
-    func record() throws {
+    // The signal that asked, which the file's line starts with.
+    var signal: StopSignal? {
+        let line = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        return line.split(separator: " ", maxSplits: 1).first.flatMap { StopSignal(rawValue: String($0)) }
+    }
+
+    func record(_ signal: StopSignal = .sigusr1) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let line = "SIGUSR1 to pid \(getpid()) at \(ISO8601DateFormatter().string(from: Date()))\n"
+        let line = "\(signal.rawValue) to pid \(getpid()) at \(ISO8601DateFormatter().string(from: Date()))\n"
         try Data(line.utf8).write(to: url, options: .atomic)
     }
 
     func remove() {
         unlink(url.path)
     }
+}
+
+enum StopSignal: String, Sendable {
+    case sigusr1 = "SIGUSR1"
+    case sigint = "SIGINT"
 }

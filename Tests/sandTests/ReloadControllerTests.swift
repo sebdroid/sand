@@ -30,7 +30,14 @@ private final class ControllerFixture: Sendable {
     // What the SIGUSR1 handler does, and the controller handling the event it sends.
     func drainToStop() async -> ReloadController.Outcome? {
         controller.drainToStop()
-        return await controller.handle(.drainToStop)
+        return await controller.handle(.drainToStop(.sigusr1))
+    }
+
+    // What the SIGINT handler does when the drain takes it, and the controller handling the event it sends.
+    func interrupt() async -> ReloadController.Outcome? {
+        #expect(controller.takeInterrupt())
+        controller.drainToStop(signal: .sigint)
+        return await controller.handle(.drainToStop(.sigint))
     }
 
     func hangup() async -> ReloadController.Outcome? {
@@ -433,7 +440,7 @@ struct ReloadControllerTests {
         _ = await hangup.value
 
         #expect(f.lines.count("draining for reload") == 0)
-        _ = await f.controller.handle(.drainToStop)
+        _ = await f.controller.handle(.drainToStop(.sigusr1))
         #expect(await f.drainEvents == ["begin stop"])
         #expect(f.lines.count("drain to stop: started by SIGUSR1; no new jobs") == 1)
     }
@@ -521,6 +528,106 @@ struct ReloadControllerTests {
         #expect(isStop(await serving.value))
         #expect(f.lines.count("drain to stop: SIGHUP ignored") == 1)
         #expect(f.checker.checks.isEmpty)
+        work.cancel()
+    }
+
+    // MARK: SIGINT
+
+    @Test func aFirstSIGINTDrainsForAStopAndSaysThatASecondStopsNow() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1, onDemandJobs: 1))
+        #expect(await f.interrupt() == nil)
+
+        #expect(await f.drainEvents == ["begin stop"])
+        #expect(await f.controller.isDrainingToStop)
+        #expect(f.controller.interrupted)
+        #expect(f.controller.stopSignal == .sigint)
+        #expect(f.lines.count("drain to stop: started by SIGINT; no new jobs, 2 running jobs finish first; a second Ctrl-C stops now and loses them") == 1)
+        #expect(f.lines.count("drain to stop: ") == 1)
+        #expect(!f.controller.takeInterrupt())
+    }
+
+    @Test func aSIGINTDuringADrainStartedBySIGUSR1SaysThatASecondStopsNow() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        _ = await f.drainToStop()
+        #expect(!f.controller.interrupted)
+        #expect(await f.interrupt() == nil)
+
+        #expect(f.lines.count("drain to stop: started by SIGUSR1; no new jobs, 1 running jobs finish first") == 1)
+        #expect(f.lines.count("drain to stop: SIGINT; 1 running jobs left; a second Ctrl-C stops now and loses them") == 1)
+        #expect(f.lines.count("SIGINT again") == 0)
+        #expect(f.controller.stopSignal == .sigusr1)
+        #expect(f.controller.interrupted)
+        // A SIGUSR1 after the SIGINT is answered as before.
+        _ = await f.drainToStop()
+        #expect(f.lines.count("drain to stop: SIGUSR1 again; 1 running jobs left") == 1)
+    }
+
+    @Test func aSIGINTDuringAReloadDrainTurnsItIntoADrainToStop() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        f.file.set(ReloadSamples.second)
+        _ = await f.hangup()
+        #expect(await f.interrupt() == nil)
+
+        #expect(await f.drainEvents == ["begin", "begin stop"])
+        #expect(f.lines.count("drain to stop: started by SIGINT during a reload, which is dropped; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and loses them") == 1)
+    }
+
+    @Test(arguments: [StopSignal.sigusr1, .sigint])
+    func aDrainToStopWithNoJobRunningEndsWithoutWaitingForATick(_ signal: StopSignal) async throws {
+        let f = try await ControllerFixture()
+        let outcome = signal == .sigint ? await f.interrupt() : await f.drainToStop()
+
+        #expect(isStop(outcome))
+        #expect(f.lines.count("drain to stop: started by \(signal.rawValue); no new jobs, 0 running jobs finish first") == 1)
+        #expect(f.lines.count("drain to stop: no job is running; stopping the VMs") == 1)
+    }
+
+    // Once the runners have ended or a drain is over, nothing is left to drain, and the handler stops now.
+    @Test func aSIGINTOnceTheRunnersHaveEndedIsNotTheDrains() async throws {
+        let quiet = try await ControllerFixture()
+        _ = await quiet.drainToStop()
+        #expect(!quiet.controller.takeInterrupt())
+
+        let ended = try await ControllerFixture()
+        #expect(await ended.controller.handle(.workEnded) != nil)
+        #expect(!ended.controller.takeInterrupt())
+
+        let restarting = try await ControllerFixture()
+        restarting.controller.drainEnded()
+        #expect(!restarting.controller.takeInterrupt())
+        #expect(!restarting.controller.interrupted)
+    }
+
+    // No event answers a request before a setup is served, so the line comes with the signal and is not repeated.
+    @Test func aSIGINTBeforeServingIsSaidAtOnceAndEndsTheServingWithoutATick() async throws {
+        let lines = try LogLines()
+        let ticks = TickGate()
+        let drain = FakeDrain()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            read: FakeConfigFile(ReloadSamples.first).read,
+            checker: FakeChecker(),
+            launchPath: "/usr/local/bin/sand",
+            clock: ManualDemandClock().clock,
+            sleep: { duration in
+                if duration == ReloadController.tickInterval {
+                    try await ticks.wait()
+                }
+            },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+        #expect(controller.takeInterrupt())
+        controller.drainToStop(signal: .sigint)
+        #expect(lines.count("drain to stop: started by SIGINT while no runner serves; no runner starts; a second Ctrl-C stops now") == 1)
+
+        let work = Task<Void, Error> { try await Task.sleep(for: .seconds(3_600)) }
+        #expect(isStop(await controller.serve(drain: drain, holdsStateLock: false, work: work)))
+        #expect(await drain.events == ["begin stop"])
+        #expect(lines.count("drain to stop: started by") == 1)
+        #expect(lines.count("drain to stop: SIGINT;") == 0)
         work.cancel()
     }
 }

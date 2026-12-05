@@ -8,7 +8,9 @@ private let toolCacheSummary = "SAND_TC linked tools=1 python=0 frameworks=0 act
 /// everything in it, as Tart does, so a tool cache clone goes with its VM. It keeps one short label per step of the
 /// boot in order, and the tool cache step's ssh call, which it answers with a summary once the guest let it in.
 /// With `refuseDisk`, a `tart run` with a `--disk` ends at once and `tart ip` waits until it is cancelled, as Tart
-/// does when it refuses an attached disk.
+/// does when it refuses an attached disk. `onStep` runs, and is waited for, as the refused tart run is seen to end
+/// ("refused run"), at the address lookup of a tart run that was not refused ("tart ip") and at the guest's host key
+/// step ("host key").
 private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     let guest: FakeGuest
     let tartHome: URL
@@ -19,6 +21,7 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     private var probeRefused = false
     private var diskRefused = false
     private var lastRunRefused = false
+    private var stepHook: (@Sendable (String) async -> Void)?
 
     init(guest: FakeGuest, tartHome: URL) {
         self.guest = guest
@@ -44,6 +47,15 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
 
     func refuseDisk() {
         lock.withLock { diskRefused = true }
+    }
+
+    func onStep(_ hook: @escaping @Sendable (String) async -> Void) {
+        lock.withLock { stepHook = hook }
+    }
+
+    private func step(_ label: String) async {
+        let hook = lock.withLock { stepHook }
+        await hook?(label)
     }
 
     func index(_ label: String) -> Int? {
@@ -80,8 +92,11 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
                 while true {
                     try await Task.sleep(nanoseconds: 5_000_000)
                 }
+            case "ip":
+                await step("tart ip")
             case "exec" where arguments.contains(GuestScripts.hostKey):
                 record("host key")
+                await step("host key")
             case "exec" where arguments.contains(GuestScripts.loginKey):
                 record("login key")
             case "clone":
@@ -142,7 +157,10 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
             }
             if refused {
                 return ProcessHandle(
-                    waitAsync: { throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "Error: Operation not supported", command: ["tart"] + arguments) },
+                    waitAsync: { [self] in
+                        await step("refused run")
+                        throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "Error: Operation not supported", command: ["tart"] + arguments)
+                    },
                     terminate: {}
                 )
             }
@@ -207,7 +225,7 @@ private struct JoinedHarness {
         VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: harness.log.logger("shutdown"), sshFiles: store), logger: harness.log.logger("shutdown"))
     }
 
-    func runner(_ config: Config.RunnerConfig) -> Runner {
+    func runner(_ config: Config.RunnerConfig, drain: WarmDrainHandle? = nil) -> Runner {
         Runner(
             tart: tart,
             github: nil,
@@ -224,12 +242,13 @@ private struct JoinedHarness {
             sshRetryDelays: [0.001, 0.001],
             sshWaitInterval: 0.001,
             guestDetector: detector,
+            drain: drain,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
             sshFiles: store
         )
     }
 
-    func lifecycle(_ config: Config.RunnerConfig) -> VMLifecycle {
+    func lifecycle(_ config: Config.RunnerConfig, runningVMs: RunningVMs = RunningVMs()) -> VMLifecycle {
         VMLifecycle(
             tart: tart,
             config: config,
@@ -245,7 +264,8 @@ private struct JoinedHarness {
             healthCheckProbeTimeout: 5,
             logger: harness.log.logger("host"),
             vmLogger: harness.log.logger("vm"),
-            sshFiles: store
+            sshFiles: store,
+            runningVMs: runningVMs
         )
     }
 
@@ -456,6 +476,78 @@ struct JoinedBootTests {
         #expect(j.host.steps.last == "tart delete")
         #expect(!FileManager.default.fileExists(atPath: j.clonePath))
         #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path))
+    }
+
+    // A drain never cuts a boot short, the start again without the disk included: the boot ends, and the drain's
+    // check after it stops the VM before preRun.
+    @Test(arguments: ["refused run", "tart ip", "host key"])
+    func aDrainDuringABootThatStartsAgainLetsItEndWithoutTheDiskAndStopsBeforePreRun(at moment: String) async throws {
+        let j = try JoinedHarness()
+        j.host.refuseDisk()
+        let handle = WarmDrainHandle(label: j.vm, control: RunnerControl(), registrations: nil, registrationScope: nil, logger: j.harness.log.logger("drain"))
+        j.host.onStep { label in
+            if label == moment {
+                await handle.drain(purpose: .stop)
+            }
+        }
+        let task = Task { try await j.runner(j.harness.scriptConfig(vm: j.vmConfig(.auto)), drain: handle).run() }
+        try await waitUntil("the drained loop to park") { await handle.phase == .parked }
+        task.cancel()
+        _ = await task.result
+
+        let runs = j.host.tartRunArguments
+        #expect(runs.count == 2)
+        #expect(runs.last == runs.first.map { Array($0.dropLast(2)) })
+        #expect(j.host.steps.filter { $0 == "host key" }.count == 1)
+        #expect(j.host.index("preRun") == nil)
+        #expect(j.host.toolCacheCalls.isEmpty)
+        #expect(j.host.steps.last == "tart delete")
+        #expect(j.harness.log.lines.contains { $0.contains("drain to stop: not running preRun") })
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+        #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path))
+    }
+
+    // The line sand logs when SIGQUIT ends it names the VMs whose tart run has not exited, and a refused start's tart
+    // run has, though nothing logs its exit.
+    @Test func aRefusedStartIsNotNamedAsRunningOnceTheVMThatStartedAgainStops() async throws {
+        let j = try JoinedHarness()
+        j.host.refuseDisk()
+        let running = RunningVMs()
+        let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)), runningVMs: running)
+        let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: false)
+        #expect(attachments.toolCache != nil)
+        guard case .ready = try await lifecycle.boot(name: j.vm, attachments: attachments) else {
+            Issue.record("the boot did not end ready: \(j.host.steps)")
+            return
+        }
+        #expect(j.host.tartRunArguments.count == 2)
+        #expect(running.names == [j.vm])
+
+        try await j.tart.stop(name: j.vm)
+        try await waitUntil("no tart run to be counted") { running.names.isEmpty }
+    }
+
+    // Every wait on the refused tart run cancels the task that waits, so the boot itself is cancelled only as it reads
+    // the refused run's output, after it saw no cancellation the first time.
+    @Test func aStopWhileTheRefusedRunsOutputIsReadDoesNotStartAgain() async throws {
+        let j = try JoinedHarness()
+        j.host.refuseDisk()
+        j.host.onStep { label in
+            if label == "refused run" {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
+        let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: false)
+        let outcome = try await Task { try await lifecycle.boot(name: j.vm, attachments: attachments) }.value
+
+        guard case .ipNotReady = outcome else {
+            Issue.record("the boot did not end without an address: \(outcome)")
+            return
+        }
+        #expect(j.host.tartRunArguments.count == 1)
+        #expect(j.harness.log.lines.filter { $0.contains("tart run for \(j.vm) exited: ") }.count == 1)
+        #expect(!j.harness.log.lines.contains { $0.contains("again without it") })
     }
 
     // MARK: runner share and tool cache disk in one tart run

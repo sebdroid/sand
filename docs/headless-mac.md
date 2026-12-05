@@ -118,7 +118,7 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. After a [drain to a stop](#draining-to-a-stop), which leaves the job disabled, run `sudo launchctl enable system/dev.sand.runner` and delete `$SAND_HOME/.local/state/sand/drain-to-stop` before the `bootstrap`.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. After a [drain to a stop](#draining-to-a-stop), which leaves the job disabled, delete `$SAND_HOME/.local/state/sand/drain-to-stop` and run `sudo launchctl enable system/dev.sand.runner` before the `bootstrap`.
 
 To apply a new sand version or a rotated key without losing a job, send sand SIGHUP instead:
 
@@ -152,8 +152,8 @@ sudo launchctl bootout system/dev.sand.runner
 And these serve again:
 
 ```
-sudo launchctl enable system/dev.sand.runner
 sudo -u "$SAND_USER" rm -f "$SAND_HOME/.local/state/sand/drain-to-stop"
+sudo launchctl enable system/dev.sand.runner
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
