@@ -172,18 +172,13 @@ security unlock-keychain -p '' "$keychain"
 security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
 trap - EXIT
 
-if [[ ${1:-} == prepare ]]; then
-  shift
-  exec /usr/local/bin/sand prepare --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
-fi
-
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
 [[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
 exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
 ```
 
-The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself. Given `prepare` as its first argument, it runs `sand prepare` on the same config instead.
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
 
 Install the wrapper:
 
@@ -191,10 +186,10 @@ Install the wrapper:
 sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-launch.sh /usr/local/libexec/sand/sand-launch.sh
 ```
 
-If you would rather pull every image the config names now than while the first job waits, run the wrapper once as the run user with `prepare`, which checks the config and pulls missing images without booting a VM. It also creates the run user's login keychain, as the job would. The pull takes a while, because each image is tens of gigabytes:
+sand pulls the images it needs when it first starts, so the first job waits for its image, which is tens of gigabytes. `sand.log` shows the pull as `prepare source <image>` for a warm runner or `image <image> is not pulled yet` for a waiting job, and a failed pull as `prepare source <image> failed` or `prepare image <image> failed`. To pull the images ahead of time once step 2 has put the config in place, run `sand prepare` as the run user with the env file read as the wrapper reads it, so that it uses the job's `TART_HOME`, `SAND_CONFIG` and registry login:
 
 ```sh
-sudo -u "$SAND_USER" -H env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/local/libexec/sand/sand-launch.sh prepare
+sudo -u "$SAND_USER" -H zsh -c 'set -a; [[ ! -e ~/.config/sand/env ]] || source ~/.config/sand/env; exec sand prepare --config "${SAND_CONFIG:-$HOME/sand.yml}"'
 ```
 
 ## 4. Install and start the launchd job
@@ -392,7 +387,7 @@ Every step above works over SSH, because the launchd job needs no login session,
 
 An EC2 Mac is a Mac that nobody signs in to, and its first boot can run this page's steps from user data. `docs/ec2-mac/user-data.sh` downloads the host files at a commit you pin, checks them and runs `docs/ec2-mac/sand-host-bootstrap.sh --phase all` as root, with `ec2-user` as the run user. [ec2-mac.md](ec2-mac.md) is the reference for each of these steps:
 
-1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine, with `@RUNNER_PREFIX@` in the names of each `runners` entry.
+1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine.
 2. [Store the config and the key](ec2-mac.md#2-store-the-config-and-the-key) in Parameter Store or Secrets Manager, and never in user data.
 3. [Create the instance role](ec2-mac.md#3-create-the-instance-role) that reads them.
 4. [Fill in user data](ec2-mac.md#4-fill-in-user-data) with your release, region, store and options.
@@ -421,7 +416,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `configure`: `fill_runner_prefix` | Replaces `@RUNNER_PREFIX@` in the config | The `sed` line in that block |
 | `configure`: `check_key_route` | Stops when the config names its key in another way than `--key-route` says | Check that the config names the key with `privateKeyPath` when step 2 installs a key file, and with `privateKeyCommand` when it does not |
 | `configure`: `place_file` | Writes `sand.yml` with mode 600 and the key with mode 400 as the run user, in folders it makes | [Step 2](#2-put-the-config-and-key-in-the-run-users-home) |
-| `configure`: `sand validate` and `sand-launch.sh prepare` | Checks the config as the run user, then pulls missing images | Step 2, then the optional pull in step 3 |
+| `configure`: `sand validate` | Checks the config as the run user, and leaves the images to sand's first start | Step 2 |
 | `start`: `sand-pf-load.sh` and the metadata block's job | Puts the rules in force and loads their job before the runner job | Installing the block by hand |
 | `start`: the runner job, `reload_runner`, `unload_job` | Loads the job, or applies changed files with a SIGHUP for `--reload` or a restart for `--restart` | Step 4, [Reload](#reload) and [Stop and restart](#stop-and-restart) |
 | `start`: `runner_drain_state`, `runner_has_no_sand`, `refuse_vms_after_drain` | After a drain to a stop, refuses while sand still drains or while VMs from the drain still run, then deletes the request and enables the job before it loads it | The commands that serve again under Drain to a stop |
@@ -430,7 +425,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `verify`: `pf_enabled` | Checks that pf is on and the two rules are loaded | The check under [Blocking guests from the metadata address](ec2-mac.md#blocking-guests-from-the-metadata-address), and `sudo pfctl -s info`, which shows `Status: Enabled` |
 | `verify`: `pf_marker_fresh` | Checks that the marker is owned by root, at most 180 seconds old and from this boot | `stat -f '%Su %m' /private/var/db/sand/guest-imds-blocked` names `root` and a time within 180 seconds of `date +%s`, and the file holds what `sysctl -n kern.bootsessionuuid` prints |
 | `verify`: the job's state and `sand_rejected` | Checks that the job runs and that sand took the current config | [Logs](#logs) |
-| `verify`: `wait_for_ssh`, `wait_for_polls` | Waits for a VM that accepts SSH, or with no warm runner, for polls without a failure | The `sand.log` lines named at the end of step 4 |
+| `verify`: `wait_for_ssh`, `wait_for_polls`, `pull_in_progress` | Waits for a VM that accepts SSH, or with no warm runner, for polls without a failure, and stops when a pull failed and sand has not pulled that image since. While it waits, the time sand spends pulling an image does not count against `--verify-timeout` | The `sand.log` lines named at the end of step 4 and in step 3 |
 | `verify`: the ready marker | Writes `/var/db/sand-bootstrap/ready` once everything above has passed | Script only |
 | `stop`: `stop_unloaded` | With the job not loaded, or loaded with no process, which it takes out first, disables it and fails when a VM still runs | `sudo launchctl disable system/dev.sand.runner`, and `sudo launchctl bootout system/dev.sand.runner` if it is loaded, then `sudo -u "$SAND_USER" -H tart list`, where no VM should be running |
 | `stop`: `sand_pid`, `require_drain_stop` | Refuses while the wrapper still runs, which SIGUSR1 would end, and refuses a sand whose `sand run --help` does not name SIGUSR1 | The warning under Drain to a stop |

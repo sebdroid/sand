@@ -99,8 +99,8 @@ struct PrivateKeyCommandConfigTests {
 
     @Test func fixtureWithCommandsValidates() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_key_command_config.yml").path)
-        #expect(config.runners.map { $0.provisioner.github?.privateKeyCommand?.first } == ["/usr/local/bin/aws", "/usr/bin/security"])
+        let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_runner_types_key_command_config.yml").path)
+        #expect(config.github.map { $0.privateKeyCommand?.first } == ["/usr/local/bin/aws", "/usr/bin/security"])
         #expect(ConfigValidator().validate(config).isEmpty)
     }
 }

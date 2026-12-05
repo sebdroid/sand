@@ -15,6 +15,19 @@ struct RouteTableTests {
         try Config.load(path: Self.fixtures.appendingPathComponent(name).path)
     }
 
+    // The README's runner types example with a runners entry next to its types, so the table and --only cover both.
+    private func runnerTypesWithLint() throws -> Config {
+        let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_config.yml"), encoding: .utf8) + """
+
+            runners:
+              - name: lint
+                vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
+                provisioner: { type: script, config: { run: ./lint.sh } }
+
+            """
+        return try Config.load(path: writeTempFile(contents: yaml).path)
+    }
+
     @Test func fullFixtureKeepsEveryNewKey() throws {
         let config = try fixture("sample_runner_types_full_config.yml")
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -75,7 +88,7 @@ struct RouteTableTests {
     }
 
     @Test func ownerExampleTable() throws {
-        let config = try fixture("sample_runner_types_config.yml")
+        let config = try runnerTypesWithLint()
         #expect(RouteTable.shown(for: config))
         #expect(RouteTable.lines(config, routes: config.routes()) == [
             "Routes:",
@@ -137,7 +150,7 @@ struct RouteTableTests {
     }
 
     @Test func onlyNamesMustExist() throws {
-        let config = try fixture("sample_runner_types_config.yml")
+        let config = try runnerTypesWithLint()
         #expect(ConfigValidator().validateOnly(["ubuntu", "LINT", "macos-72"], config: config) == [
             .init(severity: .error, message: "--only: unknown runner type or runners entry 'macos-72'; known: macos-27, macos-26, macos-15, ubuntu, lint."),
         ])
@@ -147,7 +160,7 @@ struct RouteTableTests {
     }
 
     @Test func onlyLimitsWhatSandRunStarts() throws {
-        let config = try fixture("sample_runner_types_config.yml")
+        let config = try runnerTypesWithLint()
         let lint = RunPlan(config: config, only: ["lint"], guest: { $0.guestOverride })
         #expect(!lint.servesOnDemand)
         #expect(lint.warm.map(\.config.name) == ["lint"])
@@ -167,7 +180,7 @@ struct RouteTableTests {
         """).path)
         #expect(RouteTable.lines(config, routes: config.routes()).isEmpty)
         #expect(Run.nothingToServe(config) == "Nothing to serve: no github entry offers box, and this config has no runners entries. sand validate shows how the config resolves.")
-        #expect(Run.nothingToServe(try fixture("sample_runner_types_config.yml"), only: ["lint"]) == nil)
+        #expect(Run.nothingToServe(try runnerTypesWithLint(), only: ["lint"]) == nil)
     }
 
     @Test func onlyCountsServedRoutesInTheSlotCheck() throws {

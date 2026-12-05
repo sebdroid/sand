@@ -138,13 +138,13 @@ struct HostSetupFilesTests {
         #expect(launch.contains("stopped with status $st while $step"))
     }
 
-    // The setup script pulls images through the wrapper, so that sand prepare reads the env file and finds the login
-    // keychain unlocked as the job's sand run does. The copy runs sand and security as fakes; PATH leaves out /usr/bin.
+    // The wrapper only runs sand run, with every argument it was given after its own, so the job's first start pulls
+    // the images. The copy runs sand and security as fakes; PATH leaves out /usr/bin.
     @Test(arguments: [
-        (["prepare", "--log-level", "debug"], ["prepare", "--config", "@HOME@/sand.yml", "--log-level", "debug"]),
         ([], ["run", "--watch-config", "--config", "@HOME@/sand.yml"]),
+        (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/sand.yml", "prepare", "--log-level", "debug"]),
     ])
-    func theWrapperRunsSandPrepareOnTheJobsConfigWhenAskedAndSandRunOtherwise(_ arguments: [String], expected: [String]) throws {
+    func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) throws {
         let folder = try TemporaryFolders.make("wrapper")
         let bin = folder.appendingPathComponent("bin")
         let home = folder.appendingPathComponent("home")
@@ -161,7 +161,7 @@ struct HostSetupFilesTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
         let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
-        #expect(wrapper.components(separatedBy: "/usr/local/bin/sand ").count == 4)
+        #expect(wrapper.components(separatedBy: "/usr/local/bin/sand ").count == 3)
         let copy = folder.appendingPathComponent("sand-launch.sh")
         try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").write(to: copy, atomically: true, encoding: .utf8)
 
@@ -170,15 +170,6 @@ struct HostSetupFilesTests {
         #expect(result.status == 0, "\(result.output)")
         let recorded = try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(recorded == expected.map { $0.replacingOccurrences(of: "@HOME@", with: home.path) })
-    }
-
-    @Test func theConfigurePhasePullsImagesWithSandPrepareThroughTheWrapper() throws {
-        let configure = try Script("sand-host-bootstrap.sh").body(of: "phase_configure")
-        let wrapper = try Script("sand-launch.sh")
-
-        #expect(Self.inOrder(configure, ["as_user sand validate --config \"$config\"", "note \"pulling missing images (sand prepare)\"", "as_user \"$libexec_dir/sand-launch.sh\" prepare"]))
-        #expect(!configure.contains { $0.contains("--dry-run") })
-        #expect(Self.inOrder(wrapper.lines, ["trap - EXIT", "if [[ ${1:-} == prepare ]]; then", "exec /usr/local/bin/sand prepare --config \"${SAND_CONFIG:-$HOME/sand.yml}\" \"$@\"", "exec /usr/local/bin/sand run $watch "]))
     }
 
     @Test func theWrapperNoLongerSetsTheLoginKeychainWhichExitsSilentlyForAUserWithNoSession() throws {
@@ -391,6 +382,204 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(polls, ["ran=$(run_started_since \"$since\" \"$log_file\")", "\"$ran\" +%s) < quiet"]))
         #expect(!polls.contains { $0.contains("- started < quiet") })
         #expect(bootstrap.body(of: "run_started_since").contains { $0.contains("/ === sand run start ===$/") })
+    }
+
+    // MARK: The configure and verify phases against fakes
+
+    struct FunctionRun {
+        let status: Int32
+        let output: String
+        let ticks: Int
+        let folder: URL
+    }
+
+    // Runs functions of the setup script in zsh with fakes for the commands they call. launchctl gives sand pid 4242, ps
+    // lists $dir/pulling as a `tart pull` that sand runs, tart lists $dir/pulled as the images it has, and sleep runs the
+    // scenario's `step` for each tick instead of waiting, while `date +%s` moves 10 seconds a tick, so a wait of hours
+    // takes no time. A wait still going after 2000 ticks fails with status 3.
+    static func runFunctions(_ names: [String], setup: String, call: String, pullLimit: String? = nil) throws -> FunctionRun {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let folder = try TemporaryFolders.make("functions")
+        var lines = [
+            "#!/bin/zsh", "set -euo pipefail", "dir='\(folder.path)'", "run_user=$(id -un)", "run_home=$dir", "work=$dir/work",
+            "runner_label=dev.sand.runner", "libexec_dir=/usr/local/libexec/sand", "log_file=$dir/sand.log", "verify_timeout=60", "tick=0",
+            "pull_limit=\(try pullLimit ?? Self.readonlyValue("pull_limit", in: bootstrap))",
+        ]
+        for name in names {
+            let body = bootstrap.body(of: name)
+            try #require(body.count > 2, "\(name)")
+            lines += body
+        }
+        lines += [
+            #"note() { print -r -- "note: $*"; }"#,
+            #"die() { print -r -- "die: $*"; exit 1; }"#,
+            #"as_user() { "$@"; }"#,
+            #"launchctl() { print -r -- $'\tpid = 4242'; }"#,
+            #"ps() {"#,
+            #"  if [[ $* == *lstart=* ]]; then print -r -- 'Thu Jan  1 00:00:00 2026'; return 0; fi"#,
+            #"  print -r -- '    1 /sbin/launchd'"#,
+            #"  print -r -- '  999 tart pull ghcr.io/example/not-from-sand:latest'"#,
+            #"  [[ ! -f $dir/pulling ]] || print -r -- " 4242 tart pull $(<$dir/pulling)""#,
+            #"}"#,
+            #"tart() { [[ $* == 'list --source oci --quiet' && -f $dir/pulled ]] && cat $dir/pulled; return 0; }"#,
+            #"start_time=$(command date +%s)"#,
+            #"date() { if [[ $* == +%s ]]; then print -r -- $(( start_time + tick * 10 )); else command date "$@"; fi; }"#,
+            #"step() { :; }"#,
+            #"sleep() { (( ++tick )); print -r -- $tick >$dir/ticks; (( tick < 2000 )) || exit 3; step $tick; }"#,
+            #"logline() { print -r -- "$1 $2" >>$log_file; }"#,
+            setup,
+            call,
+        ]
+        let script = folder.appendingPathComponent("run.zsh")
+        try Data(lines.joined(separator: "\n").utf8).write(to: script)
+        let result = try Self.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"])
+        let ticks = (try? String(contentsOf: folder.appendingPathComponent("ticks"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+        return FunctionRun(status: result.status, output: result.output, ticks: ticks, folder: folder)
+    }
+
+    static let verifyFunctions = [
+        "job_pid", "process_started", "utc_time", "job_started_at", "served_since", "ssh_ready_since", "failed_poll_since",
+        "run_started_since", "pulling_image", "pull_failed_since", "pull_in_progress", "wait_for_ssh", "wait_for_polls",
+    ]
+    static let started = "logline 2026-02-01T00:00:00.000Z '[info] sand === sand run start ==='"
+    static let image = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
+
+    // sand pulls every image itself at its first start, and a pull outlives the job's other steps, so configure leaves
+    // the images alone and only checks the config.
+    @Test func theConfigurePhaseChecksTheConfigAndPullsNothing() throws {
+        let run = try Self.runFunctions(["phase_configure"], setup: """
+            key_source=key config_source=config
+            read_store() { :; }
+            place_file() { print -r -- "place_file $*" >>$dir/calls; }
+            as_user() { print -r -- "as_user $*" >>$dir/calls; }
+            """, call: "phase_configure")
+        let calls = try String(contentsOf: run.folder.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n").map(String.init)
+
+        #expect(run.status == 0, "\(run.output)")
+        #expect(calls.filter { $0.hasPrefix("as_user") && !$0.hasPrefix("as_user zsh -f -c") } == ["as_user sand validate --config \(run.folder.path)/sand.yml"], "\(calls)")
+        #expect(!calls.contains { $0.contains("prepare") || $0.contains("sand-launch") || $0.contains("--dry-run") || $0.contains("tart") }, "\(calls)")
+        #expect(run.output.hasSuffix("note: configure done\n"), "\(run.output)")
+    }
+
+    // A first start can pull for longer than --verify-timeout, so verify waits through the pull, says once a minute
+    // which image, and then gives the boot its own timeout. A refresh that failed with the image cached, and a failed
+    // pull of an earlier sand, change nothing.
+    @Test func verifyWaitsThroughAPullWithoutCountingItAgainstItsTimeout() throws {
+        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+            logline 2025-12-01T00:00:00.000Z '[error] host.macos-26-warm1 prepare source \(Self.image) failed: an earlier sand'
+            \(Self.started)
+            logline 2026-02-01T00:00:00.000Z '[warning] host.macos-26-warm1 refresh image \(Self.image) failed: timed out; using cached image, retry after 300s'
+            print -r -- \(Self.image) >$dir/pulling
+            step() {
+              (( $1 != 20 )) || rm -f $dir/pulling
+              (( $1 != 22 )) || logline 2026-02-01T00:10:00.000Z '[info] host.macos-26-warm1 SSH ready after 12s'
+            }
+            """, call: "wait_for_ssh $log_file; print -r -- returned")
+
+        #expect(run.status == 0 && run.output.hasSuffix("returned\n"), "\(run.output)")
+        #expect(run.ticks == 22, "\(run.output)")
+        #expect(run.output.components(separatedBy: "note: sand is pulling \(Self.image); verify waits for it without counting the time against --verify-timeout\n").count == 2, "\(run.output)")
+        #expect(Self.inOrder(run.output.components(separatedBy: "\n"), ["still pulling \(Self.image) after 1m", "after 2m", "after 3m"]), "\(run.output)")
+        #expect(!run.output.contains("after 4m") && !run.output.contains("not-from-sand"), "\(run.output)")
+
+        let polls = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
+            print -r -- \(Self.image) >$dir/pulling
+            step() { (( $1 != 30 )) || rm -f $dir/pulling; }
+            """, call: "wait_for_polls $log_file 30; print -r -- returned")
+
+        #expect(polls.status == 0 && polls.output.hasSuffix("returned\n") && polls.ticks == 31, "\(polls.output)")
+    }
+
+    // A failed pull leaves the route without a VM, so verify stops at once with sand's own line instead of waiting out
+    // its timeout: the warm runner's error, and the on-demand scheduler's warning.
+    @Test(arguments: [
+        ("wait_for_ssh $log_file", "[error] host.macos-26-warm1 prepare source \(image) failed: tart pull exited with status 1", "prepare source \(image) failed: tart pull exited with status 1"),
+        ("wait_for_polls $log_file 30", "[warning] sand.scheduler prepare image \(image) failed: tart pull exited with status 1; retrying in 1m", "prepare image \(image) failed: tart pull exited with status 1; retrying in 1m"),
+    ])
+    func verifyStopsAtOnceWithSandsLineWhenAPullFails(_ call: String, line: String, reported: String) throws {
+        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
+            print -r -- \(Self.image) >$dir/pulling
+            step() { (( $1 != 2 )) || { rm -f $dir/pulling; logline 2026-02-01T00:05:00.000Z '\(line)'; }; }
+            """, call: call)
+
+        #expect(run.status == 1 && run.ticks == 2, "\(run.output)")
+        #expect(run.output.hasSuffix("die: sand could not pull an image, so it cannot boot a VM from it, and tries again by itself; fix the cause and run --phase verify again. It logged: \(reported)\n"), "\(run.output)")
+    }
+
+    // sand pulls a failed image again by itself and logs nothing when that works, so a failure stops verify only while
+    // sand neither has the image nor pulls it again. Without that a sand that got past one registry error could never
+    // pass verify again until it restarts.
+    @Test(arguments: [
+        ("wait_for_ssh $log_file", "[error] host.macos-26-warm1 prepare source \(image) failed: tart pull exited with status 1"),
+        ("wait_for_polls $log_file 30", "[warning] sand.scheduler prepare image \(image) failed: tart pull exited with status 1; retrying in 1m"),
+    ])
+    func verifyPassesOnceSandHasPulledAnImageThatFailedBefore(_ call: String, line: String) throws {
+        let ready = call.hasPrefix("wait_for_ssh") ? "logline 2026-02-01T00:10:00.000Z '[info] host.macos-26-warm1 SSH ready after 12s'" : ":"
+        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
+            logline 2026-02-01T00:01:00.000Z '\(line)'
+            print -r -- \(Self.image) >$dir/pulling
+            step() { (( $1 != 3 )) || { rm -f $dir/pulling; print -r -- \(Self.image) >$dir/pulled; \(ready); }; }
+            """, call: "\(call); print -r -- returned")
+
+        #expect(run.status == 0 && run.output.hasSuffix("returned\n"), "\(run.output)")
+        #expect(!run.output.contains("could not pull"), "\(run.output)")
+    }
+
+    // The limit counts each pull from its own start, and verify names each image that sand moves on to.
+    @Test func verifyCountsEachPullOnItsOwnWhenSandMovesToTheNextImage() throws {
+        let next = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            print -r -- \(Self.image) >$dir/pulling
+            step() { (( $1 != 10 )) || print -r -- \(next) >$dir/pulling; }
+            """, call: "wait_for_ssh $log_file", pullLimit: "120")
+
+        #expect(run.status == 1 && run.ticks == 22, "\(run.output)")
+        #expect(Self.inOrder(run.output.components(separatedBy: "\n"), ["note: sand is pulling \(Self.image); verify waits for it without counting the time against --verify-timeout", "note: sand is pulling \(next); verify waits for it without counting the time against --verify-timeout"]), "\(run.output)")
+        #expect(run.output.hasSuffix("die: sand is still pulling \(next) after 120s; check the host's network and free disk, then run --phase verify again\n"), "\(run.output)")
+    }
+
+    // The scheduler runs `tart list` between two pulls, so a tick that finds no pull right after one waits a tick more
+    // before the polls can pass, and does not pass while the next image is still to come.
+    @Test func verifyWaitsATickAfterAPullBeforeThePollsCanPass() throws {
+        let next = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
+            print -r -- \(Self.image) >$dir/pulling
+            step() {
+              (( $1 != 3 )) || rm -f $dir/pulling
+              (( $1 != 4 )) || print -r -- \(next) >$dir/pulling
+              (( $1 != 8 )) || rm -f $dir/pulling
+            }
+            """, call: "wait_for_polls $log_file 30; print -r -- returned")
+
+        #expect(run.status == 0 && run.output.hasSuffix("returned\n") && run.ticks == 9, "\(run.output)")
+        #expect(run.output.contains("note: sand is pulling \(next);"), "\(run.output)")
+    }
+
+    // Waiting through pulls must not make verify wait for ever: a sand that never gets a VM still fails at the timeout,
+    // and one pull fails at the fixed limit.
+    @Test func verifyStillTimesOutOnASandThatNeverGetsAVMAndOnAPullThatNeverEnds() throws {
+        let stuck = try Self.runFunctions(Self.verifyFunctions, setup: Self.started, call: "wait_for_ssh $log_file")
+
+        #expect(stuck.status == 1 && stuck.ticks == 6, "\(stuck.output)")
+        #expect(stuck.output.hasSuffix("die: no 'SSH ready' line from dev.sand.runner in \(stuck.folder.path)/sand.log after 60s\n"), "\(stuck.output)")
+
+        let pulling = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            print -r -- \(Self.image) >$dir/pulling
+            """, call: "wait_for_ssh $log_file", pullLimit: "120")
+
+        #expect(pulling.status == 1 && pulling.ticks == 12, "\(pulling.output)")
+        #expect(pulling.output.hasSuffix("die: sand is still pulling \(Self.image) after 120s; check the host's network and free disk, then run --phase verify again\n"), "\(pulling.output)")
+        #expect(try Self.readonlyValue("pull_limit", in: Script("sand-host-bootstrap.sh")) == "10800")
     }
 
     @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyFileIsMissingOnTheFileRoute() throws {

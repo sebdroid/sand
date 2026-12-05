@@ -89,7 +89,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | --- | --- |
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
-| `sand run --only <name>` | Serves only the named runner type or `runners` entry. Repeat it to name more. |
+| `sand run --only <name>` | Serves only the named runner type. Repeat it to name more. |
 | `sand prepare` | Checks the config and pulls the missing images it names without booting a VM. It takes `--only` as `run` does. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
@@ -190,7 +190,7 @@ sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that st
 
 ## Configuration
 
-The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share.
 
 ### VM source
 
@@ -219,7 +219,7 @@ vm:
 
 ### GitHub App
 
-A GitHub App is **required** for every `github` entry and for the `github` provisioner of a `runners` entry. Follow [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) on the GitHub server your runners serve, install the App on the organizations or repositories that sand should serve, and generate a private key. Then put the App's client ID, which is on its settings page, and the key's path in the config:
+A GitHub App is **required** for every `github` entry. Follow [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) on the GitHub server your runners serve, install the App on the organizations or repositories that sand should serve, and generate a private key. Then put the App's client ID, which is on its settings page, and the key's path in the config:
 
 ```yaml
 github:
@@ -233,8 +233,8 @@ Keep the key readable only by you, as the Quick start does with mode 400, becaus
 When registering the App, the **minimum required permissions** are each of these that applies to your config:
 
 - Repository permission `Actions`: read-only, to be able to read the queue of waiting jobs. Every route that boots VMs on demand needs it, and a runner type boots its VMs on demand unless an override keeps them warm.
-- Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. A `runners` entry that names an `organization` and no `repository` needs it too. It covers the whole organization, whatever repositories the App is installed on.
-- Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories` (or named by `repository` in a `runners` entry).
+- Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. It covers the whole organization, whatever repositories the App is installed on.
+- Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories`.
 
 `sand doctor --jobs` asks for `Actions` even when every route keeps its VMs warm. GitHub adds the repository permission `Metadata` (read-only) by itself.
 
@@ -268,7 +268,7 @@ The Mac still has to reach github.com and api.github.com, where sand gets the Ac
 
 ### Runner types
 
-Define each kind of VM once under `runnerTypes` and each GitHub server once under `github`, and sand makes a route for every type on every server that offers it. This example serves four types for github.com and for a GHE.com instance, next to one `runners` entry:
+Define each kind of VM once under `runnerTypes` and each GitHub server once under `github`, and sand makes a route for every type on every server that offers it. This example serves four types for github.com and for a GHE.com instance:
 
 ```yaml
 defaults:
@@ -305,18 +305,26 @@ github:
     overrides:
       - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
       - { runnerType: macos-15, organizations: [ios], warm: 1 }
-
-runners:
-  - name: lint
-    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
-    provisioner: { type: script, config: { run: ./lint.sh } }
 ```
 
 Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
 
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
-`sand validate` prints every route with its targets, labels, warm VMs and caps. To serve only some types and `runners` entries on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+`sand validate` prints every route with its targets, labels, warm VMs and caps. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+
+### Health check
+
+`healthCheck`, in `defaults` or on a runner type, runs a command in each VM over SSH every `interval` seconds, after `delay` seconds:
+
+```yaml
+healthCheck:
+  command: pgrep -fl /Users/admin/actions-runner/run.sh
+  interval: 30
+  delay: 60
+```
+
+Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
 
 ### On-demand runners
 
@@ -324,8 +332,8 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `warm` | VMs a route keeps booted and registered. | `0` for a runner type, `1` for a `runners` entry |
-| `maxRunners` | The most VMs at once, warm ones included. An on-demand Linux type needs one. | No cap on a type or server. On an `overrides` line, the line's `warm` when it sets one, otherwise no cap. `1` on a `runners` entry |
+| `warm` | VMs a route keeps booted and registered. | `0` |
+| `maxRunners` | The most VMs at once, warm ones included. An on-demand Linux type needs one. | No cap on a type or server. On an `overrides` line, the line's `warm` when it sets one, otherwise no cap |
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
 | `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
 
@@ -358,87 +366,6 @@ vm:
 
 The runner then starts listening sooner, most of all with the default `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
 
-### Runners entries
-
-`runners` entries are the form from before runner types, and a config that uses them keeps working unchanged. A new config uses `runnerTypes` and `github` instead, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block, and it is the only place where the `script` provisioner and `stopAfter` can be set. An entry keeps one VM warm unless it sets `warm`:
-
-```yaml
-runners:
-  - name: runner-1
-    vm:
-      source:
-        type: oci
-        image: ghcr.io/cirruslabs/macos-runner:tahoe
-      cache:
-        host: ~/.cache/sand/actions-runner
-    provisioner:
-      type: github
-      config:
-        clientId: Iv23liExampleClient0
-        organization: my-org
-        repository: my-repo
-        privateKeyPath: ~/.config/sand/github-app.pem
-        runnerName: runner-1
-        registration: jit   # or token
-    healthCheck:
-      command: "pgrep -fl /Users/admin/actions-runner/run.sh"
-      interval: 30
-      delay: 60
-```
-
-Entries that use the same App can share its settings with a YAML anchor. Keep the anchor under a top-level key that starts with `x-`, which sand ignores without a warning. Any other top-level name is either a setting or an unknown key that sand warns about:
-
-```yaml
-x-app: &app
-  serverUrl: https://github.example.com
-  clientId: Iv23liExampleClient0
-  organization: platform
-  privateKeyPath: ~/.config/sand/github-app.pem
-
-runners:
-  - name: mac-1
-    provisioner:
-      type: github
-      config: {<<: *app, runnerName: mac-1}
-  - name: mac-2
-    provisioner:
-      type: github
-      config: {<<: *app, runnerName: mac-2}
-```
-
-### Custom provisioner script
-
-A `script` provisioner in a `runners` entry runs your own commands in the VM over SSH instead of an Actions runner, and a config that uses only `script` provisioners needs no GitHub App key:
-
-```yaml
-runners:
-  - name: runner-1
-    vm:
-      source:
-        type: oci
-        image: "ghcr.io/cirruslabs/ubuntu:latest"
-      hardware:
-        ramGb: 4
-      ssh:
-        user: admin
-        password: admin
-        port: 22
-        connectMaxRetries: 120  # default 120; SSH attempts before the VM is restarted
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "Hello World" && sleep 10
-    healthCheck:
-      command: "true"
-```
-
-Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
-
-### Stopping after a number of runs
-
-Set `stopAfter: N` on a `runners` entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished.
-
 ### SSH host keys and logins
 
 Every clone of a Cirrus Labs image starts with the same SSH host keys and accepts the same password, so checking a VM's host key alone would prove nothing. `vm.ssh.verify` has each new VM make a fresh host key, which sand pins, and gives each VM a login key of its own. Both go through the Tart guest agent rather than the network:
@@ -448,6 +375,8 @@ vm:
   ssh:
     user: admin
     password: admin   # used only with off, and when auto falls back
+    port: 22          # the default
+    connectMaxRetries: 120  # the default; SSH attempts before the VM is restarted
     verify: auto      # auto (the default), required or off
     agentTimeout: 2m  # the default; how long sand waits for the agent and for each setup step
 ```
@@ -464,9 +393,10 @@ With `auto`, sand turns password login off inside each VM once the login key wor
 `vm.run` sets how sand boots each VM with `tart run`:
 
 ```yaml
-runners:
-  - name: runner-1
+runnerTypes:
+  - name: macos-26
     vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
       run:
         noGraphics: true    # default true; pass --no-graphics
         noClipboard: false  # default false; pass --no-clipboard when true
@@ -476,6 +406,9 @@ runners:
         softnetAllow: null  # optional list; passed as --net-softnet-allow (needs softnet: true)
         softnetBlock: null  # optional list; passed as --net-softnet-block (needs softnet: true)
         softnetBlockHost: null  # defaults to softnet; keeps jobs away from services on the Mac, false turns it off
+
+github:
+  - { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem, organizations: [my-org] }
 ```
 
 Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
@@ -497,13 +430,17 @@ softnetAllow: ["out proto tcp @host port 8080"]
 To share a folder on the Mac with a runner's VMs, list it under `vm.mounts`:
 
 ```yaml
-runners:
-  - name: runner-1
+runnerTypes:
+  - name: macos-26
     vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
       mounts:
         - host: ~/ci-data   # host directory
           name: data        # optional; defaults to the directory name
           mode: ro          # ro or rw; defaults to rw
+
+github:
+  - { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem, organizations: [my-org] }
 ```
 
 In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use. With `vm.cache.share` on, that is an error, and so is a writable mount inside the cache.
@@ -513,9 +450,10 @@ In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A 
 Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. Tools are different: every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a folder of tools read-only and copy it in before the runner starts:
 
 ```yaml
-runners:
-  - name: runner-1
+runnerTypes:
+  - name: macos-26
     vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
       mounts:
         - host: ~/.cache/sand/toolcache
           name: toolcache
@@ -524,9 +462,12 @@ runners:
       mkdir -p "$HOME/hostedtoolcache"
       cp -R "/Volumes/My Shared Files/toolcache/." "$HOME/hostedtoolcache/"
       echo "export RUNNER_TOOL_CACHE=$HOME/hostedtoolcache" >> ~/.bash_profile
+
+github:
+  - { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem, organizations: [my-org] }
 ```
 
-`preRun` and `postRun` are shell commands that sand runs over SSH in each VM before and after the provisioner. A `rw` mount would save the copy, but then one job could change the tools that later jobs use.
+`preRun` and `postRun`, in `defaults` or on a runner type, are shell commands that sand runs over SSH in each VM before the Actions runner is set up and after its job. A `rw` mount would save the copy, but then one job could change the tools that later jobs use.
 
 #### Tool cache disk
 
@@ -557,7 +498,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
 | `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
-| `fixtures/sample_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
+| `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
 | `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |

@@ -32,8 +32,3 @@ github:
     overrides:
       - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
       - { runnerType: macos-15, organizations: [ios], warm: 1 }
-
-runners:
-  - name: lint
-    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
-    provisioner: { type: script, config: { run: ./lint.sh } }

@@ -129,7 +129,7 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
 The commands below replace `@SAND@`, `@CONFIG@` and `@HOME@` with the full paths of sand, your config and your home folder. `@WATCH_CONFIG@` becomes `--watch-config`, so that sand reloads a changed config by itself, and its line is removed when the installed sand does not have that option. The commands use sed, so they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`.
 
-launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, for example once every `stopAfter` entry has finished, or after a stop that found no job running, launchd leaves it stopped. So a SIGTERM that something other than Stop sends to an idle sand also leaves it stopped until your next sign-in or Start. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
+launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, as it does after a SIGTERM that finds no job running, launchd leaves it stopped until your next sign-in or Start, even when something other than Stop sent the signal. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
 
 Check the config, then write the plist and load the agent, which starts sand. If you run this block again while the agent is loaded, stop it first, as under Stop.
 
@@ -207,7 +207,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist
 
 The request goes first, because a sand that starts while it is there drains to a stop at once and serves nothing.
 
-When the agent is still loaded but sand has exited, for example after its `stopAfter` entries finished, `bootstrap` fails. Delete the request here too, and start sand with `kickstart` instead, which leaves a running sand alone:
+When the agent is still loaded but sand has exited, for example after a SIGTERM that found no job running, `bootstrap` fails. Delete the request here too, and start sand with `kickstart` instead, which leaves a running sand alone:
 
 ```sh
 rm -f ~/.local/state/sand/drain-to-stop

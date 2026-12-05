@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import Yams
 @testable import sand
 
 @Suite(.removesTemporaryFolders)
@@ -15,10 +16,18 @@ struct ReadmeExampleConfigTests {
         try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
     }
 
+    private static func page(_ path: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    }
+
     // Each key path in the example points at a real key file, so validation sees what a reader's Mac would.
     private static func loadWithKeys(_ path: URL) throws -> Config {
+        try loadWithKeys(yaml: try String(contentsOf: path, encoding: .utf8))
+    }
+
+    private static func loadWithKeys(yaml text: String) throws -> Config {
         let directory = try TemporaryFolders.make("readme-example")
-        var yaml = try String(contentsOf: path, encoding: .utf8)
+        var yaml = text
         for name in ["github-app.pem", "work-app.pem"] {
             let key = directory.appendingPathComponent(name)
             try Data("key".utf8).write(to: key)
@@ -108,14 +117,95 @@ struct ReadmeExampleConfigTests {
         #expect(Self.blocks(quickStart).suffix(2).map { $0.filter { !$0.isEmpty } } == [["sand validate"], ["sand run"]])
     }
 
-    // The provisioner block exists only in runners entries, so the section has to say that they are the older form and
-    // that a new config keeps the VM and the registration apart.
-    @Test func theRunnersEntriesSectionSaysItIsTheFormFromBeforeRunnerTypes() throws {
-        let section = try #require(try Self.readme().components(separatedBy: "\n### Runners entries\n\n").dropFirst().first?.components(separatedBy: "\n```").first)
+    // The README describes only runner types and github entries; the older form lives on a page of its own that only
+    // how-sand-works links, where it says how a config is read.
+    @Test func theREADMEShowsNoRunnersEntries() throws {
+        let readme = try Self.readme()
 
-        #expect(section.hasPrefix("`runners` entries are the form from before runner types, and a config that uses them keeps working unchanged."))
-        #expect(section.contains("A new config uses `runnerTypes` and `github` instead"))
-        #expect(section.contains("it is the only place where the `script` provisioner and `stopAfter` can be set"))
+        for block in Self.yamlBlocks(readme) {
+            #expect(!block.components(separatedBy: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("runners:") }, "\(block)")
+        }
+        #expect(!readme.contains("provisioner") && !readme.contains("stopAfter") && !readme.contains("`runners`"))
+        #expect(!readme.contains("runners-entries.md"))
+        let finding = try #require(try Self.page("docs/how-sand-works.md").components(separatedBy: "\n## Finding the config\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        #expect(try Self.page("docs/how-sand-works.md").components(separatedBy: "](runners-entries.md)").count == 2)
+        #expect(finding.contains("](runners-entries.md)"))
+    }
+
+    // The provisioner block exists only in runners entries, so the page has to say that they are the older form and
+    // that a new config keeps the VM and the registration apart.
+    @Test func theRunnersEntriesPageSaysItIsTheFormFromBeforeRunnerTypes() throws {
+        let intro = try #require(try Self.page("docs/runners-entries.md").components(separatedBy: "\n## ").first)
+
+        #expect(intro.hasPrefix("# Runners entries, the form from before runner types\n\nThis page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`"))
+        #expect(intro.contains("which keep the VM and the GitHub registration apart"))
+        #expect(intro.contains("it is the only place where the `script` provisioner and `stopAfter` can be set"))
+    }
+
+    private static func yamlBlocks(_ text: String) -> [String] {
+        text.components(separatedBy: "```yaml\n").dropFirst().map { $0.components(separatedBy: "```\n")[0] }
+    }
+
+    private static var exampleType: [String: Any] {
+        ["name": "example", "vm": ["source": ["type": "local", "name": "golden"]]]
+    }
+
+    private static var exampleServer: [String: Any] {
+        ["clientId": "Iv23liExampleClient0", "privateKeyPath": "~/.config/sand/github-app.pem", "organizations": ["my-org"]]
+    }
+
+    private static func merged(_ base: [String: Any], _ extra: [String: Any]) -> [String: Any] {
+        base.merging(extra) { old, new in
+            guard let old = old as? [String: Any], let new = new as? [String: Any] else {
+                return new
+            }
+            return merged(old, new)
+        }
+    }
+
+    // A block that shows a few keys is put where those keys go in the smallest config around them, and a config that
+    // leaves out runner types or servers gets the example's, so every block is checked as sand would load it.
+    private static func completed(_ block: String) throws -> String {
+        let keys = try #require(try Yams.load(yaml: block) as? [String: Any], "\(block)")
+        if keys.keys.allSatisfy({ ConfigKeys.topLevel.contains($0) || $0.hasPrefix("x-") }) {
+            var text = block
+            if keys["runnerTypes"] == nil && keys["runners"] == nil {
+                text += try Yams.dump(object: ["runnerTypes": [exampleType]])
+            }
+            if keys["github"] == nil && keys["runners"] == nil {
+                text += try Yams.dump(object: ["github": [exampleServer]])
+            }
+            return text
+        }
+        var type = exampleType
+        var server = exampleServer
+        for (key, value) in keys {
+            switch key {
+            case "vm":
+                type = merged(type, ["vm": value])
+            case "healthCheck", "preRun", "postRun":
+                type[key] = value
+            case "softnetAllow", "softnetBlock":
+                type = merged(type, ["vm": ["run": ["softnet": true, key: value]]])
+            case "privateKeyCommand":
+                server["privateKeyPath"] = nil
+                server[key] = value
+            default:
+                Issue.record("no place for the key \(key) of \(block)")
+            }
+        }
+        return try Yams.dump(object: ["runnerTypes": [type], "github": [server]])
+    }
+
+    @Test(arguments: ["README.md", "docs/runners-entries.md"])
+    func everyYAMLExampleLoadsAndValidates(_ path: String) throws {
+        let blocks = Self.yamlBlocks(try Self.page(path))
+
+        #expect(blocks.count >= 3)
+        for block in blocks {
+            let config = try Self.loadWithKeys(yaml: try Self.completed(block))
+            #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty, "\(path): \(block)\n\(ConfigValidator().validate(config).map(\.message))")
+        }
     }
 
     @Test func theRunnerTypesExampleIsValid() throws {

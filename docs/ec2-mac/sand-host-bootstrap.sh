@@ -14,13 +14,14 @@ Turns a Mac into a sand host. Run as root. Every phase can be re-run, and a re-r
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
-             from Secrets Manager; with --key-route command, the config alone), then validate and pull
-             missing images
+             from Secrets Manager; with --key-route command, the config alone), then validate; sand
+             pulls missing images itself when it starts
   start      load the launchd jobs, reload the pf job when its files changed, and apply changes to
              sand's files only with --reload or --restart; a sand started with --watch-config
              reloads a changed sand.yml by itself
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
-             for sand to poll GitHub without a failed poll
+             for sand to poll GitHub without a failed poll; it waits longer while sand pulls an image
+             and fails when a pull fails
   stop       drain sand (SIGUSR1): it takes no new jobs, lets its running jobs finish and stops its VMs;
              then take its job out of launchd and disable it, so a reboot does not start it; start
              serves again
@@ -58,8 +59,9 @@ options:
   --reload-timeout SEC  how long --reload waits for sand to restart (default 0, no limit)
   --stop-timeout SEC    how long stop waits for sand's running jobs (default 0, no limit)
   --min-free-gb N       fail the first install below this much free disk (default 50)
-  --verify-timeout SEC  how long verify waits for a VM (default 900); with no warm runner it waits
-                        at least long enough for 2.5 poll intervals
+  --verify-timeout SEC  how long verify waits for a VM (default 900), not counting the time sand spends
+                        pulling images; with no warm runner it waits at least long enough for 2.5 poll
+                        intervals
 EOF
 }
 
@@ -1018,8 +1020,6 @@ phase_configure() {
   [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
   as_user sand validate --config "$config"
-  note "pulling missing images (sand prepare)"
-  as_user "$libexec_dir/sand-launch.sh" prepare
   note "configure done"
 }
 
@@ -1259,11 +1259,69 @@ run_started_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
 }
 
+# The longest verify waits for one pull, in seconds of wall time. An image is tens of gigabytes, and a slow registry or
+# link can take hours.
+readonly pull_limit=10800
+
+# sand logs no line when a pull ends, and its prepare line comes whether or not the image needs a pull, so verify looks
+# for the `tart pull IMAGE` that sand runs.
+pulling_image() {
+  ps -A -o ppid= -o command= | awk -v pid="$1" '$1 == pid && $2 ~ /(^|\/)tart$/ && $3 == "pull" { print $4; found = 1; exit } END { exit !found }'
+}
+
+# A warm runner logs "prepare source IMAGE failed: ..." and the on-demand scheduler "prepare image IMAGE failed: ...",
+# and both try the pull again later. Prints the last such line since $1 for each image, as the image, a tab, and the
+# line without its time, level and label.
+pull_failed_since() {
+  as_user awk -v since="$1" '
+    $1 < since || $4 != "prepare" || $7 != "failed:" { next }
+    ($2 == "[error]" && $5 == "source") || ($2 == "[warning]" && $5 == "image") { image = $6; sub(/^[^ ]+ [^ ]+ [^ ]+ /, ""); failed[image] = $0 }
+    END { for (image in failed) { print image "\t" failed[image]; found = 1 } exit !found }' "$2" 2>/dev/null
+}
+
+# Succeeds while sand ($1) pulls an image, saying so once a minute, so that the caller does not count that time against
+# --verify-timeout. A failed pull stops verify unless sand pulls that image again now or has it by now. Keeps its state
+# in the caller's pull_image, pull_started and pull_noted.
+pull_in_progress() {
+  local pid=$1 since=$2 log_file=$3 image= failed line failed_image have elapsed
+  image=$(pulling_image "$pid") || image=
+  if failed=$(pull_failed_since "$since" "$log_file"); then
+    have=$(as_user tart list --source oci --quiet 2>/dev/null) || have=
+    for line in "${(@f)failed}"; do
+      failed_image=${${line%%$'\t'*}#oci://}
+      [[ $failed_image == "${image#oci://}" || $'\n'${have//oci:\/\//}$'\n' == *$'\n'"$failed_image"$'\n'* ]] && continue
+      die "sand could not pull an image, so it cannot boot a VM from it, and tries again by itself; fix the cause and run --phase verify again. It logged: ${line#*$'\t'}"
+    done
+  fi
+  [[ -n $image ]] || return 1
+  if [[ $image != "$pull_image" ]]; then
+    pull_image=$image
+    pull_started=$(date +%s)
+    pull_noted=0
+    note "sand is pulling $image; verify waits for it without counting the time against --verify-timeout"
+  fi
+  elapsed=$(( $(date +%s) - pull_started ))
+  (( elapsed < pull_limit )) || die "sand is still pulling $image after ${pull_limit}s; check the host's network and free disk, then run --phase verify again"
+  if (( elapsed / 60 > pull_noted )); then
+    pull_noted=$(( elapsed / 60 ))
+    note "sand is still pulling $image after ${pull_noted}m"
+  fi
+}
+
 # Counts from sand's last start, since a reload keeps the process and its start time.
 wait_for_ssh() {
-  local log_file=$1 started since waited=0
-  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
-  until started=$(job_started_at "$runner_label") && since=$(served_since "$started" "$log_file") && ssh_ready_since "$since" "$log_file"; do
+  local log_file=$1 started since pid pull_image= pull_started=0 pull_noted=0 waited=0
+  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file, and longer while sand pulls an image"
+  while true; do
+    if started=$(job_started_at "$runner_label") && since=$(served_since "$started" "$log_file"); then
+      if ssh_ready_since "$since" "$log_file"; then
+        return 0
+      fi
+      if pid=$(job_pid "$runner_label") && pull_in_progress "$pid" "$since" "$log_file"; then
+        sleep 10
+        continue
+      fi
+    fi
     (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
     sleep 10
     (( waited += 10 ))
@@ -1274,7 +1332,7 @@ wait_for_ssh() {
 # intervals (and a margin) holding the on-demand lock, without logging a failed poll.
 wait_for_polls() {
   local log_file=$1 poll=$2 lock=$run_home/.local/state/sand/on-demand.lock
-  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem ran
+  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem ran pull_image= pull_started=0 pull_noted=0
   limit=$(( verify_timeout > quiet + 60 ? verify_timeout : quiet + 60 ))
   note "no runner is warm, so waiting up to ${limit}s for sand to poll GitHub for ${quiet}s without a failed poll in $log_file"
   while true; do
@@ -1283,6 +1341,16 @@ wait_for_polls() {
       since=$(utc_time "$started")
       if failed=$(failed_poll_since "$since" "$log_file"); then
         die "sand cannot read GitHub's queue; it logged: $failed"
+      fi
+      if pull_in_progress "$pid" "$since" "$log_file"; then
+        sleep 10
+        continue
+      fi
+      if [[ -n $pull_image ]]; then
+        # sand runs `tart list` between two pulls, so one tick without a pull is not yet the end of them.
+        pull_image=
+        sleep 10
+        continue
       fi
       if ! ran=$(run_started_since "$since" "$log_file"); then
         problem="no '=== sand run start ===' line in $log_file since $runner_label started"
