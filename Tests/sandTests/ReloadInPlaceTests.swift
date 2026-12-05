@@ -403,7 +403,23 @@ struct ReloadInPlaceTests {
         #expect(await f.drain.events.isEmpty)
         #expect(holders.map { publicKey($0.current) } == expected.map { SecKeyCopyExternalRepresentation($0.publicKey, nil) as Data? })
         #expect(holders.map(\.currentGeneration) == generations.map { $0 + (rotated ? 1 : 0) })
-        #expect(f.lines.count("loaded a new key from provisioner.config.privateKeyPath; sand signs App tokens with it from now on") == (rotated ? 2 : 0))
+        for name in names {
+            #expect(f.lines.count("loaded a new key from provisioner.config.privateKeyPath of runner \(name); sand signs App tokens with it from now on") == (rotated ? 1 : 0))
+        }
+    }
+
+    // Entries that name the same key file share one key, so one line names them all.
+    @Test func aKeySharedByEntriesIsNamedOnceWithEveryEntry() async throws {
+        let path = try TemporaryFolders.make("reload-shared-key").appendingPathComponent("app.pem")
+        let uses = [GitHubAppKeys.Use(source: .file(path.path), owners: [.runner("slot"), .runner("burst"), .server("github ghe")])]
+        try Data(try generateRSAKey().pem.utf8).write(to: path)
+        chmod(path.path, 0o600)
+        let running = try await GitHubAppKeys.load(uses)
+        try Data(try generateRSAKey().pem.utf8).write(to: path)
+        let loaded = try await GitHubAppKeys.load(uses)
+
+        #expect(running.adopt(loaded) == ["provisioner.config.privateKeyPath of runner slot (also used by burst, github ghe)"])
+        #expect(running.adopt(loaded).isEmpty)
     }
 
     // GitHubService and the demand client sign each request with the holder's key, and on a 401 they ask the holder
