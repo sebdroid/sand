@@ -97,6 +97,7 @@ struct Doctor: AsyncParsableCommand {
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues
             keys = checked.keys
+            issues += await Self.checkScriptSecrets(config, validationIssues: issues, report: report)
         }
         guard let jobs else {
             return issues
@@ -164,6 +165,33 @@ struct Doctor: AsyncParsableCommand {
             }
         }
         return (issues, keys)
+    }
+
+    // Reads each secret the way sand run does and says only how long it is. An entry that already has a validation
+    // error is skipped.
+    static func checkScriptSecrets(
+        _ config: Config,
+        validationIssues: [ConfigValidationIssue],
+        runner: PrivateKeyCommand = PrivateKeyCommand(),
+        report: (String) -> Void
+    ) async -> [ConfigValidationIssue] {
+        let failed = validationIssues.filter { $0.severity == .error }.map(\.message)
+        var issues: [ConfigValidationIssue] = []
+        for entry in config.script where !failed.contains(where: { $0.hasPrefix("\(entry.label): ") }) {
+            for name in entry.secretNames {
+                guard let secret = entry.secrets[name] else {
+                    continue
+                }
+                do {
+                    let value = try await ScriptSecretLoader.load(secret, runner: runner)
+                    report("- secret \(name) of \(entry.label) from \(secret.setting) (\(secret.location)): \(value.utf8.count) bytes")
+                } catch {
+                    report("- secret \(name) of \(entry.label) from \(secret.setting) (\(secret.location))")
+                    issues.append(.init(severity: .error, message: ScriptSecretLoader.failureLine(entry: entry, name: name, secret: secret, error)))
+                }
+            }
+        }
+        return issues
     }
 
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {

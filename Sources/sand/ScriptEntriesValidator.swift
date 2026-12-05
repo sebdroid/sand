@@ -91,6 +91,8 @@ extension ConfigValidator {
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 error("\(key).path must not be empty.")
+            } else if let problem = Self.secretFileProblem(trimmed, name: name) {
+                error(problem)
             } else {
                 validatePrivateKeyPermissions(trimmed, key: "\(key).path", issues: &issues)
             }

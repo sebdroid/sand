@@ -78,6 +78,27 @@ struct ScriptSecretsTests {
         #expect(String(describing: error).contains("sand: secret A did not arrive on standard input"))
     }
 
+    @Test func doctorReadsEachSecretAndPrintsOnlyItsLength() async throws {
+        let file = try writeTempFile(contents: "seven-b\n")
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden } } }
+        script:
+          - { name: pool, runnerType: agent, run: x, secrets: { FILE: { path: \(file.path) }, BROKEN: { command: [/usr/bin/false] } } }
+          - { name: skipped, runnerType: agent, run: x, secrets: { T: { command: [/usr/bin/false] } } }
+        """).path)
+        var lines: [String] = []
+
+        let issues = await Doctor.checkScriptSecrets(config, validationIssues: [.init(severity: .error, message: "script skipped: run must not be empty.")]) { lines.append($0) }
+
+        #expect(lines == [
+            "- secret BROKEN of script pool from command (/usr/bin/false)",
+            "- secret FILE of script pool from path (\(file.path)): 7 bytes",
+        ])
+        #expect(issues == [.init(severity: .error, message: "script pool: secrets.BROKEN.command: /usr/bin/false exited with status 1 (it wrote nothing to standard error)")])
+        #expect(!lines.joined().contains("seven-b"))
+    }
+
     @Test func thePreludeReadsEachSecretAndEveryValueEndsWithALineEnd() {
         let input = ScriptInput(secrets: [.init(name: "A", value: "1"), .init(name: "B", value: "it's")]).commandInput(vm: "pool-1", names: ["A", "B"])
         #expect(input.prelude.hasPrefix("export SAND_VM_NAME='pool-1'\n"))
