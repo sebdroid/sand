@@ -173,15 +173,18 @@ enum StateFile {
     static let directoryMode: mode_t = 0o700
     static let fileMode: mode_t = 0o600
 
-    static func replace(_ file: String, with data: Data, in directory: URL, calls: StateFileCalls) throws {
+    // Without prepareDirectory the folder is left as it is, for a file sand writes into a folder it does not own.
+    static func replace(_ file: String, with data: Data, in directory: URL, calls: StateFileCalls, fileMode: mode_t = StateFile.fileMode, prepareDirectory: Bool = true) throws {
         let temporary = file + ".tmp"
         func failure(_ reason: String) -> OnDemandStateError {
             .writeFailed(path: file, reason: reason)
         }
-        do {
-            try prepare(directory)
-        } catch {
-            throw failure(fileErrorReason(error))
+        if prepareDirectory {
+            do {
+                try prepare(directory)
+            } catch {
+                throw failure(fileErrorReason(error))
+            }
         }
         let descriptor = Darwin.open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, fileMode)
         guard descriptor >= 0 else {
