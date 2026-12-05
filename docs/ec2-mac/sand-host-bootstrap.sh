@@ -34,8 +34,6 @@ options:
   --softnet             also install softnet (needs macOS 26 or later)
   --block-imds          install the pf rules that keep guests away from instance metadata,
                         and make the runner refuse to start unless they are in force
-  --guest-if IF         interface of tart's NAT bridge (default bridge100)
-  --guest-net CIDR      subnet of tart's NAT (default 192.168.64.0/24)
   --region REGION       AWS region, needed with any of the four options below
   --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key from Parameter Store
   --secrets-prefix PREFIX
@@ -68,8 +66,6 @@ softnet=0
 softnet_version=0.26.0
 softnet_sha256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82
 block_imds=0
-guest_if=bridge100
-guest_net=192.168.64.0/24
 region=
 ssm_prefix=
 secrets_prefix=
@@ -92,6 +88,11 @@ readonly pf_anchor=com.apple/050.sand-guest-imds
 readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
 readonly pf_marker=/private/var/db/sand/guest-imds-blocked
 readonly pf_marker_max_age=180
+# As pfctl -sr prints the rules in sand-guest-imds.pf.
+readonly pf_block_rules=(
+  'block drop in quick inet from any to 169.254.169.254'
+  'block drop in quick inet6 from any to fd00:ec2::254'
+)
 readonly unload_timeout=120
 # A reload keeps the arguments and environment sand-launch.sh gave sand, so only a restart applies these.
 readonly restart_only_parts=(plist sand-launch.sh)
@@ -133,7 +134,7 @@ while (( $# > 0 )); do
     --block-imds) block_imds=1; shift ;;
     --restart) restart=1; shift ;;
     --reload) reload=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -144,8 +145,6 @@ while (( $# > 0 )); do
         --sand-sha256) sand_sha256=$2 ;;
         --tart-version) tart_version=$2 ;;
         --tart-sha256) tart_sha256=$2 ;;
-        --guest-if) guest_if=$2 ;;
-        --guest-net) guest_net=$2 ;;
         --region) region=$2 ;;
         --ssm-prefix) ssm_prefix=$2 ;;
         --secrets-prefix) secrets_prefix=$2 ;;
@@ -614,10 +613,9 @@ install_pf_rules() {
   for f in sand-guest-imds.pf sand-pf-load.sh dev.sand.pf-guest-imds.plist; do
     [[ -f $files_dir/$f ]] || die "$f not found in $files_dir"
   done
-  require_match --guest-if "$guest_if" '^[a-z]+[0-9]+$'
-  require_match --guest-net "$guest_net" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'
-  render "$files_dir/sand-guest-imds.pf" "@GUEST_IF@=$guest_if" "@GUEST_NET@=$guest_net" >"$work/guest-imds.pf"
-  pfctl -n -a "$pf_anchor" -f "$work/guest-imds.pf" >"$work/pfctl.out" 2>&1 || { cat "$work/pfctl.out" >&2; die "the rendered pf rules do not parse"; }
+  # The private copy makes the file that pfctl checked the one that gets installed.
+  cp "$files_dir/sand-guest-imds.pf" "$work/guest-imds.pf"
+  pfctl -n -a "$pf_anchor" -f "$work/guest-imds.pf" >"$work/pfctl.out" 2>&1 || { cat "$work/pfctl.out" >&2; die "sand-guest-imds.pf does not parse"; }
   install -d -m 755 -o root -g wheel /usr/local/etc/sand "$libexec_dir"
   install_root_file 644 "$work/guest-imds.pf" "$pf_rules"
   install_root_file 755 "$files_dir/sand-pf-load.sh" "$libexec_dir/sand-pf-load.sh"
@@ -986,14 +984,16 @@ wait_for_polls() {
 }
 
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules routes problems
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   note "sand doctor"
   as_user sand doctor --config "$config"
   if imds_block_required || [[ -f $pf_plist ]]; then
     pf_enabled || die "pf is not enabled; see /var/log/sand-pf-guest-imds.log"
     anchor_rules=$(pfctl -a "$pf_anchor" -sr 2>/dev/null) || true
-    [[ $anchor_rules == *"block drop in quick"*169.254.169.254* ]] || die "the pf rules are not loaded in anchor $pf_anchor; see /var/log/sand-pf-guest-imds.log"
+    for rule in $pf_block_rules; do
+      [[ $'\n'$anchor_rules$'\n' == *$'\n'"$rule"$'\n'* ]] || die "the pf rule '$rule' is not loaded in anchor $pf_anchor; see /var/log/sand-pf-guest-imds.log"
+    done
     pf_marker_fresh || die "$pf_marker is missing or stale, so $runner_label will refuse to start sand; see /var/log/sand-pf-guest-imds.log"
     imds_block_required || die "$runner_plist does not set SAND_REQUIRE_GUEST_IMDS_BLOCK to 1; re-run the install phase with --block-imds"
   fi

@@ -13,8 +13,10 @@ Self-hosted macOS CI Runners powered by Tart - Apple's Virtualization framework.
 macOS DHCP leases last 24 hours by default, causing IP exhaustion if you run more than ~253 VMs per day. To reduce lease time to 10 minutes:
 
 ```
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
+
+This uses `-dict-add` and not `-dict`, as the EC2 Mac setup script does, because `-dict` replaces the whole `bootpd` dictionary and drops any other keys in it, while `-dict-add` only adds or changes this one ([defaults(1)](https://keith.github.io/xcode-man-pages/defaults.1.html)).
 
 ## Install
 

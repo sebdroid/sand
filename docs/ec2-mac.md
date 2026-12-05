@@ -205,11 +205,20 @@ If the host keeps its instance role, CI guests must not reach the role's credent
 
 | | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
 | --- | --- | --- |
-| Blocks | the metadata address only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs, and with `softnetBlockHost` the host too, apart from DNS on port 53 |
-| Scope | every guest on Tart's default network | each runner that sets it |
+| Blocks | the metadata service's two addresses only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs, and with `softnetBlockHost` the host too, apart from DNS on port 53 |
+| Scope | every VM whose traffic the Mac routes (Tart's default network and Softnet), whatever its bridge | each runner that sets it |
 | Needs | root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
 
-With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops guest traffic to the metadata address on Tart's NAT bridge and subnet. The bridge defaults to `bridge100` and the subnet to `192.168.64.0/24`. Check both while a VM runs, and override them with `--guest-if` and `--guest-net` if they differ. Softnet guests get their own vmnet bridge and a random private `/29`, so these rules may not match them, and Softnet's own filter blocks them instead.
+With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops every packet that comes in to either address of the metadata service, the IPv4 one and the IPv6 one ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)):
+
+```
+block drop in quick inet from any to 169.254.169.254
+block drop in quick inet6 from any to fd00:ec2::254
+```
+
+The rules name no interface and no address range on purpose. Tart's default network and Softnet each get a bridge of their own, and which one becomes `bridge100` depends on which starts first. On an EC2 Mac, Softnet took `bridge100` and the default network moved to `bridge101`, so an earlier rule tied to `bridge100` missed those guests, and its fallback rule for the default network's IPv4 range left them the IPv6 address. A guest's packet reaches pf as incoming on its bridge whatever the bridge is called, because the bridge does not filter its members' traffic by default ([if_bridge.c](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_bridge.c)). pf applies an `in` rule to incoming packets only ([pf.conf(5)](https://keith.github.io/xcode-man-pages/pf.conf.5.html), under "in or out"), so the Mac's own requests to the metadata service, which go out through its own network interface, never match these rules. A VM started by hand with `tart run --net-bridged` is not covered, because Tart then attaches it straight to the Mac's physical network interface ([VZBridgedNetworkDeviceAttachment](https://developer.apple.com/documentation/virtualization/vzbridgednetworkdeviceattachment)) instead of putting it behind the Mac's NAT ([Tart FAQ](https://tart.run/faq/)), so the Mac does not route its traffic. sand never starts a VM that way. Softnet guests also meet Softnet's own filter, which blocks the metadata service as [Keeping jobs away from the Mac](guest-host-isolation.md) describes.
+
+These two rules have not yet run on a real host, so check that they are loaded with `sudo pfctl -a com.apple/050.sand-guest-imds -sr`, and that the Mac itself still gets a metadata token, before you rely on them. Earlier versions of the script took `--guest-if` and `--guest-net` to fill in the bridge and the range. Both options are gone, and a command that still passes either one stops with `unknown option` before it changes anything.
 
 Because pf cannot report a change, a root job (`dev.sand.pf-guest-imds`) re-checks the rules every 10 seconds, reloads them if needed, and writes a marker only while they are in force. With `--block-imds` the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the root job also sends sand SIGTERM so that sand stops its VMs and the CI jobs in them, and the wrapper keeps sand stopped until the rules are back.
 

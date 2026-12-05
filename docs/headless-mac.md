@@ -66,8 +66,10 @@ To upgrade or roll back, install the other tag and point the symlink at it.
 Shorten the DHCP lease to 10 minutes so the host does not run out of addresses for its VMs:
 
 ```
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
+
+This uses `-dict-add` and not `-dict`, as the EC2 Mac setup script does, because `-dict` replaces the whole `bootpd` dictionary and drops any other keys in it, while `-dict-add` only adds or changes this one ([defaults(1)](https://keith.github.io/xcode-man-pages/defaults.1.html)).
 
 ## 4. Config and GitHub App key
 
