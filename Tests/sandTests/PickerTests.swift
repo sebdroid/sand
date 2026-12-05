@@ -21,7 +21,9 @@ private func route(
     maxRunners: Int? = nil,
     typeMaxRunners: Int? = nil,
     serverMaxRunners: Int? = nil,
-    idleTimeout: Duration = .seconds(300)
+    idleTimeout: Duration = .seconds(300),
+    memoryMb: Int? = nil,
+    memoryUnreadable: String? = nil
 ) -> PickerRoute {
     PickerRoute(
         index: index,
@@ -40,7 +42,9 @@ private func route(
         maxRunners: maxRunners,
         typeMaxRunners: typeMaxRunners,
         serverMaxRunners: serverMaxRunners,
-        idleTimeout: idleTimeout
+        idleTimeout: idleTimeout,
+        memoryMb: memoryMb,
+        memoryUnreadable: memoryUnreadable
     )
 }
 
@@ -87,9 +91,10 @@ private func runner(
     warm: Bool = false,
     name: String? = nil,
     scope: RunnerScope = ios,
-    started: Int = 0
+    started: Int = 0,
+    memoryMb: Int = 0
 ) -> PickerRunner {
-    PickerRunner(
+    var runner = PickerRunner(
         id: id,
         routeIndex: route,
         runnerName: name,
@@ -99,6 +104,8 @@ private func runner(
         bootedFor: nil,
         startedAt: origin + .seconds(started)
     )
+    runner.memoryMb = memoryMb
+    return runner
 }
 
 private func taker(
@@ -138,24 +145,70 @@ private func pick(
     blockedScopes: [ScopeKey: String] = [:],
     notBefore: [Int: (until: ContinuousClock.Instant, reason: String)] = [:],
     busy: Set<String> = [],
-    canRecord: Bool = true
+    canRecord: Bool = true,
+    memory: PickerMemory? = nil,
+    sourceLocation: SourceLocation = #_sourceLocation
 ) -> PickerDecision {
-    Picker.pick(PickerInput(
-        now: now,
-        date: date,
-        routes: routes,
-        jobs: jobs,
-        runners: runners,
-        macOSHolders: holders,
-        freeMacOSSlots: free,
-        bootDelays: bootDelays,
-        typeBackoffs: typeBackoffs,
-        registrationBackoffs: registrationBackoffs,
-        blockedScopes: blockedScopes,
-        notBefore: notBefore,
-        busyRunnerNames: busy,
-        canRecord: canRecord
-    ))
+    func decide(_ routes: [PickerRoute], _ memory: PickerMemory?) -> PickerDecision {
+        Picker.pick(PickerInput(
+            now: now,
+            date: date,
+            routes: routes,
+            jobs: jobs,
+            runners: runners,
+            macOSHolders: holders,
+            freeMacOSSlots: free,
+            bootDelays: bootDelays,
+            typeBackoffs: typeBackoffs,
+            registrationBackoffs: registrationBackoffs,
+            blockedScopes: blockedScopes,
+            notBefore: notBefore,
+            busyRunnerNames: busy,
+            canRecord: canRecord,
+            memory: memory
+        ))
+    }
+    let decision = decide(routes, memory)
+    // memoryCheck: false is what every table without memory runs, and a check whose VMs all fit decides the same.
+    if memory == nil {
+        let sized = routes.map { route in
+            var route = route
+            route.memoryMb = route.memoryMb ?? 4096
+            return route
+        }
+        let fits = decide(sized, PickerMemory(budgetMb: 1 << 30, freeMb: 1 << 30))
+        #expect(withoutMemoryLeft(fits) == decision, "the same table with memory that fits", sourceLocation: sourceLocation)
+    }
+    return decision
+}
+
+private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
+    let boots = decision.boots.map { boot in
+        PickerDecision.Boot(
+            routeIndex: boot.routeIndex,
+            job: boot.job,
+            scope: boot.scope,
+            usesMacOSSlot: boot.usesMacOSSlot,
+            reason: boot.reason.replacing(#/; \d+ GB of \d+ GB for guests left$/#, with: "")
+        )
+    }
+    return PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)
+}
+
+private func memory(
+    budget: Int = 24576,
+    free: Int,
+    warm: Int = 0,
+    foreign: Int = 0,
+    holders: [MemoryView.Holding] = [],
+    unknown: [String] = [],
+    holdsForOldest: Bool = Picker.holdsMemoryForOldest,
+    waitsForWarmSize: Bool = Picker.waitsForUnknownWarmSize
+) -> PickerMemory {
+    var memory = PickerMemory(budgetMb: budget, freeMb: free, warmMb: warm, foreignMb: foreign, holders: holders, warmSizeUnknown: unknown)
+    memory.holdsForOldest = holdsForOldest
+    memory.waitsForWarmSize = waitsForWarmSize
+    return memory
 }
 
 private func reason(_ decision: PickerDecision, job id: Int) -> String? {
@@ -1050,5 +1103,211 @@ struct PickerTests {
         #expect(close(BootPacing.backoff(afterFailures: 1, jitter: 0.05), .milliseconds(10_500)))
         #expect(close(BootPacing.backoff(afterFailures: 6, jitter: 0.5), .seconds(330)))
         #expect(BootPacing.backoff(afterFailures: 2, jitter: -1) == .seconds(20))
+    }
+}
+
+private let warm1 = MemoryView.Holding(name: "macos-warm1", mb: 8192, kind: .warm)
+
+private func linux(_ index: Int, type: Int = 1, maxRunners: Int = 5, memoryMb: Int = 4096) -> PickerRoute {
+    route(index, title: "ubuntu on work (route \(index))", type: type, macOS: false, maxRunners: maxRunners, memoryMb: memoryMb)
+}
+
+private func macOS(_ index: Int, type: Int = 0, warm: Int = 0, memoryMb: Int = 8192) -> PickerRoute {
+    route(index, title: "macos-26 on work (route \(index))", type: type, warm: warm, memoryMb: memoryMb)
+}
+
+private func linuxJob(_ id: Int, route: Int, age: Int) -> PickerJob {
+    job(id, route: route, age: age, labels: ["self-hosted", "linux"])
+}
+
+struct PickerMemoryTests {
+    @Test func theOwnersExampleHoldsASecondMacOSGuestWhileOneAndFourLinuxGuestsFillTheMac() {
+        let ubuntu = (1...4).map { MemoryView.Holding(name: "ubuntu-od\($0)", mb: 4096, kind: .onDemand) }
+        let decision = pick(
+            routes: [macOS(0, warm: 1), linux(1)],
+            jobs: [job(9, route: 0, age: 60)],
+            runners: (1...4).map { runner("ubuntu-od\($0)", route: 1, .busy, memoryMb: 4096) },
+            holders: [.warm("macos-warm1")],
+            free: 1,
+            memory: memory(free: 0, warm: 8192, holders: [warm1] + ubuntu)
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(reason(decision, job: 9) == "needs 8 GB for macos-26 on work (route 0), but 0 GB of the 24 GB for guests is free (macos-warm1 8 GB, ubuntu-od1 4 GB, ubuntu-od2 4 GB, ubuntu-od3 4 GB, ubuntu-od4 4 GB)")
+    }
+
+    @Test func twoLinuxJobsWithSixGBFreeBootOneAndTheOtherWaitsForMemory() {
+        let decision = pick(routes: [linux(0)], jobs: [linuxJob(1, route: 0, age: 60), linuxJob(2, route: 0, age: 30)], memory: memory(free: 6144))
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(decision.boots.map(\.memoryMb) == [4096])
+        #expect(decision.boots.first?.reason == "boot ubuntu on work (route 0) for job 1 (ios/app, queued 1m): oldest unmet job; Linux, 1 of 5; 2 GB of 24 GB for guests left")
+        #expect(reason(decision, job: 2) == "needs 4 GB for ubuntu on work (route 0), but 2 GB of the 24 GB for guests is free")
+    }
+
+    @Test func aMacOSBootInTheFirstLoopLeavesLessForTheLinuxLoop() {
+        let decision = pick(
+            routes: [macOS(0), linux(1)],
+            jobs: [linuxJob(1, route: 1, age: 90), linuxJob(2, route: 1, age: 60), job(3, route: 0, age: 30)],
+            memory: memory(free: 12288)
+        )
+
+        #expect(decision.boots.map(\.job.id) == [3, 1])
+        #expect(decision.boots.first?.reason == "boot macos-26 on work (route 0) for job 3 (ios/app, queued 30s): oldest unmet job; 2 of 2 macOS slots free; 4 GB of 24 GB for guests left")
+        #expect(reason(decision, job: 2) == "needs 4 GB for ubuntu on work (route 1), but 0 GB of the 24 GB for guests is free")
+    }
+
+    @Test func theOldestJobHeldBackOnlyByMemoryKeepsAYoungerJobThatWouldFitFromBooting() {
+        let routes = [macOS(0), linux(1)]
+        let jobs = [job(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        let held = pick(routes: routes, jobs: jobs, memory: memory(free: 6144))
+
+        #expect(held.boots.isEmpty)
+        #expect(reason(held, job: 1) == "needs 8 GB for macos-26 on work (route 0), but 6 GB of the 24 GB for guests is free")
+        #expect(reason(held, job: 2) == "waits behind job 1, the oldest job waiting for memory (8 GB for macos-26 on work (route 0))")
+
+        let unheld = pick(routes: routes, jobs: jobs, memory: memory(free: 6144, holdsForOldest: false))
+
+        #expect(unheld.boots.map(\.job.id) == [2])
+        #expect(Picker.holdsMemoryForOldest)
+    }
+
+    @Test func noJobIsHeldForWhenTheOldestWaitsOnMoreThanMemoryOrCanNeverFit() {
+        let younger = linuxJob(2, route: 1, age: 30)
+        func decide(_ oldest: PickerRoute, free slots: Int = 2, backoff: Bool = false, budget: Int = 24576, warm: Int = 0, foreign: Int = 0) -> PickerDecision {
+            let backoffs: [TypeKey: Backoff] = backoff ? [.runnerType(0): Backoff(failures: 1, until: now + .seconds(60), lastError: "boom")] : [:]
+            return pick(
+                routes: [oldest, linux(1)],
+                jobs: [job(1, route: 0, age: 240), younger],
+                free: slots,
+                typeBackoffs: backoffs,
+                memory: memory(budget: budget, free: 6144, warm: warm, foreign: foreign)
+            )
+        }
+
+        #expect(decide(macOS(0)).boots.isEmpty)
+        #expect(decide(macOS(0), free: 0).boots.map(\.job.id) == [2])
+        #expect(decide(route(0, title: "macos-26 on work (route 0)", maxRunners: 0, memoryMb: 8192)).boots.map(\.job.id) == [2])
+        #expect(decide(macOS(0), backoff: true).boots.map(\.job.id) == [2])
+        #expect(decide(route(0, title: "macos-26 on work (route 0)", imageReady: false)).boots.map(\.job.id) == [2])
+        #expect(decide(macOS(0, memoryMb: 32768)).boots.map(\.job.id) == [2])
+        #expect(decide(macOS(0), foreign: 18432).boots.map(\.job.id) == [2])
+    }
+
+    @Test func aSizeAboveTheBudgetOrAboveWhatWarmVMsLeaveBootsNothingAndHoldsNothing() {
+        let tooBig = pick(routes: [macOS(0, memoryMb: 32768)], jobs: [job(1, route: 0, age: 60)], memory: memory(free: 24576))
+
+        #expect(tooBig.boots.isEmpty)
+        #expect(reason(tooBig, job: 1) == "macos-26 on work (route 0) needs 32 GB, more than the 24 GB for guests on this Mac; it boots nothing until the config changes")
+
+        let besideWarm = pick(
+            routes: [macOS(0, memoryMb: 12288)],
+            jobs: [job(1, route: 0, age: 60)],
+            runners: [runner("ubuntu-od1", route: 1, idle(for: 600), memoryMb: 4096)],
+            memory: memory(free: 4096, warm: 16384)
+        )
+
+        #expect(besideWarm.boots.isEmpty)
+        #expect(besideWarm.stops.isEmpty)
+        #expect(reason(besideWarm, job: 1) == "macos-26 on work (route 0) needs 12 GB, but warm VMs hold 16 of the 24 GB for guests; it boots nothing beside them until the config changes")
+
+        let overBudget = pick(routes: [linux(0)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(budget: 12288, free: 0, warm: 16384))
+        #expect(reason(overBudget, job: 1) == "ubuntu on work (route 0) needs 4 GB, but warm VMs are given 16 GB, more than the 12 GB for guests; it boots nothing beside them until the config changes")
+    }
+
+    @Test func anUnknownWarmSizeHoldsEveryOnDemandRouteAndAnUnreadableSizeNamesItsFile() {
+        let routes = [macOS(0), linux(1)]
+        let jobs = [job(1, route: 0, age: 60), linuxJob(2, route: 1, age: 30)]
+        let unknown = pick(routes: routes, jobs: jobs, memory: memory(free: 24576, unknown: ["macos-warm1"]))
+
+        #expect(unknown.boots.isEmpty)
+        let one = "waits until the memory size of warm VM macos-warm1 is known, once its image is pulled; set vm.hardware.ramGb on it to count it from the start"
+        #expect(reason(unknown, job: 1) == one)
+        #expect(reason(unknown, job: 2) == one)
+        #expect(reason(pick(routes: routes, jobs: jobs, memory: memory(free: 24576, unknown: ["a", "b"])), job: 1) == "waits until the memory sizes of warm VMs a, b are known, once their images are pulled; set vm.hardware.ramGb on them to count them from the start")
+
+        let countedAsZero = pick(routes: routes, jobs: jobs, memory: memory(free: 24576, unknown: ["macos-warm1"], waitsForWarmSize: false))
+        #expect(countedAsZero.boots.map(\.job.id) == [1, 2])
+        #expect(Picker.waitsForUnknownWarmSize)
+
+        let path = "/Users/runner/.tart/vms/golden/config.json"
+        let unreadable = pick(routes: [route(0, title: "ubuntu on work (route 0)", macOS: false, maxRunners: 2, memoryUnreadable: path)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(free: 24576))
+
+        #expect(unreadable.boots.isEmpty)
+        #expect(reason(unreadable, job: 1) == "cannot read the memory size of ghcr.io/acme/type0:latest from Tart's config.json (\(path)); set vm.hardware.ramGb on type type0, or memoryCheck: false")
+    }
+
+    @Test func idleRunnersOfAnotherRouteStopOneAPassUntilTheirMemoryCoversTheOldestWaiter() {
+        let routes = [macOS(0), linux(1)]
+        let jobs = [job(7, route: 0, age: 300)]
+        func decide(_ runners: [PickerRunner], free: Int = 0) -> PickerDecision {
+            pick(routes: routes, jobs: jobs, runners: runners, memory: memory(free: free, warm: 8192))
+        }
+        let first = decide([runner("ubuntu-od1", route: 1, idle(for: 90), memoryMb: 4096), runner("ubuntu-od2", route: 1, idle(for: 120), memoryMb: 4096)])
+
+        #expect(first.stops == [PickerDecision.Stop(
+            runnerID: "ubuntu-od2",
+            kind: .idleWhileRouteWaits,
+            reason: "stop ubuntu-od2: idle 2m while macos-26 on work (route 0) waits (oldest job 7, 5m)"
+        )])
+
+        let second = decide([runner("ubuntu-od1", route: 1, idle(for: 95), memoryMb: 4096), runner("ubuntu-od2", route: 1, .removing, memoryMb: 4096)])
+
+        #expect(second.stops.map(\.runnerID) == ["ubuntu-od1"])
+
+        #expect(decide([runner("ubuntu-od1", route: 1, idle(for: 90), memoryMb: 4096)]).stops.isEmpty)
+        #expect(decide([
+            runner("ubuntu-od1", route: 1, idle(for: 90), memoryMb: 4096),
+            runner("ubuntu-od2", route: 1, .removing, memoryMb: 4096),
+            runner("ubuntu-od3", route: 1, .destroying, memoryMb: 4096),
+        ]).stops.isEmpty)
+        #expect(decide([runner("ubuntu-od1", route: 1, idle(for: 50), memoryMb: 4096), runner("ubuntu-od2", route: 1, idle(for: 50), memoryMb: 4096)]).stops.isEmpty)
+        #expect(decide([runner("ubuntu-od1", route: 1, idle(for: 90), memoryMb: 4096), runner("ubuntu-od2", route: 1, idle(for: 30), memoryMb: 4096)]).stops.isEmpty)
+        #expect(decide([runner("ubuntu-od1", route: 1, idle(for: 90), memoryMb: 4096), runner("ubuntu-od2", route: 1, .removing, memoryMb: 4096)], free: 4096).stops.isEmpty)
+        #expect(decide([runner("ubuntu-od1", route: 1, idle(for: 200), memoryMb: 0), runner("ubuntu-od2", route: 1, idle(for: 90), memoryMb: 8192)]).stops.map(\.runnerID) == ["ubuntu-od2"])
+    }
+
+    @Test func aBootingRunnerKeptForItsHeadStartGoesForAMemoryWaiter() {
+        let routes = [linux(0, type: 0), linux(1, type: 1), macOS(2, type: 2)]
+        let jobs = [linuxJob(1, route: 0, age: 60), job(3, route: 2, age: 30)]
+        var served = jobs[0]
+        served = PickerJob(job: served.job, apiURL: apiURL, match: served.match, servingRoutes: [0, 1])
+        func decide(free: Int) -> PickerDecision {
+            pick(
+                routes: routes,
+                jobs: [served, jobs[1]],
+                runners: [
+                    runner("ubuntu-od1", route: 0, .cloning, started: 3_590, memoryMb: 4096),
+                    runner("ubuntu2-od1", route: 1, .booting, started: 3_550, memoryMb: 4096),
+                ],
+                memory: memory(free: free)
+            )
+        }
+
+        #expect(decide(free: 4096).stops == [PickerDecision.Stop(
+            runnerID: "ubuntu2-od1",
+            kind: .notNeeded,
+            reason: "stop ubuntu2-od1: no queued job left for it on ubuntu on work (route 1) (1 queued, 1 booting or idle runners); job 1 goes to ubuntu-od1 (cloning, started 10s ago), not to this one (booting, started 50s ago), while macos-26 on work (route 2) waits (oldest job 3, 30s)"
+        )])
+        #expect(decide(free: 2048).stops.isEmpty)
+    }
+
+    @Test func theSameStateOverTwoPassesGivesTheSameReason() {
+        let decide = {
+            pick(routes: [macOS(0), linux(1)], jobs: [job(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)], memory: memory(free: 6144, holders: [warm1]))
+        }
+
+        #expect(decide().waiting == decide().waiting)
+        #expect(decide().waiting.count == 2)
+    }
+
+    @Test func withMemoryNilTheExistingTablesAreUnchanged() {
+        let routes = [route(0), route(1, type: 1, macOS: false, maxRunners: 1)]
+        let jobs = [job(1, route: 0, age: 60), linuxJob(2, route: 1, age: 30), linuxJob(3, route: 1, age: 10)]
+        let decision = pick(routes: routes, jobs: jobs)
+
+        #expect(decision.boots.map(\.memoryMb) == [nil, nil])
+        #expect(decision.boots.allSatisfy { !$0.reason.contains("for guests") })
+        #expect(reason(decision, job: 3) == "type1 on work (route 1) cap 1 reached")
     }
 }
