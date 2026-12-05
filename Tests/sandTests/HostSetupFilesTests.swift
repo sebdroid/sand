@@ -73,6 +73,46 @@ struct HostSetupFilesTests {
         return true
     }
 
+    static func run(_ executable: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: output, as: UTF8.self))
+    }
+
+    // MARK: Every file
+
+    @Test func everyHostFileMatchesSHA256SUMSSinceUserDataRefusesTheFilesOtherwise() throws {
+        let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        let listed = sums.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) }
+        let names = listed.compactMap(\.last)
+        let present = try FileManager.default.contentsOfDirectory(atPath: Self.directory.path)
+            .filter { !$0.hasPrefix(".") && $0 != "SHA256SUMS" && $0 != "user-data.sh" }
+        let computed = try Self.run("/usr/bin/shasum", ["-a", "256"] + names)
+
+        #expect(computed.status == 0, "\(computed.output)")
+        #expect(computed.output.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) } == listed)
+        #expect(Set(names) == Set(present))
+    }
+
+    @Test func aHostScriptOrPlistThatDoesNotParseWouldStopTheHostSetup() throws {
+        for script in ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh", "user-data.sh"] {
+            let result = try Self.run("/bin/zsh", ["-n", script])
+            #expect(result.status == 0, "\(script): \(result.output)")
+        }
+        for plist in ["dev.sand.runner.plist", "dev.sand.pf-guest-imds.plist"] {
+            let result = try Self.run("/usr/bin/plutil", ["-lint", plist])
+            #expect(result.status == 0, "\(plist): \(result.output)")
+        }
+    }
+
     // MARK: sand-launch.sh
 
     @Test func theWrapperNamesTheLoginKeychainByPathSinceALaunchDaemonFindsNoKeychainByName() throws {
