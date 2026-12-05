@@ -316,14 +316,49 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    // A disk image of tools and action archives. Each macOS VM gets its own copy-on-write clone of it.
+    // A disk image of tools and action archives. Each macOS VM gets its own copy-on-write clone of it. With build on,
+    // sand makes and refreshes the image itself from the rest of the block.
     struct ToolCache: Decodable, Equatable, Sendable {
+        struct Tools: Decodable, Sendable, Equatable {
+            var add: [String: [String]]?
+            var remove: [String: [String]]?
+        }
+
+        struct Actions: Decodable, Sendable, Equatable {
+            var add: [String]?
+            var remove: [String]?
+            var dotComTokenPath: String?
+        }
+
+        static let defaultImagePath = "~/.cache/sand/tool-cache/macos-arm64.img"
+
         let image: String?
         let enabled: Bool?
+        let build: Bool?
+        let defaults: String?
+        let tools: Tools?
+        let actions: Actions?
+        let script: String?
+        let refresh: String?
 
-        init(image: String?, enabled: Bool? = nil) {
+        init(
+            image: String?,
+            enabled: Bool? = nil,
+            build: Bool? = nil,
+            defaults: String? = nil,
+            tools: Tools? = nil,
+            actions: Actions? = nil,
+            script: String? = nil,
+            refresh: String? = nil
+        ) {
             self.image = image
             self.enabled = enabled
+            self.build = build
+            self.defaults = defaults
+            self.tools = tools
+            self.actions = actions
+            self.script = script
+            self.refresh = refresh
         }
 
         var isEnabled: Bool {
@@ -335,15 +370,56 @@ struct Config: Decodable, Sendable {
             isEnabled ? image : nil
         }
 
+        // Only once expanded: an explicit image keeps the first half's behaviour unless build is set.
+        var builds: Bool {
+            activeImage != nil && build == true
+        }
+
+        // The builder keys that build: false leaves unused, in the order the README lists them.
+        var builderKeysSet: [String] {
+            var keys: [String] = []
+            if defaults != nil { keys.append("defaults") }
+            if tools != nil { keys.append("tools") }
+            if actions != nil { keys.append("actions") }
+            if script != nil { keys.append("script") }
+            if refresh != nil { keys.append("refresh") }
+            return keys
+        }
+
+        // build defaults to true only when image is left out, so a config that names its own image does what it did.
+        func expanded() -> ToolCache {
+            var image = self.image.map(Config.expandPath)
+            var build = self.build
+            if image == nil, enabled == true, build != false {
+                image = Config.expandPath(Self.defaultImagePath)
+                build = true
+            }
+            var actions = self.actions
+            actions?.dotComTokenPath = self.actions?.dotComTokenPath.map(Config.expandPath)
+            return ToolCache(image: image, enabled: enabled, build: build, defaults: defaults, tools: tools, actions: actions, script: script, refresh: refresh)
+        }
+
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.image = try container.decodeIfPresent(String.self, forKey: .image)
             self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+            self.build = try container.decodeIfPresent(Bool.self, forKey: .build)
+            self.defaults = try container.decodeIfPresent(String.self, forKey: .defaults)
+            self.tools = try container.decodeIfPresent(Tools.self, forKey: .tools)
+            self.actions = try container.decodeIfPresent(Actions.self, forKey: .actions)
+            self.script = try container.decodeIfPresent(String.self, forKey: .script)
+            self.refresh = try container.decodeIfPresent(String.self, forKey: .refresh)
         }
 
         private enum CodingKeys: String, CodingKey {
             case image
             case enabled
+            case build
+            case defaults
+            case tools
+            case actions
+            case script
+            case refresh
         }
     }
 
@@ -770,7 +846,7 @@ struct Config: Decodable, Sendable {
     }
 
     private func expandToolCache(_ toolCache: ToolCache) -> ToolCache {
-        ToolCache(image: toolCache.image.map(Config.expandPath), enabled: toolCache.enabled)
+        toolCache.expanded()
     }
 
     private func expandVM(_ vm: VM) -> VM {

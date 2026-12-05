@@ -62,8 +62,22 @@ runners:
         share: false
         shareLayout: null
       toolCache:
-        image: ~/.cache/sand/tool-cache.img
+        image: ~/.cache/sand/tool-cache.img   # optional with build: true; defaults to ~/.cache/sand/tool-cache/macos-arm64.img
         enabled: true
+        build: true            # sand makes and refreshes the image; false uses a hand-made one as it is
+        defaults: github       # GitHub's macOS list; github@<commit> pins it, none starts empty
+        tools:
+          add:
+            python: ["3.10.*"]
+          remove:
+            go: ["*"]
+        actions:
+          add: ["ruby/setup-ruby@v1"]
+          remove: ["github/codeql-action"]
+          dotComTokenPath: ~/.config/sand/github-com-token
+        script: |
+          echo "runs last in the builder VM"
+        refresh: 7d            # or never
       ssh:
         user: admin
         password: admin
