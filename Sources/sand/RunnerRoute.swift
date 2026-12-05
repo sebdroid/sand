@@ -40,6 +40,42 @@ struct RunnerRoute: Sendable, Equatable {
     }
 }
 
+// One runner type as one server offers it. Its route is built in a function of its own that is never inlined: as a
+// local function of the loop in routes(guest:), Swift 6.3.3's optimizer aborts on it in a release build ("Invalid SIL
+// provided to OSSACompleteLifetime", in SILCombine).
+private struct TypeOffer {
+    let type: Config.ResolvedRunnerType
+    let typeIndex: Int
+    let guest: GuestOS?
+    let server: Config.GitHubServer
+    let serverIndex: Int
+    let serverName: String
+    let serverLabel: String
+
+    @inline(never)
+    func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
+        let line = override.map { server.overrides[$0] }
+        let warm = line?.warm ?? 0
+        let extras = [type.name] + type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? [])
+        return RunnerRoute(
+            source: .runnerType(type: typeIndex, server: serverIndex, override: override),
+            label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
+            name: type.name,
+            server: serverName,
+            organizations: organizations,
+            repositories: repositories,
+            runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? server.runnerGroup,
+            labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(guest), extraLabels: extras),
+            guest: guest,
+            warm: warm,
+            maxRunners: line?.maxRunners ?? (warm > 0 ? warm : nil),
+            typeMaxRunners: type.maxRunners,
+            serverMaxRunners: server.maxRunners,
+            idleTimeout: line?.idleTimeout ?? type.idleTimeout
+        )
+    }
+}
+
 extension Config {
     func routes(guest: (VM) -> GuestOS? = { $0.guestOverride }) -> [RunnerRoute] {
         let types = resolvedRunnerTypes
@@ -49,28 +85,10 @@ extension Config {
             let serverLabel = githubLabel(serverIndex)
             for typeIndex in offeredTypeIndices(server) {
                 let type = types[typeIndex]
-                let typeGuest = type.vm.flatMap(guest)
-                func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
-                    let line = override.map { server.overrides[$0] }
-                    let warm = line?.warm ?? 0
-                    let extras = [type.name] + type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? [])
-                    return RunnerRoute(
-                        source: .runnerType(type: typeIndex, server: serverIndex, override: override),
-                        label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
-                        name: type.name,
-                        server: serverName,
-                        organizations: organizations,
-                        repositories: repositories,
-                        runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? server.runnerGroup,
-                        labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(typeGuest), extraLabels: extras),
-                        guest: typeGuest,
-                        warm: warm,
-                        maxRunners: line?.maxRunners ?? (warm > 0 ? warm : nil),
-                        typeMaxRunners: type.maxRunners,
-                        serverMaxRunners: server.maxRunners,
-                        idleTimeout: line?.idleTimeout ?? type.idleTimeout
-                    )
-                }
+                let offer = TypeOffer(
+                    type: type, typeIndex: typeIndex, guest: type.vm.flatMap(guest),
+                    server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel
+                )
                 let lines = server.overrides.indices.filter { runnerTypeIndex(named: server.overrides[$0].runnerType) == typeIndex }
                 let covered = lines.map {
                     server.overrides[$0].targets(serverOrganizations: server.organizations, serverRepositories: server.repositories)
@@ -80,10 +98,10 @@ extension Config {
                 let organizations = server.organizations.filter { !coveredOrganizations.contains($0.lowercased()) }
                 let repositories = server.repositories.filter { !coveredRepositories.contains($0.lowercased()) }
                 if !organizations.isEmpty || !repositories.isEmpty {
-                    routes.append(route(organizations: organizations, repositories: repositories, override: nil))
+                    routes.append(offer.route(organizations: organizations, repositories: repositories, override: nil))
                 }
                 for (line, targets) in zip(lines, covered) {
-                    routes.append(route(organizations: targets.organizations, repositories: targets.repositories, override: line))
+                    routes.append(offer.route(organizations: targets.organizations, repositories: targets.repositories, override: line))
                 }
             }
         }
