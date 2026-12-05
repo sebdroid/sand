@@ -72,8 +72,8 @@ struct ReadmeExampleConfigTests {
 
         #expect(download < link && install[download..<link].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
         #expect(HostSetupFilesTests.inOrder(install, [
-            "SAND_TAG=", "SAND_SHA256=", "shasum -a 256 -c -", "tar -xzf ", "sudo install -d -m 755 /usr/local/bin \"/usr/local/libexec/sand/$SAND_TAG\"",
-            "sudo install -m 755 sand \"/usr/local/libexec/sand/$SAND_TAG/sand\"",
+            "SAND_TAG=", "SAND_SHA256=", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "sudo install -d -m 755 /usr/local/bin \"/usr/local/libexec/sand/$SAND_TAG\"",
+            "sudo install -m 755 sand-macos-arm64 \"/usr/local/libexec/sand/$SAND_TAG/sand\"",
             "sudo ln -s \"/usr/local/libexec/sand/$SAND_TAG/sand\" /usr/local/bin/sand.new &&", "sudo mv -fh ",
         ]))
         #expect(!install.contains { $0.range(of: "ln -s[a-z]*f", options: .regularExpression) != nil })

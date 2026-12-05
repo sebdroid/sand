@@ -51,11 +51,10 @@ If you would rather install sand without `sudo`, install it in `~/.local/bin` wi
 ```sh
 (
   cd "$(mktemp -d)" &&
-  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" &&
-  echo "$SAND_SHA256  sand-macos-arm64.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf sand-macos-arm64.tar.gz sand &&
+  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" &&
+  echo "$SAND_SHA256  sand-macos-arm64" | shasum -a 256 -c - &&
   install -d ~/.local/bin &&
-  install -m 755 sand ~/.local/bin/sand
+  install -m 755 sand-macos-arm64 ~/.local/bin/sand
 )
 ```
 

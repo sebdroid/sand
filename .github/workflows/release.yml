@@ -6,24 +6,27 @@ on:
 permissions:
   contents: read
 env:
-  ARCHIVE: sand-macos-arm64.tar.gz
+  ASSET: sand-macos-arm64
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.binary.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: swift build -c release
-      - run: |
+      - id: binary
+        run: |
           set -euo pipefail
           mkdir dist
           .build/release/sand --help > /dev/null
-          tar -czf "dist/${ARCHIVE}" -C .build/release sand
-          cd dist
-          shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          cat "${ARCHIVE}.sha256"
+          cp .build/release/sand "dist/${ASSET}"
+          sha=$(shasum -a 256 "dist/${ASSET}" | cut -c1-64)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "${sha}  ${ASSET}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sand-macos-arm64
@@ -42,11 +45,19 @@ jobs:
           path: dist
       - env:
           TAG: ${{ github.ref_name }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          (cd dist && shasum -a 256 -c "${ARCHIVE}.sha256")
+          echo "${SHA256}  dist/${ASSET}" | sha256sum -c -
           if ! gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
             gh release create "${TAG}" --verify-tag --generate-notes -R "${GITHUB_REPOSITORY}"
           fi
-          gh release upload "${TAG}" "dist/${ARCHIVE}" "dist/${ARCHIVE}.sha256" --clobber -R "${GITHUB_REPOSITORY}"
+          gh release upload "${TAG}" "dist/${ASSET}" --clobber -R "${GITHUB_REPOSITORY}"
+          {
+            echo "### ${ASSET} ${TAG}"
+            echo
+            echo "SHA-256: \`${SHA256}\`"
+            echo
+            echo "The release page shows GitHub's digest next to the asset. It must read \`sha256:${SHA256}\`."
+          } >> "$GITHUB_STEP_SUMMARY"

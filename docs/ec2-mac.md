@@ -136,7 +136,7 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 | `FILES_REF` | A full commit SHA of `REPO` that contains `docs/ec2-mac/`. | **Required.** |
 | `FILES_SHA256` | The SHA-256 of `docs/ec2-mac/SHA256SUMS` at that commit. | **Required.** |
 | `SAND_TAG` | The sand release to install. | **Required.** |
-| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64.tar.gz`. | **Required.** |
+| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64`, which the release page shows next to it. | **Required.** |
 | `REGION` | The region of the parameters or secrets. | **Required.** |
 | `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
 | `SSM_PREFIX` | Reads `PREFIX/sand.yml` and `PREFIX/github-app-private-key` from Parameter Store. | `/sand/prod` |
@@ -157,11 +157,11 @@ SAND_TAG=<tag>
 set -o pipefail
 FILES_REF=$(git ls-remote --exit-code https://github.com/sebdroid/sand "refs/tags/$SAND_TAG" "refs/tags/$SAND_TAG^{}" | tail -n 1 | cut -f1) &&
 FILES_SHA256=$(curl -fsSL "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/SHA256SUMS" | shasum -a 256 | cut -c1-64) &&
-SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" | shasum -a 256 | cut -c1-64) &&
+SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" | shasum -a 256 | cut -c1-64) &&
 printf '%s\n' "SAND_TAG=$SAND_TAG" "FILES_REF=$FILES_REF" "FILES_SHA256=$FILES_SHA256" "SAND_SHA256=$SAND_SHA256"
 ```
 
-It prints no assignments if the tag does not exist or a download fails.
+It prints no assignments if the tag does not exist or a download fails. Check that `SAND_SHA256` matches the digest the release page shows next to `sand-macos-arm64`.
 
 ## 5. Launch the instance
 

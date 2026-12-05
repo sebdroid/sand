@@ -264,7 +264,7 @@ If you would rather have a script install Tart, sand and the job, use the EC2 se
 
 ```sh
 SAND_TAG=<tag>
-SAND_SHA256=<sha-256 from sand-macos-arm64.tar.gz.sha256>
+SAND_SHA256=<the SHA-256 the release page shows next to sand-macos-arm64>
 git checkout "$SAND_TAG"
 sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
 ```

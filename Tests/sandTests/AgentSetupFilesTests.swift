@@ -334,10 +334,10 @@ struct AgentSetupFilesTests {
 
     // The route without sudo writes only under the reader's home and installs nothing after a failed check.
     @Test func theRouteWithoutSudoInstallsNothingAfterAFailedChecksum() throws {
-        let sand = try Self.block(containing: "install -m 755 sand ~/.local/bin/sand")
+        let sand = try Self.block(containing: "install -m 755 sand-macos-arm64 ~/.local/bin/sand")
 
-        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand ~/.local/bin/sand"), "\(sand)")
-        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "shasum -a 256 -c -", "tar -xzf ", "install -d ~/.local/bin", "install -m 755 sand "]))
+        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand-macos-arm64 ~/.local/bin/sand"), "\(sand)")
+        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "install -d ~/.local/bin", "install -m 755 sand-macos-arm64 "]))
         #expect(try Self.guide().contains("and set `SAND=~/.local/bin/sand` above"))
     }
 

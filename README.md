@@ -23,18 +23,17 @@ sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetS
 
 The second command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. Tart can also be installed from its release archive, which is what the setup script for a launchd job does.
 
-Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that its `sand-macos-arm64.tar.gz.sha256` file holds. This block downloads sand, checks it, installs it in a folder named after its tag and links `/usr/local/bin/sand` to it:
+Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that the page shows next to `sand-macos-arm64`, without the `sha256:` in front. This block downloads sand, checks it, installs it in a folder named after its tag and links `/usr/local/bin/sand` to it:
 
 ```sh
 SAND_TAG=<tag>
-SAND_SHA256=<sha-256 from sand-macos-arm64.tar.gz.sha256>
+SAND_SHA256=<the SHA-256 the release page shows next to sand-macos-arm64>
 (
   cd "$(mktemp -d)" &&
-  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" &&
-  echo "$SAND_SHA256  sand-macos-arm64.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf sand-macos-arm64.tar.gz sand &&
+  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" &&
+  echo "$SAND_SHA256  sand-macos-arm64" | shasum -a 256 -c - &&
   sudo install -d -m 755 /usr/local/bin "/usr/local/libexec/sand/$SAND_TAG" &&
-  sudo install -m 755 sand "/usr/local/libexec/sand/$SAND_TAG/sand" &&
+  sudo install -m 755 sand-macos-arm64 "/usr/local/libexec/sand/$SAND_TAG/sand" &&
   sudo ln -s "/usr/local/libexec/sand/$SAND_TAG/sand" /usr/local/bin/sand.new &&
   sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand
 )
