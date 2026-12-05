@@ -1,6 +1,6 @@
 # Notes on guest and host isolation
 
-These notes hold the evidence behind [Keeping jobs away from the Mac](../guest-host-isolation.md): what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
+These notes hold the evidence behind [Keeping jobs away from the Mac](../guest-host-isolation.md) and the metadata block of the EC2 guide: what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
 
 Where these notes say something was measured, it was measured in testing, with a listener on the Mac and jobs in Linux and macOS guests. For those tests the six rules were written into the config by hand, before `softnetBlockHost` existed, so what was measured is the rules and not the key that now writes them. Everything else was read from the source or documentation named here, and anything that only testing can settle is marked as not verified.
 
@@ -79,6 +79,14 @@ That a service bound only to 127.0.0.1 or ::1 cannot take a connection from a VM
 
 Remote Login, File Sharing and Screen Sharing cannot be bound that way. launchd starts them on every address, and their job definitions in `/System/Library/LaunchDaemons` (`ssh.plist`, `com.apple.smbd.plist` and `com.apple.screensharing.plist`) set no address to listen on. `SockNodeName` in `man launchd.plist` is the key that would set one.
 
+## Why the metadata rules name no interface
+
+The metadata block in ec2-mac.md is two pf rules that name neither an interface nor an address range. Tart's default network and Softnet each get a bridge of their own, and which one becomes `bridge100` depends on which starts first. In testing, Softnet took `bridge100` and the default network moved to `bridge101`. A rule tied to `bridge100` would then miss the default network's guests, and a rule tied to the default network's IPv4 range would still leave them the IPv6 address.
+
+A rule without an interface catches every guest, because a guest's packet reaches pf as incoming on its bridge, whatever the bridge is called. The bridge does not filter its members' traffic by default (`if_bridge.c`). pf applies an `in` rule only to incoming packets, as "in or out" in `man pf.conf` says, so the Mac's own requests to the metadata service, which go out through its own network interface, never match the rules.
+
+A VM started with `tart run --net-bridged` is the exception. Tart attaches it straight to the Mac's physical network interface instead of putting it behind the Mac's NAT, so the Mac does not route its traffic and the rules never see it. sand never starts a VM that way.
+
 ## An untested firewall idea for Tart's default network
 
 > [!WARNING]
@@ -141,6 +149,8 @@ These questions are still open, and they matter to anyone who tries this:
 | `is_global` does not exclude multicast | [ip_network, `ipv4_network.rs`](https://github.com/JakubOnderka/ip_network/blob/master/src/ipv4_network.rs) |
 | Tart's help still calls the lists CIDRs and says that the longest prefix wins | [Tart 2.42.0, `Sources/tart/Commands/Run.swift`](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift) |
 | Tart added `--net-softnet-block` in 2.30.0 | [Tart 2.30.0 release](https://github.com/openai/tart/releases/tag/2.30.0) |
+| A bridge does not filter its members' traffic by default | [xnu, `bsd/net/if_bridge.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_bridge.c) |
+| A bridged VM is attached straight to one of the Mac's physical network interfaces | [Apple, VZBridgedNetworkDeviceAttachment](https://developer.apple.com/documentation/virtualization/vzbridgednetworkdeviceattachment) |
 | The Mac accepts packets for any of its addresses while IP forwarding is on | [xnu, `bsd/netinet/ip_input.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c) |
 | pf on macOS matches an interface by its exact name and has no interface groups | [xnu, `bsd/net/pf_if.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/pf_if.c) |
 | pf rejects a table entry with host bits set | [xnu, `bsd/net/pf_table.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/pf_table.c) |
