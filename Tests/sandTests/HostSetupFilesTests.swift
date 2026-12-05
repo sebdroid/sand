@@ -153,4 +153,37 @@ struct HostSetupFilesTests {
         #expect(bootstrap.code.filter { $0.range(of: #"(^|[;&|(])\s*cd "#, options: .regularExpression) != nil } == ["cd /"])
         #expect(absolute + 1 < prepare)
     }
+
+    @Test func theDHCPLeaseTimeIsAddedToBootpdSinceDictWouldReplaceItsOtherKeys() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"))
+        #expect(!bootstrap.matches("bootpd -dict( |$)"))
+    }
+
+    @Test func aRerunLeavesMatchingFilesAloneAndMovesTheSandLinkInOneRename() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "install_tart"), ["$(<\"$marker\") == \"$tart_version\"", "already installed", "else"]))
+        #expect(Self.inOrder(bootstrap.body(of: "install_sand"), [
+            "if [[ $(readlink /usr/local/bin/sand) != \"$dir/sand\" ]]; then",
+            "ln -s \"$dir/sand\" \"$work/sand-link\"",
+            "mv -fh \"$work/sand-link\" /usr/local/bin/sand",
+        ]))
+        #expect(!bootstrap.matches("ln -s[a-z]*f.*/usr/local/bin/sand"))
+        #expect(bootstrap.contains("[[ -f $state_dir/tart-version ]] || check_disk"))
+        #expect(Self.inOrder(bootstrap.body(of: "place_file"), ["cmp -s \"$tmp\" \"$1\"", "print -r -- unchanged", "else", "mv -f \"$tmp\" \"$1\""]))
+    }
+
+    @Test func startRefusesToIgnoreChangedFilesAndPhaseAllRefusesBeforeInstall() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let all = try #require(bootstrap.index(of: "  all)"))
+        let start = bootstrap.body(of: "phase_start")
+
+        #expect(Self.inOrder(Array(bootstrap.lines[all...]), ["refuse_unasked_restart", "phase_install"]))
+        #expect(Self.inOrder(start, ["changed_parts \"$(running_state \"$was\")\" \"$(runner_state)\"", "die \"$(restart_refusal"]))
+        #expect(Self.inOrder(start, ["if [[ $pf_changes == *rules* ]]; then", "pfctl -q -a \"$pf_anchor\" -f \"$pf_rules\""]))
+        #expect(Self.inOrder(start, ["if [[ $pf_changes == *plist* ]]; then", "unload_job \"$pf_label\""]))
+        #expect(Self.inOrder(start, ["launchctl bootstrap system \"$runner_plist\"", "record_loaded \"$runner_label\""]))
+    }
 }
