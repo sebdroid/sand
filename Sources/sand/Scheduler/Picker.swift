@@ -84,6 +84,9 @@ struct PickerRoute: Sendable, Equatable {
     let idleTimeout: Duration
     // What tart refused in this route's config, which only a reload or a restart clears.
     var refused: String? = nil
+    // The memory a VM of this route is given, once known, or the config.json that does not say.
+    var memoryMb: Int? = nil
+    var memoryUnreadable: String? = nil
 }
 
 struct PickerJob: Sendable, Equatable {
@@ -140,6 +143,8 @@ struct PickerRunner: Sendable, Equatable {
     // When the runner began its VM: an on-demand runner when it was chosen, a warm one when it reported booting.
     let startedAt: ContinuousClock.Instant
     var take: JobTake? = nil
+    // The memory the runner's VM holds in the ledger.
+    var memoryMb: Int = 0
 
     // nil in a phase that takes no job. A warm listener without its marker comes from the 2-minute fallback, which
     // counts from `started` and so from before the unpack: it has most likely started the runner, not shown it listens.
@@ -173,6 +178,33 @@ struct PickerInput: Sendable {
     let notBefore: [Int: (until: ContinuousClock.Instant, reason: String)]
     let busyRunnerNames: Set<String>
     let canRecord: Bool
+    // nil while memoryCheck is off.
+    var memory: PickerMemory? = nil
+}
+
+// The memory ledger as one pass sees it, in MiB. The ledger already holds every running VM.
+struct PickerMemory: Sendable {
+    let budgetMb: Int
+    let freeMb: Int
+    let warmMb: Int
+    let foreignMb: Int
+    let holders: [MemoryView.Holding]
+    let warmSizeUnknown: [String]
+    var holdsForOldest = Picker.holdsMemoryForOldest
+    var waitsForWarmSize = Picker.waitsForUnknownWarmSize
+
+    init(budgetMb: Int, freeMb: Int, warmMb: Int = 0, foreignMb: Int = 0, holders: [MemoryView.Holding] = [], warmSizeUnknown: [String] = []) {
+        self.budgetMb = budgetMb
+        self.freeMb = freeMb
+        self.warmMb = warmMb
+        self.foreignMb = foreignMb
+        self.holders = holders
+        self.warmSizeUnknown = warmSizeUnknown
+    }
+
+    init(_ view: MemoryView) {
+        self.init(budgetMb: view.budgetMb, freeMb: view.freeMb, warmMb: view.warmMb, foreignMb: view.foreignMb, holders: view.holders, warmSizeUnknown: view.warmSizeUnknown)
+    }
 }
 
 enum StopKind: Sendable, Equatable {
@@ -186,6 +218,8 @@ struct PickerDecision: Sendable, Equatable {
         let scope: RunnerScope
         let usesMacOSSlot: Bool
         let reason: String
+        // What the boot takes from the ledger, while memoryCheck is on.
+        var memoryMb: Int? = nil
     }
 
     struct Stop: Sendable, Equatable {
@@ -219,6 +253,10 @@ enum Picker {
     // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in testing), so
     // only a listing confirmed this long after a take is trusted to show it.
     static let takeSettle: Duration = .seconds(10)
+    // The oldest job held back by memory alone keeps every younger job from taking memory until it boots.
+    static let holdsMemoryForOldest = true
+    // On-demand boots wait while a served warm entry's size is not known; false counts it as 0 meanwhile.
+    static let waitsForUnknownWarmSize = true
 
     static func pick(_ input: PickerInput) -> PickerDecision {
         var pass = PickerPass(input)
@@ -238,6 +276,7 @@ private enum Limit: Hashable {
     case route(Int)
     case type(TypeKey)
     case server(Int)
+    case memory(Int)
 }
 
 private enum Blocker {
@@ -253,6 +292,11 @@ private enum Blocker {
     case registrationBackoff(Backoff)
     case blocked(String)
     case notBefore(String)
+    case memoryUnreadable(String)
+    case warmSizeUnknown([String])
+    case memoryNever(Int)
+    case memory(Int)
+    case behindMemory(Int)
 }
 
 private struct PickerPass {
@@ -271,6 +315,9 @@ private struct PickerPass {
     var typeCount: [TypeKey: Int] = [:]
     var serverCount: [Int: Int] = [:]
     var freeSlots: Int
+    // What on-demand boots may still take, after this pass's boots.
+    var freeMemory: Int
+    var memoryHead: (job: PickerJob, need: Int, title: String)?
     var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
     var imageWaits: [PickerDecision.ImageWait] = []
 
@@ -284,6 +331,7 @@ private struct PickerPass {
         )
         busyNames = Set(input.busyRunnerNames.map { $0.lowercased() })
         freeSlots = max(0, input.freeMacOSSlots)
+        freeMemory = input.memory?.freeMb ?? 0
         for route in input.routes where route.warm > 0 {
             count(route, by: route.warm)
         }
@@ -384,6 +432,7 @@ private struct PickerPass {
         guard input.canRecord else {
             return
         }
+        findMemoryHead()
         while freeSlots > 0 {
             let next = unmet.indices
                 .filter { unmet[$0].route.countsAsMacOS && blockers(unmet[$0].job, unmet[$0].route).isEmpty }
@@ -397,8 +446,8 @@ private struct PickerPass {
             let (job, route) = unmet.remove(at: next)
             let free = freeSlots
             freeSlots -= 1
-            count(route, by: 1)
-            append(job, route, detail: "\(free) of \(MacOSSlots.capacity) macOS slots free")
+            take(route)
+            append(job, route, detail: "\(free) of \(MacOSSlots.capacity) macOS slots free\(memoryDetail)")
         }
         var index = 0
         while index < unmet.count {
@@ -408,8 +457,23 @@ private struct PickerPass {
                 continue
             }
             unmet.remove(at: index)
-            count(route, by: 1)
-            append(job, route, detail: linuxDetail(route))
+            take(route)
+            append(job, route, detail: linuxDetail(route) + memoryDetail)
+        }
+    }
+
+    // The oldest unmet job held back by memory alone, whose memory frees up once every on-demand VM has ended.
+    private mutating func findMemoryHead() {
+        guard let memory = input.memory, memory.holdsForOldest, memoryHead == nil else {
+            return
+        }
+        for (job, route) in unmet {
+            let found = blockers(job, route)
+            guard found.count == 1, case let .memory(need) = found[0], need <= memory.budgetMb - memory.warmMb - memory.foreignMb else {
+                continue
+            }
+            memoryHead = (job, need, route.title)
+            return
         }
     }
 
@@ -457,7 +521,8 @@ private struct PickerPass {
         for runner in ahead {
             let waiter = waitingOnLimits.first { waiter in
                 waiter.limits.allSatisfy { frees(runner, $0) }
-                    && !freed.contains { other in waiter.limits.allSatisfy { frees(other, $0) } }
+                    && !covered(waiter.limits, by: freed)
+                    && couldCover(waiter.limits, freeing: freed, stoppable: ahead.filter { other in !freed.contains { $0.id == other.id } } + idleStoppable(for: waiter))
             }
             if let waiter {
                 freed.append(runner)
@@ -488,7 +553,8 @@ private struct PickerPass {
             let waiter = waitingOnLimits.first { waiter in
                 waiter.route.index != runner.routeIndex
                     && waiter.limits.allSatisfy { frees(runner, $0) }
-                    && !freeing.contains { other in waiter.limits.allSatisfy { frees(other, $0) } }
+                    && !covered(waiter.limits, by: freeing)
+                    && couldCover(waiter.limits, freeing: freeing, stoppable: idleStoppable(for: waiter).filter { !stopped.contains($0.id) })
             }
             if let waiter {
                 let reason = "stop \(runner.id): idle \(DoctorJobs.describe(since.duration(to: input.now))) while \(waiter.route.title) waits (oldest job \(waiter.job.job.id), \(age(of: waiter.job)))"
@@ -497,6 +563,44 @@ private struct PickerPass {
             }
         }
         return stops
+    }
+
+    // Cap limits are covered as before, by one runner that frees all of them; memory by what is free plus what every
+    // freeing runner holds.
+    private func covered(_ limits: Set<Limit>, by freeing: [PickerRunner]) -> Bool {
+        let caps = limits.filter { if case .memory = $0 { false } else { true } }
+        if !caps.isEmpty, !freeing.contains(where: { other in caps.allSatisfy { frees(other, $0) } }) {
+            return false
+        }
+        guard let need = memoryNeed(limits) else {
+            return !caps.isEmpty
+        }
+        return freeMemory + freeing.map(\.memoryMb).reduce(0, +) >= need
+    }
+
+    // A stop for memory frees nothing useful unless the runners that could stop would cover the need together.
+    private func couldCover(_ limits: Set<Limit>, freeing: [PickerRunner], stoppable: [PickerRunner]) -> Bool {
+        guard let need = memoryNeed(limits) else {
+            return true
+        }
+        return freeMemory + (freeing + stoppable).map(\.memoryMb).reduce(0, +) >= need
+    }
+
+    private func memoryNeed(_ limits: Set<Limit>) -> Int? {
+        for case let .memory(need) in limits {
+            return need
+        }
+        return nil
+    }
+
+    // Idle on-demand runners of other routes that rule 3 may stop for this waiter.
+    private func idleStoppable(for waiter: (job: PickerJob, route: PickerRoute, limits: Set<Limit>)) -> [PickerRunner] {
+        input.runners.filter { runner in
+            guard !runner.warm, runner.routeIndex != waiter.route.index, let since = runner.phase.idleSince else {
+                return false
+            }
+            return since.duration(to: input.now) >= Picker.idleWhileWaiting && !isBusy(runner) && !isBlocked(runner)
+        }
     }
 
     private func isSupply(_ runner: PickerRunner) -> Bool {
@@ -562,12 +666,26 @@ private struct PickerPass {
         }
     }
 
+    private mutating func take(_ route: PickerRoute) {
+        count(route, by: 1)
+        if input.memory != nil {
+            freeMemory -= route.memoryMb ?? 0
+        }
+    }
+
+    private var memoryDetail: String {
+        guard let memory = input.memory else {
+            return ""
+        }
+        return "; \(MemoryText.describe(max(0, freeMemory))) of \(MemoryText.describe(memory.budgetMb)) for guests left"
+    }
+
     private mutating func append(_ job: PickerJob, _ route: PickerRoute, detail: String) {
         guard case let .matched(_, scope) = job.match else {
             return
         }
         let reason = "boot \(route.title) for job \(job.job.id) (\(job.job.repository), queued \(age(of: job))): oldest unmet job; \(detail)"
-        boots.append(.init(routeIndex: route.index, job: job.job, scope: scope, usesMacOSSlot: route.countsAsMacOS, reason: reason))
+        boots.append(.init(routeIndex: route.index, job: job.job, scope: scope, usesMacOSSlot: route.countsAsMacOS, reason: reason, memoryMb: input.memory == nil ? nil : route.memoryMb))
     }
 
     private func linuxDetail(_ route: PickerRoute) -> String {
@@ -605,6 +723,9 @@ private struct PickerPass {
         if let server = route.server, let cap = route.serverMaxRunners, serverCount[server] ?? 0 >= cap {
             found.append(.serverCap(cap))
         }
+        if let memory = input.memory, route.imageReady {
+            found += memoryBlockers(memory, job: job, route: route)
+        }
         if !route.imageReady {
             found.append(.image)
         }
@@ -627,6 +748,26 @@ private struct PickerPass {
         return found
     }
 
+    // A route whose image is not pulled has no size yet, and only the image holds it back.
+    private func memoryBlockers(_ memory: PickerMemory, job: PickerJob, route: PickerRoute) -> [Blocker] {
+        guard let need = route.memoryMb else {
+            return [.memoryUnreadable(route.memoryUnreadable ?? route.image)]
+        }
+        var found: [Blocker] = []
+        if memory.waitsForWarmSize, !memory.warmSizeUnknown.isEmpty {
+            found.append(.warmSizeUnknown(memory.warmSizeUnknown))
+        }
+        if need > memory.budgetMb - memory.warmMb {
+            found.append(.memoryNever(need))
+        } else if need > freeMemory {
+            found.append(.memory(need))
+        }
+        if let head = memoryHead, (head.job.job.createdAt, head.job.job.id) < (job.job.createdAt, job.job.id) {
+            found.append(.behindMemory(head.job.job.id))
+        }
+        return found
+    }
+
     private func registrationBackoff(type: TypeKey, scope: ScopeKey) -> Backoff? {
         input.registrationBackoffs.first { $0.key.type == type && $0.key.scope.apiURL == scope.apiURL && $0.key.scope.scope.lowercased == scope.scope }?.value
     }
@@ -641,6 +782,8 @@ private struct PickerPass {
             return .type(route.type)
         case .serverCap:
             return route.server.map(Limit.server)
+        case .memory(let need):
+            return .memory(need)
         default:
             return nil
         }
@@ -659,6 +802,8 @@ private struct PickerPass {
             return route.type == type
         case .server(let server):
             return route.server == server
+        case .memory:
+            return runner.memoryMb > 0
         }
     }
 
@@ -695,6 +840,44 @@ private struct PickerPass {
             return "\(scopeText(job)) blocked: \(reason)"
         case .notBefore(let answer):
             return "recheck answered \(answer); waits for the next poll"
+        case .memoryUnreadable(let path):
+            let entry = if case .runner = route.type { "runners entry \(route.typeName)" } else { "type \(route.typeName)" }
+            return "cannot read the memory size of \(route.image) from Tart's config.json (\(path)); set vm.hardware.ramGb on \(entry), or memoryCheck: false"
+        case .warmSizeUnknown(let names):
+            return names.count == 1
+                ? "waits until the memory size of warm VM \(names[0]) is known, once its image is pulled; set vm.hardware.ramGb on it to count it from the start"
+                : "waits until the memory sizes of warm VMs \(ConfigValidator.list(names)) are known, once their images are pulled; set vm.hardware.ramGb on them to count them from the start"
+        case .memoryNever(let need):
+            let budget = input.memory?.budgetMb ?? 0
+            if need > budget {
+                return "\(route.title) needs \(MemoryText.describe(need)), more than the \(MemoryText.describe(budget)) for guests on this Mac; it boots nothing until the config changes"
+            }
+            let warm = input.memory?.warmMb ?? 0
+            let held = warm > budget
+                ? "warm VMs are given \(MemoryText.describe(warm)), more than the \(MemoryText.describe(budget)) for guests"
+                : "warm VMs hold \(MemoryText.part(warm, of: budget)) for guests"
+            return "\(route.title) needs \(MemoryText.describe(need)), but \(held); it boots nothing beside them until the config changes"
+        case .memory(let need):
+            let holders = (input.memory?.holders ?? []).map(Self.describe)
+            let list = holders.isEmpty ? "" : " (\(holders.joined(separator: ", ")))"
+            return "needs \(MemoryText.describe(need)) for \(route.title), but \(MemoryText.free(freeMemory, of: input.memory?.budgetMb ?? 0)) for guests is free\(list)"
+        case .behindMemory(let id):
+            let need = memoryHead.map { " (\(MemoryText.describe($0.need)) for \($0.title))" } ?? ""
+            return "waits behind job \(id), the oldest job waiting for memory\(need)"
+        }
+    }
+
+    private static func describe(_ holding: MemoryView.Holding) -> String {
+        let size = "\(holding.name) \(MemoryText.describe(holding.mb))"
+        switch holding.kind {
+        case .warm, .onDemand:
+            return size
+        case .reserved:
+            return "\(size) reserved"
+        case .kept:
+            return "\(size), from before the restart"
+        case .foreign:
+            return "\(size), not started by sand"
         }
     }
 
