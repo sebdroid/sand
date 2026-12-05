@@ -44,14 +44,14 @@ struct VerifyHarness {
         )
     }
 
-    func scriptConfig(vm: Config.VM, healthCheck: Config.HealthCheck? = nil) -> Config.RunnerConfig {
+    func scriptConfig(vm: Config.VM, healthCheck: Config.HealthCheck? = nil, stopAfter: Int? = 1) -> Config.RunnerConfig {
         Config.RunnerConfig(
             name: self.vm,
             vm: vm,
             provisioner: .init(type: .script, script: .init(run: "run.sh"), github: nil),
             preRun: "echo pre",
             postRun: "echo post",
-            stopAfter: 1,
+            stopAfter: stopAfter,
             healthCheck: healthCheck
         )
     }
@@ -73,7 +73,7 @@ struct VerifyHarness {
         VMDestroyer(tart: tart, logger: log.logger("shutdown"), sshFiles: store)
     }
 
-    func runner(_ config: Config.RunnerConfig) -> Runner {
+    func runner(_ config: Config.RunnerConfig, restartBackoff: RestartBackoffPolicy = RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1)) -> Runner {
         Runner(
             tart: tart,
             github: nil,
@@ -89,7 +89,7 @@ struct VerifyHarness {
             logSink: log.sink,
             sshRetryDelays: [0.001, 0.001],
             sshWaitInterval: 0.001,
-            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
+            restartBackoff: restartBackoff,
             sshFiles: store
         )
     }

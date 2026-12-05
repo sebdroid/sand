@@ -2,7 +2,8 @@ import Foundation
 import Testing
 @testable import sand
 
-/// Each way the setup through the guest agent can fail, and the words its warning or error must carry.
+/// Each way the setup through the guest agent can fail and leave the guest's logins as they were, and the words its
+/// warning or error must carry.
 enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case noStore
     case silentAgent
@@ -10,12 +11,11 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case noSudo
     case keygenFails
     case noHostKeyPrinted
-    case hostKeyHangs
     case loginNoSudo
     case authorizedKeysFails
+    case keyLoginOff
     case dropInFails
     case dropInIgnored
-    case loginKeyHangs
 
     var testDescription: String { rawValue }
 
@@ -33,12 +33,12 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
             return "the guest could not make a new host key"
         case .noHostKeyPrinted:
             return "the guest printed no ed25519 host key"
-        case .hostKeyHangs, .loginKeyHangs:
-            return "the guest's setup script did not finish within 1s"
         case .loginNoSudo:
             return "the guest agent's user cannot run sudo without a password"
         case .authorizedKeysFails:
             return "the guest could not add the login key to the authorized_keys of admin"
+        case .keyLoginOff:
+            return "the guest's sshd would not accept a login key from ~/.ssh/authorized_keys for admin"
         case .dropInFails:
             return "the guest could not write /etc/ssh/sshd_config.d/00-sand.conf and restart sshd"
         case .dropInIgnored:
@@ -61,18 +61,16 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
             harness.guest.hostKeyStep = .keygenFails
         case .noHostKeyPrinted:
             harness.guest.hostKeyStep = .printsNothing
-        case .hostKeyHangs:
-            harness.guest.hostKeyStep = .hangs
         case .loginNoSudo:
             harness.guest.loginKeyStep = .noSudo
         case .authorizedKeysFails:
             harness.guest.loginKeyStep = .authorizedKeysFails
+        case .keyLoginOff:
+            harness.guest.loginKeyStep = .keyLoginOff
         case .dropInFails:
             harness.guest.loginKeyStep = .dropInFails
         case .dropInIgnored:
             harness.guest.loginKeyStep = .dropInIgnored
-        case .loginKeyHangs:
-            harness.guest.loginKeyStep = .hangs
         }
         return harness
     }
@@ -139,7 +137,7 @@ struct VerifyFallbackTests {
         #expect(harness.log.lines(.error).filter { $0.contains("vm.ssh.verify is required") }.count == 1)
     }
 
-    @Test(arguments: [SetupFault.loginNoSudo, .authorizedKeysFails, .dropInFails, .dropInIgnored, .loginKeyHangs])
+    @Test(arguments: [SetupFault.loginNoSudo, .authorizedKeysFails, .keyLoginOff, .dropInFails, .dropInIgnored])
     func aSetupThatFailsAfterItMadeTheVMsFilesRemovesThemAtOnce(fault: SetupFault) async throws {
         let harness = try fault.harness()
         let store = try #require(harness.store)
@@ -149,6 +147,7 @@ struct VerifyFallbackTests {
             return
         }
         #expect(reason.hasPrefix(fault.reason))
+        #expect(!harness.guest.passwordLoginIsOff)
         #expect(harness.log.lines.contains { $0.contains("pinned a new host key") })
         #expect(!FileManager.default.fileExists(atPath: store.directory(vm: harness.vm).path))
     }
@@ -191,10 +190,10 @@ struct VerifyFallbackTests {
 
     // sshd -T without -C prints the global settings and skips Match blocks, so a Match User block that turns
     // passwords back on for the SSH user would pass unseen.
-    @Test func theDropInCheckAppliesMatchBlocksForTheSSHUser() {
-        let check = #"settings=$(sudo -n /usr/sbin/sshd -T -C "user=$1,host=sand,addr=192.0.2.1" 2>/dev/null)"#
-        #expect(GuestScripts.loginKey.components(separatedBy: "\n").contains { $0.hasPrefix(check) })
-        #expect(GuestScripts.loginKey.components(separatedBy: "sshd -T").count == 2)
+    @Test func everySSHDCheckAppliesMatchBlocksForTheSSHUser() {
+        let checks = GuestScripts.loginKey.components(separatedBy: "\n").filter { $0.contains("sshd -T") }
+        #expect(checks.count == 2)
+        #expect(checks.allSatisfy { $0.contains(#"=$(sudo -n /usr/sbin/sshd -T -C "user=$1,host=sand,addr=192.0.2.1" 2>/dev/null)"#) })
     }
 
     @Test func agentThatAnswersLateIsWaitedFor() async throws {

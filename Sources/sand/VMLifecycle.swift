@@ -4,7 +4,7 @@ enum BootOutcome: Sendable {
     case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case ipNotReady
     case sshNotReady
-    // vm.ssh.verify is required and the VM could not be verified: it is torn down and never reached over SSH.
+    // The VM could not be verified and must not be used: it is torn down and never reached over SSH.
     case untrusted(String)
 }
 
