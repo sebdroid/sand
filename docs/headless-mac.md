@@ -13,9 +13,9 @@ A CI job in a VM can reach services that listen on the Mac itself, such as a dev
   git clone https://github.com/sebdroid/sand.git && cd sand
   ```
 
-- Install Tart and sand as the README's Install describes, or leave both to the setup script, as [Using the bootstrap script instead](#using-the-bootstrap-script-instead) explains.
+- Install Tart and sand as the README's Install describes, or leave both to the setup script with the steps under [Using the bootstrap script instead](#using-the-bootstrap-script-instead).
 - Register the GitHub App and put its key and the config in `~/.config/sand/`, as the README's Quick start does, but leave out its last two commands, `sand validate` and `sand run`. Step 2 moves the key and config to the run user and checks the config as that user. A `sand run` of your own would pull the images into your home rather than the run user's, and over SSH Tart has no unlocked keychain to start a VM with. If the config and key are in Parameter Store or Secrets Manager, skip this, because step 2 can fetch them.
-- If a runner in your config sets `vm.run.softnet`, install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes.
+- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
 
 Set this once, in the shell you use for every step:
 
@@ -81,7 +81,7 @@ To load the key with `privateKeyCommand` instead, leave out the second `install`
 
 ### If the config and key are in Parameter Store or Secrets Manager
 
-If the config and key are in a store, as on an EC2 Mac, fetch them as the setup script's configure phase does. Set `SAND_USER` as under Before you start and `SAND_HOME` as in step 1, and run the first block of step 2, which sets `SAND_GROUP` and makes the folders. Then run the block below in place of the second one. It needs the AWS CLI, which [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager) says how to install. Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
+If the config and key are in a store, as on an EC2 Mac, fetch them as the setup script's configure phase does. Set `SAND_USER` as under Before you start and `SAND_HOME` as in step 1, and run the first block of step 2, which sets `SAND_GROUP` and makes the folders. Then run the block below in place of the second one. It needs the AWS CLI, which you install with the steps under [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager). Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
 
 ```sh
 REGION=<region>
@@ -290,7 +290,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 `bootout` sends SIGTERM, and sand stops its VMs before it exits. `bootout` can return before that, so the second line waits until launchd has unloaded the job. A restart makes any running job fail at once with the runner's shutdown message, so do it while the host is idle. A changed plist, wrapper or environment file needs a restart, because a reload keeps the arguments and environment sand started with. After a drain to a stop, the job is disabled, so serve again with the commands under [Drain to a stop](#drain-to-a-stop) instead.
 
-If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and runners it left behind, and start the job again with the last line. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. The job has to be stopped first. While it runs, it holds the record of on-demand runners, so `sand destroy` leaves them alone and exits 1, as [On-demand runners](../README.md#on-demand-runners) describes.
+If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and runners it left behind, and start the job again with the last line. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. The job has to be stopped first. While it runs, it holds the record of on-demand runners, so `sand destroy` leaves them alone and exits 1, as the README's [On-demand runners](../README.md#on-demand-runners) section describes.
 
 ## Reload
 
@@ -303,7 +303,7 @@ To apply a new sand version or a rotated key without losing a job, send sand SIG
 sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A sand started with `--watch-config` also reloads a changed config without a signal.
+sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. A sand started with `--watch-config` also reloads a changed config without a signal.
 
 ## Drain to a stop
 
@@ -321,7 +321,7 @@ sudo launchctl disable system/dev.sand.runner
 sudo launchctl kill SIGUSR1 system/dev.sand.runner
 ```
 
-sand takes no new jobs, lets the running ones finish and stops its VMs, as [Draining to a stop](../README.md#draining-to-a-stop) describes. Watch its log until a line starts with `drain to stop: done`, then stop the `tail` with Control-C:
+sand takes no new jobs, lets the running ones finish and stops its VMs, as the README's [Draining to a stop](../README.md#draining-to-a-stop) section describes. Watch its log until a line starts with `drain to stop: done`, then stop the `tail` with Control-C:
 
 ```sh
 sudo -u "$SAND_USER" tail -f "$SAND_HOME/Library/Logs/sand.log" | grep --line-buffered 'drain to stop'
@@ -378,7 +378,7 @@ sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkA
 sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 ```
 
-If VMs will not start from the launchd job, remove it with the first two commands under Uninstall, and run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself. If sand then cannot reach a VM, [The local network question](signed-in-mac.md#the-local-network-question) says what to look for.
+If VMs will not start from the launchd job, remove it with the first two commands under Uninstall, and run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself. If sand then cannot reach a VM, see [The local network question](signed-in-mac.md#the-local-network-question) for what to look for.
 
 ## When nobody signs in
 

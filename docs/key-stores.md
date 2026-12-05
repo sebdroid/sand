@@ -23,7 +23,7 @@ The command runs as the user sand runs as, with sand's environment, so a store s
 | The macOS Keychain | Nothing | Your login keychain, which is unlocked while you are signed in, and the agent runs only then | Not tried |
 | 1Password | The 1Password CLI | The token in your shell, in Terminal. Not tried with the agent | The token in the env file |
 
-Before you rely on a store, load the key with `sand doctor` as the user sand runs as, as [Under launchd](#under-launchd) shows for the launchd job. The Keychain command runs `/usr/bin/security`, as GitHub's CLI does, so the stored key trusts that program, and an upgrade of sand never changes which program the keychain trusts. Tools that run as a daemon before anyone signs in, such as GitHub's own runner, keep their secrets in files that only their user can read, which is what the key file with mode 400 is.
+Before you rely on a store, load the key with `sand doctor` as the user sand runs as, as the [Under launchd](#under-launchd) section shows for the launchd job. The Keychain command runs `/usr/bin/security`, as GitHub's CLI does, so the stored key trusts that program, and an upgrade of sand never changes which program the keychain trusts. Tools that run as a daemon before anyone signs in, such as GitHub's own runner, keep their secrets in files that only their user can read, which is what the key file with mode 400 is.
 
 The commands below that store the key read it from `KEY`, so set that to the key file's path, such as `~/.config/sand/github-app.pem` after the README's Quick start.
 
@@ -55,7 +55,7 @@ aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureStri
 privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
 ```
 
-The notes on the path of `aws` and on `--region` under Secrets Manager apply here too. On an EC2 Mac set up from user data, [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) says how the setup leaves the key file out.
+The notes on the path of `aws` and on `--region` under Secrets Manager apply here too. On an EC2 Mac set up from user data, the EC2 page's [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) section says how the setup leaves the key file out.
 
 ## Using the macOS Keychain
 

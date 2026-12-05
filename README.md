@@ -44,7 +44,7 @@ Each command runs only when the one before it worked, so a download that fails t
 
 This setup serves macOS jobs for one organization from a Terminal window on the Mac you are using, with a VM that boots when a job asks for it.
 
-First register a GitHub App, install it on your organization and generate a private key, as [GitHub App](#github-app) describes. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key into sand's config folder, which only you can read:
+First register a GitHub App, install it on your organization and generate a private key. The [GitHub App](#github-app) section has the steps. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key into sand's config folder, which only you can read:
 
 ```sh
 KEY=~/Downloads/my-app.private-key.pem
@@ -96,7 +96,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
 | `sand destroy` | Removes the VMs and runners that a stopped sand left behind, and keeps a VM whose runner still runs a job. |
 
-Every command takes `--config <path>`. Without it, sand looks for the config as [Where files live](#where-files-live) describes.
+Every command takes `--config <path>`. Without it, sand looks for the config in the places listed under [Where files live](#where-files-live).
 
 ## Exit codes
 
@@ -124,7 +124,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
-`XDG_CONFIG_HOME` can move the config folder. [Finding the config](docs/how-sand-works.md#finding-the-config) says how, and what sand logs when it finds the config.
+`XDG_CONFIG_HOME` can move the config folder. _How sand works_ says how under [Finding the config](docs/how-sand-works.md#finding-the-config), and what sand logs when it finds the config.
 
 ## Setup guides
 
@@ -137,7 +137,7 @@ Each page adds one thing to what comes before it in its row. Read these pages in
 | Start at boot as a user of its own, whether or not anyone signs in | Install, the Quick start without its last two commands, then [docs/headless-mac.md](docs/headless-mac.md) |
 | Set up an EC2 Mac from its user data | The GitHub App section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
 
-Two pages add to any of these: a key store for the GitHub App key, as [Loading the key from a key store](#loading-the-key-from-a-key-store) says, and _Hardening a sand host_, which the warning at the top links.
+Two pages add to any of these: a key store for the GitHub App key, which the [Loading the key from a key store](#loading-the-key-from-a-key-store) section sets up, and _Hardening a sand host_, which the warning at the top links.
 
 ## Logs
 
@@ -190,7 +190,7 @@ sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that st
 
 ## Configuration
 
-The config is a YAML file. The [Quick start](#quick-start) shows the smallest one, and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does.
 
 ### VM source
 
@@ -480,7 +480,7 @@ runners:
 
 Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
 
-`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`, which [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) sets up. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
+`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. The steps for either are under [Installing Softnet](docs/guest-host-isolation.md#installing-softnet). The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
 
 Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Hardening a sand host_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
 

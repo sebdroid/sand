@@ -11,7 +11,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
 - It stops when you sign out, and a job that is still running fails.
 - The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, installing Softnet and removing an older setup.
-- macOS may ask whether sand may use the local network, which it never asks a daemon. [The local network question](#the-local-network-question) says what to look for.
+- macOS may ask whether sand may use the local network, which it never asks a daemon. See [The local network question](#the-local-network-question) for what to look for.
 
 ## Before you start
 
@@ -31,7 +31,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 
   If that agent is also running for another user, it stops when that user signs out.
 - Install Tart and sand, and put the key and config in place, as the README's Install and Quick start describe. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
-- If a runner in your config sets `vm.run.softnet`, install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes.
+- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
 - Stop any `sand run` that is still open in a Terminal window from the Quick start, with Control-C. While it runs, it holds the record of on-demand runners, so the agent's sand would exit and launchd would start it again every 30 seconds.
 - Clone this repository and stay in its folder, because the agent's template is in it:
 
@@ -194,7 +194,7 @@ To stop sand without failing a job, ask it to drain to a stop:
 launchctl kill SIGUSR1 gui/$(id -u)/dev.sand.agent
 ```
 
-sand takes no new jobs, lets the running ones finish and stops its VMs, and then writes a line to `sand.log` that starts with `drain to stop: done`. It does not exit after that, but waits, serving nothing, until you stop it as under Stop. sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts again before then, for example at your next sign-in, serves nothing either. After that, Start deletes the request sand kept and serves again. Only a sand whose `sand run --help` names SIGUSR1 can drain, and an older one ends at once without cleaning up. [Draining to a stop](../README.md#draining-to-a-stop) has the rest.
+sand takes no new jobs, lets the running ones finish and stops its VMs, and then writes a line to `sand.log` that starts with `drain to stop: done`. It does not exit after that, but waits, serving nothing, until you stop it as under Stop. sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts again before then, for example at your next sign-in, serves nothing either. After that, Start deletes the request sand kept and serves again. Only a sand whose `sand run --help` names SIGUSR1 can drain, and an older one ends at once without cleaning up. The README's [Draining to a stop](../README.md#draining-to-a-stop) section has the rest.
 
 ## Start
 
@@ -227,7 +227,7 @@ To apply a changed config, a rotated key or a new sand binary without losing a j
 launchctl kill SIGHUP gui/$(id -u)/dev.sand.agent
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A reload keeps the command line and environment that sand started with, and launchd does not read a loaded plist again, so a change to the plist needs a stop and then the block under Install and start the launch agent again.
+sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. A reload keeps the command line and environment that sand started with, and launchd does not read a loaded plist again, so a change to the plist needs a stop and then the block under Install and start the launch agent again.
 
 ## Upgrade
 

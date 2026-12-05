@@ -261,7 +261,7 @@ struct AgentSetupFilesTests {
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
         #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
         #expect(!guide.contains("DHCP lease line"))
-        #expect(guide.contains("install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes"))
+        #expect(guide.contains("install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
     }
 
     // Two copies of sand would each count on the Mac's two macOS VMs.
