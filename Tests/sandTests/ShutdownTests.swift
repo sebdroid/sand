@@ -252,11 +252,15 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
 
     @Test func secondSignalExitsImmediately() async {
         await #expect(processExitsWith: .exitCode(130)) {
+            let (shutdownStarted, started) = AsyncStream.makeStream(of: Void.self)
             let handler = SignalHandler(signals: [SIGTERM, SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
+                started.yield()
                 try? await Task.sleep(for: .seconds(60))
             }
             kill(getpid(), SIGTERM)
-            try await Task.sleep(for: .milliseconds(200))
+            for await _ in shutdownStarted {
+                break
+            }
             kill(getpid(), SIGINT)
             try await Task.sleep(for: .seconds(30))
             withExtendedLifetime(handler) {}
@@ -356,9 +360,7 @@ private actor DeregistrationProbe {
         let work = Task<Void, Error> {}
         let shutdown = Task { await Run.stopRunners(work, controls: [], coordinators: [coordinator]) }
         await gate.waitUntilEntered()
-        for _ in 0..<200 where await probe.deletedAtAttempt.isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil("the first deregistration") { await !probe.deletedAtAttempt.isEmpty }
         await gate.release()
         await shutdown.value
         #expect(await probe.deletedAtAttempt == [false, true])
@@ -425,9 +427,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
             sshWaitInterval: 0.001
         )
         let work = Task<Void, Error> { try await runner.run() }
-        for _ in 0..<2_500 where host.callCount("--jitconfig") == 0 {
-            try await Task.sleep(nanoseconds: 2_000_000)
-        }
+        try await waitUntil("run.sh") { host.callCount("--jitconfig") > 0 }
         #expect(host.callCount("--jitconfig") == 1)
 
         await Run.stopRunners(work, controls: [control], coordinators: [coordinator])

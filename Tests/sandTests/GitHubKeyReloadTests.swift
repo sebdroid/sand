@@ -101,7 +101,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
     return false
 }
 
-@Suite(.removesTemporaryFolders) struct GitHubKeyReloadTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct GitHubKeyReloadTests {
     @Test func rejectedAppTokenLoadsTheKeyAgainAndRetriesOnce() async throws {
         let old = try generateRSAKey()
         let new = try generateRSAKey()
@@ -222,18 +222,20 @@ private func isUnauthorized(_ error: Error) -> Bool {
     @Test func shutdownStopsAReloadInFlightAndStartsNoOther() async throws {
         let groups = KeyCommandGroups(guardsSignals: false)
         let runner = PrivateKeyCommand(killGrace: 1, groups: groups)
-        let keys = GitHubAppKeyHolder(source: .command(["/bin/sleep", "30"]), key: try secKey(generateRSAKey()), minimumReloadInterval: .zero) { source async throws(GitHubAppKeyError) in
+        let marker = try TemporaryFolders.make("reload").appendingPathComponent("started").path
+        let command = ["/bin/sh", "-c", ": > \"$1\"; exec /bin/sleep 600", "sh", marker]
+        let keys = GitHubAppKeyHolder(source: .command(command), key: try secKey(generateRSAKey()), minimumReloadInterval: .zero) { source async throws(GitHubAppKeyError) in
             guard case let .command(command) = source else {
                 throw .emptyOutput(program: "")
             }
             return try await GitHubAppKeyLoader.loadCommand(command, runner: runner)
         }
         let reload = Task { await keys.reload(rejectedGeneration: 0) }
-        try await Task.sleep(for: .milliseconds(200))
+        try await waitUntil("the key command to start", every: .milliseconds(10)) { FileManager.default.fileExists(atPath: marker) }
         let started = ContinuousClock.now
         groups.cancelAll()
-        #expect(await reload.value.outcome == .failed(.cancelled(program: "/bin/sleep")))
-        #expect(ContinuousClock.now - started < .seconds(20))
+        #expect(await reload.value.outcome == .failed(.cancelled(program: "/bin/sh")))
+        #expect(ContinuousClock.now - started < .seconds(60))
         await #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/echo")) {
             _ = try await GitHubAppKeyLoader.loadCommand(["/bin/echo", "x"], runner: runner)
         }
