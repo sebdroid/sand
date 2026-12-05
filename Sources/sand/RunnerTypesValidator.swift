@@ -110,12 +110,7 @@ extension ConfigValidator {
                 }
             }
             Self.appIssues(appId: server.appId, clientId: server.clientId, prefix: "").forEach(error)
-            let keyPath = server.privateKeyPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if keyPath.isEmpty {
-                error("privateKeyPath is required.")
-            } else if let problem = Self.privateKeyProblem(keyPath) {
-                error(problem)
-            } else {
+            if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, prefix: nil, issues: &serverIssues) {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }
             var host: GitHubHost?

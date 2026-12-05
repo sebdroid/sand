@@ -75,7 +75,7 @@ final class MacOSGuestLimitTests {
         ]).isEmpty)
     }
 
-    @Test func doctorReportsTheWarning() throws {
+    @Test func doctorReportsTheWarning() async throws {
         let entries = ["a", "b", "c"].map { name in
             """
               - name: \(name)
@@ -92,7 +92,7 @@ final class MacOSGuestLimitTests {
         }
         let path = try writeTempFile(contents: "runners:\n" + entries.joined(separator: "\n"), suffix: ".yml").path
         let doctor = try Doctor.parse([])
-        let issues = doctor.checkConfig(at: path, explicit: true)
+        let issues = await doctor.checkConfig(at: path, explicit: true)
         #expect(issues.contains { $0.severity == .warning && $0.message.hasPrefix("runners a, b, c boot macOS guests") })
     }
 

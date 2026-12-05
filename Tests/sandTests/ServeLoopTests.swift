@@ -35,10 +35,14 @@ private final class LoopFixture: Sendable {
         )
     }
 
-    func loop(replacement: SignalHandler.ReplaceOutcome? = nil, stopHangs: Bool = false, launchPath: String? = "/usr/local/bin/sand") -> ServeLoop {
+    func loop(replacement: SignalHandler.ReplaceOutcome? = nil, stopHangs: Bool = false, launchPath: String? = "/usr/local/bin/sand", makeFails: Bool = false) -> ServeLoop {
         ServeLoop(
             controller: controller,
             makeSetup: { [self] config, runs in
+                if makeFails {
+                    log.append("make failed")
+                    throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
+                }
                 let setup = setups.withLock { all -> FakeSetup in
                     let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty)
                     all.append(setup)
@@ -122,6 +126,17 @@ struct ServeLoopTests {
 
         f.setup(2)?.finished.open()
         try await running.value
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    // A signal stops a key command that the setup is waiting for, so the failure must not exit before the shutdown does.
+    @Test func aSetupThatFailsWaitsForAShutdownUnderWay() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(makeFails: true)
+
+        await #expect(throws: CommandFailure.self) { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+
+        #expect(f.log.entries == ["make failed"])
         #expect(f.shutdownWaits.withLock { $0 } == 1)
     }
 

@@ -11,7 +11,7 @@ struct TemporaryFoldersTests {
             try ConfigTests().parsesConfigAndExpandsPaths()
             try LogSafetyTests().writeAppendsLineToHandle()
             try OnDemandStateStoreTests().aLeftoverTemporaryFileIsIgnored()
-            try ReloadCheckTests().aMissingKeyFileIsAnEnvironmentProblemThatComesRightOnceTheKeyLands()
+            try await ReloadCheckTests().aMissingKeyFileIsAnEnvironmentProblemThatComesRightOnceTheKeyLands()
             await ChildValidateTests().aPassingValidateIsNoProblemAndItsFileIsGone()
             try await RunnerObserverTests().aWarmRunnerReportsBootingStartedBothMarkersAndFinishedWithTheExitCode()
             try await OnDemandSchedulerTests().aClientPollsNoSoonerThanItsInterval()

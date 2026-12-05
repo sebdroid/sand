@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Synchronization
 @testable import sand
 
@@ -162,4 +163,82 @@ final class EventLog: Sendable {
     func last(_ prefix: String) -> Int? {
         entries.lastIndex { $0.hasPrefix(prefix) }
     }
+}
+
+struct GeneratedRSAKey {
+    let pem: String
+    let publicKey: SecKey
+}
+
+func generateRSAKey() throws -> GeneratedRSAKey {
+    let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048]
+    guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, nil),
+          let publicKey = SecKeyCopyPublicKey(privateKey),
+          let der = SecKeyCopyExternalRepresentation(privateKey, nil) as Data? else {
+        throw NSError(domain: "generateRSAKey", code: 1)
+    }
+    var lines = ["-----BEGIN RSA PRIVATE KEY-----"]
+    var rest = Substring(der.base64EncodedString())
+    while !rest.isEmpty {
+        lines.append(String(rest.prefix(64)))
+        rest = rest.dropFirst(64)
+    }
+    lines.append("-----END RSA PRIVATE KEY-----")
+    return GeneratedRSAKey(pem: lines.joined(separator: "\n") + "\n", publicKey: publicKey)
+}
+
+func jwtVerifies(_ token: String, with publicKey: SecKey) throws -> Bool {
+    let parts = token.split(separator: ".").map(String.init)
+    guard parts.count == 3 else {
+        throw TestHelperError.invalidTokenPartsCount
+    }
+    return SecKeyVerifySignature(
+        publicKey,
+        .rsaSignatureMessagePKCS1v15SHA256,
+        Data("\(parts[0]).\(parts[1])".utf8) as CFData,
+        try base64URLDecode(parts[2]) as CFData,
+        nil
+    )
+}
+
+func githubRunner(name: String, privateKeyPath: String? = nil, privateKeyCommand: [String]? = nil) -> Config.RunnerConfig {
+    let github = GitHubProvisionerConfig(
+        appId: 1,
+        organization: "acme",
+        repository: nil,
+        privateKeyPath: privateKeyPath,
+        privateKeyCommand: privateKeyCommand,
+        runnerName: name,
+        extraLabels: nil
+    )
+    return Config.RunnerConfig(
+        name: name,
+        vm: Config.VM(
+            source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
+            hardware: nil,
+            mounts: [],
+            cache: nil,
+            run: .default,
+            diskSizeGb: nil,
+            ssh: .standard
+        ),
+        provisioner: Config.Provisioner(type: .github, script: nil, github: github),
+        preRun: nil,
+        postRun: nil,
+        stopAfter: nil,
+        healthCheck: nil
+    )
+}
+
+// One real key for the whole run, for tests whose key files sand now loads.
+let testKeyPEM: String = {
+    do {
+        return try generateRSAKey().pem
+    } catch {
+        fatalError("could not generate a test key: \(error)")
+    }
+}()
+
+func loadAppKeys(_ runners: [Config.RunnerConfig]) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
+    try await GitHubAppKeys.load(GitHubAppKeys.uses(in: Config(runners: runners)))
 }

@@ -24,7 +24,7 @@ struct StartCheck {
 enum ReloadProblemKind: Sendable, Equatable {
     // Stays wrong until the file changes.
     case content
-    // Can come right by itself: a tool, a key, the lock, or the program that checks the config.
+    // Can come right by itself: a tool, a key file or command, the lock, or the program that checks the config.
     case environment
 }
 
@@ -49,7 +49,7 @@ struct ReloadCheck: Sendable {
     let logger: Logger
     var missingCommands: @Sendable ([String]) -> [String] = { DependencyChecker.missingCommands($0) }
 
-    func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) -> ReloadVerdict {
+    func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
         let config: Config
         switch Self.fileChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
         case .valid(let checked):
@@ -63,7 +63,7 @@ struct ReloadCheck: Sendable {
         }
         let detector = guestDetector
         do {
-            try RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
+            try await RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
         } catch {
             return .invalid(.environment, Self.describe(error))
         }
