@@ -139,9 +139,9 @@ struct RunSetup: Sendable {
         store != nil
     }
 
-    // The parts of make that can throw, with no side effect but a lock taken and given back and each key loaded and
-    // dropped: what a reload checks before it gives up any runner. A process that holds the state file cannot take
-    // its lock a second time. The keys come last, since loading one can run a command.
+    // The parts of make that can throw, with no side effect but a lock taken and given back and each key and secret
+    // loaded and dropped: what a reload checks before it gives up any runner. A process that holds the state file
+    // cannot take its lock a second time. The keys and secrets come last, since loading one can run a command.
     static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws {
         let plan = RunPlan(config: config, only: only, guest: guest)
         let uses = try keyUses(config: config, only: only, guest: guest)
@@ -156,6 +156,7 @@ struct RunSetup: Sendable {
             }
         }
         _ = try await loadKeys(uses)
+        _ = try await ScriptSecretLoader.loadAll(config: config, only: only)
     }
 
     // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
@@ -210,6 +211,7 @@ struct RunSetup: Sendable {
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
         let plan = RunPlan(config: config, only: only, guest: guest)
+        let scriptInputs = try await ScriptSecretLoader.loadAll(config: config, only: only)
         let opened: (store: OnDemandStateStore, state: OnDemandState)?
         do {
             opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
@@ -366,7 +368,8 @@ struct RunSetup: Sendable {
                 leftovers: leftovers,
                 registrations: registrations,
                 carriedRuns: carried,
-                sshFiles: sshFiles
+                sshFiles: sshFiles,
+                scriptInput: warm.scriptEntry.flatMap { scriptInputs[config.script[$0].name] } ?? ScriptInput()
             ))
         }
         let orphans = warmStart.orphanLocks.map { vm, lock in

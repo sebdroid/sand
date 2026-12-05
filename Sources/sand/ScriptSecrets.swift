@@ -29,3 +29,89 @@ struct ScriptInput: Sendable {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
+
+enum ScriptSecretError: Error, Equatable, CustomStringConvertible {
+    case unreadableFile(path: String, reason: String)
+    case command(GitHubAppKeyError)
+    case empty
+    case lineBreak
+
+    var description: String {
+        switch self {
+        case let .unreadableFile(path, reason):
+            return "could not read \(path): \(reason)"
+        case let .command(error):
+            return error.description
+        case .empty:
+            return "the value is empty"
+        case .lineBreak:
+            return "the value holds a line break or a NUL byte, which the command could not read as one line"
+        }
+    }
+}
+
+// Each secret is read on the Mac, at start and at each reload's check, the file one directly and the command one
+// as a privateKeyCommand is run: without a shell, in a process group of its own, with the same time limit.
+enum ScriptSecretLoader {
+    static func load(_ secret: Config.ScriptSecret, runner: PrivateKeyCommand = PrivateKeyCommand()) async throws(ScriptSecretError) -> String {
+        var bytes: [UInt8]
+        if let command = secret.command {
+            do {
+                let program = try PrivateKeyCommand.resolve(command.first ?? "")
+                bytes = try await runner.run(program: program, arguments: Array(command.dropFirst()))
+            } catch {
+                throw .command(error)
+            }
+        } else {
+            let path = secret.path ?? ""
+            do {
+                bytes = Array(try Data(contentsOf: URL(fileURLWithPath: path)))
+            } catch {
+                throw .unreadableFile(path: path, reason: fileErrorReason(error))
+            }
+        }
+        defer { bytes.zeroize() }
+        return try value(from: bytes)
+    }
+
+    // Trailing line ends are dropped, as a file or a command usually ends with one.
+    static func value(from bytes: [UInt8]) throws(ScriptSecretError) -> String {
+        var end = bytes.endIndex
+        while end > bytes.startIndex, bytes[end - 1] == UInt8(ascii: "\n") || bytes[end - 1] == UInt8(ascii: "\r") {
+            end -= 1
+        }
+        let kept = bytes[bytes.startIndex..<end]
+        guard !kept.isEmpty else {
+            throw .empty
+        }
+        guard !kept.contains(where: { $0 == UInt8(ascii: "\n") || $0 == UInt8(ascii: "\r") || $0 == 0 }) else {
+            throw .lineBreak
+        }
+        return String(decoding: kept, as: UTF8.self)
+    }
+
+    // The secrets of each served entry that keeps a VM running, by entry name. The first one that cannot be read
+    // stops the start, or refuses the reload, with the line sand doctor prints for it.
+    static func loadAll(config: Config, only: [String], runner: PrivateKeyCommand = PrivateKeyCommand()) async throws -> [String: ScriptInput] {
+        var inputs: [String: ScriptInput] = [:]
+        for entry in config.script where entry.resolvedWarm > 0 && Config.serves(entry.name, only: only) {
+            var input = ScriptInput()
+            for name in entry.secretNames {
+                guard let secret = entry.secrets[name] else {
+                    continue
+                }
+                do {
+                    input.secrets.append(.init(name: name, value: try await load(secret, runner: runner)))
+                } catch {
+                    throw CommandFailure(problems: [failureLine(entry: entry, name: name, secret: secret, error)])
+                }
+            }
+            inputs[entry.name] = input
+        }
+        return inputs
+    }
+
+    static func failureLine(entry: Config.ScriptEntry, name: String, secret: Config.ScriptSecret, _ error: ScriptSecretError) -> String {
+        "\(entry.label): secrets.\(name).\(secret.setting): \(error)"
+    }
+}

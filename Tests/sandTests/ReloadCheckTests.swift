@@ -51,6 +51,31 @@ import Testing
         #expect(config.runners.map(\.name) == ["slot"])
     }
 
+    // A token rotated at the source is read again at each reload, so one that cannot be read keeps the running config.
+    @Test func aCandidateWhoseSecretCannotBeReadIsRefusedAsAHostProblem() async throws {
+        let root = Self.newRoot()
+        let token = try writeTempFile(contents: "token\n")
+        let yaml = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } } }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { command: [/usr/bin/false] }, FILE: { path: \(token.path) } } }
+            """
+        let verdict = await checker(root).check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected a host problem, got \(verdict)")
+            return
+        }
+        #expect(problems.count == 1)
+        #expect(problems.first?.hasPrefix("script pool: secrets.TOKEN.command: /usr/bin/false exited with status 1") == true)
+
+        let fixed = yaml.replacingOccurrences(of: "[/usr/bin/false]", with: "[/bin/echo, rotated]")
+        guard case .valid = await checker(root).check(snapshot(fixed), holdsStateLock: false) else {
+            Issue.record("expected the fixed candidate to pass")
+            return
+        }
+    }
+
     @Test func validatorErrorsComeBackAsTheTextsValidatePrints() async {
         let verdict = await checker().check(snapshot(Self.script + "\n    preRun: \" \""), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {

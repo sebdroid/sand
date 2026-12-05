@@ -5,7 +5,7 @@ import Testing
 
 // One script entry's warm loop over fakes: a Tart host, script sessions the test ends, a drain command whose answers
 // the test picks, and a drain handle whose waits are short.
-private final class ScriptLoop: Sendable {
+final class ScriptLoop: Sendable {
     let log = EventLog()
     let lines: LogLines
     let host: FakeVMHost
@@ -22,11 +22,25 @@ private final class ScriptLoop: Sendable {
         healthCheck: Config.HealthCheck = Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600),
         drainSleep: @escaping WarmDrainHandle.Sleep = { _ in try await Task.sleep(for: .milliseconds(5)) },
         secrets: [ScriptInput.Secret] = [],
-        stopAfter: Int? = nil
+        stopAfter: Int? = nil,
+        ends: ProcessResult? = nil
     ) throws {
         lines = try LogLines()
         host = FakeVMHost(vmName: "pool-1", log: log)
         sessions = Sessions(log: log)
+        if let ends {
+            host.onStart("agent start") { _ in
+                ProcessHandle(
+                    waitAsync: {
+                        guard ends.exitCode == 0 else {
+                            throw ProcessRunnerError.failed(exitCode: ends.exitCode, stdout: ends.stdout, stderr: ends.stderr, command: ["ssh", "agent start"])
+                        }
+                        return ends
+                    },
+                    terminate: {}
+                )
+            }
+        }
         host.onStart("agent start", withLines: { [sessions] _, lines in sessions.handle(lines) })
         host.onExec("stop-agent") { [drainCommand, lines] _ in
             if let text = drainCommand.heldUntil {
@@ -208,6 +222,50 @@ struct ScriptEntryRunTests {
         #expect(await loop.handle.completedRuns == 2)
         task.cancel()
         _ = await task.result
+    }
+
+    // MARK: Secrets
+
+    @Test func secretsArriveOnStandardInputInOrderAndNeverInAnArgument() async throws {
+        let loop = try ScriptLoop(secrets: [.init(name: "A_TOKEN", value: "alpha-secret"), .init(name: "B_TOKEN", value: "beta secret")])
+        let task = loop.start()
+        let script = try await loop.session(1)
+
+        #expect(loop.host.standardInputs.map(\.data) == [Data("alpha-secret\nbeta secret\n".utf8)])
+        let arguments = try #require(loop.host.startedSSHArguments.first { $0.last?.contains("agent start") == true })
+        #expect(!arguments.contains { $0.contains("alpha-secret") || $0.contains("beta secret") })
+        let remote = try #require(arguments.last)
+        let first = try #require(remote.range(of: "read -r A_TOKEN"))
+        let second = try #require(remote.range(of: "read -r B_TOKEN"))
+        #expect(first.lowerBound < second.lowerBound)
+        #expect(remote.contains("export A_TOKEN") && remote.contains("export B_TOKEN"))
+        #expect(!loop.lines.lines.contains { $0.contains("alpha-secret") })
+
+        script.end(exitCode: 0)
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aSecretTheCommandPrintsIsRedactedInTheLog() async throws {
+        let loop = try ScriptLoop(secrets: [.init(name: "TOKEN", value: "alpha-secret")], ends: ProcessResult(stdout: "token alpha-secret\n", stderr: "also alpha-secret\n", exitCode: 0))
+        let task = loop.start()
+        try await waitUntil("the command's output") { loop.lines.count("[REDACTED]") >= 2 }
+
+        #expect(!loop.lines.lines.contains { $0.contains("alpha-secret") })
+        task.cancel()
+        _ = await task.result
+    }
+
+    // With stopAfter, the failure ends sand, and its error, which holds the command's standard error, is logged and printed.
+    @Test func aSecretInTheErrorOfAFailedCommandIsRedactedWhereverTheErrorGoes() async throws {
+        let loop = try ScriptLoop(secrets: [.init(name: "TOKEN", value: "alpha-secret")], stopAfter: 1, ends: ProcessResult(stdout: "", stderr: "rejected alpha-secret\n", exitCode: 1))
+
+        let error = await #expect(throws: ProcessRunnerError.self) { try await loop.runner.run() }
+
+        #expect(String(describing: error).contains("rejected [REDACTED]"))
+        #expect(!String(describing: error).contains("alpha-secret"))
+        #expect(loop.lines.count("rejected [REDACTED]") >= 1)
+        #expect(!loop.lines.lines.contains { $0.contains("alpha-secret") })
     }
 
     // MARK: Drains
