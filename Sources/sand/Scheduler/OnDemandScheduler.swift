@@ -14,6 +14,8 @@ struct OnDemandEnvironment: Sendable {
     var healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     let logger: @Sendable (_ label: String) -> Logger
     var sshFiles: SSHFileStore? = nil
+    var toolCacheBuilds: ToolCacheBuilds? = nil
+    var toolCacheAttachment: ToolCacheAttachment = .flockOnly
 }
 
 // Reads every client's queue, runs the picker, boots and stops on-demand runners, and keeps their delays and
@@ -160,6 +162,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var shutdownTask: Task<Void, Never>?
     private var lastForeignCheck: ContinuousClock.Instant?
     private var warnedForeignSizes: Set<String> = []
+    private var builderTask: Task<Void, Never>?
 
     init(
         routes: [ScheduledRoute],
@@ -455,6 +458,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let now = clock.instant()
         let route = routesByIndex[warm.info.routeIndex]
         switch phase {
+        case .buildingToolCache:
+            // Like a runner that is gone, with no restart grace and no take, so a job GitHub releases meanwhile can
+            // boot an on-demand runner in a free slot.
+            warm.phase = .gone
+            warm.restartingSince = nil
+            warm.take = nil
+            warm.runnerName = nil
+            for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
+                clients[index].poked = true
+            }
         case .booting:
             warm.phase = .booting
             warm.since = now
@@ -584,6 +597,47 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         logWaiting(decision.waiting)
         await applyStops(decision.stops)
         await applyBoots(decision.boots, jobClients: jobClients)
+        if decision.boots.isEmpty, decision.waiting.isEmpty {
+            await startToolCacheBuild()
+        }
+    }
+
+    // Only in a pass that boots nothing while no job waits, and only in a slot nobody holds, so a build never keeps
+    // a job from a slot. The base is the first served on-demand macOS route in config order whose image is ready.
+    private func startToolCacheBuild() async {
+        guard let builds = environment.toolCacheBuilds, builderTask == nil, !draining, !shuttingDown else {
+            return
+        }
+        let ready = await builds.readyImages
+        guard !ready.isEmpty else {
+            return
+        }
+        for route in routes where route.served && route.onDemand && countsAsMacOS(route) {
+            guard let image = route.runnerConfig.vm.toolCache?.activeImage, route.runnerConfig.vm.toolCache?.builds == true, ready.contains(image),
+                  route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) else {
+                continue
+            }
+            let vm = ToolCacheBuildSpec.builderVM(image: image)
+            guard await slots.takeBuilder(vm) else {
+                return
+            }
+            guard let claim = await builds.claim(image: image, by: vm) else {
+                await slots.release(.builder(vm))
+                return
+            }
+            let base = route.runnerConfig
+            builderTask = Task { [slots] in
+                await builds.build(claim, base: base, slot: "in a free macOS slot")
+                await slots.release(.builder(vm))
+                await self.builderFinished()
+            }
+            return
+        }
+    }
+
+    private func builderFinished() {
+        builderTask = nil
+        requestStep()
     }
 
     // The take is noted with the first view that shows busy, so no pass sees one without the other, unless a
@@ -922,7 +976,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             guestDetector: environment.guestDetector,
             coordinator: VMShutdownCoordinator(destroyer: destroyer, logger: hostLogger),
             control: control,
-            toolCache: ToolCacheDisk(detector: environment.guestDetector),
+            toolCache: ToolCacheDisk(detector: environment.guestDetector, attachment: environment.toolCacheAttachment),
             sshRetryDelays: environment.sshRetryDelays,
             sshWaitInterval: environment.sshWaitInterval,
             healthCheckProbeTimeout: environment.healthCheckProbeTimeout,
@@ -1205,12 +1259,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // The ledger leaves out the names it holds itself when it is told about foreign VMs.
     private func heldNames() async -> Set<String> {
-        Set(await slots.holders().compactMap { holder -> String? in
-            if case .foreign = holder {
-                return nil
-            }
-            return holder.name
-        })
+        await slots.heldNames()
     }
 
     // Images are pulled one at a time outside any slot, so a first pull of a large image holds no slot. Every due

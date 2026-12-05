@@ -10,10 +10,12 @@ actor MacOSSlots {
         case onDemand(String)
         case kept(String)
         case foreign(String)
+        // A tool cache build in a slot nobody else held, named after its builder VM.
+        case builder(String)
 
         var name: String {
             switch self {
-            case let .warm(name), let .onDemand(name), let .kept(name), let .foreign(name):
+            case let .warm(name), let .onDemand(name), let .kept(name), let .foreign(name), let .builder(name):
                 return name
             }
         }
@@ -25,6 +27,8 @@ actor MacOSSlots {
     private let reservationOrder: [String]
     private var adoptedKept: Set<String> = []
     private var foreign: [String] = []
+    // The builder VM a warm runner runs in its own slot, so the VM is never counted as foreign.
+    private var builders: [String: String] = [:]
     private var waiters: [String: CheckedContinuation<Void, Error>] = [:]
     private var changeContinuations: [UUID: AsyncStream<Void>.Continuation] = [:]
 
@@ -88,7 +92,7 @@ actor MacOSSlots {
             if adoptedKept.remove(name) != nil, !pendingWarm.contains(name) {
                 restoreReservation(name)
             }
-        case .onDemand:
+        case .onDemand, .builder:
             held.removeAll { $0 == holder }
         }
         grantWaiting()
@@ -106,6 +110,28 @@ actor MacOSSlots {
         }
         held.append(.onDemand(name))
         return true
+    }
+
+    // A tool cache build takes only a slot that nobody holds, reserves, waits for or uses unknown to sand, as an
+    // on-demand boot does.
+    func takeBuilder(_ vm: String) -> Bool {
+        if held.contains(.builder(vm)) {
+            return true
+        }
+        guard freeForOnDemand() > 0 else {
+            return false
+        }
+        held.append(.builder(vm))
+        return true
+    }
+
+    func setBuilder(_ vm: String?, in holder: String) {
+        builders[holder] = vm
+    }
+
+    // Every VM name a slot here stands for, builders in warm slots included.
+    func heldNames() -> Set<String> {
+        Set(held.map(\.name)).union(builders.values)
     }
 
     // A leftover VM of a warm entry that runs at start. It takes the entry's own warm slot when the entry's place in
@@ -139,8 +165,7 @@ actor MacOSSlots {
     }
 
     func setForeign(_ names: Set<String>) {
-        let heldNames = Set(held.map(\.name))
-        foreign = names.subtracting(heldNames).sorted()
+        foreign = names.subtracting(heldNames()).sorted()
     }
 
     // Whether a warm entry holds its slot or gets one once on-demand and kept VMs end, without waiting for another warm

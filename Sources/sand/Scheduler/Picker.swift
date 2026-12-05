@@ -952,10 +952,14 @@ private struct PickerPass {
             return "route \(route.title) runs Linux and has no cap"
         case .slot:
             let holders = input.macOSHolders.map { holder in
-                if case let .foreign(name) = holder {
+                switch holder {
+                case let .foreign(name):
                     return "\(name), which sand did not start"
+                case let .builder(name):
+                    return "\(name), a tool cache build"
+                default:
+                    return holder.name
                 }
-                return holder.name
             }
             return holders.isEmpty ? "no free macOS slot" : "no free macOS slot (held by \(holders.joined(separator: ", ")))"
         case .routeCap(let cap):

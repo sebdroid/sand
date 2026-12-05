@@ -63,6 +63,11 @@ layout=$(head -n 1 "$MARKER" 2> /dev/null | tr -cd '0-9')
 if [ -n "$layout" ] && [ "$layout" -gt 1 ]; then
   stop 5 "the disk's layout version is $layout, and this sand reads version 1"
 fi
+# Files on the volume belong to the user that built it; another user can read them but cannot install into them.
+builder=$(sed -n 's/^uid=//p' "$MARKER" 2> /dev/null | head -n 1 | tr -cd '0-9')
+if [ -n "$builder" ] && [ "$builder" != "$(id -u)" ]; then
+  say "note the tool cache was built by uid $builder and this job runs as uid $(id -u), so it can read the cached tools but not install into them, such as pip into Python's framework"
+fi
 
 envs=$("$LOGIN_SHELL" -lc 'printf "\nSAND_TC_ENV_TC=%s\nSAND_TC_ENV_AGENT=%s\nSAND_TC_ENV_AC=%s\n" "${RUNNER_TOOL_CACHE:-}" "${AGENT_TOOLSDIRECTORY:-}" "${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-}"' < /dev/null 2> /dev/null)
 named() { printf '%s\n' "$envs" | sed -n "s/^SAND_TC_ENV_$1=//p" | tail -n 1; }

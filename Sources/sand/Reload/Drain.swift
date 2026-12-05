@@ -59,13 +59,15 @@ actor Drain: ReloadDrain {
     private let handles: [WarmDrainHandle]
     private let scheduler: OnDemandScheduler?
     private let budgets: [String: RunBudget]
+    private let builds: ToolCacheBuilds?
     private(set) var draining = false
     private(set) var purpose = DrainPurpose.reload
 
-    init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil, budgets: [String: RunBudget] = [:]) {
+    init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil, budgets: [String: RunBudget] = [:], builds: ToolCacheBuilds? = nil) {
         self.handles = handles
         self.scheduler = scheduler
         self.budgets = budgets
+        self.builds = builds
     }
 
     // A drain to stop that begins during a reload's drain takes it over as it is, and is never called off or turned
@@ -77,6 +79,7 @@ actor Drain: ReloadDrain {
         }
         draining = true
         self.purpose = purpose
+        await builds?.cancelAll(reason: self.purpose.goal)
         await scheduler?.beginDrain(purpose: self.purpose)
         for handle in handles {
             await handle.drain(purpose: self.purpose)
@@ -98,6 +101,7 @@ actor Drain: ReloadDrain {
             return
         }
         await scheduler?.endDrain()
+        await builds?.endDrain()
     }
 
     func status() async -> DrainStatus {

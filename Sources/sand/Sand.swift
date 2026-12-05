@@ -175,6 +175,9 @@ struct Run: AsyncParsableCommand {
                     keys: keys,
                     carriedRuns: carriedRuns,
                     sshFiles: sshFiles,
+                    toolCacheHTTP: SystemToolCacheHTTP(),
+                    toolCacheAttachment: .system,
+                    configPath: snapshot.path,
                     logger: logger
                 )
             },
@@ -331,11 +334,14 @@ struct Run: AsyncParsableCommand {
         _ work: Task<Void, Error>,
         slots: [WarmSlot],
         scheduler: OnDemandScheduler? = nil,
+        builds: ToolCacheBuilds? = nil,
         reportLimit: Duration = RunnerControl.reportLimit,
         logger: Logger? = nil,
         sparingLeftovers: Bool = false
     ) async -> Bool {
         let deadline = ContinuousClock.now + reportLimit
+        // A build holds no job, so it is cancelled and cleaned up at once, well inside the stop's limit.
+        await builds?.cancelAll(reason: "the stop")
         if sparingLeftovers {
             for slot in slots {
                 await slot.coordinator.spareLeftovers()

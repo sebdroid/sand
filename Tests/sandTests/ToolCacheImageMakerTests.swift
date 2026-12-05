@@ -122,6 +122,7 @@ struct ToolCacheImageMakerTests {
         #expect(ToolCacheAttachment.images(fromInfo: plist) == ["/images/cache.img", "/other.dmg"])
         #expect(ToolCacheAttachment(attachedImages: { ["/images/cache.img"] }).isAttached("/images/cache.img"))
         #expect(!ToolCacheAttachment.flockOnly.isAttached("/images/cache.img"))
+        #expect(!ToolCacheAttachment(attachedImages: { ["/images/cache.img"] }).isAttached("/images/cache.img", askHdiutil: false))
     }
 
     @Test func anotherProbeAtTheSameMomentIsNotAnAttachedImage() throws {
@@ -131,5 +132,22 @@ struct ToolCacheImageMakerTests {
         defer { close(descriptor) }
         #expect(flock(descriptor, LOCK_SH | LOCK_NB) == 0)
         #expect(!ToolCacheAttachment.flockHeld(files.template))
+    }
+
+    @Test func aHandMadeImageIsNeverAskedOfHdiutilWhenAVMBoots() throws {
+        let folder = try TemporaryFolders.make("tart")
+        let image = try TemporaryFolders.make("images").appendingPathComponent("cache.img").path
+        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+        let asked = Box(0)
+        let attachment = ToolCacheAttachment(attachedImages: { asked.update { $0 += 1 }; return [image] })
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: folder), refusals: ToolCacheRefusals(), attachment: attachment, building: ToolCacheBuildStatus())
+        func vm(_ build: Bool?) -> Config.VM {
+            Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: Config.SSH(user: "admin", password: "admin", port: 22, verify: .off), guest: "macos", toolCache: Config.ToolCache(image: image, enabled: true, build: build))
+        }
+        let logger = Logger(label: "host.slot", minimumLevel: .debug, sink: try LogLines().sink)
+        _ = disk.prepare(vm: "slot", config: vm(nil), logger: logger)
+        #expect(asked.get == 0)
+        #expect(disk.prepare(vm: "slot", config: vm(true), logger: logger) == nil)
+        #expect(asked.get == 1)
     }
 }

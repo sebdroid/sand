@@ -138,6 +138,7 @@ struct RunSetup: Sendable {
     var recordRegistrations: GitHubRegistrations? = nil
     let keys: GitHubAppKeys
     var scriptInputs = ScriptInputs()
+    var toolCacheBuilds: ToolCacheBuilds? = nil
 
     var holdsStateLock: Bool {
         store != nil
@@ -215,6 +216,9 @@ struct RunSetup: Sendable {
         hostFacts: HostFacts = .thisMac,
         hostReading: HostReading = SystemHostReading(),
         diskReading: DiskReading = SystemDiskReading(),
+        toolCacheHTTP: ToolCacheHTTP? = nil,
+        toolCacheAttachment: ToolCacheAttachment = .flockOnly,
+        configPath: String? = nil,
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -290,6 +294,17 @@ struct RunSetup: Sendable {
         let credentials = GitHubCredentialCache()
         let holds = GitHubHolds()
         let apps = RecordCleanup.apps(config: config)
+        // Without an HTTP client nothing is built, so a setup made in a test never reaches GitHub.
+        let toolCacheBuilds = toolCacheHTTP.flatMap { http in
+            makeToolCacheBuilds(
+                config: config, only: only, plan: plan, guest: guest, keys: keys, credentials: credentials,
+                environment: ToolCacheBuildEnvironment(
+                    processRunner: processRunner, guestDetector: guestDetector, imageRefresh: imageRefresh, http: http,
+                    attachment: toolCacheAttachment, sshFiles: sshFiles, configPath: configPath, logger: makeLogger("sand.tool-cache")
+                ),
+                stateDirectory: stateDirectory
+            )
+        }
         var session: URLSessionProtocol?
         var shared: GitHubRegistrations?
         if records != nil || warmStart.needsOthers(apps: apps) {
@@ -351,7 +366,9 @@ struct RunSetup: Sendable {
                     provisioner: provisioner,
                     guestDetector: guestDetector,
                     logger: makeLogger,
-                    sshFiles: sshFiles
+                    sshFiles: sshFiles,
+                    toolCacheBuilds: toolCacheBuilds,
+                    toolCacheAttachment: toolCacheAttachment
                 ),
                 topLevelPollInterval: .seconds(topLevel),
                 logger: schedulerLogger
@@ -433,7 +450,9 @@ struct RunSetup: Sendable {
                 carriedRuns: carried,
                 sshFiles: sshFiles,
                 scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
-                budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] }
+                budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] },
+                toolCacheBuilds: toolCacheBuilds,
+                toolCacheAttachment: toolCacheAttachment
             ))
         }
         let orphans = warmStart.orphanLocks.map { vm, lock in
@@ -458,14 +477,42 @@ struct RunSetup: Sendable {
             scheduler: scheduler,
             servesOnDemand: plan.servesOnDemand,
             store: records?.store,
-            drain: Drain(handles: handles, scheduler: scheduler, budgets: budgets),
+            drain: Drain(handles: handles, scheduler: scheduler, budgets: budgets, builds: toolCacheBuilds),
             stopLogger: makeLogger("sand.shutdown"),
             orphans: orphans,
             warmLocks: Array(warmStart.locks.values) + Array(warmStart.orphanLocks.values),
             recordRegistrations: shared,
             keys: keys,
-            scriptInputs: scriptInputs
+            scriptInputs: scriptInputs,
+            toolCacheBuilds: toolCacheBuilds
         )
+    }
+
+    // One build target for each image the served macOS VMs build. actions.add is read with the App of each runner
+    // that clones the image, through the installation token its GitHubService already mints.
+    static func makeToolCacheBuilds(
+        config: Config,
+        only: [String],
+        plan: RunPlan,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        keys: GitHubAppKeys,
+        credentials: GitHubCredentialCache,
+        environment: ToolCacheBuildEnvironment,
+        stateDirectory: URL
+    ) -> ToolCacheBuilds? {
+        let routes = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter { $0.served && $0.onDemand }
+        let vms = plan.warm.map { ($0.config.vm, $0.config.provisioner.github) } + routes.map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
+        let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
+        let targets = ToolCacheBuilds.targets(vms: vms, guest: guest) { github in
+            guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
+                return nil
+            }
+            return { try await service.installationToken() }
+        }
+        guard !targets.isEmpty else {
+            return nil
+        }
+        return ToolCacheBuilds(targets: targets, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory))
     }
 
     // After the runners are stopped, so the state file was flushed under the lock.
@@ -482,6 +529,13 @@ struct RunSetup: Sendable {
     // Records of VM names no slot here uses are settled and asked about beside the slots, and left for the next
     // start once the slots end.
     func run() async throws {
+        if let toolCacheBuilds {
+            let scheduler = self.scheduler
+            await toolCacheBuilds.setOnReady {
+                Task { await scheduler?.step() }
+            }
+            Task { await toolCacheBuilds.start() }
+        }
         let orphans = self.orphans
         let settling: Task<Void, Never>? = orphans.isEmpty ? nil : Task {
             await withTaskGroup(of: Void.self) { group in

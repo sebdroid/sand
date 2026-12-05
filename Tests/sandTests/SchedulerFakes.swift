@@ -206,7 +206,8 @@ final class SchedulerFixture: Sendable {
         hostLive: HostLive? = nil,
         hostDisk: HostDisk? = nil,
         imageRefresh: ImageRefreshCoordinator? = nil,
-        coreSource: String = ""
+        coreSource: String = "",
+        toolCacheBuilds: ToolCacheBuilds? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -255,7 +256,8 @@ final class SchedulerFixture: Sendable {
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,
             logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) },
-            sshFiles: sshFiles
+            sshFiles: sshFiles,
+            toolCacheBuilds: toolCacheBuilds
         )
         scheduler = OnDemandScheduler(
             routes: routes,

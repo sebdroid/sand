@@ -6,6 +6,7 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
     case stateUnreadable(String)
     case recordsLeft([String])
     case locksUnchecked([String])
+    case toolCacheBuilding(pid: Int32)
 
     var description: String {
         switch self {
@@ -17,6 +18,8 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
             return "these runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
         case .locksUnchecked(let vms):
             return "cannot tell whether a running sand holds these VMs: \(vms.joined(separator: ", ")); they were left alone"
+        case .toolCacheBuilding(let pid):
+            return "a tool cache build by pid \(pid) is running; stop sand first"
         }
     }
 
@@ -133,6 +136,15 @@ struct Destroy: AsyncParsableCommand {
         }
         if recordsError == nil, warm.locked {
             recordsError = .runLocked(pid: warm.lockedBy)
+        }
+        // The image, its lock file and its downloads stay: deleting the image is how an operator asks for a rebuild.
+        let toolCacheRoot = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        var building: [ToolCacheGuard.Record] = []
+        if FileManager.default.fileExists(atPath: toolCacheRoot.path) {
+            building = await ToolCacheLeftovers(root: toolCacheRoot, tart: tart, attachment: .flockOnly, logger: logger).cleanAll(listed: nil)
+        }
+        if recordsError == nil, let build = building.first {
+            recordsError = .toolCacheBuilding(pid: build.pid)
         }
         left += warm.left
         if recordsError == nil, !left.isEmpty {
