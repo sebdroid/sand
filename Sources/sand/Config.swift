@@ -300,10 +300,20 @@ struct Config: Decodable, Sendable {
         let softnet: Bool
         let softnetAllow: [String]
         let softnetBlock: [String]
+        let softnetBlockHost: Bool?
 
         static let `default` = RunOptions(noGraphics: true, noClipboard: false, nested: false)
 
-        init(noGraphics: Bool, noClipboard: Bool, nested: Bool, rootDiskOpts: String? = nil, softnet: Bool = false, softnetAllow: [String] = [], softnetBlock: [String] = []) {
+        init(
+            noGraphics: Bool,
+            noClipboard: Bool,
+            nested: Bool,
+            rootDiskOpts: String? = nil,
+            softnet: Bool = false,
+            softnetAllow: [String] = [],
+            softnetBlock: [String] = [],
+            softnetBlockHost: Bool? = nil
+        ) {
             self.noGraphics = noGraphics
             self.noClipboard = noClipboard
             self.nested = nested
@@ -311,6 +321,11 @@ struct Config: Decodable, Sendable {
             self.softnet = softnet
             self.softnetAllow = softnetAllow
             self.softnetBlock = softnetBlock
+            self.softnetBlockHost = softnetBlockHost
+        }
+
+        var blocksHost: Bool {
+            softnetBlockHost ?? false
         }
 
         init(from decoder: Decoder) throws {
@@ -322,6 +337,7 @@ struct Config: Decodable, Sendable {
             self.softnet = try container.decodeIfPresent(Bool.self, forKey: .softnet) ?? false
             self.softnetAllow = try container.decodeIfPresent([String].self, forKey: .softnetAllow) ?? []
             self.softnetBlock = try container.decodeIfPresent([String].self, forKey: .softnetBlock) ?? []
+            self.softnetBlockHost = try container.decodeIfPresent(Bool.self, forKey: .softnetBlockHost)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -332,6 +348,7 @@ struct Config: Decodable, Sendable {
             case softnet
             case softnetAllow
             case softnetBlock
+            case softnetBlockHost
         }
     }
 
