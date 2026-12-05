@@ -23,7 +23,7 @@ private let healthCheckMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
 private let threeProbeErrors = RestartReason.healthCheckFailed("probe failed 3 times in a row")
 private let fastHealthCheck = Config.HealthCheck(command: "true", interval: 0.05, delay: 0)
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ProbeTimeoutTests {
     @Test func runWithTimeoutReturnsTheValue() async throws {
         let value = try await runWithTimeout(5) { 42 }
@@ -51,8 +51,7 @@ struct ProbeTimeoutTests {
     }
 
     @Test func runWithTimeoutTerminatesTheProcess() async throws {
-        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        defer { try? FileManager.default.removeItem(atPath: pidFile) }
+        let pidFile = try TemporaryFolders.make("pid").appendingPathComponent("pid").path
 
         await #expect(throws: TimeoutError.self) {
             try await runWithTimeout(0.5) {

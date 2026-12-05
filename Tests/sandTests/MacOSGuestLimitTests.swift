@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 final class MacOSGuestLimitTests {
     private let home: URL
     private let detector: GuestOSDetector
@@ -11,7 +12,7 @@ final class MacOSGuestLimitTests {
     }
 
     init() throws {
-        home = FileManager.default.temporaryDirectory.appendingPathComponent("tart-home-\(UUID().uuidString)", isDirectory: true)
+        home = TemporaryFolders.path("tart-home")
         for (name, os) in [("mac", "darwin"), ("ubuntu", "linux")] {
             let directory = home.appendingPathComponent("vms/\(name)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

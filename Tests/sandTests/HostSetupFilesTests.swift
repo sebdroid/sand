@@ -5,6 +5,7 @@ import Testing
 // The EC2 Mac setup files set up a real host, so these checks only read them. Each one pins the statements a fix added
 // and their order, and some pin message text, so a comment can change freely but a renamed function, a reworded
 // message or a reshaped statement means updating the check.
+@Suite(.removesTemporaryFolders)
 struct HostSetupFilesTests {
     static let directory = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -267,7 +268,7 @@ struct HostSetupFilesTests {
             """
         let onDemand = try Config.load(path: writeTempFile(contents: types).path)
         let warm = try Config.load(path: writeTempFile(contents: types + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]").path)
-        let detector = GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent("tart-\(UUID().uuidString)"))
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let onDemandTable = RouteTable.lines(onDemand, routes: onDemand.routes(guest: detector.guest(for:)))
         let warmTable = RouteTable.lines(warm, routes: warm.routes(guest: detector.guest(for:)))
 

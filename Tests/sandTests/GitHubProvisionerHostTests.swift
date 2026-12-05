@@ -1,6 +1,7 @@
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubProvisionerHostTests {
     private func configLine(serverUrl: String?, repository: String?) throws -> String? {
         let config = GitHubProvisionerConfig(

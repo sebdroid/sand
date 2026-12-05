@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubRegistrationsTests {
     private static let apiURL = "https://api.example.ghe.com"
     private static let runners = "/orgs/ios/actions/runners"

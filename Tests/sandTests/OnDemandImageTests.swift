@@ -56,7 +56,7 @@ private final class Pulls: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct OnDemandImageTests {
     private static let imageA = "ghcr.io/acme/macos-a:latest"
     private static let imageB = "ghcr.io/acme/macos-b:latest"

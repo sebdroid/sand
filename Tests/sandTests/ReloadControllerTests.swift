@@ -45,7 +45,7 @@ private func restartTarget(_ outcome: ReloadController.Outcome?) -> ReloadTarget
     return nil
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ReloadControllerTests {
     @Test func aSIGHUPWithNoChangeDrainsAndLogsTheChangeLine() async throws {
         let f = try await ControllerFixture()

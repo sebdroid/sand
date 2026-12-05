@@ -26,6 +26,7 @@ final class MockSession: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubServiceTests {
     @Test func repoLevelPaths() async throws {
         let session = MockSession()

@@ -2,11 +2,11 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct LogSafetyTests {
     @Test func writeToUnwritableHandleReturns() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let path = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         FileManager.default.createFile(atPath: path, contents: nil)
-        defer { try? FileManager.default.removeItem(atPath: path) }
         let readOnly = try #require(FileHandle(forReadingAtPath: path))
         let sink = LogFileSink(handle: readOnly)
 
@@ -15,9 +15,8 @@ struct LogSafetyTests {
     }
 
     @Test func writeAppendsLineToHandle() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let path = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         FileManager.default.createFile(atPath: path, contents: nil)
-        defer { try? FileManager.default.removeItem(atPath: path) }
         let handle = try #require(FileHandle(forWritingAtPath: path))
         let sink = LogFileSink(handle: handle)
 
@@ -49,9 +48,8 @@ struct LogSafetyTests {
     }
 
     @Test func loggerWritesEscapedMessageToFile() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let path = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         FileManager.default.createFile(atPath: path, contents: nil)
-        defer { try? FileManager.default.removeItem(atPath: path) }
         let handle = try #require(FileHandle(forWritingAtPath: path))
         let logger = Logger(label: "test", minimumLevel: .info, sink: LogFileSink(handle: handle))
 

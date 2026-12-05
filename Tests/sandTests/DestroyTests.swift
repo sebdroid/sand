@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct DestroyTests {
     private static let od1 = "macos-27-od1"
     private static let warmEntry = """
@@ -27,7 +27,7 @@ struct DestroyTests {
             host = FakeVMHost(vmName: "unused", tracksClones: true, log: log)
             tart = Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical))
             registrations = FakeRegistrations(log: log)
-            directory = FileManager.default.temporaryDirectory.appendingPathComponent("destroy-\(UUID().uuidString)").appendingPathComponent("sand")
+            directory = TemporaryFolders.path("destroy").appendingPathComponent("sand")
             try await tart.clone(source: "golden", name: "warm")
         }
 

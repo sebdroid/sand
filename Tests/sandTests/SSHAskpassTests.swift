@@ -74,7 +74,7 @@ private final class RejectedLoginRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct SSHAskpassTests {
     private let helperPath = "/usr/local/bin/sand"
     private let expectedEnvironment = [
@@ -208,8 +208,7 @@ struct SSHAskpassTests {
     }
 
     @Test func waitForSSHWarnsWhenLoginIsRejected() async throws {
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("sand-askpass-\(UUID().uuidString).log").path
-        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logPath = try TemporaryFolders.make("askpass").appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: logPath)
         let fake = RejectedLoginRunner()
         let logger = Logger(label: "test", minimumLevel: .critical)

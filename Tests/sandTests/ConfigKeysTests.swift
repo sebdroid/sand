@@ -3,6 +3,7 @@ import Testing
 import Yams
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ConfigKeysTests {
     private let runner = """
     runners:
@@ -161,6 +162,7 @@ struct ConfigKeysTests {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct PartialVMTests {
     private let oci = Config.VMSource(type: .oci, image: "ghcr.io/acme/macos:27", name: nil)
 

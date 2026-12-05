@@ -44,7 +44,7 @@ private final class WarmDrainFixture: Sendable {
         host = FakeVMHost(vmName: "slot", log: log)
         sessions = Sessions(log: log)
         registrations = FakeRegistrations(log: log)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("warm-drain-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("warm-drain")
         let cache = try verifiedRunnerCache(in: directory)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
         host.onStart("echo \"Runner configured") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
@@ -155,7 +155,7 @@ private final class WarmDrainFixture: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct WarmDrainTests {
     @Test func aDrainWhileBootingLetsTheBootFinishAndStopsAtTheGateWithoutFailing() async throws {
         let gate = Latch()

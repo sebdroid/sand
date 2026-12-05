@@ -60,7 +60,7 @@ private func verifies(token: String, publicKey: SecKey) throws -> Bool {
     )
 }
 
-@Suite struct GitHubJWTTests {
+@Suite(.removesTemporaryFolders) struct GitHubJWTTests {
     private let pkcs1PEM = pem(label: "RSA PRIVATE KEY", base64: TestKey.pkcs1Body)
     private let pkcs8PEM = pem(label: "PRIVATE KEY", base64: TestKey.pkcs8Body)
 

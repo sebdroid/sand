@@ -160,7 +160,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
     )
 }
 
-@Suite struct ShutdownTests {
+@Suite(.removesTemporaryFolders) struct ShutdownTests {
     @Test func noCloneAfterCancellation() async {
         let gate = Gate()
         let fake = FakeTart(deleteGate: gate)
@@ -225,7 +225,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
     }
 }
 
-@Suite struct SignalHandlerExitTests {
+@Suite(.removesTemporaryFolders) struct SignalHandlerExitTests {
     @Test func exitsWith128PlusSignalAfterShutdown() async {
         let result = await #expect(processExitsWith: .exitCode(130), observing: [\.standardOutputContent]) {
             let handler = SignalHandler(signals: [SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
@@ -290,7 +290,7 @@ private actor DeregistrationProbe {
     }
 }
 
-@Suite struct EarlyDeregistrationTests {
+@Suite(.removesTemporaryFolders) struct EarlyDeregistrationTests {
     @Test func deregisterDoesNotWaitForVMDestroy() async {
         let gate = Gate()
         let fake = FakeTart(stopGate: gate)
@@ -379,13 +379,12 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
     // The real host logged `deregistered runner` twice at shutdown for one runner.
     @Test func aRegisteredWarmRunnerIsDeregisteredOnceAtShutdown() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("shutdown-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = TemporaryFolders.path("shutdown")
         let cache = try verifiedRunnerCache(in: directory)
         let session = StaleRunnerList()
         session.base.answer("GET", "/orgs/org/installation", status: 200, body: #"{"id":1}"#)

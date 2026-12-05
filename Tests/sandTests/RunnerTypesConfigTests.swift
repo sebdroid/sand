@@ -44,6 +44,7 @@ runners:
     provisioner: { type: script, config: { run: ./lint.sh } }
 """
 
+@Suite(.removesTemporaryFolders)
 struct RunnerTypesConfigTests {
     private let home = FileManager.default.homeDirectoryForCurrentUser.path
 

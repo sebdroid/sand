@@ -51,7 +51,7 @@ private final class WatchFixture: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ConfigWatchTests {
     @Test func contentAStartAlreadyRejectedIsNotCheckedOrLoggedAgain() async throws {
         let rejected = ReloadRejection(snapshot: ReloadSamples.snapshot(ReloadSamples.second), kind: .content, problems: ["[error] bad"])
@@ -175,7 +175,7 @@ struct ConfigWatchTests {
     }
 }
 
-@Suite struct WatchConfigFlagTests {
+@Suite(.removesTemporaryFolders) struct WatchConfigFlagTests {
     @Test func onlyRunTakesWatchConfigAndItIsOffByDefault() throws {
         #expect(try Run.parse([]).watchConfig == false)
         let run = try Run.parse(["--watch-config", "--dry-run"])

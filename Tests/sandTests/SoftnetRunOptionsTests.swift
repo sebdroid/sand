@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct SoftnetRunOptionsTests {
     private func startedArguments(_ options: Tart.RunOptions) throws -> [String] {
         let runner = MockProcessRunner()

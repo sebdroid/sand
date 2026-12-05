@@ -68,6 +68,7 @@ private final class ShortCommand: @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct VMLifecycleTests {
     private func addressLookups(run: Config.RunOptions) async throws -> [[String]] {
         let host = FakeVMHost(vmName: "lifecycle")

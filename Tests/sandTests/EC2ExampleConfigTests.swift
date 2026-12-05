@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct EC2ExampleConfigTests {
     private static let root = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -16,9 +17,7 @@ struct EC2ExampleConfigTests {
     }
 
     @Test func theExampleIsValidServesOnDemandAndKeepsEveryRunnerAwayFromTheMac() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ec2-example-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try TemporaryFolders.make("ec2-example")
         let key = directory.appendingPathComponent("github-app.pem")
         try Data("key".utf8).write(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)

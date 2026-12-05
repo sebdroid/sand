@@ -52,13 +52,12 @@ private struct GatedStopRunner: ProcessRunning {
     }
 }
 
-@Suite(.serialized)
+@Suite(.removesTemporaryFolders, .serialized)
 struct VMShutdownCoordinatorTests {
     @Test func concurrentCleanupWaitsForInFlightDestroy() async throws {
         let gate = StopGate()
         let logger = Logger(label: "shutdown.test", minimumLevel: .critical)
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("sand-shutdown-\(UUID().uuidString).log").path
-        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         let coordinator = VMShutdownCoordinator(
             destroyer: VMDestroyer(tart: makeTart(GatedStopRunner(gate: gate)), logger: logger),
             logger: Logger(label: "shutdown.test", minimumLevel: .debug, sink: try LogFileSink(path: logPath))

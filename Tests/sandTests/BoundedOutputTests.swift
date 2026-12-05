@@ -35,6 +35,7 @@ private final class LimitRecordingRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct BoundedOutputTests {
     private func droppedNote(_ count: Int) -> String {
         "[sand: dropped \(count) bytes of earlier output]\n"

@@ -10,6 +10,7 @@ private struct NamedAuth: GitHubAuthenticating {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubClientIdTests {
     private static let clientId = "Iv23liAbCdEfGhIjKlMn"
     private static let fixtures = URL(fileURLWithPath: #filePath)

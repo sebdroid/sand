@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct StopAfterTests {
     private enum Scenario {
         case sshNeverReady

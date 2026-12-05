@@ -10,8 +10,7 @@ private final class LogFile: Sendable {
     let sink: LogFileSink
 
     init() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("slots-log-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try TemporaryFolders.make("log")
         path = directory.appendingPathComponent("sand.log").path
         sink = try LogFileSink(path: path)
     }
@@ -67,6 +66,7 @@ private func names(_ holders: [MacOSSlots.Holder]) -> String {
     holders.map(\.name).joined(separator: ",")
 }
 
+@Suite(.removesTemporaryFolders)
 final class MacOSSlotsTests {
     private let tartHome: URL
     private let detector: GuestOSDetector
@@ -77,7 +77,7 @@ final class MacOSSlotsTests {
     }
 
     init() throws {
-        tartHome = FileManager.default.temporaryDirectory.appendingPathComponent("slots-tart-\(UUID().uuidString)", isDirectory: true)
+        tartHome = TemporaryFolders.path("tart")
         let path = try #require(GuestOSDetector.ociCachePath(Self.image))
         let directory = path.reduce(tartHome.appendingPathComponent("cache/OCIs")) { $0.appendingPathComponent($1) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

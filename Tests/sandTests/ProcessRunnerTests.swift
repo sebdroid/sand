@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.serialized)
+@Suite(.removesTemporaryFolders, .serialized)
 struct ProcessRunnerTests {
     @Test func failedErrorDescriptionOmitsArguments() {
         let error = ProcessRunnerError.failed(
@@ -40,8 +40,7 @@ struct ProcessRunnerTests {
     }
 
     @Test func detachedProcessIsNotBlockedByUnreadOutput() async throws {
-        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        defer { try? FileManager.default.removeItem(atPath: marker) }
+        let marker = try TemporaryFolders.make("marker").appendingPathComponent("marker").path
         _ = try await SystemProcessRunner().run(
             executable: "sh",
             arguments: ["-c", "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2; touch '\(marker)'"],
@@ -55,8 +54,7 @@ struct ProcessRunnerTests {
     }
 
     @Test func cancelledWaitCanLeaveProcessRunning() async throws {
-        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        defer { try? FileManager.default.removeItem(atPath: marker) }
+        let marker = try TemporaryFolders.make("marker").appendingPathComponent("marker").path
         let handle = try SystemProcessRunner().start(executable: "sh", arguments: ["-c", "sleep 0.5; touch '\(marker)'"])
         let waiter = Task { try await handle.waitAsync(terminateOnCancel: false) }
         try await Task.sleep(nanoseconds: 100_000_000)

@@ -15,6 +15,7 @@ func jobJSON(_ id: Int, run: Int, status: String = "queued", conclusion: String?
     return #"{"id":\#(id),"run_id":\#(run),"run_attempt":1,"status":"\#(status)","conclusion":\#(conclusionValue),"completed_at":null,"name":"build","workflow_name":"CI","labels":[\#(labelList)],"runner_group_id":0,"runner_group_name":"","created_at":"2027-01-15T07:00:00Z","runner_name":\#(runnerValue),"html_url":null}"#
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubDemandPollTests {
     private static let refresh = [
         "GET /orgs/ios/installation",

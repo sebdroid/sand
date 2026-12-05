@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct OnDemandSchedulerTests {
     private static let od1 = "macos-27-od1"
     private static let od2 = "macos-27-od2"

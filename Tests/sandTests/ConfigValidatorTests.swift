@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ConfigValidatorTests {
     @Test func validConfigHasNoIssues() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")

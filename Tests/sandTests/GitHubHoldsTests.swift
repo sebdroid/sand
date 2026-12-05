@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubHoldsTests {
     static let now = 1_800_000_000
     static let apiURL = "https://api.github.com"

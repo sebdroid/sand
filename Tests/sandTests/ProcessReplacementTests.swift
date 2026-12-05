@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite struct LaunchPathTests {
+@Suite(.removesTemporaryFolders) struct LaunchPathTests {
     @Test func anAbsoluteArgv0IsKept() {
         #expect(LaunchPath.resolve(argv0: "/usr/local/bin/sand", currentDirectory: "/tmp", path: "/bin") == "/usr/local/bin/sand")
     }
@@ -14,7 +14,7 @@ import Testing
     }
 
     @Test func aBareNameIsLookedUpOnPathAndASymlinkIsNotResolved() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("launch-\(UUID().uuidString)")
+        let root = TemporaryFolders.path("launch")
         let versions = root.appendingPathComponent("libexec/v1")
         let bin = root.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: versions, withIntermediateDirectories: true)
@@ -32,9 +32,9 @@ import Testing
     }
 }
 
-@Suite struct ReloadCarryTests {
+@Suite(.removesTemporaryFolders) struct ReloadCarryTests {
     private func directory() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("carry-\(UUID().uuidString)/state/sand")
+        TemporaryFolders.path("carry").appendingPathComponent("state/sand")
     }
 
     @Test func theCarriedContentIsWrittenForTheUserOnlyAndReadBackAsTheConfig() throws {
@@ -83,12 +83,12 @@ import Testing
     }
 }
 
-@Suite struct ProcessReplacementExitTests {
+@Suite(.removesTemporaryFolders) struct ProcessReplacementExitTests {
     // The shell checks that it kept the pid, that a descriptor without O_CLOEXEC was closed, that an ignored SIGHUP
     // stayed ignored, and then that SIGTERM, ignored before the replacement, ends it again.
     @Test func theReplacementKeepsThePidClosesDescriptorsAndResetsSignals() async {
-        await #expect(processExitsWith: .signal(SIGTERM)) {
-            let path = FileManager.default.temporaryDirectory.appendingPathComponent("replace-\(UUID().uuidString)").path
+        let path = TemporaryFolders.path("replace").path
+        await #expect(processExitsWith: .signal(SIGTERM)) { [path = path as String] in
             let descriptor = open(path, O_WRONLY | O_CREAT, 0o600)
             guard descriptor >= 0, dup2(descriptor, 9) == 9 else {
                 exit(20)

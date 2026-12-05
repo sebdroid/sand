@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 final class GuestOSDetectorTests {
     private let home: URL
     private let detector: GuestOSDetector
@@ -11,8 +12,7 @@ final class GuestOSDetectorTests {
     }
 
     init() throws {
-        home = FileManager.default.temporaryDirectory.appendingPathComponent("tart-home-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        home = try TemporaryFolders.make("tart-home")
         detector = GuestOSDetector(tartHome: home)
     }
 

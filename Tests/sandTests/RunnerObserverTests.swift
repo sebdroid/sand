@@ -33,7 +33,7 @@ private final class SeenLines: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct RunnerObserverTests {
     private func githubSession() -> FakeGitHubSession {
         let session = FakeGitHubSession()
@@ -52,7 +52,7 @@ struct RunnerObserverTests {
         slots: MacOSSlots? = nil,
         logSink: LogFileSink? = nil
     ) throws -> Runner {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("observer-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("observer")
         let cache = try verifiedRunnerCache(in: directory)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
         let logger = Logger(label: "test", minimumLevel: .critical)
@@ -171,7 +171,7 @@ struct RunnerObserverTests {
         let slots = MacOSSlots(capacity: 1, warmReservations: ["first", "slot"])
         let logger = Logger(label: "test", minimumLevel: .critical)
         _ = try await slots.acquireWarm("first", guest: nil, logger: logger)
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("observer-\(UUID().uuidString).log").path
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: logPath)
         let runner = try runner(host: host, observer: observer, stopAfter: 1, github: false, slots: slots, logSink: sink)
 

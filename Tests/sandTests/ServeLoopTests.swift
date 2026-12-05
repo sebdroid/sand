@@ -14,7 +14,7 @@ private final class LoopFixture: Sendable {
     let setups = Mutex<[FakeSetup]>([])
     let starts = Mutex<[ConfigSnapshot]>([])
     let shutdownWaits = Mutex(0)
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("loop-\(UUID().uuidString)/state/sand")
+    let directory = TemporaryFolders.path("loop").appendingPathComponent("state/sand")
     let controller: ReloadController
 
     init() throws {
@@ -89,7 +89,7 @@ private final class LoopFixture: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ServeLoopTests {
     @Test func aRestartStopsThenClosesThenReplacesAndAFailedReplaceStartsAgainHere() async throws {
         let f = try LoopFixture()
@@ -171,13 +171,13 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct StartConfigTests {
-    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent("tart-\(UUID().uuidString)")))
+@Suite(.removesTemporaryFolders) struct StartConfigTests {
+    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")))
     private let logger = Logger(label: "sand", minimumLevel: .critical)
 
     private func carry(_ yaml: String) throws -> ReloadCarry {
         let snapshot = ConfigSnapshot(path: "/x", data: Data(yaml.utf8))
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("start-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("start")
         let file = try ReloadCarry.write(snapshot, directory: directory)
         return ReloadCarry(file: file.path, sha256: snapshot.sha256, runs: [:])
     }
@@ -215,7 +215,7 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct ChildValidateTests {
+@Suite(.removesTemporaryFolders) struct ChildValidateTests {
     private final class FakeValidate: ProcessRunning, @unchecked Sendable {
         let answer: @Sendable (_ arguments: [String]) async throws -> ProcessResult
         private let lock = NSLock()
@@ -239,7 +239,7 @@ struct ServeLoopTests {
         }
     }
 
-    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("child-\(UUID().uuidString)")
+    private let directory = TemporaryFolders.path("child")
 
     private func child(_ runner: FakeValidate, only: [String] = [], limit: TimeInterval = ChildValidate.limit, restartArguments: [String] = []) -> ChildValidate {
         ChildValidate(launchPath: "/usr/local/bin/sand", only: only, directory: directory, processRunner: runner, limit: limit, restartArguments: restartArguments)
@@ -376,7 +376,7 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct HangupSignalExitTests {
+@Suite(.removesTemporaryFolders) struct HangupSignalExitTests {
     @Test func aSIGHUPBeforeTheHandlerIsAttachedIsKeptForIt() async {
         await #expect(processExitsWith: .success) {
             let hangups = HangupSignal()

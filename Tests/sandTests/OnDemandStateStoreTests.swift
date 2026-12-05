@@ -3,10 +3,8 @@ import Synchronization
 import Testing
 @testable import sand
 
-private func temporaryDirectory() -> URL {
-    FileManager.default.temporaryDirectory
-        .appendingPathComponent("sand-state-\(UUID().uuidString)", isDirectory: true)
-        .appendingPathComponent("sand", isDirectory: true)
+private func newStateDirectory() -> URL {
+    TemporaryFolders.path("state").appendingPathComponent("sand", isDirectory: true)
 }
 
 private func removeAll(_ directory: URL) {
@@ -62,9 +60,10 @@ private func state(_ runners: [OnDemandRecord]) -> OnDemandState {
     )
 }
 
+@Suite(.removesTemporaryFolders)
 struct OnDemandStateStoreTests {
     @Test func writeSyncsTheTemporaryFileThenRenamesItThenSyncsTheDirectory() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let file = OnDemandStateStore.fileURL(directory: directory).path
         let temporary = file + ".tmp"
@@ -104,7 +103,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func aFailedFullSyncLeavesTheOldFile() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         var calls = StateFileCalls.system
         let failing = Mutex(false)
@@ -123,7 +122,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func aLeftoverTemporaryFileIsIgnored() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
         let written = state([record(vm: "macos-27-od1", scope: .organization("ios"))])
@@ -140,7 +139,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func theDirectoryIs0700AndTheFilesAre0600EvenAfterAChmod() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
         try store.write(state([]))
@@ -162,7 +161,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func aMissingFileReadsAsEmptyAndOpeningCreatesNoStateFile() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
 
         #expect(!OnDemandStateStore.fileExists(directory: directory))
@@ -180,7 +179,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func aSecondOpenThrowsWhileTheLockIsHeldAndSucceedsAfter() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         do {
             let first = try OnDemandStateStore.open(directory: directory)
@@ -202,7 +201,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func theLockDescriptorClosesOnExec() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
 
@@ -210,7 +209,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func runnerScopeRoundTripsInTheFile() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
         let written = state([
@@ -244,7 +243,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func anAppNamedByClientIdIsRecordedUnderClientId() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
         let written = state([record(vm: "macos-27-od1", scope: .organization("ios"), runnerId: 17, app: .clientId("Iv23liAbCdEfGhIjKlMn"))])
@@ -257,7 +256,7 @@ struct OnDemandStateStoreTests {
     }
 
     @Test func anUnknownVersionOrBrokenJSONCannotBeRead() throws {
-        let directory = temporaryDirectory()
+        let directory = newStateDirectory()
         defer { removeAll(directory) }
         let store = try OnDemandStateStore.open(directory: directory)
         let file = OnDemandStateStore.fileURL(directory: directory)
