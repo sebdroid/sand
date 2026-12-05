@@ -217,6 +217,16 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.matches("bootpd -dict( |$)"))
     }
 
+    @Test func theGuidesAddTheDHCPLeaseTimeToBootpdAsTheBootstrapDoes() throws {
+        let root = Self.directory.deletingLastPathComponent().deletingLastPathComponent()
+        for guide in ["README.md", "docs/headless-mac.md"] {
+            let text = try String(contentsOf: root.appendingPathComponent(guide), encoding: .utf8)
+
+            #expect(text.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"), "\(guide)")
+            #expect(text.range(of: "bootpd -dict( |$)", options: .regularExpression) == nil, "\(guide)")
+        }
+    }
+
     @Test func aRerunLeavesMatchingFilesAloneAndMovesTheSandLinkInOneRename() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
