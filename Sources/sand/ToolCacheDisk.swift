@@ -6,15 +6,31 @@ import Foundation
 // itself is never attached to a VM.
 struct ToolCacheDisk: Sendable {
     typealias Clone = @Sendable (_ source: String, _ destination: String) -> Int32
+    typealias Volume = @Sendable (_ path: String) -> dev_t?
 
     static let cloneName = "sand-tool-cache.img"
 
     let detector: GuestOSDetector
     let clone: Clone
+    let volume: Volume
 
-    init(detector: GuestOSDetector, clone: @escaping Clone = ToolCacheDisk.systemClone) {
+    init(detector: GuestOSDetector, clone: @escaping Clone = ToolCacheDisk.systemClone, volume: @escaping Volume = ToolCacheDisk.device) {
         self.detector = detector
         self.clone = clone
+        self.volume = volume
+    }
+
+    // The device of the path, or of its nearest existing folder: clonefile works only within one.
+    static func device(of path: String) -> dev_t? {
+        var url = URL(fileURLWithPath: path)
+        var info = stat()
+        while stat(url.path, &info) != 0 {
+            guard url.pathComponents.count > 1 else {
+                return nil
+            }
+            url.deleteLastPathComponent()
+        }
+        return info.st_dev
     }
 
     // clonefile never falls back to a copy: it fails across volumes and on file systems without clones.
@@ -95,5 +111,38 @@ struct ToolCacheDisk: Sendable {
         default:
             return String(cString: strerror(code))
         }
+    }
+
+    // What sand doctor says about one image: whether it exists and whether it can be cloned into Tart's VMs.
+    func doctorLine(image: String) -> (line: String, cloneable: Bool) {
+        let prefix = "tool cache image \(image):"
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return ("\(prefix) does not exist yet; macOS VMs boot without the tool cache until it does", false)
+        }
+        let values = try? URL(fileURLWithPath: image).resourceValues(forKeys: [.volumeSupportsFileCloningKey])
+        if values?.volumeSupportsFileCloning != true {
+            return ("\(prefix) exists, but its volume does not support copy-on-write clones", false)
+        }
+        guard let imageVolume = volume(image), imageVolume == volume(vmsDirectory.path) else {
+            return ("\(prefix) exists, but it is not on the same volume as Tart's VMs in \(vmsDirectory.path), so it cannot be cloned there", false)
+        }
+        return ("\(prefix) exists and can be cloned into \(vmsDirectory.path)", true)
+    }
+
+    // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
+    // cloned. A missing image is already a validation warning.
+    func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
+        var lines: [String] = []
+        var issues: [ConfigValidationIssue] = []
+        let images = ConfigValidator.toolCacheImages(runners: config.runners, types: config.resolvedRunnerTypes, where: { detector.guest(for: $0) != .linux })
+        for image in images {
+            let (line, cloneable) = doctorLine(image: image)
+            lines.append(line)
+            if !cloneable, FileManager.default.fileExists(atPath: image) {
+                issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
+            }
+        }
+        return (lines, issues)
     }
 }

@@ -7,7 +7,6 @@ import Foundation
 enum ToolCacheGuest {
     static let volumeName = "SandToolCache"
     static let marker = ".sand-tool-cache"
-    static let layoutVersion = 1
 
     // Exit codes the warning turns into words. 1, 2, 126, 127 and 255 are bash's and ssh's own.
     enum Exit: Int32 {

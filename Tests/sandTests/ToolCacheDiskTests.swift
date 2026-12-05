@@ -455,4 +455,60 @@ struct ToolCacheDiskTests {
 
         #expect(!FileManager.default.fileExists(atPath: clone.path))
     }
+
+    // MARK: sand doctor
+
+    private func doctorLines(image: String, disk: ToolCacheDisk, guest: String = "macos") async throws -> (lines: [String], issues: [ConfigValidationIssue]) {
+        let path = try writeTempFile(contents: """
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden }, guest: \(guest), toolCache: { image: \(image) } }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            """).path
+        let lines = Mutex<[String]>([])
+        let issues = try await Doctor.parse(["--config", path]).checkConfig(at: path, explicit: true, toolCacheDisk: disk) { line in
+            lines.withLock { $0.append(line) }
+        }
+        return (lines.withLock { $0 }.filter { $0.contains("tool cache image") }, issues.filter { $0.message.contains("tool cache image") })
+    }
+
+    @Test func doctorSaysAnImageOnTartsVolumeCanBeCloned() async throws {
+        let h = try ToolCacheHost()
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.lines == ["- tool cache image \(h.image): exists and can be cloned into \(h.tartHome.path)/vms"])
+        #expect(checked.issues.isEmpty)
+    }
+
+    @Test func theVolumeOfAFolderNotMadeYetIsTheVolumeOfItsNearestParent() throws {
+        let folder = try TemporaryFolders.make("volume")
+        #expect(ToolCacheDisk.device(of: folder.path) != nil)
+        #expect(ToolCacheDisk.device(of: folder.appendingPathComponent("vms/not-yet").path) == ToolCacheDisk.device(of: folder.path))
+    }
+
+    @Test func doctorSaysAMissingImageDoesNotExistYet() async throws {
+        let h = try ToolCacheHost()
+        try FileManager.default.removeItem(atPath: h.image)
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.lines == ["- tool cache image \(h.image): does not exist yet; macOS VMs boot without the tool cache until it does"])
+        #expect(checked.issues.isEmpty)
+    }
+
+    @Test func doctorSaysNothingAboutAnImageOnlyALinuxVMNames() async throws {
+        let h = try ToolCacheHost()
+        try FileManager.default.removeItem(atPath: h.image)
+        let checked = try await doctorLines(image: h.image, disk: h.disk, guest: "linux")
+        #expect(checked.lines.isEmpty)
+        #expect(checked.issues.isEmpty)
+    }
+
+    @Test func doctorSaysAnImageOnAnotherVolumeCannotBeClonedAndWarns() async throws {
+        let h = try ToolCacheHost()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), volume: { path in
+            path.hasPrefix(h.tartHome.path) ? 2 : 1
+        })
+        let checked = try await doctorLines(image: h.image, disk: disk)
+        let line = "tool cache image \(h.image): exists, but it is not on the same volume as Tart's VMs in \(h.tartHome.path)/vms, so it cannot be cloned there"
+        #expect(checked.lines == ["- \(line)"])
+        #expect(checked.issues == [.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache.")])
+    }
 }
