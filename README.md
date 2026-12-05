@@ -264,9 +264,37 @@ Sand downloads the Actions runner on the host, checks it against the SHA-256 dig
 
 Verified tarballs are kept in `vm.cache.host` (default `~/.cache/sand/actions-runner`), with a `.sha256` file next to each and the three newest versions retained per platform. Sand checks for a new runner release once a day; if GitHub is unreachable it falls back to the newest verified tarball in the cache.
 
+#### Sharing the unpacked runner
+
+```
+runners:
+  - name: runner-1
+    vm:
+      guest: macos
+      cache:
+        host: ~/.cache/sand/actions-runner
+        share: true
+```
+
+With `vm.cache.share: true`, sand unpacks each verified runner archive once on the host, next to the archive in `vm.cache.host`, and gives each VM the unpacked runner of its version and platform as one read-only shared folder instead of copying the archive in. In the guest, sand copies the runner's top-level files and its `bin` folder to `~/actions-runner` on the guest's own disk and makes `externals` a link into the share. `bin` has to be a real copy, because the runner takes its root folder from where `bin` really is and writes its log folder, its `run-helper.sh` and its registration there ([HostContext.cs](https://github.com/actions/runner/blob/main/src/Runner.Common/HostContext.cs)). The probe below saw this: with `bin` as a link into the share, the runner did not start because it could not write its log folder on the share. Registration, `run.sh` and the health check stay as they are. The key is off by default, and with it off sand runs exactly the commands it ran before.
+
+What it saves was measured on an EC2 Mac (M2, macOS 26.7.3, Tart 2.42.0, runner 2.338.2) on 5 December 2026, by a probe that built the same layout through `tart exec`. As a median of three rounds, putting the runner together from the share took 1.85 seconds in a macOS guest and 0.19 seconds in a Linux guest, against 14.0 and 2.5 seconds for unpacking the archive alone the way sand does without the key. On the same kind of host, a macOS runner had taken 76 seconds from boot to listening without the key, of which 24 seconds went to copying the archive in with `scp` and 21 seconds to `tar xzf`; the key replaces both. How long sand itself takes from boot to listening with the key on has not been measured yet. Unpacking an archive on the host took about 4 seconds there and happens once per version. Each unpacked runner took about 450 MB for macOS and 470 MB for Linux there, so with the three versions sand keeps of each platform that is about 1.4 GB per platform on top of the archives. An unpacked runner is removed together with its archive.
+
+What the guest needs:
+- A macOS guest mounts Tart's shared folders under `/Volumes/My Shared Files` by itself ([Tart quick start](https://tart.run/quick-start/)), and sand waits up to 30 seconds for the share to appear there. An image that does not mount it there, or a `preRun` that unmounts it to mount the folders somewhere else as the quick start shows, falls back as described below, and each such boot spends those 30 seconds waiting first.
+- On a macOS guest the runner share and your `vm.mounts` folders are folders of one shared device, which the guest mounts once. A job might then hard link a runner file from the read-only share into a writable folder and write through the link. The probe did not test whether the host refuses that, so a macOS VM with a writable `vm.mounts` folder gets no share: `sand validate` reports an error when it knows the guest is macOS, and otherwise sand copies the runner in for that VM with one warning. Read-only mounts are fine. A Linux guest is not affected, because its share has a mount tag and a mount of its own.
+- A Linux guest mounts nothing by itself ([Tart quick start](https://tart.run/quick-start/)), so sand mounts the share at `/mnt/sand-actions-runner` with `sudo -n mount -t virtiofs -o ro sand-actions-runner /mnt/sand-actions-runner`. The guest needs virtiofs in its kernel and passwordless `sudo` for `vm.ssh.user`. The share has a mount tag of its own, so a `preRun` that mounts `com.apple.virtio-fs.automount` for your own mounts sees them exactly as before.
+- sand attaches the share when it starts the VM, so it has to know the guest's platform before boot. Set `vm.guest`. Without it, sand reads the guest from Tart's copy of the image, which only works once the image is pulled, and `sand validate` and `sand doctor` warn when they cannot tell.
+
+When anything gets in the way, sand copies and unpacks the runner for that VM as it does without the key, and logs one warning that starts with `vm.cache.share:`. That covers a guest whose platform cannot be told before boot or turns out to be another one, a host that cannot fetch or unpack the archive, a share the guest cannot read, a mount the guest refuses, and putting the runner together failing part way. A VM is never left without a runner because of the key. One case has no fallback: an unpacked runner is removed as soon as its archive drops out of the three kept versions, even if a VM started earlier still uses it, so a long-running VM can lose its `externals` folder when three newer releases come out during its life. What the VM then sees has not been tested.
+
+The guest still never gets write access to the cache. The share holds only the unpacked runner of one version and platform, and none of the archives, their `.sha256` files or anything else in `vm.cache.host`. Tart attaches it read-only by passing `ro` on to Apple's `VZSharedDirectory` ([Run.swift](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift)), so the host refuses every write: in the probe, writing to the share failed with "Operation not permitted" in both guests, even though the Linux mount itself reported `rw`. The copied files and the link live on the guest's own disk, which goes away with the VM. sand unpacks only an archive whose SHA-256 it has just checked, names the unpacked folder after that digest, and shares it only once it is complete. A writable `vm.mounts` folder that contains the cache, or sits inside it, would undo this, so `sand validate` refuses one while the key is on, and on a macOS guest the share is left off while any `vm.mounts` folder is writable, as described above.
+
 Common pitfalls:
 - `vm.cache.host` must be a directory (missing paths are created; file paths are rejected).
-- `vm.cache` is ignored unless the provisioner type is `github`.
+- `vm.cache` is ignored unless the provisioner type is `github`, and `vm.cache.share` is an error without it.
+- `vm.cache.host` must not contain `:` while `vm.cache.share` is on, because `tart run --dir` reads `:` as a separator ([Run.swift](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift)).
+- While `vm.cache.share` is on, no `vm.mounts` entry may be named `sand-actions-runner`, in any case, because that is the runner share's name. Tart asks for unique names ([Tart quick start](https://tart.run/quick-start/)) but does not check them, and a later folder of the same name silently replaces an earlier one ([Run.swift](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift)).
 - `scp` must be available on the host.
 
 ### Runner types
@@ -438,7 +466,7 @@ runners:
 
 A mount without `mode` is read-write, so later jobs see the files earlier jobs leave there, and `sand validate` warns about it.
 
-`sand validate` also warns when a writable mount contains a GitHub runner's cache (`vm.cache.host`, by default `~/.cache/sand/actions-runner`), since a job could then replace the runner that later VMs use.
+`sand validate` also warns when a writable mount contains a GitHub runner's cache (`vm.cache.host`, by default `~/.cache/sand/actions-runner`), since a job could then replace the runner that later VMs use. With `vm.cache.share` on, that is an error, and so is a writable mount inside the cache folder, because later VMs run the unpacked runner there.
 
 ### Caching
 

@@ -116,6 +116,18 @@ github:
     runnerGroup: sand
 ```
 
+### Sharing the unpacked runner
+
+To stop copying the runner archive into every VM, turn on `vm.cache.share` for both types at once in `defaults`:
+
+```yaml
+defaults:
+  vm:
+    cache: { host: ~/.cache/sand/actions-runner, share: true }
+```
+
+Both types in the example set `guest`, which the share needs before boot, and neither has a writable `vm.mounts` folder, which would keep the share off for the macOS type. The macOS image mounts the share by itself, and the probe that measured this layout found passwordless `sudo` for `admin` in the Ubuntu image, which the Linux mount needs. On this host type (M2, macOS 26.7.3, Tart 2.42.0, runner 2.338.2, measured on 5 December 2026) putting the runner together from the share took 1.85 seconds in a macOS guest and 0.19 seconds in a Linux guest, where copying the archive in and unpacking it had taken 24 and 21 seconds of a macOS runner's 76 seconds from boot to listening. The key stays out of the example until sand itself has booted runners with it on a real host. [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) in the README describes what the guest needs, the fallback and why a job still cannot change the runner later VMs use.
+
 ## The bootstrap script
 
 `docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.
