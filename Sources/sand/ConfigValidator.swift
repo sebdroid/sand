@@ -332,6 +332,12 @@ final class ConfigValidator {
         }
         if let toolCache = vm.toolCache {
             validateToolCache(toolCache, issues: &issues)
+            if vm.diskSizeGb != nil, toolCache.activeImage != nil, guest(for: vm) != .linux {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCache attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCache.enabled: false for this VM."
+                ))
+            }
         }
 
         for mount in vm.mounts {

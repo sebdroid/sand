@@ -234,7 +234,7 @@ When `softnetBlockHost` is on, sand puts its built-in rules in front of your `so
 
 ## The tool cache disk
 
-The README's [Tool cache disk](../README.md#tool-cache-disk) gives the setting. `vm.toolCache` works in `defaults.vm`, in a runner type's `vm` and in a `runners` entry's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
+The README's [Tool cache disk](../README.md#tool-cache-disk) gives the setting. `vm.toolCache` works in `defaults.vm`, in a runner type's `vm` and in a `runners` entry's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning, and so is `vm.diskSizeGb` on a macOS VM that gets the disk, since its guest keeps its image's disk size. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
 
 ### How a VM uses it
 

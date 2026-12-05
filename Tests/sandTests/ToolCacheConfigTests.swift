@@ -186,6 +186,48 @@ struct ToolCacheConfigTests {
         #expect(issues.map(\.severity) == [.error])
     }
 
+    private static let diskSize = "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCache attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCache.enabled: false for this VM."
+
+    @Test func aDiskSizeWithTheToolCacheOnAMacOSVMIsAWarningThatSaysWhy() throws {
+        let image = try imageFile()
+        let config = try load("""
+            defaults:
+              vm:
+                source: { type: local, name: golden }
+                toolCache: { image: \(image) }
+            runnerTypes:
+              - name: mac
+                vm: { source: { type: local, name: golden }, diskSizeGb: 120 }
+              - name: plain
+                vm: { source: { type: local, name: golden }, diskSizeGb: 120, toolCache: { enabled: false } }
+              - name: ubuntu
+                vm: { source: { type: local, name: noble }, guest: linux, diskSizeGb: 120 }
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden }, diskSizeGb: 80, toolCache: { image: \(image) } }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            github:
+              - appId: 1
+                privateKeyPath: /dev/null
+                organizations: [acme]
+            """)
+        let issues = ConfigValidator().validate(config).filter { $0.message.contains("vm.diskSizeGb") }
+        #expect(issues == [
+            .init(severity: .warning, message: "runner slot: \(Self.diskSize)"),
+            .init(severity: .warning, message: "runnerType mac: \(Self.diskSize)"),
+        ])
+    }
+
+    @Test func sandValidateAndDoctorBothSayIt() throws {
+        let image = try imageFile()
+        let path = try writeTempFile(contents: runner("{ image: \(image) }").replacingOccurrences(of: "toolCache:", with: "diskSizeGb: 80\n      toolCache:")).path
+        let validated = ConfigValidator(detector: GuestOSDetector()).validate(try Config.loadForCommand(path: path))
+        let doctored = try Doctor.parse(["--config", path]).loadConfig(.given(path)).issues
+
+        #expect(validated.contains(.init(severity: .warning, message: "runner slot: \(Self.diskSize)")))
+        #expect(doctored.contains(.init(severity: .warning, message: "runner slot: \(Self.diskSize)")))
+    }
+
     @Test func enabledFalseSkipsEveryCheck() throws {
         let directory = try TemporaryFolders.make("not-an-image").path
         #expect(try toolCacheIssues(runner("{ image: \(directory), enabled: false }")).isEmpty)
