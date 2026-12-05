@@ -411,13 +411,17 @@ struct ToolCacheDiskTests {
         #expect(!h.exists(h.clone(OnDemandFixture.vm)))
     }
 
-    @Test func anOnDemandVMTheSchedulerBootsGetsItsCloneAndLosesItWhenItEnds() async throws {
+    @Test func anOnDemandVMTheSchedulerBootsGetsItsCloneAndTheGuestStepAndLosesTheCloneWhenItEnds() async throws {
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
         try Data("tool cache image".utf8).write(to: URL(fileURLWithPath: image))
         let types = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      toolCache: { image: \(image) }")
         let f = try await SchedulerFixture(yaml: types + "\n" + SchedulerFixture.defaultGitHub)
         let vm = "macos-27-od1"
         let clone = try #require(f.host.vmDirectory(vm)).appendingPathComponent(ToolCacheDisk.cloneName).standardizedFileURL.path
+        f.host.onExec("SAND_TC_ROOT") { [log = f.log] _ in
+            log.append("tool cache step")
+            return succeeded("SAND_TC linked tools=1 python=0 frameworks=0 actions=0 kept=0 failed=0\n")
+        }
         f.demand.setJobs([f.job(7001)])
 
         await f.scheduler.step()
@@ -425,6 +429,9 @@ struct ToolCacheDiskTests {
 
         #expect(f.host.runArguments(vm)?.suffix(2) == ["--disk", "\(clone):sync=none"])
         #expect(FileManager.default.fileExists(atPath: clone))
+        #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(try f.index("tart run \(vm)") < f.index("tool cache step"))
+        #expect(try f.index("tool cache step") < f.index("run.sh started"))
         f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(vm, "busy")
         f.demand.setJobs([])

@@ -29,6 +29,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var tartFailures: [String: (times: Int, stderr: String)] = [:]
     private var ociImages: Set<String>?
     private var runArguments: [String: [String]] = [:]
+    private var remoteCommands: [String] = []
 
     init(vmName: String, tracksClones: Bool = false, tartHome: URL? = nil, log: EventLog? = nil) {
         self.vmName = vmName
@@ -39,6 +40,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
 
     func vmDirectory(_ name: String) -> URL? {
         tartHome?.appendingPathComponent("vms").appendingPathComponent(name)
+    }
+
+    /// Every command run over ssh and waited for, as ssh got it.
+    var execCommands: [String] {
+        lock.withLock { remoteCommands }
     }
 
     /// The arguments of the last `tart run` of a VM.
@@ -101,6 +107,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         }
         let remote = arguments.last ?? ""
         let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+            remoteCommands.append(remote)
             guard let entry = execHandlers.first(where: { remote.contains($0.match) }) else {
                 return (nil, 0)
             }
