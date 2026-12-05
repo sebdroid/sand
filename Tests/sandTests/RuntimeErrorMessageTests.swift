@@ -28,7 +28,7 @@ struct RuntimeErrorMessageTests {
             (DestroyError.runLocked(pid: 42), "Error: sand run (pid 42) is using these runners; stop it first"),
             (DestroyError.runLocked(pid: nil), "Error: sand run (another process) is using these runners; stop it first"),
             (DestroyError.stateUnreadable("cannot read \(state): permission denied"), "Error: cannot read \(state): permission denied; recorded on-demand runners were left alone"),
-            (DestroyError.recordsLeft(["mac-od1", "mac-od2"]), "Error: these on-demand runners are still recorded: mac-od1, mac-od2; run sand destroy again once their jobs end"),
+            (DestroyError.recordsLeft(["mac-od1", "mac-od2"]), "Error: these runners are still recorded: mac-od1, mac-od2; run sand destroy again once their jobs end"),
             (RunStateError.locked(holder: "pid 42"), "Error: another sand run (pid 42) runs on-demand runners on this Mac; one of them per Mac keeps one count of macOS slots"),
             (RunStateError.unusable("cannot read \(state): is a directory"), "Error: sand run cannot tell which on-demand VMs and runners are its own: cannot read \(state): is a directory"),
             (OnDemandStateError.locked(path: "/s/on-demand.lock", pid: nil), "Error: /s/on-demand.lock is locked by another process"),

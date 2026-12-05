@@ -147,6 +147,79 @@ struct DestroyTests {
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.first?.phase == "kept")
     }
 
+    private static func warmRecordOfEntry(phase: String = "registered") -> OnDemandRecord {
+        warmRecord(vm: "warm", name: "warm-0a1b2", phase: phase, scope: .organization("ios"))
+    }
+
+    @Test func aWarmRecordWithAnIdleRunnerIsDeletedBeforeItsVMGoesAndItsFileIsRemoved() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        let url = try writeWarmRecord(Self.warmRecordOfEntry(), in: WarmRecords.directory(stateDirectory: s.directory))
+
+        try await s.destroy()
+
+        #expect(try s.index("DELETE 42") < s.index("tart stop warm"))
+        #expect(!s.host.isListed("warm"))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!OnDemandStateStore.fileExists(directory: s.directory))
+    }
+
+    @Test func aWarmRecordWhoseRunnerIsBusyKeepsItsVMAndDestroyExitsOneNamingIt() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        s.registrations.onDelete(.busy("Runner warm-0a1b2 is currently running a job and cannot be deleted."))
+        let url = try writeWarmRecord(Self.warmRecordOfEntry(), in: WarmRecords.directory(stateDirectory: s.directory))
+
+        let error = await #expect(throws: DestroyError.self) { try await s.destroy() }
+
+        #expect(error == .recordsLeft(["warm"]))
+        #expect(String(describing: error!) == "these runners are still recorded: warm; run sand destroy again once their jobs end")
+        #expect(s.host.isRunning("warm"))
+        #expect(s.log.count("tart stop warm") == 0 && s.log.count("tart delete warm") == 0)
+        #expect(try WarmRecords.read(url).phase == "kept")
+    }
+
+    @Test func aWarmRecordWhoseAppTheConfigDoesNotNameKeepsItsVMAndSendsNothing() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        let url = try writeWarmRecord(warmRecord(vm: "warm", name: "warm-0a1b2", app: .appId(99), scope: .organization("ios")), in: WarmRecords.directory(stateDirectory: s.directory))
+
+        let error = await #expect(throws: DestroyError.self) { try await s.destroy() }
+
+        #expect(error == .recordsLeft(["warm"]))
+        #expect(s.host.isRunning("warm"))
+        #expect(s.log.count("DELETE") == 0 && s.log.count("tart stop warm") == 0)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func aWarmRecordOfAVMTheConfigDoesNotNameIsLeft() async throws {
+        let s = try await Setup()
+        let url = try writeWarmRecord(warmRecord(vm: "old", name: "old-0a1b2", scope: .organization("ios")), in: WarmRecords.directory(stateDirectory: s.directory))
+
+        try await s.destroy()
+
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(s.log.count("DELETE") == 0 && !s.made.withLock { $0 })
+        #expect(!s.host.isListed("warm"))
+    }
+
+    @Test func warmRecordsARunningSandHoldsAreLeftWithTheirVM() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        let directory = WarmRecords.directory(stateDirectory: s.directory)
+        let url = try writeWarmRecord(Self.warmRecordOfEntry(), in: directory)
+        let holder = WarmVMLock(directory: directory, vm: "warm")
+        #expect(holder.acquire() == .acquired)
+
+        let error = await #expect(throws: DestroyError.self) { try await s.destroy() }
+
+        #expect(error == .runLocked(pid: getpid()))
+        #expect(s.host.isRunning("warm"))
+        #expect(s.log.count("DELETE") == 0)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        holder.release()
+    }
+
     @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {
         let s = try await Setup()
         for name in ["mac-warm1", "mac-warm2", "mac-warm3", "mac-od1"] {
