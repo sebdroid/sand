@@ -422,12 +422,17 @@ struct RunTests {
             .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: try s.key("dotcom"))
             .replacing(#/privateKeyCommand: \[.*\]/#, with: "privateKeyCommand: [/bin/cat, \(try s.key("work"))]")
             .replacingOccurrences(of: "~/.config/sand/other.pem", with: try s.key("other"))
+            .replacingOccurrences(of: "~/.config/sand/buildkite-token", with: try writeTempFile(contents: "agent-token\n").path)
+            .replacing(#/command: \[/usr/local/bin/aws.*\]/#, with: "command: [/bin/echo, cache-token]")
         let config = try load(yaml)
 
         _ = try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector))
         let setup = try await s.make(config)
 
         #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1", "buildkite-1"])
+        #expect(setup.runners.last?.scriptInput.secrets.map(\.name) == ["BUILDKITE_AGENT_TOKEN", "CACHE_TOKEN"])
+        #expect(setup.runners.last?.scriptInput.secrets.last?.value == "cache-token")
+        #expect(setup.runners.first?.scriptInput.secrets.isEmpty == true)
         #expect(setup.scheduler != nil && setup.servesOnDemand)
         #expect(setup.runners.allSatisfy { $0.observer != nil })
     }

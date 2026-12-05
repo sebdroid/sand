@@ -613,8 +613,8 @@ struct VMLifecycle: Sendable {
         case let .completed(result):
             let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
             let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
-            logIfNonEmpty(label: stdoutLabel, text: result.stdout)
-            logIfNonEmpty(label: stderrLabel, text: result.stderr)
+            logIfNonEmpty(label: stdoutLabel, text: Runner.redact(result.stdout, secrets: secrets))
+            logIfNonEmpty(label: stderrLabel, text: Runner.redact(result.stderr, secrets: secrets))
             logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
             if isRunnerCommand(command) {
                 if result.exitCode == 0 {
@@ -627,7 +627,7 @@ struct VMLifecycle: Sendable {
             return .completed(result)
         case let .failed(error):
             await control.clearProvisioningHandle(handle)
-            return .failed(error)
+            return .failed(Self.redacted(error, secrets: secrets))
         case let .healthCheckFailed(message):
             logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
             await control.terminateProvisioning()
@@ -687,6 +687,20 @@ struct VMLifecycle: Sendable {
             }
             return .failed(ProcessRunnerError.invalidCommand)
         }
+    }
+
+    // The error carries the command's output, which every log line and the message at exit print, so a secret the
+    // command echoed is taken out where the error is made.
+    static func redacted(_ error: Error, secrets: [String]) -> Error {
+        guard !secrets.isEmpty, case let .failed(exitCode, stdout, stderr, command)? = error as? ProcessRunnerError else {
+            return error
+        }
+        return ProcessRunnerError.failed(
+            exitCode: exitCode,
+            stdout: Runner.redact(stdout, secrets: secrets),
+            stderr: Runner.redact(stderr, secrets: secrets),
+            command: command.map { Runner.redact($0, secrets: secrets) }
+        )
     }
 
     static let drainCommandLimit: TimeInterval = 30
