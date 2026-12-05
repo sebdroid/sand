@@ -602,9 +602,9 @@ runner_drains_to_stop() {
 require_drain_stop() {
   runner_drains_to_stop && return 0
   if runner_watches_config; then
-    die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand and apply it with --phase start --reload first, or stop it now with --phase start --restart, which stops its VMs and any job in them"
+    die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand with --phase install, apply it with --phase start --reload, which waits for its running jobs, or with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again"
   fi
-  die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand and apply it with --phase start --restart, which stops its VMs and any job in them"
+  die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand with --phase install, apply it with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again"
 }
 
 # The VMs that tart lists as running for the run user. On a sand host they are sand's, and one can hold a job.

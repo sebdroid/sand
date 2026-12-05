@@ -559,8 +559,22 @@ struct HostSetupFilesTests {
         let check = bootstrap.body(of: "require_drain_stop")
 
         #expect(Self.inOrder(bootstrap.body(of: "runner_drains_to_stop"), ["line=$(running_sand) || return 1", "as_user \"${line#* }\" run --help", "*SIGUSR1*"]))
-        #expect(Self.inOrder(check, ["runner_drains_to_stop && return 0", "if runner_watches_config; then", "--phase start --reload first", "fi", "--phase start --restart, which stops its VMs"]))
         #expect(check.filter { $0.contains("SIGUSR1 would end it at once, as a kill does") }.count == 2)
+    }
+
+    // start restarts a sand only when a file it runs from changed, so an old sand on a host where nothing changed has to
+    // be replaced before --reload or --restart does anything, and only a new sand can drain.
+    @Test func theRefusalOfAnOldSandNamesOnlyCommandsThatReplaceIt() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "require_drain_stop")
+
+        #expect(Self.inOrder(check, [
+            "runner_drains_to_stop && return 0",
+            "if runner_watches_config; then",
+            "install a newer sand with --phase install, apply it with --phase start --reload, which waits for its running jobs, or with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\"",
+            "fi",
+            "install a newer sand with --phase install, apply it with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\"",
+        ]))
+        #expect(!check.contains { $0.contains("stop it now") })
     }
 
     @Test func phaseStopWaitsForTheDoneLineSendsAgainAfterANewStartAndSaysWhatStillRunsAtItsLimit() throws {
