@@ -937,6 +937,29 @@ struct OnDemandSchedulerTests {
         #expect(f.log.count("tart clone macos-27") == 1)
     }
 
+    // Stage 3v on the real host: after the clone's config failed, the cleanup stopped a VM that never ran, and the
+    // runner's teardown then stopped and deleted it again although it was gone, with a warning for each.
+    @Test func aVMWhoseCloneDidNotSucceedGetsNoStopAndNoSecondDelete() async throws {
+        let yaml = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      diskSizeGb: 30")
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub)
+        f.host.failTart("clone", times: 1)
+        f.host.failTart("set", times: 1)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the failed clone") { await f.scheduler.typeBackoffs[Self.type]?.failures == 1 }
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.events == ["tart clone \(Self.od1)"])
+
+        try await f.advance(.seconds(10))
+        try await f.waitFor("the failed config") { await f.scheduler.typeBackoffs[Self.type]?.failures == 2 }
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.events == ["tart clone \(Self.od1)", "tart clone \(Self.od1)", "tart set \(Self.od1)", "tart delete \(Self.od1)"])
+        #expect(f.lines.count("failed to stop") == 0)
+        #expect(f.lines.count("failed to delete") == 0)
+        #expect(f.lines.count("stop VM") == 0)
+    }
+
     @Test func tartsMinimumCoresAndMemoryAreRefusalsOfTheirKeys() {
         func refusal(_ stderr: String, command: [String] = ["tart", "set", "vm", "--cpu", "1"]) -> TartSizeRefusal? {
             TartSizeRefusal(ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: stderr, command: command))

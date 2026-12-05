@@ -93,7 +93,7 @@ struct VMLifecycle: Sendable {
             logger.error("clone VM \(name) from \(source) failed: \(String(describing: error))")
             throw error
         }
-        await coordinator.activate(name: name)
+        await coordinator.activate(name: name, started: false)
         do {
             try await applyVMConfigIfNeeded(name: name, vm: vm)
         } catch {
@@ -123,6 +123,7 @@ struct VMLifecycle: Sendable {
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
+        await coordinator.starting()
         let tartRun: ProcessHandle
         do {
             tartRun = try tart.run(name: name, options: runOptions)

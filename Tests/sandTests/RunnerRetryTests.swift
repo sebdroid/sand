@@ -88,4 +88,26 @@ struct RunnerRetryTests {
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(host.callCount("tart clone") == 1)
     }
+
+    @Test func aWarmCloneWhoseConfigFailsIsDeletedWithoutAStop() async throws {
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "slot", tracksClones: true, log: log)
+        host.failTart("set", times: 1)
+        let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: 1, diskSizeGb: 30)
+
+        await #expect(throws: ProcessRunnerError.self) { try await runner.run() }
+
+        #expect(log.entries.filter { $0 != "tart list" } == ["tart delete slot", "tart clone slot", "tart set slot", "tart delete slot"])
+    }
+
+    @Test func aWarmVMThatBootedIsStoppedBeforeItIsDeleted() async throws {
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "slot", tracksClones: true, log: log)
+        let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: 1, diskSizeGb: 30)
+
+        try await runner.run()
+
+        let teardown = log.entries.drop { $0 != "tart run slot" }.filter { $0.hasPrefix("tart stop") || $0.hasPrefix("tart delete") }
+        #expect(teardown == ["tart stop slot", "tart delete slot"])
+    }
 }

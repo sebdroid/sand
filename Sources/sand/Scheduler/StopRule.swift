@@ -92,7 +92,11 @@ struct VMTeardown: Sendable {
     let logger: Logger
 
     // VMDestroyer can fail silently between its stop and delete, so only a list without the name proves the VM is gone.
+    // A VM that is not listed, such as one whose clone failed, gets no stop or delete.
     func destroy(_ name: String) async -> Bool {
+        if let listed = try? await tart.list(), !listed.contains(where: { $0.name == name }) {
+            return true
+        }
         do {
             try await VMDestroyer(tart: tart, logger: logger).destroy(name: name)
         } catch {

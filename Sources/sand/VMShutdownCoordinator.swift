@@ -2,6 +2,7 @@ import Foundation
 
 actor VMShutdownCoordinator {
     private var activeName: String?
+    private var started = true
     private var cleanupTask: Task<Void, Never>?
     private var deregistration: (@Sendable () async -> Void)?
     private var deregistrationTask: Task<Void, Never>?
@@ -13,12 +14,18 @@ actor VMShutdownCoordinator {
         self.logger = logger
     }
 
-    func activate(name: String) {
+    // A clone is activated before tart run, and until `starting()` there is nothing to stop. Unknown counts as started.
+    func activate(name: String, started: Bool = true) {
         activeName = name
+        self.started = started
         cleanupTask = nil
         deregistration = nil
         deregistrationTask = nil
         logger.info("shutdown coordinator activated for VM \(name)")
+    }
+
+    func starting() {
+        started = true
     }
 
     func setDeregistration(_ action: @escaping @Sendable () async -> Void) {
@@ -51,8 +58,8 @@ actor VMShutdownCoordinator {
             return
         }
         logger.info("cleanup start for VM \(name) (reason: \(reasonLabel))")
-        let task = Task { [destroyer, logger] in
-            _ = try? await destroyer.destroy(name: name)
+        let task = Task { [destroyer, logger, started] in
+            _ = try? await destroyer.destroy(name: name, stop: started)
             // tart run can take the VM's lock between destroy's stop and delete, so delete fails; once the lock is held a second stop reaches it.
             if (try? await destroyer.tart.isRunning(name: name)) == true {
                 logger.warning("VM \(name) started while it was being destroyed; destroying it again")
