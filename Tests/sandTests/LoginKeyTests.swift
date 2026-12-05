@@ -86,7 +86,7 @@ struct LoginKeyTests {
     @Test func aPasswordLoginAfterTheSetupIsRefused() async throws {
         let harness = try VerifyHarness()
         let lifecycle = harness.lifecycle(harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.auto))))
-        guard case .ready(_, _, var ssh) = try await lifecycle.boot(name: harness.vm, mounts: []) else {
+        guard case .ready(_, _, var ssh) = try await lifecycle.boot(name: harness.vm, attachments: BootAttachments()) else {
             Issue.record("expected the VM to be ready")
             return
         }

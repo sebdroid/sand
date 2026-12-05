@@ -282,12 +282,14 @@ final class OnDemandFixture: Sendable {
         guest: String? = nil,
         mounts: [Config.DirectoryMount] = [],
         uname: String = "Darwin\narm64\n",
-        logSink: LogFileSink? = nil
+        logSink: LogFileSink? = nil,
+        tartHome: URL? = nil,
+        toolCache: Config.ToolCache? = nil
     ) async throws {
         let directory = TemporaryFolders.path("on-demand")
         let cache = try cache ?? verifiedRunnerCache(in: directory)
 
-        host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
+        host = FakeVMHost(vmName: Self.vm, tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         demand = FakeDemandSource(answer: recheck)
         listener = FakeListener(log: log)
@@ -310,7 +312,8 @@ final class OnDemandFixture: Sendable {
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,
-                guest: guest
+                guest: guest,
+                toolCache: toolCache
             ),
             provisioner: .init(type: .github, script: nil, github: provisioner),
             preRun: nil,
@@ -327,6 +330,7 @@ final class OnDemandFixture: Sendable {
             guestDetector: GuestOSDetector(tartHome: directory.appendingPathComponent("tart")),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: control,
+            toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome ?? TemporaryFolders.path("tart"))),
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,

@@ -155,7 +155,7 @@ struct HostKeyPinningTests {
         harness.guest.answerAddresses(["10.0.0.2", "10.0.0.7", "10.0.0.9"])
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.auto)), healthCheck: Config.HealthCheck(command: "echo healthy", interval: 0.01, delay: 0))
         let lifecycle = harness.lifecycle(config)
-        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, mounts: []) else {
+        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, attachments: BootAttachments()) else {
             Issue.record("expected the VM to be ready")
             return
         }
@@ -178,7 +178,7 @@ struct HostKeyPinningTests {
     @Test func knownHostsHoldsOnlyTheNewKeyInAFolderOnlyTheUserCanRead() async throws {
         let harness = try VerifyHarness()
         let lifecycle = harness.lifecycle(harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.required))))
-        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, mounts: []) else {
+        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, attachments: BootAttachments()) else {
             Issue.record("expected the VM to be ready")
             return
         }
@@ -198,7 +198,7 @@ struct HostKeyPinningTests {
         for (vm, user, port) in [("a-1", "admin", 22), ("b; rm -rf /", "runner_2", 2222)] {
             let harness = try VerifyHarness(vm: vm)
             let ssh = Config.SSH(user: user, password: "pw'\"$(x)", port: port, verify: .required)
-            _ = try await harness.lifecycle(harness.scriptConfig(vm: harness.vmConfig(ssh: ssh))).boot(name: vm, mounts: [])
+            _ = try await harness.lifecycle(harness.scriptConfig(vm: harness.vmConfig(ssh: ssh))).boot(name: vm, attachments: BootAttachments())
             let execs = harness.guest.execCalls
             #expect(execs.count == 3)
             #expect(execs[1].arguments == Self.hostKeyExec(vm))

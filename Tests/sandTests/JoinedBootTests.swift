@@ -1,0 +1,495 @@
+import Foundation
+import Testing
+@testable import sand
+
+private let toolCacheSummary = "SAND_TC linked tools=1 python=0 frameworks=0 actions=0 kept=0 failed=0\n"
+
+/// FakeGuest with a Tart home on disk: `tart clone` makes `<tartHome>/vms/<name>` and `tart delete` removes it with
+/// everything in it, as Tart does, so a tool cache clone goes with its VM. It keeps one short label per step of the
+/// boot in order, and the tool cache step's ssh call, which it answers with a summary once the guest let it in.
+private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
+    let guest: FakeGuest
+    let tartHome: URL
+    private let lock = NSLock()
+    private var labels: [String] = []
+    private var stepCalls: [FakeGuest.Call] = []
+    private var runs: [[String]] = []
+    private var probeRefused = false
+
+    init(guest: FakeGuest, tartHome: URL) {
+        self.guest = guest
+        self.tartHome = tartHome
+    }
+
+    var steps: [String] {
+        lock.withLock { labels }
+    }
+
+    var toolCacheCalls: [FakeGuest.Call] {
+        lock.withLock { stepCalls }
+    }
+
+    var tartRunArguments: [[String]] {
+        lock.withLock { runs }
+    }
+
+    /// From now on every SSH probe fails as a guest whose sshd is not up yet does.
+    func refuseProbes() {
+        lock.withLock { probeRefused = true }
+    }
+
+    func index(_ label: String) -> Int? {
+        steps.firstIndex(of: label)
+    }
+
+    private func vmDirectory(_ name: String) -> URL {
+        tartHome.appendingPathComponent("vms").appendingPathComponent(name)
+    }
+
+    private func record(_ label: String) {
+        lock.withLock { labels.append(label) }
+    }
+
+    func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, standardInput: nil, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: nil, standardInput: nil, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, standardInput: nil, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        let forward = { [guest] in
+            try await guest.run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, standardInput: standardInput, wait: wait)
+        }
+        if executable == "tart" {
+            switch arguments.first {
+            case "exec" where arguments.contains(GuestScripts.hostKey):
+                record("host key")
+            case "exec" where arguments.contains(GuestScripts.loginKey):
+                record("login key")
+            case "clone":
+                let result = try await forward()
+                if let name = arguments.dropFirst(2).first {
+                    try FileManager.default.createDirectory(at: vmDirectory(name), withIntermediateDirectories: true)
+                }
+                return result
+            case "delete":
+                record("tart delete")
+                let result = try await forward()
+                if let name = arguments.dropFirst().first {
+                    try? FileManager.default.removeItem(at: vmDirectory(name))
+                }
+                return result
+            default:
+                break
+            }
+            return try await forward()
+        }
+        let remote = arguments.last ?? ""
+        if remote.contains("SAND_TC_ROOT") {
+            record("tool cache")
+            lock.withLock { stepCalls.append(FakeGuest.Call(executable: executable, arguments: arguments, environment: environment, standardInput: standardInput)) }
+            _ = try await forward()
+            return succeeded(toolCacheSummary)
+        }
+        if remote == "/bin/bash -lc 'true'" {
+            record("ssh probe")
+            if lock.withLock({ probeRefused }) {
+                throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "ssh: connect to host 10.0.0.2 port 22: Connection refused\r\n", command: [executable])
+            }
+        } else if remote.contains("echo pre") {
+            record("preRun")
+        }
+        return try await forward()
+    }
+
+    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: nil, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        if executable == "tart" {
+            record("tart run")
+            lock.withLock { runs.append(arguments) }
+        }
+        return try guest.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
+    }
+}
+
+/// A VerifyHarness guest with a pinned-identity store, a Tart home and a tool cache image, and the warm runner,
+/// lifecycle and on-demand runner built over them.
+private struct JoinedHarness {
+    let harness: VerifyHarness
+    let host: GuestWithTartHome
+    let image: String
+
+    init(vm: String = "verify-vm") throws {
+        harness = try VerifyHarness(vm: vm)
+        host = GuestWithTartHome(guest: harness.guest, tartHome: try TemporaryFolders.make("tart"))
+        image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
+        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+    }
+
+    var vm: String {
+        harness.vm
+    }
+
+    var guest: FakeGuest {
+        harness.guest
+    }
+
+    var store: SSHFileStore {
+        harness.store!
+    }
+
+    var detector: GuestOSDetector {
+        GuestOSDetector(tartHome: host.tartHome)
+    }
+
+    var clonePath: String {
+        ToolCacheDisk(detector: detector).clonePath(vm: vm)
+    }
+
+    var tart: Tart {
+        Tart(processRunner: host, logger: harness.log.logger("tart"))
+    }
+
+    func vmConfig(_ verify: Config.SSH.Verify, agentTimeout: String? = nil) -> Config.VM {
+        Config.VM(
+            source: .init(type: .local, image: nil, name: "golden-image"),
+            hardware: nil,
+            mounts: [],
+            cache: Config.Cache(hostPath: harness.cache.path, name: nil),
+            run: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: false),
+            diskSizeGb: nil,
+            ssh: harness.ssh(verify, agentTimeout: agentTimeout),
+            guest: GuestOS.macos.rawValue,
+            toolCache: Config.ToolCache(image: image)
+        )
+    }
+
+    private func coordinator() -> VMShutdownCoordinator {
+        VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: harness.log.logger("shutdown"), sshFiles: store), logger: harness.log.logger("shutdown"))
+    }
+
+    func runner(_ config: Config.RunnerConfig) -> Runner {
+        Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            config: config,
+            shutdownCoordinator: coordinator(),
+            control: RunnerControl(),
+            vmName: vm,
+            logLabel: vm,
+            logLevel: .debug,
+            logSink: harness.log.sink,
+            sshRetryDelays: [0.001, 0.001],
+            sshWaitInterval: 0.001,
+            guestDetector: detector,
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
+            sshFiles: store
+        )
+    }
+
+    func lifecycle(_ config: Config.RunnerConfig) -> VMLifecycle {
+        VMLifecycle(
+            tart: tart,
+            config: config,
+            imageRefresh: nil,
+            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            guestDetector: detector,
+            coordinator: coordinator(),
+            control: RunnerControl(),
+            toolCache: ToolCacheDisk(detector: detector),
+            sshRetryDelays: [0.001, 0.001],
+            sshWaitInterval: 0.001,
+            healthCheckProbeTimeout: 5,
+            logger: harness.log.logger("host"),
+            vmLogger: harness.log.logger("vm"),
+            sshFiles: store
+        )
+    }
+
+    func onDemandRunner(_ config: Config.RunnerConfig, events: RecordedEvents) -> OnDemandRunner {
+        let job = QueuedJob(
+            id: 7001, runId: 501, runAttempt: 1, repository: "ios/app", name: "build", workflowName: "ci",
+            labels: ["self-hosted", vm], runnerGroupId: nil, runnerGroupName: nil, createdAt: Date(), htmlUrl: nil
+        )
+        return OnDemandRunner(
+            vm: vm,
+            job: job,
+            demand: FakeDemandSource(),
+            lifecycle: lifecycle(config),
+            provisioner: GitHubProvisioner(),
+            registrations: FakeRegistrations(log: EventLog()),
+            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, extraLabels: []),
+            events: events
+        )
+    }
+
+    /// The teardown the on-demand scheduler gives a VM whose runner ended, with the same SSH file store.
+    func onDemandTeardown() -> VMTeardown {
+        VMTeardown(tart: tart, logger: harness.log.logger("teardown"), sshFiles: store)
+    }
+
+    func pinnedOptions() -> [String] {
+        SSHClient.pinnedOptions(SSHIdentity(vm: vm, files: VMSSHFiles(directory: store.directory(vm: vm))))
+    }
+
+    func expectThePinnedStep(sourceLocation: SourceLocation = #_sourceLocation) throws {
+        let call = try #require(host.toolCacheCalls.first, sourceLocation: sourceLocation)
+        #expect(host.toolCacheCalls.count == 1, sourceLocation: sourceLocation)
+        #expect(call.executable == "ssh", sourceLocation: sourceLocation)
+        #expect(VerifyHarness.optionsOf(call) == pinnedOptions(), sourceLocation: sourceLocation)
+        let options = FakeGuest.options(call.arguments)
+        #expect(options["HostKeyAlias"] == "sand-\(vm)", sourceLocation: sourceLocation)
+        #expect(options["IdentityFile"] == store.directory(vm: vm).appendingPathComponent("id_ed25519").path, sourceLocation: sourceLocation)
+        #expect(options["UserKnownHostsFile"] == store.directory(vm: vm).appendingPathComponent("known_hosts").path, sourceLocation: sourceLocation)
+        #expect(options["StrictHostKeyChecking"] == "yes", sourceLocation: sourceLocation)
+        #expect(options["PasswordAuthentication"] == "no", sourceLocation: sourceLocation)
+        #expect(options["BatchMode"] == "yes", sourceLocation: sourceLocation)
+        #expect(call.environment[SSHAskpass.passwordVariable] == nil, sourceLocation: sourceLocation)
+        #expect(guest.passwordLoginIsOff, sourceLocation: sourceLocation)
+        #expect(harness.log.lines.filter { $0.contains("tool cache is not available") }.isEmpty, sourceLocation: sourceLocation)
+    }
+
+    func expectInOrder(_ labels: [String], sourceLocation: SourceLocation = #_sourceLocation) {
+        let indices = labels.map { host.index($0) }
+        #expect(indices.allSatisfy { $0 != nil }, "missing a step in \(host.steps)", sourceLocation: sourceLocation)
+        #expect(indices.compactMap { $0 } == indices.compactMap { $0 }.sorted(), "steps out of order: \(host.steps)", sourceLocation: sourceLocation)
+    }
+}
+
+/// The boot path where the host key pinning, the tool cache disk and the runner share meet.
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct JoinedBootTests {
+    @Test(arguments: [Config.SSH.Verify.auto, .required])
+    func theWarmToolCacheStepUsesThePinnedClientAfterTheKeysAndBeforePreRun(verify: Config.SSH.Verify) async throws {
+        let j = try JoinedHarness()
+        try await j.runner(j.harness.scriptConfig(vm: j.vmConfig(verify))).run()
+
+        #expect(j.host.tartRunArguments.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
+        try j.expectThePinnedStep()
+        j.expectInOrder(["tart run", "host key", "login key", "ssh probe", "tool cache", "preRun"])
+        #expect(j.host.steps.last == "tart delete")
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+    }
+
+    @Test(arguments: [Config.SSH.Verify.auto, .required])
+    func theOnDemandToolCacheStepUsesThePinnedClientAfterTheKeysAndBeforePreRun(verify: Config.SSH.Verify) async throws {
+        let j = try JoinedHarness(vm: "macos-27-od1")
+        let events = RecordedEvents()
+        await j.onDemandRunner(j.harness.githubConfig(vm: j.vmConfig(verify)), events: events).run()
+
+        #expect(events.failed.isEmpty)
+        #expect(events.sessionEnds == [0])
+        #expect(j.host.tartRunArguments.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
+        try j.expectThePinnedStep()
+        j.expectInOrder(["tart run", "host key", "login key", "ssh probe", "tool cache", "preRun"])
+    }
+
+    @Test func withASilentAgentUnderAutoTheStepUsesThePasswordAsBefore() async throws {
+        let j = try JoinedHarness()
+        j.guest.agent = .silent
+        try await j.runner(j.harness.scriptConfig(vm: j.vmConfig(.auto, agentTimeout: "1s"))).run()
+
+        let call = try #require(j.host.toolCacheCalls.first)
+        #expect(j.host.toolCacheCalls.count == 1)
+        #expect(call.environment[SSHAskpass.passwordVariable] == "admin")
+        #expect(FakeGuest.options(call.arguments)["IdentityFile"] == nil)
+        #expect(j.host.index("host key") == nil)
+        j.expectInOrder(["tart run", "ssh probe", "tool cache", "preRun"])
+    }
+
+    @Test func aWarmVMThatRequiredGivesUpOnLosesItsCloneAndNeverRunsTheStep() async throws {
+        let j = try JoinedHarness()
+        j.guest.loginKeyStep = .authorizedKeysFails
+        let reason = await earlyEndReason(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
+
+        #expect(reason == .stageFailed("ssh verify"))
+        #expect(j.host.tartRunArguments.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
+        #expect(j.host.toolCacheCalls.isEmpty)
+        #expect(j.guest.sshCalls.isEmpty)
+        #expect(j.host.steps.last == "tart delete")
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+        #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path))
+    }
+
+    @Test func anOnDemandVMThatRequiredGivesUpOnLosesItsCloneAndNeverRunsTheStep() async throws {
+        let j = try JoinedHarness(vm: "macos-27-od1")
+        j.guest.loginKeyStep = .authorizedKeysFails
+        let events = RecordedEvents()
+        await j.onDemandRunner(j.harness.githubConfig(vm: j.vmConfig(.required, agentTimeout: "1s")), events: events).run()
+
+        #expect(events.failed.count == 1)
+        #expect(events.failed.first?.hasPrefix("boot: the VM could not be verified") == true)
+        #expect(j.host.tartRunArguments.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
+        #expect(FileManager.default.fileExists(atPath: j.clonePath))
+        #expect(await j.onDemandTeardown().destroy(j.vm))
+        #expect(j.host.toolCacheCalls.isEmpty)
+        #expect(j.guest.sshCalls.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+        #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path))
+    }
+
+    @Test func aHostKeyRejectedByTheFirstProbeSkipsTheStep() async throws {
+        let j = try JoinedHarness()
+        j.guest.presentImpostor(fromConnection: 1)
+        let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
+        let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
+        #expect(attachments.disks == [j.clonePath])
+
+        let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
+
+        guard case .untrusted(let reason) = outcome else {
+            Issue.record("expected an untrusted VM, got \(outcome)")
+            return
+        }
+        #expect(reason == VMLifecycle.hostKeyRejection)
+        #expect(j.host.index("ssh probe") != nil)
+        #expect(j.host.toolCacheCalls.isEmpty)
+        try await j.tart.delete(name: j.vm)
+    }
+
+    @Test func anSSHThatNeverAnswersSkipsTheStep() async throws {
+        let j = try JoinedHarness()
+        j.host.refuseProbes()
+        let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
+        let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
+        #expect(attachments.disks == [j.clonePath])
+
+        let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
+
+        guard case .sshNotReady = outcome else {
+            Issue.record("expected SSH not ready, got \(outcome)")
+            return
+        }
+        #expect(j.host.index("login key") != nil)
+        #expect(j.host.index("ssh probe") != nil)
+        #expect(j.host.toolCacheCalls.isEmpty)
+        try await j.tart.delete(name: j.vm)
+    }
+
+    // MARK: runner share and tool cache disk in one tart run
+
+    private static let macOS = "Darwin\narm64\n"
+
+    private func shareAndImage() async throws -> (cache: URL, tree: String, data: URL, tartHome: URL, image: String) {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("cache"))
+        let tarball = try verifiedTarball(in: cache)
+        let tree = cache.appendingPathComponent(RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest)).path
+        let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
+        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+        return (cache, tree, try TemporaryFolders.make("data"), try TemporaryFolders.make("tart"), image)
+    }
+
+    @Test func aWarmVMGetsTheShareAfterItsMountsAndTheCloneInOneTartRun() async throws {
+        let s = try await shareAndImage()
+        let host = FakeVMHost(vmName: "slot", tartHome: s.tartHome)
+        host.onExec("uname -s") { _ in succeeded(Self.macOS) }
+        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+
+        try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
+
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot")
+        #expect(host.tartRunArguments == [[
+            "run", "slot", "--no-graphics",
+            "--dir", "data:\(s.data.path):ro",
+            "--dir", "sand-actions-runner:\(s.tree):ro",
+            "--disk", "\(clone):sync=none",
+        ]])
+        #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+    }
+
+    @Test func anOnDemandVMGetsTheShareAfterItsMountsAndTheCloneInOneTartRun() async throws {
+        let s = try await shareAndImage()
+        let f = try await OnDemandFixture(
+            cache: s.cache,
+            share: true,
+            guest: "macos",
+            mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
+            uname: Self.macOS,
+            tartHome: s.tartHome,
+            toolCache: Config.ToolCache(image: s.image)
+        )
+
+        let task = await f.start()
+        try await f.waitFor("run.sh") { [log = f.log] in log.count("run.sh started") == 1 }
+        f.listener.end(exitCode: 0)
+        await task.value
+
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: OnDemandFixture.vm)
+        #expect(f.host.tartRunArguments == [[
+            "run", OnDemandFixture.vm, "--no-graphics",
+            "--dir", "data:\(s.data.path):ro",
+            "--dir", "sand-actions-runner:\(s.tree):ro",
+            "--disk", "\(clone):sync=none",
+        ]])
+        #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+    }
+
+    private func warmRunner(host: FakeVMHost, cache: URL, data: URL, image: String) -> Runner {
+        let session = FakeGitHubSession()
+        session.answer("GET", "/orgs/org/installation", status: 200, body: #"{"id":1}"#)
+        session.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"ghs_access"}"#)
+        session.answer("GET", "/orgs/org/actions/runner-groups?per_page=100&page=1", status: 200, body: #"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","default":true}]}"#)
+        session.answer("POST", "/orgs/org/actions/runners/generate-jitconfig", status: 201, body: #"{"runner":{"id":42},"encoded_jit_config":"jit-config-secret"}"#)
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        let tart = Tart(processRunner: host, logger: logger)
+        let config = Config.RunnerConfig(
+            name: host.vmName,
+            vm: Config.VM(
+                source: .init(type: .local, image: nil, name: "golden"),
+                hardware: nil,
+                mounts: [.init(hostPath: data.path, name: "data", mode: .ro)],
+                cache: Config.Cache(hostPath: cache.path, name: nil, share: true),
+                run: .default,
+                diskSizeGb: nil,
+                ssh: .standard,
+                guest: "macos",
+                toolCache: Config.ToolCache(image: image)
+            ),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: 1,
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+        )
+        return Runner(
+            tart: tart,
+            github: GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil, host: .dotCom),
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+            control: RunnerControl(),
+            vmName: host.vmName,
+            logLabel: host.vmName,
+            logLevel: .critical,
+            logSink: nil,
+            sshRetryDelays: [0.01],
+            sshWaitInterval: 0.001,
+            guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart"))
+        )
+    }
+}

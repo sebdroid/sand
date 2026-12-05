@@ -8,6 +8,12 @@ enum BootOutcome: Sendable {
     case untrusted(String)
 }
 
+// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
+struct BootAttachments: Sendable, Equatable {
+    var mounts: [Tart.DirectoryMount] = []
+    var disks: [String] = []
+}
+
 enum HealthCheckWait: Sendable {
     case endsCommand
     case ignored
@@ -34,6 +40,7 @@ struct VMLifecycle: Sendable {
     let guestDetector: GuestOSDetector
     let coordinator: VMShutdownCoordinator
     let control: RunnerControl
+    let toolCache: ToolCacheDisk
     let sshRetryDelays: [TimeInterval]
     let sshWaitInterval: TimeInterval
     let healthCheckProbeTimeout: TimeInterval
@@ -69,7 +76,7 @@ struct VMLifecycle: Sendable {
         }
     }
 
-    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> [Tart.DirectoryMount] {
+    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> BootAttachments {
         let vm = config.vm
         let source = vm.source.resolvedSource
         do {
@@ -111,18 +118,19 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
+        let disks = toolCache.prepare(vm: name, config: vm, logger: logger).map { [$0] } ?? []
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return directoryMounts
+        return BootAttachments(mounts: directoryMounts, disks: disks)
     }
 
-    func boot(name: String, mounts: [Tart.DirectoryMount]) async throws -> BootOutcome {
+    func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
         let vm = config.vm
         let softnetLists = SoftnetHostBlock.lists(for: vm.run)
         let runOptions = Tart.RunOptions(
-            directoryMounts: mounts,
+            directoryMounts: attachments.mounts,
             noAudio: vm.hardware?.audio == false,
             noGraphics: vm.run.noGraphics,
             noClipboard: vm.run.noClipboard,
@@ -130,7 +138,8 @@ struct VMLifecycle: Sendable {
             rootDiskOpts: vm.run.rootDiskOpts,
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
-            softnetBlock: softnetLists.block
+            softnetBlock: softnetLists.block,
+            disks: attachments.disks
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
@@ -167,12 +176,59 @@ struct VMLifecycle: Sendable {
         }
         switch await waitForSSH(ssh: ssh, name: name) {
         case .ready:
-            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+            break
         case .notReady:
             logger.debug("waitForSSH failed; scheduling restart")
             return .sshNotReady
         case .hostKeyRejected:
             return .untrusted(Self.hostKeyRejection)
+        }
+        if !attachments.disks.isEmpty {
+            await linkToolCache(name: name, ssh: ssh)
+        }
+        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+    }
+
+    // Never fails the boot: without the cache, the setup actions download as they always have.
+    private func linkToolCache(name: String, ssh: SSHClient) async {
+        let started = ContinuousClock.now
+        let without = "VM \(name) tool cache is not available for this job"
+        let stdout: String
+        do {
+            stdout = try await execWithRetry(command: ToolCacheGuest.script, ssh: ssh, stage: "tool cache")?.stdout ?? ""
+        } catch {
+            // A shutdown or a reload stopped the boot, so no job will miss the cache.
+            if error is CancellationError || Task.isCancelled {
+                logger.debug("VM \(name) tool cache step stopped: the boot was cancelled")
+                return
+            }
+            let reason = switch error {
+            case let ProcessRunnerError.failed(exitCode, _, stderr, _):
+                ToolCacheGuest.reason(exitCode: exitCode, stderr: stderr)
+            default:
+                error.localizedDescription
+            }
+            logger.warning("\(without): \(reason); setup actions download as before")
+            return
+        }
+        let report = ToolCacheGuest.Report(stdout: stdout)
+        guard let linked = report.linkedLine else {
+            logger.warning("\(without): the guest step printed no summary; setup actions download as before")
+            return
+        }
+        let seconds = (ContinuousClock.now - started).seconds
+        logger.info("VM \(name) tool cache volume: \(report.mounted ?? "unknown")")
+        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
+        var folders = "VM \(name) tool cache folders: tools \(report.toolFolder ?? "unknown"), actions \(report.actionFolder ?? "unknown")"
+        if let appended = report.appended {
+            folders += "; exports appended to \(appended)"
+        }
+        logger.info("\(folders)")
+        for note in report.notes {
+            logger.warning("VM \(name) tool cache: \(note)")
+        }
+        if report.count("failed") > 0 {
+            logger.warning("VM \(name) tool cache: \(report.count("failed")) entries could not be linked; those download as before")
         }
     }
 

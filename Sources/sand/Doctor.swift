@@ -81,11 +81,19 @@ struct Doctor: AsyncParsableCommand {
         let stateDirectory: URL?
     }
 
-    func checkConfig(_ location: ConfigLocation, jobs: JobCheck? = nil, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
+    func checkConfig(
+        _ location: ConfigLocation,
+        jobs: JobCheck? = nil,
+        toolCacheDisk: ToolCacheDisk = ToolCacheDisk(detector: GuestOSDetector()),
+        report: (String) -> Void = { _ in }
+    ) async -> [ConfigValidationIssue] {
         let loaded = loadConfig(location)
         var issues = loaded.issues
         var keys = GitHubAppKeys()
         if let config = loaded.config {
+            let toolCache = toolCacheDisk.doctorReport(config)
+            toolCache.lines.forEach { report("- \($0)") }
+            issues += toolCache.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues
             keys = checked.keys

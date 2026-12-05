@@ -41,7 +41,7 @@ struct HostKeyMismatchTests {
         let harness = try VerifyHarness()
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.required)), healthCheck: Config.HealthCheck(command: "echo healthy", interval: 0.01, delay: 0))
         let lifecycle = harness.lifecycle(config)
-        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, mounts: []) else {
+        guard case .ready(_, _, let ssh) = try await lifecycle.boot(name: harness.vm, attachments: BootAttachments()) else {
             Issue.record("expected the VM to be ready")
             return
         }

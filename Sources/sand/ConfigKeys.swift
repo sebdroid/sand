@@ -41,6 +41,7 @@ indirect enum ConfigKeys: Sendable {
             "verify": .value,
             "agentTimeout": .value,
         ]),
+        "toolCache": .map(["image": .value, "enabled": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
