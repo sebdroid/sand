@@ -634,13 +634,16 @@ struct ToolCacheBuildCycle: Sendable {
         var skipped = plan.skipped
         var tools: [ToolCacheLock.Tool] = []
         let skippedRuby = facts.all("skipped")
+        let rubyNeeds = facts.all("needs")
         for tool in plan.tools {
-            if tool.tool == .ruby, let line = skippedRuby.first(where: { $0.hasPrefix("Ruby \(tool.version) ") }) {
-                skipped.append(.init(what: "Ruby \(tool.version)", reason: String(line.dropFirst("Ruby \(tool.version) ".count))))
+            let name = "Ruby \(tool.version)"
+            if tool.tool == .ruby, let line = skippedRuby.first(where: { $0.hasPrefix(name + " ") }) {
+                skipped.append(.init(what: name, reason: String(line.dropFirst(name.count + 1))))
                 continue
             }
+            let homebrew = tool.tool == .ruby ? rubyNeeds.first { $0 == name || $0.hasPrefix(name + " ") }.map { $0.split(separator: " ").dropFirst(2).map(String.init) } : nil
             let file = prepared.verified[tool.url]
-            tools.append(.init(tool: tool.tool, version: tool.version, pattern: tool.pattern, from: tool.from, url: tool.url, bytes: file?.bytes ?? 0, sha256: file?.sha256 ?? "", digestChecked: file?.digestChecked ?? false))
+            tools.append(.init(tool: tool.tool, version: tool.version, pattern: tool.pattern, from: tool.from, url: tool.url, bytes: file?.bytes ?? 0, sha256: file?.sha256 ?? "", digestChecked: file?.digestChecked ?? false, homebrew: homebrew))
         }
         let release = plan.release.flatMap { release in
             prepared.verified[release.url].map { ToolCacheLock.Release(tag: release.tag, url: release.url, bytes: $0.bytes, sha256: $0.sha256, digestChecked: $0.digestChecked) }
