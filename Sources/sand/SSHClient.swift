@@ -37,11 +37,25 @@ struct SSHClient {
         "-o", "ServerAliveCountMax=6"
     ]
 
-    /// Today's options with host key checking turned on against the VM's own known-hosts file. The alias keeps the pin
-    /// when the VM's address changes, and only the pinned key type is offered.
+    /// Today's options with host key checking turned on against the VM's own known-hosts file, and its own key as the
+    /// only way to log in. The alias keeps the pin when the VM's address changes, and only the pinned key type is
+    /// offered. BatchMode and no agent: nothing can prompt or reach the user's keys.
     static func pinnedOptions(_ identity: SSHIdentity) -> [String] {
         connectionOptions.flatMap { option -> [String] in
             switch option {
+            case "PreferredAuthentications=password":
+                return ["PreferredAuthentications=publickey"]
+            case "NumberOfPasswordPrompts=1":
+                return ["PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
+            case "PubkeyAuthentication=no":
+                return ["PubkeyAuthentication=yes"]
+            case "IdentitiesOnly=yes":
+                return [
+                    "IdentitiesOnly=yes",
+                    "-o", "IdentityAgent=none",
+                    "-o", "IdentityFile=\(configValue(identity.privateKey))",
+                    "-o", "BatchMode=yes",
+                ]
             case "StrictHostKeyChecking=no":
                 return ["StrictHostKeyChecking=yes"]
             case "UserKnownHostsFile=/dev/null":
@@ -113,7 +127,11 @@ struct SSHClient {
         _ = try await exec(command: "true")
     }
 
+    // The login key needs no helper and no password in the environment.
     private func askpassEnvironment() throws -> [String: String] {
+        guard identity == nil else {
+            return [:]
+        }
         guard let askpassPath else {
             throw SSHClientError.askpassHelperUnavailable
         }

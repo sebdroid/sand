@@ -8,6 +8,10 @@ struct HostKeyPinningTests {
         ["exec", vm, "/bin/sh", "-c", GuestScripts.hostKey]
     }
 
+    private static func loginKeyExec(_ vm: String, user: String = "admin") -> [String] {
+        ["exec", "-i", vm, "/bin/sh", "-c", GuestScripts.loginKey, GuestScripts.loginKeyName, user]
+    }
+
     private func pinnedOptions(_ harness: VerifyHarness) throws -> [String] {
         let files = VMSSHFiles(directory: try #require(harness.store).directory(vm: harness.vm))
         return SSHClient.pinnedOptions(SSHIdentity(vm: harness.vm, files: files))
@@ -26,6 +30,7 @@ struct HostKeyPinningTests {
             setup.softnet ? "tart ip agent" : "tart ip",
             "tart exec true",
             "tart exec host key",
+            "tart exec login key",
             "ssh true",
             "ssh echo pre",
             "ssh start run.sh",
@@ -33,15 +38,17 @@ struct HostKeyPinningTests {
             "tart stop",
             "tart delete",
         ])
-        #expect(harness.guest.execCalls.map(\.arguments) == [["exec", harness.vm, "true"], Self.hostKeyExec(harness.vm)])
+        #expect(harness.guest.execCalls.map(\.arguments) == [["exec", harness.vm, "true"], Self.hostKeyExec(harness.vm), Self.loginKeyExec(harness.vm)])
+        #expect(harness.guest.passwordLoginIsOff)
         let pinned = try pinnedOptions(harness)
         #expect(harness.guest.sshCalls.count == 4)
         for call in harness.guest.sshCalls {
             #expect(VerifyHarness.optionsOf(call) == pinned)
+            #expect(call.environment.isEmpty)
         }
     }
 
-    @Test func pinnedOptionsTurnHostKeyCheckingOnAgainstTheVMsOwnFile() {
+    @Test func pinnedOptionsCheckTheHostKeyAgainstTheVMsOwnFileAndLogInOnlyWithItsKey() {
         let files = VMSSHFiles(directory: URL(fileURLWithPath: "/state/ssh/42/macos-1"))
         let options = SSHClient.pinnedOptions(SSHIdentity(vm: "macos-1", files: files))
         #expect(options == [
@@ -50,10 +57,14 @@ struct HostKeyPinningTests {
             "-o", "ForwardX11=no",
             "-o", "ClearAllForwardings=yes",
             "-o", "SendEnv=LANG LC_*",
-            "-o", "PreferredAuthentications=password",
-            "-o", "NumberOfPasswordPrompts=1",
-            "-o", "PubkeyAuthentication=no",
+            "-o", "PreferredAuthentications=publickey",
+            "-o", "PasswordAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no",
+            "-o", "PubkeyAuthentication=yes",
             "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none",
+            "-o", "IdentityFile=/state/ssh/42/macos-1/id_ed25519",
+            "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=/state/ssh/42/macos-1/known_hosts",
             "-o", "GlobalKnownHostsFile=/dev/null",
@@ -183,18 +194,17 @@ struct HostKeyPinningTests {
         #expect(fileMode == 0o600)
     }
 
-    @Test func theGuestScriptIsTheSameTextForEveryVMAndConfig() async throws {
-        var scripts: [[String]] = []
-        for (vm, user, port) in [("a-1", "admin", 22), ("b; rm -rf /", "runner", 2222)] {
+    @Test func theGuestScriptsAreTheSameTextForEveryVMAndConfig() async throws {
+        for (vm, user, port) in [("a-1", "admin", 22), ("b; rm -rf /", "runner_2", 2222)] {
             let harness = try VerifyHarness(vm: vm)
             let ssh = Config.SSH(user: user, password: "pw'\"$(x)", port: port, verify: .required)
             _ = try await harness.lifecycle(harness.scriptConfig(vm: harness.vmConfig(ssh: ssh))).boot(name: vm, mounts: [])
-            let exec = try #require(harness.guest.execCalls.last)
-            #expect(exec.arguments.prefix(2) == ["exec", vm])
-            #expect(exec.standardInput == nil)
-            scripts.append(Array(exec.arguments.dropFirst(2)))
+            let execs = harness.guest.execCalls
+            #expect(execs.count == 3)
+            #expect(execs[1].arguments == Self.hostKeyExec(vm))
+            #expect(execs[1].standardInput == nil)
+            #expect(execs[2].arguments == Self.loginKeyExec(vm, user: user))
+            #expect(!GuestScripts.hostKey.contains(user) && !GuestScripts.loginKey.contains(user))
         }
-        #expect(scripts[0] == scripts[1])
-        #expect(scripts[0] == ["/bin/sh", "-c", GuestScripts.hostKey])
     }
 }

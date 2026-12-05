@@ -1,14 +1,16 @@
 import Foundation
 
-/// What `ssh` and `scp` need to trust one VM: its pinned host key, under an alias that stays the same when the
-/// health check finds the VM at a new address.
+/// What `ssh` and `scp` need for one VM: its pinned host key, under an alias that stays the same when the health
+/// check finds the VM at a new address, and the VM's own login key.
 struct SSHIdentity: Sendable, Equatable {
     let hostKeyAlias: String
     let knownHosts: String
+    let privateKey: String
 
     init(vm: String, files: VMSSHFiles) {
         hostKeyAlias = "sand-" + SSHFileStore.safeName(vm)
         knownHosts = files.knownHosts.path
+        privateKey = files.privateKey.path
     }
 }
 
@@ -31,10 +33,8 @@ enum SSHPublicKey {
 
     static func wireFormat(_ key: Data) -> Data {
         var blob = Data()
-        for field in [Data(ed25519.utf8), key] {
-            blob.append(contentsOf: withUnsafeBytes(of: UInt32(field.count).bigEndian, Array.init))
-            blob.append(field)
-        }
+        blob.appendString(Data(ed25519.utf8))
+        blob.appendString(key)
         return blob
     }
 
@@ -56,6 +56,12 @@ enum SSHPublicKey {
 enum GuestScripts {
     static let noSudoExit: Int32 = 90
     static let hostKeyExit: Int32 = 91
+    static let authorizedKeysExit: Int32 = 92
+    static let dropInExit: Int32 = 93
+    static let dropInIgnoredExit: Int32 = 94
+    // $0 of the login key script; $1 is the validated vm.ssh.user, the only value from the config it gets.
+    static let loginKeyName = "sand-login-key"
+    static let dropIn = "/etc/ssh/sshd_config.d/00-sand.conf"
 
     // The new key is made before the old ones go, so a guest whose ssh-keygen fails keeps a working sshd. macOS starts
     // sshd for each connection, so only Linux restarts it.
@@ -71,6 +77,33 @@ enum GuestScripts {
         if [ "$(uname -s)" = Linux ]; then systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service; fi' || exit \(hostKeyExit)
         cat /etc/ssh/ssh_host_ed25519_key.pub
         """
+
+    // The public key arrives on standard input and is appended as the SSH user. sshd uses the first value it reads
+    // for each setting and reads sshd_config.d in lexical order, so 00-sand.conf comes before the image's own files.
+    // sshd -T -C then shows whether sshd applies it to the SSH user, with Match blocks for that user evaluated; the
+    // address comes from the range RFC 5737 keeps for documentation. A drop-in that failed or is not applied is taken
+    // out again, so a guest that falls back to password login still accepts one.
+    static let loginKey = """
+        set -u
+        if ! sudo -n true 2>/dev/null; then
+          echo "sand: sudo -n is not available" >&2
+          exit \(noSudoExit)
+        fi
+        undo() {
+          sudo -n /bin/sh -c 'rm -f \(dropIn); \
+        if [ "$(uname -s)" = Linux ]; then systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service; fi' >/dev/null 2>&1
+          exit "$1"
+        }
+        sudo -n -H -u "$1" /bin/sh -c 'set -eu; umask 077; IFS= read -r key; case "$key" in "ssh-ed25519 "*) ;; *) exit 1;; esac; \
+        mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; printf "%s\\n" "$key" >> "$HOME/.ssh/authorized_keys"; \
+        chmod 600 "$HOME/.ssh/authorized_keys"' || exit \(authorizedKeysExit)
+        sudo -n /bin/sh -c 'set -eu; mkdir -p /etc/ssh/sshd_config.d; \
+        printf "PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n" > \(dropIn); chmod 644 \(dropIn); \
+        if [ "$(uname -s)" = Linux ]; then systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service; fi' || undo \(dropInExit)
+        settings=$(sudo -n /usr/sbin/sshd -T -C "user=$1,host=sand,addr=192.0.2.1" 2>/dev/null) || undo \(dropInIgnoredExit)
+        printf "%s\\n" "$settings" | grep -qx "passwordauthentication no" || undo \(dropInIgnoredExit)
+        printf "%s\\n" "$settings" | grep -qx "kbdinteractiveauthentication no" || undo \(dropInIgnoredExit)
+        """
 }
 
 enum GuestSSHSetupOutcome: Sendable, Equatable {
@@ -83,7 +116,8 @@ enum GuestSSHSetupOutcome: Sendable, Equatable {
     case failed(String)
 }
 
-/// Pins a fresh host key for one VM through the Tart guest agent before sand opens any SSH connection to it.
+/// Pins a fresh host key for one VM and gives it a login key of its own, through the Tart guest agent, before sand
+/// opens any SSH connection to it.
 struct GuestSSHSetup: Sendable {
     let tart: Tart
     let ssh: Config.SSH
@@ -112,7 +146,9 @@ struct GuestSSHSetup: Sendable {
         }
         let output: String
         do {
-            output = try await tart.exec(name: vm, command: ["/bin/sh", "-c", GuestScripts.hostKey]).stdout
+            output = try await script(vm: vm, ["/bin/sh", "-c", GuestScripts.hostKey]).stdout
+        } catch let timeout as TimeoutError {
+            return refuse(vm: vm, mode: mode, Self.scriptTimedOut(timeout))
         } catch let ProcessRunnerError.failed(exitCode, _, _, _) where exitCode == GuestScripts.noSudoExit {
             return refuse(vm: vm, mode: mode, "the guest agent's user cannot run sudo without a password")
         } catch let ProcessRunnerError.failed(exitCode, _, _, _) where exitCode == GuestScripts.hostKeyExit {
@@ -124,16 +160,68 @@ struct GuestSSHSetup: Sendable {
         guard let hostKey = SSHPublicKey.ed25519Line(in: output) else {
             return refuse(vm: vm, mode: mode, "the guest printed no ed25519 host key")
         }
-        let vmFiles: VMSSHFiles
+        let identity: SSHIdentity
+        let loginKey = SSHLoginKey.generate()
         do {
-            vmFiles = try files.create(vm: vm)
-            let identity = SSHIdentity(vm: vm, files: vmFiles)
+            let vmFiles = try files.create(vm: vm)
+            identity = SSHIdentity(vm: vm, files: vmFiles)
             try vmFiles.write(Data("\(identity.hostKeyAlias) \(hostKey)\n".utf8), to: vmFiles.knownHosts)
-            logger.info("VM \(vm): pinned a new host key")
-            return .verified(identity)
+            try vmFiles.write(Data(loginKey.privateKeyFile.utf8), to: vmFiles.privateKey)
         } catch {
             files.remove(vm: vm)
             return refuse(vm: vm, mode: mode, "sand cannot keep the VM's SSH files: \(String(describing: error))")
+        }
+        logger.info("VM \(vm): pinned a new host key")
+        if let reason = try await installLoginKey(vm: vm, publicLine: loginKey.publicLine) {
+            files.remove(vm: vm)
+            return refuse(vm: vm, mode: mode, reason)
+        }
+        logger.info("VM \(vm): login key in place and password login off")
+        return .verified(identity)
+    }
+
+    private func installLoginKey(vm: String, publicLine: String) async throws -> String? {
+        do {
+            _ = try await script(
+                vm: vm,
+                ["/bin/sh", "-c", GuestScripts.loginKey, GuestScripts.loginKeyName, ssh.user],
+                standardInput: .data(Data((publicLine + "\n").utf8))
+            )
+            return nil
+        } catch let timeout as TimeoutError {
+            return Self.scriptTimedOut(timeout)
+        } catch {
+            if case let ProcessRunnerError.failed(exitCode, _, _, _) = error, let reason = loginKeyFailure(exitCode) {
+                return reason
+            }
+            try Task.checkCancellation()
+            return "tart exec failed: \(String(describing: error))"
+        }
+    }
+
+    // The agent answered, so a script that never ends is a guest that hangs, and it would hold its VM and slot for good.
+    private func script(vm: String, _ command: [String], standardInput: StandardInput? = nil) async throws -> ProcessResult {
+        try await runWithTimeout(ssh.resolvedAgentTimeout) { [tart] in
+            try await tart.exec(name: vm, command: command, standardInput: standardInput)
+        }
+    }
+
+    private static func scriptTimedOut(_ timeout: TimeoutError) -> String {
+        "the guest's setup script did not finish within \(Int(timeout.seconds))s"
+    }
+
+    private func loginKeyFailure(_ exitCode: Int32) -> String? {
+        switch exitCode {
+        case GuestScripts.noSudoExit:
+            return "the guest agent's user cannot run sudo without a password"
+        case GuestScripts.authorizedKeysExit:
+            return "the guest could not add the login key to the authorized_keys of \(ssh.user)"
+        case GuestScripts.dropInExit:
+            return "the guest could not write \(GuestScripts.dropIn) and restart sshd"
+        case GuestScripts.dropInIgnoredExit:
+            return "the guest's sshd does not apply \(GuestScripts.dropIn), so password login would stay on"
+        default:
+            return nil
         }
     }
 
@@ -142,7 +230,7 @@ struct GuestSSHSetup: Sendable {
             logger.error("VM \(vm): vm.ssh.verify is required, but \(reason); not using this VM")
             return .failed(reason)
         }
-        logger.warning("VM \(vm): host key pinning skipped because \(reason); using password login without a host key check")
+        logger.warning("VM \(vm): host key pinning and the login key skipped because \(reason); using password login without a host key check")
         return .skipped(reason)
     }
 }

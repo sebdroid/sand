@@ -93,4 +93,40 @@ struct SchedulerSSHFilesTests {
         #expect(f.host.callCount("uname -s") == 0)
         #expect(!FileManager.default.fileExists(atPath: store.directory(vm: vm).path))
     }
+
+    @Test func aGuestWhoseSetupScriptHangsIsGivenUpAndItsSlotFreed() async throws {
+        let vm = "macos-27-od1"
+        let store = SSHFileStore(root: try TemporaryFolders.make("state").appendingPathComponent("ssh"), owner: 4242)
+        let yaml = """
+            runnerTypes:
+              - name: macos-27
+                vm:
+                  source: { type: local, name: golden }
+                  cache: { host: CACHE }
+                  ssh: { verify: required, agentTimeout: 1s }
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+            """ + "\n" + SchedulerFixture.defaultGitHub
+        let f = try await SchedulerFixture(yaml: yaml, sshFiles: store)
+        f.host.onTart("exec") { arguments in
+            guard arguments.contains(GuestScripts.hostKey) else {
+                return
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.waitFor("the type to back off") { await f.scheduler.typeBackoffs[TypeKey.runnerType(0)]?.failures == 1 }
+        try await f.waitForPhase(vm, nil)
+        try await f.settlePolls()
+
+        #expect(f.lines.count("VM \(vm): vm.ssh.verify is required, but the guest's setup script did not finish within 1s; not using this VM") == 1)
+        #expect(await f.slots.holders().isEmpty)
+        #expect(f.log.entries.contains("tart stop \(vm)"))
+        #expect(f.log.entries.contains("tart delete \(vm)"))
+        #expect(!f.host.isListed(vm))
+        #expect(f.sessions.count == 0)
+        #expect(!FileManager.default.fileExists(atPath: store.directory(vm: vm).path))
+    }
 }

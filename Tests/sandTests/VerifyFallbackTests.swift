@@ -10,6 +10,12 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case noSudo
     case keygenFails
     case noHostKeyPrinted
+    case hostKeyHangs
+    case loginNoSudo
+    case authorizedKeysFails
+    case dropInFails
+    case dropInIgnored
+    case loginKeyHangs
 
     var testDescription: String { rawValue }
 
@@ -27,6 +33,16 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
             return "the guest could not make a new host key"
         case .noHostKeyPrinted:
             return "the guest printed no ed25519 host key"
+        case .hostKeyHangs, .loginKeyHangs:
+            return "the guest's setup script did not finish within 1s"
+        case .loginNoSudo:
+            return "the guest agent's user cannot run sudo without a password"
+        case .authorizedKeysFails:
+            return "the guest could not add the login key to the authorized_keys of admin"
+        case .dropInFails:
+            return "the guest could not write /etc/ssh/sshd_config.d/00-sand.conf and restart sshd"
+        case .dropInIgnored:
+            return "the guest's sshd does not apply /etc/ssh/sshd_config.d/00-sand.conf, so password login would stay on"
         }
     }
 
@@ -45,6 +61,18 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
             harness.guest.hostKeyStep = .keygenFails
         case .noHostKeyPrinted:
             harness.guest.hostKeyStep = .printsNothing
+        case .hostKeyHangs:
+            harness.guest.hostKeyStep = .hangs
+        case .loginNoSudo:
+            harness.guest.loginKeyStep = .noSudo
+        case .authorizedKeysFails:
+            harness.guest.loginKeyStep = .authorizedKeysFails
+        case .dropInFails:
+            harness.guest.loginKeyStep = .dropInFails
+        case .dropInIgnored:
+            harness.guest.loginKeyStep = .dropInIgnored
+        case .loginKeyHangs:
+            harness.guest.loginKeyStep = .hangs
         }
         return harness
     }
@@ -67,7 +95,7 @@ struct VerifyFallbackTests {
         let warnings = harness.log.lines(.warning).filter { $0.contains("skipped") }
         #expect(warnings.count == 1)
         let warning = try #require(warnings.first)
-        #expect(warning.contains("VM \(harness.vm): host key pinning skipped because \(fault.reason)"))
+        #expect(warning.contains("VM \(harness.vm): host key pinning and the login key skipped because \(fault.reason)"))
         #expect(warning.contains("using password login without a host key check"))
         if fault == .silentAgent {
             #expect(warning.contains("golden-image"))
@@ -109,6 +137,64 @@ struct VerifyFallbackTests {
         #expect(events.sessionEnds.isEmpty)
         #expect(harness.guest.sshCalls.isEmpty)
         #expect(harness.log.lines(.error).filter { $0.contains("vm.ssh.verify is required") }.count == 1)
+    }
+
+    @Test(arguments: [SetupFault.loginNoSudo, .authorizedKeysFails, .dropInFails, .dropInIgnored, .loginKeyHangs])
+    func aSetupThatFailsAfterItMadeTheVMsFilesRemovesThemAtOnce(fault: SetupFault) async throws {
+        let harness = try fault.harness()
+        let store = try #require(harness.store)
+        let outcome = try await setup(harness, store: store).run(vm: harness.vm)
+        guard case .skipped(let reason) = outcome else {
+            Issue.record("expected the setup to fall back, got \(outcome)")
+            return
+        }
+        #expect(reason.hasPrefix(fault.reason))
+        #expect(harness.log.lines.contains { $0.contains("pinned a new host key") })
+        #expect(!FileManager.default.fileExists(atPath: store.directory(vm: harness.vm).path))
+    }
+
+    @Test func filesSandCannotWriteAreRemovedWithTheirFolder() async throws {
+        let base = try TemporaryFolders.make("long")
+        var root = base
+        let process = "/\(getpid())"
+        while root.path.count + process.count + 1 + 255 < Self.longFolder {
+            root.appendPathComponent(String(repeating: "d", count: 200), isDirectory: true)
+        }
+        let vm = String(repeating: "v", count: Self.longFolder - root.path.count - process.count - 1)
+        let harness = try VerifyHarness(vm: vm)
+        let store = SSHFileStore(root: root, owner: getpid())
+        #expect(store.directory(vm: vm).path.count == Self.longFolder)
+
+        let outcome = try await setup(harness, store: store).run(vm: vm)
+        guard case .skipped(let reason) = outcome else {
+            Issue.record("expected the setup to fall back, got \(outcome)")
+            return
+        }
+        #expect(reason.hasPrefix("sand cannot keep the VM's SSH files"))
+        #expect(FileManager.default.fileExists(atPath: store.processDirectory.path))
+        #expect(!FileManager.default.fileExists(atPath: store.directory(vm: vm).path))
+    }
+
+    // A folder this long can be made, but a file in it is past PATH_MAX, so writing the known-hosts file fails.
+    private static let longFolder = 1015
+
+    private func setup(_ harness: VerifyHarness, store: SSHFileStore) -> GuestSSHSetup {
+        GuestSSHSetup(
+            tart: harness.tart,
+            ssh: harness.ssh(.auto, agentTimeout: "1s"),
+            image: "golden-image",
+            files: store,
+            pollInterval: 0.001,
+            logger: harness.log.logger()
+        )
+    }
+
+    // sshd -T without -C prints the global settings and skips Match blocks, so a Match User block that turns
+    // passwords back on for the SSH user would pass unseen.
+    @Test func theDropInCheckAppliesMatchBlocksForTheSSHUser() {
+        let check = #"settings=$(sudo -n /usr/sbin/sshd -T -C "user=$1,host=sand,addr=192.0.2.1" 2>/dev/null)"#
+        #expect(GuestScripts.loginKey.components(separatedBy: "\n").contains { $0.hasPrefix(check) })
+        #expect(GuestScripts.loginKey.components(separatedBy: "sshd -T").count == 2)
     }
 
     @Test func agentThatAnswersLateIsWaitedFor() async throws {
