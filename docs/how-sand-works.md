@@ -65,7 +65,7 @@ Otherwise, sand loads a key again only when GitHub rejects the App's token with 
 
 ### The drain
 
-While it drains, sand takes no new jobs and removes idle runners from GitHub with the same rule it uses to stop on-demand runners. A VM that is still booting finishes its boot and is removed before its `preRun`, its runner install or its registration starts. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it and leaves it to the shutdown before the restart.
+While it drains, sand takes no new jobs and removes idle runners from GitHub with the same rule it uses to stop on-demand runners. A warm VM that is still booting finishes its boot and is removed before its `preRun`, its runner install or its registration starts. An on-demand VM that is still cloning, booting, running its `preRun` or installing its runner is removed at once, and its job stays in GitHub's queue. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it and leaves it to the shutdown before the restart.
 
 Once nothing runs, sand checks the file once more, stops its VMs as a shutdown would and restarts itself with the same process ID. If the file goes back to the running config or turns invalid before then, sand calls the reload off and serves as before, without a restart.
 
@@ -83,7 +83,7 @@ Some jobs are still lost, and GitHub fails them about ten minutes later: a job w
 
 ### The drain
 
-The drain is the reload's own. sand takes no new jobs, so queued jobs stay in GitHub's queue, removes idle runners from GitHub, removes a VM that is still booting before its `preRun`, its runner install or its registration starts, and lets running jobs finish. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it. Once nothing runs, sand stops its VMs as a shutdown would.
+The drain is the reload's own. sand takes no new jobs, so queued jobs stay in GitHub's queue, removes idle runners from GitHub, removes VMs that are still booting as a reload does, and lets running jobs finish. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it. Once nothing runs, sand stops its VMs as a shutdown would.
 
 While sand drains to a stop, it does not reload. It logs and ignores a SIGHUP, and with `--watch-config` it logs a changed config once without applying it, so the next start reads it. A SIGUSR1 or SIGINT during a reload takes over that reload's drain, and the reload is dropped. A SIGUSR1 or SIGINT that comes in the last instant before a reload replaces the process can be lost, so if no `drain to stop` line follows a SIGUSR1, send it again.
 
