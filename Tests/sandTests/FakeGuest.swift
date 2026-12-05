@@ -46,6 +46,8 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
     private var hostKeyStepState: HostKeyStep = .works
     private var guestHostKey: String?
     private var impostor: String?
+    private var impostorFrom = 1
+    private var connections = 0
     private var addresses: [String] = ["10.0.0.2"]
     private var addressCalls = 0
     private var startHandlers: [(match: String, handler: @Sendable (OutputLines?) -> ProcessHandle)] = []
@@ -70,9 +72,13 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         lock.withLock { guestHostKey }
     }
 
-    /// From now on sshd presents this key instead, as a machine that took over the VM's address would.
-    func presentImpostor() {
-        lock.withLock { impostor = Self.newKeyLine() }
+    /// From the given SSH connection on, counted from 1, sshd presents another key, as a machine that took over the
+    /// VM's address would.
+    func presentImpostor(fromConnection number: Int = 1) {
+        lock.withLock {
+            impostor = Self.newKeyLine()
+            impostorFrom = number
+        }
     }
 
     /// `tart ip` answers these addresses in turn, the last one repeating.
@@ -300,7 +306,10 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         guard options["StrictHostKeyChecking"] == "yes" else {
             return nil
         }
-        let presented = lock.withLock { impostor ?? guestHostKey }
+        let presented = lock.withLock { () -> String? in
+            connections += 1
+            return connections >= impostorFrom ? impostor ?? guestHostKey : guestHostKey
+        }
         guard let path = options["UserKnownHostsFile"], let alias = options["HostKeyAlias"], let presented,
               let known = try? String(contentsOfFile: path, encoding: .utf8),
               known.split(separator: "\n").contains(Substring("\(alias) \(presented)")) else {

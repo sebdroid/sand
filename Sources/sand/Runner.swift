@@ -505,7 +505,15 @@ struct Runner: Sendable {
               ["ssh", "scp"].contains(command.first) else {
             return false
         }
-        return !isSSHLoginRejected(error)
+        return !isSSHLoginRejected(error) && !isHostKeyRejected(error)
+    }
+
+    // OpenSSH's words when the VM presents a key other than the pinned one. Asking again would only ask the same machine.
+    static func isHostKeyRejected(_ error: Error) -> Bool {
+        guard case let .failed(exitCode, _, stderr, command)? = error as? ProcessRunnerError else {
+            return false
+        }
+        return exitCode == 255 && ["ssh", "scp"].contains(command.first) && stderr.contains("Host key verification failed")
     }
 
     static func isSSHLoginRejected(_ error: Error) -> Bool {
