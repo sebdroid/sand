@@ -100,4 +100,16 @@ struct HostSetupFilesTests {
 
         #expect(!launch.lines.contains { $0.contains("login-keychain") })
     }
+
+    // MARK: sand-host-bootstrap.sh
+
+    @Test func theBootstrapSaysWhichStepItStoppedInWhenACommandFailsWithoutAMessage() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let finish = bootstrap.body(of: "finish")
+
+        #expect(bootstrap.code.filter { $0.range(of: #"^\s*trap .* EXIT$"#, options: .regularExpression) != nil } == ["trap 'finish $?' EXIT"])
+        #expect(finish.contains { $0.contains("$1 == 0 || explained") && $0.contains("stopped with status $1 during: ${last_note") })
+        #expect(bootstrap.body(of: "note").first?.contains("last_note=\"$*\"") == true)
+        #expect(bootstrap.body(of: "die").first?.contains("explained=1") == true)
+    }
 }
