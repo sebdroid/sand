@@ -96,6 +96,10 @@ actor RunnerControl {
         session?.runner.jobSeen ?? false
     }
 
+    var sessionJobEnded: Bool {
+        session?.runner.jobEnded ?? false
+    }
+
     // A provisioner command that is not a runner session, such as a script's, may run a job sand cannot see.
     var runsOtherCommand: Bool {
         session == nil && provisioningHandle != nil
