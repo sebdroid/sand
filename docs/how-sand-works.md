@@ -153,6 +153,59 @@ sand records each warm runner in `~/.local/state/sand/warm/` before it registers
 
 A drain to a stop waits for such a job as for any other, with no time limit, and a reload leaves the VM to the restarted sand. A stop now stops it like any other VM and exits as for a job it cut off, since sand cannot tell that runner to stop. Each VM name's records belong to the `sand run` that uses the name, so two warm-only `sand run` processes on one Mac still work if their VM names differ. Records of a name that the config no longer uses are settled by the next `sand run` whose config names their App. `sand destroy` keeps a warm VM whose runner is busy, and a warm VM that a running `sand run` holds from before its first clone, names each one it keeps, and exits 1.
 
+## Script entries
+
+The README's [Agents of other CI systems](../README.md#agents-of-other-ci-systems) section shows a `script` entry. This section says what sand does with one.
+
+### What a run is
+
+Each VM of an entry boots from its runner type and runs the type's `preRun`, then the entry's `run` with `/bin/bash -lc` over SSH, then the type's `postRun`. sand then deletes the VM and boots the next one at once. `SAND_VM_NAME` holds the VM's name, such as `buildkite-1`. The type's health check runs while the command runs and stops when it exits. The command's exit already ends the VM, so a check that looks for the agent's process adds nothing and can fail just as a clean run ends. When `defaults` has a check that looks for the Actions runner, give a type made for an agent `echo healthcheck` instead. The type's `extraLabels`, `maxRunners` and `idleTimeout` do not apply to script VMs, which never register with GitHub, and the two macOS slots are the only cap that they share with GitHub VMs.
+
+Every Mac with the same config gives its VMs the same names, so an agent named only after `SAND_VM_NAME` has the same name on every host. Give each Mac's entry a name of its own, or on an EC2 Mac put `@RUNNER_PREFIX@` in it, which the setup replaces with the host's prefix.
+
+### Failures and backoff
+
+A command that exits non-zero, or a `preRun` or `postRun` that fails, replaces the VM after a backoff that starts at 1 second and doubles up to 60 seconds while the same failure repeats. A clean run resets it. A command that exits 0 is replaced at once, so an agent that exits at once every time loops as fast as sand can clone and boot a VM. Keep an agent's idle timeout, such as Buildkite's `--disconnect-after-idle-timeout`, at a few minutes or more, or leave it out. Whether a failed CI job makes the agent exit non-zero depends on the agent.
+
+### Secrets
+
+Each secret is read on the Mac when sand starts and again at each reload's check, so a SIGHUP picks up a rotated token. A `command` runs as `privateKeyCommand` does, without a shell and with the same time limit. Trailing line ends are dropped, and a value that is then empty or still holds a line break stops the start with 78, or refuses the reload.
+
+sand writes the values to the standard input of `ssh`, one per line, and a few lines that it puts before `run` read them into exported variables, so no value appears in a command line on the Mac or in the guest. The command finds its standard input at its end. sand redacts the values in the output and errors of the command that it logs, and `sand doctor` prints only each value's length.
+
+> [!WARNING]
+> Each value is in the environment of the agent, where a job that runs as the same user can read it. Give the agent a token that can do as little as possible, such as a Buildkite agent token of a cluster that holds only this pool's queue, or a registration that lasts for one job.
+
+### Stopping after a number of runs
+
+`stopAfter` on a runner type counts the finished runs of all the type's warm VMs together, those of its script entries and of any warm route. A run is one VM whose command exited cleanly, not one job, so an agent that exits after its idle timeout counts too. Each VM claims a run before it boots, so with `warm: 2` and `stopAfter: 5` exactly five runs start, and a VM that finds none left ends at once and frees its slot.
+
+A run that ends early is not counted: when the VM gets no IP address, SSH never becomes ready, a health check fails or a stage exits non-zero, sand stops everything as a shutdown would and exits 1. Once every loop has ended and nothing else is served, sand exits 0, and with on-demand routes of other types it keeps serving them.
+
+A reload keeps the count, and renaming the type starts it again. A restart does not keep it. The launch agent of _Running sand when you sign in_ leaves sand stopped after exit 0 but starts it again after exit 1, and the launchd job of _Running sand at boot_ starts it again whatever its exit status, each time with a count of 0. So `stopAfter` limits one sand process, not a host.
+
+`sand validate` refuses `stopAfter` on a type that a server boots on demand, because GitHub picks which VM takes each job. A server offers every type unless its `offers` lists some, so leave the type out of each server's `offers`.
+
+### Drains, reloads and stops
+
+When a drain to a stop or a reload begins while the command runs, sand runs the entry's `drain` command in the VM. It runs it again every 5 seconds, each time for at most 30 seconds, until it exits 0, because the agent may still be starting. So the command must exit non-zero when it finds nothing to tell, as `pkill` does. After it exits 0, the command's exit is neither a run nor a failure, whatever its status, so a job that the agent finishes then is not counted. Without `drain`, the drain waits for the command to exit by itself, and an idle agent without an idle timeout holds it up for good.
+
+Buildkite runs each job in a child process of the same program, which a SIGTERM cancels, so the example's `drain` signals only the process whose command line starts with `buildkite-agent start`, and its `run` starts the agent with `exec` so that it has that command line.
+
+A stop now sends the command no signal. A running command counts as a running job, so sand stops the VM and exits 128 + N even when the agent was idle, and the other CI system handles the lost job by its own rules. After a kill, the next start deletes a leftover script VM at once, which cuts off its job, because sand keeps no record of what runs in it.
+
+### The agent's side
+
+These steps set up the README's Buildkite example, which is the recommended path:
+
+1. In a Buildkite cluster, create a queue for the pool, such as `mac`, and an agent token for the cluster. Save the token on the Mac as `~/.config/sand/buildkite-token` with mode 600.
+2. Build a VM image with `buildkite-agent` installed and its service off, following Buildkite's install page for [macOS](https://buildkite.com/docs/agent/self-hosted/install/macos) or [Ubuntu](https://buildkite.com/docs/agent/self-hosted/install/ubuntu). Skip the step that writes the token into `buildkite-agent.cfg`, so that the image holds no token. sand passes it as `BUILDKITE_AGENT_TOKEN`, which the agent takes in place of the file's placeholder. `--disconnect-after-job` makes the agent take exactly one job and exit, and the agent needs `--build-path` unless its configuration file in the image sets one.
+3. Point the pipeline's steps at the queue with `agents: { queue: mac }`.
+
+If you would rather use GitLab, `gitlab-runner run-single --executor shell --max-builds 1` runs one job and exits, as the [GitLab Runner commands page](https://docs.gitlab.com/runner/commands/) says. This example has no `drain`, so add `--wait-timeout` with a few minutes, after which an idle runner exits by itself and lets a drain or reload go on. Pass the URL and the runner authentication token in the environment variables that `gitlab-runner run-single --help` names, not with `-t`, which would put the token in the guest's process list.
+
+Other agents with a one-job mode fit the same way, such as CircleCI's machine runner with `CIRCLECI_RUNNER_MODE=single-task` and Woodpecker's agent with `WOODPECKER_AGENT_SINGLE_WORKFLOW=true`. A Jenkins or TeamCity agent takes build after build and never exits by itself, so sand would never replace its VM.
+
 ## Checking the job queue
 
 `sand doctor --jobs` reads the queue of every server and App that a `github` entry names. Apart from the installation token that every sand run requests, the check sends only GET requests.
@@ -283,6 +336,8 @@ To replace the image later, prepare the new one next to it and move it over the 
 
 | What it shows | Source |
 | --- | --- |
+| Buildkite's agent finishes its running job on SIGTERM, cancels it on SIGQUIT, and cancels a job with SIGTERM | [Buildkite agent lifecycle](https://buildkite.com/docs/agent/lifecycle) |
+| Most of the Buildkite agent's options, its token among them, can be set as environment variables | [Buildkite agent configuration](https://buildkite.com/docs/agent/self-hosted/configure) |
 | A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
 | By default, only private repositories can use the runners in a runner group | [Managing access to self-hosted runners using groups](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) |
 | The runner takes its root folder from where its `bin` folder really is | [actions/runner, `HostContext.cs`](https://github.com/actions/runner/blob/main/src/Runner.Common/HostContext.cs) |

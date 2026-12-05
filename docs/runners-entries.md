@@ -1,6 +1,6 @@
 # Runners entries, the form from before runner types
 
-This page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`, as the [README](../README.md) shows, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block, and it is the only place where the `script` provisioner and `stopAfter` can be set.
+This page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`, as the [README](../README.md) shows, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block. A new config runs its own commands with a top-level `script` entry in place of the `script` provisioner, and sets `stopAfter` on a runner type, as _How sand works_ describes under Script entries.
 
 ## An entry
 

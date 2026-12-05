@@ -58,7 +58,7 @@ runnerTypes:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
       guest: linux
       toolCache: { enabled: false }
-    healthCheck: { command: "pgrep -f '^buildkite-agent start'" }   # the defaults check looks for an Actions runner
+    healthCheck: { command: echo healthcheck }   # the defaults check looks for an Actions runner, and the command's exit ends the VM anyway
     stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
 
 # One entry per GitHub server and App. Every server offers every type unless offers lists some.

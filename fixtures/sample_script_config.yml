@@ -3,7 +3,6 @@ runnerTypes:
     vm:
       source: { type: oci, image: ghcr.io/my-org/macos-buildkite:latest }
       guest: macos
-    healthCheck: { command: "pgrep -f '^buildkite-agent start'" }
 
 script:
   - name: buildkite
