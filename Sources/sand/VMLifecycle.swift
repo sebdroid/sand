@@ -8,10 +8,16 @@ enum BootOutcome: Sendable {
     case untrusted(String)
 }
 
-// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
+// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one. A tool cache
+// builder instead gets the new image it fills, attached without sync=none so its writes reach the host's disk.
 struct BootAttachments: Sendable, Equatable {
     var mounts: [Tart.DirectoryMount] = []
     var toolCache: ToolCacheDisk.Attached?
+    var builderDisk: String?
+
+    var hasDisk: Bool {
+        toolCache != nil || builderDisk != nil
+    }
 }
 
 private enum TartStart {
@@ -167,6 +173,8 @@ struct VMLifecycle: Sendable {
             } else {
                 await logTartRunExit(refused, name: name)
             }
+        } else if case let .endedEarly(refused) = started, let disk = attachments.builderDisk, !Task.isCancelled {
+            logger.warning("tool cache build: tart run ended before the builder had an address with \(disk) attached (\(await tartRunOutput(refused)))")
         }
         let tartRun: ProcessHandle
         let ip: String
@@ -224,7 +232,8 @@ struct VMLifecycle: Sendable {
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
             softnetBlock: softnetLists.block,
-            disks: attachments.toolCache.map { [$0.path] } ?? []
+            disks: (attachments.toolCache.map { [Tart.Disk(path: $0.path, syncNone: true)] } ?? [])
+                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
@@ -249,25 +258,25 @@ struct VMLifecycle: Sendable {
                 await logTartRunExit(tartRun, name: name)
             }
         }
-        if attachments.toolCache == nil {
+        if !attachments.hasDisk {
             watchExit()
         }
         do {
             let ip = try await resolveIP(name: name, whileRunning: tartRun)
-            if attachments.toolCache != nil {
+            if attachments.hasDisk {
                 watchExit()
             }
             return .resolved(tartRun: tartRun, ip: ip)
         } catch Runner.RunnerError.vmExitedBeforeIP {
             return .endedEarly(tartRun)
         } catch where Task.isCancelled {
-            if attachments.toolCache != nil {
+            if attachments.hasDisk {
                 watchExit()
             }
             await coordinator.cleanup(reason: "cancelled while waiting for the VM's IP address")
             throw CancellationError()
         } catch {
-            if attachments.toolCache != nil {
+            if attachments.hasDisk {
                 watchExit()
             }
             return .failed(error)

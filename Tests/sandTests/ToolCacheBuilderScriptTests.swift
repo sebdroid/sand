@@ -1,0 +1,498 @@
+import Foundation
+import Testing
+@testable import sand
+
+/// A builder guest inside one temporary folder, and the builder script run against it with `env -i`. sudo, diskutil,
+/// mdutil, plutil, mount, df and stat are stubs that record their arguments; the volume counts as mounted while a
+/// file named `mounted` exists, and `diskutil unmount` removes it.
+private final class BuilderTree {
+    struct Result {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+
+        func has(_ line: String) -> Bool {
+            stdout.split(separator: "\n").contains { $0 == line }
+        }
+    }
+
+    enum Sudo {
+        case works
+        case refused
+    }
+
+    let root: URL
+    var share: URL { root.appendingPathComponent("Volumes/My Shared Files/sand-tool-cache-build") }
+    var volume: URL { root.appendingPathComponent("Volumes/SandToolCache") }
+    var toolCache: URL { volume.appendingPathComponent("hostedtoolcache") }
+    var frameworks: URL { root.appendingPathComponent("Library/Frameworks") }
+    var runnerToolCache: URL { root.appendingPathComponent("Users/runner/hostedtoolcache") }
+    private var stubs: URL { root.appendingPathComponent("stubs") }
+    private var calls: URL { root.appendingPathComponent("calls.log") }
+    var mountedFlag: URL { root.appendingPathComponent("mounted") }
+    var freeFile: URL { root.appendingPathComponent("free-kb") }
+    var plan: [String] = []
+    var actions: [String] = []
+    var extraEnvironment: [String: String] = [:]
+    var writesShare = true
+
+    init(mounted: Bool = true, gmp: Bool = true, runnerHome: Bool = true) throws {
+        root = try TemporaryFolders.make("builder")
+        for folder in [share, volume, frameworks, stubs, root.appendingPathComponent("private/tmp")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        if runnerHome {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("Users/runner"), withIntermediateDirectories: true)
+        }
+        if gmp {
+            try file(root.appendingPathComponent("opt/homebrew/opt/gmp/lib/libgmp.10.dylib"))
+        }
+        if mounted {
+            try file(mountedFlag)
+        }
+        try file(freeFile, "99999999")
+    }
+
+    func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(contents.utf8).write(to: url)
+        if executable {
+            chmod(url.path, 0o755)
+        }
+    }
+
+    func exists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func read(_ url: URL) -> String? {
+        try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    func target(_ url: URL) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+    }
+
+    var recordedCalls: [String] {
+        (read(calls) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    /// A tarball in the share made from a folder of files, each path relative to the tarball's root.
+    func tarball(_ name: String, _ files: [String: String]) throws {
+        let source = try TemporaryFolders.make("tarball")
+        for (path, contents) in files {
+            try file(source.appendingPathComponent(path), contents, executable: path.hasSuffix(".sh") || path.contains("/bin/"))
+        }
+        let destination = share.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = ["-czf", destination.path, "-C", source.path] + files.keys.sorted()
+        try process.run()
+        process.waitUntilExit()
+    }
+
+    func nodeTarball(_ version: String = "24.23.0", setup: String? = nil) throws {
+        try tarball("node-\(version)-darwin-arm64.tar.gz", ["setup.sh": setup ?? """
+            #!/bin/bash
+            d="$RUNNER_TOOL_CACHE/node/\(version)/arm64"
+            mkdir -p "$d/bin"
+            printf '#!/bin/bash\\necho v\(version)\\n' > "$d/bin/node"
+            chmod +x "$d/bin/node"
+            touch "$RUNNER_TOOL_CACHE/node/\(version)/arm64.complete"
+            """])
+        plan.append("setup\tnode\t\(version)\tnode-\(version)-darwin-arm64.tar.gz\tNode")
+    }
+
+    /// Like the pkg's setup.sh: other patches of the minor lose their arm64 folder, the framework goes into
+    /// /Library/Frameworks, and the entry links to it absolutely.
+    func pythonTarball(_ version: String = "3.12.10", python3: String = BuilderTree.workingPython) throws {
+        let minor = version.split(separator: ".").prefix(2).joined(separator: ".")
+        try tarball("python-\(version)-darwin-arm64.tar.gz", ["setup.sh": """
+            #!/bin/bash
+            [ -d "$RUNNER_TOOL_CACHE/Python" ] && find "$RUNNER_TOOL_CACHE/Python" -name '\(minor).*' | while read v; do rm -rf "$v/arm64"; done
+            fw="$SAND_TCB_ROOT/Library/Frameworks/Python.framework/Versions/\(minor)"
+            mkdir -p "$fw/bin"
+            cat > "$fw/bin/python3" << 'PY'
+            \(python3)
+            PY
+            chmod +x "$fw/bin/python3"
+            e="$RUNNER_TOOL_CACHE/Python/\(version)/arm64"
+            mkdir -p "$e"
+            ln -s /Library/Frameworks/Python.framework/Versions/\(minor)/bin "$e/bin"
+            touch "$RUNNER_TOOL_CACHE/Python/\(version)/arm64.complete"
+            """])
+        plan.append("setup\tPython\t\(version)\tpython-\(version)-darwin-arm64.tar.gz\tPython")
+    }
+
+    static let workingPython = """
+        #!/bin/bash
+        case "$1" in
+          -m) echo "pip 25.1 from somewhere" ;;
+          -c) case "$2" in *certifi*) echo 2025.1.31 ;; *) echo "OpenSSL 3.0.15" ;; esac ;;
+        esac
+        """
+
+    /// A Ruby that loads only from /Users/runner/hostedtoolcache, as GitHub's builds do.
+    func rubyTarball(_ version: String = "3.4.7", ruby: String? = nil) throws {
+        try tarball("ruby-\(version)-darwin-arm64.tar.gz", ["arm64/bin/ruby": ruby ?? """
+            #!/bin/bash
+            case "$0" in
+              */Users/runner/hostedtoolcache/Ruby/*) printf '\(version)' ;;
+              *) echo "dyld: Library not loaded: /Users/runner/hostedtoolcache/Ruby/\(version)/arm64/lib/libruby.dylib" >&2; exit 1 ;;
+            esac
+            """])
+        plan.append("ruby\tRuby\t\(version)\truby-\(version)-darwin-arm64.tar.gz\tRuby")
+    }
+
+    private func stub(_ name: String, _ body: String) throws -> String {
+        let url = stubs.appendingPathComponent(name)
+        try file(url, "#!/bin/bash\nprintf '\(name) %s\\n' \"$*\" >> '\(calls.path)'\n" + body + "\n", executable: true)
+        return url.path
+    }
+
+    @discardableResult
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], afterResizeKB: String = "99999999") throws -> Result {
+        if writesShare {
+            try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
+            try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
+        }
+        let sudoStub = try stub("sudo", sudo == .works ? #"[ "$1" = -n ] && shift; exec "$@""# : "exit 1")
+        let partitionList = partitions.enumerated().map { "    \($0.offset)) echo \($0.element) ;;" }.joined(separator: "\n")
+        let diskutilStub = try stub("diskutil", """
+            case "$1 $2" in
+              "unmount SandToolCache") rm -f '\(mountedFlag.path)' ;;
+              "apfs resizeContainer") echo \(afterResizeKB) > '\(freeFile.path)' ;;
+              "info -plist") echo store-plist ;;
+              "list -plist") echo list-plist ;;
+            esac
+            \(diskutil)
+            """)
+        let plutilStub = try stub("plutil", """
+            case "$2" in
+              APFSPhysicalStores.0.APFSPhysicalStore) echo disk0s2 ;;
+              AllDisksAndPartitions.0.Partitions) echo \(partitions.count) ;;
+              AllDisksAndPartitions.0.Partitions.*.DeviceIdentifier)
+                n=${2#AllDisksAndPartitions.0.Partitions.}; n=${n%.DeviceIdentifier}
+                case $n in
+            \(partitionList)
+                esac ;;
+            esac
+            """)
+        let mountStub = try stub("mount", "[ -e '\(mountedFlag.path)' ] && echo '/dev/disk4s1 on \(volume.path) (apfs, local, journaled)'; exit 0")
+        let dfStub = try stub("df", "printf 'Filesystem 1024-blocks Used Available\\n/dev/x 1 1 %s\\n' \"$(cat '\(freeFile.path)')\"")
+        let mdutilStub = try stub("mdutil", #"[ "$1" = -s ] && printf '%s:\n\tIndexing disabled.\n' "$2"; exit 0"#)
+        let statStub = try stub("stat", statUID.map { "echo \($0)" } ?? #"exec /usr/bin/stat "$@""#)
+        let script = root.appendingPathComponent("builder.sh")
+        try file(script, ToolCacheBuilderGuest.script)
+        var environment = [
+            "HOME": root.path,
+            "SAND_TCB_STEP": step,
+            "SAND_TCB_ROOT": root.path,
+            "SAND_TCB_SUDO": sudoStub,
+            "SAND_TCB_DISKUTIL": diskutilStub,
+            "SAND_TCB_PLUTIL": plutilStub,
+            "SAND_TCB_MOUNT": mountStub,
+            "SAND_TCB_DF": dfStub,
+            "SAND_TCB_MDUTIL": mdutilStub,
+            "SAND_TCB_STAT": statStub,
+            "SAND_TCB_SHARE_WAIT": "0",
+            "SAND_TCB_VOLUME_WAIT": "0",
+            "SAND_TCB_MIN_FREE_KB": "1000",
+        ]
+        if let line {
+            environment["SAND_TCB_LINE"] = String(line)
+        }
+        environment.merge(extraEnvironment) { $1 }
+        let stdout = root.appendingPathComponent("stdout")
+        let stderr = root.appendingPathComponent("stderr")
+        FileManager.default.createFile(atPath: stdout.path, contents: nil)
+        FileManager.default.createFile(atPath: stderr.path, contents: nil)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path]
+        process.currentDirectoryURL = root
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = try FileHandle(forWritingTo: stdout)
+        process.standardError = try FileHandle(forWritingTo: stderr)
+        try process.run()
+        process.waitUntilExit()
+        return Result(exitCode: process.terminationStatus, stdout: read(stdout) ?? "", stderr: read(stderr) ?? "")
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct ToolCacheBuilderScriptTests {
+    @Test func theScriptIsValidBash() throws {
+        let file = try TemporaryFolders.make("script").appendingPathComponent("builder.sh")
+        try Data(ToolCacheBuilderGuest.script.utf8).write(to: file)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-n", file.path]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
+        #expect(ToolCacheBuilderGuest.command(.tool, line: 3).hasPrefix("SAND_TCB_STEP=tool\nSAND_TCB_LINE=3\nset -u\n"))
+        #expect(ToolCacheBuilderGuest.userScript("make tools").hasSuffix("export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='/Volumes/SandToolCache/actionarchivecache'\nmake tools"))
+    }
+
+    // MARK: prepare
+
+    @Test func prepareTakesTheVolumeTurnsSpotlightOffAndReportsTheGuest() throws {
+        let t = try BuilderTree()
+        let result = try t.run("prepare")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.recordedCalls.contains("sudo -n chown \(getuid()):\(getgid()) \(t.volume.path)"))
+        #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/mdutil -i off \(t.volume.path)"))
+        #expect(t.recordedCalls.contains("sudo -n touch \(t.volume.path)/.fseventsd/no_log"))
+        #expect(t.exists(t.volume.appendingPathComponent(".metadata_never_index")))
+        #expect(result.has("SAND_TCB volume mounted=by-itself waited=0s"))
+        #expect(result.has("SAND_TCB user \(NSUserName()) uid=\(getuid()) gid=\(getgid())"))
+        #expect(result.has("SAND_TCB spotlight Indexing disabled."))
+        #expect(!t.recordedCalls.contains { $0.contains("resizeContainer") })
+    }
+
+    @Test func withoutSudoTheBuildStopsWith13() throws {
+        let t = try BuilderTree()
+        #expect(try t.run("prepare", sudo: .refused).exitCode == 13)
+    }
+
+    @Test func aMissingShareStopsWith7() throws {
+        let t = try BuilderTree()
+        t.writesShare = false
+        #expect(try t.run("prepare").exitCode == 7)
+    }
+
+    @Test func aVolumeThatDoesNotMountStopsWith3AfterDiskutilTried() throws {
+        let t = try BuilderTree(mounted: false)
+        let result = try t.run("prepare", diskutil: #"[ "$1" = mount ] && exit 1; exit 0"#)
+        #expect(result.exitCode == 3)
+        #expect(t.recordedCalls.contains("diskutil mount SandToolCache"))
+        #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil mount SandToolCache"))
+    }
+
+    @Test func aVolumeThatDiskutilMountsIsUsed() throws {
+        let t = try BuilderTree(mounted: false)
+        let result = try t.run("prepare", diskutil: #"[ "$1" = mount ] && touch '\#(t.mountedFlag.path)'; exit 0"#)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.has("SAND_TCB volume mounted=diskutil waited=0s"))
+    }
+
+    @Test func aVolumeThatAlreadyHoldsACacheStopsWith4() throws {
+        let t = try BuilderTree()
+        try t.file(t.volume.appendingPathComponent(".sand-tool-cache"), "1\n")
+        #expect(try t.run("prepare").exitCode == 4)
+    }
+
+    @Test func aChownThatDoesNotTakeStopsWith5() throws {
+        let t = try BuilderTree()
+        #expect(try t.run("prepare", statUID: "0").exitCode == 5)
+    }
+
+    @Test func aShortBuilderDiskIsRepairedThenGrown() throws {
+        let t = try BuilderTree()
+        try t.file(t.freeFile, "10")
+        let result = try t.run("prepare")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let calls = t.recordedCalls
+        let repair = try #require(calls.firstIndex(of: "sudo -n \(t.root.path)/stubs/diskutil repairDisk disk0"))
+        let resize = try #require(calls.firstIndex(of: "sudo -n \(t.root.path)/stubs/diskutil apfs resizeContainer disk0s2 0"))
+        #expect(repair < resize)
+        #expect(result.has("SAND_TCB grew disk0s2"))
+    }
+
+    @Test func aDiskThatStaysShortStopsWith6() throws {
+        let t = try BuilderTree()
+        try t.file(t.freeFile, "10")
+        let result = try t.run("prepare", afterResizeKB: "20")
+        #expect(result.exitCode == 6)
+        #expect(result.stderr.contains("the builder's own disk has 0 MB free"))
+    }
+
+    @Test func aContainerThatIsNotTheLastPartitionIsNotGrown() throws {
+        let t = try BuilderTree()
+        try t.file(t.freeFile, "10")
+        let result = try t.run("prepare", partitions: ["disk0s1", "disk0s2", "disk0s3"])
+        #expect(result.exitCode == 6)
+        #expect(result.stderr.contains("disk0s3 follows its APFS container disk0s2"))
+        #expect(!t.recordedCalls.contains { $0.contains("repairDisk") })
+    }
+
+    // MARK: tools
+
+    @Test func nodeIsInstalledBySetupShOntoTheVolumeAndChecked() throws {
+        let t = try BuilderTree()
+        try t.nodeTarball()
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete")))
+        #expect(result.stdout.contains("SAND_TCB installed Node 24.23.0 "))
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: t.root.appendingPathComponent("private/tmp").path).filter { $0.hasPrefix("sand-tcb.") }
+        #expect(leftover.isEmpty)
+    }
+
+    @Test func aFailingSetupShStopsWith8NamingTheTool() throws {
+        let t = try BuilderTree()
+        try t.nodeTarball(setup: "#!/bin/bash\necho starting\necho 'curl: (6) could not resolve host'\nexit 1")
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 8)
+        #expect(result.stderr.contains("Node 24.23.0: setup.sh failed: curl: (6) could not resolve host"))
+    }
+
+    @Test func aFailingPythonSetupSaysThatTheBuilderNeedsPyPI() throws {
+        let t = try BuilderTree()
+        try t.tarball("python-3.12.10-darwin-arm64.tar.gz", ["setup.sh": "#!/bin/bash\necho 'ERROR: Could not find a version that satisfies the requirement pip'\nexit 1"])
+        t.plan.append("setup\tPython\t3.12.10\tpython-3.12.10-darwin-arm64.tar.gz\tPython")
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 8)
+        #expect(result.stderr.contains("so the builder needs HTTPS to pypi.org and files.pythonhosted.org"))
+    }
+
+    @Test func aNodeThatPrintsAnotherVersionStopsWith8() throws {
+        let t = try BuilderTree()
+        try t.nodeTarball(setup: """
+            #!/bin/bash
+            d="$RUNNER_TOOL_CACHE/node/24.23.0/arm64"; mkdir -p "$d/bin"
+            printf '#!/bin/bash\\necho v1.0.0\\n' > "$d/bin/node"; chmod +x "$d/bin/node"
+            touch "$RUNNER_TOOL_CACHE/node/24.23.0/arm64.complete"
+            """)
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 8)
+        #expect(result.stderr.contains("node --version printed v1.0.0"))
+    }
+
+    // MARK: Ruby
+
+    @Test func rubyIsCheckedFromRunnersToolCacheAndMarkedComplete() throws {
+        let t = try BuilderTree()
+        try t.rubyTarball()
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
+        #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
+    }
+
+    @Test func withoutHomebrewGmpRubyIsLeftOutAndTheBuildGoesOn() throws {
+        let t = try BuilderTree(gmp: false)
+        try t.rubyTarball()
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
+        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 Homebrew's gmp is not installed"))
+    }
+
+    @Test func withoutUsersRunnerRubyIsLeftOut() throws {
+        let t = try BuilderTree(runnerHome: false)
+        try t.rubyTarball()
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 /Users/runner does not exist"))
+    }
+
+    @Test func aUsersRunnerTheBuilderCannotWriteLeavesRubyOut() throws {
+        let t = try BuilderTree()
+        let runner = t.root.appendingPathComponent("Users/runner")
+        chmod(runner.path, 0o555)
+        defer { chmod(runner.path, 0o755) }
+        try t.rubyTarball()
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
+        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 \(NSUserName()) cannot write /Users/runner/hostedtoolcache/Ruby"))
+    }
+
+    @Test func aRubyThatDoesNotRunStopsWith8() throws {
+        let t = try BuilderTree()
+        try t.rubyTarball(ruby: "#!/bin/bash\necho 'dyld: missing symbol' >&2\nexit 1")
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 8)
+        #expect(result.stderr.contains("Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache: dyld: missing symbol"))
+    }
+
+    // MARK: Python
+
+    @Test func theBuildersOwnFrameworkGoesAsideAndEveryBuiltVersionIsCopiedAndChecked() throws {
+        let t = try BuilderTree()
+        try t.file(t.frameworks.appendingPathComponent("Python.framework/Versions/3.12/bin/python3"), "the base image's python")
+        try t.pythonTarball("3.12.10")
+        try t.pythonTarball("3.13.5")
+        #expect(try t.run("tool", line: 1).exitCode == 0)
+        #expect(try t.run("tool", line: 2).exitCode == 0)
+        #expect(t.read(t.frameworks.appendingPathComponent("Python.framework.sand-aside/Versions/3.12/bin/python3")) == "the base image's python")
+
+        let result = try t.run("python")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let volumeFramework = t.volume.appendingPathComponent("Library/Frameworks/Python.framework")
+        #expect(t.exists(volumeFramework.appendingPathComponent("Versions/3.12/bin/python3")))
+        #expect(t.exists(volumeFramework.appendingPathComponent("Versions/3.13/bin/python3")))
+        #expect(t.target(volumeFramework.appendingPathComponent("Versions/Current")) == "3.13")
+        #expect(t.recordedCalls.contains("sudo -n chown -R \(getuid()):\(getgid()) \(t.volume.path)/Library"))
+        #expect(t.target(t.frameworks.appendingPathComponent("Python.framework")) == volumeFramework.path)
+        #expect(result.has("SAND_TCB python 3.12.10 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15"))
+        #expect(result.has("SAND_TCB python 3.13.5 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15"))
+    }
+
+    @Test func aPythonThatDoesNotRunFromTheVolumeStopsWith9() throws {
+        let t = try BuilderTree()
+        try t.pythonTarball(python3: "#!/bin/bash\necho 'ModuleNotFoundError: No module named _ssl' >&2\nexit 1")
+        #expect(try t.run("tool", line: 1).exitCode == 0)
+        let result = try t.run("python")
+        #expect(result.exitCode == 9)
+        #expect(result.stderr.contains("Python 3.12.10 does not run from the volume: ModuleNotFoundError: No module named _ssl"))
+    }
+
+    // MARK: Action archives
+
+    @Test func theReleaseIsUnpackedRemovalsIgnoreCaseAndAdditionsAreCopied() throws {
+        let t = try BuilderTree()
+        try t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a", "actions_cache/bbb.tar.gz": "b", "github_codeql-action/ccc.tar.gz": "c"])
+        try t.tarball("actions/ruby_setup-ruby-ddd.tar.gz", ["setup-ruby/action.yml": "name: x"])
+        t.actions = ["release\taction-versions.tar.gz", "remove\tgithub_codeql-action", "add\truby_setup-ruby\tddd\tactions/ruby_setup-ruby-ddd.tar.gz", "expect\t3"]
+        let result = try t.run("actions")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let archives = t.volume.appendingPathComponent("actionarchivecache")
+        #expect(t.exists(archives.appendingPathComponent("actions_checkout/aaa.tar.gz")))
+        #expect(!t.exists(archives.appendingPathComponent("github_codeql-action")))
+        #expect(t.exists(archives.appendingPathComponent("ruby_setup-ruby/ddd.tar.gz")))
+        #expect(result.has("SAND_TCB actions repositories=3 archives=3"))
+    }
+
+    @Test func fewerArchivesThanExpectedStopsWith10() throws {
+        let t = try BuilderTree()
+        try t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a"])
+        t.actions = ["release\taction-versions.tar.gz", "expect\t5"]
+        #expect(try t.run("actions").exitCode == 10)
+    }
+
+    // MARK: finish
+
+    @Test func finishWritesTheMarkerLastWithTheUIDAndUnmounts() throws {
+        let t = try BuilderTree()
+        try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete"))
+        let result = try t.run("finish")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let marker = try #require(t.read(t.volume.appendingPathComponent(".sand-tool-cache")))
+        #expect(marker.hasPrefix("1\nuid=\(getuid())\nbuilt="))
+        #expect(!t.exists(t.volume.appendingPathComponent(".sand-tool-cache.tmp")))
+        #expect(t.recordedCalls.contains("diskutil unmount SandToolCache"))
+        #expect(result.has("SAND_TCB unmounted"))
+        #expect(result.has("SAND_TCB foreign 0"))
+    }
+
+    @Test func aVolumeThatStaysMountedStopsWith12() throws {
+        let t = try BuilderTree()
+        let result = try t.run("finish", diskutil: #"[ "$1" = unmount ] && touch '\#(t.mountedFlag.path)'; exit 1"#)
+        #expect(result.exitCode == 12)
+    }
+
+    @Test func eachExitCodeBecomesWords() {
+        #expect(ToolCacheBuilderGuest.reason(exitCode: 8, stderr: "x\nNode 24.23.0: setup.sh failed: boom") == "an install failed (Node 24.23.0: setup.sh failed: boom)")
+        #expect(ToolCacheBuilderGuest.reason(exitCode: 12, stderr: "") == "the volume would not unmount, so the image may not be complete")
+        #expect(ToolCacheBuilderGuest.reason(exitCode: 255, stderr: "") == "SSH to the builder failed")
+    }
+}
