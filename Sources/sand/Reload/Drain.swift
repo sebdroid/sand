@@ -5,6 +5,8 @@ struct DrainStatus: Sendable, Equatable {
     var onDemandJobs = 0
     var waitingForGitHub = 0
     var stopping = 0
+    // Warm jobs, counted in warmJobs, that run in a VM an earlier sand left, which a drain to stop waits for too.
+    var leftoverJobs = 0
     // Recorded runners this process cannot act on, which stay for the next start. They never hold the drain up.
     var leftBehind = 0
 
@@ -104,6 +106,9 @@ actor Drain: ReloadDrain {
                 break
             case .busy:
                 status.warmJobs += 1
+            case .keptLeftover:
+                status.warmJobs += 1
+                status.leftoverJobs += 1
             case .waitingForGitHub:
                 status.waitingForGitHub += 1
             case .stopping:
@@ -131,6 +136,7 @@ enum WarmRegistrationKind: Sendable, Equatable {
 enum WarmDrainState: Sendable, Equatable {
     case quiet
     case busy
+    case keptLeftover
     case waitingForGitHub
     case stopping
 }
@@ -157,6 +163,7 @@ actor WarmDrainHandle {
     private let control: RunnerControl
     private let registrations: RunnerRegistrations?
     private let registrationScope: (apiURL: String, app: GitHubApp, scope: RunnerScope)?
+    private let leftovers: WarmLeftovers?
     private let clock: DemandClock
     private let sleep: Sleep
     private let logger: Logger
@@ -188,6 +195,7 @@ actor WarmDrainHandle {
         registrations: RunnerRegistrations?,
         registrationScope: (apiURL: String, app: GitHubApp, scope: RunnerScope)?,
         completedRuns: Int = 0,
+        leftovers: WarmLeftovers? = nil,
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
         logger: Logger
@@ -196,6 +204,7 @@ actor WarmDrainHandle {
         self.control = control
         self.registrations = registrations
         self.registrationScope = registrationScope
+        self.leftovers = leftovers
         self.completedRuns = completedRuns
         self.clock = clock
         self.sleep = sleep
@@ -335,11 +344,16 @@ actor WarmDrainHandle {
         continuation?.resume()
     }
 
+    // A loop that waits for a leftover VM's job holds a drain to stop, which would otherwise cut that job off. A
+    // reload leaves the leftover to the restarted process instead.
     @discardableResult
     func advance() async -> WarmDrainState {
         checkVeto()
         await advanceStop()
         giveUpOnSlowRemoval()
+        if draining, purpose == .stop, phase == .idle, await leftovers?.keepsLeftoverForJob() == true {
+            return .keptLeftover
+        }
         return state
     }
 

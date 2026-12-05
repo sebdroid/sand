@@ -239,6 +239,94 @@ struct RunTests {
         #expect(s.log.count("tart list") == 1)
     }
 
+    private func record(_ vm: String, scope: RunnerScope = .organization("acme")) -> OnDemandRecord {
+        warmRecord(vm: vm, name: "plain-0a1b2", scope: scope)
+    }
+
+    @Test func aRunningMacOSLeftoverWithARecordHoldsItsSlotBeforeAnyRunnerStarts() async throws {
+        let s = try Setup()
+        s.host.place("plain", running: true)
+        try writeWarmRecord(record("plain"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        let slots = try #require(setup.runners.first?.macOSSlots)
+        #expect(await slots.holders() == [.warm("plain")])
+        #expect(setup.recordRegistrations == nil && setup.scheduler == nil)
+        #expect(setup.orphans.isEmpty)
+        #expect(s.log.count("tart list") == 1)
+        #expect(setup.warmLocks.contains { $0.vm == "plain" && $0.isHeld })
+        setup.close()
+        #expect(setup.warmLocks.allSatisfy { !$0.isHeld })
+    }
+
+    @Test func aRunningLinuxLeftoverWithARecordHoldsNoMacOSSlot() async throws {
+        let s = try Setup()
+        s.host.place("plain", running: true)
+        try writeWarmRecord(warmRecord(vm: "plain", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(await setup.runners.first?.macOSSlots?.holders() == [])
+        setup.close()
+    }
+
+    @Test func aRecordOfAnotherScopeIsRemovedThroughTheRegistrationsOfEveryApp() async throws {
+        let s = try Setup()
+        try writeWarmRecord(record("plain", scope: .repository("acme/tool")), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(setup.recordRegistrations != nil)
+        #expect(await setup.runners.first?.macOSSlots?.holders() == [])
+    }
+
+    @Test func recordsOfAVMNoSlotHereUsesAreSettledUnlessAnotherProcessHoldsThem() async throws {
+        let s = try Setup()
+        let directory = WarmRecords.directory(stateDirectory: s.stateDirectory)
+        s.host.place("renamed", running: true)
+        try writeWarmRecord(record("renamed"), in: directory)
+        try writeWarmRecord(record("theirs"), in: directory)
+        let other = WarmVMLock(directory: directory, vm: "theirs")
+        #expect(other.acquire() == .acquired)
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(setup.orphans.map(\.vm) == ["renamed"])
+        #expect(await setup.runners.first?.macOSSlots?.holders() == [.kept("renamed")])
+        #expect(s.lines.count("settling the warm runner records of VM renamed, which this config does not keep warm") == 1)
+        #expect(s.lines.count("the warm runner records of VM theirs belong to another sand process (pid \(getpid())); leaving them and the VM alone") == 1)
+        setup.close()
+        other.release()
+    }
+
+    @Test func aScriptSlotSettlesRecordsOfItsVMToo() async throws {
+        let s = try Setup()
+
+        let setup = try await s.make(try s.config("""
+            runners:
+              - name: lint
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+            """))
+
+        #expect(setup.runners.map { $0.leftovers?.vm } == ["lint"])
+    }
+
+    @Test func everyWarmSlotsRegistrationsShareOneViewOfGitHubsLimits() async throws {
+        let s = try Setup()
+        let setup = try await s.make(try s.config(Self.warmOnly + """
+
+              - name: second
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: second } }
+            """))
+
+        let holds = setup.runners.compactMap { $0.stopRegistrations?.service.holds }
+        #expect(holds.count == 2)
+        #expect(holds.count == 2 && holds[0] === holds[1])
+    }
+
     @Test func aSecondSandRunWithOnDemandRoutesRefuses() async throws {
         let s = try Setup()
         let holder = try OnDemandStateStore.open(directory: s.stateDirectory)

@@ -478,3 +478,117 @@ struct WarmDrainTests {
         #expect(await handle.purpose == .stop)
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct WarmLeftoverDrainTests {
+    // The fix for a wait that cannot end, such as a new key or an App put back, comes through a reload.
+    @Test func aReloadDoesNotWaitForALeftoverAndItsRestartLeavesTheVMToTheNewProcess() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.failed("the delete of runner 42 answered 500"))
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let drain = Drain(handles: [f.drain])
+        let work = f.start()
+        try await f.waitForWait()
+
+        await drain.begin()
+        #expect(await drain.status().quiet)
+        await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)], sparingLeftovers: true)
+
+        #expect(f.host.isRunning(WarmLeftoverFixture.vm))
+        #expect(f.count("tart stop") == 0 && f.count("tart delete") == 0)
+        #expect(f.exists(url))
+        #expect(f.lines.count("leaving leftover VM slot to the restarted sand") == 1)
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aBusyLeftoverFoundDuringADrainCountsAsNoJobAndTheLoopParksOnceItGoes() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        try f.write(warmRecord())
+        let drain = Drain(handles: [f.drain])
+        await drain.begin()
+        let work = f.start()
+        try await f.waitForWait()
+        #expect(await drain.status() == DrainStatus())
+
+        f.sleeps.release()
+        try await f.waitFor("the loop to park") { await f.drain.phase == .parked }
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.count("tart clone") == 0)
+        work.cancel()
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aDrainToStopWaitsForARunningLeftoverWhoseAppTheConfigNoLongerNamesUntilItsVMStops() async throws {
+        let f = try WarmLeftoverFixture(apps: [])
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let drain = Drain(handles: [f.drain])
+        let work = f.start()
+        try await f.waitForWait()
+
+        await drain.begin(.stop)
+        #expect(await drain.status() == DrainStatus(warmJobs: 1, leftoverJobs: 1))
+
+        f.stopLeftover()
+        f.sleeps.release()
+        try await f.waitFor("the loop to park") { await f.drain.phase == .parked }
+
+        #expect(await drain.status().quiet)
+        #expect(try WarmRecords.read(url).phase == "vmGone")
+        #expect(f.count("DELETE") == 0 && f.count("tart clone") == 0)
+        work.cancel()
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aDrainToStopWaitsForALeftoverWhoseRunnerIsBusyAndCountsItAsAWarmJob() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let drain = Drain(handles: [f.drain])
+        let work = f.start()
+        try await f.waitForWait()
+
+        await drain.begin(.stop)
+        #expect(await drain.status() == DrainStatus(warmJobs: 1, leftoverJobs: 1))
+
+        f.sleeps.release()
+        try await f.waitFor("the loop to park") { await f.drain.phase == .parked }
+
+        #expect(await drain.status().quiet)
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm) && !f.exists(url))
+        #expect(f.count("tart clone") == 0)
+        work.cancel()
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aDrainToStopCountsALeftoverWhoseRecordsAreHeldButNotReadYet() async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        try f.write(warmRecord())
+        #expect(f.lock.acquire() == .acquired)
+        let drain = Drain(handles: [f.drain])
+
+        await drain.begin(.stop)
+
+        #expect(await drain.status() == DrainStatus(warmJobs: 1, leftoverJobs: 1))
+    }
+
+    @Test func anIdleLeftoverFoundDuringADrainIsRemovedAndTheLoopParks() async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        await f.drain.drain()
+        let work = f.start()
+        try await f.waitFor("the loop to park") { await f.drain.phase == .parked }
+
+        #expect(try f.index("DELETE 42") < f.index("tart stop slot"))
+        #expect(!f.exists(url) && f.count("tart clone") == 0)
+        work.cancel()
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+}

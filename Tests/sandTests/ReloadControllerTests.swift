@@ -375,6 +375,16 @@ struct ReloadControllerTests {
         #expect(f.lines.count("reload waiting") == 0)
     }
 
+    @Test func theDrainToStopWaitingLineNamesTheJobsOfLeftoverVMs() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 2, leftoverJobs: 1))
+        _ = await f.drainToStop()
+        f.manual.advance(by: .seconds(60))
+
+        #expect(await f.tick() == nil)
+        #expect(f.lines.count("drain to stop waiting for 2 running jobs (2 warm, 0 on-demand); 1 of the warm jobs run in VMs an earlier sand left") == 1)
+    }
+
     @Test func aSIGHUPDuringADrainToStopStartsNoReload() async throws {
         let f = try await ControllerFixture()
         await f.drain.set(DrainStatus(warmJobs: 1))

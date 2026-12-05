@@ -778,6 +778,49 @@ struct JoinedBootTests {
         #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
     }
 
+    // MARK: a leftover warm VM
+
+    // The leftover's tool cache clone is in its Tart folder, so it goes with the VM, and clonefile, which never
+    // replaces a file, gives the next VM its own. Its SSH folder was swept at start and nothing here needs it.
+    @Test func aLeftoverWarmVMGoesWithItsToolCacheCloneAndTheNextVMGetsAFreshOne() async throws {
+        let s = try await shareAndImage()
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: s.tartHome, log: log)
+        host.onExec("uname -s") { _ in succeeded(Self.macOS) }
+        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.place("slot", running: true)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
+        try FileManager.default.createDirectory(at: try #require(host.vmDirectory("slot")), withIntermediateDirectories: true)
+        try Data("leftover".utf8).write(to: URL(fileURLWithPath: clone))
+        let store = SSHFileStore(root: try TemporaryFolders.make("state").appendingPathComponent("ssh"), owner: getpid())
+        let records = WarmRecords.directory(stateDirectory: try TemporaryFolders.make("state"))
+        let url = try writeWarmRecord(warmRecord(), in: records)
+        let registrations = FakeRegistrations(log: log)
+        let tart = Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical))
+        let leftovers = WarmLeftovers(
+            vm: "slot",
+            lock: WarmVMLock(directory: records, vm: "slot"),
+            directory: records,
+            registrations: WarmRecordRegistrations(own: nil, others: registrations, apps: [AppIdentity(apiURL: "https://api.github.com", app: .appId(1))]),
+            tart: tart,
+            coordinator: nil,
+            slots: nil,
+            runningVMs: RunningVMs(),
+            logger: Logger(label: "test", minimumLevel: .critical)
+        )
+
+        try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image, leftovers: leftovers, sshFiles: store).run()
+
+        let delete = try #require(log.first("tart delete slot"), "\(log.entries)")
+        #expect(try #require(log.first("DELETE 42")) < delete)
+        #expect(delete < (try #require(log.first("tart clone"), "\(log.entries)")))
+        #expect(host.tartRunArguments.count == 1)
+        #expect(host.tartRunArguments.first?.suffix(2) == ["--disk", "\(clone):sync=none"])
+        #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!FileManager.default.fileExists(atPath: clone))
+    }
+
     @Test func anOnDemandVMWhoseDiskTartRefusesGetsItsMountsAndTheShareAgainWithoutTheClone() async throws {
         let s = try await shareAndImage()
         let f = try await OnDemandFixture(
@@ -804,7 +847,7 @@ struct JoinedBootTests {
         #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
     }
 
-    private func warmRunner(host: FakeVMHost, cache: URL, data: URL, image: String) -> Runner {
+    private func warmRunner(host: FakeVMHost, cache: URL, data: URL, image: String, leftovers: WarmLeftovers? = nil, sshFiles: SSHFileStore? = nil) -> Runner {
         let session = FakeGitHubSession()
         session.answer("GET", "/orgs/org/installation", status: 200, body: #"{"id":1}"#)
         session.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"ghs_access"}"#)
@@ -846,7 +889,9 @@ struct JoinedBootTests {
             logSink: nil,
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
-            guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart"))
+            guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
+            leftovers: leftovers,
+            sshFiles: sshFiles
         )
     }
 }

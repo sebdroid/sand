@@ -63,8 +63,8 @@ struct Run: AsyncParsableCommand {
                                exits at once.
               SIGQUIT (Ctrl-\\) quit: sand exits 131 at once without cleanup, and its
                                VMs go on as after a kill.
-              SIGKILL          kill: no cleanup. The VMs go on; the next start waits
-                               for an on-demand runner's job but replaces a warm VM.
+              SIGKILL          kill: no cleanup. The VMs go on, and the next start
+                               waits for their runners' jobs.
               SIGHUP           reload: no new jobs, running jobs finish, then sand
                                stops its VMs and restarts on the config file.
             """
@@ -323,26 +323,35 @@ struct Run: AsyncParsableCommand {
 
     // Every runner that holds a job is told to stop at the same moment, before anything is cut, and gets until the
     // shared deadline to report its job. GitHub refuses to delete a busy runner, so the idle ones are deregistered
-    // early and a told one once it has reported. A VM stopped after a report gets less time to shut down, so that the
-    // whole stop still fits the signal's cleanup limit. Returns true when the stop cut off a job, or a provisioner
-    // command that may have been one.
+    // early, a told one once it has reported, and a leftover VM's runner that may hold a job once its VM is gone. A
+    // VM stopped after a report gets less time to shut down, so that the whole stop still fits the signal's cleanup
+    // limit. Returns true when the stop cut off a job, or work that may have been one. A restart for a reload spares
+    // the leftovers, which the new process waits for.
     @discardableResult
     static func stopRunners(
         _ work: Task<Void, Error>,
         slots: [WarmSlot],
         scheduler: OnDemandScheduler? = nil,
         reportLimit: Duration = RunnerControl.reportLimit,
-        logger: Logger? = nil
+        logger: Logger? = nil,
+        sparingLeftovers: Bool = false
     ) async -> Bool {
         let deadline = ContinuousClock.now + reportLimit
+        if sparingLeftovers {
+            for slot in slots {
+                await slot.coordinator.spareLeftovers()
+            }
+        }
         var held: [Bool] = []
         var cutOff = false
         for slot in slots {
             await slot.coordinator.stopVM(by: deadline + RunnerControl.vmStopWindow)
             let holds = await slot.control.holdForStop()
             held.append(holds)
+            // No session reaches a leftover's runner, so it cannot be told, and the stop cuts its job off.
+            let keepsLeftover = await slot.coordinator.leftoverMayHoldJob()
             let runsOtherCommand = await slot.control.runsOtherCommand
-            cutOff = cutOff || holds || runsOtherCommand
+            cutOff = cutOff || holds || keepsLeftover || runsOtherCommand
         }
         let told = zip(slots, held).filter(\.1).map(\.0.control.vm)
         if !told.isEmpty {
@@ -357,7 +366,8 @@ struct Run: AsyncParsableCommand {
                     await scheduler.shutdown(reportBy: deadline)
                 }
             }
-            for (slot, isHeld) in zip(slots, held) {
+            for (index, slot) in slots.enumerated() {
+                let isHeld = held[index]
                 group.addTask {
                     await slot.control.cancelHealthCheck()
                     let reported = isHeld ? await slot.control.endJob(by: deadline) == .reported : false
@@ -369,14 +379,18 @@ struct Run: AsyncParsableCommand {
                 }
                 if !isHeld {
                     group.addTask {
-                        await slot.coordinator.deregister()
+                        await slot.coordinator.deregisterEarly()
                     }
                 }
             }
         }
         _ = await work.result
-        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own cleanup.
+        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own
+        // cleanup. A leftover activated that late is still a job this sweep cuts off.
         for slot in slots {
+            if await slot.coordinator.leftoverMayHoldJob() {
+                cutOff = true
+            }
             await slot.coordinator.cleanup(reason: "signal shutdown")
         }
         if let scheduler, await scheduler.cutJobsAtShutdown {

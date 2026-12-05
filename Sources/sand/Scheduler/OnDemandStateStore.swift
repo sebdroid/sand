@@ -143,6 +143,7 @@ struct StateFileCalls: Sendable {
     var fullSync: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
     var rename: @Sendable (_ from: String, _ to: String) -> Int32
     var syncDirectory: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
+    var unlink: @Sendable (_ path: String) -> Int32 = { Darwin.unlink($0) }
 
     static let system = StateFileCalls(
         // Plain fsync on macOS does not reach stable storage. F_FULLFSYNC fails on file systems that lack it,
@@ -155,13 +156,101 @@ struct StateFileCalls: Sendable {
     )
 }
 
+// A state file is only ever replaced whole or unlinked, and the folder is synced after either, so a kill leaves
+// no file, the old one or the new one.
+enum StateFile {
+    static let directoryMode: mode_t = 0o700
+    static let fileMode: mode_t = 0o600
+
+    static func replace(_ file: String, with data: Data, in directory: URL, calls: StateFileCalls) throws {
+        let temporary = file + ".tmp"
+        func failure(_ reason: String) -> OnDemandStateError {
+            .writeFailed(path: file, reason: reason)
+        }
+        do {
+            try prepare(directory)
+        } catch {
+            throw failure(fileErrorReason(error))
+        }
+        let descriptor = Darwin.open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, fileMode)
+        guard descriptor >= 0 else {
+            throw failure("\(temporary): \(lastError())")
+        }
+        do {
+            guard fchmod(descriptor, fileMode) == 0 else {
+                throw failure("\(temporary): \(lastError())")
+            }
+            do {
+                try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
+            } catch {
+                throw failure("\(temporary): \(fileErrorReason(error))")
+            }
+            guard calls.fullSync(descriptor, temporary) == 0 else {
+                throw failure("\(temporary): \(lastError())")
+            }
+        } catch {
+            close(descriptor)
+            throw error
+        }
+        close(descriptor)
+        guard calls.rename(temporary, file) == 0 else {
+            throw failure(lastError())
+        }
+        try syncDirectory(directory, calls: calls, failure: failure)
+    }
+
+    static func remove(_ file: String, in directory: URL, calls: StateFileCalls) throws {
+        func failure(_ reason: String) -> OnDemandStateError {
+            .writeFailed(path: file, reason: reason)
+        }
+        guard calls.unlink(file) == 0 || errno == ENOENT else {
+            throw failure(lastError())
+        }
+        try syncDirectory(directory, calls: calls, failure: failure)
+    }
+
+    // The parent too, since the folder sand creates for its state is private however it was reached.
+    static func prepare(_ directory: URL, privateParent: Bool = false) throws {
+        let manager = FileManager.default
+        let parent = directory.deletingLastPathComponent()
+        if privateParent {
+            try prepare(parent)
+        } else {
+            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        if !manager.fileExists(atPath: directory.path) {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: directoryMode])
+        }
+        let mode = (try manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        if mode.map({ mode_t($0) & 0o777 }) != directoryMode {
+            try manager.setAttributes([.posixPermissions: directoryMode], ofItemAtPath: directory.path)
+        }
+    }
+
+    static func lastError() -> String {
+        String(cString: strerror(errno))
+    }
+
+    private static func syncDirectory(_ directory: URL, calls: StateFileCalls, failure: (String) -> OnDemandStateError) throws {
+        let directoryPath = directory.path
+        let directoryDescriptor = Darwin.open(directoryPath, O_RDONLY | O_CLOEXEC)
+        guard directoryDescriptor >= 0 else {
+            throw failure("\(directoryPath): \(lastError())")
+        }
+        defer { close(directoryDescriptor) }
+        guard calls.syncDirectory(directoryDescriptor, directoryPath) == 0 else {
+            throw failure("\(directoryPath): \(lastError())")
+        }
+    }
+}
+
 // The records of on-demand runners, owned by one sand process at a time through an flock on a lock file.
 // Every write replaces the whole file, so a crash leaves the old state or the new one.
 final class OnDemandStateStore: @unchecked Sendable {
     static let fileName = "on-demand.json"
     static let lockName = "on-demand.lock"
-    static let directoryMode: mode_t = 0o700
-    static let fileMode: mode_t = 0o600
+    static let directoryMode = StateFile.directoryMode
+    static let fileMode = StateFile.fileMode
 
     let directory: URL
     let lockDescriptor: Int32
@@ -213,7 +302,7 @@ final class OnDemandStateStore: @unchecked Sendable {
     static func open(directory: URL, calls: StateFileCalls = .system) throws -> OnDemandStateStore {
         let path = lockURL(directory: directory).path
         do {
-            try prepareDirectory(directory)
+            try StateFile.prepare(directory)
         } catch {
             throw OnDemandStateError.lockFailed(path: path, reason: fileErrorReason(error))
         }
@@ -258,52 +347,7 @@ final class OnDemandStateStore: @unchecked Sendable {
             throw OnDemandStateError.writeFailed(path: file, reason: error.localizedDescription)
         }
         try lock.withLock {
-            try replace(file: file, with: data)
-        }
-    }
-
-    private func replace(file: String, with data: Data) throws {
-        let temporary = file + ".tmp"
-        func failure(_ reason: String) -> OnDemandStateError {
-            .writeFailed(path: file, reason: reason)
-        }
-        do {
-            try Self.prepareDirectory(directory)
-        } catch {
-            throw failure(fileErrorReason(error))
-        }
-        let descriptor = Darwin.open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, Self.fileMode)
-        guard descriptor >= 0 else {
-            throw failure("\(temporary): \(Self.lastError())")
-        }
-        do {
-            guard fchmod(descriptor, Self.fileMode) == 0 else {
-                throw failure("\(temporary): \(Self.lastError())")
-            }
-            do {
-                try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
-            } catch {
-                throw failure("\(temporary): \(fileErrorReason(error))")
-            }
-            guard calls.fullSync(descriptor, temporary) == 0 else {
-                throw failure("\(temporary): \(Self.lastError())")
-            }
-        } catch {
-            close(descriptor)
-            throw error
-        }
-        close(descriptor)
-        guard calls.rename(temporary, file) == 0 else {
-            throw failure(Self.lastError())
-        }
-        let directoryPath = directory.path
-        let directoryDescriptor = Darwin.open(directoryPath, O_RDONLY | O_CLOEXEC)
-        guard directoryDescriptor >= 0 else {
-            throw failure("\(directoryPath): \(Self.lastError())")
-        }
-        defer { close(directoryDescriptor) }
-        guard calls.syncDirectory(directoryDescriptor, directoryPath) == 0 else {
-            throw failure("\(directoryPath): \(Self.lastError())")
+            try StateFile.replace(file, with: data, in: directory, calls: calls)
         }
     }
 
@@ -331,19 +375,7 @@ final class OnDemandStateStore: @unchecked Sendable {
         }
     }
 
-    private static func prepareDirectory(_ directory: URL) throws {
-        let manager = FileManager.default
-        try manager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !manager.fileExists(atPath: directory.path) {
-            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: directoryMode])
-        }
-        let mode = (try manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.uint16Value
-        if mode.map({ mode_t($0) & 0o777 }) != directoryMode {
-            try manager.setAttributes([.posixPermissions: directoryMode], ofItemAtPath: directory.path)
-        }
-    }
-
-    private static func holderPID(lockPath: String) -> Int32? {
+    static func holderPID(lockPath: String) -> Int32? {
         guard let text = try? String(contentsOfFile: lockPath, encoding: .utf8) else {
             return nil
         }
@@ -351,17 +383,17 @@ final class OnDemandStateStore: @unchecked Sendable {
     }
 
     private static func lastError() -> String {
-        String(cString: strerror(errno))
+        StateFile.lastError()
     }
 
-    private static func encoder() -> JSONEncoder {
+    static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
 
-    private static func decoder() -> JSONDecoder {
+    static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder

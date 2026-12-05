@@ -707,6 +707,9 @@ actor ReloadController {
         }
         lastWaitingLine = now
         var line = "\(purpose.name) waiting for \(status.runningJobs) running jobs (\(status.warmJobs) warm, \(status.onDemandJobs) on-demand)"
+        if status.leftoverJobs > 0 {
+            line += "; \(status.leftoverJobs) of the warm jobs run in VMs an earlier sand left"
+        }
         if status.waitingForGitHub > 0 {
             line += "; \(status.waitingForGitHub) runners wait for GitHub to confirm their removal"
         }

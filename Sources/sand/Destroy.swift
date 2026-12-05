@@ -13,7 +13,7 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
         case .stateUnreadable(let reason):
             return "\(reason); recorded on-demand runners were left alone"
         case .recordsLeft(let vms):
-            return "these on-demand runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
+            return "these runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
         }
     }
 
@@ -70,9 +70,10 @@ struct Destroy: AsyncParsableCommand {
         return path
     }
 
-    // Warm VMs go as today unless the config has validation errors. Recorded on-demand runners are handled even
-    // then, each through the stop rule, so a registration is deleted before its VM. A state file that does not
-    // exist is never created, and no lock is taken for it.
+    // Warm VMs go unless the config has validation errors. A warm VM with a record goes only once its registration
+    // is gone, and recorded on-demand runners are handled even with validation errors, each through the stop rule,
+    // so a registration is deleted before its VM. A state file that does not exist is never created, and no lock
+    // is taken for it.
     static func destroy(
         config: Config,
         validationErrors: [String],
@@ -82,38 +83,49 @@ struct Destroy: AsyncParsableCommand {
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
-        var firstError: Error?
-        if validationErrors.isEmpty {
-            let destroyer = VMDestroyer(tart: tart, logger: logger)
-            for name in config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) {
-                do {
-                    try await destroyer.destroy(name: name)
-                } catch {
-                    if firstError == nil {
-                        firstError = error
-                    }
-                }
-            }
-        }
+        let warmNames = validationErrors.isEmpty ? config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) : []
+        let warmDirectory = WarmRecords.directory(stateDirectory: stateDirectory)
+        let warmScan = WarmRecords.scan(directory: warmDirectory, vms: Set(warmNames))
+        let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)
+        let shared: RunnerRegistrations? = stateExists || !warmScan.vms.isEmpty ? await registrations() : nil
+        let apps = RecordCleanup.apps(config: config)
+        async let warmOutcome = destroyWarmRecords(scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
         var recordsError: DestroyError?
-        if OnDemandStateStore.fileExists(directory: stateDirectory) {
+        var left: [String] = []
+        if stateExists, let shared {
             do {
-                let left = try await destroyRecords(
+                left = try await destroyRecords(
                     config: config,
                     tart: tart,
                     directory: stateDirectory,
-                    registrations: await registrations(),
+                    registrations: shared,
                     deadline: deadline,
                     logger: logger
                 )
-                if !left.isEmpty {
-                    recordsError = .recordsLeft(left)
-                }
             } catch OnDemandStateError.locked(_, let pid) {
                 recordsError = .runLocked(pid: pid)
             } catch {
                 recordsError = .stateUnreadable(error.localizedDescription)
             }
+        }
+        let warm = await warmOutcome
+        var firstError: Error?
+        let destroyer = VMDestroyer(tart: tart, logger: logger)
+        for name in warmNames where !warm.keep.contains(name) {
+            do {
+                try await destroyer.destroy(name: name)
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+        if recordsError == nil, warm.locked {
+            recordsError = .runLocked(pid: warm.lockedBy)
+        }
+        left += warm.left
+        if recordsError == nil, !left.isEmpty {
+            recordsError = .recordsLeft(left.sorted())
         }
         if !validationErrors.isEmpty {
             throw CommandFailure(problems: validationErrors)
@@ -124,6 +136,113 @@ struct Destroy: AsyncParsableCommand {
         if let recordsError {
             throw recordsError
         }
+    }
+
+    struct WarmOutcome: Sendable {
+        var keep: Set<String> = []
+        var left: [String] = []
+        var locked = false
+        var lockedBy: Int32?
+    }
+
+    // The newest record of a VM decides whether the VM may go, as at the start of sand run. A VM whose records a
+    // running sand holds is left with them.
+    private static func destroyWarmRecords(
+        scan: WarmRecords.Scan,
+        directory: URL,
+        tart: Tart,
+        registrations: RunnerRegistrations?,
+        apps: Set<AppIdentity>,
+        deadline: Duration,
+        logger: Logger
+    ) async -> WarmOutcome {
+        var outcome = WarmOutcome()
+        guard let registrations, !scan.vms.isEmpty else {
+            return outcome
+        }
+        for unreadable in scan.unreadable {
+            logger.error(WarmRecords.cannotRead(unreadable))
+        }
+        var locks: [WarmVMLock] = []
+        defer {
+            for lock in locks {
+                lock.release()
+            }
+        }
+        var trackers: [(vm: String, acting: Bool, tracker: TrackedRunner)] = []
+        for vm in scan.vms.sorted() {
+            let lock = WarmVMLock(directory: directory, vm: vm)
+            switch lock.acquire() {
+            case .acquired:
+                locks.append(lock)
+            case .held(let pid):
+                outcome.locked = true
+                outcome.lockedBy = pid
+                outcome.keep.insert(vm)
+                continue
+            case .failed(let message):
+                logger.error("\(message); leaving VM \(vm) and its records alone")
+                outcome.keep.insert(vm)
+                outcome.left.append(vm)
+                continue
+            }
+            let found = scan.found.filter { $0.record.vm == vm }
+            let newest = WarmRecords.newestActing(found)
+            for record in found {
+                let start = WarmRecords.start(record.record, newest: record.url == newest)
+                let store = WarmRecordStore(url: record.url, durable: record.record.phase == "vmGone" ? .vmGone : .other, calls: .system, logger: logger)
+                if RecordCleanup.needsRequest(record.record), !apps.contains(RecordCleanup.app(of: record.record)) {
+                    logger.error(RecordCleanup.missingApp(record.record))
+                    outcome.left.append(vm)
+                    if start != .vmGone {
+                        outcome.keep.insert(vm)
+                    }
+                    continue
+                }
+                let phase: RunnerPhase
+                switch start {
+                case .drop:
+                    await store.remove(vm: vm)
+                    continue
+                case .vmGone:
+                    phase = .vmGone
+                case .act(let acting):
+                    phase = acting
+                }
+                trackers.append((vm, start != .vmGone, TrackedRunner(
+                    record: record.record,
+                    phase: phase,
+                    recordWritten: true,
+                    slot: nil,
+                    slots: nil,
+                    records: store,
+                    registrations: registrations,
+                    teardown: VMTeardown(tart: tart, logger: logger),
+                    control: RunnerControl(),
+                    delegate: SilentRunnerDelegate(),
+                    clock: .system,
+                    retryInterval: deadline,
+                    logger: logger
+                )))
+            }
+        }
+        let actionable = trackers.map(\.tracker)
+        let work = Task {
+            await withTaskGroup(of: Void.self) { group in
+                for tracker in actionable {
+                    group.addTask { await tracker.tick() }
+                }
+            }
+        }
+        await OnDemandScheduler.wait(for: work, atMost: deadline, sleep: { try await Task.sleep(for: $0) })
+        for (vm, acting, tracker) in trackers where await tracker.phase != .gone {
+            outcome.left.append(vm)
+            if acting {
+                outcome.keep.insert(vm)
+            }
+        }
+        outcome.left = Array(Set(outcome.left)).sorted()
+        return outcome
     }
 
     // Every record at once, under one deadline. Returns the VMs whose records stay.

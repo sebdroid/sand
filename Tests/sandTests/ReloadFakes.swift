@@ -202,6 +202,15 @@ final class FakeSetup: RunningSetup, Sendable {
 
     func stop(_ work: Task<Void, Error>) async -> Bool {
         log.append("stop \(number)")
+        return await stopWork(work)
+    }
+
+    func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
+        log.append("restart stop \(number)")
+        return await stopWork(work)
+    }
+
+    private func stopWork(_ work: Task<Void, Error>) async -> Bool {
         if stopHangs {
             try? await Task.sleep(for: .seconds(3_600))
         }

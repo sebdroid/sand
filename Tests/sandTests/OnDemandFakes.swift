@@ -12,6 +12,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
     private let lock = NSLock()
     private var registerAnswers: [RegisterAnswer] = [{ name in .registered(JITRunner(id: 42, name: name, encodedConfig: "jit-config-secret")) }]
     private var deleteAnswers: [DeleteAnswer] = [.deleted]
+    private var deleteAnswersByID: [Int: [DeleteAnswer]] = [:]
     private var checkAnswers: [RunnerCheck] = [.gone]
     private var findAnswers: [NameLookup] = [.none]
     private var registerGate: (@Sendable () async -> Void)?
@@ -32,6 +33,11 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
 
     func onDelete(_ answers: DeleteAnswer...) {
         lock.withLock { deleteAnswers = answers }
+    }
+
+    /// Answers for one runner ID, ahead of those for every ID.
+    func onDelete(id: Int, _ answers: DeleteAnswer...) {
+        lock.withLock { deleteAnswersByID[id] = answers }
     }
 
     func onCheck(_ answers: RunnerCheck...) {
@@ -65,7 +71,12 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
     func delete(_ registration: RecordedRegistration) async -> DeleteAnswer {
         log.append("DELETE \(registration.runnerId ?? 0)")
         await lock.withLock { deleteGate }?()
-        return lock.withLock { next(&deleteAnswers) }
+        return lock.withLock {
+            if let id = registration.runnerId, deleteAnswersByID[id] != nil {
+                return next(&deleteAnswersByID[id]!)
+            }
+            return next(&deleteAnswers)
+        }
     }
 
     func check(_ registration: RecordedRegistration) async -> RunnerCheck {

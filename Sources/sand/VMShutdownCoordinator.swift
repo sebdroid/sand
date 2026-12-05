@@ -3,6 +3,9 @@ import Foundation
 actor VMShutdownCoordinator {
     private var activeName: String?
     private var started = true
+    private var leftover = false
+    private var leftoverHoldsJob: (@Sendable () async -> Bool)?
+    private var sparingLeftovers = false
     private var cleanupTask: Task<Void, Never>?
     private var deregistration: (@Sendable () async -> Void)?
     private var deregistrationTask: Task<Void, Never>?
@@ -23,10 +26,53 @@ actor VMShutdownCoordinator {
     func activate(name: String, started: Bool = true) {
         activeName = name
         self.started = started
+        leftover = false
+        leftoverHoldsJob = nil
         cleanupTask = nil
         deregistration = nil
         deregistrationTask = nil
         logger.info("shutdown coordinator activated for VM \(name)")
+    }
+
+    // A VM an earlier sand left, which a signal shutdown stops like any other. A restart for a reload leaves it to
+    // the new process, which waits for its job the same way.
+    func activateLeftover(name: String, holdsJob: @escaping @Sendable () async -> Bool = { false }, deregistration: @escaping @Sendable () async -> Void) {
+        guard !sparingLeftovers else {
+            return
+        }
+        activate(name: name)
+        leftover = true
+        leftoverHoldsJob = holdsJob
+        self.deregistration = deregistration
+    }
+
+    // True while the active VM is a leftover whose runner may still hold a job.
+    func leftoverMayHoldJob() async -> Bool {
+        guard leftover, activeName != nil, let leftoverHoldsJob else {
+            return false
+        }
+        return await leftoverHoldsJob()
+    }
+
+    // Once the wait for a leftover ends, so a later cleanup cannot act on its name.
+    func deactivate() {
+        guard cleanupTask == nil else {
+            return
+        }
+        activeName = nil
+        leftover = false
+        leftoverHoldsJob = nil
+        deregistration = nil
+        deregistrationTask = nil
+    }
+
+    func spareLeftovers() {
+        sparingLeftovers = true
+        guard leftover, cleanupTask == nil else {
+            return
+        }
+        logger.info("leaving leftover VM \(activeName ?? "?") to the restarted sand")
+        deactivate()
     }
 
     func starting() {
@@ -40,6 +86,15 @@ actor VMShutdownCoordinator {
 
     func setDeregistration(_ action: @escaping @Sendable () async -> Void) {
         deregistration = action
+    }
+
+    // A stop's deregistration before the VM goes, which a leftover whose runner may hold a job waits out. Without a
+    // suspension before deregister() reads the action, a leftover activated during this call is not deleted early.
+    func deregisterEarly() async {
+        if leftover, await leftoverMayHoldJob() {
+            return
+        }
+        await deregister()
     }
 
     // Each attempt waits for the one before it, so an early attempt and the one after destroy never race on the same runner.

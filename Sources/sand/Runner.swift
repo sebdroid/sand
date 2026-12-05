@@ -40,6 +40,8 @@ struct Runner: Sendable {
     let macOSSlots: MacOSSlots?
     let observer: RunnerObserver?
     let drain: WarmDrainHandle?
+    let leftovers: WarmLeftovers?
+    let stopRegistrations: WarmRegistrations?
     private let carriedRuns: Int
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
@@ -53,6 +55,7 @@ struct Runner: Sendable {
     // ConnectTimeout only covers the TCP connect and the ssh handshake, not authentication or the command.
     static let defaultHealthCheckProbeTimeout: TimeInterval = 60
     static let healthCheckMaxProbeErrors = 3
+    static let sleep: WarmLeftovers.Sleep = { duration in try await Task.sleep(for: duration) }
 
     var sshFiles: SSHFileStore? {
         lifecycle.sshFiles
@@ -108,6 +111,8 @@ struct Runner: Sendable {
         guestDetector: GuestOSDetector = GuestOSDetector(),
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
+        leftovers: WarmLeftovers? = nil,
+        registrations: WarmRegistrations? = nil,
         carriedRuns: Int = 0,
         restartBackoff: RestartBackoffPolicy = .standard,
         sshFiles: SSHFileStore? = nil
@@ -126,6 +131,8 @@ struct Runner: Sendable {
         self.macOSSlots = macOSSlots
         self.observer = observer
         self.drain = drain
+        self.leftovers = leftovers
+        stopRegistrations = registrations ?? github.map(WarmRegistrations.init)
         self.carriedRuns = carriedRuns
         self.guestDetector = guestDetector
         let logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
@@ -152,13 +159,29 @@ struct Runner: Sendable {
     }
 
     func run() async throws {
+        let asking = leftovers.map { leftovers in
+            Task {
+                while true {
+                    do {
+                        try await leftovers.askSleep(WarmRecords.retryInterval)
+                    } catch {
+                        return
+                    }
+                    await leftovers.askVMGone()
+                }
+            }
+        }
         do {
             try await runIterations()
         } catch {
+            asking?.cancel()
+            await leftovers?.end()
             await drain?.ended()
             await macOSSlots?.release(.warm(vmName))
             throw error
         }
+        asking?.cancel()
+        await leftovers?.end()
         await drain?.ended()
         await macOSSlots?.release(.warm(vmName))
     }
@@ -168,6 +191,7 @@ struct Runner: Sendable {
         if let stopAfter = config.stopAfter {
             var completed = carriedRuns
             while completed < stopAfter {
+                try await leftovers?.settle()
                 try await drain?.parkWhileDraining()
                 let outcome: IterationOutcome
                 do {
@@ -200,6 +224,7 @@ struct Runner: Sendable {
         while true {
             // A finished run can schedule a zero backoff, so the backoff sleep alone doesn't see cancellation.
             try Task.checkCancellation()
+            try await leftovers?.settle()
             try await drain?.parkWhileDraining()
             do {
                 let outcome = try await runOnce()
@@ -235,9 +260,10 @@ struct Runner: Sendable {
         await report(.finished(jobSeen: jobSeen, exitCode: exitCode))
     }
 
-    // Only with an observer or a drain handle: the markers are read from run.sh's output and passed on in order.
-    private func runListener(_ commands: [String], ssh: SSHClient, healthCheckState: HealthCheckState, secret: String) async -> ProvisionerSequenceOutcome {
-        guard observer != nil || drain != nil else {
+    // Only with an observer, a drain handle or a listening hook: the markers are read from run.sh's output and
+    // passed on in order.
+    private func runListener(_ commands: [String], ssh: SSHClient, healthCheckState: HealthCheckState, secret: String, listening: (@Sendable () async -> Void)? = nil) async -> ProvisionerSequenceOutcome {
+        guard observer != nil || drain != nil || listening != nil else {
             return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: .endsCommand)
         }
         let stream = RunnerMarkerStream()
@@ -246,6 +272,7 @@ struct Runner: Sendable {
                 await drain?.marker(marker)
                 switch marker {
                 case .listening:
+                    await listening?()
                     await observer?.warmRunner(vmName, didEnter: .listening)
                 case .runningJob:
                     iteration.sawJob()
@@ -376,20 +403,16 @@ struct Runner: Sendable {
                 }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
-                let deregistered = Flag()
-                // The coordinator tries again once the VM is gone, and GitHub's list can still show a runner just deleted.
-                await shutdownCoordinator.setDeregistration { [github, logger] in
-                    guard !deregistered.isSet else {
-                        return
-                    }
-                    do {
-                        if try await github.deleteRunner(named: runnerName) {
-                            deregistered.set()
-                            logger.info("deregistered runner \(runnerName)")
-                        }
-                    } catch {
-                        logger.warning("failed to deregister runner \(runnerName): \(String(describing: error))")
-                    }
+                let liveSleep: WarmLeftovers.Sleep = leftovers?.sleep ?? Runner.sleep
+                let live = LiveRegistration(
+                    name: runnerName,
+                    registrations: stopRegistrations ?? WarmRegistrations(service: github),
+                    sleep: liveSleep,
+                    logger: logger
+                )
+                // The coordinator tries again once the VM is gone.
+                await shutdownCoordinator.setDeregistration {
+                    await live.deregister()
                 }
                 if let drain, await drain.draining {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not installing the runner")
@@ -398,8 +421,10 @@ struct Runner: Sendable {
                 if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not registering")
                 }
+                await live.setStore(await leftovers?.record(live.record(vm: name, base: githubConfig.runnerName, guest: guestDetector.guest(for: config.vm), at: Date())))
                 let commands: [String]
                 let secret: String
+                var idLookup: Task<Void, Never>?
                 if let registrationToken {
                     commands = provisioner.script(
                         config: githubConfig,
@@ -410,18 +435,41 @@ struct Runner: Sendable {
                     )
                     secret = registrationToken
                     await drain?.registered(name: runnerName, id: nil)
+                    if await live.recorded {
+                        idLookup = Task {
+                            do {
+                                try await live.sleep(TrackedRunner.listeningFallback)
+                            } catch {
+                                return
+                            }
+                            await live.lookUpID()
+                        }
+                    }
                 } else {
-                    let runner = try await github.jitRunner(
-                        name: runnerName,
-                        labels: GitHubProvisioner.labels(platform: install.platform, extraLabels: githubConfig.extraLabels),
-                        runnerGroup: githubConfig.runnerGroup
-                    )
+                    let runner: JITRunner
+                    do {
+                        runner = try await github.jitRunner(
+                            name: runnerName,
+                            labels: GitHubProvisioner.labels(platform: install.platform, extraLabels: githubConfig.extraLabels),
+                            runnerGroup: githubConfig.runnerGroup
+                        )
+                    } catch GitHubServiceError.httpError(status: 409, let url, let body) {
+                        // Another runner holds the name, so it is not sand's to look up or delete.
+                        await live.nameTaken()
+                        throw GitHubServiceError.httpError(status: 409, url: url, body: body)
+                    }
+                    await live.registered(id: runner.id)
                     secret = runner.encodedConfig
                     commands = provisioner.jitScript(encodedJITConfig: secret, assembled: install.assembled)
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await report(.started(runnerName: runnerName))
-                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret)
+                var listening: (@Sendable () async -> Void)?
+                if idLookup != nil {
+                    listening = { await live.lookUpID() }
+                }
+                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret, listening: listening)
+                idLookup?.cancel()
                 // Cancelled work, such as a stop's, does not restart; a stop may have told the runner to report its job first.
                 if Task.isCancelled {
                     logger.info("runner session ended after the work was cancelled")
@@ -655,5 +703,97 @@ private final class WarmIteration: Sendable {
             $0 = (false, nil)
             return taken
         }
+    }
+}
+
+// The warm iteration's registration as its record and the stop rule see it. A JIT runner is deleted by its ID, a
+// token runner by its exact name until a lookup once it listens finds its ID, and the record goes once GitHub
+// agrees the runner is gone.
+private actor LiveRegistration {
+    let name: String
+    let registrations: WarmRegistrations
+    nonisolated let sleep: @Sendable (Duration) async throws -> Void
+    private let logger: Logger
+    private var store: WarmRecordStore?
+    private var id: Int?
+    private var gone = false
+    private var lookedUp = false
+
+    init(name: String, registrations: WarmRegistrations, sleep: @escaping @Sendable (Duration) async throws -> Void, logger: Logger) {
+        self.name = name
+        self.registrations = registrations
+        self.sleep = sleep
+        self.logger = logger
+    }
+
+    var recorded: Bool {
+        store != nil
+    }
+
+    nonisolated func record(vm: String, base: String, guest: GuestOS?, at date: Date) -> OnDemandRecord {
+        let identity = registrations.scope
+        return OnDemandRecord(
+            vm: vm, route: vm, type: base, guest: guest?.rawValue ?? "unknown", apiURL: identity.apiURL, app: identity.app,
+            scope: identity.scope, runnerName: name, runnerId: nil, phase: "registering", registrationGone: false,
+            createdAt: date, phaseSince: date
+        )
+    }
+
+    func setStore(_ store: WarmRecordStore?) {
+        self.store = store
+    }
+
+    func registered(id: Int) async {
+        self.id = id
+        await saveID()
+    }
+
+    func nameTaken() async {
+        gone = true
+        await store?.remove(vm: "")
+        store = nil
+    }
+
+    // Once: the runner listens, or two minutes have passed since run.sh started.
+    func lookUpID() async {
+        guard !lookedUp, id == nil, !gone else {
+            return
+        }
+        lookedUp = true
+        if case .found(let ids) = await registrations.find(registration), ids.count == 1, !gone {
+            id = ids[0]
+            await saveID()
+        }
+    }
+
+    func deregister() async {
+        guard !gone else {
+            return
+        }
+        // GitHub refuses to delete a runner for a few seconds after its job ends. Such a runner keeps its record,
+        // which the slot's next round asks about again once the VM is gone.
+        switch await StopRule.apply(registration, registrations: registrations) {
+        case .gone:
+            gone = true
+            logger.info("deregistered runner \(name)")
+            await store?.remove(vm: "")
+        case .busy(let message), .retry(let message):
+            logger.warning("failed to deregister runner \(name): \(message)")
+        }
+    }
+
+    private var registration: RecordedRegistration {
+        let identity = registrations.scope
+        return RecordedRegistration(apiURL: identity.apiURL, app: identity.app, scope: identity.scope, runnerName: name, runnerId: id)
+    }
+
+    private func saveID() async {
+        guard !gone, let store, let id, var record = await store.lastWritten, !gone else {
+            return
+        }
+        record.runnerId = id
+        record.phase = "registered"
+        record.phaseSince = Date()
+        await store.put(record)
     }
 }

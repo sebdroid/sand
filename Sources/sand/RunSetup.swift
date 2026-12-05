@@ -121,6 +121,9 @@ struct RunSetup: Sendable {
     var store: OnDemandStateStore? = nil
     var drain = Drain(handles: [])
     var stopLogger: Logger?
+    var orphans: [WarmLeftovers] = []
+    var warmLocks: [WarmVMLock] = []
+    var recordRegistrations: GitHubRegistrations? = nil
 
     var holdsStateLock: Bool {
         store != nil
@@ -210,22 +213,39 @@ struct RunSetup: Sendable {
         // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
         let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
+        let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)
+        var listed: [Tart.ListedVM]?
+        if (records.map { !$0.state.runners.isEmpty } ?? false) || !warmStart.owned.isEmpty {
+            listed = try? await Tart(processRunner: processRunner, logger: makeLogger("tart.sand")).list()
+        }
         if let records, !records.state.runners.isEmpty {
-            let listed = try? await Tart(processRunner: processRunner, logger: makeLogger("tart.sand")).list()
             for vm in RecordCleanup.keptSlots(state: records.state, listed: listed) {
                 await slots.addKept(vm)
             }
         }
+        let adopted = await warmStart.adopt(slots: slots, listed: listed)
         let imageRefresh = ImageRefreshCoordinator(sources: plan.sources)
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
         let runnerCache = RunnerCache()
         let credentials = GitHubCredentialCache()
+        let holds = GitHubHolds()
+        let apps = RecordCleanup.apps(config: config)
+        var session: URLSessionProtocol?
+        var shared: GitHubRegistrations?
+        if records != nil || warmStart.needsOthers(apps: apps) {
+            let made = demandSession()
+            session = made
+            shared = GitHubRegistrations(
+                apps: await RecordCleanup.registrationApps(config: config, loaded: keys, logger: makeLogger("sand.scheduler")),
+                session: made,
+                credentials: credentials,
+                holds: holds
+            )
+        }
 
         var scheduler: OnDemandScheduler?
-        if let records {
-            let session = demandSession()
-            let holds = GitHubHolds()
+        if let records, let session, let shared {
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
             let schedulerLogger = makeLogger("sand.scheduler")
             var clients: [JobDemandSource] = []
@@ -244,7 +264,6 @@ struct RunSetup: Sendable {
                     log: { level, message in schedulerLogger.log(level, "\(name): \(message)") }
                 ))
             }
-            let registrationApps = await RecordCleanup.registrationApps(config: config, loaded: keys, logger: schedulerLogger)
             let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
             scheduler = OnDemandScheduler(
                 routes: routes,
@@ -257,13 +276,8 @@ struct RunSetup: Sendable {
                     let scope: RunnerScope = github.repository.map { .repository("\(github.organization)/\($0)") } ?? .organization(github.organization)
                     return WarmRunnerInfo(vm: warm.config.name, routeIndex: routeIndex, apiURL: apiURL, scope: scope)
                 },
-                registrations: GitHubRegistrations(
-                    apps: registrationApps,
-                    session: session,
-                    credentials: credentials,
-                    holds: holds
-                ),
-                apps: RecordCleanup.apps(config: config),
+                registrations: shared,
+                apps: apps,
                 records: OnDemandRecords(store: records.store, state: records.state, logger: schedulerLogger),
                 slots: slots,
                 environment: OnDemandEnvironment(
@@ -298,14 +312,26 @@ struct RunSetup: Sendable {
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
-            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, cachePolicy: .reloadIgnoringLocalCacheData, log: log).map(WarmRegistrations.init)
+            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, holds: holds, cachePolicy: .reloadIgnoringLocalCacheData, log: log).map(WarmRegistrations.init)
             let carried = carriedRuns[logLabel] ?? 0
+            let leftovers = WarmLeftovers(
+                vm: runnerConfig.name,
+                lock: warmStart.lock(runnerConfig.name),
+                directory: warmStart.directory,
+                registrations: WarmRecordRegistrations(own: registrations, others: shared, apps: apps),
+                tart: tart,
+                coordinator: coordinator,
+                slots: slots,
+                adopted: adopted[runnerConfig.name],
+                logger: makeLogger("host.\(logLabel)")
+            )
             let handle = WarmDrainHandle(
                 label: logLabel,
                 control: control,
                 registrations: registrations,
                 registrationScope: registrations?.scope,
                 completedRuns: carried,
+                leftovers: leftovers,
                 logger: makeLogger("host.\(logLabel)")
             )
             handles.append(handle)
@@ -327,9 +353,25 @@ struct RunSetup: Sendable {
                 guestDetector: guestDetector,
                 observer: scheduler,
                 drain: handle,
+                leftovers: leftovers,
+                registrations: registrations,
                 carriedRuns: carried,
                 sshFiles: sshFiles
             ))
+        }
+        let orphans = warmStart.orphanLocks.map { vm, lock in
+            WarmLeftovers(
+                vm: vm,
+                lock: lock,
+                directory: warmStart.directory,
+                registrations: WarmRecordRegistrations(own: nil, others: shared, apps: apps),
+                tart: Tart(processRunner: processRunner, logger: makeLogger("tart.\(vm)")),
+                coordinator: nil,
+                slots: slots,
+                adopted: adopted[vm],
+                waitsForMissingApp: false,
+                logger: makeLogger("host.\(vm)")
+            )
         }
         return RunSetup(
             runners: runners,
@@ -338,19 +380,53 @@ struct RunSetup: Sendable {
             servesOnDemand: plan.servesOnDemand,
             store: records?.store,
             drain: Drain(handles: handles, scheduler: scheduler),
-            stopLogger: makeLogger("sand.shutdown")
+            stopLogger: makeLogger("sand.shutdown"),
+            orphans: orphans,
+            warmLocks: Array(warmStart.locks.values) + Array(warmStart.orphanLocks.values),
+            recordRegistrations: shared
         )
     }
 
     // After the runners are stopped, so the state file was flushed under the lock.
     func close() {
         store?.releaseLock()
+        for lock in warmLocks {
+            lock.release()
+        }
     }
 
     // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
     // the scheduler never ends on its own, so the first failed entry ends the group as a signal would, and the
     // scheduler stops its runners through the stop rule.
+    // Records of VM names no slot here uses are settled and asked about beside the slots, and left for the next
+    // start once the slots end.
     func run() async throws {
+        let orphans = self.orphans
+        let settling: Task<Void, Never>? = orphans.isEmpty ? nil : Task {
+            await withTaskGroup(of: Void.self) { group in
+                for orphan in orphans {
+                    group.addTask {
+                        await orphan.settleThenAsk()
+                    }
+                }
+            }
+        }
+        do {
+            try await withTaskCancellationHandler {
+                try await runSlots()
+            } onCancel: {
+                settling?.cancel()
+            }
+        } catch {
+            settling?.cancel()
+            await settling?.value
+            throw error
+        }
+        settling?.cancel()
+        await settling?.value
+    }
+
+    private func runSlots() async throws {
         let runners = self.runners
         let scheduler = self.scheduler
         let servesOnDemand = self.servesOnDemand
@@ -377,6 +453,7 @@ struct RunSetup: Sendable {
         for provisioner: Config.Provisioner?,
         credentials: GitHubCredentialCache,
         keys: GitHubAppKeys,
+        holds: GitHubHolds? = nil,
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         log: @escaping @Sendable (LogLevel, String) -> Void
     ) throws -> GitHubService? {
@@ -390,8 +467,97 @@ struct RunSetup: Sendable {
             repository: githubConfig.repository,
             host: try GitHubHost(serverUrl: githubConfig.serverUrl),
             credentials: credentials,
+            holds: holds,
             cachePolicy: cachePolicy,
             log: log
         )
+    }
+}
+
+// The warm records sand run finds at start. Each VM name with records is locked before anything boots: a slot's
+// own, or an earlier name's that no other sand process holds, which this process then settles.
+struct WarmStart {
+    let directory: URL
+    let locks: [String: WarmVMLock]
+    let orphanLocks: [String: WarmVMLock]
+    let owned: [WarmRecords.Found]
+    private let identities: [String: WarmRecordRegistrations.Identity]
+    private let warmOrder: [String]
+
+    init(plan: RunPlan, stateDirectory: URL, logger: Logger) {
+        directory = WarmRecords.directory(stateDirectory: stateDirectory)
+        warmOrder = plan.warm.map(\.config.name)
+        var locks: [String: WarmVMLock] = [:]
+        var identities: [String: WarmRecordRegistrations.Identity] = [:]
+        for warm in plan.warm {
+            locks[warm.config.name] = WarmVMLock(directory: directory, vm: warm.config.name)
+            identities[warm.config.name] = Self.identity(of: warm.config.provisioner)
+        }
+        let scan = WarmRecords.scan(directory: directory)
+        var orphanLocks: [String: WarmVMLock] = [:]
+        for vm in scan.vms.sorted() {
+            let lock = locks[vm] ?? WarmVMLock(directory: directory, vm: vm)
+            let outcome = lock.acquire()
+            guard locks[vm] == nil else {
+                continue
+            }
+            switch outcome {
+            case .acquired:
+                logger.info("settling the warm runner records of VM \(vm), which this config does not keep warm")
+                orphanLocks[vm] = lock
+            case .held(let pid):
+                logger.info("the warm runner records of VM \(vm) belong to another sand process (\(pid.map { "pid \($0)" } ?? "pid unknown")); leaving them and the VM alone")
+            case .failed(let message):
+                logger.error("\(message); leaving the warm runner records of VM \(vm) alone")
+            }
+        }
+        self.locks = locks
+        self.orphanLocks = orphanLocks
+        self.identities = identities
+        owned = scan.found.filter { locks[$0.record.vm]?.isHeld == true || orphanLocks[$0.record.vm] != nil }
+    }
+
+    func lock(_ vm: String) -> WarmVMLock {
+        locks[vm] ?? WarmVMLock(directory: directory, vm: vm)
+    }
+
+    func needsOthers(apps: Set<AppIdentity>) -> Bool {
+        owned.contains { found in
+            let record = found.record
+            guard RecordCleanup.needsRequest(record), apps.contains(RecordCleanup.app(of: record)) else {
+                return false
+            }
+            guard let own = identities[record.vm] else {
+                return true
+            }
+            return !(own.apiURL == record.apiURL && own.app == record.app && own.scope == record.scope)
+        }
+    }
+
+    // A leftover VM that runs, or that sand cannot see, and is not Linux holds a macOS slot before any slot starts:
+    // a slot's in config order, an earlier name's as kept.
+    func adopt(slots: MacOSSlots, listed: [Tart.ListedVM]?) async -> [String: MacOSSlots.Holder] {
+        var adopted: [String: MacOSSlots.Holder] = [:]
+        for vm in warmOrder + orphanLocks.keys.sorted() {
+            guard let newest = owned.filter({ $0.record.vm == vm }).max(by: { $0.record.createdAt < $1.record.createdAt })?.record,
+                  newest.guest != GuestOS.linux.rawValue, RecordCleanup.runs(newest, listed: listed) else {
+                continue
+            }
+            if orphanLocks[vm] != nil {
+                await slots.addKept(vm)
+                adopted[vm] = .kept(vm)
+            } else {
+                adopted[vm] = await slots.adoptLeftover(vm)
+            }
+        }
+        return adopted
+    }
+
+    static func identity(of provisioner: Config.Provisioner) -> WarmRecordRegistrations.Identity? {
+        guard provisioner.type == .github, let github = provisioner.github, let apiURL = try? GitHubHost(serverUrl: github.serverUrl).apiURL else {
+            return nil
+        }
+        let scope: RunnerScope = github.repository.map { .repository("\(github.organization)/\($0)") } ?? .organization(github.organization)
+        return (apiURL, github.app ?? .appId(0), scope)
     }
 }

@@ -89,6 +89,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { tracksClones ? vms[name] == true : vmRunning }
     }
 
+    /// Lists a VM, or changes whether it runs, without a tart call in the log, as one an earlier sand left.
+    func place(_ name: String, running: Bool) {
+        lock.withLock { vms[name] = running }
+    }
+
     func onExec(_ match: String, _ handler: @escaping ExecHandler) {
         lock.withLock { execHandlers.append((match, handler)) }
     }

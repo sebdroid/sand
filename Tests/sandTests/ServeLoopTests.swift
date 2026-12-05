@@ -116,7 +116,7 @@ struct ServeLoopTests {
         try await f.reload()
 
         try await f.waitFor("the second setup") { f.setup(2) != nil }
-        let order = ["make 1", "stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
+        let order = ["make 1", "restart stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
         #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
 
         let call = try #require(f.replacer.all.first)
@@ -253,7 +253,7 @@ struct ServeLoopTests {
         let loop = f.loop(stopHeld: true)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.reload()
-        try await f.waitFor("the restart's stop") { f.log.count("stop 1") == 1 }
+        try await f.waitFor("the restart's stop") { f.log.count("restart stop 1") == 1 }
 
         f.controller.drainToStop()
         f.setup(1)?.stopGate.open()
@@ -505,7 +505,7 @@ struct ServeLoopTests {
         let loop = f.loop(stopHeld: true)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.reload()
-        try await f.waitFor("the restart's stop") { f.log.count("stop 1") == 1 }
+        try await f.waitFor("the restart's stop") { f.log.count("restart stop 1") == 1 }
 
         #expect(loop.interrupt())
         #expect(f.lines.count("drain to stop: started by SIGINT while no runner serves; no runner starts; a second Ctrl-C stops now") == 1)
@@ -547,7 +547,7 @@ struct ServeLoopTests {
         let loop = f.loop(stopHeld: true, exits: false)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.reload()
-        try await f.waitFor("the restart's stop") { f.log.count("stop 1") == 1 }
+        try await f.waitFor("the restart's stop") { f.log.count("restart stop 1") == 1 }
         loop.requestStop()
         f.setup(1)?.stopGate.open()
         try await f.waitFor("the done line") { f.lines.count("drain to stop: done; the VMs are stopped; waiting to be stopped, since a supervisor would start sand again") == 1 }

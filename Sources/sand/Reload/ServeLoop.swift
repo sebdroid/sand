@@ -33,8 +33,16 @@ protocol RunningSetup: Sendable {
     func run() async throws
     // True when the stop cut off a job, or work that may have been one.
     func stop(_ work: Task<Void, Error>) async -> Bool
+    // A restart for a reload. A leftover VM whose job a slot still waits for is left to the new process.
+    func stopForRestart(_ work: Task<Void, Error>) async -> Bool
     func leftBehind() async -> LeftBehind
     func close()
+}
+
+extension RunningSetup {
+    func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
+        await stop(work)
+    }
 }
 
 @available(macOS 15.0, *)
@@ -45,6 +53,10 @@ extension RunSetup: RunningSetup {
 
     func stop(_ work: Task<Void, Error>) async -> Bool {
         await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger)
+    }
+
+    func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger, sparingLeftovers: true)
     }
 
     // After the stop. A warm VM a killed sand left running is not this process's, so only a list finds it.
@@ -203,7 +215,7 @@ struct ServeLoop: Sendable {
                 return
             case .restart(let target):
                 carriedRuns = await setup.reloadDrain.completedRuns()
-                let (stopping, stopped) = await stop(setup, work: work)
+                let (stopping, stopped) = await stop(setup, work: work, forRestart: true)
                 if controller.stopRequested {
                     logger.info("drain to stop: \((controller.stopSignal ?? .sigusr1).rawValue) during the reload's restart; sand stops once its VMs have stopped, without restarting")
                     try await endStopped(setup, stopping: stopping, stopped: stopped, result: nil)
@@ -284,8 +296,8 @@ struct ServeLoop: Sendable {
 
     // False when the runners had not stopped within the limit, as the shutdown watchdog counts it. A signal shutdown
     // during the stop waits for this same stop.
-    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> (stopping: Task<Bool, Never>, stopped: Bool) {
-        let stopping = Task { await setup.stop(work) }
+    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>, forRestart: Bool = false) async -> (stopping: Task<Bool, Never>, stopped: Bool) {
+        let stopping = Task { forRestart ? await setup.stopForRestart(work) : await setup.stop(work) }
         await current.set { await stopping.value }
         let sleep = sleep
         let limit = cleanupLimit

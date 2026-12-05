@@ -458,8 +458,8 @@ private struct BusySlot {
     }
 
     /// With `stopWaitsForDeregistration`, tart stop logs whether the runner was deregistered before it, giving the
-    /// deregistration a few seconds to arrive.
-    init(_ name: String, log: EventLog, lines: LogLines, stopWaitsForDeregistration: Bool = false) throws {
+    /// deregistration a few seconds to arrive. With `records`, the slot keeps its warm records there.
+    init(_ name: String, log: EventLog, lines: LogLines, stopWaitsForDeregistration: Bool = false, records: URL? = nil) throws {
         let directory = TemporaryFolders.path("stop-\(name)")
         let cache = try verifiedRunnerCache(in: directory)
         let session = StaleRunnerList()
@@ -495,9 +495,24 @@ private struct BusySlot {
             stopAfter: nil,
             healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
         )
+        let github = GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil, host: .dotCom)
+        var leftovers: WarmLeftovers?
+        if let records {
+            leftovers = WarmLeftovers(
+                vm: name,
+                lock: WarmVMLock(directory: records, vm: name),
+                directory: records,
+                registrations: WarmRecordRegistrations(own: WarmRegistrations(service: github), others: nil, apps: []),
+                tart: tart,
+                coordinator: coordinator,
+                slots: nil,
+                runningVMs: RunningVMs(),
+                logger: hostLogger
+            )
+        }
         runner = Runner(
             tart: tart,
-            github: GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil, host: .dotCom),
+            github: github,
             provisioner: GitHubProvisioner(),
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
@@ -509,7 +524,8 @@ private struct BusySlot {
             logLevel: .info,
             logSink: lines.sink,
             sshRetryDelays: [0.01],
-            sshWaitInterval: 0.001
+            sshWaitInterval: 0.001,
+            leftovers: leftovers
         )
     }
 
@@ -595,6 +611,31 @@ private final class TellBarrier: Sendable {
         #expect(lines.count("deregistered runner slot-") >= 1)
     }
 
+    // The live deregistration goes through the stop rule: tell, report, then one DELETE, and the record goes with it.
+    @Test func aToldRunnerIsDeletedOnceByTheStopRuleAndItsWarmRecordIsRemoved() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let records = TemporaryFolders.path("stop-records")
+        let busy = try BusySlot("slot", log: log, lines: lines, records: records)
+        busy.reportsWhenTold(log)
+        let work = try await busy.startBusy()
+        let written = WarmRecords.scan(directory: records).found.map(\.record)
+        #expect(written.map(\.runnerId) == [42], "\(written)")
+
+        let cutOff = await Run.stopRunners(work, slots: [busy.slot])
+
+        #expect(cutOff)
+        let tell = try #require(log.first("pkill slot"), "\(log.entries)")
+        let delete = try #require(log.first("DELETE slot"), "\(log.entries)")
+        #expect(tell < delete)
+        #expect(log.count("DELETE slot while the session ran") == 0, "\(log.entries)")
+        #expect(log.count("DELETE slot") == 1, "\(log.entries)")
+        #expect(lines.count("deregistered runner slot-") == 1)
+        #expect(WarmRecords.scan(directory: records).found.isEmpty)
+        #expect(!busy.host.isListed("slot"))
+    }
+
     @Test func anIdleWarmRunnerIsNotToldAndItsSessionIsCut() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
@@ -672,5 +713,163 @@ private final class TellBarrier: Sendable {
 
         #expect(await !Run.stopRunners(work, slots: [idle.slot]))
         #expect(await Run.stopRunners(Task {}, slots: [script]))
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct LeftoverShutdownTests {
+    @Test func aSignalDuringALeftoverWaitDestroysTheVMAndRemovesTheRecordOnceItsRunnerIsDeleted() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)])
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.count("DELETE 42") == 2)
+        #expect(!f.exists(url))
+        #expect(f.count("tart clone") == 0)
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    // sand holds no session to the leftover's guest, so its runner cannot be told; its VM goes first and one DELETE follows.
+    @Test func aStopNowWhileALeftoverIsKeptForItsJobCutsTheJobOffAndDeletesTheRunnerOnceItsVMIsGone() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+        let asked = f.count("DELETE 42")
+
+        let cutOff = await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)])
+
+        #expect(cutOff)
+        #expect(f.count("DELETE 42") == asked + 1)
+        let delete = try f.index("tart delete slot")
+        #expect(f.log.entries.lastIndex(of: "DELETE 42").map { $0 > delete } == true, "\(f.events)")
+        #expect(f.host.callCount(RunnerControl.tellCommand) == 0)
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm) && !f.exists(url))
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    // The slot activates the leftover only after the stop's own cleanup ran, so the last sweep stops it.
+    @Test func aBusyFirstAnswerThatComesAfterTheStopBeganStillStopsTheLeftoverAndCutsTheJobOff() async throws {
+        let f = try WarmLeftoverFixture()
+        let answer = Latch()
+        f.registrations.holdDeletes { await answer.wait() }
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitFor("the first DELETE") { f.count("DELETE 42") == 1 }
+
+        let stopping = Task { await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)]) }
+        try await f.waitFor("the stop to cancel the work") { work.isCancelled }
+        answer.open()
+        let cutOff = await stopping.value
+
+        #expect(cutOff)
+        #expect(f.count("DELETE 42") == 2)
+        let stop = try f.index("tart stop slot")
+        #expect(f.log.entries.lastIndex(of: "DELETE 42").map { $0 > stop } == true, "\(f.events)")
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm) && !f.exists(url))
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aStopNowWhileARunningLeftoverWhoseAppTheConfigNoLongerNamesIsKeptCutsItsJobOffAndSendsNothing() async throws {
+        let f = try WarmLeftoverFixture(apps: [])
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        let cutOff = await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)])
+
+        #expect(cutOff)
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.count("DELETE") == 0)
+        #expect(f.exists(url))
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aQuitNamesALeftoverTheSlotKeepsForItsJobUntilItGoes() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        #expect(f.runningVMs.names == [WarmLeftoverFixture.vm])
+
+        f.sleeps.release()
+        try await f.waitFor("the next clone") { f.count("tart clone") == 1 }
+        #expect(f.runningVMs.names.isEmpty)
+        work.cancel()
+        _ = await work.result
+    }
+
+    @Test(arguments: [true, false])
+    func aStopsEarlyDeregistrationWaitsForTheVMOnlyWhileTheLeftoversRunnerMayHoldAJob(holdsJob: Bool) async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        let deregistered = OnceFlag()
+        await f.coordinator.activateLeftover(name: WarmLeftoverFixture.vm, holdsJob: { holdsJob }) { deregistered.set() }
+
+        await f.coordinator.deregisterEarly()
+        #expect(deregistered.isSet == !holdsJob)
+
+        await f.coordinator.cleanup(reason: "signal shutdown")
+        #expect(deregistered.isSet)
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+    }
+
+    @Test func aLeftoverFoundAfterARestartBeganIsLeftToTheRestartedSand() async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        let called = OnceFlag()
+        await f.coordinator.spareLeftovers()
+
+        await f.coordinator.activateLeftover(name: WarmLeftoverFixture.vm) { called.set() }
+        await f.coordinator.cleanup(reason: "signal shutdown")
+        await f.coordinator.deregister()
+
+        #expect(f.host.isRunning(WarmLeftoverFixture.vm))
+        #expect(f.count("tart stop") == 0 && f.count("tart delete") == 0)
+        #expect(!called.isSet)
+    }
+
+    // The leftover's SSH folder went with the process that started it, and its destroy does not need it.
+    @Test func aSignalDestroysALeftoverWhoseSSHFolderIsMissing() async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        let store = SSHFileStore(root: try TemporaryFolders.make("state").appendingPathComponent("ssh"), owner: getpid())
+        let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: f.tart, logger: quietLogger, sshFiles: store), logger: quietLogger)
+        let deregistered = OnceFlag()
+        #expect(!FileManager.default.fileExists(atPath: store.directory(vm: WarmLeftoverFixture.vm).path))
+
+        await coordinator.activateLeftover(name: WarmLeftoverFixture.vm) { deregistered.set() }
+        await coordinator.cleanup(reason: "signal shutdown")
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(deregistered.isSet)
+    }
+
+    @Test func aSignalWhileGitHubStillCallsTheRunnerBusyKeepsTheRecordForTheNextStart() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"))
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        await Run.stopRunners(work, slots: [WarmSlot(control: f.control, coordinator: f.coordinator)])
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.exists(url))
+        await #expect(throws: CancellationError.self) { try await work.value }
     }
 }

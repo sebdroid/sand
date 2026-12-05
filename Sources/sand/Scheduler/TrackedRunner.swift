@@ -42,7 +42,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var recordWritten: Bool
     private var slot: MacOSSlots.Holder?
     private let slots: MacOSSlots?
-    private let records: OnDemandRecords
+    private let records: any RunnerRecordStore
     private let registrations: RunnerRegistrations
     private let teardown: VMTeardown
     private let control: RunnerControl
@@ -63,6 +63,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var vetoUntil: ContinuousClock.Instant?
     private var nextRetry: ContinuousClock.Instant?
     private var lastAnswer = "no answer yet"
+    private var answered = false
     private var namesTaken = 0
     private var shuttingDown = false
     private var tellDeadline: ContinuousClock.Instant?
@@ -78,7 +79,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         recordWritten: Bool,
         slot: MacOSSlots.Holder?,
         slots: MacOSSlots?,
-        records: OnDemandRecords,
+        records: any RunnerRecordStore,
         registrations: RunnerRegistrations,
         teardown: VMTeardown,
         control: RunnerControl,
@@ -374,7 +375,9 @@ actor TrackedRunner: OnDemandRunnerEvents {
                 await remove()
             }
         case .vmGone:
-            if clock.date().timeIntervalSince(record.phaseSince) >= Self.vmGoneLimit {
+            // GitHub is asked at least once by this process, so a host that was off for a day gives up nothing
+            // GitHub would have agreed to delete.
+            if answered, clock.date().timeIntervalSince(record.phaseSince) >= Self.vmGoneLimit {
                 let id = record.runnerId.map { "\($0) " } ?? ""
                 logger.error("gave up deleting runner \(id)(\(record.runnerName ?? "")) at \(DoctorJobs.describe(record.scope)): \(lastAnswer); delete it in GitHub's runner settings")
                 await records.remove(vm: vm)
@@ -463,6 +466,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         let endedBeforeDelete = sessionEnded && !retriedSoonAfterEnd
         let outcome = await StopRule.apply(registration, registrations: registrations)
         operating = false
+        answered = true
         if shuttingDown {
             await recordDuringShutdown(outcome, of: registration)
             return
