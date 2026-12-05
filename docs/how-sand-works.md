@@ -127,9 +127,17 @@ The README's [On-demand runners](../README.md#on-demand-runners) section gives t
 
 ### Which job gets a VM
 
-sand reads each server's queue at most every `pollInterval`, and gives each queued job to the one route whose labels include all of the job's labels. The idle or booting sand runners of that route take the oldest jobs first. A job that is left over gets a VM if its route has room under every cap that applies and a macOS slot is free when it needs one. When several routes wait for one slot, the route whose oldest job has waited longest gets it. Just before it boots a VM, sand reads the job again and boots only if the job is still queued. sand logs every boot, stop and waiting job with its reason.
+sand reads each server's queue at most every `pollInterval`, and gives each queued job to the one route whose labels include all of the job's labels. The idle or booting sand runners of that route take the oldest jobs first. A job that is left over gets a VM if its route has room under every cap that applies, a macOS slot is free when it needs one, and its VM's memory fits beside the VMs already running. Memory goes to the oldest waiting job first. When several routes wait for one slot, the route whose oldest job has waited longest gets it. Just before it boots a VM, sand reads the job again and boots only if the job is still queued. sand logs every boot, stop and waiting job with its reason.
 
 An on-demand VM boots only once its image is on the Mac, and an image that is already there can be used as soon as sand starts. sand pulls missing images one at a time, starting with the one a waiting job needs, so that job does not wait for images that no job has asked for yet.
+
+### Memory
+
+sand adds up the memory given to every VM it runs and keeps the sum within the Mac's memory less `hostMemoryReserveGb`. A VM's size is `vm.hardware.ramGb` when it is set, and otherwise the `memorySize` in the `config.json` that Tart keeps beside the pulled image, read again after every pull. Free memory as macOS measures it plays no part, because a guest touches its memory only after the boot decision.
+
+An on-demand VM counts from the moment sand chooses it until Tart no longer lists it, at the size its route had then. A warm VM counts from the start, in config order, and keeps its memory between VMs. A warm macOS VM past the two macOS slots counts only once it has a slot. A warm VM that does not fit waits for the ones before it, logs `waiting for memory`, and boots once they end; one that needs more than the whole budget boots nothing until a reload. A VM kept from before a restart counts at the size in its own `config.json`, so a reload never stops a running VM for memory. A running Tart VM that sand did not start counts against on-demand VMs only.
+
+The oldest job that waits only for memory, and would fit once the on-demand VMs end, keeps every younger job from booting. Idle on-demand runners of other routes are stopped for it after one minute, one per pass, when together they free enough. Until a warm VM's size is known, which without `ramGb` is once its image is pulled, on-demand VMs wait, unless the pull fails. An image that has left Tart's cache is pulled again, and one whose `config.json` gives no size boots nothing, with a reason that names the file. `sand validate` and `sand doctor` only warn about memory, and a reload or `sand run` is never refused over it.
 
 ### Removing runners
 

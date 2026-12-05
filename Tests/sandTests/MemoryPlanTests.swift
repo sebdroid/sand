@@ -173,4 +173,17 @@ struct MemoryPlanTests {
         #expect(lines.contains { $0.hasSuffix("memory 4 GB") })
         #expect(RouteTable.memory(try pool(top: "memoryCheck: false"), detector: detector) == nil)
     }
+
+    @Test func theDocsGiveTheDefaultsAndTheHeadroomTheCodeUses() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
+        let sizing = try String(contentsOf: root.appendingPathComponent("docs/sizing.md"), encoding: .utf8)
+        let headroom = HostMemory.recommendedHeadroomMb / 1024
+
+        #expect(readme.contains("together are given at most the Mac's memory less this. | `\(HostMemory.defaultReserveGb)` |"))
+        #expect(readme.contains("| `memoryCheck` | Whether sand limits the memory its VMs are given together. | `\(Config(runners: []).resolvedMemoryCheck)` |"))
+        #expect(readme.contains("leaves macOS less than \(headroom) GB."))
+        #expect(sizing.contains("Leave about \(headroom) GB for macOS itself with `hostMemoryReserveGb: \(headroom)`; `sand validate` warns when the most your config can run at once leaves less."))
+        #expect(sizing.contains("defaults to \(HostMemory.defaultReserveGb), so guests may be given all of the Mac's memory"))
+    }
 }

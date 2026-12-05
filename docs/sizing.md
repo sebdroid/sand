@@ -5,18 +5,26 @@ Use this page to choose `hardware`, `diskSizeGb` and `maxRunners` for each runne
 ## Rules
 
 1. **At most two macOS VMs run on a Mac at once,** because Apple's licence for macOS allows two. Warm and on-demand macOS VMs share the two slots, and a guest whose operating system sand cannot tell counts as macOS, as the README's [VM source](../README.md#vm-source) section describes. A job that finds both slots taken waits, and sand logs `no free macOS slot (held by ...)` until one of the two VMs stops.
-2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand does not add up the memory of the VMs it may run or compare it with the host's memory, so you have to.
+2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand adds up the memory each of its VMs is given and boots a VM only when the sum stays within the Mac's memory less `hostMemoryReserveGb`; a job whose VM does not fit waits in GitHub's queue.
 3. **Disk is the cached images plus the full disk of every guest that can run at once.** A new clone costs the host about 1 GB, but a guest can fill its whole disk.
 4. **Set `maxRunners` on every Linux runner type.** Without a cap, a burst of jobs would boot one VM for each job, so `sand validate` refuses an on-demand Linux route that has no cap anywhere. A macOS route needs no cap of its own, because the two slots already bound it.
 5. **Cores can add up to more than the host has, but busy guests then slow each other down.** Two busy macOS guests that shared all of the host's cores each took about twice as long to write a file as one guest alone.
 
-sand has no limit on the total number of VMs, the memory or the cores on a host. You set the caps with `maxRunners`:
+sand limits the memory given to all of its VMs together, as the [Memory](#memory) section describes, but not their number or their cores. You set the other caps with `maxRunners`:
 
 - On a runner type, it caps that type's VMs on this Mac, across every server.
 - On a `github` entry, it caps the VMs for that server's jobs, across types.
 - On an `overrides` line, it caps that one route, warm VMs included.
 
 A route boots only when every cap that applies to it has room.
+
+## Memory
+
+sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest. Warm VMs count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 8 GB for macos-26 on work, but 4 GB of the 24 GB for guests is free`. The oldest job that waits only for memory goes first, so younger jobs wait behind it.
+
+Two top-level keys set the limit. `hostMemoryReserveGb` keeps memory back for macOS itself and for VMs sand cannot see, such as another user's, and defaults to 0, so guests may be given all of the Mac's memory. `memoryCheck: false` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
+
+Leave about 4 GB for macOS itself with `hostMemoryReserveGb: 4`; `sand validate` warns when the most your config can run at once leaves less. Set `ramGb` on warm VMs too, since on-demand VMs wait until sand knows a warm VM's size, which without `ramGb` is only once its image is pulled. [How sand works](how-sand-works.md#memory) says what counts and when.
 
 ## What a guest takes
 
@@ -61,7 +69,7 @@ sand logs such a refusal once as an error that names the key to change, such as 
 
 ## Working out a config for a host
 
-For the most runners of each type that can run at once, add up the memory and the cores that each guest is given, and the full disk of each guest. The most VMs of a type that can run at once is its `maxRunners`, or fewer when the caps of the servers that offer it are lower, and macOS VMs of every type together never number more than two.
+For the most runners of each type that can run at once, add up the memory and the cores that each guest is given, and the full disk of each guest. `sand validate` and `sand doctor` show these sums for the Mac they run on. The most VMs of a type that can run at once is its `maxRunners`, or fewer when the caps of the servers that offer it are lower, and macOS VMs of every type together never number more than two.
 
 Here is a made-up config for a Mac with 8 cores and 24 GB of memory, with macOS runners at 6 GB and smaller Linux runners. It leaves out network settings. On an EC2 Mac, add the `run` line from the [example in ec2-mac.md](ec2-mac.md#an-example-config) to both types.
 

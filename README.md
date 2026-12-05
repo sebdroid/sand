@@ -311,7 +311,7 @@ Each type takes what it leaves out from `defaults`. A server offers every type u
 
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
-`sand validate` prints every route with its targets, labels, warm VMs and caps. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+`sand validate` prints every route with its targets, labels, warm VMs, caps and memory. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
 
 ### Health check
 
@@ -365,6 +365,21 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. It records its warm runners in `~/.local/state/sand/warm/`. After a kill or a crash, the next start waits for the job of a recorded runner that is still busy before it removes that VM, and logs which runner it waits for. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
 
 While sand keeps a VM, warm or on demand, because GitHub calls its runner busy or cannot be reached, it logs how long it has waited every 10 minutes, and from 6 hours on, GitHub's default job timeout, it also warns once an hour and names `tart delete <vm>`.
+
+### Memory
+
+sand adds up the memory each of its VMs is given, from `vm.hardware.ramGb` or the image's own size, and boots a VM only while the sum stays within the Mac's memory less a reserve. A job whose VM does not fit waits in GitHub's queue, and a warm VM that does not fit waits for the ones before it.
+
+```yaml
+hostMemoryReserveGb: 4
+```
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `hostMemoryReserveGb` | Memory in GB kept back for macOS itself; sand's VMs together are given at most the Mac's memory less this. | `0` |
+| `memoryCheck` | Whether sand limits the memory its VMs are given together. | `true` |
+
+`sand validate` and `sand doctor` warn when the most your config can run at once leaves macOS less than 4 GB. [Sizing runners and hosts](docs/sizing.md#memory) helps you choose the reserve.
 
 ### Checking the job queue
 
