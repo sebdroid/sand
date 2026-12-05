@@ -130,4 +130,27 @@ struct HostSetupFilesTests {
         ]))
         #expect(installs.count == 1 && installs.allSatisfy(guarded.contains), "\(installs)")
     }
+
+    @Test func theBootstrapSetsUmask022BeforeAnyFolderSoAFirstBootUnder077LeavesLibexecUsable() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let umask = try #require(bootstrap.index(of: "umask 022"))
+        let firstFolder = try #require(bootstrap.firstCodeIndex(containing: "install -d"))
+        let trap = try #require(bootstrap.index(of: "trap 'finish $?' EXIT"))
+
+        #expect(bootstrap.code.filter { $0.hasPrefix("umask") } == ["umask 022"])
+        #expect(umask < firstFolder && umask < trap)
+        #expect(Self.inOrder(bootstrap.body(of: "install_sand"), ["as_user \"$dir/sand\" --help", "|| die"]))
+    }
+
+    @Test func theBootstrapRunsFromTheRootFolderSoTheRunUserNeverInheritsARootOnlyOne() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let option = try #require(bootstrap.firstCodeIndex(containing: "--files-dir) files_dir=$2"))
+        let absolute = try #require(bootstrap.index(of: "files_dir=${files_dir:A}"))
+        let prepare = try #require(bootstrap.index(of: "prepare"))
+
+        #expect(option < absolute)
+        #expect(bootstrap.lines[absolute + 1] == "cd /")
+        #expect(bootstrap.code.filter { $0.range(of: #"(^|[;&|(])\s*cd "#, options: .regularExpression) != nil } == ["cd /"])
+        #expect(absolute + 1 < prepare)
+    }
 }
