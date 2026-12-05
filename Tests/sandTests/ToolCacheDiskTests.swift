@@ -59,6 +59,18 @@ private func coordinator(_ host: FakeVMHost) -> VMShutdownCoordinator {
 
 private let refusal = "Error: The operation couldn't be completed. Operation not supported"
 
+private final class Now: Sendable {
+    private let instant = Mutex(ContinuousClock.now)
+
+    var value: ContinuousClock.Instant {
+        instant.withLock { $0 }
+    }
+
+    func advance(_ duration: Duration) {
+        instant.withLock { $0 += duration }
+    }
+}
+
 private final class Calls: Sendable {
     private let count = Mutex(0)
 
@@ -311,7 +323,7 @@ struct ToolCacheDiskTests {
         #expect(cloned.withLock { $0 } == false)
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
         #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache: tart run ended before the VM had an address with \(h.clone("slot")) attached (tart exited with code 1: \(refusal)); starting slot again without it") == 1)
-        #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again") == 1)
+        #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again") == 1)
         #expect(h.lines.count(refusal) == 1)
     }
 
@@ -327,6 +339,61 @@ struct ToolCacheDiskTests {
         #expect(!refusals.contains(first.image, stamp: rebuilt.stamp))
         #expect(refusals.record(rebuilt))
         #expect(!refusals.contains(first.image, stamp: first.stamp))
+    }
+
+    @Test func aRefusalLastsAnHourAndOneAfterThatIsRecordedAgain() {
+        let now = Now()
+        let refusals = ToolCacheRefusals(now: { now.value })
+        let disk = ToolCacheDisk.Attached(path: "/t/vms/a/sand-tool-cache.img", image: "/i/tools.img", stamp: .init(size: 1, modifiedSeconds: 1, modifiedNanoseconds: 0))
+
+        #expect(ToolCacheRefusals.lifetime == .seconds(3_600))
+        #expect(refusals.record(disk))
+        now.advance(.seconds(3_599))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+        #expect(!refusals.record(disk))
+        now.advance(.seconds(3_599))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+        now.advance(.seconds(1))
+        #expect(!refusals.contains(disk.image, stamp: disk.stamp))
+        #expect(refusals.record(disk))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+    }
+
+    @Test func aRefusedImageIsClonedAgainAnHourLater() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let now = Now()
+        let refusals = ToolCacheRefusals(now: { now.value })
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), refusals: refusals)
+        let first = try #require(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger))
+        try FileManager.default.removeItem(atPath: first.path)
+        #expect(refusals.record(first))
+
+        #expect(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger) == nil)
+        #expect(h.lines.count("[debug] host.slot VM slot boots without the tool cache: Tart refused \(h.image) as a disk, and the file has not changed since; sand tries it again an hour after the refusal") == 1)
+        now.advance(.seconds(3_600))
+
+        #expect(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger)?.path == h.clone("slot"))
+        #expect(h.lines.count("cloned from \(h.image)") == 2)
+    }
+
+    @Test func anImageReplacedByAnotherFileWithTheSameSizeAndTimeIsNotTheOneLeftOff() throws {
+        let h = try ToolCacheHost()
+        let refusals = ToolCacheRefusals()
+        let before = try #require(ToolCacheDisk.stamp(of: h.image))
+        _ = refusals.record(.init(path: "/t/vms/a/sand-tool-cache.img", image: h.image, stamp: before))
+        let replacement = h.image + ".new"
+        try Data("tool cache image".utf8).write(to: URL(fileURLWithPath: replacement))
+        var times = [
+            timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
+            timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
+        ]
+        #expect(utimensat(AT_FDCWD, replacement, &times, 0) == 0)
+        #expect(rename(replacement, h.image) == 0)
+
+        let after = try #require(ToolCacheDisk.stamp(of: h.image))
+        #expect(after.size == before.size && after.modifiedSeconds == before.modifiedSeconds && after.modifiedNanoseconds == before.modifiedNanoseconds)
+        #expect(!refusals.contains(h.image, stamp: after))
     }
 
     @Test func anImageReplacedWhileItsCloneIsMadeIsNotTheOneLeftOff() throws {
