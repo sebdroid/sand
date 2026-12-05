@@ -281,7 +281,7 @@ Common pitfalls:
 
 When one Mac serves several images for more than one GitHub server, a `runners` entry for every pair repeats the same image and App settings again and again. You can instead define each kind of VM once under `runnerTypes` and each server once under `github`, and sand works out the runners from there:
 
-```
+```yaml
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
@@ -301,15 +301,15 @@ runnerTypes:
     maxRunners: 4
 
 github:
-  - appId: 111111
-    privateKeyPath: ~/.config/sand/dotcom.pem
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     repositories: [someone/tool]
     offers: [macos-27, macos-26, ubuntu]
   - name: work
     serverUrl: https://example.ghe.com
-    appId: 42
-    privateKeyPath: ~/.config/sand/work.pem
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
     organizations: [ios, platform]
     runnerGroup: macos
     pollInterval: 15s
