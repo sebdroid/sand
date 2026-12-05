@@ -13,7 +13,8 @@ When sand finds the file this way, `run` and `destroy` log its full path, `valid
 The README's exit code table gives the meaning of each code. These cases need a little more detail:
 
 - `destroy` exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file.
-- A `run` whose routes all keep their VMs warm only logs a state file that another `sand run` holds or that cannot be read, and carries on. It also only logs the key of an App that none of its routes use, which it loads to remove runners an earlier run recorded, and `destroy` does the same.
+- A `run` whose routes all keep their VMs warm only logs a state file that another `sand run` holds or that cannot be read, and carries on.
+- A key that sand loads only to remove recorded runners is logged when it cannot be loaded, and never stops `run` or `destroy`, as [The state file](#the-state-file) explains.
 - `run` exits 64 when an `--only` name is not in the config. `validate` reports the same name as an error and exits 1.
 - Without `--config`, the config counts as missing when neither default file exists, so `run` and `destroy` exit 78.
 - SIGHUP never changes the exit code, because it starts a reload instead of stopping sand.
@@ -68,6 +69,18 @@ Runners that share an image share one pull schedule, and the most frequent `refr
 
 If more than two warm VMs boot macOS guests, `sand run` starts two of them, and the others wait for a free slot instead of failing to boot. Warm `runners` entries come first in config order, then the warm VMs of runner types. A VM whose image still has to be pulled joins that line only once the pull is done, because only then can sand tell which guest it boots, and a VM whose guest sand still cannot tell after the pull counts as macOS. Each VM keeps its slot until it stops, so a waiting VM starts only after one of the first ones ends, for example after its `stopAfter` runs. On-demand VMs share whatever slots the warm ones leave free.
 
+## Runner registration
+
+By default, each VM registers a single-use just-in-time runner, so the VM never gets a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>` and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`. A runner of a `runners` entry is named `<runnerName>-<5 hex characters>` and carries the same labels without a type name.
+
+A `github` entry whose routes all keep their VMs warm, or a `runners` entry that boots nothing on demand, can set `registration: token` instead. Its VMs then register with `config.sh` and a reusable registration token, and `sand validate` warns about it. A route that boots VMs on demand needs the default, `jit`.
+
+`runnerGroup` applies only to runners that register in an organization. `sand validate` refuses it on a `github` entry or `overrides` line that covers only repositories, and on a `runners` entry that names a `repository`. In an entry or line that covers both, the repository runners join each repository's default group. An organization's default group is open to every private repository in the organization unless an owner restricts it, and public repositories are left out by default.
+
+## GitHub Enterprise
+
+`serverUrl` is the instance's web URL without a path, such as `https://github.example.com` or `https://example.ghe.com`, and sand works out the API address from it. A `runners` entry takes `serverUrl` under `provisioner.config` in the same way. Whatever server a route serves, sand looks up the newest Actions runner on api.github.com and downloads it from github.com, so the Mac needs to reach both. If the instance uses a private CA, both the Mac's System keychain and the VM image need to trust it.
+
 ## VM names
 
 A warm VM of a runner type runs the same loop as a warm `runners` entry. It is named `<type>-warm<n>`, numbered from 1 for each type across the whole file, so `--only` never renumbers it. An on-demand VM is named `<type>-od<n>`, or `<name>-od<n>` for a `runners` entry. `sand destroy` removes these VMs along with those of the `runners` entries, and `sand validate` refuses another name that could clash with them, such as a `runners` entry or a local source VM called `macos-26-od1`.
@@ -96,6 +109,8 @@ sand records every on-demand VM in `~/.local/state/sand/on-demand.json` before i
 
 At start, sand removes the registration and then the VM of every recorded runner, while the warm runners start at once. A recorded VM whose runner may still be running a job is kept, and it holds its slot until GitHub lets sand delete the registration. `sand destroy` does the same for every record, and exits 1 if a record stays or another `sand run` holds the file. If the file cannot be read, a `sand run` with on-demand routes refuses to start, says how to recover, and exits 78.
 
+A recorded runner may belong to an App that none of the served routes use, for example after `--only` or a change to the config. So when sand serves on-demand routes or finds runners that an earlier run recorded, it also loads the keys of the config's other Apps, and `sand destroy` does the same. A key that cannot be loaded this way is only logged, and sand keeps the records of that App's runners until it can load the key.
+
 ### Shutdown
 
 On shutdown, sand deletes the registration of every idle on-demand runner first and then stops every VM. A job that is still running is lost. GitHub refuses to delete a runner while it believes the runner has a job, so that runner stays listed as offline and busy until GitHub fails the job. sand keeps the runner in its record, asks again after its next start until GitHub agrees, and logs `deleted runner` when it has. `sand destroy` removes such a runner the same way.
@@ -113,3 +128,10 @@ When a `sand run` has left a state file on this Mac, the check also prints its r
 ## Softnet rules
 
 When `softnetBlockHost` is on, sand puts its built-in rules in front of your `softnetAllow` and `softnetBlock` entries, and passes an entry that matches a built-in one only once. When none of your entries has a direction, sand puts `out` in front of each, so that they keep the meaning they had before the built-in rules switched Softnet to its stateful mode. sand logs the lists it passes for each Softnet VM. [Keeping jobs away from the Mac](guest-host-isolation.md) lists the built-in rules and explains how Softnet ranks them.
+
+## References
+
+| What it shows | Source |
+| --- | --- |
+| A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
+| By default, only private repositories can use the runners in a runner group | [Managing access to self-hosted runners using groups](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) |
