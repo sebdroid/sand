@@ -1052,6 +1052,7 @@ refuse_unasked_restart() {
   local was changes blocked state
   if state=$(runner_drain_state); then
     [[ $state != draining ]] || die "$(draining_refusal)"
+    [[ $state != incomplete ]] || refuse_vms_after_drain "$runner_label gave up on its runners during a drain"
     return 0
   fi
   # start loads such a job again, which applies every change.
@@ -1102,6 +1103,7 @@ phase_start() {
   local runner_changes= pf_changes= was blocked config_changed= state
   if job_loaded "$runner_label" && state=$(runner_drain_state); then
     if [[ $state != draining ]]; then
+      [[ $state != incomplete ]] || refuse_vms_after_drain "$runner_label gave up on its runners during a drain"
       note "$runner_label stopped after a drain; starting it again"
       unload_job "$runner_label"
     elif (( restart )); then

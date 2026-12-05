@@ -1062,6 +1062,45 @@ struct HostSetupFilesTests {
         #expect(bootstrap.body(of: "phase_stop").contains { $0.contains("so do not reboot before their jobs have ended. Then run --phase start --restart to serve again, which cleans them up\"") })
     }
 
+    static func startStubs(drain: String, vms: String, request: URL) -> String {
+        """
+        restart=0
+        run_home=\(request.deletingLastPathComponent().path)
+        runner_plist=\(request.path)
+        pf_plist=/nonexistent
+        note() { print -r -- "note: $*"; }
+        die() { print -r -- "die: $*"; exit 1; }
+        as_user() { "$@"; }
+        stop_request() { print -r -- "\(request.path)"; }
+        imds_block_required() { return 1; }
+        job_loaded() { return 0; }
+        require_runner_files() { :; }
+        runner_drain_state() { print -r -- \(drain); }
+        running_vms() { print -r -- '\(vms)'; }
+        unload_job() { print -r -- "unload_job $1"; exit 0; }
+        """
+    }
+
+    // A sand that gave up on its runners during a drain to a stop may have left VMs whose jobs still run, and the sand
+    // that start brings up would stop them, so start and phase all refuse then as after any other drain.
+    @Test(arguments: ["phase_start", "refuse_unasked_restart"])
+    func startAfterADrainThatGaveUpRefusesWhileVMsRun(phase: String) throws {
+        let folder = try TemporaryFolders.make("start-home")
+        let request = folder.appendingPathComponent("sand.yml")
+        try Data().write(to: request)
+        let functions = [phase, "refuse_vms_after_drain"]
+        let refusal = "die: dev.sand.runner gave up on its runners during a drain, and these VMs still run: macos-od1; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\n"
+
+        let busy = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "macos-od1", request: request), call: phase)
+        #expect(busy.status == 1 && busy.output == refusal, "\(busy.output)")
+
+        let idle = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "", request: request), call: phase)
+        #expect(idle.status == 0 && !idle.output.contains("die:"), "\(idle.output)")
+
+        let stopped = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "stopped", vms: "macos-od1", request: request), call: phase)
+        #expect(stopped.status == 0 && !stopped.output.contains("die:"), "\(stopped.output)")
+    }
+
     @Test func usageAndOptionsNameTheStopPhaseAndItsTimeout() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let all = try #require(bootstrap.index(of: "  all)"))
