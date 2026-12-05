@@ -875,6 +875,33 @@ struct OnDemandSchedulerTests {
         #expect(await f.scheduler.bootDelays.isEmpty)
     }
 
+    // The real host warned of a lost session right after sand itself stopped and deleted an idle VM.
+    @Test func anIdleStopEndsTheSessionWithoutAWarningWhileASessionThatDropsByItselfWarns() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.demand.setJobs([])
+        try await f.advance(.seconds(300))
+        try await f.waitFor("the idle stop") { f.log.count("DELETE 42") == 1 }
+        // The veto window starts from the clock when the delete's answer is handled, so it must not be advanced sooner.
+        try await f.waitFor("the delete's answer") { f.lines.count("deleted runner") == 1 }
+        try await f.advance(.seconds(10))
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.sessions.session(1).terminated)
+        #expect(f.lines.count("lost; runner state unknown") == 0)
+        #expect(f.lines.count("github runner exited") == 0)
+
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(60))
+        try await f.listen(session: 2, vm: Self.od1)
+        f.sessions.session(2).end(exitCode: 255)
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.lines.count("[warning] host.\(Self.od1) session to \(Self.od1) lost; runner state unknown") == 1)
+    }
+
     @Test func typeFailuresBackOffTenSecondsDoublingToFiveMinutes() async throws {
         let f = try await SchedulerFixture()
         f.host.failTart("clone", times: 7)

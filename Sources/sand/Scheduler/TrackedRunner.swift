@@ -290,7 +290,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
             return
         }
         let code = exitCode.map(String.init) ?? "unknown"
-        if exitCode == 255 {
+        // A teardown by sand ends the session too, which is no loss.
+        if exitCode == 255, phase != .destroying, phase != .vmGone, phase != .gone {
             logger.warning("session to \(vm) lost; runner state unknown")
         }
         switch phase {
