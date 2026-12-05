@@ -25,7 +25,7 @@ final class ConfigValidator {
     }
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
-        var issues = config.keyIssues
+        var issues = config.keyIssues + Self.memoryKeyIssues(config)
         if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
@@ -39,6 +39,19 @@ final class ConfigValidator {
         issues.append(contentsOf: validateAppNames(config))
         issues.append(contentsOf: missingToolCacheImages(runners: config.runners, types: types))
         return issues
+    }
+
+    static func memoryKeyIssues(_ config: Config) -> [ConfigValidationIssue] {
+        guard let reserve = config.hostMemoryReserveGb else {
+            return []
+        }
+        if reserve < 0 {
+            return [.init(severity: .error, message: "hostMemoryReserveGb must be 0 or more.")]
+        }
+        if !config.resolvedMemoryCheck {
+            return [.init(severity: .warning, message: "hostMemoryReserveGb has no effect while memoryCheck is false.")]
+        }
+        return []
     }
 
     // GitHub does not document the format of a client ID, so it is only checked for being text without spaces.

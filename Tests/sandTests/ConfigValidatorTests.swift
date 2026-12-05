@@ -339,4 +339,23 @@ struct ConfigValidatorTests {
         #expect(withKey.runners.allSatisfy { $0.vm.cache?.shareLayout == nil })
         #expect(ConfigValidator().validate(withKey).map(\.message) == ConfigValidator().validate(try Config.load(path: without.path)).map(\.message))
     }
+
+    @Test func aNegativeReserveIsAnErrorAndAReserveWithTheCheckOffHasNoEffect() throws {
+        let runner = """
+        runners:
+          - name: slot
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+
+        """
+        func messages(_ extra: String) throws -> [ConfigValidationIssue] {
+            ConfigValidator().validate(try Config.load(path: writeTempFile(contents: runner + extra).path))
+        }
+
+        #expect(try messages("hostMemoryReserveGb: -1\n") == [.init(severity: .error, message: "hostMemoryReserveGb must be 0 or more.")])
+        #expect(try messages("hostMemoryReserveGb: 4\nmemoryCheck: false\n") == [.init(severity: .warning, message: "hostMemoryReserveGb has no effect while memoryCheck is false.")])
+        #expect(try messages("hostMemoryReserveGb: 4\n").isEmpty)
+        #expect(try messages("memoryCheck: false\n").isEmpty)
+        #expect(try messages("hostMemoryReserveGb: 0\n").isEmpty)
+    }
 }

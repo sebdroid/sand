@@ -624,6 +624,8 @@ struct Config: Decodable, Sendable {
     let github: [GitHubServer]
     let script: [ScriptEntry]
     let pollInterval: String?
+    let hostMemoryReserveGb: Int?
+    let memoryCheck: Bool?
     // The keys sand does not know, from ConfigKeys.
     let keyIssues: [ConfigValidationIssue]
 
@@ -634,6 +636,8 @@ struct Config: Decodable, Sendable {
         github: [GitHubServer] = [],
         script: [ScriptEntry] = [],
         pollInterval: String? = nil,
+        hostMemoryReserveGb: Int? = nil,
+        memoryCheck: Bool? = nil,
         keyIssues: [ConfigValidationIssue] = []
     ) {
         self.runners = runners
@@ -642,7 +646,17 @@ struct Config: Decodable, Sendable {
         self.github = github
         self.script = script
         self.pollInterval = pollInterval
+        self.hostMemoryReserveGb = hostMemoryReserveGb
+        self.memoryCheck = memoryCheck
         self.keyIssues = keyIssues
+    }
+
+    var resolvedMemoryCheck: Bool {
+        memoryCheck ?? true
+    }
+
+    var resolvedHostMemoryReserveGb: Int {
+        hostMemoryReserveGb ?? HostMemory.defaultReserveGb
     }
 
     init(from decoder: Decoder) throws {
@@ -653,7 +667,9 @@ struct Config: Decodable, Sendable {
             runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
             github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
             script: try container.decodeIfPresent([ScriptEntry].self, forKey: .script) ?? [],
-            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval)
+            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval),
+            hostMemoryReserveGb: try container.decodeIfPresent(Int.self, forKey: .hostMemoryReserveGb),
+            memoryCheck: try container.decodeIfPresent(Bool.self, forKey: .memoryCheck)
         )
     }
 
@@ -664,6 +680,8 @@ struct Config: Decodable, Sendable {
         case github
         case script
         case pollInterval
+        case hostMemoryReserveGb
+        case memoryCheck
     }
 
     static func load(path: String) throws -> Config {
@@ -737,6 +755,8 @@ struct Config: Decodable, Sendable {
             github: expandedGitHub,
             script: script.map { $0.expanded() },
             pollInterval: pollInterval,
+            hostMemoryReserveGb: hostMemoryReserveGb,
+            memoryCheck: memoryCheck,
             keyIssues: keyIssues
         )
     }

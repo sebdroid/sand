@@ -3,6 +3,12 @@
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
 
+# Memory in GB kept back for macOS itself (default 0). sand's VMs together are given at most the Mac's memory less this.
+hostMemoryReserveGb: 4
+
+# Whether sand adds up the memory its VMs are given and holds back a VM that does not fit (default true).
+memoryCheck: true
+
 # Type keys set once for every runner type. A type's own value replaces each of these, and each
 # vm key is replaced as a whole. extraLabels are added to the type's own instead.
 defaults:

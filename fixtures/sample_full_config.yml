@@ -88,3 +88,5 @@ runners:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30
       delay: 60
+hostMemoryReserveGb: 0
+memoryCheck: true

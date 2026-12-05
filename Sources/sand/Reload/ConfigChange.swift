@@ -37,10 +37,11 @@ struct ConfigChange: Equatable, Sendable {
     var servers = Group()
     var script = Group()
     var pollInterval = false
+    var memoryKeys: [String] = []
     var unreadable = false
 
     var isEmpty: Bool {
-        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && !pollInterval && !unreadable
+        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && !pollInterval && memoryKeys.isEmpty && !unreadable
     }
 
     var summary: String {
@@ -52,7 +53,8 @@ struct ConfigChange: Equatable, Sendable {
             runners.describe("runners entries"),
             servers.describe("servers"),
             script.describe("script entries"),
-            pollInterval ? "pollInterval changed" : nil
+            pollInterval ? "pollInterval changed" : nil,
+            memoryKeys.isEmpty ? nil : "\(memoryKeys.joined(separator: " and ")) changed"
         ].compactMap { $0 }
         guard !parts.isEmpty else {
             return "no change to what sand serves"
@@ -81,6 +83,10 @@ struct ConfigChange: Equatable, Sendable {
             entry.name.isEmpty ? "script[\(index)]" : entry.name
         }
         change.pollInterval = old.pollInterval != new.pollInterval
+        change.memoryKeys = [
+            old.hostMemoryReserveGb != new.hostMemoryReserveGb ? "hostMemoryReserveGb" : nil,
+            old.memoryCheck != new.memoryCheck ? "memoryCheck" : nil,
+        ].compactMap { $0 }
         return change
     }
 
