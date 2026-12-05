@@ -236,18 +236,30 @@ final class KeyCommandGroups: @unchecked Sendable {
 
     private let lock = NSLock()
     private let guardsSignals: Bool
+    private let beforeSignalExit: (@Sendable (KeyCommandGroups) -> Void)?
     private var running: [ObjectIdentifier: (flag: CancelFlag, pid: pid_t)] = [:]
     private var closed = false
+    private var exiting = false
+    private var held = 0
     private var guards: [(signal: Int32, source: DispatchSourceSignal)] = []
 
-    init(guardsSignals: Bool = true) {
+    // `beforeSignalExit` is for tests: it runs between a guard's stop and its exit().
+    init(guardsSignals: Bool = true, beforeSignalExit: (@Sendable (KeyCommandGroups) -> Void)? = nil) {
         self.guardsSignals = guardsSignals
+        self.beforeSignalExit = beforeSignalExit
+    }
+
+    var heldForExit: Int {
+        lock.withLock { held }
     }
 
     fileprivate func launch(_ flag: CancelFlag, _ spawn: () -> Result<pid_t, GitHubAppKeyError>) -> Result<pid_t, GitHubAppKeyError>? {
-        lock.withLock {
+        let launched = lock.withLock { () -> (holds: Bool, result: Result<pid_t, GitHubAppKeyError>?) in
+            guard !joinsExit() else {
+                return (true, nil)
+            }
             guard !closed else {
-                return nil
+                return (false, nil)
             }
             if running.isEmpty {
                 installGuards()
@@ -258,17 +270,44 @@ final class KeyCommandGroups: @unchecked Sendable {
             } else if running.isEmpty {
                 removeGuards()
             }
-            return result
+            return (false, result)
         }
+        if launched.holds {
+            waitForExit()
+        }
+        return launched.result
     }
 
     // Called before the leader is reaped, so every pid listed here still names its group.
     fileprivate func finish(_ flag: CancelFlag) {
-        lock.withLock {
+        let holds = lock.withLock { () -> Bool in
+            guard !joinsExit() else {
+                return true
+            }
             running[ObjectIdentifier(flag)] = nil
             if running.isEmpty {
                 removeGuards()
             }
+            return false
+        }
+        if holds {
+            waitForExit()
+        }
+    }
+
+    // Once a guard has begun its exit, a command's thread never returns: a failure that the guard's own stop caused,
+    // or the refusal of a command started after it, would otherwise reach a caller that reports it and exits with
+    // its own code. Called with the lock held.
+    private func joinsExit() -> Bool {
+        if exiting {
+            held += 1
+        }
+        return exiting
+    }
+
+    private func waitForExit() -> Never {
+        while true {
+            pause()
         }
     }
 
@@ -282,19 +321,50 @@ final class KeyCommandGroups: @unchecked Sendable {
 
     // For a path that exits right after. The lock is held throughout, so no leader is reaped while its group is signalled.
     func stopAll(grace: TimeInterval = PrivateKeyCommand.defaultKillGrace) {
-        lock.withLock {
-            closed = true
-            let pids = running.values.map(\.pid)
-            guard !pids.isEmpty else {
-                return
-            }
-            pids.forEach { kill(-$0, SIGTERM) }
-            let graceEnd = ContinuousClock.now + .milliseconds(Int(grace * 1000))
-            while pids.contains(where: { !PrivateKeyCommand.hasExited($0) }), ContinuousClock.now < graceEnd {
-                usleep(10_000)
-            }
-            pids.forEach { kill(-$0, SIGKILL) }
+        lock.withLock { stopLocked(grace: grace) }
+    }
+
+    private func stopLocked(grace: TimeInterval) {
+        closed = true
+        let pids = running.values.map(\.pid)
+        guard !pids.isEmpty else {
+            return
         }
+        pids.forEach { kill(-$0, SIGTERM) }
+        let graceEnd = ContinuousClock.now + .milliseconds(Int(grace * 1000))
+        while pids.contains(where: { !PrivateKeyCommand.hasExited($0) }), ContinuousClock.now < graceEnd {
+            usleep(10_000)
+        }
+        pids.forEach { kill(-$0, SIGKILL) }
+    }
+
+    // A guard's signal that finds no command running and the default action back came after the last command
+    // finished, whose caller may already be in exit(). Instead of a second exit(), the signal is sent again to that
+    // default action. It may land after kill() returns, so a command started in between waits for it instead of
+    // ignoring it. Any other disposition was set by sand's own handler after the guards installed, and the guard
+    // exits as it always did.
+    func exitOnSignal(_ signalValue: Int32) {
+        SignalExit.lock.lock()
+        let resent = lock.withLock { () -> Bool in
+            exiting = true
+            if running.isEmpty, Self.hasDefaultAction(signalValue) {
+                kill(getpid(), signalValue)
+                return true
+            }
+            stopLocked(grace: PrivateKeyCommand.defaultKillGrace)
+            return false
+        }
+        guard !resent else {
+            SignalExit.lock.unlock()
+            return
+        }
+        beforeSignalExit?(self)
+        Darwin.exit(128 + signalValue)
+    }
+
+    private static func hasDefaultAction(_ signalValue: Int32) -> Bool {
+        var current = sigaction()
+        return sigaction(signalValue, nil, &current) == 0 && current.__sigaction_u.__sa_handler == nil
     }
 
     // After a process replacement that failed, so this process can load keys again.
@@ -302,21 +372,18 @@ final class KeyCommandGroups: @unchecked Sendable {
         lock.withLock { closed = false }
     }
 
+    // The source is listening before the default action goes, so a signal in between still ends sand.
     private func installGuards() {
         guard guardsSignals else {
             return
         }
-        for signalValue in Self.guardedSignals {
-            var current = sigaction()
-            guard sigaction(signalValue, nil, &current) == 0, current.__sigaction_u.__sa_handler == nil else {
-                continue
-            }
-            signal(signalValue, SIG_IGN)
+        for signalValue in Self.guardedSignals where Self.hasDefaultAction(signalValue) {
             let source = DispatchSource.makeSignalSource(signal: signalValue, queue: DispatchQueue.global())
-            source.setEventHandler {
-                SignalExit.exit(signalValue)
+            source.setEventHandler { [self] in
+                exitOnSignal(signalValue)
             }
             source.resume()
+            signal(signalValue, SIG_IGN)
             guards.append((signalValue, source))
         }
     }

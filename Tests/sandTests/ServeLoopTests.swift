@@ -74,11 +74,8 @@ private final class LoopFixture: Sendable {
     }
 
     func waitFor(_ what: String, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool) async throws {
-        for _ in 0..<2_500 {
-            if await condition() {
-                return
-            }
-            try await Task.sleep(for: .milliseconds(2))
+        if try await eventually(condition) {
+            return
         }
         Issue.record("timed out waiting for \(what); events: \(log.entries)", sourceLocation: sourceLocation)
         throw CancellationError()
@@ -452,17 +449,19 @@ struct ServeLoopTests {
     }
 
     @Test func aValidateThatCannotRunOrExitsOtherwiseIsAnEnvironmentProblem() async {
-        let answers: [@Sendable ([String]) async throws -> ProcessResult] = [
-            { _ in throw ProcessRunnerError.failed(exitCode: 127, stdout: "", stderr: "env: sand: No such file or directory\n", command: ["sand"]) },
-            { _ in try await Task.sleep(for: .seconds(3_600)); return succeeded() }
+        let answers: [(limit: TimeInterval, problem: String, answer: @Sendable ([String]) async throws -> ProcessResult)] = [
+            (ChildValidate.limit, "/usr/local/bin/sand validate exited 127: env: sand: No such file or directory", { _ in
+                throw ProcessRunnerError.failed(exitCode: 127, stdout: "", stderr: "env: sand: No such file or directory\n", command: ["sand"])
+            }),
+            (0.01, "/usr/local/bin/sand validate failed: timed out after 0.01s", { _ in try await Task.sleep(for: .seconds(3_600)); return succeeded() })
         ]
-        for answer in answers {
-            let verdict = await child(FakeValidate(answer), limit: 0.01).check(ReloadSamples.snapshot(ReloadSamples.first))
+        for (limit, problem, answer) in answers {
+            let verdict = await child(FakeValidate(answer), limit: limit).check(ReloadSamples.snapshot(ReloadSamples.first))
             guard case .invalid(.environment, let problems) = verdict else {
                 Issue.record("expected an environment problem, got \(String(describing: verdict))")
                 continue
             }
-            #expect(problems.first?.hasPrefix("/usr/local/bin/sand validate ") == true)
+            #expect(problems == [problem])
         }
     }
 }

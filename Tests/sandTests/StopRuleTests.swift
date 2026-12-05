@@ -296,7 +296,7 @@ struct StopRuleTests {
         let f = try await OnDemandFixture(healthCheckDelay: 0)
         try await f.startListening()
 
-        f.failHealthCheck()
+        try await f.failHealthCheck()
         try await f.waitFor("the delete") { await f.tracker.record.registrationGone }
         #expect(!f.listener.terminated)
         #expect(f.log.count("tart stop") == 0)
@@ -316,7 +316,7 @@ struct StopRuleTests {
         try await f.waitForPhase("busy")
         f.registrations.onDelete(.busy(Self.busyMessage))
 
-        f.failHealthCheck()
+        try await f.failHealthCheck()
         try await f.waitFor("the 422") {
             f.log.count("DELETE") == 1 && f.reports.phases.suffix(2) == ["removing", "busy"]
         }

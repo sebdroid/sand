@@ -41,25 +41,21 @@ struct RunnerRetryTests {
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil
+            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.01, maxDelay: 300, multiplier: 30_000)
         )
         let task = Task { try await runner.run() }
-        // First clone at t=0, retry after the 1s backoff. Generous timeout for slow CI hosts.
-        for _ in 0..<200 where fake.clones < 2 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
+        try await waitUntil("a second clone") { fake.clones >= 2 }
         let clones = fake.clones
-        #expect(clones >= 2)
         #expect(fake.deletes >= clones, "every clone is preceded by a leftover-VM delete")
         task.cancel()
-        let started = Date()
+        let started = ContinuousClock.now
         do {
             try await task.value
             Issue.record("expected CancellationError")
         } catch is CancellationError {
         }
-        // The pending backoff is 2s, so ending well before that means cancellation cut the sleep short.
-        #expect(Date().timeIntervalSince(started) < 1.5)
+        #expect(ContinuousClock.now - started < .seconds(30), "the pending backoff of five minutes was cut short")
         #expect(fake.clones == clones, "no further clone after cancel")
     }
 
@@ -74,9 +70,7 @@ struct RunnerRetryTests {
         let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: stopAfter, logLevel: .info, logSink: lines.sink, diskSizeGb: 10)
 
         let task = Task { try await runner.run() }
-        for _ in 0..<2_500 where lines.count("[error]") == 0 {
-            try await Task.sleep(nanoseconds: 2_000_000)
-        }
+        try await waitUntil("the error") { lines.count("[error]") > 0 }
 
         #expect(lines.count("[error]") == 1)
         #expect(lines.count("[error] host.slot tart refuses vm.diskSizeGb: \"\(sentence)\"; slot boots no VM until the config is reloaded or sand restarts") == 1)

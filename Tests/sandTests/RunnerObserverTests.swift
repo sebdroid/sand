@@ -151,9 +151,7 @@ struct RunnerObserverTests {
         let runner = try runner(host: host, observer: observer, stopAfter: nil)
 
         let task = Task { try await runner.run() }
-        for _ in 0..<2_000 where observer.all.filter({ $0 == .booting }).count < 2 {
-            try await Task.sleep(nanoseconds: 2_000_000)
-        }
+        try await waitUntil("the second boot") { observer.all.filter { $0 == .booting }.count >= 2 }
         task.cancel()
         _ = await task.result
 
@@ -176,8 +174,8 @@ struct RunnerObserverTests {
         let runner = try runner(host: host, observer: observer, stopAfter: 1, github: false, slots: slots, logSink: sink)
 
         let task = Task { try await runner.run() }
-        for _ in 0..<2_000 where !((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "").contains("waiting for a macOS slot") {
-            try await Task.sleep(nanoseconds: 2_000_000)
+        try await waitUntil("the slot wait", every: .milliseconds(10)) {
+            ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "").contains("waiting for a macOS slot")
         }
         #expect(observer.all.isEmpty)
         log.append("release first")

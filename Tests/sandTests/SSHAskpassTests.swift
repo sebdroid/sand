@@ -223,9 +223,9 @@ struct SSHAskpassTests {
         )
         let task = Task { try await runner.run() }
         var log = ""
-        for _ in 0..<200 where !log.contains("SSH login rejected") {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil("the rejected login", every: .milliseconds(10)) {
             log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+            return log.contains("SSH login rejected")
         }
         task.cancel()
         fake.release()

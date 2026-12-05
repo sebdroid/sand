@@ -28,7 +28,7 @@ struct ProcessRunnerTests {
     }
 
     @Test func waitCollectsOutputLargerThanPipeBuffer() async throws {
-        let result = try await withTimeout(seconds: 10) {
+        let result = try await withTimeout(seconds: 30) {
             try await SystemProcessRunner().run(
                 executable: "sh",
                 arguments: ["-c", "head -c 200000 /dev/zero | tr '\\0' a; head -c 100000 /dev/zero | tr '\\0' b >&2"],
@@ -46,21 +46,22 @@ struct ProcessRunnerTests {
             arguments: ["-c", "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2; touch '\(marker)'"],
             wait: false
         )
-        let deadline = Date().addingTimeInterval(10)
-        while !FileManager.default.fileExists(atPath: marker), Date() < deadline {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        #expect(FileManager.default.fileExists(atPath: marker))
+        try await waitUntil("the marker", every: .milliseconds(10)) { FileManager.default.fileExists(atPath: marker) }
     }
 
     @Test func cancelledWaitCanLeaveProcessRunning() async throws {
-        let marker = try TemporaryFolders.make("marker").appendingPathComponent("marker").path
-        let handle = try SystemProcessRunner().start(executable: "sh", arguments: ["-c", "sleep 0.5; touch '\(marker)'"])
+        let folder = try TemporaryFolders.make("marker")
+        let release = folder.appendingPathComponent("release").path
+        let marker = folder.appendingPathComponent("marker").path
+        let handle = try SystemProcessRunner().start(
+            executable: "sh",
+            arguments: ["-c", "while [ ! -e '\(release)' ]; do sleep 0.01; done; touch '\(marker)'"]
+        )
         let waiter = Task { try await handle.waitAsync(terminateOnCancel: false) }
-        try await Task.sleep(nanoseconds: 100_000_000)
         waiter.cancel()
-        _ = try? await waiter.value
-        let result = try await withTimeout(seconds: 10) { try await handle.waitAsync() }
+        await #expect(throws: CancellationError.self) { try await waiter.value }
+        #expect(FileManager.default.createFile(atPath: release, contents: nil))
+        let result = try await withTimeout(seconds: 30) { try await handle.waitAsync() }
         #expect(result.exitCode == 0)
         #expect(FileManager.default.fileExists(atPath: marker))
     }

@@ -121,11 +121,8 @@ private final class WarmDrainFixture: Sendable {
     }
 
     func waitFor(_ what: String, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool) async throws {
-        for _ in 0..<2_500 {
-            if await condition() {
-                return
-            }
-            try await Task.sleep(nanoseconds: 2_000_000)
+        if try await eventually(condition) {
+            return
         }
         Issue.record("timed out waiting for \(what); events: \(log.entries)", sourceLocation: sourceLocation)
         throw CancellationError()

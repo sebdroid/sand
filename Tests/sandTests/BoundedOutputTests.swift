@@ -127,12 +127,28 @@ struct BoundedOutputTests {
         #expect(result?.stdout.utf8.count == total)
     }
 
-    @Test func drainStaysBoundedWhileReading() throws {
+    // A blocking write would hold a cooperative thread until the drain's handler reads, so the end is non-blocking.
+    @Test func drainStaysBoundedWhileReading() async throws {
         let pipe = Pipe()
         let drain = PipeDrain(pipe: pipe, limit: 1000)
         let total = 4 << 20
-        try pipe.fileHandleForWriting.write(contentsOf: Data(repeating: UInt8(ascii: "q"), count: total))
-        #expect(drain.bufferedByteCount <= 2000)
+        let writer = pipe.fileHandleForWriting.fileDescriptor
+        try #require(fcntl(writer, F_SETFL, fcntl(writer, F_GETFL) | O_NONBLOCK) == 0)
+        let chunk = [UInt8](repeating: UInt8(ascii: "q"), count: 64 << 10)
+        var written = 0
+        var largestBuffer = 0
+        try await waitUntil("the drain to read \(total) bytes", every: .milliseconds(1)) {
+            while written < total {
+                let count = chunk.withUnsafeBytes { Darwin.write(writer, $0.baseAddress, min($0.count, total - written)) }
+                guard count > 0 else {
+                    break
+                }
+                written += count
+                largestBuffer = max(largestBuffer, drain.bufferedByteCount)
+            }
+            return written == total
+        }
+        #expect(largestBuffer <= 2000)
         try pipe.fileHandleForWriting.close()
         #expect(drain.finish() == droppedNote(total - 1000) + String(repeating: "q", count: 1000))
     }

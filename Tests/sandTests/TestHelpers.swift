@@ -1,7 +1,34 @@
 import Foundation
 import Security
 import Synchronization
+import Testing
 @testable import sand
+
+/// The limit only catches a hang: it is far beyond what any wait here needs, so a busy machine makes a passing test
+/// slower, never a failure.
+func eventually(within limit: Duration = .seconds(30), every interval: Duration = .milliseconds(2), _ condition: () async throws -> Bool) async throws -> Bool {
+    let deadline = ContinuousClock.now + limit
+    while !(try await condition()) {
+        guard ContinuousClock.now < deadline else {
+            return false
+        }
+        try await Task.sleep(for: interval)
+    }
+    return true
+}
+
+func waitUntil(
+    _ what: String,
+    within limit: Duration = .seconds(30),
+    every interval: Duration = .milliseconds(2),
+    sourceLocation: SourceLocation = #_sourceLocation,
+    _ condition: () async throws -> Bool
+) async throws {
+    guard try await eventually(within: limit, every: interval, condition) else {
+        Issue.record("timed out waiting for \(what)", sourceLocation: sourceLocation)
+        throw CancellationError()
+    }
+}
 
 enum TestHelperError: Error {
     case invalidTokenPartsCount

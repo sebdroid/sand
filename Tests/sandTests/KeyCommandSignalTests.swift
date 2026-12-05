@@ -1,13 +1,26 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 @testable import sand
 
 private final class TestBundleLocator {}
 
+private final class ReturnedFlag: Sendable {
+    private let state = Mutex(false)
+
+    var isSet: Bool {
+        state.withLock { $0 }
+    }
+
+    func set() {
+        state.withLock { $0 = true }
+    }
+}
+
 private let stoppingSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
 
-// These start the sand binary, so the signal reaches a real process whose key command is still running.
+// The signal reaches a real process whose key command is still running: the sand binary, or an exit test's own.
 @Suite(.removesTemporaryFolders)
 struct KeyCommandSignalTests {
     private func sandExecutable() throws -> URL {
@@ -16,34 +29,13 @@ struct KeyCommandSignalTests {
         return url
     }
 
-    private func processIsGone(_ pid: pid_t) async -> Bool {
-        for _ in 0..<300 {
-            if kill(pid, 0) != 0 {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(10))
+    private func readPid(_ url: URL) async throws -> pid_t {
+        var pid: pid_t?
+        try await waitUntil("the key command's pid", every: .milliseconds(10)) {
+            pid = (try? String(contentsOf: url, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return pid != nil
         }
-        return false
-    }
-
-    private func readPid(_ url: URL) async -> pid_t? {
-        for _ in 0..<1000 {
-            if let text = try? String(contentsOf: url, encoding: .utf8), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                return pid
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return nil
-    }
-
-    private func waitForExit(_ process: Process) async -> Bool {
-        for _ in 0..<1500 {
-            if !process.isRunning {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return false
+        return try #require(pid)
     }
 
     // Foundation starts the binary with default signal dispositions, as launchd and a login shell do. `first` is sent
@@ -86,17 +78,17 @@ struct KeyCommandSignalTests {
                 kill(process.processIdentifier, SIGKILL)
             }
         }
-        let sleepPid = try #require(await readPid(pidFile))
+        let sleepPid = try await readPid(pidFile)
         if let first {
             kill(process.processIdentifier, first)
         }
         kill(process.processIdentifier, signalValue)
 
-        #expect(await waitForExit(process))
+        try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
         #expect(process.terminationReason == .exit)
         #expect(process.terminationStatus == 128 + signalValue)
-        let gone = await processIsGone(sleepPid)
-        #expect(gone)
+        let gone = try await eventually(every: .milliseconds(10)) { kill(sleepPid, 0) != 0 }
+        #expect(gone, "the key command's sleep is still running")
         if !gone {
             kill(sleepPid, SIGKILL)
         }
@@ -128,5 +120,104 @@ struct KeyCommandSignalTests {
     @Test(arguments: stoppingSignals)
     func signalDuringDoctorStopsTheKeyCommand(signal signalValue: Int32) async throws {
         try await expectSignalStopsTheKeyCommand(["doctor"], signal: signalValue)
+    }
+
+    // The guard's exit waits until the stopped command's thread has either returned or been held, which forces the
+    // order that let sand doctor exit with 1: a caller that gets the command's failure exits before the guard does.
+    @Test func theCommandAGuardStoppedNeverOvertakesItsExit() async {
+        let folder = TemporaryFolders.path("key-signal-order").path
+        await #expect(processExitsWith: .exitCode(128 + SIGTERM)) { [folder = folder as String] in
+            let returned = ReturnedFlag()
+            let groups = KeyCommandGroups { groups in
+                waitForEither(returned, orHeld: 1, in: groups)
+            }
+            let running = try startGuardedSleep(in: folder, groups: groups)
+            kill(getpid(), SIGTERM)
+            _ = await running.value
+            returned.set()
+            exit(1)
+        }
+    }
+
+    // A command started on another thread once a guard has begun its exit, as a reload after a 401 in sand destroy
+    // can be, waits for that exit instead of handing its refusal to a caller that reports it and exits with 1.
+    @Test func aCommandStartedDuringAGuardsExitWaitsForIt() async {
+        let folder = TemporaryFolders.path("key-signal-late-start").path
+        await #expect(processExitsWith: .exitCode(128 + SIGTERM)) { [folder = folder as String] in
+            let returned = ReturnedFlag()
+            let groups = KeyCommandGroups { groups in
+                Task {
+                    _ = try? await PrivateKeyCommand(groups: groups).run(program: "/usr/bin/true", arguments: [])
+                    returned.set()
+                    exit(1)
+                }
+                waitForEither(returned, orHeld: 2, in: groups)
+            }
+            let running = try startGuardedSleep(in: folder, groups: groups)
+            kill(getpid(), SIGTERM)
+            _ = await running.value
+            exit(2)
+        }
+    }
+
+    // A command that finished by itself may have let its caller go on to exit(), so a guard's signal that finds
+    // nothing running ends sand by the signal's default action instead of a second exit(). A command started before
+    // the signal lands waits for it instead of ignoring it.
+    @Test func aGuardsSignalAfterTheLastCommandGetsTheDefaultAction() async {
+        await #expect(processExitsWith: .signal(SIGTERM)) {
+            signal(SIGTERM, SIG_DFL)
+            let groups = KeyCommandGroups()
+            guard (try? await PrivateKeyCommand(groups: groups).run(program: "/usr/bin/printf", arguments: ["x"])) == Array("x".utf8) else {
+                exit(50)
+            }
+            groups.exitOnSignal(SIGTERM)
+            _ = try? await PrivateKeyCommand(groups: groups).run(program: "/usr/bin/printf", arguments: ["x"])
+            exit(51)
+        }
+    }
+
+    // Ignored again by the time a late guard runs, as after a process replacement in sand run that failed, the signal
+    // belongs to sand's own handler, so the guard exits as it always did instead of raising it into that handler.
+    @Test func aGuardsLateSignalThatSandHandlesItselfStillExits() async {
+        await #expect(processExitsWith: .exitCode(128 + SIGTERM)) {
+            signal(SIGTERM, SIG_DFL)
+            let groups = KeyCommandGroups()
+            guard (try? await PrivateKeyCommand(groups: groups).run(program: "/usr/bin/printf", arguments: ["x"])) == Array("x".utf8) else {
+                exit(50)
+            }
+            signal(SIGTERM, SIG_IGN)
+            groups.exitOnSignal(SIGTERM)
+            exit(51)
+        }
+    }
+}
+
+// With SIGTERM's default action, which an exit test's process may not inherit, the guards install as in sand doctor.
+private func startGuardedSleep(in folder: String, groups: KeyCommandGroups) throws -> Task<[UInt8]?, Never> {
+    signal(SIGTERM, SIG_DFL)
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    let fifo = folder + "/pid"
+    guard mkfifo(fifo, 0o600) == 0 else {
+        exit(40)
+    }
+    let command = PrivateKeyCommand(killGrace: 1, groups: groups)
+    let running = Task { try? await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
+    guard FileHandle(forReadingAtPath: fifo).map({ !$0.readDataToEndOfFile().isEmpty }) == true else {
+        exit(41)
+    }
+    return running
+}
+
+// Run from `beforeSignalExit`: once a command's caller has its result, the guard's exit never comes, so the caller's
+// own exit decides the status.
+private func waitForEither(_ returned: ReturnedFlag, orHeld count: Int, in groups: KeyCommandGroups) {
+    let settled = DispatchSemaphore(value: 0)
+    Task {
+        _ = try? await eventually { returned.isSet || groups.heldForExit >= count }
+        settled.signal()
+    }
+    settled.wait()
+    while returned.isSet {
+        pause()
     }
 }
