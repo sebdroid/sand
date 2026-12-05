@@ -203,7 +203,7 @@ struct StopRuleTests {
 
     @Test func aStopWhileBootingSendsNoRequestAndDestroysTheVMByName() async throws {
         let f = try await OnDemandFixture()
-        f.host.onIP(wait: 180) { _ in
+        f.host.onIP(wait: 90) { _ in
             while true {
                 try await Task.sleep(nanoseconds: 2_000_000)
             }

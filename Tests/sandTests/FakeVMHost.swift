@@ -37,6 +37,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var earlyEnd: (stderr: String, when: @Sendable ([String]) -> Bool)?
     private var endedEarly: Set<String> = []
     private var earlyEndSeen: Set<String> = []
+    private var runWaitsCancelled: Set<String> = []
     private var execRemotes: [String] = []
 
     init(vmName: String, tracksClones: Bool = false, tartHome: URL? = nil, log: EventLog? = nil) {
@@ -134,6 +135,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         callCount(ipKey(wait))
     }
 
+    /// Whether a wait on the VM's latest `tart run` has ended because its task was cancelled.
+    func runWaitCancelled(_ name: String) -> Bool {
+        lock.withLock { runWaitsCancelled.contains(name) }
+    }
+
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
         if executable == "tart" {
             return try await tart(arguments)
@@ -171,6 +177,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                 runArguments[name] = arguments
                 runCounts[name, default: 0] += 1
                 earlyEndSeen.remove(name)
+                runWaitsCancelled.remove(name)
                 if let earlyEnd, earlyEnd.when(arguments) {
                     endedEarly.insert(name)
                     return earlyEnd.stderr
@@ -193,8 +200,13 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             }
             return ProcessHandle(
                 waitAsync: { [self] in
-                    while isRunning(name) {
-                        try await Task.sleep(nanoseconds: 10_000_000)
+                    do {
+                        while isRunning(name) {
+                            try await Task.sleep(nanoseconds: 10_000_000)
+                        }
+                    } catch {
+                        lock.withLock { _ = runWaitsCancelled.insert(name) }
+                        throw error
                     }
                     return succeeded()
                 },

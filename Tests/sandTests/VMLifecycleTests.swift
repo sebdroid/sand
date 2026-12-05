@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-private func makeLifecycle(
+func makeLifecycle(
     host: FakeVMHost,
     control: RunnerControl,
     healthCheck: Config.HealthCheck? = nil,
@@ -13,7 +13,8 @@ private func makeLifecycle(
     preRun: String? = nil,
     clone: @escaping ToolCacheDisk.Clone = ToolCacheDisk.systemClone,
     logger: Logger = Logger(label: "test", minimumLevel: .critical),
-    runningVMs: RunningVMs = RunningVMs()
+    runningVMs: RunningVMs = RunningVMs(),
+    addressWait: AddressWait = AddressWait()
 ) -> VMLifecycle {
     let tart = Tart(processRunner: host, logger: logger)
     let vm = Config.VM(
@@ -51,7 +52,8 @@ private func makeLifecycle(
         healthCheckProbeTimeout: 1,
         logger: logger,
         vmLogger: logger,
-        runningVMs: runningVMs
+        runningVMs: runningVMs,
+        addressWait: addressWait
     )
 }
 
@@ -116,11 +118,11 @@ struct VMLifecycleTests {
 
     @Test func aSoftnetVMsAddressIsAskedOfTheGuestAgent() async throws {
         let softnet = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
-        #expect(try await addressLookups(run: softnet).first == ["ip", "lifecycle", "--resolver", "agent", "--wait", "180"])
+        #expect(try await addressLookups(run: softnet).first == ["ip", "lifecycle", "--resolver", "agent", "--wait", "120"])
     }
 
     @Test func aVMOnTartsOwnNetworkIsLookedUpInTheLeasesAsBefore() async throws {
-        #expect(try await addressLookups(run: .default).first == ["ip", "lifecycle", "--wait", "180"])
+        #expect(try await addressLookups(run: .default).first == ["ip", "lifecycle", "--wait", "90"])
     }
 
     // The lookup stops the VM, so the next tick finds it stopped and the health check ends.

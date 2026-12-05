@@ -56,6 +56,7 @@ struct VMLifecycle: Sendable {
     let vmLogger: Logger
     var sshFiles: SSHFileStore? = nil
     var runningVMs = RunningVMs.shared
+    var addressWait = AddressWait()
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
 
@@ -167,6 +168,10 @@ struct VMLifecycle: Sendable {
         case .endedEarly:
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
             return .ipNotReady
+        case let .failed(failure as AddressWaitFailure):
+            let status = (try? await tart.status(name: name)).map { " while Tart reported it \(statusLabel($0))" } ?? ""
+            logger.warning("VM \(name) has no IP address after \(AddressWait.label(failure.waited))\(status), so sand replaces it: \(String(describing: failure.cause))")
+            return .ipNotReady
         case let .failed(error):
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
             return .ipNotReady
@@ -238,7 +243,6 @@ struct VMLifecycle: Sendable {
         if attachments.toolCache == nil {
             watchExit()
         }
-        logger.info("wait for VM IP")
         do {
             let ip = try await resolveIP(name: name, whileRunning: tartRun)
             if attachments.toolCache != nil {
@@ -247,6 +251,12 @@ struct VMLifecycle: Sendable {
             return .resolved(tartRun: tartRun, ip: ip)
         } catch Runner.RunnerError.vmExitedBeforeIP {
             return .endedEarly(tartRun)
+        } catch where Task.isCancelled {
+            if attachments.toolCache != nil {
+                watchExit()
+            }
+            await coordinator.cleanup(reason: "cancelled while waiting for the VM's IP address")
+            throw CancellationError()
         } catch {
             if attachments.toolCache != nil {
                 watchExit()
@@ -810,7 +820,11 @@ struct VMLifecycle: Sendable {
                 try await resolveIP(name: name)
             }
             group.addTask {
-                _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+                do {
+                    _ = try await tartRun.waitAsync(terminateOnCancel: false)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {}
                 return nil
             }
             defer {
@@ -833,27 +847,36 @@ struct VMLifecycle: Sendable {
         }
     }
 
+    // One wait with one limit: in testing, asking the same VM again after `tart ip --wait` gave up never found an
+    // address, so a lookup is repeated only when it ends before the limit.
     private func resolveIP(name: String) async throws -> String {
-        var attempt = 0
+        let viaGuestAgent = config.vm.run.softnet
+        let limit = AddressWait.limit(viaGuestAgent: viaGuestAgent)
+        let started = addressWait.now()
+        let deadline = started + limit
+        var quickEnds = 0
+        var askedAgain = false
+        logger.info("wait up to \(AddressWait.label(limit)) for the VM's IP address\(viaGuestAgent ? " from the guest agent" : "")")
         while true {
-            attempt += 1
+            let asked = addressWait.now()
             do {
-                logger.info("resolve VM IP (attempt \(attempt))")
-                return try await tart.ip(name: name, wait: 180, viaGuestAgent: config.vm.run.softnet)
+                let wait = AddressWait.waitSeconds(deadline - asked)
+                return try await tart.ip(name: name, wait: wait, viaGuestAgent: viaGuestAgent)
             } catch {
                 try Task.checkCancellation()
-                logger.warning("resolve VM IP failed (attempt \(attempt)): \(String(describing: error))")
-                do {
-                    let status = try await tart.status(name: name)
-                    logger.warning("VM \(name) status while resolving IP: \(statusLabel(status))")
-                } catch {
-                    logger.warning("Failed to check VM \(name) status while resolving IP: \(String(describing: error))")
+                let now = addressWait.now()
+                quickEnds = !viaGuestAgent && now - asked < AddressWait.quickEnd ? quickEnds + 1 : 0
+                guard deadline - now > AddressWait.pause, quickEnds < AddressWait.quickEndsInARow else {
+                    throw AddressWaitFailure(waited: now - started, cause: error)
                 }
-                if attempt >= 3 {
-                    logger.error("resolve VM IP failed after \(attempt) attempts; giving up")
-                    throw error
+                let line = "tart ip ended after \(AddressWait.label(now - started)) without an address, asking again: \(String(describing: error))"
+                if askedAgain {
+                    logger.debug(line)
+                } else {
+                    logger.info(line)
                 }
-                try await Task.sleep(nanoseconds: Self.nanos(from: 5))
+                askedAgain = true
+                try await addressWait.sleep(AddressWait.pause)
             }
         }
     }
