@@ -104,6 +104,19 @@ struct VMLifecycleTests {
         #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
     }
 
+    @Test func aSoftnetVMWithoutTheKeyBootsWithTheHostBlock() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let host = FakeVMHost(vmName: "lifecycle")
+        let run = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
+        let logger = Logger(label: "test", minimumLevel: .debug, sink: lines.sink)
+        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, mounts: [])
+
+        let allow = SoftnetHostBlock.allow.joined(separator: ",")
+        let block = SoftnetHostBlock.block.joined(separator: ",")
+        #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
+    }
+
     @Test func failedHealthCheckEndsTheCommandWhenItEndsCommands() async throws {
         let host = FakeVMHost(vmName: "lifecycle")
         let command = LongRunningCommand()

@@ -325,7 +325,7 @@ struct Config: Decodable, Sendable {
         }
 
         var blocksHost: Bool {
-            softnetBlockHost ?? false
+            softnetBlockHost ?? softnet
         }
 
         init(from decoder: Decoder) throws {

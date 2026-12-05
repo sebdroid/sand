@@ -388,7 +388,7 @@ runners:
         softnet: false      # default false; pass --net-softnet when true
         softnetAllow: null  # optional list; passed as --net-softnet-allow (needs softnet: true)
         softnetBlock: null  # optional list; passed as --net-softnet-block (needs softnet: true)
-        softnetBlockHost: null  # optional; true keeps jobs away from services on the Mac (needs softnet: true)
+        softnetBlockHost: null  # defaults to softnet; keeps jobs away from services on the Mac, false turns it off
 ```
 
 Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virtualization inside the guest. This requires an Apple Silicon host and guest that support it (see the [Tart docs](https://tart.run/)).
@@ -399,9 +399,9 @@ Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](http
 
 `softnetAllow` and `softnetBlock` take Softnet rules, which sand joins with commas and passes as `--net-softnet-allow` and `--net-softnet-block`. The simplest rule is an address range such as `10.20.0.0/16`, but a rule can also carry a direction, a protocol and a port, as in `out proto tcp @host port 8080`, where `@host` is the VM's gateway, an address of the Mac itself ([Softnet's help](https://github.com/openai/softnet/blob/0.26.0/src/main.rs), [rule grammar](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/rule.pest)). Tart's own help still calls the lists CIDRs and says the longest prefix wins ([Run.swift](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift)), but Softnet 0.26.0 ranks a rule with a port first, then the longest prefix, then a rule with a protocol, then the narrowest port range, and a block wins a tie ([rules.rs](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/rules.rs)). Anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry. sand only checks that an entry is not empty and has no comma, so a mistyped rule shows up when Softnet refuses to start and the VM does not boot.
 
-A job can reach any service that listens on the Mac itself, such as a dev server, a database or file sharing, at the VM's gateway address. That holds on Tart's default network and on Softnet alike, unless `softnetBlockHost` is on: on an EC2 Mac with macOS 26.7, Tart 2.42.0 and Softnet 0.26.0, a job on each network reached a test listener on the Mac. Softnet lets traffic to the gateway through on purpose, "otherwise things like SSH to a VM won't work" ([vm.rs](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/vm.rs)). [Keeping jobs away from the Mac](docs/guest-host-isolation.md) lists what a guest can reach on each network and what you can do on Tart's default network.
+A job can reach any service that listens on all of the Mac's addresses, such as a dev server, a database or file sharing, at the VM's gateway address. That holds on Tart's default network, and on Softnet when `softnetBlockHost` is off: on an EC2 Mac with macOS 26.7, Tart 2.42.0 and Softnet 0.26.0, a job on each network reached a test listener on the Mac. Softnet lets traffic to the gateway through on purpose, "otherwise things like SSH to a VM won't work" ([vm.rs](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/vm.rs)). [Keeping jobs away from the Mac](docs/guest-host-isolation.md) lists what a guest can reach on each network and what you can do on Tart's default network.
 
-Set `softnetBlockHost: true` to keep a Softnet VM's jobs away from the Mac. sand then puts these rules in front of your own entries:
+`softnetBlockHost` keeps a Softnet VM's jobs away from the Mac, and it is on whenever `softnet` is, unless you set `softnetBlockHost: false`. So a Softnet config written before the key existed gets these rules too, and `false` brings back the old lists as written. sand then puts these rules in front of your own entries:
 
 ```
 softnetBlock: ["out @host", "out proto tcp @host port 1:65535", "out proto udp @host port 1:65535", "out 224.0.0.0/4"]

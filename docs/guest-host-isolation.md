@@ -2,7 +2,7 @@
 
 A CI job runs in a Tart VM, but the VM sits on a small network that the Mac itself is part of. So the question this page answers is whether a job can keep its access to the internet, and to the local network where that is wanted, while being kept away from services that run on the Mac: a dev server, a database, file sharing, or the Mac's own Remote Login.
 
-The short answer: on Softnet runners, set `vm.run.softnetBlockHost: true` and sand does it for you. On Tart's default network, sand has no setting for it, and the options are to bind the Mac's services to loopback or to set up a firewall rule yourself, as described at the end of this page.
+The short answer: on Softnet runners, sand does it for you, because `vm.run.softnetBlockHost` is on whenever `softnet: true` is, unless you set it to `false`. On Tart's default network, sand has no setting for it, and the options are to bind the Mac's services to loopback or to set up a firewall rule yourself, as described at the end of this page.
 
 Where this page says something was measured, it was tested on an EC2 Mac (M2, macOS 26.7, Tart 2.42.0, Softnet 0.26.0) with a test listener on the Mac and jobs in Linux guests. Everything else was read from the source or documentation it links to, and anything that only a test on a real Mac can settle is marked as not verified.
 
@@ -10,7 +10,7 @@ Where this page says something was measured, it was tested on an EC2 Mac (M2, ma
 
 Apple's `vmnet.h` in the macOS SDK says that an interface in vmnet's shared mode or host mode can communicate with the native host, which is the Mac ([vmnet](https://developer.apple.com/documentation/vmnet)). Tart's default network shares the Mac's connection through NAT ([VZNATNetworkDeviceAttachment](https://developer.apple.com/documentation/virtualization/vznatnetworkdeviceattachment)), and Softnet filters a guest's packets in front of the same kind of network ([Softnet](https://github.com/openai/softnet/blob/0.26.0/README.md)). So any filter has to sit either in Softnet or on the Mac.
 
-| From the guest, to | Tart's default network | Softnet | Softnet with `softnetBlockHost` |
+| From the guest, to | Tart's default network | Softnet with `softnetBlockHost: false` | Softnet with `softnetBlockHost`, the default |
 | --- | --- | --- | --- |
 | A service on the Mac at the gateway address | Yes, measured | Yes, measured. Softnet lets the gateway through so that SSH into the VM works ([vm.rs](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/vm.rs)) | No, measured on TCP port 18081 |
 | Name lookups through the gateway | Yes, measured | Yes, measured | Yes, measured |
@@ -27,7 +27,7 @@ Two channels to the Mac are not network traffic at all, and nothing on this page
 
 ## Softnet runners: `softnetBlockHost`
 
-Set `softnetBlockHost: true` under `vm.run` next to `softnet: true`, and sand puts these rules in front of your own Softnet entries:
+With `softnet: true` under `vm.run`, and unless you also set `softnetBlockHost: false`, sand puts these rules in front of your own Softnet entries:
 
 ```
 softnetBlock: ["out @host", "out proto tcp @host port 1:65535", "out proto udp @host port 1:65535", "out 224.0.0.0/4"]

@@ -147,14 +147,23 @@ struct SoftnetRunOptionsTests {
         #expect(found.isEmpty)
     }
 
-    @Test func theHostBlockIsOffUnlessSet() throws {
+    @Test func theHostBlockFollowsSoftnetUnlessSet() throws {
         let run = try loadRun("""
               run:
                 softnet: true
         """)
         #expect(run.softnetBlockHost == nil)
-        #expect(!run.blocksHost)
-        #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: [], block: []))
+        #expect(run.blocksHost)
+        #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: SoftnetHostBlock.allow, block: SoftnetHostBlock.block))
+
+        let off = try loadRun("""
+              run:
+                softnet: true
+                softnetBlockHost: false
+        """)
+        #expect(!off.blocksHost)
+        #expect(SoftnetHostBlock.lists(for: off) == SoftnetHostBlock.Lists(allow: [], block: []))
+        #expect(!Config.RunOptions.default.blocksHost)
     }
 
     @Test func configDecodesSoftnetBlockHost() throws {
@@ -209,13 +218,11 @@ struct SoftnetRunOptionsTests {
     }
 
     @Test func withoutTheHostBlockTheListsPassAsWritten() {
-        for setting in [nil, false] as [Bool?] {
-            let run = Config.RunOptions(
-                noGraphics: true, noClipboard: false, nested: false,
-                softnet: true, softnetAllow: ["10.20.0.0/16"], softnetBlock: ["@host"], softnetBlockHost: setting
-            )
-            #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: ["10.20.0.0/16"], block: ["@host"]))
-        }
+        let run = Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: ["10.20.0.0/16"], softnetBlock: ["@host"], softnetBlockHost: false
+        )
+        #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: ["10.20.0.0/16"], block: ["@host"]))
     }
 
     @Test func rulesAreReadWithSoftnetsGrammar() throws {
@@ -255,6 +262,9 @@ struct SoftnetRunOptionsTests {
         for entry in opensNothing {
             #expect(found.contains { $0.message.contains("vm.run.softnetAllow entry '\(entry)' opens nothing while vm.run.softnetBlockHost is on") })
         }
-        #expect(issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: opensNothing)).isEmpty)
+        #expect(issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: opensNothing)).count == opensNothing.count)
+        #expect(issues(for: Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: opensNothing, softnetBlockHost: false
+        )).isEmpty)
     }
 }
