@@ -103,7 +103,7 @@ struct SchedulerSSHFilesTests {
                 vm:
                   source: { type: local, name: golden }
                   cache: { host: CACHE }
-                  ssh: { verify: required, agentTimeout: 1s }
+                  ssh: { verify: auto, agentTimeout: 1s }
                 healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
             """ + "\n" + SchedulerFixture.defaultGitHub
         let f = try await SchedulerFixture(yaml: yaml, sshFiles: store)
@@ -121,7 +121,8 @@ struct SchedulerSSHFilesTests {
         try await f.waitForPhase(vm, nil)
         try await f.settlePolls()
 
-        #expect(f.lines.count("VM \(vm): vm.ssh.verify is required, but the guest's setup script did not finish within 1s; not using this VM") == 1)
+        #expect(f.lines.count("VM \(vm): the guest's SSH setup did not finish, so sand cannot tell which logins it accepts (the host key script did not finish within 1s); not using this VM") == 1)
+        #expect(f.lines.lines.filter { $0.contains("skipped") }.isEmpty)
         #expect(await f.slots.holders().isEmpty)
         #expect(f.log.entries.contains("tart stop \(vm)"))
         #expect(f.log.entries.contains("tart delete \(vm)"))

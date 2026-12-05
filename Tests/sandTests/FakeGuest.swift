@@ -26,23 +26,39 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         case noExecCommand
     }
 
-    enum HostKeyStep: Sendable {
+    /// How a cut script's `tart exec` ends: it never returns until sand stops it, it returns at once with a code that
+    /// is none of the script's own, or it exits 0 with what the script printed so far, as Tart does when the agent's
+    /// stream ends without the guest's exit status.
+    enum CutEnd: Sendable, Equatable {
+        case hangs
+        case endsWithoutResult
+        case exitsZero
+    }
+
+    enum HostKeyStep: Sendable, Equatable {
         case works
         case noSudo
         case keygenFails
         case printsNothing
-        case hangs
+        // The Linux restart fails and leaves sshd stopped.
+        case restartFails
+        // The first `steps` steps of the script it was given take effect (see `steps(of:)`), then the call ends.
+        case cut(steps: Int, CutEnd)
     }
 
-    enum LoginKeyStep: Sendable {
+    enum LoginKeyStep: Sendable, Equatable {
         case works
         case noSudo
         case authorizedKeysFails
-        // Both write the drop-in, and it applies at once, as on macOS where sshd starts for each connection: password
-        // login stays off unless the script it was given takes the drop-in out again on every path to that exit code.
+        // The last step that would undo with the drop-in's exit code fails: the restart.
         case dropInFails
+        // sshd -T shows password login still on once the drop-in is in place.
         case dropInIgnored
-        case hangs
+        // As dropInIgnored, and the undo cannot take the drop-in out again.
+        case undoFails
+        // The image turns public key login off: sshd -T shows it, and sshd refuses every key.
+        case keyLoginOff
+        case cut(steps: Int, CutEnd)
     }
 
     static let unreachableAgent = "Error: Failed to connect to the VM using its control socket: unavailable. Is the Tart Guest Agent running?"
@@ -60,7 +76,9 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
     private var authorized: [String] = []
     private var passwordLoginOff = false
     private var keyFiles: [String] = []
-    private var guestHostKey: String?
+    private var guestHostKey: String? = FakeGuest.newKeyLine()
+    private var sshdStopped = false
+    private var stagedHostKey: String?
     private var impostor: String?
     private var impostorFrom = 1
     private var connections = 0
@@ -102,7 +120,8 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         lock.withLock { keyFiles }
     }
 
-    /// The key line the guest's sshd presents now: the one its last host key step made.
+    /// The key line the guest's sshd presents now: the image's until a host key step replaces it, and nil once the
+    /// guest has no ed25519 host key at all.
     var hostKey: String? {
         lock.withLock { guestHostKey }
     }
@@ -281,7 +300,7 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         }
         if script == GuestScripts.hostKey {
             record("tart exec host key")
-            return try await hostKeyScript()
+            return try await hostKeyScript(script)
         }
         if script == GuestScripts.loginKey {
             record("tart exec login key")
@@ -306,55 +325,157 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
         }
     }
 
-    private func hostKeyScript() async throws -> ProcessResult {
+    private func hostKeyScript(_ script: String) async throws -> ProcessResult {
         switch hostKeyStep {
-        case .works:
-            let line = Self.newKeyLine()
-            lock.withLock { guestHostKey = line }
-            return succeeded(line + "\n")
+        case .works, .restartFails:
+            return succeeded(try run(script, loginKey: nil))
+        case .cut(let count, let end):
+            return try await Self.end(end, output: try run(script, loginKey: nil, steps: count))
         case .noSudo:
             throw ProcessRunnerError.failed(exitCode: GuestScripts.noSudoExit, stdout: "", stderr: "sand: sudo -n is not available\n", command: ["tart"])
         case .keygenFails:
             throw ProcessRunnerError.failed(exitCode: GuestScripts.hostKeyExit, stdout: "", stderr: "ssh-keygen: failed\n", command: ["tart"])
         case .printsNothing:
             return succeeded("motd from the guest\n")
-        case .hangs:
-            try await Self.hang()
         }
     }
 
-    // A guest that took the command and never answers: only cancelling the call ends it.
-    private static func hang() async throws -> Never {
-        while true {
-            try await Task.sleep(for: .seconds(60))
+    private static func end(_ end: CutEnd, output: String) async throws -> ProcessResult {
+        switch end {
+        case .hangs:
+            // A guest that took the command and never answers: only cancelling the call ends it.
+            while true {
+                try await Task.sleep(for: .seconds(60))
+            }
+        case .endsWithoutResult:
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: output, stderr: "Error: the guest agent closed the connection\n", command: ["tart"])
+        case .exitsZero:
+            return succeeded(output)
         }
     }
 
     private func loginKeyScript(_ script: String, input: StandardInput?) async throws -> ProcessResult {
-        let failure = { (code: Int32) in ProcessRunnerError.failed(exitCode: code, stdout: "", stderr: "", command: ["tart"]) }
         let step = loginKeyStep
         switch step {
-        case .works, .dropInFails, .dropInIgnored:
-            guard case .data(let data)? = input, let line = String(data: data, encoding: .utf8)?.split(separator: "\n").first,
-                  line.hasPrefix("ssh-ed25519 ") else {
-                throw failure(GuestScripts.authorizedKeysExit)
-            }
-            let exit: Int32? = step == .dropInFails ? GuestScripts.dropInExit : step == .dropInIgnored ? GuestScripts.dropInIgnoredExit : nil
-            let undone = exit.map { script.contains("|| undo \($0)") && !script.contains("|| exit \($0)") } ?? false
-            lock.withLock {
-                authorized.append(String(line))
-                passwordLoginOff = !undone
-            }
-            if let exit {
-                throw failure(exit)
-            }
-            return succeeded()
         case .noSudo:
-            throw failure(GuestScripts.noSudoExit)
+            throw Self.exit(GuestScripts.noSudoExit)
         case .authorizedKeysFails:
-            throw failure(GuestScripts.authorizedKeysExit)
-        case .hangs:
-            try await Self.hang()
+            throw Self.exit(GuestScripts.authorizedKeysExit)
+        default:
+            break
+        }
+        guard case .data(let data)? = input, let line = String(data: data, encoding: .utf8)?.split(separator: "\n").first,
+              line.hasPrefix("ssh-ed25519 ") else {
+            throw Self.exit(GuestScripts.authorizedKeysExit)
+        }
+        if case .cut(let count, let end) = step {
+            return try await Self.end(end, output: try run(script, loginKey: String(line), steps: count))
+        }
+        return succeeded(try run(script, loginKey: String(line)))
+    }
+
+    private static func exit(_ code: Int32) -> ProcessRunnerError {
+        .failed(exitCode: code, stdout: "", stderr: "", command: ["tart"])
+    }
+
+    /// Runs the first `steps` steps of a guest script against this guest, or all of them, and returns what they
+    /// printed. A step that the guest's fault makes fail ends the script with the code after its `|| exit` or
+    /// `|| undo`, as the shell would, and an undo takes the drop-in out again unless the fault stops it.
+    func run(_ script: String, loginKey: String?, steps count: Int? = nil) throws -> String {
+        let steps = Self.steps(of: script)
+        var output = ""
+        for (index, step) in steps.prefix(count ?? steps.count).enumerated() {
+            if fails(step, at: index, of: steps), let orElse = Self.orElse(step) {
+                if orElse.call == "undo" {
+                    try undo(script)
+                }
+                throw Self.exit(orElse.code)
+            }
+            output += apply(step, loginKey: loginKey)
+        }
+        return output
+    }
+
+    private func fails(_ step: String, at index: Int, of steps: [String]) -> Bool {
+        switch (hostKeyStep, loginKeyStep) {
+        case (.restartFails, _):
+            return index > 0 && steps[index - 1].contains("systemctl restart") && !step.contains("systemctl restart")
+        case (_, .keyLoginOff):
+            return step.contains("pubkeyauthentication yes")
+        case (_, .dropInIgnored), (_, .undoFails):
+            return step.contains("passwordauthentication no")
+        case (_, .dropInFails):
+            let marker = "|| undo \(GuestScripts.dropInExit)"
+            return step.hasSuffix(marker) && steps.lastIndex { $0.hasSuffix(marker) } == index
+        default:
+            return false
+        }
+    }
+
+    /// What a step runs when it fails: `exit` or `undo`, and the code it passes.
+    private static func orElse(_ step: String) -> (call: String, code: Int32)? {
+        guard let range = step.range(of: "|| ", options: .backwards) else {
+            return nil
+        }
+        let words = step[range.upperBound...].split(separator: " ")
+        guard words.count == 2, let code = Int32(words[1]) else {
+            return nil
+        }
+        return (call: String(words[0]), code: code)
+    }
+
+    private func undo(_ script: String) throws {
+        guard loginKeyStep == .undoFails else {
+            lock.withLock { passwordLoginOff = false }
+            return
+        }
+        let body = script.components(separatedBy: "undo() {").dropFirst().first?.components(separatedBy: "\n}").first ?? ""
+        if let code = body.split(separator: "\n").compactMap({ Self.orElse(String($0)) }).first(where: { $0.call == "exit" })?.code {
+            throw Self.exit(code)
+        }
+    }
+
+    /// The commands of a guest script in the order the shell runs them on the path where every one succeeds: its
+    /// lines, each split where a `;` ends a command. A cut can fall after any of them.
+    static func steps(of script: String) -> [String] {
+        script.split(separator: "\n").flatMap { $0.split(separator: ";") }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// What one step does to the guest, read from its text so a script in another order leaves another guest, and what
+    /// it prints. sshd reads its files for each connection, as on macOS: a key or a drop-in applies the moment it is in
+    /// place. A step that deletes the image's ed25519 key, by name or by a pattern it does not exclude it from, leaves
+    /// sshd no host key.
+    private func apply(_ step: String, loginKey: String?) -> String {
+        lock.withLock {
+            if step.contains("ssh-keygen") {
+                stagedHostKey = Self.newKeyLine()
+            }
+            let deletes = step.hasPrefix("rm ") || step.contains(" rm ") || step.contains("-delete")
+            let namesEd25519 = step.contains("ssh_host_*") || step.contains("ssh_host_ed25519_key")
+            if deletes, namesEd25519, !step.contains("! -name ssh_host_ed25519_key ") {
+                guestHostKey = nil
+            }
+            if step.contains("mv"), step.contains("/etc/ssh/sand_host_key /etc/ssh/ssh_host_ed25519_key"), let stagedHostKey {
+                guestHostKey = stagedHostKey
+            }
+            if step.contains("systemctl restart"), hostKeyStepState == .restartFails {
+                sshdStopped = true
+            }
+            if step.contains(#">> "$HOME/.ssh/authorized_keys""#), let loginKey {
+                authorized.append(loginKey)
+            }
+            if step.contains(GuestScripts.dropIn), !step.contains("rm -f") {
+                passwordLoginOff = true
+            }
+            if step == "cat /etc/ssh/ssh_host_ed25519_key.pub" {
+                return (guestHostKey ?? "") + "\n"
+            }
+            if step.hasPrefix("echo \""), !step.contains(">&2") {
+                return String(step.dropFirst(6).dropLast()) + "\n"
+            }
+            return ""
         }
     }
 
@@ -376,7 +497,8 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
     }
 
     /// What OpenSSH does with StrictHostKeyChecking=yes: the key the server presents must be in the known-hosts file
-    /// under the alias, or the connection ends with exit 255 before anything is sent. Then the login: the key file's
+    /// under the alias, or the connection ends with exit 255 before anything is sent; an sshd with no host key at all
+    /// closes every connection. Then the login: the key file's
     /// public half must be authorized, and a password is refused once password login is off.
     private func refusal(_ call: Call) -> ProcessRunnerError? {
         let options = Self.options(call.arguments)
@@ -385,6 +507,9 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
             return connections >= impostorFrom ? impostor ?? guestHostKey : guestHostKey
         }
         let denied = ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "admin@10.0.0.2: Permission denied (publickey).\r\n", command: [call.executable])
+        guard presented != nil, !lock.withLock({ sshdStopped }) else {
+            return .failed(exitCode: 255, stdout: "", stderr: "Connection closed by 10.0.0.2 port 22\r\n", command: [call.executable])
+        }
         if options["StrictHostKeyChecking"] == "yes" {
             guard let path = options["UserKnownHostsFile"], let alias = options["HostKeyAlias"], let presented,
                   let known = try? String(contentsOfFile: path, encoding: .utf8),
@@ -397,7 +522,7 @@ final class FakeGuest: ProcessRunning, @unchecked Sendable {
                 return denied
             }
             lock.withLock { keyFiles.append(text) }
-            guard let line = Self.publicLine(ofPrivateKey: text), authorizedKeys.contains(line) else {
+            guard loginKeyStep != .keyLoginOff, let line = Self.publicLine(ofPrivateKey: text), authorizedKeys.contains(line) else {
                 return denied
             }
             return nil
