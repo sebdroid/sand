@@ -4,7 +4,7 @@ If sand runs on your own Mac, the Mac you sign in to and work on, it can start w
 
 Use the launchd daemon from [headless-mac.md](headless-mac.md) instead if sand has to run on a Mac that nobody signs in to, start at boot before anyone signs in, or run as an account of its own. For an EC2 Mac, read [ec2-mac.md](ec2-mac.md).
 
-If you only want sand to run while a Terminal window is open, you need none of this: start `sand run --config ~/sand.yml` in Terminal. macOS allows command-line tools run from Terminal or over SSH to reach the local network, so no question comes up then ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy), under "macOS considerations").
+If you only want sand to run while a Terminal window is open, you need none of this: start `sand run --config ~/.config/sand/config.yml` in Terminal. macOS allows command-line tools run from Terminal or over SSH to reach the local network, so no question comes up then ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy), under "macOS considerations").
 
 A CI job in a VM can reach services that listen on the Mac itself, such as a dev server or file sharing, and on your own Mac that may matter more than on a CI host. [Keeping jobs away from the Mac](guest-host-isolation.md) explains how to prevent that.
 
@@ -23,7 +23,7 @@ Open `docs/signed-in-mac/sand-agent-setup.sh` and look at the settings at its to
 
 | Setting | What it does |
 | --- | --- |
-| `SAND_CONFIG` | the config sand runs with, `~/sand.yml` unless you change it |
+| `SAND_CONFIG` | the config sand runs with, `~/.config/sand/config.yml` unless you change it; `install` makes its folder, readable only by you, when the folder is missing |
 | `SAND_TAG` and `SAND_SHA256` | the release to download and the SHA-256 of `sand-macos-arm64.tar.gz` from the [release page](https://github.com/sebdroid/sand/releases); the script checks the download against it |
 | `SAND_BIN` | a sand binary you already have, in place of the two above |
 | `WATCH_CONFIG` | passes `--watch-config`, so sand reloads a changed config by itself, as the README's [Reloading the config](../README.md#reloading-the-config) describes |
@@ -90,7 +90,7 @@ docs/signed-in-mac/sand-agent-setup.sh --phase status
 
 `status` exits 1 when something is wrong and says what. When sand has tried to reach its VMs over SSH since it last started and has not reached one, it says so in plain words and points to the alert and the setting above. It reads this from sand's log, so it counts only what sand has logged since its last `=== sand run start ===` line.
 
-For sand's own checks, which also load the GitHub App key, run `sand doctor --config ~/sand.yml` with the binary that `status` names.
+For sand's own checks, which also load the GitHub App key, run `sand doctor --config ~/.config/sand/config.yml` with the binary that `status` names.
 
 ## Stop, restart and upgrade
 
@@ -103,11 +103,11 @@ docs/signed-in-mac/sand-agent-setup.sh --phase start
 
 To upgrade, set the new `SAND_TAG` and `SAND_SHA256`, run `--phase install`, which moves the link in `~/.local/bin`, and then `--phase reload`. sand lets its running jobs finish and restarts itself on the new binary, as [Reloading the config](../README.md#reloading-the-config) describes. A changed `SAND_CONFIG`, `WATCH_CONFIG` or `SAND_BIN` changes the plist and needs `stop` and `start` instead.
 
-If sand was killed hard, `sand destroy --config ~/sand.yml` removes leftover VMs and the on-demand runners recorded in `~/.local/state/sand`.
+If sand was killed hard, `sand destroy --config ~/.config/sand/config.yml` removes leftover VMs and the on-demand runners recorded in `~/.local/state/sand`.
 
 ## Sign out, sleep and fast user switching
 
-- **Sign out.** launchd sends SIGTERM to your agents when you sign out ([Creating Launch Daemons and Agents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)), so sand tries to stop its VMs, and any running job is lost, as with `stop`. During a logout, `loginwindow` ends a process that does not quit with SIGKILL, which no process can catch ([TN2083](https://developer.apple.com/library/archive/technotes/tn2083/_index.html)), and how long it gives sand, and whether that is the 60 seconds of `ExitTimeOut`, has not been tried. If sand was killed before it finished, VMs can be left behind: after you sign in again, run `--phase stop`, then `sand destroy --config ~/sand.yml`, then `--phase start`. sand starts again by itself when you sign in, because the agent is still installed.
+- **Sign out.** launchd sends SIGTERM to your agents when you sign out ([Creating Launch Daemons and Agents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)), so sand tries to stop its VMs, and any running job is lost, as with `stop`. During a logout, `loginwindow` ends a process that does not quit with SIGKILL, which no process can catch ([TN2083](https://developer.apple.com/library/archive/technotes/tn2083/_index.html)), and how long it gives sand, and whether that is the 60 seconds of `ExitTimeOut`, has not been tried. If sand was killed before it finished, VMs can be left behind: after you sign in again, run `--phase stop`, then `sand destroy --config ~/.config/sand/config.yml`, then `--phase start`. sand starts again by itself when you sign in, because the agent is still installed.
 - **Sleep.** What system sleep does to sand and its VMs has not been tried, and the Apple pages linked here do not describe it. Expect a running job to be interrupted and queued jobs to wait until the Mac wakes. How GitHub treats a runner whose Mac slept has not been tried either. To keep the Mac awake, turn on "Prevent automatic sleeping when the display is off" in System Settings > Energy, or on a laptop "Prevent automatic sleeping on power adapter when the display is off" under Battery > Options ([Mac User Guide](https://support.apple.com/guide/mac-help/prevent-your-mac-from-sleeping-mchle41a6ccd/mac)). `caffeinate -i -w <pid>` in Terminal keeps the Mac from idle sleep until the process with that pid exits ([caffeinate(8)](https://keith.github.io/xcode-man-pages/caffeinate.8.html)), and `status` prints sand's pid.
 - **Fast user switching.** When someone else switches in, your session keeps running in the background ([Supporting Fast User Switching](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPMultipleUsers/Concepts/FastUserSwitching.html)), and so do sand and its VMs.
 

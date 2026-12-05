@@ -2,7 +2,7 @@
 # Settings. Each one has a sentence above it, and you choose by commenting lines in or out.
 
 # The config that sand runs with.
-SAND_CONFIG=$HOME/sand.yml
+SAND_CONFIG=$HOME/.config/sand/config.yml
 
 # The sand release to download, and the SHA-256 of its sand-macos-arm64.tar.gz from the release page.
 SAND_TAG=REPLACE_ME
@@ -302,6 +302,7 @@ phase_install() {
   for other in "$daemon_plist" "$shared_agent_plist"; do
     [[ ! -e $other ]] || die "$other is installed, so launchd already runs a sand on this Mac; two sands would not share its two macOS guests, so remove that one first"
   done
+  [[ -d ${config:h} ]] || mkdir -m 700 -p "${config:h}"
   [[ -f $config ]] || die "$config does not exist; put your config there or change SAND_CONFIG"
   prepare_work
   require_tart
