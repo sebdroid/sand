@@ -40,8 +40,8 @@ enum ReloadVerdict: Sendable {
     }
 }
 
-// The checks a candidate config passes before sand drains for it: the start checks, then the parts of
-// RunSetup.make that can throw.
+// The checks a candidate config passes before sand drains for it: the start checks and no unknown key, then the
+// parts of RunSetup.make that can throw.
 struct ReloadCheck: Sendable {
     let only: [String]
     let guestDetector: GuestOSDetector
@@ -51,7 +51,7 @@ struct ReloadCheck: Sendable {
 
     func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) -> ReloadVerdict {
         let config: Config
-        switch Self.startChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
+        switch Self.fileChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
         case .valid(let checked):
             config = checked
         case let invalid:
@@ -70,8 +70,9 @@ struct ReloadCheck: Sendable {
         return .valid(config)
     }
 
-    // The checks a start makes of the file itself: it loads, and the validator, --only and nothing to serve pass.
-    static func startChecks(_ snapshot: ConfigSnapshot, only: [String], validator: ConfigValidator) -> ReloadVerdict {
+    // The checks of the file itself: it loads, the validator, --only and nothing to serve pass, and it has no key sand
+    // does not know. A start only warns about such a key, so a mistyped one falls back to its default unnoticed.
+    static func fileChecks(_ snapshot: ConfigSnapshot, only: [String], validator: ConfigValidator) -> ReloadVerdict {
         let config: Config
         do {
             config = try Config.loadForCommand(snapshot)
@@ -79,10 +80,19 @@ struct ReloadCheck: Sendable {
             return .invalid(.content, describe(error))
         }
         let start = StartCheck(config, only: only, validator: validator)
-        guard start.problems.isEmpty else {
-            return .invalid(onlyKeyFileProblems(start, config: config) ? .environment : .content, start.problems)
+        let unknownKeys = config.keyIssues.filter { $0.severity == .warning }.map {
+            unknownKeyProblem("[\($0.severity.rawValue)] \($0.message)")
+        }
+        let problems = start.problems + unknownKeys
+        guard problems.isEmpty else {
+            return .invalid(unknownKeys.isEmpty && onlyKeyFileProblems(start, config: config) ? .environment : .content, problems)
         }
         return .valid(config)
+    }
+
+    static func unknownKeyProblem(_ line: String, program: String? = nil) -> String {
+        let who = program.map { "\($0), the program sand restarts with," } ?? "sand"
+        return "\(line) (a reload refuses a config with a key \(who) does not know)"
     }
 
     // A key file that lands after the config that names it comes right without a change to the config.

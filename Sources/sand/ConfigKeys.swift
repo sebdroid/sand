@@ -3,15 +3,13 @@ import Yams
 
 // Decoding ignores keys it does not know, so a mistyped key would silently fall back to its default.
 // This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types,
-// and warnings at the top level and in runners entries, so files that load today keep loading.
+// and warnings at the top level and anywhere in runners entries, so files that load today keep loading.
 indirect enum ConfigKeys: Sendable {
     case map([String: ConfigKeys])
     case list(ConfigKeys)
     case value
 
     static let topLevel = ["runners", "defaults", "runnerTypes", "github", "pollInterval"]
-
-    static let runnerEntry = ["name", "vm", "provisioner", "preRun", "postRun", "stopAfter", "healthCheck", "warm", "maxRunners", "idleTimeout"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -39,6 +37,40 @@ indirect enum ConfigKeys: Sendable {
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
+
+    static let githubProvisioner = ConfigKeys.map([
+        "appId": .value,
+        "clientId": .value,
+        "organization": .value,
+        "repository": .value,
+        "privateKeyPath": .value,
+        "runnerName": .value,
+        "extraLabels": .value,
+        "runnerGroup": .value,
+        "serverUrl": .value,
+        "registration": .value,
+    ])
+
+    // What provisioner.config holds depends on provisioner.type. An unknown type fails to load, so its config is left alone.
+    static func runnerEntry(provisionerType: String?) -> ConfigKeys {
+        let config: ConfigKeys = switch provisionerType.flatMap(Config.Provisioner.ProvisionerType.init(rawValue:)) {
+        case .script: .map(["run": .value])
+        case .github: githubProvisioner
+        case nil: .value
+        }
+        return .map([
+            "name": .value,
+            "vm": vm,
+            "provisioner": .map(["type": .value, "config": config]),
+            "preRun": .value,
+            "postRun": .value,
+            "stopAfter": .value,
+            "healthCheck": healthCheck,
+            "warm": .value,
+            "maxRunners": .value,
+            "idleTimeout": .value,
+        ])
+    }
 
     static let defaults = ConfigKeys.map([
         "vm": vm,
@@ -104,10 +136,10 @@ indirect enum ConfigKeys: Sendable {
             }
             switch key {
             case "runners":
-                let entry = ConfigKeys.map(Dictionary(uniqueKeysWithValues: runnerEntry.map { ($0, .value) }))
                 for (index, node) in items(value).enumerated() {
                     let label = scalar(node, "name").map { "runner \($0)" } ?? "runners[\(index)]"
-                    issues += check(node, entry, label: label, severity: .warning)
+                    let provisionerType = pairs(node)?.first { $0.key == "provisioner" }.flatMap { scalar($0.value, "type") }
+                    issues += check(node, runnerEntry(provisionerType: provisionerType), label: label, severity: .warning)
                 }
             case "defaults":
                 issues += check(value, defaults, label: "defaults", severity: .error)
@@ -156,8 +188,17 @@ indirect enum ConfigKeys: Sendable {
         }
     }
 
+    // A reload finds the unknown keys in the `validate` output of the program it restarts with by this text, at the
+    // start of a message or after its label, and that program can be an older or newer sand, so the text and where
+    // it sits must stay the same across versions.
+    static let unknownKeyText = "unknown key '"
+
+    static func namesAnUnknownKey(_ message: some StringProtocol) -> Bool {
+        message.hasPrefix(unknownKeyText) || message.contains(": \(unknownKeyText)")
+    }
+
     private static func unknown(_ key: String, known: [String], label: String?, severity: ConfigValidationIssue.Severity, prefix: String = "") -> ConfigValidationIssue {
-        var message = "unknown key '\(prefix)\(key)'"
+        var message = "\(unknownKeyText)\(prefix)\(key)'"
         if let suggestion = closest(to: key, in: known) {
             message += "; did you mean '\(prefix)\(suggestion)'?"
         } else {

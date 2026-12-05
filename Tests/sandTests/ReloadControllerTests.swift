@@ -83,6 +83,48 @@ struct ReloadControllerTests {
         #expect(f.lines.count("stays unapplied until it changes again or sand gets SIGHUP") == 2)
     }
 
+    // A start accepts an unknown key with a warning, so the running config can have one, and then a forced
+    // reload of the same file must still refuse it.
+    @Test func aSIGHUPOnAnUnchangedFileWithAnUnknownKeyIsRefusedAndSandServesOn() async throws {
+        let running = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let root = TemporaryFolders.path("reload-unknown-key")
+        let file = FakeConfigFile(running)
+        let drain = FakeDrain()
+        let lines = try LogLines()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(running),
+            watch: true,
+            read: file.read,
+            checker: FullReloadCheck(
+                base: ReloadCheck(
+                    only: [],
+                    guestDetector: GuestOSDetector(tartHome: root.appendingPathComponent("tart")),
+                    stateDirectory: root.appendingPathComponent("state/sand"),
+                    logger: Logger(label: "test", minimumLevel: .critical),
+                    missingCommands: { _ in [] }
+                ),
+                child: nil
+            ),
+            launchPath: "/usr/local/bin/sand",
+            clock: ManualDemandClock().clock,
+            sleep: { _ in },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+        await controller.attach(drain: drain, holdsStateLock: false)
+
+        #expect(await controller.handle(.hangup) == nil)
+        #expect(await controller.handle(.tick) == nil)
+        #expect(await controller.handle(.hangup) == nil)
+
+        #expect(await drain.events.isEmpty)
+        #expect(await !controller.isDraining)
+        #expect(await controller.running == ReloadSamples.snapshot(running))
+        let sha = ReloadSamples.snapshot(running).sha256
+        #expect(lines.count("[error] sand.reload config \(ReloadSamples.path) (sha256 \(sha)) not applied: [warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)") == 2)
+        #expect(lines.count("reload refused: \(ReloadSamples.path) (sha256 \(ReloadSamples.snapshot(running).shortSHA)) is not valid: [warning] unknown key 'pollIntervall'") == 2)
+        #expect(lines.count("config change in") == 0)
+    }
+
     @Test func aSIGHUPOnAMissingFileIsRefused() async throws {
         let f = try await ControllerFixture()
         f.file.set(nil)

@@ -209,6 +209,39 @@ struct ServeLoopTests {
         #expect(start.rejected == nil)
     }
 
+    // The file can gain an unknown key after the reload's last check, while sand stops its VMs before the restart.
+    @Test func aProcessStartedByAReloadServesTheCarriedConfigWhenTheFileGainedAnUnknownKey() throws {
+        let lines = try LogLines()
+        let yaml = ReloadSamples.third + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink))
+        #expect(start.snapshot.sha256 == ConfigFile.sha256(Data(ReloadSamples.second.utf8)))
+        #expect(start.rejected?.snapshot.sha256 == ConfigFile.sha256(Data(yaml.utf8)))
+        #expect(start.rejected?.kind == .content)
+        #expect(start.rejected?.problems == ["[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)"])
+        #expect(lines.count("not applied: [warning] unknown key 'pollIntervall'") == 1)
+    }
+
+    // A reload never carries a file with an unknown key, but a sand from before reloads refused one could.
+    @Test func aProcessStartedByAReloadOfTheSameFileServesItDespiteAnUnknownKey() throws {
+        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(yaml), logger: logger)
+        #expect(start.snapshot.data == Data(yaml.utf8))
+        #expect(start.rejected == nil)
+        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?"])
+    }
+
+    @Test func aStartOnAFileWithAnUnknownKeyServesItWithAWarning() throws {
+        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger)
+        #expect(start.snapshot.data == Data(yaml.utf8))
+        #expect(start.rejected == nil)
+        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?")])
+        #expect(StartCheck(start.config, only: [], validator: validator).problems.isEmpty)
+    }
+
     @Test func withoutACarryAnInvalidFileStillFailsTheStart() throws {
         let path = try writeTempFile(contents: "runners: [\n").path
         #expect(throws: CommandFailure.self) { try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger) }
@@ -346,6 +379,49 @@ struct ServeLoopTests {
             return
         }
         #expect(problems == ["[error] \(ReloadSamples.path): runnerTypes: unknown key"])
+    }
+
+    // The running sand can be older than the program behind the launch path, and know fewer or other keys.
+    @Test func aPassingValidateThatWarnsOfAnUnknownKeyIsAContentProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
+        }
+        let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["[warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'? (a reload refuses a config with a key /usr/local/bin/sand, the program sand restarts with, does not know)"])
+        #expect(runner.calls.count == 1)
+    }
+
+    @Test func aPassingValidateWithAnotherWarningIsNoProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
+        }
+        #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+    }
+
+    @Test func aWarningWhoseRunnerNameHoldsTheUnknownKeyTextIsNoProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
+        }
+        #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+    }
+
+    @Test func aValidateThatExitsOneAlsoNamesItsUnknownKeys() async {
+        let runner = FakeValidate { _ in
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "sand validate found issues:\n- [warning] unknown key 'pollIntervall'; did you mean 'pollInterval'?\n- [error] runners must not be empty.\n", stderr: "", command: ["sand"])
+        }
+        let verdict = await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == [
+            "[error] runners must not be empty.",
+            "[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key /usr/local/bin/sand, the program sand restarts with, does not know)",
+        ])
     }
 
     @Test func aConfigTheNewProgramCannotLoadIsAContentProblemFromStderr() async {

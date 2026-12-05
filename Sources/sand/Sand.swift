@@ -141,34 +141,47 @@ struct Run: AsyncParsableCommand {
         var rejected: ReloadRejection?
     }
 
-    // The config sand starts on. A process started by a reload whose file no longer passes serves the content the
-    // reload checked, so a file broken during the restart cannot leave the host without sand. The file's problems
-    // are logged as the reload logs them, and handed to the controller so it does not log them a second time.
+    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
+    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
+    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
+    // them, and handed to the controller so it does not log them a second time.
     static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
         var file: ConfigSnapshot?
         do {
             let snapshot = try ConfigFile.readForCommand(path: path)
             file = snapshot
             let config = try Config.loadForCommand(snapshot)
-            return StartConfig(snapshot: snapshot, config: config, warnings: try check(config, path: path, only: only, validator: validator))
+            let warnings = try check(config, path: path, only: only, validator: validator)
+            if let carry, carry.sha256 != snapshot.sha256, config.keyIssues.contains(where: { $0.severity == .warning }),
+               let carried = carried(carry, file: snapshot, error: nil, path: path, only: only, validator: validator, logger: logger) {
+                return carried
+            }
+            return StartConfig(snapshot: snapshot, config: config, warnings: warnings)
         } catch {
-            guard let carried = carry?.snapshot(path: path), let config = try? Config.loadForCommand(carried),
-                  let warnings = try? check(config, path: path, only: only, validator: validator) else {
+            guard let carried = carried(carry, file: file, error: error, path: path, only: only, validator: validator, logger: logger) else {
                 throw error
             }
-            var rejected: ReloadRejection?
-            if let file, case .invalid(let kind, let problems) = ReloadCheck.startChecks(file, only: only, validator: validator) {
-                let rejection = ReloadRejection(snapshot: file, kind: kind, problems: problems)
-                ReloadController.logRejection(rejection, logger: logger)
-                rejected = rejection
-            } else {
-                for problem in ReloadCheck.describe(error) {
-                    logger.error("config \(carried.path) not applied: \(problem)")
-                }
-            }
-            logger.warning("serving the config the reload checked (sha256 \(carried.shortSHA)) until \(carried.path) changes again or sand gets SIGHUP")
-            return StartConfig(snapshot: carried, config: config, warnings: warnings, rejected: rejected)
+            return carried
         }
+    }
+
+    private static func carried(_ carry: ReloadCarry?, file: ConfigSnapshot?, error: Error?, path: String, only: [String], validator: ConfigValidator, logger: Logger) -> StartConfig? {
+        guard let carried = carry?.snapshot(path: path), let config = try? Config.loadForCommand(carried),
+              let warnings = try? check(config, path: path, only: only, validator: validator) else {
+            return nil
+        }
+        var rejected: ReloadRejection?
+        if let file, case .invalid(let kind, let problems) = ReloadCheck.fileChecks(file, only: only, validator: validator) {
+            let rejection = ReloadRejection(snapshot: file, kind: kind, problems: problems)
+            ReloadController.logRejection(rejection, logger: logger)
+            rejected = rejection
+        } else if let error {
+            for problem in ReloadCheck.describe(error) {
+                logger.error("config \(carried.path) not applied: \(problem)")
+            }
+        }
+        logger.warning("serving the config the reload checked (sha256 \(carried.shortSHA)) until \(carried.path) changes again or sand gets SIGHUP")
+        return StartConfig(snapshot: carried, config: config, warnings: warnings, rejected: rejected)
     }
 
     // The checks sand run makes before it starts anything. Returns the warnings to log. An --only name the config

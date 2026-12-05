@@ -61,6 +61,43 @@ import Testing
         #expect(problems.allSatisfy { $0.hasPrefix("[error] ") })
     }
 
+    @Test func anUnknownTopLevelKeyIsAContentProblemNamingTheKey() {
+        let verdict = checker().check(snapshot(Self.script + "\npollIntervall: 30s\n"), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)"])
+    }
+
+    @Test func anUnknownKeyInARunnersEntryIsAContentProblemNamingTheEntry() {
+        let verdict = checker().check(snapshot(Self.script + "\n    stopafter: 3\n"), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'? (a reload refuses a config with a key sand does not know)"])
+    }
+
+    @Test func anUnknownKeyBelowARunnersEntryIsAContentProblemNamingItsPath() {
+        let yaml = Self.script.replacingOccurrences(of: "{ run: \"true\" }", with: "{ run: \"true\", rnu: x }")
+        let verdict = checker().check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[warning] runner slot: unknown key 'provisioner.config.rnu'; did you mean 'provisioner.config.run'? (a reload refuses a config with a key sand does not know)"])
+    }
+
+    @Test func aTopLevelKeyThatStartsWithXDashIsNoProblem() {
+        let yaml = "x-golden: &golden { source: { type: local, name: golden } }\n" + Self.script.replacingOccurrences(of: "{ source: { type: local, name: golden } }", with: "*golden")
+        guard case .valid(let config) = checker().check(snapshot(yaml), holdsStateLock: false) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+        #expect(config.runners.first?.vm.source.name == "golden")
+    }
+
     @Test func anUnparseableFileComesBackWithTheLoadText() {
         let verdict = checker().check(snapshot("runners: [\n"), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
@@ -144,6 +181,16 @@ import Testing
             Issue.record("expected a content problem")
             return
         }
+    }
+
+    @Test func aMissingKeyFileNextToAnUnknownKeyIsAContentProblemThatNamesBoth() throws {
+        let root = TemporaryFolders.path("reload-key")
+        guard case .invalid(.content, let problems) = Self.keyCheck(root, key: "gone.pem", extra: "\npollIntervall: 30s") else {
+            Issue.record("expected a content problem")
+            return
+        }
+        #expect(problems.count == 2)
+        #expect(problems.last?.hasPrefix("[warning] unknown key 'pollIntervall'") == true)
     }
 
     @Test func aCandidateThatStartsServingOnDemandWhileAnotherHolderHasTheLockIsAProblem() throws {
