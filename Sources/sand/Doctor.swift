@@ -128,7 +128,7 @@ struct Doctor: AsyncParsableCommand {
             let detector = GuestOSDetector()
             let validator = ConfigValidator(detector: detector)
             var issues = validator.validate(config)
-            issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
+            issues.append(contentsOf: validator.validateMacOSGuests(config))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             issues.append(contentsOf: Self.checkRunnerShare(config))

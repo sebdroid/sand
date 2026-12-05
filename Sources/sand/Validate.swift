@@ -29,7 +29,7 @@ struct Validate: ParsableCommand {
         let validator = ConfigValidator(detector: detector)
         let issues = validator.validate(config)
             + validator.validateOnly(only, config: config)
-            + validator.validateMacOSGuests(config, detector: detector, only: only)
+            + validator.validateMacOSGuests(config, only: only)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
         let failed = issues.contains { $0.severity == .error }
         print(Self.heading(issues: issues, location: location))

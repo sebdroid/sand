@@ -97,9 +97,9 @@ Every line about the drain starts with `drain to stop`: `drain to stop: started 
 
 Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand prepare` only pulls images that are missing. `sand run --dry-run`, the upstream project's name for it, still works and logs that it is now `sand prepare`.
 
-`sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests. In that check, a runner type whose guest sand cannot tell counts as macOS.
+More than two warm VMs that are known to boot macOS, from `vm.guest` or from Tart's copy of the image, is an error. `sand validate` and `sand doctor` report it, `sand run` and `sand prepare` refuse to start, and a reload refuses the config. When the count passes two only because sand cannot tell some guests yet, which counts each of them as macOS, it is a warning that asks you to set `vm.guest`. A config that only warned at its first start, before its images were pulled, is refused at a later start once sand can tell that they boot macOS. So is a config where the warm macOS VMs take both slots while on-demand macOS runners are configured, since those never boot while the warm VMs run.
 
-If more than two warm VMs boot macOS guests, `sand run` starts two of them, and the others wait for a free slot instead of failing to boot. A VM whose image still has to be pulled joins that line only once the pull is done, because only then can sand tell which guest it boots, and a VM whose guest sand still cannot tell after the pull counts as macOS. Each VM keeps its slot until it stops, so a waiting VM starts only after one of the first ones ends. On-demand VMs share whatever slots the warm ones leave free.
+A warm VM whose guest sand could not tell at the start waits for a free slot when it turns out to boot macOS and both slots are taken. A VM whose image still has to be pulled joins that line only once the pull is done, because only then can sand tell which guest it boots, and a VM whose guest sand still cannot tell after the pull counts as macOS. Each VM keeps its slot until it stops, so a waiting VM starts only after one of the others ends. On-demand VMs share whatever slots the warm ones leave free.
 
 ## Runner registration
 

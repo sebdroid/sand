@@ -8,7 +8,7 @@ struct StartCheck {
     let nothingToServe: String?
 
     init(_ config: Config, only: [String], validator: ConfigValidator) {
-        let issues = validator.validate(config)
+        let issues = validator.validate(config) + validator.validateMacOSGuests(config, only: only)
         warnings = issues.filter { $0.severity == .warning }
         errors = issues.filter { $0.severity == .error }
         unknownOnly = validator.validateOnly(only, config: config)
