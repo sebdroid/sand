@@ -248,6 +248,56 @@ final class MacOSSlotsTests {
         #expect(await slots.holders() == [.warm("a"), .warm("b")])
     }
 
+    @Test func aLeftoverTakesItsEntrysOwnSlotSoASecondWarmEntryStillBoots() async throws {
+        let slots = MacOSSlots(warmReservations: ["a", "b"])
+
+        try #require(await slots.adoptLeftover("a") == .warm("a"))
+        #expect(try await slots.acquireWarm("b", guest: .macos, logger: quietLogger))
+        #expect(try await slots.acquireWarm("a", guest: .macos, logger: quietLogger))
+
+        #expect(await slots.holders() == [.warm("a"), .warm("b")])
+        #expect(await slots.freeForOnDemand() == 0)
+    }
+
+    @Test func aLeftoverPastItsEntrysPlaceIsKeptWithoutCountingTwiceAndConfigOrderHolds() async throws {
+        let slots = MacOSSlots(warmReservations: ["a", "b", "c"])
+        try #require(await slots.adoptLeftover("a") == .warm("a"))
+        try #require(await slots.adoptLeftover("b") == .warm("b"))
+        try #require(await slots.adoptLeftover("c") == .kept("c"))
+        #expect(await slots.freeForOnDemand() == 0)
+        await slots.release(.warm("a"))
+        #expect(await slots.freeForOnDemand() == 0)
+        #expect(await slots.takeOnDemand("od1") == false)
+
+        await slots.release(.kept("c"))
+
+        #expect(await slots.freeForOnDemand() == 0)
+        #expect(try await slots.acquireWarm("c", guest: .macos, logger: quietLogger))
+        #expect(await slots.holders() == [.warm("b"), .warm("c")])
+    }
+
+    @Test func aKeptLeftoverDoesNotHoldItsReservationAsWell() async throws {
+        let slots = MacOSSlots(warmReservations: ["a", "c"])
+        await slots.addKept("macos-od1")
+        #expect(await slots.adoptLeftover("c") == .kept("c"))
+        await slots.release(.kept("macos-od1"))
+
+        #expect(try await slots.acquireWarm("a", guest: .linux, logger: quietLogger) == false)
+
+        #expect(await slots.holders() == [.kept("c")])
+        #expect(await slots.freeForOnDemand() == 1)
+    }
+
+    @Test func anAdoptedSlotGoesWhenTheEntrysImageTurnsOutToBeLinux() async throws {
+        let slots = MacOSSlots(warmReservations: ["a"])
+        #expect(await slots.adoptLeftover("a") == .warm("a"))
+
+        #expect(try await slots.acquireWarm("a", guest: .linux, logger: quietLogger) == false)
+
+        #expect(await slots.holders().isEmpty)
+        #expect(await slots.freeForOnDemand() == 2)
+    }
+
     @Test func everyReleaseIsAChange() async throws {
         let slots = MacOSSlots(warmReservations: [])
         let changes = await slots.changes()

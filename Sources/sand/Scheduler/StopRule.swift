@@ -50,7 +50,8 @@ enum StopRule {
         }
     }
 
-    // A runner whose ID sand never received never ran run.sh, so it can hold no job.
+    // Each runner found under the exact recorded name is deleted by its ID, and a 422 for any of them still means
+    // busy: a token runner never reports its ID, so it can be found this way while it runs a job.
     private static func deleteByName(_ registration: RecordedRegistration, registrations: RunnerRegistrations) async -> StopOutcome {
         switch await registrations.find(registration) {
         case .none:

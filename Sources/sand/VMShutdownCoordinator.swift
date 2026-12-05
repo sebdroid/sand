@@ -3,6 +3,8 @@ import Foundation
 actor VMShutdownCoordinator {
     private var activeName: String?
     private var started = true
+    private var leftover = false
+    private var sparingLeftovers = false
     private var cleanupTask: Task<Void, Never>?
     private var deregistration: (@Sendable () async -> Void)?
     private var deregistrationTask: Task<Void, Never>?
@@ -18,10 +20,42 @@ actor VMShutdownCoordinator {
     func activate(name: String, started: Bool = true) {
         activeName = name
         self.started = started
+        leftover = false
         cleanupTask = nil
         deregistration = nil
         deregistrationTask = nil
         logger.info("shutdown coordinator activated for VM \(name)")
+    }
+
+    // A VM an earlier sand left, which a signal shutdown stops like any other. A restart for a reload leaves it to
+    // the new process, which waits for its job the same way.
+    func activateLeftover(name: String, deregistration: @escaping @Sendable () async -> Void) {
+        guard !sparingLeftovers else {
+            return
+        }
+        activate(name: name)
+        leftover = true
+        self.deregistration = deregistration
+    }
+
+    // Once the wait for a leftover ends, so a later cleanup cannot act on its name.
+    func deactivate() {
+        guard cleanupTask == nil else {
+            return
+        }
+        activeName = nil
+        leftover = false
+        deregistration = nil
+        deregistrationTask = nil
+    }
+
+    func spareLeftovers() {
+        sparingLeftovers = true
+        guard leftover, cleanupTask == nil else {
+            return
+        }
+        logger.info("leaving leftover VM \(activeName ?? "?") to the restarted sand")
+        deactivate()
     }
 
     func starting() {

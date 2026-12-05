@@ -22,6 +22,8 @@ actor MacOSSlots {
     private let capacity: Int
     private var held: [Holder] = []
     private var pendingWarm: [String] = []
+    private let reservationOrder: [String]
+    private var adoptedKept: Set<String> = []
     private var foreign: [String] = []
     private var waiters: [String: CheckedContinuation<Void, Error>] = [:]
     private var changeContinuations: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -31,16 +33,21 @@ actor MacOSSlots {
         for name in warmReservations where !pendingWarm.contains(name) {
             pendingWarm.append(name)
         }
+        reservationOrder = pendingWarm
     }
 
     func acquireWarm(_ name: String, guest: GuestOS?, logger: Logger) async throws -> Bool {
-        if held.contains(.warm(name)) {
-            return true
-        }
         if guest == .linux {
             pendingWarm.removeAll { $0 == name }
-            grantWaiting()
+            if held.contains(.warm(name)) {
+                release(.warm(name))
+            } else {
+                grantWaiting()
+            }
             return false
+        }
+        if held.contains(.warm(name)) {
+            return true
         }
         if !pendingWarm.contains(name) {
             pendingWarm.append(name)
@@ -76,7 +83,12 @@ actor MacOSSlots {
             pendingWarm.removeAll { $0 == name }
             held.removeAll { $0 == holder }
             waiters.removeValue(forKey: name)?.resume(throwing: CancellationError())
-        case .onDemand, .kept:
+        case let .kept(name):
+            held.removeAll { $0 == holder }
+            if adoptedKept.remove(name) != nil, !pendingWarm.contains(name) {
+                restoreReservation(name)
+            }
+        case .onDemand:
             held.removeAll { $0 == holder }
         }
         grantWaiting()
@@ -94,6 +106,28 @@ actor MacOSSlots {
         }
         held.append(.onDemand(name))
         return true
+    }
+
+    // A leftover VM of a warm entry that runs at start. It takes the entry's own warm slot when the entry's place in
+    // config order lets it have one, and the next VM boots under that slot, so one slot never stands for two VMs.
+    // Otherwise it is held as kept, and the entry's reservation waits until the kept slot is released.
+    func adoptLeftover(_ name: String) -> Holder {
+        if held.contains(.warm(name)) {
+            return .warm(name)
+        }
+        if pendingWarm.contains(name) ? canGrant(name) : held.count + pendingWarm.count < capacity {
+            grant(name)
+            return .warm(name)
+        }
+        if pendingWarm.contains(name) {
+            pendingWarm.removeAll { $0 == name }
+        }
+        adoptedKept.insert(name)
+        foreign.removeAll { $0 == name }
+        if !held.contains(.kept(name)) {
+            held.append(.kept(name))
+        }
+        return .kept(name)
     }
 
     func addKept(_ name: String) {
@@ -138,6 +172,14 @@ actor MacOSSlots {
     private func grant(_ name: String) {
         pendingWarm.removeAll { $0 == name }
         held.append(.warm(name))
+    }
+
+    private func restoreReservation(_ name: String) {
+        guard let rank = reservationOrder.firstIndex(of: name) else {
+            return
+        }
+        let index = pendingWarm.firstIndex { reservationOrder.firstIndex(of: $0).map { $0 > rank } ?? true } ?? pendingWarm.endIndex
+        pendingWarm.insert(name, at: index)
     }
 
     private func grantWaiting() {

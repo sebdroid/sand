@@ -102,7 +102,7 @@ struct ServeLoopTests {
         try await f.reload()
 
         try await f.waitFor("the second setup") { f.setup(2) != nil }
-        let order = ["make 1", "stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
+        let order = ["make 1", "restart stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
         #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
 
         let call = try #require(f.replacer.all.first)

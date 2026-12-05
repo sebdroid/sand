@@ -260,9 +260,14 @@ struct Run: AsyncParsableCommand {
         return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
     }
 
-    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil) async {
+    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil, sparingLeftovers: Bool = false) async {
         // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
         work.cancel()
+        if sparingLeftovers {
+            for coordinator in coordinators {
+                await coordinator.spareLeftovers()
+            }
+        }
         await withTaskGroup(of: Void.self) { group in
             if let scheduler {
                 group.addTask {

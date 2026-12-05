@@ -436,3 +436,52 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         #expect(!host.isListed("slot"))
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct LeftoverShutdownTests {
+    @Test func aSignalDuringALeftoverWaitDestroysTheVMAndRemovesTheRecordOnceItsRunnerIsDeleted() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"), .deleted)
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        await Run.stopRunners(work, controls: [f.control], coordinators: [f.coordinator])
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.count("DELETE 42") == 2)
+        #expect(!f.exists(url))
+        #expect(f.count("tart clone") == 0)
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func aLeftoverFoundAfterARestartBeganIsLeftToTheRestartedSand() async throws {
+        let f = try WarmLeftoverFixture()
+        try await f.leftover()
+        let called = OnceFlag()
+        await f.coordinator.spareLeftovers()
+
+        await f.coordinator.activateLeftover(name: WarmLeftoverFixture.vm) { called.set() }
+        await f.coordinator.cleanup(reason: "signal shutdown")
+        await f.coordinator.deregister()
+
+        #expect(f.host.isRunning(WarmLeftoverFixture.vm))
+        #expect(f.count("tart stop") == 0 && f.count("tart delete") == 0)
+        #expect(!called.isSet)
+    }
+
+    @Test func aSignalWhileGitHubStillCallsTheRunnerBusyKeepsTheRecordForTheNextStart() async throws {
+        let f = try WarmLeftoverFixture()
+        f.registrations.onDelete(.busy("running a job"))
+        try await f.leftover()
+        let url = try f.write(warmRecord())
+        let work = f.start()
+        try await f.waitForWait()
+
+        await Run.stopRunners(work, controls: [f.control], coordinators: [f.coordinator])
+
+        #expect(!f.host.isListed(WarmLeftoverFixture.vm))
+        #expect(f.exists(url))
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+}

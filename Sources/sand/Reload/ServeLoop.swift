@@ -21,7 +21,15 @@ protocol RunningSetup: Sendable {
     var holdsStateLock: Bool { get }
     func run() async throws
     func stop(_ work: Task<Void, Error>) async
+    // A restart for a reload. A leftover VM whose job a slot still waits for is left to the new process.
+    func stopForRestart(_ work: Task<Void, Error>) async
     func close()
+}
+
+extension RunningSetup {
+    func stopForRestart(_ work: Task<Void, Error>) async {
+        await stop(work)
+    }
 }
 
 @available(macOS 15.0, *)
@@ -32,6 +40,10 @@ extension RunSetup: RunningSetup {
 
     func stop(_ work: Task<Void, Error>) async {
         await Run.stopRunners(work, controls: controls, coordinators: coordinators, scheduler: scheduler)
+    }
+
+    func stopForRestart(_ work: Task<Void, Error>) async {
+        await Run.stopRunners(work, controls: controls, coordinators: coordinators, scheduler: scheduler, sparingLeftovers: true)
     }
 }
 
@@ -113,7 +125,7 @@ struct ServeLoop: Sendable {
 
     // False when the runners had not stopped within the limit, as the shutdown watchdog counts it.
     private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> Bool {
-        let stopping = Task { await setup.stop(work) }
+        let stopping = Task { await setup.stopForRestart(work) }
         let sleep = sleep
         let limit = cleanupLimit
         let sleeper = Task { try? await sleep(limit) }

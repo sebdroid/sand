@@ -495,7 +495,7 @@ private func makeGitHubRunner(
     return RunnerFixture(runner: runner, commands: commands, logPath: logPath)
 }
 
-/// Answers the calls of one github provisioner run, and of deleting the runner by name at teardown.
+/// Answers the calls of one github provisioner run, and of deleting the runner at teardown.
 private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String) {
     answerTokenExchange(api)
     api.on("POST", "https://api.github.com/orgs/org/actions/runners/registration-token", status: 201, body: #"{"token":"registration-secret"}"#)
@@ -559,11 +559,9 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
 
         let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
         let name = try #require(try jitConfigBody(request)["name"] as? String)
-        #expect(Array(api.urls.suffix(2)) == [
-            "https://api.github.com/orgs/org/actions/runners?name=\(name)",
-            "https://api.github.com/orgs/org/actions/runners/42"
-        ])
+        #expect(api.urls.last == "https://api.github.com/orgs/org/actions/runners/42")
         #expect(api.methods.last == "DELETE")
+        #expect(!api.urls.contains("https://api.github.com/orgs/org/actions/runners?name=\(name)"))
     }
 
     @Test func tokenRegistrationRunsTodaysConfigShCommands() async throws {

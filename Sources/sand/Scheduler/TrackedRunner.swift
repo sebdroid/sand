@@ -63,6 +63,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var vetoUntil: ContinuousClock.Instant?
     private var nextRetry: ContinuousClock.Instant?
     private var lastAnswer = "no answer yet"
+    private var answered = false
     private var namesTaken = 0
     private var shuttingDown = false
     private var registrationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -369,7 +370,9 @@ actor TrackedRunner: OnDemandRunnerEvents {
                 await remove()
             }
         case .vmGone:
-            if clock.date().timeIntervalSince(record.phaseSince) >= Self.vmGoneLimit {
+            // GitHub is asked at least once by this process, so a host that was off for a day gives up nothing
+            // GitHub would have agreed to delete.
+            if answered, clock.date().timeIntervalSince(record.phaseSince) >= Self.vmGoneLimit {
                 let id = record.runnerId.map { "\($0) " } ?? ""
                 logger.error("gave up deleting runner \(id)(\(record.runnerName ?? "")) at \(DoctorJobs.describe(record.scope)): \(lastAnswer); delete it in GitHub's runner settings")
                 await records.remove(vm: vm)
@@ -457,6 +460,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         let endedBeforeDelete = sessionEnded && !retriedSoonAfterEnd
         let outcome = await StopRule.apply(registration, registrations: registrations)
         operating = false
+        answered = true
         if shuttingDown {
             await recordDuringShutdown(outcome, of: registration)
             return
