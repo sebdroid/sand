@@ -222,6 +222,7 @@ struct Destroy: AsyncParsableCommand {
                     delegate: SilentRunnerDelegate(),
                     clock: .system,
                     retryInterval: deadline,
+                    waits: false,
                     logger: logger
                 )))
             }
@@ -288,6 +289,7 @@ struct Destroy: AsyncParsableCommand {
                 delegate: SilentRunnerDelegate(),
                 clock: .system,
                 retryInterval: deadline,
+                waits: false,
                 logger: logger
             ))
         }

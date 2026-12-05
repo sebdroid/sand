@@ -15,7 +15,6 @@ struct WarmRecordFile: Codable, Sendable, Equatable {
 enum WarmRecords {
     static let folderName = "warm"
     static let retryInterval = WarmDrainHandle.retryInterval
-    static let waitingRepeat: Duration = .seconds(600)
 
     struct Found: Sendable {
         let url: URL
@@ -356,7 +355,7 @@ actor WarmLeftovers {
     private let slots: MacOSSlots?
     private let waitsForMissingApp: Bool
     private let calls: StateFileCalls
-    private let clock: DemandClock
+    nonisolated let clock: DemandClock
     private let runningVMs: RunningVMs
     nonisolated let sleep: Sleep
     nonisolated let askSleep: Sleep
@@ -371,7 +370,6 @@ actor WarmLeftovers {
     private var lockFailed = false
     private var activated = false
     private var read = false
-    private var waitingSince: ContinuousClock.Instant?
     private var lastWaitingLine: ContinuousClock.Instant?
 
     init(
@@ -413,7 +411,6 @@ actor WarmLeftovers {
     // Returns once the slot may clone. Only cancellation ends it otherwise.
     func settle() async throws {
         defer {
-            waitingSince = nil
             lastWaitingLine = nil
             runningVMs.leftoverGone(vm)
         }
@@ -422,7 +419,6 @@ actor WarmLeftovers {
             if await pass() {
                 break
             }
-            logWaiting()
             do {
                 try await sleep(WarmRecords.retryInterval)
             } catch {
@@ -652,11 +648,6 @@ actor WarmLeftovers {
         default:
             await tracker.tick()
         }
-        if entry.acting, await tracker.phase == .kept, waitingSince == nil {
-            waitingSince = clock.instant()
-            lastWaitingLine = clock.instant()
-            logger.info("waiting for runner \(entry.record.runnerName ?? "?") in leftover VM \(vm) to finish its job before booting a new VM")
-        }
         return await makeDurable(entry)
     }
 
@@ -697,8 +688,7 @@ actor WarmLeftovers {
         }
         if RecordCleanup.runs(record, listed: listed) {
             let now = clock.instant()
-            if waitingSince == nil || lastWaitingLine.map({ now - $0 >= RecordCleanup.missingAppRepeat }) ?? true {
-                waitingSince = waitingSince ?? now
+            if lastWaitingLine.map({ now - $0 >= RecordCleanup.missingAppRepeat }) ?? true {
                 lastWaitingLine = now
                 logger.error("\(RecordCleanup.missingApp(record)); keeping VM \(vm). Delete it with tart delete \(vm) once its job is done, or run sand destroy with the config that names the App")
             }
@@ -743,18 +733,6 @@ actor WarmLeftovers {
                 await store.remove(vm: vm)
             }
         }
-    }
-
-    private func logWaiting() {
-        guard let waitingSince, let lastWaitingLine else {
-            return
-        }
-        let now = clock.instant()
-        guard now - lastWaitingLine >= WarmRecords.waitingRepeat else {
-            return
-        }
-        self.lastWaitingLine = now
-        logger.info("still waiting for leftover VM \(vm) (\(DoctorJobs.describe(now - waitingSince)))")
     }
 
     private func releaseAdoptedKept() async {

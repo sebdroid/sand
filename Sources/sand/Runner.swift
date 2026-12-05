@@ -309,20 +309,19 @@ struct Runner: Sendable {
             return
         }
         logger.info("health check of \(vmName) failed during a job (\(message)); asking GitHub before the VM goes")
+        var wait = BusyWait(runner: live.name, vm: vmName)
         while !Task.isCancelled {
-            switch await live.ask() {
-            case .gone:
+            let outcome = await live.ask()
+            guard outcome != .gone else {
                 return
-            case .busy(let reason):
-                logger.info("keeping VM \(vmName) while GitHub says runner \(live.name) is busy: \(reason)")
-            case .retry(let reason):
-                logger.info("keeping VM \(vmName) while GitHub cannot be asked about runner \(live.name): \(reason)")
             }
+            wait.answered(outcome, at: live.clock.instant(), logger: logger)
             do {
                 try await live.sleep(WarmRecords.retryInterval)
             } catch {
                 return
             }
+            wait.remind(at: live.clock.instant(), logger: logger)
             guard await teardown.isRunning(vmName) else {
                 return
             }
@@ -436,11 +435,11 @@ struct Runner: Sendable {
                 }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
-                let liveSleep: WarmLeftovers.Sleep = leftovers?.sleep ?? Runner.sleep
                 let live = LiveRegistration(
                     name: runnerName,
                     registrations: stopRegistrations ?? WarmRegistrations(service: github),
-                    sleep: liveSleep,
+                    sleep: leftovers?.sleep ?? Runner.sleep,
+                    clock: leftovers?.clock ?? .system,
                     logger: logger
                 )
                 // The coordinator tries again once the VM is gone.
@@ -749,16 +748,18 @@ private actor LiveRegistration {
     let name: String
     let registrations: WarmRegistrations
     nonisolated let sleep: @Sendable (Duration) async throws -> Void
+    nonisolated let clock: DemandClock
     private let logger: Logger
     private var store: WarmRecordStore?
     private var id: Int?
     private var gone = false
     private var lookedUp = false
 
-    init(name: String, registrations: WarmRegistrations, sleep: @escaping @Sendable (Duration) async throws -> Void, logger: Logger) {
+    init(name: String, registrations: WarmRegistrations, sleep: @escaping @Sendable (Duration) async throws -> Void, clock: DemandClock, logger: Logger) {
         self.name = name
         self.registrations = registrations
         self.sleep = sleep
+        self.clock = clock
         self.logger = logger
     }
 

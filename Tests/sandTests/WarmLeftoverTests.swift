@@ -357,7 +357,7 @@ struct WarmLeftoverTests {
 
         #expect(f.count("tart stop") == 0 && f.count("tart delete") == 0 && f.count("tart clone") == 0)
         #expect(f.host.isRunning(Fixture.vm))
-        #expect(f.lines.count("waiting for runner slot-0a1b2 in leftover VM slot to finish its job before booting a new VM") == 1)
+        #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: Runner slot-0a1b2 is currently running a job") == 1)
         #expect(f.records.first?.phase == "kept")
 
         f.sleeps.release()
@@ -373,6 +373,25 @@ struct WarmLeftoverTests {
         #expect(!f.exists(url))
         session.end(exitCode: 0)
         try await task.value
+    }
+
+    @Test func theWaitForALeftoverSaysEveryTenMinutesHowLongItHasWaited() async throws {
+        let f = try Fixture()
+        f.registrations.onDelete(.busy("running a job"))
+        try await f.leftover()
+        try f.write(warmRecord())
+        let task = f.start()
+        for _ in 0..<20 {
+            try await f.waitForWait()
+            f.sleeps.release()
+        }
+        try await f.waitForWait()
+
+        #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: running a job") == 1)
+        #expect(f.lines.count("[debug] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: running a job") == 20)
+        #expect(f.lines.count("[info] host.slot still waiting for runner slot-0a1b2 in VM slot (10m); GitHub last said it is busy: running a job") == 1)
+        task.cancel()
+        _ = await task.result
     }
 
     @Test func aBusyRunnerWhoseVMStopsLetsTheSlotBootAndIsDeletedLater() async throws {

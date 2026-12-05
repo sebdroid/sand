@@ -72,6 +72,25 @@ struct WarmBusyHealthCheckTests {
         #expect(f.records.isEmpty)
     }
 
+    @Test func theWaitSaysEveryTenMinutesHowLongItHasWaited() async throws {
+        let f = try Fixture(healthCheckDelay: 0)
+        f.api.base.answer("DELETE", Self.deletePath, status: 422, body: Self.busy)
+        let (task, _) = try await startJob(f)
+        f.failHealthProbes()
+        for _ in 0..<20 {
+            try await f.waitForWait()
+            f.sleeps.release()
+        }
+        try await f.waitFor("the 21st answer") { f.count(Self.delete) == 21 }
+
+        let name = try #require(f.records.first?.runnerName)
+        #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner \(name) is busy: Runner slot is currently running a job and cannot be deleted.") == 1)
+        #expect(f.lines.count("[debug] host.slot keeping VM slot while GitHub says runner \(name) is busy:") == 20)
+        #expect(f.lines.count("[info] host.slot still waiting for runner \(name) in VM slot (10m); GitHub last said it is busy") == 1)
+        task.cancel()
+        _ = await task.result
+    }
+
     @Test func aSessionThatEndsDuringTheWaitEndsItAsAFinishedRun() async throws {
         let f = try Fixture(healthCheckDelay: 0)
         f.api.base.answer("DELETE", Self.deletePath, status: 422, body: Self.busy)

@@ -63,6 +63,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var vetoUntil: ContinuousClock.Instant?
     private var nextRetry: ContinuousClock.Instant?
     private var lastAnswer = "no answer yet"
+    private var busyWait: BusyWait?
+    private let waits: Bool
     private var answered = false
     private var namesTaken = 0
     private var shuttingDown = false
@@ -86,6 +88,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         delegate: TrackedRunnerDelegate,
         clock: DemandClock,
         retryInterval: Duration,
+        waits: Bool = true,
         logger: Logger
     ) {
         vm = record.vm
@@ -101,6 +104,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         self.delegate = delegate
         self.clock = clock
         self.retryInterval = retryInterval
+        self.waits = waits
         self.logger = logger
     }
 
@@ -371,6 +375,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
                 await remove()
             }
         case .kept:
+            busyWait?.remind(at: now, logger: logger)
             if isDue(now) {
                 await remove()
             }
@@ -497,33 +502,46 @@ actor TrackedRunner: OnDemandRunnerEvents {
             lastAnswer = "busy: \(message)"
             jobSeen = true
             await control.sawJob()
-            logger.info("runner \(registration.runnerName) of \(vm) is busy: \(message)")
             if sessionAlive {
+                log(outcome, of: registration)
                 nextRetry = nil
                 await setPhase(.busy)
             } else {
                 // Only the first 422 after the session ended is retried soon; a job that runs on is retried per poll.
                 retriedSoonAfterEnd = retriedSoonAfterEnd || endedBeforeDelete
-                await keepOrDestroy(retryIn: endedBeforeDelete ? Self.retryAfterJobEnd : retryInterval)
+                await keepOrDestroy(retryIn: endedBeforeDelete ? Self.retryAfterJobEnd : retryInterval, after: outcome, of: registration)
             }
         case .retry(let message):
             lastAnswer = message
-            logger.warning("runner \(registration.runnerName) of \(vm) is not deleted yet: \(message)")
             if sessionAlive {
+                log(outcome, of: registration)
                 nextRetry = clock.instant() + retryInterval
             } else {
-                await keepOrDestroy(retryIn: retryInterval)
+                await keepOrDestroy(retryIn: retryInterval, after: outcome, of: registration)
             }
         }
     }
 
+    private func log(_ outcome: StopOutcome, of registration: RecordedRegistration) {
+        switch outcome {
+        case .gone:
+            return
+        case .busy(let message):
+            logger.info("runner \(registration.runnerName) of \(vm) is busy: \(message)")
+        case .retry(let message):
+            logger.warning("runner \(registration.runnerName) of \(vm) is not deleted yet: \(message)")
+        }
+    }
+
     // With no session sand cannot tell whether the runner holds a job, so a running VM is kept until GitHub agrees.
-    private func keepOrDestroy(retryIn delay: Duration) async {
+    private func keepOrDestroy(retryIn delay: Duration, after outcome: StopOutcome, of registration: RecordedRegistration) async {
         nextRetry = clock.instant() + delay
         guard phase != .vmGone else {
+            log(outcome, of: registration)
             return
         }
         guard await teardown.isRunning(vm) else {
+            log(outcome, of: registration)
             await destroy()
             return
         }
@@ -534,6 +552,14 @@ actor TrackedRunner: OnDemandRunnerEvents {
         if phase != .kept {
             await setPhase(.kept)
         }
+        guard waits else {
+            log(outcome, of: registration)
+            return
+        }
+        if busyWait == nil {
+            busyWait = BusyWait(runner: registration.runnerName, vm: vm)
+        }
+        busyWait?.answered(outcome, at: clock.instant(), logger: logger)
     }
 
     private func destroy() async {

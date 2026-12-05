@@ -88,6 +88,75 @@ enum StopRule {
     }
 }
 
+// Warns from 6 hours on because that is GitHub's default job timeout.
+struct BusyWait: Sendable {
+    static let repeatEvery: Duration = .seconds(600)
+    static let warnAfter: Duration = .seconds(6 * 3_600)
+    static let warnEvery: Duration = .seconds(3_600)
+
+    let runner: String
+    let vm: String
+    private var since: ContinuousClock.Instant?
+    private var lastLine: ContinuousClock.Instant?
+    private var lastWarning: ContinuousClock.Instant?
+    private var last: StopOutcome?
+
+    init(runner: String, vm: String) {
+        self.runner = runner
+        self.vm = vm
+    }
+
+    mutating func answered(_ outcome: StopOutcome, at now: ContinuousClock.Instant, logger: Logger) {
+        let line: String
+        switch outcome {
+        case .gone:
+            return
+        case .busy(let message):
+            line = "keeping VM \(vm) while GitHub says runner \(runner) is busy: \(message)"
+        case .retry(let message):
+            line = "keeping VM \(vm) while GitHub cannot be asked about runner \(runner): \(message)"
+        }
+        let repeated = switch (last, outcome) {
+        case (.busy?, .busy), (.retry?, .retry): true
+        default: false
+        }
+        logger.log(repeated ? .debug : .info, line)
+        if since == nil {
+            since = now
+            lastLine = now
+        }
+        last = outcome
+    }
+
+    mutating func remind(at now: ContinuousClock.Instant, logger: Logger) {
+        guard let since, let lastLine, let last else {
+            return
+        }
+        let said: String
+        let wayOut: String
+        switch last {
+        case .gone:
+            return
+        case .busy(let message):
+            said = "GitHub last said it is busy: \(message)"
+            wayOut = "this is expected when the job's workflow sets timeout-minutes above 6 hours, and if the job is stuck, tart delete \(vm) ends the wait"
+        case .retry(let message):
+            said = "GitHub could not be asked: \(message)"
+            wayOut = "if the job is done or stuck, tart delete \(vm) ends the wait"
+        }
+        let waited = now - since
+        let line = "still waiting for runner \(runner) in VM \(vm) (\(DoctorJobs.describe(waited))); \(said)"
+        if waited >= Self.warnAfter, lastWarning.map({ now - $0 >= Self.warnEvery }) ?? true {
+            lastWarning = now
+            self.lastLine = now
+            logger.warning("\(line); \(wayOut)")
+        } else if now - lastLine >= Self.repeatEvery {
+            self.lastLine = now
+            logger.info(line)
+        }
+    }
+}
+
 struct VMTeardown: Sendable {
     let tart: Tart
     let logger: Logger

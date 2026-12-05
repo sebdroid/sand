@@ -40,7 +40,7 @@ struct DestroyTests {
             try OnDemandStateStore.open(directory: directory).write(state)
         }
 
-        func destroy(_ yaml: String = DestroyTests.warmEntry, validationErrors: [String] = []) async throws {
+        func destroy(_ yaml: String = DestroyTests.warmEntry, validationErrors: [String] = [], logger: Logger = Logger(label: "test", minimumLevel: .critical)) async throws {
             let config = try Config.load(path: writeTempFile(contents: yaml).path)
             try await Destroy.destroy(
                 config: config,
@@ -51,7 +51,7 @@ struct DestroyTests {
                     self.made.withLock { $0 = true }
                     return self.registrations
                 },
-                logger: Logger(label: "test", minimumLevel: .critical)
+                logger: logger
             )
         }
 
@@ -138,10 +138,13 @@ struct DestroyTests {
         try await s.runVM(Self.od1)
         try s.writeState(OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1)]))
         s.registrations.onDelete(.busy("Runner macos-27-0a1b2 is currently running a job and cannot be deleted."))
+        let lines = try LogLines()
 
-        let error = await #expect(throws: DestroyError.self) { try await s.destroy() }
+        let error = await #expect(throws: DestroyError.self) { try await s.destroy(logger: Logger(label: "test", minimumLevel: .debug, sink: lines.sink)) }
 
         #expect(error == .recordsLeft([Self.od1]))
+        #expect(lines.count("of \(Self.od1) is busy: Runner macos-27-0a1b2 is currently running a job") == 1)
+        #expect(lines.count("keeping VM") == 0)
         #expect(s.host.isRunning(Self.od1))
         #expect(s.log.count("tart stop \(Self.od1)") == 0)
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.first?.phase == "kept")
