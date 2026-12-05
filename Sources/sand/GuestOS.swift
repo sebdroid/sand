@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum GuestOS: String, Sendable, CaseIterable {
     case macos
@@ -41,6 +42,25 @@ struct GuestOSDetector: Sendable {
         guest(for: Config.VMSource(type: .local, image: nil, name: name))
     }
 
+    // What `tart set --memory` gives the clone when ramGb is set, and otherwise the size the clone keeps from its image.
+    func memoryMb(for vm: Config.VM) -> MemorySize {
+        if let ramGb = vm.hardware?.ramGb {
+            return .known(HostMemory.mb(gb: ramGb), from: .ramGb)
+        }
+        guard let url = configURL(for: vm.source) else {
+            return .unreadable(vm.source.resolvedSource)
+        }
+        if !FileManager.default.fileExists(atPath: url.resolvingSymlinksInPath().path) {
+            return vm.source.type == .oci ? .notPulled : .unreadable(url.path)
+        }
+        return Self.memoryMb(configAt: url).map { .known($0, from: .image) } ?? .unreadable(url.path)
+    }
+
+    // The size a VM in Tart's list runs with.
+    func memoryMb(vmNamed name: String) -> Int? {
+        configURL(for: Config.VMSource(type: .local, image: nil, name: name)).flatMap(Self.memoryMb(configAt:))
+    }
+
     func configURL(for source: Config.VMSource) -> URL? {
         let components: [String]
         switch source.type {
@@ -81,13 +101,19 @@ struct GuestOSDetector: Sendable {
         return path.allSatisfy(isPlainComponent) ? path : nil
     }
 
-    static func guest(configAt url: URL) -> GuestOS? {
+    static func config(at url: URL) -> [String: Any]? {
         let resolved = url.resolvingSymlinksInPath()
         guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true,
               let size = values.fileSize, size <= maxConfigBytes,
-              let data = try? Data(contentsOf: resolved),
-              let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+              let data = try? Data(contentsOf: resolved) else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    static func guest(configAt url: URL) -> GuestOS? {
+        guard let config = config(at: url) else {
             return nil
         }
         switch config["os"] {
@@ -102,7 +128,54 @@ struct GuestOSDetector: Sendable {
         }
     }
 
+    // Read again whenever the file changes, since a pull or an image refresh can give the image another size.
+    static func memoryMb(configAt url: URL) -> Int? {
+        let resolved = url.resolvingSymlinksInPath()
+        let values = try? resolved.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let stamp = MemoryStamp(modified: values?.contentModificationDate, size: values?.fileSize)
+        if let cached = memoryCache.withLock({ $0[resolved.path] }), cached.stamp == stamp {
+            return cached.mb
+        }
+        let mb = config(at: resolved).flatMap { memoryMb(bytes: $0["memorySize"]) }
+        memoryCache.withLock { $0[resolved.path] = (stamp, mb) }
+        return mb
+    }
+
+    // Tart writes memorySize as a whole number of bytes.
+    static func memoryMb(bytes value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let bytes = UInt64(exactly: number), bytes > 0 else {
+            return nil
+        }
+        return Int(bytes / 1_048_576 + (bytes % 1_048_576 == 0 ? 0 : 1))
+    }
+
+    private struct MemoryStamp: Equatable {
+        let modified: Date?
+        let size: Int?
+    }
+
+    private static let memoryCache = Mutex<[String: (stamp: MemoryStamp, mb: Int?)]>([:])
+
     private static func isPlainComponent(_ component: String) -> Bool {
         !component.isEmpty && component != "." && component != ".." && !component.contains("/")
+    }
+}
+
+enum MemorySize: Sendable, Equatable {
+    enum Origin: Sendable, Equatable {
+        case ramGb
+        case image
+    }
+
+    case known(Int, from: Origin)
+    case notPulled
+    case unreadable(String)
+
+    var mb: Int? {
+        if case let .known(mb, _) = self {
+            return mb
+        }
+        return nil
     }
 }
