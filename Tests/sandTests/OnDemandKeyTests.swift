@@ -165,8 +165,7 @@ struct OnDemandKeyTests {
         let lines = Lines()
 
         let issues = try await Doctor.parse(["--jobs", "--config", path.path]).checkConfig(
-            at: path.path,
-            explicit: true,
+            .given(path.path),
             jobs: Doctor.JobCheck(session: fixture.session, clock: fixture.manual.clock, stateDirectory: nil),
             report: { lines.append($0) }
         )

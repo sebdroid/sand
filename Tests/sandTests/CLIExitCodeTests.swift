@@ -282,24 +282,11 @@ struct CLIExitCodeTests {
         #expect(fake.lists == 0)
     }
 
-    @Test func doctorWarnsWhenDefaultConfigIsMissing() async throws {
-        let doctor = try Doctor.parse([])
-        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
-        #expect(issues.count == 1)
-        #expect(issues.first?.severity == .warning)
-    }
-
     @Test func doctorFailsWhenExplicitConfigIsMissing() async throws {
         let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
         #expect(doctor.config == "/nonexistent/sand.yml")
-        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
+        let issues = await doctor.checkConfig(.given("/nonexistent/sand.yml"))
         #expect(issues == [ConfigValidationIssue(severity: .error, message: "config file not found: /nonexistent/sand.yml")])
-    }
-
-    @Test func everyCommandDefaultsToTheSameConfig() throws {
-        #expect(try Run.parse([]).config == Config.defaultPath)
-        #expect(try Destroy.parse([]).config == Config.defaultPath)
-        #expect(try Validate.parse([]).config == Config.defaultPath)
     }
 
     @Test func doctorAcceptsShortConfigFlag() throws {
@@ -315,13 +302,13 @@ struct CLIExitCodeTests {
     @Test func doctorAcceptsValidConfig() async throws {
         let path = try writeTempFile(contents: runnerYAML()).path
         let doctor = try Doctor.parse(["--config", path])
-        #expect(await doctor.checkConfig(at: path, explicit: true).isEmpty)
+        #expect(await doctor.checkConfig(.given(path)).isEmpty)
     }
 
     @Test func doctorReportsKeyPathForLoadErrors() async throws {
         let path = try writeTempFile(contents: "runners: [\n").path
         let doctor = try Doctor.parse(["--config", path])
-        let issues = await doctor.checkConfig(at: path, explicit: true)
+        let issues = await doctor.checkConfig(.given(path))
         #expect(issues == [ConfigValidationIssue(severity: .error, message: loadFailure(path)?.problems.first ?? "")])
         #expect(issues.first?.message.hasPrefix("\(path): line 2, column 1: not valid YAML") == true)
     }

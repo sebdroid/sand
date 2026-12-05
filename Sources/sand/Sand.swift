@@ -40,8 +40,8 @@ struct Sand: AsyncParsableCommand {
 
 @available(macOS 15.0, *)
 struct Run: AsyncParsableCommand {
-    @Option(name: .shortAndLong)
-    var config: String = Config.defaultPath
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
+    var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
     @Flag(name: .long, help: "Validate configuration and prepare VM images without booting.")
@@ -67,7 +67,15 @@ struct Run: AsyncParsableCommand {
         try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
         let guestDetector = GuestOSDetector()
         let reloadLogger = Logger(label: "sand.reload", minimumLevel: level, sink: logSink)
-        let start = try Self.startConfig(path: self.config, only: only, validator: ConfigValidator(detector: guestDetector), carry: carry, logger: reloadLogger)
+        let (start, location, restartArguments) = try Self.startConfig(
+            config: self.config,
+            lookup: ConfigLookup(),
+            arguments: CommandLine.arguments,
+            only: only,
+            validator: ConfigValidator(detector: guestDetector),
+            carry: carry,
+            logger: reloadLogger
+        )
         let (snapshot, config) = (start.snapshot, start.config)
         carry?.remove()
         for warning in start.warnings {
@@ -75,6 +83,9 @@ struct Run: AsyncParsableCommand {
         }
         let processRunner = SystemProcessRunner()
         if dryRun {
+            if case .found = location {
+                logger.info("dry-run: config \(snapshot.path)")
+            }
             try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger)
             return
         }
@@ -88,7 +99,6 @@ struct Run: AsyncParsableCommand {
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
         Self.sweepSSHFiles(sshFiles, logger: logger)
-        let restartArguments = CommandLine.arguments
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -152,6 +162,22 @@ struct Run: AsyncParsableCommand {
         let config: Config
         let warnings: [ConfigValidationIssue]
         var rejected: ReloadRejection?
+    }
+
+    // The lookup runs once, here. The file it found is the one the controller watches and the one a restart passes
+    // with --config, so a reload never looks again.
+    static func startConfig(
+        config: String?,
+        lookup: ConfigLookup,
+        arguments: [String],
+        only: [String],
+        validator: ConfigValidator,
+        carry: ReloadCarry?,
+        logger: Logger
+    ) throws -> (start: StartConfig, location: ConfigLocation, restartArguments: [String]) {
+        let location = ConfigLocation.lookup(config, in: lookup)
+        let start = try startConfig(path: try location.path(), only: only, validator: validator, carry: carry, logger: logger)
+        return (start, location, location.restartArguments(arguments))
     }
 
     // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
