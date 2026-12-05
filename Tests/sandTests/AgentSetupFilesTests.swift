@@ -259,9 +259,9 @@ struct AgentSetupFilesTests {
         #expect(writes.count >= 5)
         #expect(!writes.contains { $0.range(of: #"(^|[\s"'=>])/(usr|opt|Library|Applications)/"#, options: .regularExpression) != nil }, "\(writes)")
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
-        #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do the README's DHCP lease line"))
-        #expect(guide.contains("The README's DHCP lease line still needs `sudo`."))
-        #expect(guide.contains("install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes"))
+        #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
+        #expect(!guide.contains("DHCP lease line"))
+        #expect(guide.contains("install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
     }
 
     // Two copies of sand would each count on the Mac's two macOS VMs.
@@ -334,10 +334,10 @@ struct AgentSetupFilesTests {
 
     // The route without sudo writes only under the reader's home and installs nothing after a failed check.
     @Test func theRouteWithoutSudoInstallsNothingAfterAFailedChecksum() throws {
-        let sand = try Self.block(containing: "install -m 755 sand ~/.local/bin/sand")
+        let sand = try Self.block(containing: "install -m 755 sand-macos-arm64 ~/.local/bin/sand")
 
-        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand ~/.local/bin/sand"), "\(sand)")
-        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "shasum -a 256 -c -", "tar -xzf ", "install -d ~/.local/bin", "install -m 755 sand "]))
+        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand-macos-arm64 ~/.local/bin/sand"), "\(sand)")
+        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "install -d ~/.local/bin", "install -m 755 sand-macos-arm64 "]))
         #expect(try Self.guide().contains("and set `SAND=~/.local/bin/sand` above"))
     }
 

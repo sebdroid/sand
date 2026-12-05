@@ -352,7 +352,7 @@ struct CLIExitCodeTests {
     }
 
     // destroy is left out: past validation it reads the real ~/.local/state/sand. DestroyTests covers its 78.
-    @Test(arguments: [["run"], ["run", "--dry-run"]])
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"]])
     func configThatFailsValidationExitsConfig(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
@@ -365,7 +365,7 @@ struct CLIExitCodeTests {
         #expect(!output.contains("Usage:"))
     }
 
-    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"], ["destroy"]])
     func missingConfigExitsConfig(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
@@ -379,6 +379,7 @@ struct CLIExitCodeTests {
 
     @Test(arguments: [
         (["run"], ["tart"], "ssh, scp"),
+        (["prepare"], [], "tart"),
         (["run", "--dry-run"], [], "tart"),
         (["destroy"], [], "tart"),
     ])
@@ -391,7 +392,7 @@ struct CLIExitCodeTests {
         #expect(Self.stderr(result) == "Error: required commands not found in PATH: \(missing)\n")
     }
 
-    @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"], ["destroy"]])
     func logFileThatCannotBeOpenedExitsConfig(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
@@ -403,7 +404,7 @@ struct CLIExitCodeTests {
         #expect(Self.stderr(result).hasPrefix("Error: cannot open log file /"))
     }
 
-    @Test(arguments: [["run"], ["run", "--dry-run"]])
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"]])
     func anUnknownOnlyNameExitsUsage(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_USAGE), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
@@ -415,7 +416,7 @@ struct CLIExitCodeTests {
         #expect(output.contains("Usage:"))
     }
 
-    @Test(arguments: [["run"], ["run", "--dry-run"]])
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"]])
     func aConfigThatServesNothingExitsConfig(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in

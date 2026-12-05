@@ -23,7 +23,7 @@ sleep 30
 
 It was not made to use much memory, so a job of your own that does is the reading these notes still lack.
 
-Each running guest is one `com.apple.Virtualization.VirtualMachine` process on the Mac. The readings of one guest came from a script that only reads, run as the user that runs sand while exactly one guest was running, with the commands that [Measuring your own host](../sizing.md#measuring-your-own-host) shows, plus `ps -o rss=` for the resident size. `footprint` needs root only for a process that another user owns, and it read the VM processes without `sudo`. The readings of the host as a whole came every 15 seconds from the second set of commands there.
+Each running guest is one `com.apple.Virtualization.VirtualMachine` process on the Mac. The readings of one guest came from a script that only reads, run as the user that runs sand while exactly one guest was running, with the commands under [Measuring your own host](../sizing.md#measuring-your-own-host), plus `ps -o rss=` for the resident size. `footprint` needs root only for a process that another user owns, and it read the VM processes without `sudo`. The readings of the host as a whole came every 15 seconds from the second set of commands there.
 
 The memory figure that matters is the process's footprint, which `footprint` reports as `phys_footprint`. `man footprint` says that it emphasizes memory that the kernel considers dirty for accounting, and that a process's footprint is the total of all dirty memory associated with it, which includes memory the kernel has compressed or swapped out. The resident size that `ps` reports was larger than the footprint in every reading, by about 1,850 to 2,660 MiB for macOS guests and 780 to 1,120 MiB for Linux guests. With three guests running, two macOS guests at 8 GB and one Linux guest at 4 GB, the resident sizes added up to 24,085 MiB on a host with 24,576 MiB, while swap stayed at 20 MiB. So the resident size is not a figure to add up, and these notes use the footprint.
 
@@ -35,7 +35,7 @@ The `%cpu` column of `ps` is a decaying average over up to a minute, and 100% is
 
 Apple's licence for macOS Tahoe allows "up to two (2) additional copies or instances" of macOS in virtual machines on each Mac that already runs macOS, for the purposes that the licence lists, in section 2B(iii). On a leased Mac, either the lessor or the lessee may run those copies, but not both, under section 3D of the same licence.
 
-The Virtualization framework also has its own limit on how many virtual machines run at the same time, and starting one more fails with `virtualMachineLimitExceeded`. Apple's page does not give the number or say which guests count toward it, and no public source was found that says whether Linux guests do. Five VMs, two macOS and three Linux, ran at the same moment without that error, although one of the five never got an IP address, as [Five VMs at once](#five-vms-at-once) describes.
+The Virtualization framework also has its own limit on how many virtual machines run at the same time, and starting one more fails with `virtualMachineLimitExceeded`. Apple's page does not give the number or say which guests count toward it, and no public source was found that says whether Linux guests do. Five VMs, two macOS and three Linux, ran at the same moment without that error, although one of the five never got an IP address, as described under [Five VMs at once](#five-vms-at-once).
 
 ### Memory
 
@@ -45,7 +45,7 @@ sand does not add up the memory of the VMs it may run, and it does not compare t
 
 ### Processor cores
 
-Apple documents a lowest and a highest processor count for one VM, and a default based on the number of processors in the host. It does not say whether the cores of all running VMs together may add up to more than the host has, and no public source was found that says so either way. On the 8-core host, three VMs with 12 cores between them ran for minutes at a time, and five VMs with 20 cores between them ran for about three minutes, all with short jobs. Two loaded guests with 8 cores between them kept nearly every core they were given busy, as [Several runners under load](#several-runners-under-load) shows.
+Apple documents a lowest and a highest processor count for one VM, and a default based on the number of processors in the host. It does not say whether the cores of all running VMs together may add up to more than the host has, and no public source was found that says so either way. On the 8-core host, three VMs with 12 cores between them ran for minutes at a time, and five VMs with 20 cores between them ran for about three minutes, all with short jobs. Two loaded guests with 8 cores between them kept nearly every core they were given busy, as the readings under [Several runners under load](#several-runners-under-load) show.
 
 ### Disk
 
@@ -69,7 +69,7 @@ This is the footprint of one guest alone during the 180-second facts job, read w
 | Linux | 1 | 2048 | 1554, 1581, 1583 | 465 to 494 MiB below |
 | Linux | 1 | 1024 | 1038 at every reading | 14 MiB above |
 
-A macOS guest took within about 35 MiB of the memory it was given, at every size. An idle Linux guest took less than it was given, except at 1 GB, where it took all of it and 14 MiB more. Under load, the guests that were read took no more than this, as [A busy guest](#a-busy-guest) shows.
+A macOS guest took within about 35 MiB of the memory it was given, at every size. An idle Linux guest took less than it was given, except at 1 GB, where it took all of it and 14 MiB more. Under load, the guests that were read took no more than this, as the readings under [A busy guest](#a-busy-guest) show.
 
 The host also needs memory of its own. With no VM running, the host's active and wired memory together read between 1,152 and 5,683 MiB over the whole of the testing, 2,498 MiB on average, by `vm_stat` every 15 seconds. sand's own resident size stayed at or below 245 MiB.
 
@@ -89,7 +89,7 @@ This is the processor time of the VM process as a share of the cores the guest w
 | Linux | 1 | 44% | 3.5% |
 | Linux | 1 (with 1024 MiB) | 29% | 3.3% |
 
-With jobs that only wait, a guest that is starting up is what kept the host busy. With a single VM running, the highest reading of all VM processes together was 428% of one core, while a macOS guest was starting up and its runner was not listening yet. A guest that is busy with a job uses far more, as [A busy guest](#a-busy-guest) shows.
+With jobs that only wait, a guest that is starting up is what kept the host busy. With a single VM running, the highest reading of all VM processes together was 428% of one core, while a macOS guest was starting up and its runner was not listening yet. A guest that is busy with a job uses far more, as the readings under [A busy guest](#a-busy-guest) show.
 
 ### Disk
 
@@ -145,7 +145,7 @@ Each size in the sizing page's table got one facts job, and each guest saw the c
 
 ## Several runners at once
 
-The largest mix that ran for minutes at a time was two macOS guests with 4 cores and 8 GB each and one Linux guest with 4 cores and 4 GB, so 12 cores and 20 GB given to guests on an 8-core host with 24 GB. A larger one, with five VMs, ran for about three minutes, as [Five VMs at once](#five-vms-at-once) describes. The three ran together for about two minutes with short jobs, and two macOS guests of that size ran next to a Linux guest for another two minutes later on. These are the readings every 15 seconds while three guests were running:
+The largest mix that ran for minutes at a time was two macOS guests with 4 cores and 8 GB each and one Linux guest with 4 cores and 4 GB, so 12 cores and 20 GB given to guests on an 8-core host with 24 GB. A larger one, with five VMs, ran for about three minutes, as described under [Five VMs at once](#five-vms-at-once). The three ran together for about two minutes with short jobs, and two macOS guests of that size ran next to a Linux guest for another two minutes later on. These are the readings every 15 seconds while three guests were running:
 
 | Reading | The first window | The second window |
 | --- | --- | --- |

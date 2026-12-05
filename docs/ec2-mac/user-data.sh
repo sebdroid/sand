@@ -17,7 +17,7 @@ FILES_REF=${FILES_REF-REPLACE_ME}
 FILES_SHA256=${FILES_SHA256-REPLACE_ME}
 # The sand release to install.
 SAND_TAG=${SAND_TAG-REPLACE_ME}
-# The SHA-256 of that release's sand-macos-arm64.tar.gz.
+# The SHA-256 of that release's sand-macos-arm64, which the release page shows next to it.
 SAND_SHA256=${SAND_SHA256-REPLACE_ME}
 # The region of the parameters or secrets.
 REGION=${REGION-REPLACE_ME}

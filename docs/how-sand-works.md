@@ -6,7 +6,7 @@ This page covers behaviour that the [README](../README.md) leaves out because fe
 
 Without `--config`, every command uses `./sand.yml` when that file exists, and otherwise `config.yml` in sand's config folder. That folder is `$XDG_CONFIG_HOME/sand` when `XDG_CONFIG_HOME` is set to an absolute path, and `$HOME/.config/sand` otherwise. Only the config folder follows `XDG_CONFIG_HOME`. The record of on-demand runners is always in `~/.local/state/sand`, and the runner downloads are in `~/.cache/sand/actions-runner` unless `vm.cache.host` names another folder.
 
-When sand finds the file this way, `run` and `destroy` log its full path, `validate` names it in its first line, and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A reload keeps the file sand started with, because sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
+When sand finds the file this way, `run`, `prepare` and `destroy` log its full path, `validate` names it in its first line, and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A reload keeps the file sand started with, because sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
 
 ## Exit codes and error messages
 
@@ -18,9 +18,9 @@ The README's exit code table gives the meaning of each code. These cases need a 
 - SIGQUIT always exits 131. sand's last log line then names the VMs it leaves running, and the next start deals with them.
 - Before sand serves, while it still checks its config at start, the first SIGINT stops it at once instead of draining.
 - A `run` whose routes all keep their VMs warm only logs a state file that another `sand run` holds or that cannot be read, and carries on.
-- A key that sand loads only to remove recorded runners is logged when it cannot be loaded, and never stops `run` or `destroy`, as [The state file](#the-state-file) explains.
-- `run` exits 64 when an `--only` name is not in the config. `validate` reports the same name as an error and exits 1.
-- Without `--config`, the config counts as missing when neither default file exists, so `run` and `destroy` exit 78.
+- A key that sand loads only to remove recorded runners is logged when it cannot be loaded, and never stops `run` or `destroy`, as explained under [The state file](#the-state-file).
+- `run` and `prepare` exit 64 when an `--only` name is not in the config. `validate` reports the same name as an error and exits 1.
+- Without `--config`, the config counts as missing when neither default file exists, so `run`, `prepare` and `destroy` exit 78.
 - SIGHUP never changes the exit code, because it starts a reload instead of stopping sand.
 
 When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
@@ -31,7 +31,7 @@ sand writes control characters in a log message as `\xNN` escapes, so output fro
 
 ## Reloading the config
 
-The README's [Reloading the config](../README.md#reloading-the-config) says how to start a reload and what it does. This section covers the cases it leaves out.
+The README's [Reloading the config](../README.md#reloading-the-config) section says how to start a reload and what it does. This section covers the cases it leaves out.
 
 ### What counts as a change
 
@@ -93,7 +93,7 @@ Every line about the drain starts with `drain to stop`: `drain to stop: started 
 
 ## Image pulls and macOS slots
 
-Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand run --dry-run` only pulls images that are missing.
+Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand prepare` only pulls images that are missing. `sand run --dry-run`, the upstream project's name for it, still works and logs that it is now `sand prepare`.
 
 `sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests. In that check, a `runners` entry whose guest sand cannot tell is not counted, but a runner type whose guest it cannot tell counts as macOS.
 
@@ -117,7 +117,7 @@ A warm VM of a runner type runs the same loop as a warm `runners` entry. It is n
 
 ## On-demand runners
 
-The README's [On-demand runners](../README.md#on-demand-runners) gives the settings. This section says how sand uses them.
+The README's [On-demand runners](../README.md#on-demand-runners) section gives the settings. This section says how sand uses them.
 
 ### Which job gets a VM
 
@@ -163,7 +163,7 @@ When a `sand run` has left a state file on this Mac, the check also prints its r
 
 ## Sharing the unpacked runner
 
-The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) gives the setting. With `vm.cache.share: true`, sand unpacks each verified runner archive once on the Mac, next to the archive in `vm.cache.host`, into a folder named after the archive's SHA-256, and shares that folder only once it is complete. It attaches the folder of the VM's version and platform when it starts the VM, and the guest puts the runner together in `~/actions-runner` on its own disk. Registration, `run.sh` and the health check stay as they are, and with the key off, sand runs the same commands as before.
+The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section gives the setting. With `vm.cache.share: true`, sand unpacks each verified runner archive once on the Mac, next to the archive in `vm.cache.host`, into a folder named after the archive's SHA-256, and shares that folder only once it is complete. It attaches the folder of the VM's version and platform when it starts the VM, and the guest puts the runner together in `~/actions-runner` on its own disk. Registration, `run.sh` and the health check stay as they are, and with the key off, sand runs the same commands as before.
 
 ### The layouts
 
@@ -194,7 +194,7 @@ The share holds only the unpacked runner of one version and platform, and none o
 
 ## SSH host keys and logins
 
-The README's [SSH host keys and logins](../README.md#ssh-host-keys-and-logins) gives the settings. With `verify: auto` or `required`, sand does this before it opens any SSH connection to a new VM, warm or on demand:
+The README's [SSH host keys and logins](../README.md#ssh-host-keys-and-logins) section gives the settings. With `verify: auto` or `required`, sand does this before it opens any SSH connection to a new VM, warm or on demand:
 
 1. It runs `tart exec <vm> true` until it succeeds, for up to `vm.ssh.agentTimeout`, which defaults to `2m` and is written like the other intervals or as a number of seconds. `tart exec` runs a command in the guest through the guest agent.
 2. It runs a fixed script through `tart exec` that uses `sudo -n` to make a new ed25519 host key under another name, move it over the image's ed25519 key in one rename, remove the image's other host keys, restart sshd on Linux and print the new public key. sand writes that key into a known-hosts file of this VM alone, under `HostKeyAlias=sand-<vm>`, so that the pin still holds when the VM gets a new address. It connects with `StrictHostKeyChecking=yes`, `HostKeyAlgorithms=ssh-ed25519`, `GlobalKnownHostsFile=/dev/null`, `UpdateHostKeys=no` and `CheckHostIP=no`.
@@ -225,7 +225,7 @@ When the agent answers, every VM gets a fresh host key and has password login tu
 
 - Before the setup turns password login off, anything that can reach the VM can log in with the image's password, so a neighbour that is fast enough gets root in that VM for its whole life on the Cirrus Labs images. The setup does not undo such a login: the login key is added next to any key already in `authorized_keys`, and root can change `sudoers`, sshd or the agent.
 - Anything that answers on a verified VM's address with another host key makes sand remove that VM, and nothing is sent to it.
-- sand does not control whether one VM reaches another's SSH port on Tart's default network, and [Tart's default network](guest-host-isolation.md#tarts-default-network) says what testing found. Softnet keeps a VM away from other VMs and from private addresses, which narrows the window above and the fallback of an image without the agent, but it does not prove which machine answers.
+- sand does not control whether one VM reaches another's SSH port on Tart's default network, and the hardening page's [Tart's default network](guest-host-isolation.md#tarts-default-network) section says what testing found. Softnet keeps a VM away from other VMs and from private addresses, which narrows the window above and the fallback of an image without the agent, but it does not prove which machine answers.
 - With Softnet, sand asks the guest agent for the VM's address, so a job with `sudo` controls the address that sand connects to. With a pinned host key, that job can only end its own VM. With `verify: off`, or after an `auto` fallback, sand sends `vm.ssh.password` to whatever address the guest names.
 
 ## Softnet rules
@@ -234,7 +234,7 @@ When `softnetBlockHost` is on, sand puts its built-in rules in front of your `so
 
 ## The tool cache disk
 
-The README's [Tool cache disk](../README.md#tool-cache-disk) gives the setting. `vm.toolCache` works in `defaults.vm`, in a runner type's `vm` and in a `runners` entry's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
+The README's [Tool cache disk](../README.md#tool-cache-disk) section gives the setting. `vm.toolCache` works in `defaults.vm`, in a runner type's `vm` and in a `runners` entry's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
 
 ### How a VM uses it
 

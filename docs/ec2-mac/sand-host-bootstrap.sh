@@ -28,7 +28,7 @@ phases:
 
 required for install and all:
   --sand-tag TAG        release tag of the sand binary to install
-  --sand-sha256 SHA     expected SHA-256 of sand-macos-arm64.tar.gz for that tag
+  --sand-sha256 SHA     expected SHA-256 of that tag's sand-macos-arm64, as its release page shows it
 
 options:
   --user NAME           account that runs sand (default ec2-user)
@@ -819,12 +819,11 @@ install_sand() {
     note "sand $sand_tag already installed"
   else
     note "installing sand $sand_tag"
-    fetch "https://github.com/$repo/releases/download/$sand_tag/sand-macos-arm64.tar.gz" "$sand_sha256" "$work/sand.tar.gz"
-    mkdir "$work/sand"
-    tar -xzf "$work/sand.tar.gz" --no-same-owner -C "$work/sand" sand
-    "$work/sand/sand" --help >/dev/null || die "the downloaded sand does not run"
+    fetch "https://github.com/$repo/releases/download/$sand_tag/sand-macos-arm64" "$sand_sha256" "$work/sand-macos-arm64"
+    chmod 755 "$work/sand-macos-arm64"
+    "$work/sand-macos-arm64" --help >/dev/null || die "the downloaded sand does not run"
     install -d -m 755 -o root -g wheel "$libexec_dir" "$dir"
-    install_root_file 755 "$work/sand/sand" "$dir/sand"
+    install_root_file 755 "$work/sand-macos-arm64" "$dir/sand"
     print -r -- "$sand_sha256" >"$dir/.sha256"
   fi
   as_user "$dir/sand" --help >/dev/null 2>&1 || die "$run_user cannot run $dir/sand; every folder above it must be searchable by others"
@@ -1008,8 +1007,8 @@ phase_configure() {
   [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
   as_user sand validate --config "$config"
-  note "pulling missing images (sand run --dry-run)"
-  as_user "$libexec_dir/sand-launch.sh" --dry-run
+  note "pulling missing images (sand prepare)"
+  as_user "$libexec_dir/sand-launch.sh" prepare
   note "configure done"
 }
 

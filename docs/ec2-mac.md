@@ -58,7 +58,7 @@ github:
 
 This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softnetBlockHost` rules were tested with Linux and macOS guests, as the [notes on guest and host isolation](notes/guest-host-isolation.md#what-testing-showed) describe. The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS, and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) says how to pick sizes and `maxRunners` for your instance.
 
-To give the VMs the unpacked runner from a read-only share rather than copying it into each one, add `cache: { host: ~/.cache/sand/actions-runner, share: true }` under `vm` in a `defaults` block. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) has the layouts, which are still provisional.
+To give the VMs the unpacked runner from a read-only share rather than copying it into each one, add `cache: { host: ~/.cache/sand/actions-runner, share: true }` under `vm` in a `defaults` block. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section has the layouts, which are still provisional.
 
 ## 2. Store the config and the key
 
@@ -136,7 +136,7 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 | `FILES_REF` | A full commit SHA of `REPO` that contains `docs/ec2-mac/`. | **Required.** |
 | `FILES_SHA256` | The SHA-256 of `docs/ec2-mac/SHA256SUMS` at that commit. | **Required.** |
 | `SAND_TAG` | The sand release to install. | **Required.** |
-| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64.tar.gz`. | **Required.** |
+| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64`, which the release page shows next to it. | **Required.** |
 | `REGION` | The region of the parameters or secrets. | **Required.** |
 | `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
 | `SSM_PREFIX` | Reads `PREFIX/sand.yml` and `PREFIX/github-app-private-key` from Parameter Store. | `/sand/prod` |
@@ -157,11 +157,11 @@ SAND_TAG=<tag>
 set -o pipefail
 FILES_REF=$(git ls-remote --exit-code https://github.com/sebdroid/sand "refs/tags/$SAND_TAG" "refs/tags/$SAND_TAG^{}" | tail -n 1 | cut -f1) &&
 FILES_SHA256=$(curl -fsSL "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/SHA256SUMS" | shasum -a 256 | cut -c1-64) &&
-SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" | shasum -a 256 | cut -c1-64) &&
+SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" | shasum -a 256 | cut -c1-64) &&
 printf '%s\n' "SAND_TAG=$SAND_TAG" "FILES_REF=$FILES_REF" "FILES_SHA256=$FILES_SHA256" "SAND_SHA256=$SAND_SHA256"
 ```
 
-It prints no assignments if the tag does not exist or a download fails.
+It prints no assignments if the tag does not exist or a download fails. Check that `SAND_SHA256` matches the digest the release page shows next to `sand-macos-arm64`.
 
 ## 5. Launch the instance
 
@@ -293,7 +293,7 @@ User data can set up the host with no one signed in only when all of this is in 
 
 - The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`, and each `runners` entry puts `@RUNNER_PREFIX@` in its names, as step 1 says.
 - A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings and an AMI with macOS 26 or later.
-- The instance is on a Dedicated Host, with an Amazon macOS AMI on Apple silicon or another AMI that has the AWS CLI, as [Before you start](#before-you-start) says.
+- The instance is on a Dedicated Host, with an Amazon macOS AMI on Apple silicon or another AMI that has the AWS CLI, as listed under [Before you start](#before-you-start).
 - The four pinned values come from one release, as step 4 shows.
 - The user data stays under 16 KB. The script is about 6 KB, and every setting at its longest, with secrets named by ARN, adds about 3 KB.
 - The metadata service is on with tokens required, and the instance can reach GitHub and the AWS endpoints on port 443.

@@ -6,7 +6,7 @@ import Foundation
 @available(macOS 15.0, *)
 struct Sand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        subcommands: [Run.self, Destroy.self, Doctor.self, Validate.self]
+        subcommands: [Run.self, Prepare.self, Destroy.self, Doctor.self, Validate.self]
     )
 
     static func main() async {
@@ -74,7 +74,8 @@ struct Run: AsyncParsableCommand {
     var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Flag(name: .long, help: "Validate configuration and prepare VM images without booting.")
+    // Kept for scripts written for the upstream project, which has no sand prepare.
+    @Flag(name: .long, help: ArgumentHelp(visibility: .hidden))
     var dryRun: Bool = false
     @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
     var only: [String] = []
@@ -82,10 +83,14 @@ struct Run: AsyncParsableCommand {
     var watchConfig: Bool = false
 
     mutating func run() async throws {
+        if dryRun {
+            try await Prepare.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: true)
+            return
+        }
         // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
-        let stopRequests = dryRun ? nil : PendingSignal(SIGUSR1)
-        let hangups = dryRun ? nil : PendingSignal(SIGHUP)
-        let carry = dryRun ? nil : ReloadCarry.take()
+        let stopRequests = PendingSignal(SIGUSR1)
+        let hangups = PendingSignal(SIGHUP)
+        let carry = ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
         let level = logLevel.resolvedLevel()
@@ -109,10 +114,10 @@ struct Run: AsyncParsableCommand {
         if carry != nil {
             logger.info("started by a reload")
         }
-        try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
+        try DependencyChecker.requireCommands(["tart", "ssh", "scp"])
         let guestDetector = GuestOSDetector()
         let reloadLogger = Logger(label: "sand.reload", minimumLevel: level, sink: logSink)
-        let (start, location, restartArguments) = try Self.startConfig(
+        let (start, _, restartArguments) = try Self.startConfig(
             config: self.config,
             lookup: ConfigLookup(),
             arguments: CommandLine.arguments,
@@ -127,21 +132,6 @@ struct Run: AsyncParsableCommand {
             logger.warning("\(warning.message)")
         }
         let processRunner = SystemProcessRunner()
-        if dryRun {
-            if case .found = location {
-                logger.info("dry-run: config \(snapshot.path)")
-            }
-            let only = only
-            // A pull runs in its own process group, so only a cancel stops it.
-            guard let work = await current.start({ try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger) }) else {
-                await signalHandler.waitForShutdown()
-                return
-            }
-            let result = await work.result
-            await signalHandler.waitForShutdown()
-            try result.get()
-            return
-        }
 
         // The bootstrap script reads what runs from this line.
         let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
@@ -163,7 +153,7 @@ struct Run: AsyncParsableCommand {
             rejected: start.rejected,
             logger: reloadLogger
         )
-        hangups?.attach { controller.hangup() }
+        hangups.attach { controller.hangup() }
         let loop = ServeLoop(
             controller: controller,
             makeSetup: { config, carriedRuns in
@@ -201,7 +191,7 @@ struct Run: AsyncParsableCommand {
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)
-        stopRequests?.attach { loop.requestStop() }
+        stopRequests.attach { loop.requestStop() }
         signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
         signalHandler.atExit { loop.removeRequestFromTerminal() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
@@ -295,19 +285,6 @@ struct Run: AsyncParsableCommand {
             throw CommandFailure(problems: ["\(Config.expandPath(path)): \(refusal)"])
         }
         return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
-    }
-
-    static func dryRun(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {
-        for (label, source) in RunPlan.dryRunSources(config: config, only: only) {
-            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink))
-            if source.type == .oci {
-                logger.info("dry-run: prepare source \(source.resolvedSource) for \(label)")
-                try await tart.prepare(source: source.resolvedSource)
-            } else {
-                logger.info("dry-run: local source \(source.resolvedSource) for \(label); skipping registry pull")
-            }
-        }
-        logger.info("dry-run complete")
     }
 
     // Runner types left here are ones no github entry offers, or ones --only leaves out.
