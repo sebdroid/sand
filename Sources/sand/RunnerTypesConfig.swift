@@ -22,6 +22,7 @@ extension Config {
         let extraLabels: [String]?
         let maxRunners: Int?
         let idleTimeout: String?
+        let stopAfter: Int?
 
         init(
             name: String,
@@ -31,7 +32,8 @@ extension Config {
             healthCheck: HealthCheck? = nil,
             extraLabels: [String]? = nil,
             maxRunners: Int? = nil,
-            idleTimeout: String? = nil
+            idleTimeout: String? = nil,
+            stopAfter: Int? = nil
         ) {
             self.name = name
             self.vm = vm
@@ -41,6 +43,7 @@ extension Config {
             self.extraLabels = extraLabels
             self.maxRunners = maxRunners
             self.idleTimeout = idleTimeout
+            self.stopAfter = stopAfter
         }
 
         init(from decoder: Decoder) throws {
@@ -53,12 +56,13 @@ extension Config {
                 healthCheck: try container.decodeIfPresent(HealthCheck.self, forKey: .healthCheck),
                 extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
                 maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
-                idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+                idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout),
+                stopAfter: try container.decodeIfPresent(Int.self, forKey: .stopAfter)
             )
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout
+            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter
         }
     }
 
@@ -164,6 +168,7 @@ extension Config {
         let extraLabels: [String]
         let maxRunners: Int?
         let idleTimeout: String
+        let stopAfter: Int?
     }
 
     var resolvedRunnerTypes: [ResolvedRunnerType] {
@@ -176,7 +181,8 @@ extension Config {
                 healthCheck: type.healthCheck ?? defaults?.healthCheck,
                 extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
                 maxRunners: type.maxRunners,
-                idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout
+                idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout,
+                stopAfter: type.stopAfter
             )
         }
     }

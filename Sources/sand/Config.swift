@@ -601,6 +601,7 @@ struct Config: Decodable, Sendable {
     let defaults: Defaults?
     let runnerTypes: [RunnerType]
     let github: [GitHubServer]
+    let script: [ScriptEntry]
     let pollInterval: String?
     // The keys sand does not know, from ConfigKeys.
     let keyIssues: [ConfigValidationIssue]
@@ -610,6 +611,7 @@ struct Config: Decodable, Sendable {
         defaults: Defaults? = nil,
         runnerTypes: [RunnerType] = [],
         github: [GitHubServer] = [],
+        script: [ScriptEntry] = [],
         pollInterval: String? = nil,
         keyIssues: [ConfigValidationIssue] = []
     ) {
@@ -617,6 +619,7 @@ struct Config: Decodable, Sendable {
         self.defaults = defaults
         self.runnerTypes = runnerTypes
         self.github = github
+        self.script = script
         self.pollInterval = pollInterval
         self.keyIssues = keyIssues
     }
@@ -628,6 +631,7 @@ struct Config: Decodable, Sendable {
             defaults: try container.decodeIfPresent(Defaults.self, forKey: .defaults),
             runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
             github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
+            script: try container.decodeIfPresent([ScriptEntry].self, forKey: .script) ?? [],
             pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval)
         )
     }
@@ -637,6 +641,7 @@ struct Config: Decodable, Sendable {
         case defaults
         case runnerTypes
         case github
+        case script
         case pollInterval
     }
 
@@ -694,7 +699,8 @@ struct Config: Decodable, Sendable {
                 healthCheck: type.healthCheck,
                 extraLabels: type.extraLabels,
                 maxRunners: type.maxRunners,
-                idleTimeout: type.idleTimeout
+                idleTimeout: type.idleTimeout,
+                stopAfter: type.stopAfter
             )
         }
         let expandedGitHub = github.map { server in
@@ -708,6 +714,7 @@ struct Config: Decodable, Sendable {
             defaults: expandedDefaults,
             runnerTypes: expandedTypes,
             github: expandedGitHub,
+            script: script.map { $0.expanded() },
             pollInterval: pollInterval,
             keyIssues: keyIssues
         )

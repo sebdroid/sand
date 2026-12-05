@@ -6,10 +6,12 @@ import Yams
 // and warnings at the top level and anywhere in runners entries, so files that load today keep loading.
 indirect enum ConfigKeys: Sendable {
     case map([String: ConfigKeys])
+    // A map whose keys are the operator's own names, such as environment variables, each value checked against one schema.
+    case dictionary(ConfigKeys)
     case list(ConfigKeys)
     case value
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "pollInterval"]
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -99,6 +101,16 @@ indirect enum ConfigKeys: Sendable {
         "extraLabels": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
+        "stopAfter": .value,
+    ])
+
+    static let scriptEntry = ConfigKeys.map([
+        "name": .value,
+        "runnerType": .value,
+        "run": .value,
+        "warm": .value,
+        "secrets": .dictionary(.map(["path": .value, "command": .value])),
+        "drain": .value,
     ])
 
     // overrides lines are checked on their own, so their messages can name the line and its type.
@@ -169,6 +181,11 @@ indirect enum ConfigKeys: Sendable {
                         issues += check(line, override, label: "\(label): overrides[\(lineIndex)]\(type)", severity: .error)
                     }
                 }
+            case "script":
+                for (index, node) in items(value).enumerated() {
+                    let label = scalar(node, "name").map { "script \($0)" } ?? "script[\(index)]"
+                    issues += check(node, scriptEntry, label: label, severity: .error)
+                }
             default:
                 break
             }
@@ -183,6 +200,11 @@ indirect enum ConfigKeys: Sendable {
         case let .list(element):
             return items(node).enumerated().flatMap { index, item in
                 check(item, element, label: label, severity: severity, path: "\(path)[\(index)]")
+            }
+        case let .dictionary(element):
+            let prefix = path.isEmpty ? "" : "\(path)."
+            return (pairs(node) ?? []).flatMap { key, value in
+                check(value, element, label: label, severity: severity, path: prefix + key)
             }
         case let .map(known):
             guard let entries = pairs(node) else {

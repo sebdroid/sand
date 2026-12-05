@@ -144,7 +144,7 @@ struct RouteTableTests {
     }
 
     @Test func todaysFixturesPrintNoTable() throws {
-        for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") {
+        for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") && !file.contains("script") {
             #expect(!RouteTable.shown(for: try fixture(file)), "\(file)")
         }
     }

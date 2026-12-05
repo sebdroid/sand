@@ -1,4 +1,4 @@
-# Every key of runnerTypes, github and defaults, and the keys runners entries gained for on-demand VMs.
+# Every key of runnerTypes, github, script and defaults, and the keys runners entries gained for on-demand VMs.
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -53,6 +53,13 @@ runnerTypes:
       guest: linux
       toolCache: { enabled: false }   # Linux guests never get the clone; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
+  - name: ubuntu-agent   # for the script entry below, so no server offers it
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
+      guest: linux
+      toolCache: { enabled: false }
+    healthCheck: { command: "pgrep -f '^buildkite-agent start'" }   # the defaults check looks for an Actions runner
+    stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
 
 # One entry per GitHub server and App. Every server offers every type unless offers lists some.
 github:
@@ -82,6 +89,24 @@ github:
     # Instead of privateKeyPath: a program and its arguments, run without a shell, that print the key.
     privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/work-app-key, --query, SecretString, --output, text]
     organizations: [ios, platform]
+    offers: [macos-26, ubuntu]
+
+# One entry per pool of agents of another CI system. Each VM runs run over SSH in place of an Actions runner, and when
+# it exits, sand throws the VM away and boots a fresh one.
+script:
+  - name: buildkite                  # the VMs are buildkite-1, buildkite-2 and so on; sand run --only buildkite
+    runnerType: ubuntu-agent         # the type's vm, preRun, postRun and healthCheck apply, not its labels or caps
+    warm: 1                          # how many VMs run the command at once (default 1)
+    secrets:                         # read on this Mac at start and at each reload, never written to the config
+      BUILDKITE_AGENT_TOKEN:
+        path: ~/.config/sand/buildkite-token
+      CACHE_TOKEN:                   # or a program and its arguments, run without a shell, that print the value
+        command: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/cache-token, --query, SecretString, --output, text]
+    # Runs with bash -lc after preRun, with each secret and SAND_VM_NAME in its environment, then postRun runs.
+    run: exec buildkite-agent start --disconnect-after-job --name "$SAND_VM_NAME" --build-path "$HOME/builds" --tags queue=linux
+    # Runs in the VM every few seconds when sand drains or reloads, until it exits 0, so it must fail when it
+    # finds nothing to stop.
+    drain: pkill -TERM -f '^buildkite-agent start'
 
 # Today's entries keep working unchanged. warm: 0 moves one to on demand for its one target.
 runners:
