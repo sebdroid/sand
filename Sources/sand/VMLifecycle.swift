@@ -9,7 +9,13 @@ enum BootOutcome: Sendable {
 // What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
 struct BootAttachments: Sendable, Equatable {
     var mounts: [Tart.DirectoryMount] = []
-    var disks: [String] = []
+    var toolCache: ToolCacheDisk.Attached?
+}
+
+private enum TartStart {
+    case resolved(tartRun: ProcessHandle, ip: String)
+    case endedEarly(ProcessHandle)
+    case failed(Error)
 }
 
 enum HealthCheckWait: Sendable {
@@ -107,15 +113,60 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
-        let disks = toolCache.prepare(vm: name, config: vm, logger: logger).map { [$0] } ?? []
+        let disk = toolCache.prepare(vm: name, config: vm, logger: logger)
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return BootAttachments(mounts: directoryMounts, disks: disks)
+        return BootAttachments(mounts: directoryMounts, toolCache: disk)
     }
 
     func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
+        var attachments = attachments
+        var started = try await start(name: name, attachments: attachments)
+        // Tart ends at once when it refuses a disk image. Only a start without the disk that gets further shows the
+        // disk was the cause, so only then is the image left off for later boots.
+        if case let .endedEarly(refused) = started, let disk = attachments.toolCache {
+            if Task.isCancelled {
+                await logTartRunExit(refused, name: name)
+            } else {
+                let output = await tartRunOutput(refused)
+                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM had an address with \(disk.path) attached (\(output)); starting \(name) again without it")
+                try? FileManager.default.removeItem(atPath: disk.path)
+                attachments.toolCache = nil
+                started = try await start(name: name, attachments: attachments)
+                if case .resolved = started, toolCache.refusals.record(disk) {
+                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again")
+                }
+            }
+        }
+        let tartRun: ProcessHandle
+        let ip: String
+        switch started {
+        case let .resolved(handle, address):
+            tartRun = handle
+            ip = address
+        case .endedEarly:
+            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
+            return .ipNotReady
+        case let .failed(error):
+            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
+            return .ipNotReady
+        }
+        logger.info("VM IP \(ip)")
+        await logVMStatusAfterBoot(name: name)
+        let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
+        guard await waitForSSH(ssh: ssh, name: name) else {
+            logger.debug("waitForSSH failed; scheduling restart")
+            return .sshNotReady
+        }
+        if attachments.toolCache != nil {
+            await linkToolCache(name: name, ssh: ssh)
+        }
+        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+    }
+
+    private func start(name: String, attachments: BootAttachments) async throws -> TartStart {
         let vm = config.vm
         let softnetLists = SoftnetHostBlock.lists(for: vm.run)
         let runOptions = Tart.RunOptions(
@@ -128,7 +179,7 @@ struct VMLifecycle: Sendable {
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
             softnetBlock: softnetLists.block,
-            disks: attachments.disks
+            disks: attachments.toolCache.map { [$0.path] } ?? []
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
@@ -141,28 +192,39 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "tart run failed")
             throw error
         }
-        Task {
-            await logTartRunExit(tartRun, name: name)
+        // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
+        let watchExit: () -> Void = {
+            _ = Task {
+                await logTartRunExit(tartRun, name: name)
+            }
+        }
+        if attachments.toolCache == nil {
+            watchExit()
         }
         logger.info("wait for VM IP")
-        let ip: String
         do {
-            ip = try await resolveIP(name: name, whileRunning: tartRun)
+            let ip = try await resolveIP(name: name, whileRunning: tartRun)
+            if attachments.toolCache != nil {
+                watchExit()
+            }
+            return .resolved(tartRun: tartRun, ip: ip)
+        } catch Runner.RunnerError.vmExitedBeforeIP {
+            return .endedEarly(tartRun)
         } catch {
-            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
-            return .ipNotReady
+            if attachments.toolCache != nil {
+                watchExit()
+            }
+            return .failed(error)
         }
-        logger.info("VM IP \(ip)")
-        await logVMStatusAfterBoot(name: name)
-        let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
-        guard await waitForSSH(ssh: ssh, name: name) else {
-            logger.debug("waitForSSH failed; scheduling restart")
-            return .sshNotReady
+    }
+
+    private func tartRunOutput(_ tartRun: ProcessHandle) async -> String {
+        do {
+            let result = try await tartRun.waitAsync(terminateOnCancel: false)
+            return ProcessRunnerError.failed(exitCode: 0, stdout: "", stderr: result.stderr, command: ["tart"]).localizedDescription
+        } catch {
+            return error.localizedDescription
         }
-        if !attachments.disks.isEmpty {
-            await linkToolCache(name: name, ssh: ssh)
-        }
-        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
     }
 
     // Never fails the boot: without the cache, the setup actions download as they always have.
