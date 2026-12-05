@@ -8,7 +8,12 @@ private func makeLifecycle(
     control: RunnerControl,
     healthCheck: Config.HealthCheck? = nil,
     run: Config.RunOptions = .default,
-    logger: Logger = Logger(label: "test", minimumLevel: .critical)
+    guest: String? = nil,
+    toolCache: Config.ToolCache? = nil,
+    preRun: String? = nil,
+    clone: @escaping ToolCacheDisk.Clone = ToolCacheDisk.systemClone,
+    logger: Logger = Logger(label: "test", minimumLevel: .critical),
+    runningVMs: RunningVMs = RunningVMs()
 ) -> VMLifecycle {
     let tart = Tart(processRunner: host, logger: logger)
     let vm = Config.VM(
@@ -18,13 +23,15 @@ private func makeLifecycle(
         cache: nil,
         run: run,
         diskSizeGb: nil,
-        ssh: .standard
+        ssh: .standard,
+        guest: guest,
+        toolCache: toolCache
     )
     let config = Config.RunnerConfig(
         name: host.vmName,
         vm: vm,
         provisioner: .init(type: .script, script: .init(run: "run.sh"), github: nil),
-        preRun: nil,
+        preRun: preRun,
         postRun: nil,
         stopAfter: 1,
         healthCheck: healthCheck
@@ -35,13 +42,16 @@ private func makeLifecycle(
         imageRefresh: nil,
         runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(),
+        guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
         coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
         control: control,
+        toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")), clone: clone),
         sshRetryDelays: [],
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: 1,
         logger: logger,
-        vmLogger: logger
+        vmLogger: logger,
+        runningVMs: runningVMs
     )
 }
 
@@ -70,12 +80,37 @@ private final class ShortCommand: @unchecked Sendable {
 
 @Suite(.removesTemporaryFolders)
 struct VMLifecycleTests {
+    // The line sand logs when SIGQUIT ends it names these, so a VM counts from its tart run until that tart run exits.
+    @Test func aBootedVMIsRunningUntilItsTartRunExits() async throws {
+        let host = FakeVMHost(vmName: "lifecycle")
+        let running = RunningVMs()
+        let lifecycle = makeLifecycle(host: host, control: RunnerControl(), runningVMs: running)
+        #expect(running.names.isEmpty)
+        _ = try await lifecycle.boot(name: host.vmName, attachments: BootAttachments())
+        #expect(running.names == ["lifecycle"])
+
+        try await lifecycle.tart.stop(name: host.vmName)
+        try await waitUntil("the tart run to exit") { running.names.isEmpty }
+    }
+
+    @Test func aNameStartedTwiceStaysUntilBothHaveStopped() {
+        let running = RunningVMs()
+        running.started("b")
+        running.started("a")
+        running.started("b")
+        running.stopped("b")
+        #expect(running.names == ["a", "b"])
+        running.stopped("b")
+        running.stopped("a")
+        #expect(running.names.isEmpty)
+    }
+
     private func addressLookups(run: Config.RunOptions) async throws -> [[String]] {
         let host = FakeVMHost(vmName: "lifecycle")
         let lookups = Mutex<[[String]]>([])
         host.onTart("ip") { arguments in lookups.withLock { $0.append(arguments) } }
         let lifecycle = makeLifecycle(host: host, control: RunnerControl(), run: run)
-        _ = try await lifecycle.boot(name: host.vmName, mounts: [])
+        _ = try await lifecycle.boot(name: host.vmName, attachments: BootAttachments())
         return lookups.withLock { $0 }
     }
 
@@ -105,7 +140,7 @@ struct VMLifecycleTests {
             run: softnet
         )
 
-        await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState()) { _ in }.value
+        await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState(), identity: nil) { _ in }.value
 
         #expect(lookups.withLock { $0 } == [["ip", "lifecycle", "--resolver", "agent", "--wait", "5"]])
     }
@@ -119,7 +154,7 @@ struct VMLifecycleTests {
             softnet: true, softnetAllow: ["10.20.0.0/16"], softnetBlockHost: true
         )
         let logger = Logger(label: "test", minimumLevel: .debug, sink: lines.sink)
-        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, mounts: [])
+        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, attachments: BootAttachments())
 
         let allow = "out proto udp @host port 53,out proto tcp @host port 53,out 10.20.0.0/16"
         let block = "out @host,out proto tcp @host port 1:65535,out proto udp @host port 1:65535,out 224.0.0.0/4"
@@ -133,7 +168,7 @@ struct VMLifecycleTests {
         let host = FakeVMHost(vmName: "lifecycle")
         let run = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
         let logger = Logger(label: "test", minimumLevel: .debug, sink: lines.sink)
-        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, mounts: [])
+        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, attachments: BootAttachments())
 
         let allow = SoftnetHostBlock.allow.joined(separator: ",")
         let block = SoftnetHostBlock.block.joined(separator: ",")
@@ -220,7 +255,7 @@ struct VMLifecycleTests {
         let state = HealthCheckState()
         let reported = Mutex<[String]>([])
 
-        let task = lifecycle.startHealthCheck(name: host.vmName, state: state) { message in
+        let task = lifecycle.startHealthCheck(name: host.vmName, state: state, identity: nil) { message in
             reported.withLock { $0.append(message) }
         }
         await task.value

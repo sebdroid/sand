@@ -197,7 +197,9 @@ final class SchedulerFixture: Sendable {
         warmRunners: [WarmRunnerInfo] = [],
         jitter: (@Sendable () -> Double)? = nil,
         sleep: OnDemandScheduler.Sleep? = nil,
-        listLimit: Duration = OnDemandScheduler.listLimit
+        listLimit: Duration = OnDemandScheduler.listLimit,
+        reportLimit: Duration = RunnerControl.reportLimit,
+        sshFiles: SSHFileStore? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -205,7 +207,7 @@ final class SchedulerFixture: Sendable {
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)
         lines = try LogLines()
 
-        host = FakeVMHost(vmName: "unused", tracksClones: true, log: log)
+        host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         sessions = Sessions(log: log)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
@@ -243,7 +245,8 @@ final class SchedulerFixture: Sendable {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,
-            logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) }
+            logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) },
+            sshFiles: sshFiles
         )
         scheduler = OnDemandScheduler(
             routes: routes,
@@ -258,6 +261,7 @@ final class SchedulerFixture: Sendable {
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },
             jitter: jitter ?? { 0 },
             listLimit: listLimit,
+            reportLimit: reportLimit,
             logger: logger
         )
     }

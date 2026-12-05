@@ -4,6 +4,20 @@ enum BootOutcome: Sendable {
     case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case ipNotReady
     case sshNotReady
+    // The VM could not be verified and must not be used: it is torn down and never reached over SSH.
+    case untrusted(String)
+}
+
+// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
+struct BootAttachments: Sendable, Equatable {
+    var mounts: [Tart.DirectoryMount] = []
+    var toolCache: ToolCacheDisk.Attached?
+}
+
+private enum TartStart {
+    case resolved(tartRun: ProcessHandle, ip: String)
+    case endedEarly(ProcessHandle)
+    case failed(Error)
 }
 
 enum HealthCheckWait: Sendable {
@@ -29,14 +43,25 @@ struct VMLifecycle: Sendable {
     let imageRefresh: ImageRefreshCoordinator?
     let runnerVersionResolver: GitHubRunnerVersionResolver
     let runnerCache: RunnerCache
+    let guestDetector: GuestOSDetector
     let coordinator: VMShutdownCoordinator
     let control: RunnerControl
+    let toolCache: ToolCacheDisk
     let sshRetryDelays: [TimeInterval]
     let sshWaitInterval: TimeInterval
     let healthCheckProbeTimeout: TimeInterval
     let logger: Logger
     let vmLogger: Logger
+    var sshFiles: SSHFileStore? = nil
+    var runningVMs = RunningVMs.shared
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
+    static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
+
+    private enum SSHWait {
+        case ready
+        case notReady
+        case hostKeyRejected
+    }
 
     func prepareSource() async throws {
         let vm = config.vm
@@ -58,7 +83,7 @@ struct VMLifecycle: Sendable {
         }
     }
 
-    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> [Tart.DirectoryMount] {
+    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> BootAttachments {
         let vm = config.vm
         let source = vm.source.resolvedSource
         do {
@@ -100,18 +125,81 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
+        let disk = toolCache.prepare(vm: name, config: vm, logger: logger)
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return directoryMounts
+        return BootAttachments(mounts: directoryMounts, toolCache: disk)
     }
 
-    func boot(name: String, mounts: [Tart.DirectoryMount]) async throws -> BootOutcome {
+    func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
+        var attachments = attachments
+        var started = try await start(name: name, attachments: attachments)
+        // Tart ends at once when it refuses a disk image. Only a start without the disk that gets further shows the
+        // disk was the cause, so only then is the image left off for later boots.
+        if case let .endedEarly(refused) = started, let disk = attachments.toolCache {
+            var output: String?
+            if !Task.isCancelled {
+                output = await tartRunOutput(refused)
+            }
+            // A stop can land while the output is read, so the check is made again before starting again.
+            if let output, !Task.isCancelled {
+                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM had an address with \(disk.path) attached (\(output)); starting \(name) again without it")
+                try? FileManager.default.removeItem(atPath: disk.path)
+                attachments.toolCache = nil
+                started = try await start(name: name, attachments: attachments)
+                if case .resolved = started, toolCache.refusals.record(disk) {
+                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again")
+                }
+            } else {
+                await logTartRunExit(refused, name: name)
+            }
+        }
+        let tartRun: ProcessHandle
+        let ip: String
+        switch started {
+        case let .resolved(handle, address):
+            tartRun = handle
+            ip = address
+        case .endedEarly:
+            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
+            return .ipNotReady
+        case let .failed(error):
+            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
+            return .ipNotReady
+        }
+        logger.info("VM IP \(ip)")
+        await logVMStatusAfterBoot(name: name)
+        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
+        switch try await guestSSHSetup().run(vm: name) {
+        case .off, .skipped:
+            break
+        case .verified(let identity):
+            ssh.identity = identity
+        case .failed(let reason):
+            return .untrusted(reason)
+        }
+        switch await waitForSSH(ssh: ssh, name: name) {
+        case .ready:
+            break
+        case .notReady:
+            logger.debug("waitForSSH failed; scheduling restart")
+            return .sshNotReady
+        case .hostKeyRejected:
+            return .untrusted(Self.hostKeyRejection)
+        }
+        if attachments.toolCache != nil {
+            await linkToolCache(name: name, ssh: ssh)
+        }
+        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+    }
+
+    private func start(name: String, attachments: BootAttachments) async throws -> TartStart {
         let vm = config.vm
         let softnetLists = SoftnetHostBlock.lists(for: vm.run)
         let runOptions = Tart.RunOptions(
-            directoryMounts: mounts,
+            directoryMounts: attachments.mounts,
             noAudio: vm.hardware?.audio == false,
             noGraphics: vm.run.noGraphics,
             noClipboard: vm.run.noClipboard,
@@ -119,7 +207,8 @@ struct VMLifecycle: Sendable {
             rootDiskOpts: vm.run.rootDiskOpts,
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
-            softnetBlock: softnetLists.block
+            softnetBlock: softnetLists.block,
+            disks: attachments.toolCache.map { [$0.path] } ?? []
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
@@ -132,25 +221,88 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "tart run failed")
             throw error
         }
-        Task {
-            await logTartRunExit(tartRun, name: name)
+        // Counted apart from the exit log, which a refused start never gets.
+        runningVMs.started(name)
+        _ = Task { [runningVMs] in
+            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+            runningVMs.stopped(name)
+        }
+        // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
+        let watchExit: () -> Void = {
+            _ = Task {
+                await logTartRunExit(tartRun, name: name)
+            }
+        }
+        if attachments.toolCache == nil {
+            watchExit()
         }
         logger.info("wait for VM IP")
-        let ip: String
         do {
-            ip = try await resolveIP(name: name, whileRunning: tartRun)
+            let ip = try await resolveIP(name: name, whileRunning: tartRun)
+            if attachments.toolCache != nil {
+                watchExit()
+            }
+            return .resolved(tartRun: tartRun, ip: ip)
+        } catch Runner.RunnerError.vmExitedBeforeIP {
+            return .endedEarly(tartRun)
         } catch {
-            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
-            return .ipNotReady
+            if attachments.toolCache != nil {
+                watchExit()
+            }
+            return .failed(error)
         }
-        logger.info("VM IP \(ip)")
-        await logVMStatusAfterBoot(name: name)
-        let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
-        guard await waitForSSH(ssh: ssh, name: name) else {
-            logger.debug("waitForSSH failed; scheduling restart")
-            return .sshNotReady
+    }
+
+    private func tartRunOutput(_ tartRun: ProcessHandle) async -> String {
+        do {
+            let result = try await tartRun.waitAsync(terminateOnCancel: false)
+            return ProcessRunnerError.failed(exitCode: 0, stdout: "", stderr: result.stderr, command: ["tart"]).localizedDescription
+        } catch {
+            return error.localizedDescription
         }
-        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+    }
+
+    // Never fails the boot: without the cache, the setup actions download as they always have.
+    private func linkToolCache(name: String, ssh: SSHClient) async {
+        let started = ContinuousClock.now
+        let without = "VM \(name) tool cache is not available for this job"
+        let stdout: String
+        do {
+            stdout = try await execWithRetry(command: ToolCacheGuest.script, ssh: ssh, stage: "tool cache")?.stdout ?? ""
+        } catch {
+            // A shutdown or a reload stopped the boot, so no job will miss the cache.
+            if error is CancellationError || Task.isCancelled {
+                logger.debug("VM \(name) tool cache step stopped: the boot was cancelled")
+                return
+            }
+            let reason = switch error {
+            case let ProcessRunnerError.failed(exitCode, _, stderr, _):
+                ToolCacheGuest.reason(exitCode: exitCode, stderr: stderr)
+            default:
+                error.localizedDescription
+            }
+            logger.warning("\(without): \(reason); setup actions download as before")
+            return
+        }
+        let report = ToolCacheGuest.Report(stdout: stdout)
+        guard let linked = report.linkedLine else {
+            logger.warning("\(without): the guest step printed no summary; setup actions download as before")
+            return
+        }
+        let seconds = (ContinuousClock.now - started).seconds
+        logger.info("VM \(name) tool cache volume: \(report.mounted ?? "unknown")")
+        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
+        var folders = "VM \(name) tool cache folders: tools \(report.toolFolder ?? "unknown"), actions \(report.actionFolder ?? "unknown")"
+        if let appended = report.appended {
+            folders += "; exports appended to \(appended)"
+        }
+        logger.info("\(folders)")
+        for note in report.notes {
+            logger.warning("VM \(name) tool cache: \(note)")
+        }
+        if report.count("failed") > 0 {
+            logger.warning("VM \(name) tool cache: \(report.count("failed")) entries could not be linked; those download as before")
+        }
     }
 
     func runPreRun(ssh: SSHClient) async throws {
@@ -181,34 +333,99 @@ struct VMLifecycle: Sendable {
         logger.info("postRun finished")
     }
 
-    func installRunner(ssh: SSHClient) async throws -> String {
+    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
+    // failure here means no share and today's copy, never a VM without a runner.
+    func prepareRunnerShare(name: String) async throws -> RunnerShare? {
+        guard config.provisioner.type == .github, let cache = config.vm.cache, cache.sharesRunner else {
+            return nil
+        }
+        guard let guest = guestDetector.guest(for: config.vm) else {
+            logger.warning("vm.cache.share: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
+            return nil
+        }
+        if guest == .macos, let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
+            logger.warning("vm.cache.share: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
+            return nil
+        }
+        let platform = RunnerRoute.platform(guest)
+        do {
+            try ensureDirectoryExists(runnerCacheDirectory)
+            let tarball = try await resolveVerifiedTarball(platform: platform)
+            let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
+            try Task.checkCancellation()
+            let layout = cache.runnerShareLayout
+            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
+            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
+        } catch where error is CancellationError || Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            logger.warning("vm.cache.share: \(error.localizedDescription); copying the runner into \(name) instead")
+            return nil
+        }
+    }
+
+    func installRunner(ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
-        let directory = config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
-        try ensureDirectoryExists(directory)
-        let tarball: String
+        if let share {
+            if share.platform != platform {
+                logger.warning("vm.cache.share: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
+            } else if try await assembleFromShare(share, ssh: ssh) {
+                return RunnerInstall(platform: platform, assembled: true)
+            }
+        }
+        try ensureDirectoryExists(runnerCacheDirectory)
+        let tarball: VerifiedTarball
+        do {
+            tarball = try await resolveVerifiedTarball(platform: platform)
+        } catch {
+            logger.error("failed to obtain a verified Actions runner: \(String(describing: error))")
+            throw error
+        }
+        _ = try await ssh.copy(localPath: tarball.path, remotePath: GitHubProvisioner.tarballRemotePath)
+        return RunnerInstall(platform: platform, assembled: false)
+    }
+
+    private var runnerCacheDirectory: String {
+        config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
+    }
+
+    private func resolveVerifiedTarball(platform: String) async throws -> VerifiedTarball {
+        let directory = runnerCacheDirectory
         do {
             let release = try await runnerVersionResolver.latestRelease()
             let asset = RunnerAsset(platform: platform, version: release.version)
             guard let digest = release.digests[asset.name] else {
                 throw RunnerCacheError.missingDigest(asset.name)
             }
-            tarball = try await runnerCache.verifiedTarball(directory: directory, asset: asset, digest: digest)
-            logger.info("runner \(release.version) verified at \(tarball)")
+            let path = try await runnerCache.verifiedTarball(directory: directory, asset: asset, digest: digest)
+            logger.info("runner \(release.version) verified at \(path)")
+            return VerifiedTarball(path: path, platform: platform, version: release.version, digest: digest)
         } catch {
             guard let cached = RunnerCache.newestVerifiedTarball(directory: directory, platform: platform) else {
-                logger.error("failed to obtain a verified Actions runner: \(String(describing: error))")
                 throw error
             }
             logger.warning("failed to obtain the latest Actions runner; using verified cached \(cached.version): \(String(describing: error))")
-            tarball = cached.path
+            return VerifiedTarball(path: cached.path, platform: platform, version: cached.version, digest: cached.digest)
         }
-        _ = try await ssh.copy(localPath: tarball, remotePath: GitHubProvisioner.tarballRemotePath)
-        return platform
+    }
+
+    // An ssh exit of 255 that outlasts the retries means SSH itself is down, and the copy would fail the same way.
+    private func assembleFromShare(_ share: RunnerShare, ssh: SSHClient) async throws -> Bool {
+        do {
+            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, layout: share.layout), ssh: ssh, stage: "runner share")
+            logIfNonEmpty(label: "stdout (runner share)", text: result?.stdout ?? "")
+            logger.info("runner \(share.version) put together from the read-only share")
+            return true
+        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
+            logger.warning("vm.cache.share: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
+            return false
+        }
     }
 
     func startHealthCheck(
         name vmName: String,
         state: HealthCheckState,
+        identity: SSHIdentity?,
         onFailure: @escaping @Sendable (String) async -> Void
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
@@ -262,7 +479,7 @@ struct VMLifecycle: Sendable {
                 do {
                     let ip = try await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval)
                     self.logger.debug("healthCheck resolved IP: \(ip)")
-                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh)
+                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh, identity: identity)
                     let probeCommand = wrapHealthCheckCommand(healthCheck.command)
                     let result = try await runWithTimeout(healthCheckProbeTimeout) {
                         try await probe.exec(command: probeCommand)
@@ -291,6 +508,13 @@ struct VMLifecycle: Sendable {
                     }
                 } catch {
                     if Task.isCancelled {
+                        return
+                    }
+                    if Runner.isHostKeyRejected(error) {
+                        logger.error("VM \(vmName): host key verification failed during \(healthCheckDescriptor): \(Self.hostKeyRejection)")
+                        let message = "host key verification failed"
+                        await state.markFailed(message: message)
+                        await onFailure(message)
                         return
                     }
                     consecutiveProbeErrors += 1
@@ -350,15 +574,20 @@ struct VMLifecycle: Sendable {
         let commandLabel = commandSummary(displayCommand)
         let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
         logger.debug("\(labeledCommand) starting")
+        let session = isRunnerCommand(command) ? RunnerSession(ssh: ssh) : nil
         let handle: ProcessHandle
         do {
-            handle = try ssh.start(command: command, lines: lines)
+            handle = try ssh.start(command: command, lines: session?.lines(forwardingTo: lines) ?? lines)
         } catch {
             return .failed(error)
         }
-        await control.setProvisioningHandle(handle)
+        if let session {
+            await control.startSession(session, handle: handle)
+        } else {
+            await control.setProvisioningHandle(handle)
+        }
         logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
-        let outcome = await awaitCommand(handle: handle, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait)
+        let outcome = await awaitCommand(handle: handle, holdable: session != nil, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait)
         switch outcome {
         case let .completed(result):
             let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
@@ -389,8 +618,10 @@ struct VMLifecycle: Sendable {
         }
     }
 
+    // A runner's session can be held for a stop, so its wait goes through the control.
     private func awaitCommand(
         handle: ProcessHandle,
+        holdable: Bool,
         healthCheckState: HealthCheckState,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
@@ -401,10 +632,10 @@ struct VMLifecycle: Sendable {
                 return .failed(error)
             }
         }
-        return await withTaskGroup(of: ProvisionerOutcome?.self) { group in
+        return await withTaskGroup(of: ProvisionerOutcome?.self) { [control] group in
             group.addTask {
                 do {
-                    let result = try await handle.waitAsync()
+                    let result = holdable ? try await control.waitForSession(handle) : try await handle.waitAsync()
                     return .completed(result)
                 } catch {
                     return .failed(error)
@@ -451,6 +682,17 @@ struct VMLifecycle: Sendable {
         return UInt64(nanos)
     }
 
+    private func guestSSHSetup() -> GuestSSHSetup {
+        GuestSSHSetup(
+            tart: tart,
+            ssh: config.vm.ssh,
+            image: config.vm.source.resolvedSource,
+            files: sshFiles,
+            pollInterval: sshWaitInterval,
+            logger: logger
+        )
+    }
+
     private func applyVMConfigIfNeeded(name: String, vm: Config.VM) async throws {
         let hardware = vm.hardware
         let display: Tart.Display? = hardware?.display.map {
@@ -481,7 +723,7 @@ struct VMLifecycle: Sendable {
         return platform
     }
 
-    private func waitForSSH(ssh: SSHClient, name vmName: String) async -> Bool {
+    private func waitForSSH(ssh: SSHClient, name vmName: String) async -> SSHWait {
         var attempt = 0
         var stoppedChecks = 0
         let maxRetries = ssh.config.resolvedConnectMaxRetries
@@ -496,7 +738,7 @@ struct VMLifecycle: Sendable {
                 let statusErrorLabel = lastStatusError ?? "none"
                 let sshErrorLabel = lastSSHError ?? "none"
                 logger.warning("SSH not ready after \(maxRetries) attempts (lastStatus=\(statusLabel), statusError=\(statusErrorLabel), sshError=\(sshErrorLabel)), restarting VM")
-                return false
+                return .notReady
             }
             attempt += 1
             do {
@@ -508,18 +750,18 @@ struct VMLifecycle: Sendable {
                     let reason = status == .missing ? "missing" : "stopped"
                     if status == .missing {
                         logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), restarting VM")
-                        return false
+                        return .notReady
                     }
                     stoppedChecks += 1
                     if stoppedChecks >= 5 {
                         logger.warning("VM \(vmName) not running (\(reason)) after \(stoppedChecks) checks, restarting VM")
-                        return false
+                        return .notReady
                     }
                     logger.info("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), retrying")
                     do {
                         try await Task.sleep(nanoseconds: Self.nanos(from: sshWaitInterval))
                     } catch {
-                        return false
+                        return .notReady
                     }
                     continue
                 }
@@ -532,10 +774,14 @@ struct VMLifecycle: Sendable {
                 stoppedChecks = 0
                 lastSSHError = nil
                 logger.info("SSH ready after \(attempt) attempt(s)")
-                return true
+                return .ready
             } catch {
                 lastSSHError = String(describing: error)
                 logger.debug("SSH checkConnection failed (attempt \(attempt)): \(String(describing: error))")
+                if Runner.isHostKeyRejected(error) {
+                    logger.error("VM \(vmName): host key verification failed: \(Self.hostKeyRejection); not trying again")
+                    return .hostKeyRejected
+                }
                 if !loginRejectionLogged, Runner.isSSHLoginRejected(error) {
                     loginRejectionLogged = true
                     logger.warning("SSH login rejected for \(ssh.config.user)@\(ssh.host), check vm.ssh.user and vm.ssh.password")
@@ -544,7 +790,7 @@ struct VMLifecycle: Sendable {
                 do {
                     try await Task.sleep(nanoseconds: Self.nanos(from: sshWaitInterval))
                 } catch {
-                    return false
+                    return .notReady
                 }
             }
         }
@@ -637,6 +883,10 @@ struct VMLifecycle: Sendable {
             do {
                 return try await ssh.exec(command: command)
             } catch {
+                if Runner.isHostKeyRejected(error) {
+                    logger.error("host key verification failed during \(stage): \(Self.hostKeyRejection); not trying again")
+                    throw error
+                }
                 if await retrySSHIfNeeded(error: error, stage: stage, attempt: &attempt) {
                     continue
                 }
@@ -704,7 +954,7 @@ struct VMLifecycle: Sendable {
         }
         for mount in options.directoryMounts {
             let mode = mount.readOnly ? "ro" : "rw"
-            logger.info("VM \(name) mount: \(mount.name) <- \(mount.hostPath) (\(mode))")
+            logger.info("VM \(name) mount: \(mount.name ?? "tag \(mount.tag ?? "")") <- \(mount.hostPath) (\(mode))")
         }
     }
 

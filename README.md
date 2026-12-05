@@ -83,7 +83,7 @@ Then start sand in Terminal:
 sand run
 ```
 
-sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand.
+sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand. It lets running jobs finish first, and a second Control-C stops it at once.
 
 ## Usage
 
@@ -96,7 +96,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
-| `sand destroy` | Removes the VMs and on-demand runners that a stopped sand left behind. |
+| `sand destroy` | Removes the VMs and runners that a stopped sand left behind, and keeps a VM whose runner still runs a job. |
 
 Every command takes `--config <path>`. Without it, sand looks for the config as [Where files live](#where-files-live) describes.
 
@@ -104,13 +104,13 @@ Every command takes `--config <path>`. Without it, sand looks for the config as 
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Success. |
-| 1 | The work failed, `validate` or `doctor` found an error, or `destroy` left a recorded on-demand runner in place. |
+| 0 | Success, including a `run` that drained to a stop, or that was stopped by SIGTERM or SIGINT while no job was running, once the stop finished. |
+| 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
 | 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
-| 128 + N | Stopped by signal N: 130 for SIGINT and 143 for SIGTERM. SIGHUP starts a reload instead. |
+| 128 + N | Stopped by signal N while a job was running, while sand was still starting, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 
-On SIGINT or SIGTERM, sand destroys its VMs and removes their GitHub registrations before it exits, and a job that is still running is lost. sand gives up on the cleanup after 45 seconds, and a second signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
+On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub registrations before it exits. It gives up on the cleanup after 45 seconds, and one more signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
 
 ## Where files live
 
@@ -121,7 +121,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/sand.yml`. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
-| Record of on-demand runners, and the files a reload hands over | `~/.local/state/sand/` |
+| Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, and the files a reload hands over | `~/.local/state/sand/` |
 | Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `vm.cache.host` names |
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
@@ -170,6 +170,25 @@ SIGHUP makes sand reload once, even when the file has not changed, which is how 
 sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
 
 When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
+
+## Draining to a stop
+
+SIGUSR1, or the first Control-C, makes `sand run` drain to a stop, so that you can take the Mac out of service, upgrade it or restart it without failing a job. `pkill -USR1 -x sand` sends it.
+
+> [!WARNING]
+> Only a sand whose `sand run --help` names SIGUSR1 can drain to a stop. An older sand ends at once on SIGUSR1 without cleaning up, as after a kill, and stops at once on SIGINT.
+
+These are the ways to end or change a running sand:
+
+| Way | How | A running job |
+| --- | --- | --- |
+| Drain to a stop | SIGUSR1, or the first SIGINT (Control-C) | Finishes, and then sand stops its VMs and exits 0, or under launchd waits and serves nothing |
+| Reload | SIGHUP, or a changed config with `--watch-config` | Finishes, and then sand restarts itself on the config |
+| Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running |
+| Quit | SIGQUIT (Control-\\) | Goes on in its VM. sand exits 131 at once without cleaning up |
+| Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM |
+
+sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts while the file is there, after a crash or a reboot, drains at once and serves nothing. A sand started from a terminal deletes the file by itself. Under launchd, Drain to a stop in [docs/signed-in-mac.md](docs/signed-in-mac.md#drain-to-a-stop) and [docs/headless-mac.md](docs/headless-mac.md#drain-to-a-stop), and `--phase stop` in [docs/ec2-mac.md](docs/ec2-mac.md#changing-a-running-host), send the signal and delete the file before sand starts again. [How sand works](docs/how-sand-works.md#draining-to-a-stop) covers the log lines and the edge cases.
 
 ## Configuration
 
@@ -312,7 +331,7 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
 | `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
 
-sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. A job still running when sand stops is lost. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
+sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. It records its warm runners in `~/.local/state/sand/warm/`. After a kill or a crash, the next start waits for the job of a recorded runner that is still busy before it removes that VM, and logs which runner it waits for. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
 
 ### Checking the job queue
 
@@ -323,6 +342,21 @@ sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a sec
 sand downloads the Actions runner on the Mac, checks it against the SHA-256 digest that GitHub publishes for the release, and copies it into each VM over `scp`, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
 
 The cache is `vm.cache.host`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached.
+
+#### Sharing the unpacked runner
+
+With `vm.cache.share`, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder, instead of copying the archive in and unpacking it there:
+
+```yaml
+vm:
+  guest: macos
+  cache:
+    host: ~/.cache/sand/actions-runner
+    share: true
+    shareLayout: links   # mixed (the default), copy or links
+```
+
+The runner then starts listening sooner, most of all with the `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. The three layouts are provisional while they are compared, and the ones that do not stay may go. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
 
 ### Runners entries
 
@@ -405,6 +439,26 @@ Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-
 
 Set `stopAfter: N` on a `runners` entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished.
 
+### SSH host keys and logins
+
+Every clone of a Cirrus Labs image starts with the same SSH host keys and accepts the same password, so checking a VM's host key alone would prove nothing. `vm.ssh.verify` has each new VM make a fresh host key, which sand pins, and gives each VM a login key of its own. Both go through the Tart guest agent rather than the network:
+
+```yaml
+vm:
+  ssh:
+    user: admin
+    password: admin   # used only with off, and when auto falls back
+    verify: auto      # auto (the default), required or off
+    agentTimeout: 2m  # the default; how long sand waits for the agent and for each setup step
+```
+
+With `auto`, sand turns password login off inside each VM once the login key works, and from then on connects only with that key and checks the pinned host key. When the image has no agent, or the agent's user has no passwordless `sudo`, sand logs one warning and runs that VM with the password as before, after waiting up to `agentTimeout` for the agent. For such an image, set `verify: off`. `required` removes a VM that cannot be verified instead of falling back.
+
+> [!WARNING]
+> Until the setup turns password login off, a VM accepts the image's password from anything that can reach it, and on the Cirrus Labs images that user has passwordless `sudo`. Only an image built with password login off closes that window.
+
+[How sand works](docs/how-sand-works.md#ssh-host-keys-and-logins) has each step, what an image needs and where sand keeps the keys.
+
 ### VM run options
 
 `vm.run` sets how sand boots each VM with `tart run`:
@@ -452,7 +506,7 @@ runners:
           mode: ro          # ro or rw; defaults to rw
 ```
 
-In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use.
+In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use. With `vm.cache.share` on, that is an error, and so is a writable mount inside the cache.
 
 ### Caching
 
@@ -473,6 +527,20 @@ runners:
 ```
 
 `preRun` and `postRun` are shell commands that sand runs over SSH in each VM before and after the provisioner. A `rw` mount would save the copy, but then one job could change the tools that later jobs use.
+
+#### Tool cache disk
+
+A tool cache disk gives every macOS VM a set of tools and action archives without that copy. sand clones a disk image for each VM, attaches the clone, and links what is on it into the guest's tool cache before the job starts, so the setup actions find their tools there:
+
+```yaml
+defaults:
+  vm:
+    toolCache:
+      image: ~/.cache/sand/tool-cache.img   # a disk image with one APFS volume named SandToolCache
+      enabled: true                         # on when image is set; false turns it off for a type
+```
+
+A job writes only to its own VM's clone, which goes with the VM, so no job can change what the next one gets. Every job can read everything on the image, though, so put nothing there that some repository using the runners may not see. The image has to be on the same volume as `~/.tart`, because sand clones it without copying it, and while the image is missing, VMs boot without it. Linux guests are not covered. With the disk attached, the Tart guest agent does not grow the guest's own disk at boot, so the guest keeps its image's disk size, even when `diskSizeGb` is larger. sand does not build the image yet, and [How sand works](docs/how-sand-works.md#the-tool-cache-disk) says how to make one.
 
 ## Caveats
 
@@ -518,3 +586,5 @@ Build sand with `swift build` and run the unit tests with `swift test`. The end-
 | GitHub recommends an App's client ID over its App ID as the issuer of the token sand signs | [Generating a JSON Web Token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) |
 | A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
 | Which App permission each endpoint that sand calls needs | [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) |
+| The Cirrus Labs Linux images turn off cloud-init's data sources, so nothing makes new host keys for each clone | [Cirrus Labs Linux image templates, `99_cirruslabs.cfg`](https://github.com/cirruslabs/linux-image-templates/blob/main/99_cirruslabs.cfg) |
+| The Cirrus Labs Linux images give the `admin` user the password `admin` and passwordless `sudo` | [Cirrus Labs Linux image templates, cloud-init `user-data`](https://github.com/cirruslabs/linux-image-templates/blob/main/cloud-init/user-data.distro-with-admin-group) |

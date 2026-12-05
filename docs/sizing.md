@@ -27,7 +27,7 @@ A route boots only when every cap that applies to it has room.
 
 A guest that only waits uses a few percent of its cores. The disk space comes back when sand deletes the VM. The cached images take about 30 GB for `macos-tahoe-base` and about 5 GB for `ubuntu`.
 
-Starting up is where guests get in each other's way. A macOS guest took about 50 seconds from SSH to a listening runner on its own, and about 90 seconds when two macOS guests started together. A Linux guest had its runner listening within about 20 seconds of booting, at every size tried.
+Starting up is where guests get in each other's way. Two macOS guests that booted at the same moment each took about twice as long to be ready as one alone: about 76 and 94 seconds against 42 with the [runner share](../README.md#sharing-the-unpacked-runner), and 106 and 109 against 64 without it. Two that started a minute and a half apart took no longer than one alone. A Linux guest had its runner listening within about 20 seconds of booting, at every size tried.
 
 ## The smallest sizes
 
@@ -49,7 +49,7 @@ Each of these sizes got one short job:
 
 The smallest sizes that worked, a Linux guest with 1 core and 1 GB and a macOS guest with 2 cores and 4 GB, also ran a job that kept every core busy for 90 seconds. Whether they are enough for a long busy job or one that needs a lot of memory is not known. Tart itself gives a new macOS VM at least 4 cores, because with fewer the VMs often freeze, so treat 2 cores as the floor for a macOS guest and not as a default.
 
-Tart holds a macOS guest to the smallest size that Apple's requirements give for its version of macOS, and it does not hold a Linux guest to any. A `diskSizeGb` larger than the image's disk is fine, because both images grow their file system to fill the disk when they boot. A smaller one is refused. These are the messages Tart gave for the two macOS sizes above and for a disk smaller than the image's:
+Tart holds a macOS guest to the smallest size that Apple's requirements give for its version of macOS, and it does not hold a Linux guest to any. A `diskSizeGb` larger than the image's disk is fine, because both images grow their file system to fill the disk when they boot, unless the VM has a [tool cache disk](../README.md#tool-cache-disk). A smaller one is refused. These are the messages Tart gave for the two macOS sizes above and for a disk smaller than the image's:
 
 ```text
 Error: LessThanMinimalResourcesError: VM should have 4294967296 bytes of memory at minimum (requested 3221225472)

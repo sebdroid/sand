@@ -5,6 +5,10 @@ struct DrainStatus: Sendable, Equatable {
     var onDemandJobs = 0
     var waitingForGitHub = 0
     var stopping = 0
+    // Warm jobs, counted in warmJobs, that run in a VM an earlier sand left, which a drain to stop waits for too.
+    var leftoverJobs = 0
+    // Recorded runners this process cannot act on, which stay for the next start. They never hold the drain up.
+    var leftBehind = 0
 
     var runningJobs: Int {
         warmJobs + onDemandJobs
@@ -15,8 +19,31 @@ struct DrainStatus: Sendable, Equatable {
     }
 }
 
+// Why sand drains: to restart on a new config, or to stop and stay stopped. It changes only what the log says, and
+// for a stop, what counts as quiet.
+enum DrainPurpose: Sendable, Equatable {
+    case reload
+    case stop
+
+    var name: String {
+        self == .reload ? "reload" : "drain to stop"
+    }
+
+    var goal: String {
+        self == .reload ? "the reload" : "the drain to stop"
+    }
+
+    var draining: String {
+        self == .reload ? "draining for a reload" : "draining to stop"
+    }
+
+    var shutdown: String {
+        self == .reload ? "the restart's shutdown" : "the shutdown that ends the drain"
+    }
+}
+
 protocol ReloadDrain: Sendable {
-    func begin() async
+    func begin(_ purpose: DrainPurpose) async
     func callOff() async
     func status() async -> DrainStatus
     func completedRuns() async -> [String: Int]
@@ -32,30 +59,41 @@ actor Drain: ReloadDrain {
     private let handles: [WarmDrainHandle]
     private let scheduler: OnDemandScheduler?
     private(set) var draining = false
+    private(set) var purpose = DrainPurpose.reload
 
     init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil) {
         self.handles = handles
         self.scheduler = scheduler
     }
 
-    func begin() async {
-        guard !draining else {
+    // A drain to stop that begins during a reload's drain takes it over as it is, and is never called off or turned
+    // back. The SIGUSR1 handler begins it at once, so it can come while a begin or a call-off waits on one of the parts;
+    // that one then goes on with the purpose and the state that hold by then.
+    func begin(_ purpose: DrainPurpose = .reload) async {
+        guard !draining || (purpose == .stop && self.purpose == .reload) else {
             return
         }
         draining = true
-        await scheduler?.beginDrain()
+        self.purpose = purpose
+        await scheduler?.beginDrain(purpose: self.purpose)
         for handle in handles {
-            await handle.drain()
+            await handle.drain(purpose: self.purpose)
         }
     }
 
     func callOff() async {
-        guard draining else {
+        guard draining, purpose == .reload else {
             return
         }
         draining = false
         for handle in handles {
+            guard !draining else {
+                return
+            }
             await handle.callOff()
+        }
+        guard !draining else {
+            return
         }
         await scheduler?.endDrain()
     }
@@ -68,6 +106,9 @@ actor Drain: ReloadDrain {
                 break
             case .busy:
                 status.warmJobs += 1
+            case .keptLeftover:
+                status.warmJobs += 1
+                status.leftoverJobs += 1
             case .waitingForGitHub:
                 status.waitingForGitHub += 1
             case .stopping:
@@ -95,6 +136,7 @@ enum WarmRegistrationKind: Sendable, Equatable {
 enum WarmDrainState: Sendable, Equatable {
     case quiet
     case busy
+    case keptLeftover
     case waitingForGitHub
     case stopping
 }
@@ -121,12 +163,14 @@ actor WarmDrainHandle {
     private let control: RunnerControl
     private let registrations: RunnerRegistrations?
     private let registrationScope: (apiURL: String, app: GitHubApp, scope: RunnerScope)?
+    private let leftovers: WarmLeftovers?
     private let clock: DemandClock
     private let sleep: Sleep
     private let logger: Logger
 
     private(set) var phase: Phase = .idle
     private(set) var draining = false
+    private(set) var purpose = DrainPurpose.reload
     private(set) var completedRuns: Int
     private var parked: CheckedContinuation<Void, Error>?
 
@@ -151,6 +195,7 @@ actor WarmDrainHandle {
         registrations: RunnerRegistrations?,
         registrationScope: (apiURL: String, app: GitHubApp, scope: RunnerScope)?,
         completedRuns: Int = 0,
+        leftovers: WarmLeftovers? = nil,
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
         logger: Logger
@@ -159,6 +204,7 @@ actor WarmDrainHandle {
         self.control = control
         self.registrations = registrations
         self.registrationScope = registrationScope
+        self.leftovers = leftovers
         self.completedRuns = completedRuns
         self.clock = clock
         self.sleep = sleep
@@ -246,7 +292,7 @@ actor WarmDrainHandle {
             lastJobSign = max(lastJobSign ?? now, now)
             if phase == .registering || phase == .listening {
                 if vetoUntil != nil {
-                    logger.warning("\(runnerName ?? label) took a job as its runner was deleted for the reload; keeping the VM until the job ends")
+                    logger.warning("\(runnerName ?? label) took a job as its runner was deleted for \(purpose.goal); keeping the VM until the job ends")
                 }
                 vetoUntil = nil
                 phase = .busy
@@ -285,8 +331,9 @@ actor WarmDrainHandle {
 
     // MARK: Calls from the drain
 
-    func drain() async {
+    func drain(purpose: DrainPurpose = .reload) async {
         draining = true
+        self.purpose = purpose
         await advanceStop()
     }
 
@@ -297,11 +344,16 @@ actor WarmDrainHandle {
         continuation?.resume()
     }
 
+    // A loop that waits for a leftover VM's job holds a drain to stop, which would otherwise cut that job off. A
+    // reload leaves the leftover to the restarted process instead.
     @discardableResult
     func advance() async -> WarmDrainState {
         checkVeto()
         await advanceStop()
         giveUpOnSlowRemoval()
+        if draining, purpose == .stop, phase == .idle, await leftovers?.keepsLeftoverForJob() == true {
+            return .keptLeftover
+        }
         return state
     }
 
@@ -328,7 +380,7 @@ actor WarmDrainHandle {
             return
         }
         removalGivenUp = true
-        logger.warning("reload: GitHub has not confirmed the removal of runner \(runnerName ?? label) for \(DoctorJobs.describe(Drain.removalLimit)); the restart's shutdown stops it")
+        logger.warning("\(purpose.name): GitHub has not confirmed the removal of runner \(runnerName ?? label) for \(DoctorJobs.describe(Drain.removalLimit)); \(purpose.shutdown) stops it")
     }
 
     // MARK: Stopping an idle runner
@@ -372,9 +424,9 @@ actor WarmDrainHandle {
         switch outcome {
         case .gone:
             registrationGone = true
-            logger.info("deleted runner \(runnerName) for the reload")
+            logger.info("deleted runner \(runnerName) for \(purpose.goal)")
             if let lastJobSign, let deleteSentAt, lastJobSign >= deleteSentAt {
-                logger.warning("\(runnerName) took a job as its runner was deleted for the reload; keeping the VM until the job ends")
+                logger.warning("\(runnerName) took a job as its runner was deleted for \(purpose.goal); keeping the VM until the job ends")
                 phase = .busy
             } else if phase == .listening {
                 // A job GitHub handed over just before the delete shows as Running job: within these seconds.
@@ -389,6 +441,8 @@ actor WarmDrainHandle {
             jobHeld = true
             phase = .busy
             logger.info("runner \(runnerName) is busy: \(message); keeping it until its job ends")
+            let control = control
+            Task { await control.sawJob() }
         case .retry(let message):
             nextRetry = now + Self.retryInterval
             logger.warning("runner \(runnerName) is not deleted yet: \(message); trying again in \(DoctorJobs.describe(Self.retryInterval))")
@@ -400,7 +454,7 @@ actor WarmDrainHandle {
             return
         }
         self.vetoUntil = nil
-        logger.info("stopping the idle runner \(runnerName ?? label) for the reload")
+        logger.info("stopping the idle runner \(runnerName ?? label) for \(purpose.goal)")
         let control = control
         Task { await control.terminateProvisioning() }
     }

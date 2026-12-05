@@ -92,20 +92,21 @@ struct GitHubProvisioner: Sendable {
         config: GitHubProvisionerConfig,
         host: GitHubHost,
         runnerName: String,
-        runnerToken: String
+        runnerToken: String,
+        assembled: Bool = false
     ) -> [String] {
         let labels = labelsString(extraLabels: config.extraLabels)
         let url = host.scopeURL(organization: config.organization, repository: config.repository)
         let runnerGroupArgument = config.runnerGroup.map { " --runnergroup \(Self.shellQuote($0))" } ?? ""
-        return extractCommands + [
+        return (assembled ? [] : extractCommands) + [
             "~/actions-runner/config.sh --url \(url) --name \(runnerName) --token \(runnerToken) --ephemeral --unattended --replace --labels \(labels)\(runnerGroupArgument)",
             "echo \"Runner configured, starting ~/actions-runner/run.sh\"",
             "~/actions-runner/run.sh"
         ]
     }
 
-    func jitScript(encodedJITConfig: String) -> [String] {
-        extractCommands + [runCommand(encodedJITConfig: encodedJITConfig)]
+    func jitScript(encodedJITConfig: String, assembled: Bool = false) -> [String] {
+        (assembled ? [] : extractCommands) + [runCommand(encodedJITConfig: encodedJITConfig)]
     }
 
     func runCommand(encodedJITConfig: String) -> String {

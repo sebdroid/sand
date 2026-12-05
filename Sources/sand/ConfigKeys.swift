@@ -21,7 +21,7 @@ indirect enum ConfigKeys: Sendable {
             "audio": .value,
         ]),
         "mounts": .list(.map(["host": .value, "name": .value, "mode": .value])),
-        "cache": .map(["host": .value, "name": .value]),
+        "cache": .map(["host": .value, "name": .value, "share": .value, "shareLayout": .value]),
         "run": .map([
             "noGraphics": .value,
             "noClipboard": .value,
@@ -33,7 +33,15 @@ indirect enum ConfigKeys: Sendable {
             "softnetBlockHost": .value,
         ]),
         "diskSizeGb": .value,
-        "ssh": .map(["user": .value, "password": .value, "port": .value, "connectMaxRetries": .value]),
+        "ssh": .map([
+            "user": .value,
+            "password": .value,
+            "port": .value,
+            "connectMaxRetries": .value,
+            "verify": .value,
+            "agentTimeout": .value,
+        ]),
+        "toolCache": .map(["image": .value, "enabled": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])

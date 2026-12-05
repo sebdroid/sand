@@ -25,20 +25,24 @@ struct Tart: Sendable {
         let running: Bool
     }
 
-    struct DirectoryMount: Equatable {
+    // Tart groups shares by tag. One unnamed share on a tag is the root of that tag's mount; several on one tag must
+    // all be named, and a later share silently replaces an earlier one of the same name.
+    struct DirectoryMount: Equatable, Sendable {
         let hostPath: String
-        let name: String
+        let name: String?
         let readOnly: Bool
+        var tag: String? = nil
 
         var runArgument: String {
             var options: [String] = []
             if readOnly {
                 options.append("ro")
             }
-            if options.isEmpty {
-                return "\(name):\(hostPath)"
+            if let tag {
+                options.append("tag=\(tag)")
             }
-            return "\(name):\(hostPath):" + options.joined(separator: ",")
+            let share = name.map { "\($0):\(hostPath)" } ?? hostPath
+            return options.isEmpty ? share : "\(share):" + options.joined(separator: ",")
         }
     }
 
@@ -52,6 +56,7 @@ struct Tart: Sendable {
         var softnet: Bool = false
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
+        var disks: [String] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -151,6 +156,11 @@ struct Tart: Sendable {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
         }
+        // sync=none: a clone dies with its VM, so nothing written to it needs to reach the host's disk.
+        for disk in options.disks {
+            arguments.append("--disk")
+            arguments.append("\(disk):sync=none")
+        }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)
     }
@@ -167,6 +177,25 @@ struct Tart: Sendable {
         }
         return value
     }
+
+    /// Runs a command in the guest through the Tart guest agent instead of the network. With standard input it passes
+    /// `-i`, which streams that input to the command until it ends. The agent logs the command line in the guest, so
+    /// anything secret goes on standard input.
+    func exec(name: String, command: [String], standardInput: StandardInput? = nil) async throws -> ProcessResult {
+        let arguments = ["exec"] + (standardInput == nil ? [] : ["-i"]) + [name] + command
+        logger.debug("tart exec \(name) \(command.first ?? "")")
+        let result = try await processRunner.run(
+            executable: "tart",
+            arguments: arguments,
+            environment: [:],
+            outputLimit: Self.execOutputLimit,
+            standardInput: standardInput,
+            wait: true
+        )
+        return result ?? ProcessResult(stdout: "", stderr: "", exitCode: 0)
+    }
+
+    static let execOutputLimit = 64 * 1024
 
     func stop(name: String, timeout: Int? = nil) async throws {
         var arguments = ["stop", name]

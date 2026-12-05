@@ -35,7 +35,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 | sand's log | `/Users/runner/Library/Logs/sand.log` |
 | Log of the wrapper and launchd | `/Users/runner/Library/Logs/sand-launchd.log` |
 | Login keychain, which the wrapper creates | `/Users/runner/Library/Keychains/login.keychain-db` |
-| Record of on-demand runners | `/Users/runner/.local/state/sand` |
+| Records of runners, and a request to drain to a stop | `/Users/runner/.local/state/sand` |
 | VMs and images | `/Users/runner/.tart` |
 | launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
 | Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
@@ -283,9 +283,9 @@ while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; d
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM, and sand stops its VMs before it exits. `bootout` can return before that, so the second line waits until launchd has unloaded the job. A restart ends any running jobs, so do it while the host is idle. A changed plist, wrapper or environment file needs a restart, because a reload keeps the arguments and environment sand started with.
+`bootout` sends SIGTERM, and sand stops its VMs before it exits. `bootout` can return before that, so the second line waits until launchd has unloaded the job. A restart makes any running job fail at once with the runner's shutdown message, so do it while the host is idle. A changed plist, wrapper or environment file needs a restart, because a reload keeps the arguments and environment sand started with. After a drain to a stop, the job is disabled, so serve again with the commands under [Drain to a stop](#drain-to-a-stop) instead.
 
-If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and on-demand runners it left behind, and start the job again with the last line. The job has to be stopped first. While it runs, it holds the record of on-demand runners, so `sand destroy` leaves them alone and exits 1, as [On-demand runners](../README.md#on-demand-runners) describes.
+If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and runners it left behind, and start the job again with the last line. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. The job has to be stopped first. While it runs, it holds the record of on-demand runners, so `sand destroy` leaves them alone and exits 1, as [On-demand runners](../README.md#on-demand-runners) describes.
 
 ## Reload
 
@@ -299,6 +299,46 @@ sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
 sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A sand started with `--watch-config` also reloads a changed config without a signal.
+
+## Drain to a stop
+
+To take the host out of service, upgrade it or reboot it without failing a job, let sand drain to a stop.
+
+> [!WARNING]
+> Only a sand whose `sand run --help` names SIGUSR1 can drain to a stop. An older one ends at once on SIGUSR1 without cleaning up, as after a kill, and launchd starts it again. If the running sand is older, upgrade it first as under Upgrade.
+>
+> Check the sand that runs, because the installed one can be newer. Wait until `pgrep -u "$SAND_USER" -x sand` prints a process ID, since until then the wrapper still runs and SIGUSR1 would end it. The last `running config` line in `sand.log` ends with `-> <program>`, and `sudo -u "$SAND_USER" <program> run --help` has to name SIGUSR1.
+
+Disable the job, so that a reboot during the drain does not start it, and send sand SIGUSR1:
+
+```sh
+sudo launchctl disable system/dev.sand.runner
+sudo launchctl kill SIGUSR1 system/dev.sand.runner
+```
+
+sand takes no new jobs, lets the running ones finish and stops its VMs, as [Draining to a stop](../README.md#draining-to-a-stop) describes. Watch its log until a line starts with `drain to stop: done`, then stop the `tail` with Control-C:
+
+```sh
+sudo -u "$SAND_USER" tail -f "$SAND_HOME/Library/Logs/sand.log" | grep --line-buffered 'drain to stop'
+```
+
+sand then waits, serving nothing, because launchd would start it again if it exited. Take the job out:
+
+```sh
+sudo launchctl bootout system/dev.sand.runner
+```
+
+If the `done` line names VMs that still run, they may hold a job, so do not reboot before those jobs have ended. A reboot during the drain stops sand at once, because launchd stops its jobs at shutdown, and the jobs that were running fail.
+
+To serve again, delete the request that sand kept, then enable the job and load it. The request goes first, because a sand that starts while it is there drains at once and serves nothing:
+
+```sh
+sudo -u "$SAND_USER" rm -f "$SAND_HOME/.local/state/sand/drain-to-stop"
+sudo launchctl enable system/dev.sand.runner
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
+```
+
+On a host that the bootstrap script set up, its `stop` and `start` phases do the same.
 
 ## Upgrade
 
@@ -317,12 +357,12 @@ The run user's home keeps the config, the key, the logs and the VM images, and t
 ## Logs
 
 ```sh
-tail -f "$SAND_HOME/Library/Logs/sand.log"
-tail -f "$SAND_HOME/Library/Logs/sand-launchd.log"
+sudo -u "$SAND_USER" tail -f "$SAND_HOME/Library/Logs/sand.log"
+sudo -u "$SAND_USER" tail -f "$SAND_HOME/Library/Logs/sand-launchd.log"
 sudo launchctl print system/dev.sand.runner
 ```
 
-`sand-launchd.log` holds the wrapper's messages and failures at startup. Neither file is rotated.
+Both files sit in the run user's `~/Library`, which only that user can open, so the commands read them as that user. `sand-launchd.log` holds the wrapper's messages and failures at startup. Neither file is rotated.
 
 ## If the launchd job does not work
 
@@ -360,7 +400,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `user-data.sh`: its settings | Stops with one line that names a missing or wrong setting, before it downloads anything | Script only. Step 4 above lists the settings |
 | `user-data.sh`: `umask 077` and its log | Makes its files readable only by root, and writes every line to `/var/log/sand-bootstrap.log` | Script only |
 | `user-data.sh`: the download | Downloads `SHA256SUMS` at `FILES_REF`, checks it against `FILES_SHA256`, then downloads and checks every file it lists | [Running the phases by hand](ec2-mac.md#running-the-phases-by-hand) |
-| `user-data.sh`: `--phase all` | Runs the four phases below with the settings as options | Running the phases by hand |
+| `user-data.sh`: `--phase all` | Runs the phases below with the settings as options, all but `stop` | Running the phases by hand |
 | `prepare` | Checks that it runs as root on Apple silicon, and that the run user and its home exist | [Step 1](#1-create-the-run-user) |
 | `require_root_only_dir` | Refuses to install under a folder that anyone but root can write | [Who can read the config and key](guest-host-isolation.md#who-can-read-the-config-and-key) |
 | `remove_stale_work_dirs`, `record_jobs_loaded_elsewhere`, `refuse_unasked_restart` | Keeps its own records in `/var/db/sand-bootstrap`, and with `--phase all` stops before installing when `start` would have to restart a running sand | Script only |
@@ -379,6 +419,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `configure`: `sand validate` and `sand-launch.sh --dry-run` | Checks the config as the run user, then pulls missing images | Step 2, then the optional pull in step 3 |
 | `start`: `sand-pf-load.sh` and the metadata block's job | Puts the rules in force and loads their job before the runner job | Installing the block by hand |
 | `start`: the runner job, `reload_runner`, `unload_job` | Loads the job, or applies changed files with a SIGHUP for `--reload` or a restart for `--restart` | Step 4, [Reload](#reload) and [Stop and restart](#stop-and-restart) |
+| `start`: `runner_drain_state`, `runner_has_no_sand`, `refuse_vms_after_drain` | After a drain to a stop, refuses while sand still drains or while VMs from the drain still run, then deletes the request and enables the job before it loads it | The commands that serve again under Drain to a stop |
 | `start`: `imds_block_required` | Refuses to start a job that needs the metadata block when the block is not installed | Script only |
 | `verify`: `sand doctor --config` | Checks Tart, the config and the key as the run user | Step 4 |
 | `verify`: `pf_enabled` | Checks that pf is on and the two rules are loaded | The check under [Blocking guests from the metadata address](ec2-mac.md#blocking-guests-from-the-metadata-address), and `sudo pfctl -s info`, which shows `Status: Enabled` |
@@ -386,6 +427,12 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `verify`: the job's state and `sand_rejected` | Checks that the job runs and that sand took the current config | [Logs](#logs) |
 | `verify`: `wait_for_ssh`, `wait_for_polls` | Waits for a VM that accepts SSH, or with no warm runner, for polls without a failure | The `sand.log` lines named at the end of step 4 |
 | `verify`: the ready marker | Writes `/var/db/sand-bootstrap/ready` once everything above has passed | Script only |
+| `stop`: `stop_unloaded` | With the job not loaded, disables it and fails when a VM still runs | `sudo launchctl disable system/dev.sand.runner`, then `sudo -u "$SAND_USER" -H tart list`, where no VM should be running |
+| `stop`: `sand_pid`, `require_drain_stop` | Refuses while the wrapper still runs, which SIGUSR1 would end, and refuses a sand whose `sand run --help` does not name SIGUSR1 | The warning under Drain to a stop |
+| `stop`: `send_drain_request`, `finish` | Disables the job, then sends sand SIGUSR1, and its exit trap enables the job again when the script stops between the two | The first block under Drain to a stop, and `sudo launchctl enable system/dev.sand.runner` if you stop between its two lines |
+| `stop`: `drain_state`, `last_reload_line`, `started_without_drain` | Waits for `drain to stop: done` in `sand.log`, and sends SIGUSR1 again to a sand that started before it took the request | The `tail` line under Drain to a stop |
+| `stop`: `reload_job_for_drain` | Loads the job again when sand ended during its drain and launchd has not started it again, so that a new sand takes up the VMs and finishes the drain | The `enable` and `bootstrap` lines under Drain to a stop, without deleting the request, then `sudo launchctl disable system/dev.sand.runner` |
+| `stop`: `unload_job`, `running_vms` | Takes the job out once sand is done, and fails when a VM still runs | The `bootout` line under Drain to a stop, then `tart list` as above |
 
 ## References
 

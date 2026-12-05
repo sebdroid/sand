@@ -173,7 +173,13 @@ actor ProcessHandle {
 
     func waitAsync(terminateOnCancel: Bool = true) async throws -> ProcessResult {
         if let waitAsyncBlock {
-            return try await waitAsyncBlock()
+            return try await withTaskCancellationHandler {
+                try await waitAsyncBlock()
+            } onCancel: {
+                if terminateOnCancel {
+                    Task { await self.terminate() }
+                }
+            }
         }
         if let cachedResult {
             return try cachedResult.get()
@@ -295,10 +301,16 @@ enum ProcessRunnerError: LocalizedError, CustomStringConvertible {
     }
 }
 
+enum StandardInput: Sendable, Equatable {
+    case data(Data)
+    case file(String)
+}
+
 protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult?
     func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult?
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult?
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult?
     func start(executable: String, arguments: [String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle
@@ -312,6 +324,10 @@ extension ProcessRunning {
 
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult? {
         try await run(executable: executable, arguments: arguments, environment: environment, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, wait: wait)
     }
 
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
@@ -337,7 +353,11 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult? {
-        let handle = try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit)
+        try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, standardInput: nil, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        let handle = try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: nil, standardInput: standardInput)
         guard wait else {
             return nil
         }
@@ -357,6 +377,11 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines, standardInput: nil)
+    }
+
+    // Without a source the child shares sand's standard input, as it always has.
+    private func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments
@@ -368,7 +393,35 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        var feeding: (data: Data, pipe: Pipe)?
+        switch standardInput {
+        case nil:
+            break
+        case .file(let path):
+            guard let file = FileHandle(forReadingAtPath: path) else {
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+            }
+            process.standardInput = file
+        case .data(let data):
+            let pipe = Pipe()
+            process.standardInput = pipe
+            feeding = (data, pipe)
+        }
         try process.run()
+        if let feeding {
+            Self.feed(feeding.data, to: feeding.pipe)
+        }
         return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command, outputLimit: outputLimit, lines: lines)
+    }
+
+    // A child that exits before reading everything must not end sand with SIGPIPE, and a large input must not
+    // block the caller while the child is still busy.
+    private static func feed(_ data: Data, to pipe: Pipe) {
+        let writer = pipe.fileHandleForWriting
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        DispatchQueue.global(qos: .utility).async {
+            try? writer.write(contentsOf: data)
+            try? writer.close()
+        }
     }
 }

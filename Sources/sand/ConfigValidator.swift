@@ -37,6 +37,7 @@ final class ConfigValidator {
         ))
         issues.append(contentsOf: validateRunnerTypes(config, types: types))
         issues.append(contentsOf: validateAppNames(config))
+        issues.append(contentsOf: missingToolCacheImages(runners: config.runners, types: types))
         return issues
     }
 
@@ -96,15 +97,34 @@ final class ConfigValidator {
         Set(vms.compactMap { $0.source.type == .local ? $0.source.name?.lowercased() : nil })
     }
 
-    static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
+    static func toolCacheImages(
+        runners: [Config.RunnerConfig],
+        types: [Config.ResolvedRunnerType],
+        where uses: (Config.VM) -> Bool = { _ in true }
+    ) -> [String] {
+        var seen = Set<String>()
+        let images = (runners.map(\.vm) + types.compactMap(\.vm)).filter(uses).compactMap { $0.toolCache?.activeImage }
+        return images.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
+    }
+
+    // A missing image is the host's state, not a mistake in the file, so it is said once and never refuses a start.
+    // Only macOS VMs clone it, and an image with ':' already has its error.
+    private func missingToolCacheImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        Self.toolCacheImages(runners: runners, types: types, where: { guest(for: $0) != .linux })
+            .filter { !$0.contains(":") && !FileManager.default.fileExists(atPath: $0) }
+            .map { .init(severity: .warning, message: "vm.toolCache.image \($0) does not exist yet; macOS VMs boot without the tool cache until it does.") }
+    }
+
+    static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
         let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm) + types.compactMap(\.vm)
-        return vms.map { $0.cache?.hostPath ?? Config.Cache.defaultHostPath }
+        return vms.map { ($0.cache?.hostPath ?? Config.Cache.defaultHostPath, $0.cache?.sharesRunner == true) }
     }
 
     private func validateRunners(_ runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var seenNames = Set<String>()
         let runnerCacheDirs = Self.runnerCacheDirs(runners: runners, types: types)
+        let toolCacheImages = Self.toolCacheImages(runners: runners, types: types)
         let localSourceNames = Self.localSourceNames(runners.map(\.vm) + types.compactMap(\.vm))
 
         for runner in runners {
@@ -139,6 +159,7 @@ final class ConfigValidator {
             }
             validateRunnerCache(runner.vm, github: runner.provisioner.type == .github, issues: &runnerIssues)
             validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
+            validateMountsAvoidToolCache(runner.vm.mounts, images: toolCacheImages, issues: &runnerIssues)
             validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
             issues.append(contentsOf: runnerIssues.map {
                 ConfigValidationIssue(
@@ -233,6 +254,13 @@ final class ConfigValidator {
         }
     }
 
+    static func isPlainUserName(_ name: String) -> Bool {
+        guard let first = name.first, first.isASCII, first.isLetter || first == "_", name.count <= 64 else {
+            return false
+        }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+    }
+
     func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
         switch vm.source.type {
         case .oci:
@@ -283,14 +311,27 @@ final class ConfigValidator {
         if vm.ssh.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "vm.ssh.user must not be empty."))
         }
-        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty."))
+        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, vm.ssh.resolvedVerify != .required {
+            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty unless vm.ssh.verify is required."))
+        }
+        if vm.ssh.resolvedVerify != .off, !vm.ssh.user.isEmpty, !Self.isPlainUserName(vm.ssh.user) {
+            issues.append(.init(severity: .error, message: "vm.ssh.user '\(vm.ssh.user)' may hold only letters, digits, '.', '_' and '-', and must start with a letter or '_', because vm.ssh.verify \(vm.ssh.resolvedVerify.rawValue) passes it to the guest to install the login key. Set vm.ssh.verify: off to keep this user name."))
         }
         if vm.ssh.port <= 0 || vm.ssh.port > 65_535 {
             issues.append(.init(severity: .error, message: "vm.ssh.port must be between 1 and 65535."))
         }
         if let connectMaxRetries = vm.ssh.connectMaxRetries, connectMaxRetries <= 0 {
             issues.append(.init(severity: .error, message: "vm.ssh.connectMaxRetries must be greater than 0."))
+        }
+        if let agentTimeout = vm.ssh.agentTimeout {
+            if ConfigDuration(agentTimeout) == nil {
+                issues.append(.init(severity: .error, message: "vm.ssh.agentTimeout must be an interval, not '\(agentTimeout)'. An interval is \(ConfigDuration.acceptedForms)"))
+            } else if vm.ssh.resolvedVerify == .off {
+                issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
+            }
+        }
+        if let toolCache = vm.toolCache {
+            validateToolCache(toolCache, issues: &issues)
         }
 
         for mount in vm.mounts {
@@ -434,11 +475,16 @@ final class ConfigValidator {
         guard let cache = vm.cache else {
             return
         }
-        if !github {
+        if !github, cache.sharesRunner {
+            issues.append(.init(severity: .error, message: "vm.cache.share needs a github provisioner; a script runner installs no Actions runner."))
+        } else if !github {
             issues.append(.init(
                 severity: .warning,
                 message: "vm.cache is set but provisioner is not github; cache will be ignored."
             ))
+        }
+        if cache.shareLayout != nil, !cache.sharesRunner {
+            issues.append(.init(severity: .error, message: "vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together."))
         }
         let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if hostPath.isEmpty {
@@ -458,22 +504,107 @@ final class ConfigValidator {
                 message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
             ))
         }
+        if github, cache.sharesRunner {
+            validateRunnerShare(vm, hostPath: hostPath, issues: &issues)
+        }
     }
 
+    private func validateRunnerShare(_ vm: Config.VM, hostPath: String, issues: inout [ConfigValidationIssue]) {
+        if hostPath.contains(":") {
+            issues.append(.init(severity: .error, message: "vm.cache.host must not contain ':' while vm.cache.share is on, because tart run --dir reads ':' as a separator: \(hostPath)."))
+        }
+        for mount in vm.mounts {
+            let name = Config.resolveMountName(hostPath: mount.hostPath, name: mount.name)
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == RunnerShare.name {
+                issues.append(.init(severity: .error, message: "vm.mounts name \(name) is the name of the runner share while vm.cache.share is on; give the mount another name."))
+            }
+        }
+        let guest = guest(for: vm)
+        if guest == .macos {
+            for mount in vm.mounts where mount.mode != .ro {
+                issues.append(.init(
+                    severity: .error,
+                    message: "vm.mounts \(mount.hostPath) is writable while vm.cache.share is on; a macOS guest sees it on the same shared device as the runner, so a job might link a runner file into it and change what later VMs run. Set mode: ro, or turn vm.cache.share off for this VM."
+                ))
+            }
+        }
+        if guest == nil {
+            let why = detector == nil ? "vm.guest is not set" : "vm.guest is not set and the image is not pulled yet"
+            issues.append(.init(
+                severity: .warning,
+                message: "vm.cache.share: sand cannot tell whether this VM boots macOS or Linux before it starts (\(why)), so it copies the runner in until it can. Set vm.guest to use the share from the first boot."
+            ))
+        }
+    }
+
+    private func validateToolCache(_ toolCache: Config.ToolCache, issues: inout [ConfigValidationIssue]) {
+        guard toolCache.isEnabled else {
+            return
+        }
+        guard let image = toolCache.image else {
+            issues.append(.init(severity: .error, message: "vm.toolCache.enabled is true, but vm.toolCache.image is not set; name the disk image to clone, or remove enabled."))
+            return
+        }
+        if image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append(.init(severity: .error, message: "vm.toolCache.image must not be empty."))
+            return
+        }
+        if image.contains(":") {
+            issues.append(.init(severity: .error, message: "vm.toolCache.image must not contain ':', which Tart reads as the start of disk options: \(image)."))
+        }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), isDirectory.boolValue {
+            issues.append(.init(severity: .error, message: "vm.toolCache.image must be a disk image file, not a directory: \(image)."))
+        }
+    }
+
+    // Every VM clones the image, so a job that could write to it would change what every later job runs.
+    func validateMountsAvoidToolCache(_ mounts: [Config.DirectoryMount], images: [String], issues: inout [ConfigValidationIssue]) {
+        for mount in mounts where mount.mode != .ro {
+            for image in images where Self.path(mount.hostPath, contains: image) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "vm.toolCache.image \(image) is inside the writable mount \(mount.hostPath); a job could change the image that every later VM clones. Set mode: ro, or move the image out of the mount."
+                ))
+            }
+        }
+    }
+
+    // With vm.cache.share on, later VMs run the unpacked runner in the cache folder without hashing it again, so a
+    // writable mount over any part of that folder is an error rather than a warning.
     func validateMountsAvoidRunnerCache(
         _ mounts: [Config.DirectoryMount],
-        cacheDirs: [String],
+        cacheDirs: [(path: String, shared: Bool)],
         issues: inout [ConfigValidationIssue]
     ) {
-        var seen = Set<[String]>()
-        let uniqueCacheDirs = cacheDirs.filter { seen.insert(Self.resolvedComponents($0)).inserted }
+        var order: [[String]] = []
+        var unique: [[String]: (path: String, shared: Bool)] = [:]
+        for cacheDir in cacheDirs {
+            let key = Self.resolvedComponents(cacheDir.path)
+            if let seen = unique[key] {
+                unique[key] = (seen.path, seen.shared || cacheDir.shared)
+            } else {
+                order.append(key)
+                unique[key] = cacheDir
+            }
+        }
         for mount in mounts where mount.mode != .ro {
-            for cacheDir in uniqueCacheDirs where Self.path(mount.hostPath, contains: cacheDir) {
-                let expandedCacheDir = Config.expandPath(cacheDir)
-                issues.append(.init(
-                    severity: .warning,
-                    message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
-                ))
+            for cacheDir in order.compactMap({ unique[$0] }) {
+                let expandedCacheDir = Config.expandPath(cacheDir.path)
+                if Self.path(mount.hostPath, contains: cacheDir.path) {
+                    issues.append(cacheDir.shared ? .init(
+                        severity: .error,
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move vm.cache.host elsewhere."
+                    ) : .init(
+                        severity: .warning,
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
+                    ))
+                } else if cacheDir.shared, Self.path(cacheDir.path, contains: mount.hostPath) {
+                    issues.append(.init(
+                        severity: .error,
+                        message: "vm.mounts \(mount.hostPath) is writable and inside the runner cache \(expandedCacheDir), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move the mount out of vm.cache.host."
+                    ))
+                }
             }
         }
     }

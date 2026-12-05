@@ -17,6 +17,7 @@ struct SSHClient {
     let host: String
     let config: Config.SSH
     var askpassPath: String? = SSHAskpass.helperPath
+    var identity: SSHIdentity? = nil
 
     static let connectionOptions = [
         "-F", "none",
@@ -36,7 +37,53 @@ struct SSHClient {
         "-o", "ServerAliveCountMax=6"
     ]
 
+    /// Today's options with host key checking turned on against the VM's own known-hosts file, and its own key as the
+    /// only way to log in. The alias keeps the pin when the VM's address changes, and only the pinned key type is
+    /// offered. BatchMode and no agent: nothing can prompt or reach the user's keys.
+    static func pinnedOptions(_ identity: SSHIdentity) -> [String] {
+        connectionOptions.flatMap { option -> [String] in
+            switch option {
+            case "PreferredAuthentications=password":
+                return ["PreferredAuthentications=publickey"]
+            case "NumberOfPasswordPrompts=1":
+                return ["PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
+            case "PubkeyAuthentication=no":
+                return ["PubkeyAuthentication=yes"]
+            case "IdentitiesOnly=yes":
+                return [
+                    "IdentitiesOnly=yes",
+                    "-o", "IdentityAgent=none",
+                    "-o", "IdentityFile=\(configValue(identity.privateKey))",
+                    "-o", "BatchMode=yes",
+                ]
+            case "StrictHostKeyChecking=no":
+                return ["StrictHostKeyChecking=yes"]
+            case "UserKnownHostsFile=/dev/null":
+                return [
+                    "UserKnownHostsFile=\(configValue(identity.knownHosts))",
+                    "-o", "GlobalKnownHostsFile=/dev/null",
+                    "-o", "HostKeyAlias=\(identity.hostKeyAlias)",
+                    "-o", "HostKeyAlgorithms=ssh-ed25519",
+                    "-o", "UpdateHostKeys=no",
+                    "-o", "CheckHostIP=no",
+                ]
+            default:
+                return [option]
+            }
+        }
+    }
+
+    // ssh expands % tokens in file options and splits them on whitespace unless quoted.
+    static func configValue(_ path: String) -> String {
+        let escaped = path.replacingOccurrences(of: "%", with: "%%")
+        return escaped.contains(where: \.isWhitespace) ? "\"\(escaped)\"" : escaped
+    }
+
     static let outputLimit = 1 << 20
+
+    var options: [String] {
+        identity.map(Self.pinnedOptions) ?? Self.connectionOptions
+    }
 
     func exec(command: String) async throws -> ProcessResult? {
         return try await processRunner.run(
@@ -65,7 +112,7 @@ struct SSHClient {
     func copy(localPath: String, remotePath: String) async throws -> ProcessResult? {
         return try await processRunner.run(
             executable: "scp",
-            arguments: Self.connectionOptions + [
+            arguments: options + [
                 "-P", String(config.port),
                 localPath,
                 "\(config.user)@\(host):\(remotePath)"
@@ -80,7 +127,11 @@ struct SSHClient {
         _ = try await exec(command: "true")
     }
 
+    // The login key needs no helper and no password in the environment.
     private func askpassEnvironment() throws -> [String: String] {
+        guard identity == nil else {
+            return [:]
+        }
         guard let askpassPath else {
             throw SSHClientError.askpassHelperUnavailable
         }
@@ -89,7 +140,7 @@ struct SSHClient {
 
     private func sshArguments(command: String) -> [String] {
         let escaped = command.replacingOccurrences(of: "'", with: "'\"'\"'")
-        return Self.connectionOptions + [
+        return options + [
             "-p", String(config.port),
             "\(config.user)@\(host)",
             "/bin/bash -lc '\(escaped)'"

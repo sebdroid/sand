@@ -38,6 +38,7 @@ extension ConfigValidator {
             owners[name] = owners[name] ?? "runner \(runner.name)"
         }
         let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
+        let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
             let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,6 +70,7 @@ extension ConfigValidator {
                 validateVM(vm, issues: &typeIssues)
                 validateRunnerCache(vm, github: true, issues: &typeIssues)
                 validateMountsAvoidRunnerCache(vm.mounts, cacheDirs: cacheDirs, issues: &typeIssues)
+                validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, issues: &typeIssues)
             } else {
                 typeIssues.append(.init(severity: .error, message: "vm.source is required, here or in defaults.vm."))
             }

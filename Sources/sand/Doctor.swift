@@ -51,6 +51,9 @@ struct Doctor: AsyncParsableCommand {
         }
         let location = ConfigLocation.lookup(config)
         report("- config at \(Config.expandPath(location.looked))")
+        if missing.isEmpty, let configPath = try? location.path() {
+            issues += await SSHVerifyCheck.doctor(configPath: Config.expandPath(configPath), runner: SystemProcessRunner(), report: report)
+        }
         if jobs {
             let session = GitHubTransport.makeDemandSession()
             let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
@@ -78,11 +81,19 @@ struct Doctor: AsyncParsableCommand {
         let stateDirectory: URL?
     }
 
-    func checkConfig(_ location: ConfigLocation, jobs: JobCheck? = nil, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
+    func checkConfig(
+        _ location: ConfigLocation,
+        jobs: JobCheck? = nil,
+        toolCacheDisk: ToolCacheDisk = ToolCacheDisk(detector: GuestOSDetector()),
+        report: (String) -> Void = { _ in }
+    ) async -> [ConfigValidationIssue] {
         let loaded = loadConfig(location)
         var issues = loaded.issues
         var keys = GitHubAppKeys()
         if let config = loaded.config {
+            let toolCache = toolCacheDisk.doctorReport(config)
+            toolCache.lines.forEach { report("- \($0)") }
+            issues += toolCache.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues
             keys = checked.keys
@@ -120,11 +131,20 @@ struct Doctor: AsyncParsableCommand {
             issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
+            issues.append(contentsOf: Self.checkRunnerShare(config))
             return (config, issues)
         } catch {
             let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
             return (nil, problems.map { ConfigValidationIssue(severity: .error, message: $0) })
         }
+    }
+
+    static func checkRunnerShare(_ config: Config, tar: String = "/usr/bin/tar") -> [ConfigValidationIssue] {
+        let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        guard vms.contains(where: { $0.cache?.sharesRunner == true }), !FileManager.default.isExecutableFile(atPath: tar) else {
+            return []
+        }
+        return [.init(severity: .error, message: "vm.cache.share unpacks the runner on this Mac with \(tar), which is missing or not executable.")]
     }
 
     // Loads each key the way `sand run` does, so a key store problem shows up before the daemon starts. The keys are

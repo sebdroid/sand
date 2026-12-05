@@ -58,6 +58,8 @@ github:
 
 This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softnetBlockHost` rules were tested with Linux and macOS guests, as the [notes on guest and host isolation](notes/guest-host-isolation.md#what-testing-showed) describe. The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS, and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) says how to pick sizes and `maxRunners` for your instance.
 
+To give the VMs the unpacked runner from a read-only share rather than copying it into each one, add `cache: { host: ~/.cache/sand/actions-runner, share: true }` under `vm` in a `defaults` block. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) has the layouts, which are still provisional.
+
 ## 2. Store the config and the key
 
 Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses. Set `KEY` to the path of the key file your browser downloaded, as the README's Quick start does.
@@ -319,6 +321,7 @@ These steps still need a person or another tool, because user data cannot do the
 | `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config and pulls missing images |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
 | `verify` | Runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH, or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll |
+| `stop` | Lets sand drain to a stop, then takes the job out and leaves it disabled, so that a reboot does not start it. `start` serves again, and `all` never runs `stop` |
 
 Open a shell on the instance and download the files at the commit you chose into one folder, because the script looks for the files it installs in its own folder. Set `FILES_SHA256` as in step 4, so that the files are checked against the commit you pinned:
 
@@ -362,8 +365,11 @@ To apply a change:
 | A new sand release | `--phase install` with the new `--sand-tag` and `--sand-sha256`, then `--phase start --reload` |
 | New files from `docs/ec2-mac/` | Download the files at the new commit as above, run `--phase install`, then `--phase start`, adding `--restart` if the plist or `sand-launch.sh` changed |
 | `~/.config/sand/env` | A restart as under [Stop and restart](headless-mac.md#stop-and-restart), because the script does not track this file |
+| Taking the host out of service, or a reboot | `--phase stop`, then `--phase start` to serve again |
 
 `--reload` lets running jobs finish before sand restarts itself, as in [Reloading the config](../README.md#reloading-the-config), so the script can wait as long as the longest job. `--reload-timeout SEC` ends that wait, but not the reload. `--restart` stops sand's VMs and any job in them. When sand's files changed and you give neither option, `start` stops before it changes anything.
+
+`--phase stop` takes the steps under [Drain to a stop](headless-mac.md#drain-to-a-stop): it sends sand SIGUSR1, waits until sand has let its running jobs finish and stopped its VMs, and then takes the job out and disables it. It waits with no limit unless you give `--stop-timeout SEC`, and sand goes on draining when the script stops waiting. When sand ends during the drain and launchd does not start it again, the script loads the job again, so that a new sand takes up the VMs and finishes the drain. It refuses a sand too old to know SIGUSR1, and it fails with a message when a VM still runs once sand is done, since such a VM can hold a job. `--phase start` then deletes the request that sand kept, enables the job and loads it again. Unless you pass `--restart`, it refuses while sand still drains, or while VMs from its drain still run.
 
 Once the metadata service is off, leave out the store options, and `configure` keeps the files in place.
 
@@ -399,7 +405,7 @@ The [key store guide's Parameter Store section](key-stores.md#using-parameter-st
 
 With a prefix, `configure` reads only `sand.yml` under it, and your `privateKeyCommand` reads `github-app-private-key` under the same prefix. With secrets named one by one, give only `CONFIG_SECRET` and put the key's secret in the command. `configure` stops before it changes anything if the config and the route disagree.
 
-When a host moves to this route, delete the old key file yourself, but only once sand runs from the new `sand.yml`, because until then sand can still read it. Moving back to the file route needs `--phase start --reload` after `configure`. A rotated key needs a reload that you send yourself, as under [Reload](headless-mac.md#reload), because `--phase start --reload` does not see a change in the store.
+When a host moves to this route, delete the old key file yourself, but only once sand runs from the new `sand.yml`, because until then sand can still read it. When a host moves back to the file route, sand reads the key file once it reloads the new `sand.yml` by itself, and until then `start` and `all` stop with a message unless you pass `--reload`. A rotated key needs a reload that you send yourself, as under [Reload](headless-mac.md#reload), because `--phase start --reload` does not see a change in the store.
 
 On this route sand uses the role for as long as it runs, so the metadata service stays on, and the [metadata block](#blocking-guests-from-the-metadata-address) is all that keeps guests away from the role and the key. On the file route, you can turn the service off once `configure` has run.
 

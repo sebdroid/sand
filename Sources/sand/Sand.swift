@@ -40,6 +40,36 @@ struct Sand: AsyncParsableCommand {
 
 @available(macOS 15.0, *)
 struct Run: AsyncParsableCommand {
+    // The EC2 setup script looks for SIGUSR1 here before it sends one, since an older sand would die of it.
+    static let configuration = CommandConfiguration(
+        discussion: """
+            Ways to end or change a running sand run, and what each does to a running
+            job:
+
+              SIGUSR1          drain to a stop: no new jobs, running jobs finish, then
+                               sand stops its VMs and exits 0. Without a terminal, for
+                               example under launchd, it waits to be stopped instead
+                               and then exits 0, and a sand started again without a
+                               terminal drains to a stop too, until
+                               ~/.local/state/sand/drain-to-stop is deleted.
+              SIGINT (Ctrl-C)  once sand serves, the first drains to a stop as SIGUSR1
+                               does. A second stops now as SIGTERM does, but exits 130
+                               where SIGTERM exits 143.
+              SIGTERM          stop now: sand tells each runner that runs a job to stop,
+                               so GitHub fails the job at once with the runner's
+                               shutdown message, and waits up to 25s for them. It then
+                               stops its VMs, removes their runners within 45s and
+                               exits 143, or 0 if no job was running. One more signal
+                               exits at once.
+              SIGQUIT (Ctrl-\\) quit: sand exits 131 at once without cleanup, and its
+                               VMs go on as after a kill.
+              SIGKILL          kill: no cleanup. The VMs go on, and the next start
+                               waits for their runners' jobs.
+              SIGHUP           reload: no new jobs, running jobs finish, then sand
+                               stops its VMs and restarts on the config file.
+            """
+    )
+
     @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
     @OptionGroup
@@ -52,14 +82,29 @@ struct Run: AsyncParsableCommand {
     var watchConfig: Bool = false
 
     mutating func run() async throws {
-        // First, so a SIGHUP during start is kept for the reload instead of ending sand.
-        let hangups = dryRun ? nil : HangupSignal()
+        // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
+        let stopRequests = dryRun ? nil : PendingSignal(SIGUSR1)
+        let hangups = dryRun ? nil : PendingSignal(SIGHUP)
         let carry = dryRun ? nil : ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
+        // Until the drain is attached, before sand serves, a SIGINT has nothing to drain and stops now.
+        let current = CurrentRun()
+        let signalHandler = SignalHandler(
+            signals: [SIGINT, SIGTERM],
+            quit: SIGQUIT,
+            logger: Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink),
+            timeout: 45,
+            runningVMs: { RunningVMs.shared.names },
+            cutOffJobs: { await current.cutOffJobs }
+        ) {
+            // A key reload runs in its own process group, which the signal does not reach.
+            KeyCommandGroups.shared.cancelAll()
+            await current.stop()
+        }
         logger.info("=== sand run start ===")
         if carry != nil {
             logger.info("started by a reload")
@@ -86,7 +131,15 @@ struct Run: AsyncParsableCommand {
             if case .found = location {
                 logger.info("dry-run: config \(snapshot.path)")
             }
-            try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger)
+            let only = only
+            // A pull runs in its own process group, so only a cancel stops it.
+            guard let work = await current.start({ try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger) }) else {
+                await signalHandler.waitForShutdown()
+                return
+            }
+            let result = await work.result
+            await signalHandler.waitForShutdown()
+            try result.get()
             return
         }
 
@@ -97,6 +150,8 @@ struct Run: AsyncParsableCommand {
         started(snapshot)
         let only = only
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
+        Self.sweepSSHFiles(sshFiles, logger: logger)
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -109,13 +164,6 @@ struct Run: AsyncParsableCommand {
             logger: reloadLogger
         )
         hangups?.attach { controller.hangup() }
-        let current = CurrentRun()
-        let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
-            // A key reload runs in its own process group, which the signal does not reach.
-            KeyCommandGroups.shared.cancelAll()
-            await current.stop()
-        }
         let loop = ServeLoop(
             controller: controller,
             makeSetup: { config, carriedRuns in
@@ -136,6 +184,7 @@ struct Run: AsyncParsableCommand {
                     stateDirectory: stateDirectory,
                     keys: keys,
                     carriedRuns: carriedRuns,
+                    sshFiles: sshFiles,
                     logger: logger
                 )
             },
@@ -148,10 +197,15 @@ struct Run: AsyncParsableCommand {
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
             started: started,
+            drainFinished: { signalHandler.drainFinished() },
             logger: reloadLogger
         )
+        loop.takeLeftRequest(startedByReload: carry != nil)
+        stopRequests?.attach { loop.requestStop() }
+        signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
+        signalHandler.atExit { loop.removeRequestFromTerminal() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
-        withExtendedLifetime(hangups) {}
+        withExtendedLifetime((hangups, stopRequests)) {}
     }
 
     struct StartConfig {
@@ -181,6 +235,13 @@ struct Run: AsyncParsableCommand {
     // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
     // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
     // them, and handed to the controller so it does not log them a second time.
+    /// Removes the per-VM SSH files of this process's predecessor in a reload and of every sand that was killed.
+    static func sweepSSHFiles(_ store: SSHFileStore, logger: Logger) {
+        for folder in store.sweep() {
+            logger.info("removed SSH files left by an earlier sand at \(folder.path)")
+        }
+    }
+
     static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
         var file: ConfigSnapshot?
         do {
@@ -260,35 +321,87 @@ struct Run: AsyncParsableCommand {
         return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
     }
 
-    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil) async {
-        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
+    // Every runner that holds a job is told to stop at the same moment, before anything is cut, and gets until the
+    // shared deadline to report its job. GitHub refuses to delete a busy runner, so the idle ones are deregistered
+    // early, a told one once it has reported, and a leftover VM's runner that may hold a job once its VM is gone. A
+    // VM stopped after a report gets less time to shut down, so that the whole stop still fits the signal's cleanup
+    // limit. Returns true when the stop cut off a job, or work that may have been one. A restart for a reload spares
+    // the leftovers, which the new process waits for.
+    @discardableResult
+    static func stopRunners(
+        _ work: Task<Void, Error>,
+        slots: [WarmSlot],
+        scheduler: OnDemandScheduler? = nil,
+        reportLimit: Duration = RunnerControl.reportLimit,
+        logger: Logger? = nil,
+        sparingLeftovers: Bool = false
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + reportLimit
+        if sparingLeftovers {
+            for slot in slots {
+                await slot.coordinator.spareLeftovers()
+            }
+        }
+        var held: [Bool] = []
+        var cutOff = false
+        for slot in slots {
+            await slot.coordinator.stopVM(by: deadline + RunnerControl.vmStopWindow)
+            let holds = await slot.control.holdForStop()
+            held.append(holds)
+            // No session reaches a leftover's runner, so it cannot be told, and the stop cuts its job off.
+            let keepsLeftover = await slot.coordinator.leftoverMayHoldJob()
+            let runsOtherCommand = await slot.control.runsOtherCommand
+            cutOff = cutOff || holds || keepsLeftover || runsOtherCommand
+        }
+        let told = zip(slots, held).filter(\.1).map(\.0.control.vm)
+        if !told.isEmpty {
+            logger?.info(RunnerControl.stopNowLine(told))
+        }
+        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed. A held
+        // session outlives the cancel.
         work.cancel()
         await withTaskGroup(of: Void.self) { group in
             if let scheduler {
                 group.addTask {
-                    await scheduler.shutdown()
+                    await scheduler.shutdown(reportBy: deadline)
                 }
             }
-            for control in controls {
+            for (index, slot) in slots.enumerated() {
+                let isHeld = held[index]
                 group.addTask {
-                    await control.terminateProvisioning()
-                    await control.cancelHealthCheck()
+                    await slot.control.cancelHealthCheck()
+                    let reported = isHeld ? await slot.control.endJob(by: deadline) == .reported : false
+                    // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
+                    async let deregistered: Void = reported ? slot.coordinator.deregister() : ()
+                    await slot.control.terminateProvisioning()
+                    await slot.coordinator.cleanup(reason: "signal shutdown")
+                    await deregistered
                 }
-            }
-            for coordinator in coordinators {
-                group.addTask {
-                    await coordinator.cleanup(reason: "signal shutdown")
-                }
-                // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
-                group.addTask {
-                    await coordinator.deregister()
+                if !isHeld {
+                    group.addTask {
+                        await slot.coordinator.deregisterEarly()
+                    }
                 }
             }
         }
         _ = await work.result
-        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own cleanup.
-        for coordinator in coordinators {
-            await coordinator.cleanup(reason: "signal shutdown")
+        // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own
+        // cleanup. A leftover activated that late is still a job this sweep cuts off.
+        for slot in slots {
+            if await slot.coordinator.leftoverMayHoldJob() {
+                cutOff = true
+            }
+            await slot.coordinator.cleanup(reason: "signal shutdown")
         }
+        if let scheduler, await scheduler.cutJobsAtShutdown {
+            cutOff = true
+        }
+        return cutOff
     }
+}
+
+// One warm loop's runner control and VM coordinator, which a stop uses together.
+struct WarmSlot: Sendable {
+    let control: RunnerControl
+    let coordinator: VMShutdownCoordinator
 }

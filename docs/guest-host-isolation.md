@@ -12,7 +12,7 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 | The Mac over IPv6 | Assume yes | No | No |
 | Multicast listeners on the Mac, such as mDNS | Assume yes | Assume yes | No |
 | A service that listens only on 127.0.0.1 or ::1 | No | No | No |
-| Another guest | No | No | No |
+| Another guest | Not in testing | No | No |
 | Other machines on the LAN | Yes | No, unless you allow them | No, unless you allow them |
 | The internet | Yes | Yes | Yes |
 | EC2 instance metadata at 169.254.169.254 | Yes, unless the host has [the metadata block](ec2-mac.md#blocking-guests-from-the-metadata-address) | No | No |
@@ -72,7 +72,7 @@ The rules switch Softnet into a mode in which it tracks the flows of every range
 
 ## Tart's default network
 
-sand has no block for Tart's default network, so its guests reach every service that listens on all of the Mac's addresses. To keep a service out of their reach, make it listen on 127.0.0.1 only. A connection from a VM arrives on the VM's bridge and not on loopback, so it cannot reach such a service. Some tools, such as Vite and PostgreSQL, listen on loopback by default, and others need a flag, such as `next dev -H 127.0.0.1` or `docker run -p 127.0.0.1:8080:80`. Binding to loopback also cuts off the other machines on your LAN that the service may have been meant for.
+sand has no block for Tart's default network, so its guests reach every service that listens on all of the Mac's addresses. To keep a service out of their reach, make it listen on 127.0.0.1 only. A connection from a VM arrives on the VM's bridge and not on loopback, so it cannot reach such a service. Some tools, such as Vite and PostgreSQL, listen on loopback by default, and others need a flag, such as `next dev -H 127.0.0.1` or `docker run -p 127.0.0.1:8080:80`. Binding to loopback also cuts off the other machines on your LAN that the service may have been meant for. In testing, a guest on that network did not reach a listener in another guest, and the listener accepted no connection.
 
 > [!IMPORTANT]
 > Remote Login, File Sharing and Screen Sharing always listen on every address of the Mac, and you cannot bind them to 127.0.0.1. Turn them off in System Settings if jobs on Tart's default network must not reach them, or run those runners on Softnet.

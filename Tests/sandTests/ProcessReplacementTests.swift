@@ -107,6 +107,17 @@ import Testing
         }
     }
 
+    // sand ignores SIGQUIT to handle it, and a shell cannot take back a signal it was started with ignored.
+    @Test func theReplacementGivesSIGQUITItsDefaultActionBack() async {
+        await #expect(processExitsWith: .signal(SIGQUIT)) {
+            signal(SIGQUIT, SIG_IGN)
+            var limit = rlimit(rlim_cur: 0, rlim_max: 0)
+            setrlimit(RLIMIT_CORE, &limit)
+            let error = PosixSpawnReplacement().replace(path: "/bin/sh", arguments: ["sh", "-c", "kill -QUIT $$; exit 13"], environment: ["PATH": "/usr/bin:/bin"])
+            exit(error == 0 ? 21 : 22)
+        }
+    }
+
     @Test func aSignalShutdownUnderWayIsNeverReplaced() async {
         await #expect(processExitsWith: .exitCode(143)) {
             let (shutdownStarted, started) = AsyncStream.makeStream(of: Void.self)

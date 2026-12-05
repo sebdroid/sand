@@ -155,7 +155,7 @@ struct AgentSetupFilesTests {
 
     @Test func theGuideHasAHeadingForEachThingYouDoWithTheAgent() throws {
         let guide = try Self.guide()
-        for heading in ["Install and start the launch agent", "Status", "Logs", "Stop", "Start", "Reload", "Upgrade", "Uninstall"] {
+        for heading in ["Install and start the launch agent", "Status", "Logs", "Stop", "Drain to a stop", "Start", "Reload", "Upgrade", "Uninstall"] {
             #expect(guide.contains("\n## \(heading)\n"), "\(heading)")
         }
 
@@ -193,6 +193,55 @@ struct AgentSetupFilesTests {
             "rm ~/Library/LaunchAgents/dev.sand.agent.plist",
         ])
         #expect(try Self.section("Uninstall").contains("run the uninstall line at the end of the README's Install"))
+    }
+
+    // MARK: Draining to a stop
+
+    static func stopRequest() -> String {
+        let home = URL(fileURLWithPath: "/home-of-the-user")
+        return OnDemandStateStore.defaultDirectory(home: home).appendingPathComponent(StopRequest.fileName).path
+            .replacingOccurrences(of: home.path, with: "~")
+    }
+
+    // The guide deletes and checks the file where sand keeps the request, and the Files table names its folder.
+    @Test func theRequestFileIsWhereSandKeepsIt() throws {
+        let request = Self.stopRequest()
+
+        #expect(try Self.section("Drain to a stop").contains("sand keeps the request in `\(request)`"))
+        #expect(try Self.guide().contains("| Records of runners, and a request to drain to a stop | `\((request as NSString).deletingLastPathComponent)` |"))
+    }
+
+    // A loaded agent's sand waits after a drain to stop, and kickstart leaves a running sand alone, so only a fresh load
+    // serves again. A sand that starts while the request is there drains at once, so the request goes first.
+    @Test func startDeletesTheRequestADrainToStopLeftBeforeItLoadsTheAgent() throws {
+        let start = try Self.section("Start")
+        let blocks = Self.lines(ofBlocksIn: start)
+        let load = try #require(blocks.first)
+        let kickstart = try #require(blocks.dropFirst().first)
+
+        #expect(load.filter { !$0.isEmpty } == ["rm -f \(Self.stopRequest())", "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist"])
+        #expect(kickstart.filter { !$0.isEmpty } == ["rm -f \(Self.stopRequest())", "launchctl kickstart gui/$(id -u)/dev.sand.agent"])
+        #expect(start.contains("A sand that drained to a stop still runs, so `kickstart` leaves it serving nothing. Stop it and use the block above instead."))
+    }
+
+    @Test func statusDoesNotCallASandThatDrainedToAStopHealthy() throws {
+        let status = try #require(Self.lines(ofBlocksIn: try Self.section("Status")).first)
+
+        #expect(status.contains("test -e \(Self.stopRequest()) && echo \"sand drains to a stop or has drained to one, and serves nothing\""))
+    }
+
+    @Test func theGuideSaysHowToDrainTheAgentToAStop() throws {
+        let section = try Self.section("Drain to a stop")
+        let sources = Self.docs.deletingLastPathComponent().appendingPathComponent("Sources/sand")
+        let serve = try String(contentsOf: sources.appendingPathComponent("Reload/ServeLoop.swift"), encoding: .utf8)
+        let help = try String(contentsOf: sources.appendingPathComponent("Sand.swift"), encoding: .utf8)
+
+        #expect(section.contains("\nlaunchctl kill SIGUSR1 gui/$(id -u)/dev.sand.agent\n"))
+        #expect(section.contains("`drain to stop: done`") && serve.contains("logger.info(\"drain to stop: done; "))
+        #expect(section.contains("waits, serving nothing, until you stop it as under Stop."))
+        #expect(section.contains("After that, Start deletes the request sand kept and serves again."))
+        #expect(section.contains("Only a sand whose `sand run --help` names SIGUSR1 can drain") && help.contains("SIGUSR1          drain to a stop"))
+        #expect(section.contains("(../README.md#draining-to-a-stop)"))
     }
 
     // The agent itself needs no root; installing sand does, and that is the README's block.

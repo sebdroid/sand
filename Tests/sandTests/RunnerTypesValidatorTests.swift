@@ -36,6 +36,21 @@ struct RunnerTypesValidatorTests {
         #expect(try issues(yaml) == [])
     }
 
+    @Test func shareLayoutNeedsTheShareOnARunnerType() throws {
+        let found = try messages("""
+        defaults:
+          vm: { cache: { host: /tmp/sand-cache, shareLayout: copy } }
+        runnerTypes:
+          - { name: macos-27, vm: { source: { type: local, name: m27 }, guest: macos } }
+          - { name: ubuntu, vm: { source: { type: local, name: u }, guest: linux, cache: { host: /tmp/sand-cache, share: true, shareLayout: links } } }
+        github:
+          - { appId: 42, privateKeyPath: KEY, organizations: [ios], offers: [macos-27, ubuntu] }
+        """)
+        #expect(found.filter { $0.contains("shareLayout") } == [
+            "runnerType macos-27: vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together."
+        ])
+    }
+
     @Test func unknownReferencesListTheKnownNames() throws {
         let found = try messages(types + """
         github:

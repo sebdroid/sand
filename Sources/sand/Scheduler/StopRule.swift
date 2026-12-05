@@ -50,7 +50,8 @@ enum StopRule {
         }
     }
 
-    // A runner whose ID sand never received never ran run.sh, so it can hold no job.
+    // Each runner found under the exact recorded name is deleted by its ID, and a 422 for any of them still means
+    // busy: a token runner never reports its ID, so it can be found this way while it runs a job.
     private static func deleteByName(_ registration: RecordedRegistration, registrations: RunnerRegistrations) async -> StopOutcome {
         switch await registrations.find(registration) {
         case .none:
@@ -90,15 +91,19 @@ enum StopRule {
 struct VMTeardown: Sendable {
     let tart: Tart
     let logger: Logger
+    var sshFiles: SSHFileStore? = nil
 
     // VMDestroyer can fail silently between its stop and delete, so only a list without the name proves the VM is gone.
     // A VM that is not listed, such as one whose clone failed, gets no stop or delete.
-    func destroy(_ name: String) async -> Bool {
+    func destroy(_ name: String, stopTimeout: Int = VMDestroyer.stopLimit) async -> Bool {
+        defer {
+            sshFiles?.remove(vm: name)
+        }
         if let listed = try? await tart.list(), !listed.contains(where: { $0.name == name }) {
             return true
         }
         do {
-            try await VMDestroyer(tart: tart, logger: logger).destroy(name: name)
+            try await VMDestroyer(tart: tart, logger: logger).destroy(name: name, stopTimeout: stopTimeout)
         } catch {
             logger.warning("teardown of VM \(name) failed: \(String(describing: error))")
         }

@@ -35,6 +35,8 @@ runners:
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: auto
+        agentTimeout: 2m
     provisioner:
       type: script
       config:
@@ -57,11 +59,18 @@ runners:
         refresh: 1d
       cache:
         host: ~/.cache/sand/actions-runner
+        share: false
+        shareLayout: null
+      toolCache:
+        image: ~/.cache/sand/tool-cache.img
+        enabled: true
       ssh:
         user: admin
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: required
+        agentTimeout: 3m
     provisioner:
       type: github
       config:

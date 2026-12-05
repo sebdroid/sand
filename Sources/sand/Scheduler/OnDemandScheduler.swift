@@ -13,6 +13,7 @@ struct OnDemandEnvironment: Sendable {
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     let logger: @Sendable (_ label: String) -> Logger
+    var sshFiles: SSHFileStore? = nil
 }
 
 // Reads every client's queue, runs the picker, boots and stops on-demand runners, and keeps their delays and
@@ -99,12 +100,19 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
+
+    nonisolated var sshFiles: SSHFileStore? {
+        environment.sshFiles
+    }
     private let topLevelPollInterval: Duration
     private let clock: DemandClock
     private let sleep: Sleep
     private let jitter: @Sendable () -> Double
     private let listLimit: Duration
+    private let reportLimit: Duration
     private let logger: Logger
+    // Set by the shutdown: true when it cut off a runner's job.
+    private(set) var cutJobsAtShutdown = false
 
     private var clients: [Client]
     private var runners: [String: Tracked] = [:]
@@ -132,6 +140,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var stepAgain = false
     private var shuttingDown = false
     private var draining = false
+    private var drainPurpose = DrainPurpose.reload
+    private var cleanedUp = false
     private var shutdownTask: Task<Void, Never>?
     private var lastForeignCheck: ContinuousClock.Instant?
 
@@ -149,6 +159,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
         jitter: @escaping @Sendable () -> Double = { Double.random(in: 0..<BootPacing.jitterLimit) },
         listLimit: Duration = OnDemandScheduler.listLimit,
+        reportLimit: Duration = RunnerControl.reportLimit,
         logger: Logger
     ) {
         self.routes = routes
@@ -169,6 +180,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.sleep = sleep
         self.jitter = jitter
         self.listLimit = listLimit
+        self.reportLimit = reportLimit
         self.logger = logger
     }
 
@@ -209,13 +221,15 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await shutdown.value
     }
 
-    // A second call waits for the first.
-    func shutdown() async {
+    // A second call waits for the first. A stop of sand run passes its own deadline, so that warm and on-demand
+    // runners report their jobs in the same window.
+    func shutdown(reportBy deadline: ContinuousClock.Instant? = nil) async {
         if let shutdownTask {
             await shutdownTask.value
             return
         }
-        let task = Task { await self.performShutdown() }
+        let deadline = deadline ?? .now + reportLimit
+        let task = Task { await self.performShutdown(reportBy: deadline) }
         shutdownTask = task
         await task.value
     }
@@ -253,11 +267,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         stepping = false
     }
 
-    // MARK: Draining for a reload
+    // MARK: Draining
 
     // While draining, nothing boots and every runner that holds no job is stopped by the usual rule.
-    func beginDrain() {
+    func beginDrain(purpose: DrainPurpose = .reload) {
         draining = true
+        drainPurpose = purpose
         requestStep()
     }
 
@@ -270,12 +285,27 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         requestStep()
     }
 
-    // Quiet once only the records a normal shutdown leaves for the next start are left. A removal GitHub has not
-    // confirmed within the limit is one of those: the restart's shutdown tries it once more and keeps the record.
-    func drainStatus() -> DrainStatus {
+    // For a reload, quiet once only the records a normal shutdown leaves for the next start are left. A removal GitHub
+    // has not confirmed within the limit is one of those: the restart's shutdown tries it once more and keeps the
+    // record. A drain to stop also waits for the records the start cleanup has not taken up yet and for a record held
+    // while its clone may still appear, since their VMs can be running jobs, and counts the records whose App the
+    // config no longer names, which nothing in this process acts on.
+    func drainStatus() async -> DrainStatus {
         let now = clock.instant()
+        let stop = drainPurpose == .stop
         var status = DrainStatus()
-        for (vm, tracked) in runners where !tracked.appMissing && tracked.holdUntil.map({ now >= $0 }) ?? true {
+        if stop, !cleanedUp, await records.state.runners.contains(where: { runners[$0.vm] == nil }) {
+            status.stopping += 1
+        }
+        for (vm, tracked) in runners {
+            if tracked.appMissing {
+                status.leftBehind += stop ? 1 : 0
+                continue
+            }
+            if let holdUntil = tracked.holdUntil, now < holdUntil {
+                status.stopping += stop ? 1 : 0
+                continue
+            }
             if tracked.view.phase != .removing {
                 runners[vm]?.drainRemovingSince = nil
                 runners[vm]?.drainRemovalGivenUp = false
@@ -290,9 +320,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 runners[vm]?.drainRemovingSince = since
                 if now - since < Drain.removalLimit {
                     status.waitingForGitHub += 1
-                } else if !tracked.drainRemovalGivenUp {
+                    continue
+                }
+                status.leftBehind += stop ? 1 : 0
+                if !tracked.drainRemovalGivenUp {
                     runners[vm]?.drainRemovalGivenUp = true
-                    logger.warning("reload: GitHub has not confirmed the removal of \(vm) for \(DoctorJobs.describe(Drain.removalLimit)); the restart's shutdown tries once more and keeps its record")
+                    logger.warning("\(drainPurpose.name): GitHub has not confirmed the removal of \(vm) for \(DoctorJobs.describe(Drain.removalLimit)); \(drainPurpose.shutdown) tries once more and keeps its record")
                 }
             case .chosen, .cloning, .booting, .registering, .starting, .listening, .destroying:
                 status.stopping += 1
@@ -678,7 +711,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
         }
         if stopped > 0 {
-            logger.info("reload: stopping \(stopped) idle or booting on-demand runners")
+            logger.info("\(drainPurpose.name): stopping \(stopped) idle or booting on-demand runners")
         }
     }
 
@@ -738,7 +771,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let date = clock.date()
         let hostLogger = environment.logger("host.\(vm)")
         let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"))
-        let control = RunnerControl()
+        let control = RunnerControl(vm: vm, logger: hostLogger)
         let record = OnDemandRecord(
             vm: vm,
             route: route.label,
@@ -762,27 +795,30 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: hostLogger),
+            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles),
             control: control,
             delegate: self,
             clock: clock,
             retryInterval: source.pollInterval,
             logger: hostLogger
         )
-        let destroyer = VMDestroyer(tart: tart, logger: hostLogger)
+        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles)
         let lifecycle = VMLifecycle(
             tart: tart,
             config: route.runnerConfig,
             imageRefresh: environment.imageRefresh?.refreshes(route.source) == true ? environment.imageRefresh : nil,
             runnerVersionResolver: environment.runnerVersionResolver,
             runnerCache: environment.runnerCache,
+            guestDetector: environment.guestDetector,
             coordinator: VMShutdownCoordinator(destroyer: destroyer, logger: hostLogger),
             control: control,
+            toolCache: ToolCacheDisk(detector: environment.guestDetector),
             sshRetryDelays: environment.sshRetryDelays,
             sshWaitInterval: environment.sshWaitInterval,
             healthCheckProbeTimeout: environment.healthCheckProbeTimeout,
             logger: hostLogger,
-            vmLogger: environment.logger("vm.\(vm)")
+            vmLogger: environment.logger("vm.\(vm)"),
+            sshFiles: environment.sshFiles
         )
         let isOrganization: Bool
         if case .organization = boot.scope {
@@ -1288,9 +1324,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // MARK: Shutdown
 
+    // Runners that hold a job are told to stop first, and each VM waits for its runner's report until the deadline.
     // Deletes go before stops: one DELETE for each runner with an ID that holds no job, at most 10 seconds,
     // then every VM goes, and the state file keeps whatever is not confirmed gone.
-    private func performShutdown() async {
+    private func performShutdown(reportBy deadline: ContinuousClock.Instant) async {
         shuttingDown = true
         for task in pollTasks.values {
             task.cancel()
@@ -1305,6 +1342,21 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             return
         }
         logger.info("stopping \(trackers.count) on-demand runners")
+        let told = await withTaskGroup(of: String?.self) { group in
+            for tracker in trackers {
+                group.addTask { await tracker.shutdownTell(by: deadline) ? tracker.vm : nil }
+            }
+            var told: [String] = []
+            for await vm in group {
+                if let vm {
+                    told.append(vm)
+                }
+            }
+            return told.sorted()
+        }
+        if !told.isEmpty {
+            logger.info(RunnerControl.stopNowLine(told))
+        }
         let deletes = Task {
             await withTaskGroup(of: Void.self) { group in
                 for tracker in trackers {
@@ -1316,6 +1368,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await withTaskGroup(of: Void.self) { group in
             for tracker in trackers {
                 group.addTask { await tracker.shutdownTeardown() }
+            }
+        }
+        for tracker in trackers {
+            if await tracker.cutJobAtShutdown {
+                cutJobsAtShutdown = true
             }
         }
         await records.flush()
@@ -1406,6 +1463,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             runners[record.vm] = tracked
             tickRunner(record.vm)
         }
+        cleanedUp = true
+    }
+
+    // What the state file still records, read after the shutdown.
+    func recordedVMs() async -> [String] {
+        await records.state.runners.map(\.vm)
+    }
+
+    func listedVMs() async -> [Tart.ListedVM] {
+        (try? await environment.tart.list()) ?? []
     }
 
     // sand never deletes a VM it did not record, but one that looks like its own is worth a word.

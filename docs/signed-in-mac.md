@@ -9,7 +9,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 ## How it differs from running at boot
 
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
-- It stops when you sign out, and a job that is still running is lost.
+- It stops when you sign out, and a job that is still running fails.
 - The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do the README's DHCP lease line, installing Softnet and removing an older setup.
 - macOS may ask whether sand may use the local network, which it never asks a daemon. [The local network question](#the-local-network-question) says what to look for.
 
@@ -71,7 +71,7 @@ Every file in this table but sand is in your own home folder, such as `/Users/yo
 | Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
 | sand's log | `~/Library/Logs/sand.log` |
 | What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
-| Record of on-demand runners | `~/.local/state/sand` |
+| Records of runners, and a request to drain to a stop | `~/.local/state/sand` |
 | Actions runner downloads | `~/.cache/sand/actions-runner` |
 | VMs and images | `~/.tart` |
 
@@ -130,7 +130,7 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
 The commands below replace `@SAND@`, `@CONFIG@` and `@HOME@` with the full paths of sand, your config and your home folder. `@WATCH_CONFIG@` becomes `--watch-config`, so that sand reloads a changed config by itself, and its line is removed when the installed sand does not have that option. The commands use sed, so they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`.
 
-launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, for example once every `stopAfter` entry has finished, launchd leaves it stopped. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
+launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, for example once every `stopAfter` entry has finished, or after a stop that found no job running, launchd leaves it stopped. So a SIGTERM that something other than Stop sends to an idle sand also leaves it stopped until your next sign-in or Start. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
 
 Check the config, then write the plist and load the agent, which starts sand. If you run this block again while the agent is loaded, stop it first, as under Stop.
 
@@ -162,9 +162,10 @@ sand connects to each VM over SSH, and the first time it does, macOS may ask whe
 ```sh
 launchctl print gui/$(id -u)/dev.sand.agent
 "$SAND" doctor --config "$CONFIG"
+test -e ~/.local/state/sand/drain-to-stop && echo "sand drains to a stop or has drained to one, and serves nothing"
 ```
 
-While sand runs, `launchctl print` shows `state = running` and sand's `pid`, and after sand has stopped it shows the `last exit code`. `sand doctor --config` runs sand's own checks, which also load the GitHub App key.
+While sand runs, `launchctl print` shows `state = running` and sand's `pid`, and after sand has stopped it shows the `last exit code`. `sand doctor --config` runs sand's own checks, which also load the GitHub App key. The last line prints only while sand keeps a request to drain to a stop, and a sand that runs then takes no new jobs.
 
 ## Logs
 
@@ -182,23 +183,39 @@ launchctl bootout gui/$(id -u)/dev.sand.agent
 while launchctl print gui/$(id -u)/dev.sand.agent >/dev/null 2>&1; do sleep 2; done
 ```
 
-`bootout` sends sand SIGTERM, and sand stops its VMs and removes their runners from GitHub before it exits, which takes up to 45 seconds. `bootout` can return before that, so the second line waits until launchd has unloaded the agent. A stop ends any running jobs, so stop sand while it is idle.
+`bootout` sends sand SIGTERM, and sand stops its VMs and removes their runners from GitHub before it exits, which takes up to 45 seconds. `bootout` can return before that, so the second line waits until launchd has unloaded the agent. A stop makes any running job fail at once with the runner's shutdown message, so stop sand while it is idle, or let it drain to a stop first.
 
 The plist stays in `~/Library/LaunchAgents`, so sand starts again at your next sign-in. To keep it from starting then, move the plist out of that folder.
 
-## Start
+## Drain to a stop
 
-After a stop, load the agent again, which starts sand. If you moved the plist out of `~/Library/LaunchAgents`, move it back first.
+To stop sand without failing a job, ask it to drain to a stop:
 
 ```sh
+launchctl kill SIGUSR1 gui/$(id -u)/dev.sand.agent
+```
+
+sand takes no new jobs, lets the running ones finish and stops its VMs, and then writes a line to `sand.log` that starts with `drain to stop: done`. It does not exit after that, but waits, serving nothing, until you stop it as under Stop. sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts again before then, for example at your next sign-in, serves nothing either. After that, Start deletes the request sand kept and serves again. Only a sand whose `sand run --help` names SIGUSR1 can drain, and an older one ends at once without cleaning up. [Draining to a stop](../README.md#draining-to-a-stop) has the rest.
+
+## Start
+
+After a stop, delete the request that a drain to a stop leaves, then load the agent again, which starts sand. If you moved the plist out of `~/Library/LaunchAgents`, move it back first.
+
+```sh
+rm -f ~/.local/state/sand/drain-to-stop
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
 
-When the agent is still loaded but sand has exited, for example after its `stopAfter` entries finished, `bootstrap` fails. Start sand with `kickstart` instead, which leaves a running sand alone:
+The request goes first, because a sand that starts while it is there drains to a stop at once and serves nothing.
+
+When the agent is still loaded but sand has exited, for example after its `stopAfter` entries finished, `bootstrap` fails. Delete the request here too, and start sand with `kickstart` instead, which leaves a running sand alone:
 
 ```sh
+rm -f ~/.local/state/sand/drain-to-stop
 launchctl kickstart gui/$(id -u)/dev.sand.agent
 ```
+
+A sand that drained to a stop still runs, so `kickstart` leaves it serving nothing. Stop it and use the block above instead.
 
 ## Reload
 
@@ -219,7 +236,7 @@ To upgrade or roll back, run the README's Install block with the other release, 
 
 ## Sign out and fast user switching
 
-- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job is lost. If macOS ends sand before it has finished, VMs and on-demand runners can be left behind. After you sign in again, stop sand, run `"$SAND" destroy --config "$CONFIG"` to remove them, and start sand again. sand has to be stopped first, because while it runs it holds the record of on-demand runners.
+- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job fails. If macOS ends sand before it has finished, VMs and runners can be left behind. After you sign in again, stop sand, run `"$SAND" destroy --config "$CONFIG"` to remove them, and start sand again. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. sand has to be stopped first, because while it runs it holds the record of on-demand runners.
 - **Fast user switching.** When someone else switches in, your session keeps running in the background, and so do sand and its VMs.
 
 A job that is running when the Mac sleeps is interrupted too, and the README's [Caveats](../README.md#caveats) say how to keep the Mac awake.

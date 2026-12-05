@@ -31,6 +31,7 @@ struct OnDemandRegistration: Sendable {
 enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
     case ipNotReady
     case sshNotReady
+    case untrusted(String)
 
     var description: String {
         switch self {
@@ -38,6 +39,8 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
             return "the VM got no IP address"
         case .sshNotReady:
             return "SSH to the VM did not become ready"
+        case .untrusted(let reason):
+            return "the VM could not be verified: \(reason)"
         }
     }
 
@@ -47,7 +50,7 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
 }
 
 // One on-demand VM from the recheck of its job to the end of run.sh. It reports each step and decides nothing.
-// The runner registers after the tarball is extracted, so the registration exists for the shortest time.
+// The runner registers once it is in the guest, so the registration exists for the shortest time.
 struct OnDemandRunner: Sendable {
     let vm: String
     let job: QueuedJob
@@ -66,32 +69,38 @@ struct OnDemandRunner: Sendable {
         var healthCheck: Task<Void, Never>?
         do {
             try await lifecycle.prepareSource()
+            let share = try await lifecycle.prepareRunnerShare(name: vm)
             stage = "clone"
-            let mounts = try await lifecycle.cloneFresh(name: vm, deleteLeftover: false)
+            var attachments = try await lifecycle.cloneFresh(name: vm, deleteLeftover: false)
+            attachments.mounts += share.map { [$0.mount] } ?? []
             await events.booting()
             stage = "boot"
             let ssh: SSHClient
-            switch try await lifecycle.boot(name: vm, mounts: mounts) {
+            switch try await lifecycle.boot(name: vm, attachments: attachments) {
             case let .ready(_, _, readySSH):
                 ssh = readySSH
             case .ipNotReady:
                 throw OnDemandRunnerError.ipNotReady
             case .sshNotReady:
                 throw OnDemandRunnerError.sshNotReady
+            case .untrusted(let reason):
+                throw OnDemandRunnerError.untrusted(reason)
             }
             stage = "preRun"
             try await lifecycle.runPreRun(ssh: ssh)
             let healthCheckState = HealthCheckState()
-            healthCheck = lifecycle.startHealthCheck(name: vm, state: healthCheckState) { [events] message in
+            healthCheck = lifecycle.startHealthCheck(name: vm, state: healthCheckState, identity: ssh.identity) { [events] message in
                 await events.healthCheckFailed(message)
             }
             stage = "install runner"
-            let platform = try await lifecycle.installRunner(ssh: ssh)
-            stage = "extract"
-            if case let .failed(error) = await lifecycle.runCommands(provisioner.extractCommands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .ignored) {
-                throw error
+            let install = try await lifecycle.installRunner(ssh: ssh, share: share)
+            if !install.assembled {
+                stage = "extract"
+                if case let .failed(error) = await lifecycle.runCommands(provisioner.extractCommands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .ignored) {
+                    throw error
+                }
             }
-            guard let runner = await register(platform: platform) else {
+            guard let runner = await register(platform: install.platform) else {
                 healthCheck?.cancel()
                 return
             }

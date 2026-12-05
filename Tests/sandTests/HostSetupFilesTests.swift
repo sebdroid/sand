@@ -466,6 +466,33 @@ struct HostSetupFilesTests {
         ]))
     }
 
+    // The record lists the key file only when the config that was started names it, and changed_parts reports a line
+    // the record lacks, so a sand that reloaded onto a config naming the key file would otherwise count as changed. A
+    // recorded key line stays, so a key file that changed under a sand whose config named it still counts.
+    @Test func aSandThatLoadedAnotherConfigByItselfRunsOnTheKeyFileChangedBeforeThatLoad() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let state = bootstrap.body(of: "running_state")
+
+        #expect(Self.inOrder(state, [
+            "pem=$run_home/.config/sand/github-app.pem",
+            "line=$(running_sand) || { print -r -- \"$1\"; return 0; }",
+            "for entry in ${(f)1}; do",
+            "sand.yml) lines+=(\"sand.yml $sha\") ;;",
+            "*) lines+=(\"$entry\") ;;",
+            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(served_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
+        ]))
+        #expect(!state.contains { $0.contains("github-app.pem)") })
+        // A rename or a copy that keeps the modification time would hide a new key from %m.
+        #expect(Self.inOrder(bootstrap.body(of: "changed_before"), [
+            "link=$(as_user stat -f %c \"$1\" 2>/dev/null) && target=$(as_user stat -L -f %c \"$1\" 2>/dev/null) || return 1",
+            "[[ $(utc_time $(( link > target ? link : target ))) < $2 ]]",
+        ]))
+        #expect(!bootstrap.contains("stat -L -f %m"))
+        // Both times compare as text, so they need the same form.
+        #expect(bootstrap.body(of: "utc_time").contains("  date -u -r \"$1\" +%Y-%m-%dT%H:%M:%S"))
+        #expect(bootstrap.body(of: "served_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
+    }
+
     @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
         let verify = try Script("sand-host-bootstrap.sh").body(of: "phase_verify")
 
@@ -642,9 +669,10 @@ struct HostSetupFilesTests {
             "note", "die", "require_match", "as_user", "job_loaded", "loaded_state", "record_loaded", "runner_state", "pf_state",
             "running_state", "changed_parts", "drop_parts", "restart_only", "restart_refusal", "require_watching",
             "runner_watches_config", "config_note", "user_file_sha", "config_sets", "running_sand", "has_warm_runner", "longest_poll",
+            "job_pid", "job_started_at", "stop_request", "draining_refusal",
         ]
         var called: Set<String> = []
-        for phase in ["prepare", "phase_install", "phase_configure", "read_store", "phase_start", "phase_verify"] {
+        for phase in ["prepare", "phase_install", "phase_configure", "read_store", "phase_start", "phase_verify", "phase_stop"] {
             let body = bootstrap.body(of: phase).dropFirst().filter { !Script.isComment($0) }
             #expect(!body.isEmpty, "\(phase)")
             for function in functions where body.contains(where: { $0.range(of: "(^|[\\s;&|(!$])\(function)($|[\\s;)\"])", options: .regularExpression) != nil }) {
@@ -653,10 +681,12 @@ struct HostSetupFilesTests {
         }
         called.formUnion(["fetch_parameter", "fetch_secret", "refuse_unasked_restart"])
 
-        #expect(called.contains("install_tart") && called.contains("fill_runner_prefix") && called.contains("wait_for_polls"), "\(called)")
+        #expect(called.contains("install_tart") && called.contains("fill_runner_prefix") && called.contains("wait_for_polls") && called.contains("send_drain_request"), "\(called)")
+        let trap = try #require(rows.first { $0.contains("`finish`") })
+        #expect(trap.contains("sudo launchctl enable system/dev.sand.runner") && bootstrap.body(of: "finish").contains { $0.contains("launchctl enable \"system/$runner_label\"") }, "\(trap)")
         #expect(called.subtracting(bookkeeping).subtracting(named).isEmpty, "not in the table: \(called.subtracting(bookkeeping).subtracting(named).sorted())")
-        #expect(named.filter { $0.range(of: "^[a-z_]+$", options: .regularExpression) != nil }.allSatisfy { functions.contains($0) || ["install", "configure", "start", "verify"].contains($0) })
-        for phase in ["install", "configure", "start", "verify"] {
+        #expect(named.filter { $0.range(of: "^[a-z_]+$", options: .regularExpression) != nil }.allSatisfy { functions.contains($0) || ["install", "configure", "start", "verify", "stop"].contains($0) })
+        for phase in ["install", "configure", "start", "verify", "stop"] {
             #expect(rows.contains { $0.hasPrefix("| `\(phase)`: ") }, "\(phase)")
         }
         for step in ["`user-data.sh`: its settings", "`user-data.sh`: `umask 077` and its log", "`user-data.sh`: the download", "`user-data.sh`: `--phase all`"] {
@@ -713,6 +743,28 @@ struct HostSetupFilesTests {
         #expect(try Script("sand-host-bootstrap.sh").body(of: "runner_watches_config").contains { $0.contains("*\" --watch-config \"*") })
     }
 
+    // The drain by hand takes the stop phase's steps in its order, and serving again deletes the request before the job
+    // is enabled, as the start phase does, because a sand that launchd starts while the request is there drains at once.
+    @Test func theHeadlessGuideDrainsAndServesAgainInTheOrderTheScriptDoes() throws {
+        let drain = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n## ").first { $0.hasPrefix("Drain to a stop\n") })
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let home = URL(fileURLWithPath: "/home-of-the-run-user")
+        let request = OnDemandStateStore.defaultDirectory(home: home).appendingPathComponent(StopRequest.fileName).path
+            .replacingOccurrences(of: home.path, with: "$SAND_HOME")
+
+        #expect(Self.inOrder(drain.components(separatedBy: "\n"), [
+            "> Only a sand whose `sand run --help` names SIGUSR1 can drain to a stop.",
+            "sudo launchctl disable system/dev.sand.runner\nsudo launchctl kill SIGUSR1 system/dev.sand.runner\n",
+            "`drain to stop: done`",
+            "sudo -u \"$SAND_USER\" tail -f \"$SAND_HOME/Library/Logs/sand.log\" | grep --line-buffered 'drain to stop'\n",
+            "sudo launchctl bootout system/dev.sand.runner\n",
+            "sudo -u \"$SAND_USER\" rm -f \"\(request)\"\nsudo launchctl enable system/dev.sand.runner\nsudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist\n",
+        ]), "\(drain)")
+        #expect(Self.inOrder(bootstrap.body(of: "send_drain_request"), ["launchctl disable \"system/$runner_label\"", "launchctl kill SIGUSR1 \"system/$runner_label\""]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_start"), ["as_user rm -f \"$(stop_request)\"", "launchctl enable \"system/$runner_label\"", "launchctl bootstrap system \"$runner_plist\""]))
+        #expect(bootstrap.body(of: "drain_state").contains { $0.contains("/ drain to stop: done; /") })
+    }
+
     @Test func theKeyStoreCheckUnderLaunchdUsesThePathTheJobSets() throws {
         let plist = try Script("dev.sand.runner.plist").lines.map { $0.trimmingCharacters(in: .whitespaces) }
         let key = try #require(plist.firstIndex(of: "<key>PATH</key>"))
@@ -720,6 +772,236 @@ struct HostSetupFilesTests {
         let check = try #require(Self.codeBlocks(try Self.guide("key-stores.md")).first { $0.contains("env -i") })
 
         #expect(path.hasPrefix("/") && check.contains(" PATH=\(path) "), "\(path)")
+    }
+
+    // MARK: Draining to a stop
+
+    @Test func phaseStopRefusesAnOldSandBeforeItDisablesSignalsAndTakesTheJobOut() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "phase_stop"), [
+            "sand_pid >/dev/null || die",
+            "require_drain_stop",
+            "send_drain_request \"$pid\"",
+            "while true; do",
+            "unload_job \"$runner_label\"",
+            "vms=$(running_vms)",
+        ]))
+        // A second run against a sand already draining disables the job too, without a second signal.
+        #expect(Self.inOrder(bootstrap.body(of: "phase_stop"), [
+            "if state=$(drain_state \"$since\"); then",
+            "launchctl disable \"system/$runner_label\"",
+            "else",
+            "require_drain_stop",
+            "send_drain_request \"$pid\"",
+            "fi",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "send_drain_request"), [
+            "stop_disabled=1",
+            "launchctl disable \"system/$runner_label\"",
+            "launchctl kill SIGUSR1 \"system/$runner_label\"",
+            "stop_disabled=0",
+        ]))
+    }
+
+    // A stop that ends after the disable but before the signal would leave a serving sand that no reboot starts again.
+    @Test func aStopThatEndsBeforeItsSignalEnablesTheJobAgain() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "finish"), [
+            "(( ZSH_SUBSHELL == 0 )) || return 0",
+            "(( stop_disabled == 0 )) || launchctl enable \"system/$runner_label\" || true",
+            "stop_disabled=0",
+            "explained=1",
+        ]))
+    }
+
+    @Test func theDrainCheckAsksTheRunningImageForItsRunHelp() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let check = bootstrap.body(of: "require_drain_stop")
+
+        #expect(Self.inOrder(bootstrap.body(of: "runner_drains_to_stop"), ["line=$(running_sand) || return 1", "as_user \"${line#* }\" run --help", "*SIGUSR1*"]))
+        #expect(check.filter { $0.contains("SIGUSR1 would end it at once, as a kill does") }.count == 2)
+    }
+
+    // start restarts a sand only when a file it runs from changed, so an old sand on a host where nothing changed has to
+    // be replaced before --reload or --restart does anything, and only a new sand can drain.
+    @Test func theRefusalOfAnOldSandNamesOnlyCommandsThatReplaceIt() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "require_drain_stop")
+
+        #expect(Self.inOrder(check, [
+            "runner_drains_to_stop && return 0",
+            "if runner_watches_config; then",
+            "install a newer sand with --phase install, apply it with --phase start --reload, which waits for its running jobs, or with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\"",
+            "fi",
+            "install a newer sand with --phase install, apply it with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\"",
+        ]))
+        #expect(!check.contains { $0.contains("stop it now") })
+    }
+
+    @Test func phaseStopWaitsForTheDoneLineSendsAgainAfterANewStartAndSaysWhatStillRunsAtItsLimit() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let stop = bootstrap.body(of: "phase_stop")
+
+        // A second run waits for the done line since the process started, not since its own signal.
+        #expect(Self.inOrder(stop, ["since=$(job_started_at \"$runner_label\") || since=$sent", "state=$(drain_state \"$since\") || state=", "stopped) break ;;"]))
+        #expect(bootstrap.body(of: "drain_state").contains { $0.contains("/ drain to stop: SIGUSR1 again; sand is already stopped$/ { state = \"stopped\"") })
+        // Only to sand itself, and only after a start that logged no drain: sand-launch.sh dies of SIGUSR1.
+        #expect(Self.inOrder(stop, ["if [[ -z $state ]] && started_without_drain \"$sent\" && pid=$(sand_pid); then", "require_drain_stop", "sending SIGUSR1 again", "send_drain_request \"$pid\""]))
+        #expect(bootstrap.body(of: "sand_pid").contains { $0.contains("== */sand ]] || return 1") })
+        #expect(Self.inOrder(bootstrap.body(of: "started_without_drain"), ["{ started = 1; next }", "/ drain to stop: / { started = 0 }"]))
+        // With no process for longer than launchd's ThrottleInterval, the job is loaded again so a sand takes up the VMs.
+        #expect(bootstrap.index(of: "readonly restart_wait=45") != nil)
+        #expect(Self.inOrder(stop, ["elif (( (gone += 10) > restart_wait )); then", "reload_job_for_drain"]))
+        let reload = bootstrap.body(of: "reload_job_for_drain")
+        #expect(Self.inOrder(reload, [
+            "loading $runner_label again so that it takes up its VMs and finishes the drain",
+            "unload_job \"$runner_label\"",
+            "launchctl enable \"system/$runner_label\"",
+            "launchctl bootstrap system \"$runner_plist\"",
+            "record_loaded \"$runner_label\" \"$(runner_state)\"",
+            "launchctl disable \"system/$runner_label\"",
+        ]))
+        // finish() would enable the job again under a sand that never got SIGUSR1.
+        #expect(!reload.contains { $0.contains("stop_disabled") })
+        #expect(Self.inOrder(stop, ["incomplete)", "unload_job \"$runner_label\"", "die \"sand gave up on its runners: $line"]))
+        // At the limit, the message depends on whether the sand that runs now has logged its drain.
+        #expect(Self.inOrder(stop, ["while true; do\n    state=\n    if pid=$(job_pid \"$runner_label\"); then"]))
+        #expect(Self.inOrder(stop, [
+            "if (( stop_timeout > 0 && waited >= stop_timeout )); then",
+            "[[ -z $state ]] || die \"sand still waits for its running jobs after ${stop_timeout}s ($(last_reload_line \"$sent\" \" drain to stop waiting for \"",
+            "die \"sand has not logged that it drains to a stop ${stop_timeout}s after the request; it does once it has started, and it keeps the request in $(stop_request), so a sand that starts again drains to a stop too.",
+            "fi",
+            "sleep 10",
+        ]))
+        #expect(Self.inOrder(stop, ["if line=$(last_reload_line \"$sent\" \" drain to stop waiting for \"); then", "note \"sand: $line\""]))
+        #expect(Self.inOrder(stop, ["vms=$(running_vms) || die", "[[ -z $vms ]] || die \"$runner_label is stopped and disabled, but these VMs still run: $vms"]))
+    }
+
+    // The states the stop waits for, each from the line sand writes for it.
+    @Test func theDrainStateComesFromTheExactLinesSandWrites() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "drain_state"), [
+            "  as_user awk -v since=\"$1\" '\n",
+            "    $1 < since || $3 != \"sand.reload\" { next }\n",
+            "    / drain to stop: done; / || / drain to stop: SIGUSR1 again; sand is already stopped$/ { state = \"stopped\"; next }\n",
+            "    / drain to stop: incomplete; / { if (state != \"stopped\") state = \"incomplete\"; next }\n",
+            "    / drain to stop: started by / { if (state == \"\") state = \"draining\" }\n",
+            "    END { if (state == \"\") exit 1; print state }' \"$(sand_log)\" 2>/dev/null",
+        ]))
+    }
+
+    // sand keeps the request in its state directory, and start deletes it there before it loads the job.
+    @Test func theRequestFileIsWhereSandKeepsIt() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let home = URL(fileURLWithPath: "/home-of-the-run-user")
+        let sand = OnDemandStateStore.defaultDirectory(home: home).appendingPathComponent(StopRequest.fileName).path
+
+        #expect(bootstrap.body(of: "stop_request") == [
+            "stop_request() {",
+            "  print -r -- \"\(sand.replacingOccurrences(of: home.path, with: "$run_home"))\"",
+            "}",
+        ])
+    }
+
+    @Test func stopWithTheJobNotLoadedStillLooksForVMsThatRunAJob() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "phase_stop"), ["if ! job_loaded \"$runner_label\"; then", "stop_unloaded", "return 0"]))
+        #expect(Self.inOrder(bootstrap.body(of: "stop_unloaded"), ["launchctl disable \"system/$runner_label\"", "vms=$(running_vms) || die", "[[ -z $vms ]] || die", "note"]))
+        #expect(Self.inOrder(bootstrap.body(of: "running_vms"), [
+            "list=$(as_user tart list --format json) || return 1",
+            "while name=$(print -r -- \"$list\" | plutil -extract \"$i.Name\" raw -o - - 2>/dev/null); do",
+            "[[ $(print -r -- \"$list\" | plutil -extract \"$i.Running\" raw -o - - 2>/dev/null) != true ]] || names+=(\"$name\")",
+            "print -r -- ${(j:, :)names}",
+        ]))
+    }
+
+    // A sand that launchd starts while the request is there drains at once, so the request goes before the job is
+    // enabled, and a refused start leaves a job that a stop disabled as it was.
+    @Test func phaseStartDeletesTheRequestBeforeItEnablesTheJobAndStartsAgainASandStoppedByADrain() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let start = bootstrap.body(of: "phase_start")
+
+        #expect(Self.inOrder(start, [
+            "if job_loaded \"$runner_label\" && state=$(runner_drain_state); then",
+            "if [[ $state != draining ]]; then",
+            "stopped after a drain; starting it again",
+            "unload_job \"$runner_label\"",
+            "elif (( restart )); then",
+            "restarting $runner_label, which is draining to a stop; this stops its VMs and any job in them",
+            "unload_job \"$runner_label\"",
+            "else",
+            "die \"$(draining_refusal)\"",
+            "if as_user test -e \"$(stop_request)\"; then\n    note \"removing $(stop_request), which kept sand from serving after a drain to stop\"",
+            "as_user rm -f \"$(stop_request)\"",
+            "changed_parts \"$(running_state \"$was\")\" \"$(runner_state)\"",
+            "die \"$(restart_refusal \"its $runner_changes changed since it was started\" \"$runner_changes\")\"\n    fi\n  fi\n  launchctl enable \"system/$runner_label\"\n  if [[ -f $pf_plist ]]; then",
+            "reload_runner",
+            "launchctl bootstrap system \"$runner_plist\"",
+        ]))
+        #expect(start.filter { $0.contains("launchctl enable") && !Script.isComment($0) }.count == 1)
+        #expect(Self.inOrder(bootstrap.body(of: "refuse_unasked_restart"), ["if state=$(runner_drain_state); then", "die \"$(draining_refusal)\"", "return 0", "changed_parts"]))
+        #expect(Self.inOrder(bootstrap.body(of: "reload_runner"), ["! state=$(runner_drain_state) || die", "launchctl kill SIGHUP"]))
+        #expect(bootstrap.body(of: "reload_outcome").contains { $0.contains("/ drain to stop: SIGHUP ignored; /") })
+        #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["state = running", "if state=$(runner_drain_state); then", "has drained to a stop and serves nothing", "is draining to a stop"]))
+    }
+
+    // With no sand process the log cannot say whether sand drained, and enabling the job need not start it. With the
+    // request there and no drain logged, the process has not taken it yet and will drain. Either way start loads the job
+    // again, and when a drain asked for the stop, a serving sand would stop VMs that may still run its jobs.
+    @Test func phaseStartLoadsAgainAJobWhereNoSandServesAndRefusesWhileVMsFromItsDrainRun() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let start = bootstrap.body(of: "phase_start")
+
+        #expect(bootstrap.body(of: "runner_has_no_sand") == [
+            "runner_has_no_sand() {",
+            "  as_user test -e \"$(stop_request)\" || ! job_pid \"$runner_label\" >/dev/null",
+            "}",
+        ])
+        #expect(bootstrap.body(of: "refuse_vms_after_drain").filter { !Script.isComment($0) } == [
+            "refuse_vms_after_drain() {",
+            "  (( ! restart )) && as_user test -e \"$(stop_request)\" || return 0",
+            "  local vms",
+            "  vms=$(running_vms) || die \"$1, and tart list failed as $run_user; check tart list for VMs that may hold a job, and run --phase start --restart once their jobs have ended\"",
+            "  [[ -z $vms ]] || die \"$1, and these VMs still run: $vms; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\"",
+            "}",
+        ])
+        #expect(Self.inOrder(start, [
+            "die \"$(draining_refusal)\"",
+            "    fi\n  elif job_loaded \"$runner_label\" && runner_has_no_sand; then",
+            "    refuse_vms_after_drain \"$runner_label is loaded with no sand serving after a drain\"\n    note \"$runner_label is loaded but no sand serves in it; loading it again\"\n    unload_job \"$runner_label\"",
+            "  elif ! job_loaded \"$runner_label\"; then\n    refuse_vms_after_drain \"$runner_label is not loaded after a drain\"\n  fi\n  if as_user test -e \"$(stop_request)\"; then",
+            "launchctl enable \"system/$runner_label\"",
+            "    if job_loaded \"$runner_label\"; then\n      note \"$runner_label is already loaded and up to date\"",
+        ]))
+        // Phase all refuses before install for the same VMs, and not for changes to a job that start loads again anyway.
+        #expect(Self.inOrder(bootstrap.body(of: "refuse_unasked_restart"), [
+            "(( restart == 0 )) || return 0",
+            "  if ! job_loaded \"$runner_label\"; then\n    refuse_vms_after_drain \"$runner_label is not loaded after a drain\"\n    return 0\n  fi",
+            "die \"$(draining_refusal)\"",
+            "return 0",
+            "  if runner_has_no_sand; then\n    refuse_vms_after_drain \"$runner_label is loaded with no sand serving after a drain\"\n    return 0\n  fi\n  was=$(loaded_state \"$runner_label\") || return 0",
+        ]))
+        // The stop names the command that start then accepts for VMs left after a drain.
+        #expect(bootstrap.body(of: "stop_unloaded").contains { $0.contains("once their jobs have ended, run --phase start --restart, which cleans them up, and then --phase stop\"") })
+        #expect(bootstrap.body(of: "phase_stop").contains { $0.contains("so do not reboot before their jobs have ended. Then run --phase start --restart to serve again, which cleans them up\"") })
+    }
+
+    @Test func usageAndOptionsNameTheStopPhaseAndItsTimeout() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let all = try #require(bootstrap.index(of: "  all)"))
+
+        #expect(bootstrap.index(of: "  stop       drain sand (SIGUSR1): it takes no new jobs, lets its running jobs finish and stops its VMs;") != nil)
+        #expect(bootstrap.index(of: "  --stop-timeout SEC    how long stop waits for sand's running jobs (default 0, no limit)") != nil)
+        #expect(bootstrap.index(of: "        --stop-timeout) stop_timeout=$2 ;;") != nil)
+        #expect(bootstrap.contains("|--reload-timeout|--stop-timeout)"))
+        #expect(bootstrap.index(of: "require_match --stop-timeout \"$stop_timeout\" '^[0-9]+$'") != nil)
+        #expect(bootstrap.contains("[[ $phase != stop ]] || (( restart == 0 && reload == 0 && reload_timeout == 0 )) || die"))
+        #expect(bootstrap.index(of: "  install|start|verify|stop) ;;") != nil)
+        #expect(bootstrap.index(of: "  stop) phase_stop ;;") != nil)
+        #expect(!bootstrap.lines[all...].contains { $0.contains("phase_stop") })
     }
 
     // MARK: sand-guest-imds.pf
