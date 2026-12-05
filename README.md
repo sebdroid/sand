@@ -360,7 +360,7 @@ The runner then starts listening sooner, most of all with the `links` layout. Th
 
 ### Runners entries
 
-A `runners` entry describes one VM and its GitHub registration in one place, without runner types. It keeps one VM warm unless it sets `warm`:
+`runners` entries are the form from before runner types, and a config that uses them keeps working unchanged. A new config uses `runnerTypes` and `github` instead, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block, and it is the only place where the `script` provisioner and `stopAfter` can be set. An entry keeps one VM warm unless it sets `warm`:
 
 ```yaml
 runners:
@@ -408,7 +408,7 @@ runners:
 
 ### Custom provisioner script
 
-A `script` provisioner runs your own commands in the VM over SSH instead of an Actions runner, and a config that uses only `script` provisioners needs no GitHub App key:
+A `script` provisioner in a `runners` entry runs your own commands in the VM over SSH instead of an Actions runner, and a config that uses only `script` provisioners needs no GitHub App key:
 
 ```yaml
 runners:

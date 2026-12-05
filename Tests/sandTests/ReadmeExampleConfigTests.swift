@@ -108,6 +108,16 @@ struct ReadmeExampleConfigTests {
         #expect(Self.blocks(quickStart).suffix(2).map { $0.filter { !$0.isEmpty } } == [["sand validate"], ["sand run"]])
     }
 
+    // The provisioner block exists only in runners entries, so the section has to say that they are the older form and
+    // that a new config keeps the VM and the registration apart.
+    @Test func theRunnersEntriesSectionSaysItIsTheFormFromBeforeRunnerTypes() throws {
+        let section = try #require(try Self.readme().components(separatedBy: "\n### Runners entries\n\n").dropFirst().first?.components(separatedBy: "\n```").first)
+
+        #expect(section.hasPrefix("`runners` entries are the form from before runner types, and a config that uses them keeps working unchanged."))
+        #expect(section.contains("A new config uses `runnerTypes` and `github` instead"))
+        #expect(section.contains("it is the only place where the `script` provisioner and `stopAfter` can be set"))
+    }
+
     @Test func theRunnerTypesExampleIsValid() throws {
         let config = try Self.loadWithKeys(Self.runnerTypes)
         #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty)
