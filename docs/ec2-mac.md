@@ -71,19 +71,19 @@ This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softne
 
 ## 2. Store the config and the key
 
-Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses.
+Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses. Set `KEY` to the path of the key file your browser downloaded, as the README's Quick start does.
 
 For Parameter Store, store the key as a `SecureString`:
 
 ```sh
-aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value file://github-app.private-key.pem
+aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value "file://$KEY"
 aws ssm put-parameter --name /sand/prod/sand.yml --type String --value file://sand.yml
 ```
 
 For Secrets Manager, store each file as plain text with `--secret-string`. The setup stops on a secret stored as binary, and it cannot read the key/value JSON that the console stores:
 
 ```sh
-aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string file://github-app.private-key.pem
+aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string "file://$KEY"
 aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
 ```
 
@@ -380,7 +380,7 @@ Once the metadata service is off, leave out the store options, and `configure` k
 
 ## Loading the key without a file
 
-To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route command` for the phases) and name the key with `privateKeyCommand`. The setup then fetches only the config, and sand reads the key from the store whenever it loads it, as [the key store guide](key-stores.md) describes.
+To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route command` for the phases) and name the key with `privateKeyCommand`. The setup then fetches only the config, and sand reads the key from the store whenever it loads it, as the key store guide describes.
 
 This is the example config with the key read from Secrets Manager, kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml):
 
@@ -408,13 +408,7 @@ github:
     runnerGroup: sand
 ```
 
-For Parameter Store, the key line reads:
-
-```yaml
-    privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
-```
-
-Keep `--region` in the command. Neither the launchd job nor the `verify` phase sets a region, and both load the key. Give `aws` by its absolute path, which `command -v aws` prints on the host, so that the command does not depend on `PATH`.
+The [key store guide's Parameter Store section](key-stores.md#using-parameter-store) has the key line for Parameter Store. Keep `--region` in either line, because neither the launchd job nor the `verify` phase sets a region, and give `aws` by the path that `command -v aws` prints on the host.
 
 With a prefix, `configure` reads only `sand.yml` under it, and your `privateKeyCommand` reads `github-app-private-key` under the same prefix. With secrets named one by one, give only `CONFIG_SECRET` and put the key's secret in the command. `configure` stops before it changes anything if the config and the route disagree.
 
