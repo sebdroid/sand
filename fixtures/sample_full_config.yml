@@ -28,6 +28,7 @@ runners:
         softnet: false
         softnetAllow: null
         softnetBlock: null
+        softnetBlockHost: null
       diskSizeGb: null
       ssh:
         user: admin

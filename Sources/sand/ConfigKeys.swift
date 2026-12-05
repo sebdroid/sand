@@ -32,6 +32,7 @@ indirect enum ConfigKeys: Sendable {
             "softnet": .value,
             "softnetAllow": .value,
             "softnetBlock": .value,
+            "softnetBlockHost": .value,
         ]),
         "diskSizeGb": .value,
         "ssh": .map(["user": .value, "password": .value, "port": .value, "connectMaxRetries": .value]),

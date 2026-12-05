@@ -109,6 +109,7 @@ struct VMLifecycle: Sendable {
 
     func boot(name: String, mounts: [Tart.DirectoryMount]) async throws -> BootOutcome {
         let vm = config.vm
+        let softnetLists = SoftnetHostBlock.lists(for: vm.run)
         let runOptions = Tart.RunOptions(
             directoryMounts: mounts,
             noAudio: vm.hardware?.audio == false,
@@ -117,8 +118,8 @@ struct VMLifecycle: Sendable {
             nested: vm.run.nested,
             rootDiskOpts: vm.run.rootDiskOpts,
             softnet: vm.run.softnet,
-            softnetAllow: vm.run.softnetAllow,
-            softnetBlock: vm.run.softnetBlock
+            softnetAllow: softnetLists.allow,
+            softnetBlock: softnetLists.block
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")

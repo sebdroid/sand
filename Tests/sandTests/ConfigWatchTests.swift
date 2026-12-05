@@ -76,6 +76,23 @@ struct ConfigWatchTests {
         #expect(f.checker.checks.count == 1)
     }
 
+    @Test func aChangeToOnlyACommentStillDrainsAndRestarts() async throws {
+        let commented = "# reload\n" + ReloadSamples.first
+        let f = try await WatchFixture()
+        defer { f.lines.remove() }
+        f.reads.play(commented)
+        await f.tick()
+
+        #expect(await f.drain.events == ["begin"])
+        #expect(f.lines.count("no change to runner types, runners entries, servers or defaults") == 1)
+        await f.drain.set(DrainStatus())
+        guard case .restart(let target) = await f.controller.handle(.tick) else {
+            Issue.record("expected a restart")
+            return
+        }
+        #expect(target.snapshot == ReloadSamples.snapshot(commented))
+    }
+
     @Test func aChangeIsActedOnOnlyOnceTwoReadsAgree() async throws {
         let f = try await WatchFixture()
         f.reads.play(ReloadSamples.second, ReloadSamples.third)

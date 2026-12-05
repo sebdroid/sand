@@ -2,6 +2,8 @@
 
 If running on a headless Mac, sand can be started on boot by a launchd daemon. It runs as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)), so sand can reach its VMs without an approval prompt. If the Mac is an EC2 instance, also read [ec2-mac.md](ec2-mac.md).
 
+A CI job in a VM can reach services that listen on the Mac itself, such as a dev server or file sharing. [Keeping jobs away from the Mac](guest-host-isolation.md) explains how to prevent that.
+
 Run everything in this guide as an admin user. sand itself runs as the run user, who owns the VMs:
 
 ```

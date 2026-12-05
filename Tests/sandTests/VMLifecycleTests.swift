@@ -7,9 +7,9 @@ private func makeLifecycle(
     host: FakeVMHost,
     control: RunnerControl,
     healthCheck: Config.HealthCheck? = nil,
-    run: Config.RunOptions = .default
+    run: Config.RunOptions = .default,
+    logger: Logger = Logger(label: "test", minimumLevel: .critical)
 ) -> VMLifecycle {
-    let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
     let vm = Config.VM(
         source: .init(type: .local, image: nil, name: "golden"),
@@ -107,6 +107,36 @@ struct VMLifecycleTests {
         await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState()) { _ in }.value
 
         #expect(lookups.withLock { $0 } == [["ip", "lifecycle", "--resolver", "agent", "--wait", "5"]])
+    }
+
+    @Test func aSoftnetVMBootsWithTheHostBlockAndLogsTheListsAsPassed() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let host = FakeVMHost(vmName: "lifecycle")
+        let run = Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: ["10.20.0.0/16"], softnetBlockHost: true
+        )
+        let logger = Logger(label: "test", minimumLevel: .debug, sink: lines.sink)
+        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, mounts: [])
+
+        let allow = "out proto udp @host port 53,out proto tcp @host port 53,out 10.20.0.0/16"
+        let block = "out @host,out proto tcp @host port 1:65535,out proto udp @host port 1:65535,out 224.0.0.0/4"
+        #expect(lines.count("VM lifecycle softnet: allow=\(allow) block=\(block)") == 1)
+        #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
+    }
+
+    @Test func aSoftnetVMWithoutTheKeyBootsWithTheHostBlock() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let host = FakeVMHost(vmName: "lifecycle")
+        let run = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
+        let logger = Logger(label: "test", minimumLevel: .debug, sink: lines.sink)
+        _ = try await makeLifecycle(host: host, control: RunnerControl(), run: run, logger: logger).boot(name: host.vmName, mounts: [])
+
+        let allow = SoftnetHostBlock.allow.joined(separator: ",")
+        let block = SoftnetHostBlock.block.joined(separator: ",")
+        #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
     }
 
     @Test func failedHealthCheckEndsTheCommandWhenItEndsCommands() async throws {

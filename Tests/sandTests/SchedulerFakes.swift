@@ -144,6 +144,10 @@ final class LogLines: Sendable {
     func count(_ text: String) -> Int {
         lines.filter { $0.contains(text) }.count
     }
+
+    func remove() {
+        try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent)
+    }
 }
 
 /// A scheduler over fakes: one runner type on one github entry by default, a Tart host that tracks clones, run.sh

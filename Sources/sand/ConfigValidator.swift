@@ -213,6 +213,9 @@ final class ConfigValidator {
         if !run.softnet, !run.softnetAllow.isEmpty || !run.softnetBlock.isEmpty {
             issues.append(.init(severity: .error, message: "vm.run.softnetAllow/softnetBlock require vm.run.softnet: true."))
         }
+        if !run.softnet, run.softnetBlockHost == true {
+            issues.append(.init(severity: .error, message: "vm.run.softnetBlockHost requires vm.run.softnet: true."))
+        }
         for (key, entries) in [("softnetAllow", run.softnetAllow), ("softnetBlock", run.softnetBlock)] {
             for entry in entries {
                 if entry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -221,6 +224,12 @@ final class ConfigValidator {
                     issues.append(.init(severity: .error, message: "vm.run.\(key) entry must not contain a comma: \(entry)."))
                 }
             }
+        }
+        for entry in SoftnetHostBlock.ineffectiveAllows(run) {
+            issues.append(.init(
+                severity: .warning,
+                message: "vm.run.softnetAllow entry '\(entry)' opens nothing while vm.run.softnetBlockHost is on, because the built-in block on the Mac outranks it. To let jobs reach one service on the Mac, allow its port, such as 'out proto tcp @host port 8080', or set softnetBlockHost: false."
+            ))
         }
     }
 
