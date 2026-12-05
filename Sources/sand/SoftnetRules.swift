@@ -80,7 +80,7 @@ struct SoftnetRule {
     }
 }
 
-// The rules behind vm.run.softnetBlockHost, exactly as they ran on an EC2 Mac with Softnet 0.26.0. The port-range
+// The rules behind vm.run.softnetBlockHost, exactly as they ran in testing with Softnet 0.26.0. The port-range
 // blocks outrank any broader allow with a port, and the DNS allows outrank them because their range is narrower.
 enum SoftnetHostBlock {
     static let block = [

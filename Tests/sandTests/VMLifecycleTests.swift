@@ -140,7 +140,7 @@ struct VMLifecycleTests {
         #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
     }
 
-    // The real host logged a warning after every normal job.
+    // In testing, sand logged a warning after every normal job.
     // A session that sand's own stop of the VM ends exits 255 and gets no line, so an idle stop does not warn.
     @Test(arguments: [(Int32(0), "[info] host.lifecycle github runner exited with code 0"), (1, "[warning] host.lifecycle github runner exited with code 1"), (255, nil)])
     func aRunnerThatExitsZeroIsAnInfoLineAndAnyOtherExitAWarning(exitCode: Int32, line: String?) async throws {
