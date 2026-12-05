@@ -177,3 +177,94 @@ struct GitHubToolData {
 func spec(_ toolCache: Config.ToolCache) -> ToolCacheBuildSpec {
     ToolCacheBuildSpec(Config.ToolCache(image: "/images/cache.img", enabled: true, build: true, defaults: toolCache.defaults, tools: toolCache.tools, actions: toolCache.actions, script: toolCache.script, refresh: toolCache.refresh))!
 }
+
+/// Answers `/usr/sbin/diskutil image create blank` by making a sparse file of the asked size with a GPT header, as
+/// diskutil does, and passes every other command on to `next`.
+final class FakeDiskutil: ProcessRunning, @unchecked Sendable {
+    enum Behaviour {
+        case makesImage
+        case fails(exitCode: Int32, stderr: String)
+        case hangs
+        case makesFile(bytes: Int64, gpt: Bool)
+    }
+
+    private let lock = NSLock()
+    private var recorded: [[String]] = []
+    private var existedBefore: [Bool] = []
+    var behaviour: Behaviour
+    let next: ProcessRunning?
+
+    init(_ behaviour: Behaviour = .makesImage, next: ProcessRunning? = nil) {
+        self.behaviour = behaviour
+        self.next = next
+    }
+
+    var calls: [[String]] {
+        lock.withLock { recorded }
+    }
+
+    var pathExistedWhenCalled: [Bool] {
+        lock.withLock { existedBefore }
+    }
+
+    static func makeImage(_ path: String, bytes: Int64 = ToolCacheImageMaker.bytes, gpt: Bool = true) {
+        let descriptor = open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
+        ftruncate(descriptor, off_t(bytes))
+        if gpt {
+            let header = Array("EFI PART".utf8)
+            _ = header.withUnsafeBytes { pwrite(descriptor, $0.baseAddress, 8, 512) }
+        }
+        close(descriptor)
+    }
+
+    func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+        guard executable == ToolCacheImageMaker.diskutil else {
+            guard let next else {
+                return succeeded()
+            }
+            return try await next.run(executable: executable, arguments: arguments, wait: wait)
+        }
+        let path = arguments.last ?? ""
+        lock.withLock {
+            recorded.append(arguments)
+            existedBefore.append(FileManager.default.fileExists(atPath: path))
+        }
+        switch behaviour {
+        case .makesImage:
+            Self.makeImage(path)
+        case let .fails(exitCode, stderr):
+            throw ProcessRunnerError.failed(exitCode: exitCode, stdout: "", stderr: stderr, command: [executable] + arguments)
+        case .hangs:
+            try await Task.sleep(for: .seconds(60))
+        case let .makesFile(bytes, gpt):
+            Self.makeImage(path, bytes: bytes, gpt: gpt)
+        }
+        return succeeded()
+    }
+
+    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        guard let next else {
+            return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
+        }
+        return try next.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
+    }
+}
+
+/// Holds an flock on a file as an attached disk image might, until released.
+final class HeldLock: @unchecked Sendable {
+    private let descriptor: Int32
+
+    init(_ path: String) {
+        descriptor = open(path, O_RDONLY)
+        flock(descriptor, LOCK_EX)
+    }
+
+    func release() {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
+    }
+}

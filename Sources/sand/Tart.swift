@@ -54,6 +54,12 @@ struct Tart: Sendable {
         }
     }
 
+    // sync=none suits a clone that dies with its VM. A disk whose writes must reach the host's disk goes without it.
+    struct Disk: Equatable, Sendable {
+        let path: String
+        let syncNone: Bool
+    }
+
     struct RunOptions {
         let directoryMounts: [DirectoryMount]
         let noAudio: Bool
@@ -64,7 +70,7 @@ struct Tart: Sendable {
         var softnet: Bool = false
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
-        var disks: [String] = []
+        var disks: [Disk] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -176,10 +182,9 @@ struct Tart: Sendable {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
         }
-        // sync=none: a clone dies with its VM, so nothing written to it needs to reach the host's disk.
         for disk in options.disks {
             arguments.append("--disk")
-            arguments.append("\(disk):sync=none")
+            arguments.append(disk.syncNone ? "\(disk.path):sync=none" : disk.path)
         }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)

@@ -1,0 +1,557 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+final class Box<Value: Sendable>: Sendable {
+    private let value: Mutex<Value>
+
+    init(_ value: Value) {
+        self.value = Mutex(value)
+    }
+
+    var get: Value {
+        value.withLock { $0 }
+    }
+
+    func set(_ new: Value) {
+        value.withLock { $0 = new }
+    }
+
+    func update(_ change: (inout Value) -> Void) {
+        value.withLock { change(&$0) }
+    }
+}
+
+/// A host for one tool cache build: an image folder, sand's state folder, a Tart home the fake host fills, GitHub's
+/// data, diskutil, and a builder guest whose steps answer as the real script does. A test replaces a step's answer
+/// through `answers`.
+final class CycleRig: Sendable {
+    let image: String
+    let root: URL
+    let tartHome: URL
+    let host: FakeVMHost
+    let diskutil: FakeDiskutil
+    let data: GitHubToolData
+    let lines: LogLines
+    let free = Box<Int64>(1_000_000_000_000)
+    let answers = Box<[String: FakeVMHost.ExecHandler]>([:])
+    let steps = Box<[String]>([])
+    let renamings = Box<[String]>([])
+
+    var builderVM: String {
+        ToolCacheBuildSpec.builderVM(image: image)
+    }
+
+    var files: ToolCacheFiles {
+        ToolCacheFiles(image: image)
+    }
+
+    init(toolCache: Config.ToolCache? = nil, imagePath: String? = nil) throws {
+        let image = try imagePath ?? TemporaryFolders.make("images").appendingPathComponent("cache.img").path
+        self.image = image
+        root = try TemporaryFolders.make("state").appendingPathComponent("tool-cache")
+        tartHome = try TemporaryFolders.make("tart")
+        host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: tartHome)
+        diskutil = FakeDiskutil(next: host)
+        data = GitHubToolData()
+        data.answerDownloads()
+        lines = try LogLines()
+        let guestAnswers: [(String, String)] = [
+            ("SAND_TCB_STEP=prepare", "SAND_TCB volume mounted=by-itself waited=3s\nSAND_TCB user admin uid=501 gid=20\nSAND_TCB macos 26.1\nSAND_TCB spotlight Indexing disabled.\n"),
+            ("SAND_TCB_STEP=tool", "SAND_TCB installed Tool 1.0 4\n"),
+            ("SAND_TCB_STEP=python", "SAND_TCB python 3.12.10 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15\n"),
+            ("SAND_TCB_STEP=actions", "SAND_TCB actions repositories=2 archives=2\n"),
+            ("SAND_TCB_STEP=finish", "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n"),
+        ]
+        for (match, stdout) in guestAnswers {
+            host.onExec(match) { [answers] call in
+                if let answer = answers.get[match] {
+                    return try await answer(call)
+                }
+                return succeeded(stdout)
+            }
+        }
+        host.onExec("shutdown -h now") { [host, answers, image] call in
+            if let answer = answers.get["shutdown -h now"] {
+                return try await answer(call)
+            }
+            host.place(ToolCacheBuildSpec.builderVM(image: image), running: false)
+            return succeeded()
+        }
+        spec = ToolCacheBuildSpec(Config.ToolCache(
+            image: image, enabled: true, build: true, defaults: toolCache?.defaults, tools: toolCache?.tools,
+            actions: toolCache?.actions, script: toolCache?.script, refresh: toolCache?.refresh
+        ))!
+    }
+
+    let spec: ToolCacheBuildSpec
+
+    var target: ToolCacheBuildTarget {
+        ToolCacheBuildTarget(spec: spec)
+    }
+
+    func environment(limits: ToolCacheLimits = ToolCacheLimits()) -> ToolCacheBuildEnvironment {
+        ToolCacheBuildEnvironment(
+            processRunner: diskutil,
+            guestDetector: GuestOSDetector(tartHome: tartHome),
+            http: data.http,
+            attachment: .flockOnly,
+            capacity: { [free] _ in free.get },
+            listArchive: { path in
+                path.hasSuffix("action-versions.tar.gz") ? ["./", "./actions_checkout/", "./actions_checkout/a1.tar.gz", "./actions_cache/b1.tar.gz", "./github_codeql-action/c1.tar.gz"] : []
+            },
+            limits: limits,
+            sshRetryDelays: [0.01],
+            sshWaitInterval: 0.001,
+            configPath: "/etc/sand.yml",
+            now: { Date(timeIntervalSince1970: 1_000_000) },
+            logger: Logger(label: "host.slot", minimumLevel: .debug, sink: lines.sink)
+        )
+    }
+
+    func cycle(limits: ToolCacheLimits = ToolCacheLimits()) -> ToolCacheBuildCycle {
+        ToolCacheBuildCycle(
+            target: target,
+            environment: environment(limits: limits),
+            step: { [steps] name in steps.update { $0.append(name) } },
+            renaming: { [renamings, image, files] path, inode in
+                let lockExists = FileManager.default.fileExists(atPath: files.lockFile)
+                renamings.update { $0.append("\(path) \(inode) lock=\(lockExists) image=\(FileManager.default.fileExists(atPath: image))") }
+            }
+        )
+    }
+
+    var base: Config.RunnerConfig {
+        Config.RunnerConfig(
+            name: "slot",
+            vm: Config.VM(
+                source: .init(type: .local, image: nil, name: "golden"),
+                hardware: nil,
+                mounts: [Config.DirectoryMount(hostPath: "/Users/someone/work", name: "work", mode: .rw)],
+                cache: nil,
+                run: .default,
+                diskSizeGb: 80,
+                ssh: Config.SSH(user: "admin", password: "admin", port: 22, verify: .off),
+                guest: "macos",
+                toolCache: Config.ToolCache(image: image, enabled: true, build: true)
+            ),
+            provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: nil,
+            healthCheck: nil
+        )
+    }
+
+    func build(limits: ToolCacheLimits = ToolCacheLimits()) async throws -> ToolCacheLock {
+        let cycle = cycle(limits: limits)
+        let prepared = try await cycle.prepare(previous: nil)
+        return try await cycle.build(prepared, base: base, slot: "in the macOS slot of slot")
+    }
+
+    func oldImage() throws {
+        try Data("old image".utf8).write(to: URL(fileURLWithPath: image))
+        try Data("old lock".utf8).write(to: URL(fileURLWithPath: files.lockFile))
+    }
+
+    var leftovers: [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
+        return names.filter { files.isNewImage($0) || files.isShare($0) }.sorted()
+    }
+}
+
+extension CycleRig {
+    func fail(_ match: String, exitCode: Int32, stderr: String) {
+        answers.update { $0[match] = { _ in throw ProcessRunnerError.failed(exitCode: exitCode, stdout: "", stderr: stderr, command: ["ssh"]) } }
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct ToolCacheBuildCycleTests {
+    // MARK: A whole build
+
+    @Test func aBuildClonesBootsFillsShutsDownAndRenamesTheImageIntoPlace() async throws {
+        let rig = try CycleRig()
+
+        let lock = try await rig.build()
+
+        let vm = rig.builderVM
+        #expect(rig.host.callCount("tart clone") == 1)
+        let run = try #require(rig.host.runArguments(vm))
+        let share = try #require(run.firstIndex(of: "--dir").map { run[$0 + 1] })
+        #expect(share.hasPrefix("sand-tool-cache-build:\(rig.files.folder.path)/cache.share-") && share.hasSuffix(":ro"))
+        let disk = try #require(run.firstIndex(of: "--disk").map { run[$0 + 1] })
+        #expect(disk.hasPrefix("\(rig.files.folder.path)/cache.new-") && disk.hasSuffix(".img"))
+        #expect(!run.contains { $0.contains("sync=none") || $0.contains("work") })
+        #expect(rig.diskutil.calls.count == 1)
+
+        let steps = rig.host.execCommands.compactMap { command -> String? in
+            if command.contains("shutdown -h now") { return "shutdown" }
+            guard let range = command.range(of: "SAND_TCB_STEP=") else { return nil }
+            return String(command[range.upperBound...].prefix { $0 != "\n" }) + (command.contains("SAND_TCB_LINE=") ? String(command[command.range(of: "SAND_TCB_LINE=")!.upperBound...].prefix { $0 != "\n" }) : "")
+        }
+        #expect(steps == ["prepare", "tool1", "tool2", "tool3", "tool4", "tool5", "python", "actions", "finish", "shutdown"])
+        #expect(!rig.host.isListed(vm))
+
+        let identity = try #require(toolCacheFileIdentity(rig.image))
+        #expect(lock.image.inode == identity.inode)
+        #expect(ToolCacheLock.read(rig.files.lockFile) == .lock(lock))
+        var info = stat()
+        stat(rig.image, &info)
+        #expect(info.st_mode & 0o777 == 0o444)
+        #expect(rig.leftovers.isEmpty)
+        #expect(rig.renamings.get.count == 1)
+        #expect(rig.renamings.get.first?.hasSuffix("\(identity.inode) lock=false image=false") == true)
+
+        #expect(lock.tools.map { "\($0.tool.rawValue) \($0.version)" } == ["node 22.23.5", "node 24.23.0", "go 1.27.4", "python 3.12.10", "ruby 3.4.7"])
+        #expect(lock.tools.first { $0.tool == .ruby }?.digestChecked == true)
+        #expect(lock.tools.first { $0.tool == .node }?.digestChecked == false)
+        #expect(lock.actions.release?.tag == "v1.0.60")
+        #expect(lock.actions.release?.digestChecked == true)
+        #expect(lock.builder == .init(source: "golden", vm: vm, macOS: "26.1", user: "admin", uid: 501))
+        #expect(lock.python == .init(pip: "25.1", certifi: "2025.1.31"))
+        #expect(lock.writer.config == "/etc/sand.yml")
+        #expect(rig.lines.count("tool cache build: builder VM \(vm) from golden in the macOS slot of slot") == 1)
+        #expect(rig.lines.count("tool cache build: guest shut down cleanly; builder VM deleted") == 1)
+        #expect(rig.lines.count("tool cache build: done in ") == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func aRenameThatFailsPutsTheOldLockFileBack(hadLock: Bool) async throws {
+        let rig = try CycleRig()
+        if hadLock {
+            try rig.oldImage()
+        }
+        let image = rig.image
+        // A folder that is not empty in the image's place makes rename() fail after the lock file is written.
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: rig.environment(), renaming: { _, _ in
+            try? FileManager.default.removeItem(atPath: image)
+            try FileManager.default.createDirectory(atPath: image + "/blocker", withIntermediateDirectories: true)
+        })
+        let prepared = try await cycle.prepare(previous: nil)
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+        }
+        #expect(failure?.step == "rename")
+        if hadLock {
+            #expect(try String(contentsOfFile: rig.files.lockFile, encoding: .utf8) == "old lock")
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: rig.files.lockFile))
+        }
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    @Test func theImagesFolderIsMadeWhenItIsMissing() async throws {
+        let folder = TemporaryFolders.path("default").appendingPathComponent("tool-cache")
+        let rig = try CycleRig(imagePath: folder.appendingPathComponent("macos-arm64.img").path)
+        _ = try await rig.build()
+        #expect(FileManager.default.fileExists(atPath: rig.image))
+    }
+
+    @Test func theSharedFolderHoldsOnlyTheDownloadsAndThePlan() async throws {
+        let rig = try CycleRig(toolCache: .init(image: nil, actions: .init(remove: ["github/codeql-action"])))
+        let prepared = try await rig.cycle().prepare(previous: nil)
+        let names = try FileManager.default.contentsOfDirectory(atPath: prepared.share.path).sorted()
+        #expect(names == ["action-versions.tar.gz", "actions.tsv", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
+        let plan = try String(contentsOf: prepared.share.appendingPathComponent("plan.tsv"), encoding: .utf8)
+        #expect(plan.split(separator: "\n").first == "setup\tnode\t22.23.5\tnode-22.23.5-darwin-arm64.tar.gz\tNode")
+        #expect(plan.split(separator: "\n").last == "ruby\tRuby\t3.4.7\truby-3.4.7-darwin-arm64.tar.gz\tRuby")
+        let actions = try String(contentsOf: prepared.share.appendingPathComponent("actions.tsv"), encoding: .utf8)
+        #expect(actions == "release\taction-versions.tar.gz\nremove\tgithub_codeql-action\nexpect\t2\n")
+        var info = stat()
+        stat(prepared.share.path, &info)
+        #expect(info.st_mode & 0o777 == 0o700)
+        rig.cycle().discard(prepared)
+    }
+
+    @Test func aScriptRunsLastWithTheVolumesFolders() async throws {
+        let rig = try CycleRig(toolCache: .init(image: nil, script: "brew install something"))
+        _ = try await rig.build()
+        let commands = rig.host.execCommands
+        let script = try #require(commands.firstIndex { $0.contains("brew install something") })
+        let finish = try #require(commands.firstIndex { $0.contains("SAND_TCB_STEP=finish") })
+        let actions = try #require(commands.firstIndex { $0.contains("SAND_TCB_STEP=actions") })
+        #expect(actions < script && script < finish)
+        #expect(commands[script].contains("export RUNNER_TOOL_CACHE="))
+        #expect(commands[script].contains("/Volumes/SandToolCache/hostedtoolcache"))
+    }
+
+    @Test func aRubyTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB skipped Ruby 3.4.7 Homebrew's gmp is not installed\n" : "SAND_TCB installed Tool 1.0 4\n") } }
+        let lock = try await rig.build()
+        #expect(!lock.tools.contains { $0.tool == .ruby })
+        #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "Homebrew's gmp is not installed")))
+    }
+
+    // MARK: Downloads
+
+    @Test func keptDownloadsAreHashedAgainAndATamperedOneIsFetchedAgain() async throws {
+        let rig = try CycleRig()
+        let first = try await rig.cycle().prepare(previous: nil)
+        rig.cycle().discard(first)
+        let node = try #require(first.verified[GitHubToolData.downloadURL("node", "24.23.0")])
+        try Data("tampered".utf8).write(to: URL(fileURLWithPath: node.path))
+        let before = rig.data.http.requests.count
+
+        let second = try await rig.cycle().prepare(previous: nil)
+
+        let refetched = rig.data.http.requests.dropFirst(before).compactMap(\.url?.absoluteString).filter { $0.hasPrefix("https://github.com/") }
+        #expect(refetched == [GitHubToolData.downloadURL("node", "24.23.0")])
+        #expect(second.verified[GitHubToolData.downloadURL("node", "24.23.0")]?.reused == false)
+        #expect(second.verified[GitHubToolData.downloadURL("go", "1.27.4")]?.reused == true)
+        var info = stat()
+        stat(rig.files.downloads.path, &info)
+        #expect(info.st_mode & 0o777 == 0o700)
+        rig.cycle().discard(second)
+    }
+
+    @Test func aKeptFileIsUsedOnlyWhileItMatchesItsSidecarItsDigestAndTheLastLockFile() throws {
+        let folder = try TemporaryFolders.make("downloads")
+        let downloads = ToolCacheDownloads(folder: folder, fetcher: ToolCacheFetcher(http: FakeToolCacheHTTP()))
+        var item = ToolCacheDownloads.Item(url: "https://github.com/actions/node-versions/releases/download/1/node.tar.gz", fileName: "node.tar.gz", digest: nil, tokenRoot: nil)
+        let body = Data("node".utf8)
+        try body.write(to: downloads.path(item))
+        try Data((GitHubToolData.sha(body) + "\n").utf8).write(to: downloads.path(item).appendingPathExtension("sha256"))
+        #expect(downloads.kept(item)?.sha256 == GitHubToolData.sha(body))
+        item.previousSHA256 = String(repeating: "0", count: 64)
+        #expect(downloads.kept(item) == nil)
+        item.previousSHA256 = nil
+        let withDigest = ToolCacheDownloads.Item(url: item.url, fileName: item.fileName, digest: String(repeating: "1", count: 64), tokenRoot: nil)
+        #expect(downloads.kept(withDigest) == nil)
+    }
+
+    @Test func aDownloadWhoseDigestDiffersFailsAndLeavesNoPart() async throws {
+        let rig = try CycleRig()
+        rig.data.http.answer("https://github.com/ruby/ruby-builder/releases/download/ruby-3.4.7/ruby-3.4.7-darwin-arm64.tar.gz", text: "not ruby")
+        do {
+            _ = try await rig.cycle().prepare(previous: nil)
+            Issue.record("expected a failure")
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.step == "download ruby-3.4.7-darwin-arm64.tar.gz")
+            #expect(failure.reason.contains("is not the published \(GitHubToolData.rubyDigest)"))
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: rig.files.downloads.path)
+        #expect(!names.contains { $0.hasSuffix(".part") || $0.contains("ruby") })
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    @Test func anAddedActionThatIsNotAnActionIsSkipped() async throws {
+        let rig = try CycleRig(toolCache: .init(image: nil, defaults: "none", actions: .init(add: ["acme/notes@v1"])))
+        let sha = String(repeating: "f", count: 40)
+        rig.data.http.answer("https://api.github.com/repos/acme/notes/commits/v1", text: sha)
+        rig.data.http.answer("https://api.github.com/repos/acme/notes/tarball/\(sha)", text: "tar")
+        let prepared = try await rig.cycle().prepare(previous: nil)
+        #expect(prepared.plan.added.isEmpty)
+        #expect(prepared.plan.skippedActions == [.init(what: "acme/notes@v1", reason: "the tarball does not hold one folder")])
+        rig.cycle().discard(prepared)
+    }
+
+    @Test func tooLittleFreeSpaceStopsTheBuildBeforeAnyDownload() async throws {
+        let rig = try CycleRig()
+        rig.free.set(5_000_000_000)
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await rig.cycle().prepare(previous: nil)
+        }
+        #expect(failure?.step == "free space")
+        #expect(rig.data.http.requested("https://github.com/").isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.downloads.path))
+    }
+
+    // MARK: Failures
+
+    enum FailurePoint: String, CaseIterable, Sendable {
+        case resolve, space, emptyImage, clone, boot, prepare, tool, python, actions, finish, shutdown
+    }
+
+    @Test(arguments: FailurePoint.allCases)
+    func aFailureAtAnyStepLeavesNoBuilderNoNewImageAndTheOldImageAsItWas(point: FailurePoint) async throws {
+        let rig = try CycleRig()
+        try rig.oldImage()
+        var limits = ToolCacheLimits()
+        var expectedStep = ""
+        switch point {
+        case .resolve:
+            rig.data.http.answer("https://api.github.com/repos/actions/runner-images/commits/main", status: 500, text: "")
+            expectedStep = "resolve"
+        case .space:
+            rig.free.set(5_000_000_000)
+            expectedStep = "free space"
+        case .emptyImage:
+            rig.diskutil.behaviour = .fails(exitCode: 1, stderr: "permission denied")
+            expectedStep = "empty image"
+        case .clone:
+            rig.host.failTart("clone", times: 1)
+            expectedStep = "clone"
+        case .boot:
+            rig.host.endTartRun(stderr: "Error: unsupported disk image") { $0.contains("--disk") }
+            expectedStep = "boot"
+        case .prepare:
+            rig.fail("SAND_TCB_STEP=prepare", exitCode: 3, stderr: "SandToolCache did not mount")
+            expectedStep = "prepare"
+        case .tool:
+            rig.fail("SAND_TCB_STEP=tool", exitCode: 8, stderr: "Node 22.23.5: setup.sh failed: boom")
+            expectedStep = "install Node 22.23.5"
+        case .python:
+            rig.fail("SAND_TCB_STEP=python", exitCode: 9, stderr: "Python 3.12.10 does not run from the volume")
+            expectedStep = "python"
+        case .actions:
+            rig.fail("SAND_TCB_STEP=actions", exitCode: 10, stderr: "cannot unpack")
+            expectedStep = "actions"
+        case .finish:
+            rig.fail("SAND_TCB_STEP=finish", exitCode: 12, stderr: "SandToolCache would not unmount")
+            expectedStep = "finish"
+        case .shutdown:
+            rig.answers.update { $0["shutdown -h now"] = { _ in succeeded() } }
+            limits.shutdown = 0.05
+            expectedStep = "shutdown"
+        }
+        do {
+            _ = try await rig.build(limits: limits)
+            Issue.record("expected the build to fail")
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.step == expectedStep)
+        }
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(rig.leftovers.isEmpty)
+        #expect(try String(contentsOfFile: rig.image, encoding: .utf8) == "old image")
+        #expect(try String(contentsOfFile: rig.files.lockFile, encoding: .utf8) == "old lock")
+    }
+
+    @Test func aDiskutilFailureCarriesTheTemplateHint() async throws {
+        let rig = try CycleRig()
+        rig.diskutil.behaviour = .fails(exitCode: 1, stderr: "Operation not permitted")
+        do {
+            _ = try await rig.build()
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.reason == "diskutil image create failed (exit status 1: Operation not permitted)")
+            #expect(failure.hint == ToolCacheImageMaker.templateCommand(rig.files))
+        }
+    }
+
+    @Test func aGuestFailureSaysWhyInWords() async throws {
+        let rig = try CycleRig()
+        rig.fail("SAND_TCB_STEP=tool", exitCode: 8, stderr: "Node 22.23.5: setup.sh failed: boom")
+        do {
+            _ = try await rig.build()
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.reason == "an install failed (Node 22.23.5: setup.sh failed: boom)")
+        }
+    }
+
+    @Test func aTartRunThatEndsWithAnErrorAfterTheShutdownFailsTheBuild() async throws {
+        let rig = try CycleRig()
+        try rig.oldImage()
+        var environment = rig.environment()
+        environment = ToolCacheBuildEnvironment(
+            processRunner: FailingRunEnd(next: rig.diskutil), guestDetector: environment.guestDetector, http: environment.http, attachment: .flockOnly,
+            capacity: environment.capacity, listArchive: environment.listArchive, sshRetryDelays: [0.01], sshWaitInterval: 0.001, logger: environment.logger
+        )
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
+        let prepared = try await cycle.prepare(previous: nil)
+        do {
+            _ = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+            Issue.record("expected the build to fail")
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.step == "shutdown")
+            #expect(failure.reason.hasPrefix("the guest did not shut down cleanly"))
+        }
+        #expect(try String(contentsOfFile: rig.image, encoding: .utf8) == "old image")
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    // MARK: Cancel and the host's disk
+
+    @Test func aCancelInTheMiddleRemovesEverythingAtOnce() async throws {
+        let rig = try CycleRig()
+        let reached = Box(false)
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            reached.set(true)
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let cycle = rig.cycle()
+        let base = rig.base
+        let prepared = try await cycle.prepare(previous: nil)
+        let task = Task { try await cycle.build(prepared, base: base, slot: "in a free macOS slot") }
+        try await waitUntil("the build to reach the tools") { reached.get }
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(rig.leftovers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.image))
+    }
+
+    @Test func aBuildThatHangsIsStoppedAtItsDeadline() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=python"] = { _ in
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        var limits = ToolCacheLimits()
+        limits.whole = 0.5
+        do {
+            _ = try await rig.build(limits: limits)
+            Issue.record("expected the build to fail")
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.step == "build")
+            #expect(failure.reason.hasPrefix("the build did not finish within"))
+        }
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    @Test func theBuilderIsStoppedWhenTheHostsDiskRunsLow() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { [free = rig.free] _ in
+            free.set(1_000_000_000)
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        var limits = ToolCacheLimits()
+        limits.monitorInterval = 0.01
+        do {
+            _ = try await rig.build(limits: limits)
+            Issue.record("expected the build to fail")
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(failure.step == "free space")
+            #expect(failure.reason.hasPrefix("the host's disk has 1.0 GB free"))
+        }
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(rig.leftovers.isEmpty)
+    }
+}
+
+/// A tart run that ends with an error once its VM stops, as one Tart forced off does.
+private final class FailingRunEnd: ProcessRunning, @unchecked Sendable {
+    let next: ProcessRunning
+
+    init(next: ProcessRunning) {
+        self.next = next
+    }
+
+    func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+        try await next.run(executable: executable, arguments: arguments, wait: wait)
+    }
+
+    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        let inner = try next.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
+        guard executable == "tart", arguments.first == "run" else {
+            return inner
+        }
+        return ProcessHandle(
+            waitAsync: {
+                _ = try await inner.waitAsync()
+                throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "VM stopped with an error", command: ["tart", "run"])
+            },
+            terminate: { Task { await inner.terminate() } }
+        )
+    }
+}

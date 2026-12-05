@@ -232,9 +232,9 @@ struct ToolCacheDiskTests {
         let host = FakeVMHost(vmName: "slot")
         let tart = Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical))
         var options = Tart.RunOptions(directoryMounts: [Tart.DirectoryMount(hostPath: "/src", name: "src", readOnly: true)], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
-        options.disks = ["/t/vms/slot/sand-tool-cache.img"]
+        options.disks = [Tart.Disk(path: "/t/vms/slot/sand-tool-cache.img", syncNone: true), Tart.Disk(path: "/images/new.img", syncNone: false)]
         _ = try tart.run(name: "slot", options: options)
-        #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics", "--dir", "src:/src:ro", "--disk", "/t/vms/slot/sand-tool-cache.img:sync=none"])
+        #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics", "--dir", "src:/src:ro", "--disk", "/t/vms/slot/sand-tool-cache.img:sync=none", "--disk", "/images/new.img"])
 
         _ = try tart.run(name: "slot")
         #expect(host.runArguments("slot")?.contains("--disk") == false)
@@ -405,6 +405,42 @@ struct ToolCacheDiskTests {
         let after = try #require(ToolCacheDisk.stamp(of: h.image))
         #expect(after.size == before.size && after.modifiedSeconds == before.modifiedSeconds && after.modifiedNanoseconds == before.modifiedNanoseconds)
         #expect(!refusals.contains(h.image, stamp: after))
+    }
+
+    // A build renames a new, read-only file into place, which may match the old one's size and time. The refusal of
+    // the old image ends at once, and one of the new image is a warning again and still lasts only an hour.
+    @Test func aBuildThatRenamesANewImageIntoPlaceEndsTheRefusalOfTheOldOne() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let now = Now()
+        let refusals = ToolCacheRefusals(now: { now.value })
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), refusals: refusals)
+        let built = h.vm(toolCache: Config.ToolCache(image: h.image, build: true))
+        #expect(built.toolCache?.builds == true)
+        let first = try #require(disk.prepare(vm: "slot", config: built, logger: h.logger))
+        try FileManager.default.removeItem(atPath: first.path)
+        #expect(refusals.record(first))
+        #expect(disk.prepare(vm: "slot", config: built, logger: h.logger) == nil)
+
+        let files = ToolCacheFiles(image: h.image)
+        let new = files.newImage("build")
+        try Data("tool cache image".utf8).write(to: URL(fileURLWithPath: new))
+        var times = [
+            timespec(tv_sec: first.stamp.modifiedSeconds, tv_nsec: first.stamp.modifiedNanoseconds),
+            timespec(tv_sec: first.stamp.modifiedSeconds, tv_nsec: first.stamp.modifiedNanoseconds),
+        ]
+        #expect(utimensat(AT_FDCWD, new, &times, 0) == 0)
+        #expect(chmod(new, 0o444) == 0)
+        #expect(rename(new, h.image) == 0)
+
+        let second = try #require(disk.prepare(vm: "slot", config: built, logger: h.logger))
+        #expect(second.stamp.size == first.stamp.size && second.stamp.modifiedSeconds == first.stamp.modifiedSeconds)
+        #expect(second.stamp.inode != first.stamp.inode)
+        try FileManager.default.removeItem(atPath: second.path)
+        #expect(refusals.record(second))
+        #expect(disk.prepare(vm: "slot", config: built, logger: h.logger) == nil)
+        now.advance(ToolCacheRefusals.lifetime)
+        #expect(disk.prepare(vm: "slot", config: built, logger: h.logger)?.path == h.clone("slot"))
     }
 
     @Test func anImageReplacedWhileItsCloneIsMadeIsNotTheOneLeftOff() throws {

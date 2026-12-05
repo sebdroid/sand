@@ -63,6 +63,25 @@ struct StateFolderRaceTests {
         }
     }
 
+    // Two images built at once on a fresh state folder, by one process or two, both make sand's tool-cache folder.
+    @Test func twoToolCacheBuildsOnAFreshStateFolderBothTakeTheirGuardAndMakeTheirDownloads() throws {
+        for _ in 0..<Self.rounds {
+            let race = TemporaryFolders.path("race")
+            let root = ToolCacheGuard.root(stateDirectory: race.appendingPathComponent("sand", isDirectory: true))
+            let images = ["a", "b"].map { race.appendingPathComponent("images/\($0).img").path }
+            let held = Mutex<[ToolCacheGuard]>([])
+            let failures = concurrently(images.count) { index in
+                guard case .held(let guardHeld) = ToolCacheGuard.acquire(root: root, image: images[index]) else {
+                    throw StateFileError.notADirectory(path: root.path)
+                }
+                held.withLock { $0.append(guardHeld) }
+                try ToolCacheDownloads(folder: ToolCacheFiles(image: images[index]).downloads, fetcher: ToolCacheFetcher(http: SystemToolCacheHTTP())).prepareFolder()
+            }
+            #expect(failures.isEmpty)
+            held.withLock { $0.forEach { $0.release() } }
+        }
+    }
+
     @Test func aFileWhereTheFolderGoesIsAnErrorAndALinkToAFolderStillWorks() throws {
         let parent = try TemporaryFolders.make("race")
         let file = parent.appendingPathComponent("file")
