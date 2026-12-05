@@ -21,18 +21,6 @@ private final class PhaseLog: RunnerObserver {
     }
 }
 
-private final class SeenLines: Sendable {
-    private let seen = Mutex<[Bool]>([])
-
-    var all: [Bool] {
-        seen.withLock { $0 }
-    }
-
-    func add(_ hadLines: Bool) {
-        seen.withLock { $0.append(hadLines) }
-    }
-}
-
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct RunnerObserverTests {
     private func githubSession() -> FakeGitHubSession {
@@ -50,7 +38,8 @@ struct RunnerObserverTests {
         stopAfter: Int?,
         github: Bool = true,
         slots: MacOSSlots? = nil,
-        logSink: LogFileSink? = nil
+        logSink: LogFileSink? = nil,
+        control: RunnerControl = RunnerControl()
     ) throws -> Runner {
         let directory = TemporaryFolders.path("observer")
         let cache = try verifiedRunnerCache(in: directory)
@@ -85,7 +74,7 @@ struct RunnerObserverTests {
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(),
+            control: control,
             vmName: host.vmName,
             logLabel: host.vmName,
             logLevel: .debug,
@@ -187,16 +176,18 @@ struct RunnerObserverTests {
         #expect(observer.all == [.booting, .finished(jobSeen: false, exitCode: nil)])
     }
 
-    @Test func withoutAnObserverRunShGetsNoLineCallback() async throws {
+    // A stop reads run.sh's output for a job even without an observer or a drain.
+    @Test func withoutAnObserverAStopStillSeesTheJob() async throws {
         let host = FakeVMHost(vmName: "slot")
-        let seen = SeenLines()
-        host.onStart("--jitconfig", withLines: { _, lines in
-            seen.add(lines != nil)
-            return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
-        })
+        let control = RunnerControl()
+        let listener = FakeListener(log: EventLog())
+        host.onStart("--jitconfig", withLines: { _, lines in listener.handle(lines) })
+        let work = Task { try await runner(host: host, observer: nil, stopAfter: 1, control: control).run() }
+        try await waitUntil("run.sh") { host.callCount("--jitconfig") == 1 }
 
-        try await runner(host: host, observer: nil, stopAfter: 1).run()
-
-        #expect(seen.all == [false])
+        listener.print("Running job: build")
+        try await waitUntil("the job seen") { await control.holdForStop() }
+        listener.end(exitCode: 0)
+        try await work.value
     }
 }

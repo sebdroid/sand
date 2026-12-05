@@ -6,6 +6,7 @@ actor VMShutdownCoordinator {
     private var cleanupTask: Task<Void, Never>?
     private var deregistration: (@Sendable () async -> Void)?
     private var deregistrationTask: Task<Void, Never>?
+    private var stopDeadline: ContinuousClock.Instant?
     private let destroyer: VMDestroyer
     private let logger: Logger
 
@@ -30,6 +31,11 @@ actor VMShutdownCoordinator {
 
     func starting() {
         started = true
+    }
+
+    // Any cleanup from now on stops the VM by `deadline`, as far as tart stop's shortest limit allows.
+    func stopVM(by deadline: ContinuousClock.Instant) {
+        stopDeadline = deadline
     }
 
     func setDeregistration(_ action: @escaping @Sendable () async -> Void) {
@@ -62,12 +68,12 @@ actor VMShutdownCoordinator {
             return
         }
         logger.info("cleanup start for VM \(name) (reason: \(reasonLabel))")
-        let task = Task { [destroyer, logger, started] in
-            _ = try? await destroyer.destroy(name: name, stop: started)
+        let task = Task { [destroyer, logger, started, stopDeadline] in
+            _ = try? await destroyer.destroy(name: name, stop: started, stopTimeout: VMDestroyer.stopTimeout(by: stopDeadline))
             // tart run can take the VM's lock between destroy's stop and delete, so delete fails; once the lock is held a second stop reaches it.
             if (try? await destroyer.tart.isRunning(name: name)) == true {
                 logger.warning("VM \(name) started while it was being destroyed; destroying it again")
-                _ = try? await destroyer.destroy(name: name)
+                _ = try? await destroyer.destroy(name: name, stopTimeout: VMDestroyer.stopTimeout(by: stopDeadline))
             }
             await self.deregister()
         }

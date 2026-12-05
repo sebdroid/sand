@@ -403,7 +403,7 @@ actor ReloadController {
     }
 
     private static func secondInterrupt(jobs: Int) -> String {
-        jobs > 0 ? "; a second Ctrl-C stops now and loses them" : "; a second Ctrl-C stops now"
+        jobs > 0 ? "; a second Ctrl-C stops now and fails them" : "; a second Ctrl-C stops now"
     }
 
     // MARK: Serving

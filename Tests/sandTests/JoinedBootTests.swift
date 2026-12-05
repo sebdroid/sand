@@ -7,6 +7,8 @@ private let toolCacheSummary = "SAND_TC linked tools=1 python=0 frameworks=0 act
 /// FakeGuest with a Tart home on disk: `tart clone` makes `<tartHome>/vms/<name>` and `tart delete` removes it with
 /// everything in it, as Tart does, so a tool cache clone goes with its VM. It keeps one short label per step of the
 /// boot in order, and the tool cache step's ssh call, which it answers with a summary once the guest let it in.
+/// It also labels run.sh's start ("run.sh"), the stop's tell ("tell"), which the guest's sshd lets in or refuses as
+/// any other SSH call, and `tart stop`, which it records with whether the VM's SSH folder was still there.
 /// With `refuseDisk`, a `tart run` with a `--disk` ends at once and `tart ip` waits until it is cancelled, as Tart
 /// does when it refuses an attached disk. `onStep` runs, and is waited for, as the refused tart run is seen to end
 /// ("refused run"), at the address lookup of a tart run that was not refused ("tart ip") and at the guest's host key
@@ -14,18 +16,36 @@ private let toolCacheSummary = "SAND_TC linked tools=1 python=0 frameworks=0 act
 private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     let guest: FakeGuest
     let tartHome: URL
+    let sshFolder: URL?
     private let lock = NSLock()
     private var labels: [String] = []
     private var stepCalls: [FakeGuest.Call] = []
+    private var tells: [FakeGuest.Call] = []
+    private var stopCalls: [(arguments: [String], sshFolderThere: Bool)] = []
+    private var tellHook: (@Sendable () -> Void)?
     private var runs: [[String]] = []
     private var probeRefused = false
     private var diskRefused = false
     private var lastRunRefused = false
     private var stepHook: (@Sendable (String) async -> Void)?
 
-    init(guest: FakeGuest, tartHome: URL) {
+    init(guest: FakeGuest, tartHome: URL, sshFolder: URL? = nil) {
         self.guest = guest
         self.tartHome = tartHome
+        self.sshFolder = sshFolder
+    }
+
+    var tellCalls: [FakeGuest.Call] {
+        lock.withLock { tells }
+    }
+
+    var stops: [(arguments: [String], sshFolderThere: Bool)] {
+        lock.withLock { stopCalls }
+    }
+
+    /// Runs once the guest's sshd let a tell in.
+    func onTell(_ hook: @escaping @Sendable () -> Void) {
+        lock.withLock { tellHook = hook }
     }
 
     var steps: [String] {
@@ -99,6 +119,12 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
                 await step("host key")
             case "exec" where arguments.contains(GuestScripts.loginKey):
                 record("login key")
+            case "stop":
+                let there = sshFolder.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                lock.withLock {
+                    labels.append("tart stop")
+                    stopCalls.append((arguments, there))
+                }
             case "clone":
                 let result = try await forward()
                 if let name = arguments.dropFirst(2).first {
@@ -123,6 +149,13 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
             lock.withLock { stepCalls.append(FakeGuest.Call(executable: executable, arguments: arguments, environment: environment, standardInput: standardInput)) }
             _ = try await forward()
             return succeeded(toolCacheSummary)
+        }
+        if remote.contains(RunnerControl.tellCommand) {
+            record("tell")
+            lock.withLock { tells.append(FakeGuest.Call(executable: executable, arguments: arguments, environment: environment, standardInput: standardInput)) }
+            let result = try await forward()
+            lock.withLock { tellHook }?()
+            return result
         }
         if remote == "/bin/bash -lc 'true'" {
             record("ssh probe")
@@ -164,6 +197,8 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
                     terminate: {}
                 )
             }
+        } else if arguments.last?.contains("run.sh") == true {
+            record("run.sh")
         }
         return try guest.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
     }
@@ -178,7 +213,7 @@ private struct JoinedHarness {
 
     init(vm: String = "verify-vm") throws {
         harness = try VerifyHarness(vm: vm)
-        host = GuestWithTartHome(guest: harness.guest, tartHome: try TemporaryFolders.make("tart"))
+        host = GuestWithTartHome(guest: harness.guest, tartHome: try TemporaryFolders.make("tart"), sshFolder: harness.store?.directory(vm: vm))
         image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
         try Data("image".utf8).write(to: URL(fileURLWithPath: image))
     }
@@ -225,16 +260,21 @@ private struct JoinedHarness {
         VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: harness.log.logger("shutdown"), sshFiles: store), logger: harness.log.logger("shutdown"))
     }
 
-    func runner(_ config: Config.RunnerConfig, drain: WarmDrainHandle? = nil) -> Runner {
+    /// The control and coordinator a stop of sand run uses for one warm loop, as RunSetup builds them.
+    func warmSlot() -> WarmSlot {
+        WarmSlot(control: RunnerControl(vm: vm, logger: harness.log.logger("host")), coordinator: coordinator())
+    }
+
+    func runner(_ config: Config.RunnerConfig, drain: WarmDrainHandle? = nil, github: GitHubService? = nil, slot: WarmSlot? = nil) -> Runner {
         Runner(
             tart: tart,
-            github: nil,
+            github: github,
             provisioner: GitHubProvisioner(),
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             config: config,
-            shutdownCoordinator: coordinator(),
-            control: RunnerControl(),
+            shutdownCoordinator: slot?.coordinator ?? coordinator(),
+            control: slot?.control ?? RunnerControl(),
             vmName: vm,
             logLabel: vm,
             logLevel: .debug,
@@ -248,7 +288,7 @@ private struct JoinedHarness {
         )
     }
 
-    func lifecycle(_ config: Config.RunnerConfig, runningVMs: RunningVMs = RunningVMs()) -> VMLifecycle {
+    func lifecycle(_ config: Config.RunnerConfig, runningVMs: RunningVMs = RunningVMs(), control: RunnerControl = RunnerControl()) -> VMLifecycle {
         VMLifecycle(
             tart: tart,
             config: config,
@@ -257,7 +297,7 @@ private struct JoinedHarness {
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             guestDetector: detector,
             coordinator: coordinator(),
-            control: RunnerControl(),
+            control: control,
             toolCache: ToolCacheDisk(detector: detector),
             sshRetryDelays: [0.001, 0.001],
             sshWaitInterval: 0.001,
@@ -269,7 +309,7 @@ private struct JoinedHarness {
         )
     }
 
-    func onDemandRunner(_ config: Config.RunnerConfig, events: RecordedEvents) -> OnDemandRunner {
+    func onDemandRunner(_ config: Config.RunnerConfig, events: RecordedEvents, control: RunnerControl = RunnerControl()) -> OnDemandRunner {
         let job = QueuedJob(
             id: 7001, runId: 501, runAttempt: 1, repository: "ios/app", name: "build", workflowName: "ci",
             labels: ["self-hosted", vm], runnerGroupId: nil, runnerGroupName: nil, createdAt: Date(), htmlUrl: nil
@@ -278,7 +318,7 @@ private struct JoinedHarness {
             vm: vm,
             job: job,
             demand: FakeDemandSource(),
-            lifecycle: lifecycle(config),
+            lifecycle: lifecycle(config, control: control),
             provisioner: GitHubProvisioner(),
             registrations: FakeRegistrations(log: EventLog()),
             registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, extraLabels: []),
@@ -548,6 +588,118 @@ struct JoinedBootTests {
         #expect(j.host.tartRunArguments.count == 1)
         #expect(j.harness.log.lines.filter { $0.contains("tart run for \(j.vm) exited: ") }.count == 1)
         #expect(!j.harness.log.lines.contains { $0.contains("again without it") })
+    }
+
+    // MARK: a stop now of a pinned VM whose runner holds a job
+
+    private static let jobEnded = "2026-01-01 10:00:00Z: Job build completed with result: Canceled"
+
+    /// run.sh of a runner that holds a job: once the guest's sshd let the tell in, it reports the job and exits 0. Its
+    /// log says when it started and can take lines.
+    private func busyListener(_ j: JoinedHarness, log: EventLog) -> FakeListener {
+        let listener = FakeListener(log: log)
+        j.guest.onStart("--jitconfig") { listener.handle($0) }
+        j.host.onTell {
+            listener.print(Self.jobEnded)
+            listener.end(exitCode: 0)
+        }
+        return listener
+    }
+
+    private func holdAJob(_ listener: FakeListener, log: EventLog, control: RunnerControl) async throws {
+        try await waitUntil("run.sh") { log.count("run.sh started") == 1 }
+        listener.print("2026-01-01 09:59:00Z: Running job: build")
+        try await waitUntil("the job") { await control.sessionHoldsJob }
+    }
+
+    // The guest's sshd lets the tell in only with the pinned host key and the VM's login key still on disk, and the
+    // VM's SSH folder goes with the VM, after the runner reported its job and within the stop's shortened timeout.
+    private func expectThePinnedTell(_ j: JoinedHarness, reportLimit: Duration, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        let tell = try #require(j.host.tellCalls.first, sourceLocation: sourceLocation)
+        #expect(j.host.tellCalls.count == 1, sourceLocation: sourceLocation)
+        #expect(tell.executable == "ssh", sourceLocation: sourceLocation)
+        #expect(VerifyHarness.optionsOf(tell) == j.pinnedOptions(), sourceLocation: sourceLocation)
+        #expect(tell.environment[SSHAskpass.passwordVariable] == nil, sourceLocation: sourceLocation)
+        #expect(j.guest.passwordLoginIsOff, sourceLocation: sourceLocation)
+        #expect(j.host.steps.filter { $0 == "run.sh" }.count == 1, sourceLocation: sourceLocation)
+        #expect(j.harness.log.lines.contains { $0.contains("the runner on \(j.vm) finished cancelling its job") }, sourceLocation: sourceLocation)
+        j.expectInOrder(["preRun", "run.sh", "tell"], sourceLocation: sourceLocation)
+        let steps = j.host.steps
+        let told = try #require(steps.firstIndex(of: "tell"), sourceLocation: sourceLocation)
+        #expect(!steps[..<told].contains("tart stop"), "\(steps)", sourceLocation: sourceLocation)
+        #expect(steps[told...].filter { $0.hasPrefix("tart ") }.prefix(2) == ["tart stop", "tart delete"], "\(steps)", sourceLocation: sourceLocation)
+        let stop = try #require(j.host.stops.first, sourceLocation: sourceLocation)
+        #expect(stop.sshFolderThere, sourceLocation: sourceLocation)
+        let timeout = stop.arguments.firstIndex(of: "--timeout").flatMap { Int(stop.arguments[$0 + 1]) }
+        let window = Int((reportLimit + RunnerControl.vmStopWindow).components.seconds)
+        #expect(timeout.map { (VMDestroyer.shortestStopLimit...window).contains($0) } == true, "\(stop.arguments)", sourceLocation: sourceLocation)
+        #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path), sourceLocation: sourceLocation)
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath), sourceLocation: sourceLocation)
+    }
+
+    private func githubService() -> GitHubService {
+        let session = FakeGitHubSession()
+        session.answer("GET", "/orgs/ios/installation", status: 200, body: #"{"id":1}"#)
+        session.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"ghs_access"}"#)
+        session.answer("GET", "/orgs/ios/actions/runner-groups?per_page=100&page=1", status: 200, body: #"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","default":true}]}"#)
+        session.answer("POST", "/orgs/ios/actions/runners/generate-jitconfig", status: 201, body: #"{"runner":{"id":42},"encoded_jit_config":"jit-config-secret"}"#)
+        return GitHubService(auth: MockAuth(), session: session, organization: "ios", repository: nil, host: .dotCom)
+    }
+
+    // With the disk refused, the VM starts twice and its run.sh session, started over the client of the start that got
+    // an address, is handed to the slot's control once.
+    @Test(arguments: [false, true])
+    func aStopNowOfAPinnedWarmVMTellsItsRunnerOverThePinnedClientBeforeTheFilesGo(refusedDisk: Bool) async throws {
+        let j = try JoinedHarness()
+        if refusedDisk {
+            j.host.refuseDisk()
+        }
+        let log = EventLog()
+        let listener = busyListener(j, log: log)
+        let slot = j.warmSlot()
+        let config = Config.RunnerConfig(
+            name: j.vm,
+            vm: j.vmConfig(.required),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: j.vm, extraLabels: nil)),
+            preRun: "echo pre",
+            postRun: nil,
+            stopAfter: nil,
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+        )
+        let runner = j.runner(config, github: githubService(), slot: slot)
+        let work = Task<Void, Error> { try await runner.run() }
+        try await holdAJob(listener, log: log, control: slot.control)
+
+        let cutOff = await Run.stopRunners(work, slots: [slot], reportLimit: .seconds(5), logger: j.harness.log.logger("sand.shutdown"))
+
+        #expect(cutOff)
+        #expect(j.host.tartRunArguments.count == (refusedDisk ? 2 : 1))
+        #expect(j.host.toolCacheCalls.count == (refusedDisk ? 0 : 1))
+        try expectThePinnedTell(j, reportLimit: .seconds(5))
+    }
+
+    // What the scheduler's shutdown does with one on-demand runner: hold and tell it, then tear its VM down with the
+    // stop timeout the deadline leaves.
+    @Test func aStopNowOfAPinnedOnDemandVMTellsItsRunnerOverThePinnedClientBeforeTheFilesGo() async throws {
+        let j = try JoinedHarness(vm: "macos-27-od1")
+        let log = EventLog()
+        let listener = busyListener(j, log: log)
+        let control = RunnerControl(vm: j.vm, logger: j.harness.log.logger("host"))
+        let events = RecordedEvents()
+        let runner = j.onDemandRunner(j.harness.githubConfig(vm: j.vmConfig(.required)), events: events, control: control)
+        let run = Task { await runner.run() }
+        try await holdAJob(listener, log: log, control: control)
+        let deadline = ContinuousClock.now + .seconds(5)
+
+        #expect(await control.holdForStop())
+        #expect(await control.endJob(by: deadline) == .reported)
+        try await waitUntil("the session to end") { !events.sessionEnds.isEmpty }
+        #expect(await j.onDemandTeardown().destroy(j.vm, stopTimeout: VMDestroyer.stopTimeout(by: deadline + RunnerControl.vmStopWindow)))
+        await control.terminateProvisioning()
+        await run.value
+
+        #expect(events.sessionEnds == [0])
+        try expectThePinnedTell(j, reportLimit: .seconds(5))
     }
 
     // MARK: runner share and tool cache disk in one tart run

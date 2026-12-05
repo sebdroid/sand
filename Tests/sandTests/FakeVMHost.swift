@@ -144,6 +144,10 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             return (entry.handler, calls[entry.match, default: 0])
         }
         guard let handler else {
+            // A guest without pkill, so that a stop cuts the session at once unless a test answers the tell.
+            if remote.contains(RunnerControl.tellCommand) {
+                throw sshFailure(exitCode: 127)
+            }
             return succeeded()
         }
         return try await handler(call)

@@ -105,7 +105,7 @@ struct SSHConnectRetriesTests {
         }
         let deletesBeforeStop = host.callCount("tart delete")
 
-        await Run.stopRunners(work, controls: [control], coordinators: [coordinator])
+        await Run.stopRunners(work, slots: [WarmSlot(control: control, coordinator: coordinator)])
 
         await #expect(throws: CancellationError.self) { try await work.value }
         #expect(host.callCount("tart clone") == 1)

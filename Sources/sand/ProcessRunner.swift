@@ -173,7 +173,13 @@ actor ProcessHandle {
 
     func waitAsync(terminateOnCancel: Bool = true) async throws -> ProcessResult {
         if let waitAsyncBlock {
-            return try await waitAsyncBlock()
+            return try await withTaskCancellationHandler {
+                try await waitAsyncBlock()
+            } onCancel: {
+                if terminateOnCancel {
+                    Task { await self.terminate() }
+                }
+            }
         }
         if let cachedResult {
             return try cachedResult.get()

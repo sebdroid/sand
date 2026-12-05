@@ -115,12 +115,12 @@ enum RunStateError: LocalizedError, Equatable, CustomStringConvertible {
 @available(macOS 15.0, *)
 struct RunSetup: Sendable {
     let runners: [Runner]
-    let controls: [RunnerControl]
-    let coordinators: [VMShutdownCoordinator]
+    let warmSlots: [WarmSlot]
     let scheduler: OnDemandScheduler?
     let servesOnDemand: Bool
     var store: OnDemandStateStore? = nil
     var drain = Drain(handles: [])
+    var stopLogger: Logger?
 
     var holdsStateLock: Bool {
         store != nil
@@ -282,8 +282,7 @@ struct RunSetup: Sendable {
         }
 
         var runners: [Runner] = []
-        var coordinators: [VMShutdownCoordinator] = []
-        var controls: [RunnerControl] = []
+        var warmSlots: [WarmSlot] = []
         var handles: [WarmDrainHandle] = []
         for (index, warm) in plan.warm.enumerated() {
             let runnerConfig = warm.config
@@ -292,9 +291,8 @@ struct RunSetup: Sendable {
             let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"))
             let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
             let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles), logger: shutdownLogger)
-            let control = RunnerControl()
-            coordinators.append(coordinator)
-            controls.append(control)
+            let control = RunnerControl(vm: runnerConfig.name, logger: makeLogger("host.\(logLabel)"))
+            warmSlots.append(WarmSlot(control: control, coordinator: coordinator))
             let log: @Sendable (LogLevel, String) -> Void = { level, message in logger.log(level, "runner \(logLabel): \(message)") }
             let github = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, log: log)
             if let github {
@@ -335,12 +333,12 @@ struct RunSetup: Sendable {
         }
         return RunSetup(
             runners: runners,
-            controls: controls,
-            coordinators: coordinators,
+            warmSlots: warmSlots,
             scheduler: scheduler,
             servesOnDemand: plan.servesOnDemand,
             store: records?.store,
-            drain: Drain(handles: handles, scheduler: scheduler)
+            drain: Drain(handles: handles, scheduler: scheduler),
+            stopLogger: makeLogger("sand.shutdown")
         )
     }
 

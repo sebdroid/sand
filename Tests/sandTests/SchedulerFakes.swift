@@ -198,6 +198,7 @@ final class SchedulerFixture: Sendable {
         jitter: (@Sendable () -> Double)? = nil,
         sleep: OnDemandScheduler.Sleep? = nil,
         listLimit: Duration = OnDemandScheduler.listLimit,
+        reportLimit: Duration = RunnerControl.reportLimit,
         sshFiles: SSHFileStore? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
@@ -260,6 +261,7 @@ final class SchedulerFixture: Sendable {
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },
             jitter: jitter ?? { 0 },
             listLimit: listLimit,
+            reportLimit: reportLimit,
             logger: logger
         )
     }

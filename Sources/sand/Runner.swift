@@ -422,6 +422,13 @@ struct Runner: Sendable {
                 }
                 await report(.started(runnerName: runnerName))
                 let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret)
+                // Cancelled work, such as a stop's, does not restart; a stop may have told the runner to report its job first.
+                if Task.isCancelled {
+                    logger.info("runner session ended after the work was cancelled")
+                    await stopHealthCheck(healthCheckTask)
+                    await shutdownCoordinator.cleanup(reason: "cancelled")
+                    throw StoppedDuringRun()
+                }
                 if let drain, await drain.endedByDrain() {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): idle runner removed")
                 }
@@ -448,6 +455,8 @@ struct Runner: Sendable {
                     return .ran
                 }
             }
+        } catch is StoppedDuringRun {
+            throw CancellationError()
         } catch {
             if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
                 await stopHealthCheck(healthCheckTask)
@@ -614,6 +623,8 @@ struct Runner: Sendable {
         logger.error("\(stage) failed: \(String(describing: error))")
     }
 }
+
+private struct StoppedDuringRun: Error {}
 
 private final class Flag: Sendable {
     private let state = Mutex(false)

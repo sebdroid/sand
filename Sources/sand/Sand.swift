@@ -48,16 +48,19 @@ struct Run: AsyncParsableCommand {
 
               SIGUSR1          drain to a stop: no new jobs, running jobs finish, then
                                sand stops its VMs and exits 0. Without a terminal, for
-                               example under launchd, it waits to be stopped instead,
-                               and a sand started again without a terminal drains to
-                               a stop too, until ~/.local/state/sand/drain-to-stop is
-                               deleted.
-              SIGINT (Ctrl-C)  the first drains to a stop as SIGUSR1 does, and a
-                               second stops now as SIGTERM does. Either way, sand
-                               exits 130.
-              SIGTERM          stop now: sand stops its VMs and removes their runners
-                               within 45s, then exits 143. The job is lost. One more
-                               signal during that stop exits at once.
+                               example under launchd, it waits to be stopped instead
+                               and then exits 0, and a sand started again without a
+                               terminal drains to a stop too, until
+                               ~/.local/state/sand/drain-to-stop is deleted.
+              SIGINT (Ctrl-C)  once sand serves, the first drains to a stop as SIGUSR1
+                               does. A second stops now as SIGTERM does, but exits 130
+                               where SIGTERM exits 143.
+              SIGTERM          stop now: sand tells each runner that runs a job to stop,
+                               so GitHub fails the job at once with the runner's
+                               shutdown message, and waits up to 25s for them. It then
+                               stops its VMs, removes their runners within 45s and
+                               exits 143, or 0 if no job was running. One more signal
+                               exits at once.
               SIGQUIT (Ctrl-\\) quit: sand exits 131 at once without cleanup, and its
                                VMs go on as after a kill.
               SIGKILL          kill: no cleanup. The VMs go on; the next start waits
@@ -95,7 +98,8 @@ struct Run: AsyncParsableCommand {
             quit: SIGQUIT,
             logger: Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink),
             timeout: 45,
-            runningVMs: { RunningVMs.shared.names }
+            runningVMs: { RunningVMs.shared.names },
+            cutOffJobs: { await current.cutOffJobs }
         ) {
             // A key reload runs in its own process group, which the signal does not reach.
             KeyCommandGroups.shared.cancelAll()
@@ -193,6 +197,7 @@ struct Run: AsyncParsableCommand {
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
             started: started,
+            drainFinished: { signalHandler.drainFinished() },
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)
@@ -316,35 +321,73 @@ struct Run: AsyncParsableCommand {
         return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
     }
 
-    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil) async {
-        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
+    // Every runner that holds a job is told to stop at the same moment, before anything is cut, and gets until the
+    // shared deadline to report its job. GitHub refuses to delete a busy runner, so the idle ones are deregistered
+    // early and a told one once it has reported. A VM stopped after a report gets less time to shut down, so that the
+    // whole stop still fits the signal's cleanup limit. Returns true when the stop cut off a job, or a provisioner
+    // command that may have been one.
+    @discardableResult
+    static func stopRunners(
+        _ work: Task<Void, Error>,
+        slots: [WarmSlot],
+        scheduler: OnDemandScheduler? = nil,
+        reportLimit: Duration = RunnerControl.reportLimit,
+        logger: Logger? = nil
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + reportLimit
+        var held: [Bool] = []
+        var cutOff = false
+        for slot in slots {
+            await slot.coordinator.stopVM(by: deadline + RunnerControl.vmStopWindow)
+            let holds = await slot.control.holdForStop()
+            held.append(holds)
+            let runsOtherCommand = await slot.control.runsOtherCommand
+            cutOff = cutOff || holds || runsOtherCommand
+        }
+        let told = zip(slots, held).filter(\.1).map(\.0.control.vm)
+        if !told.isEmpty {
+            logger?.info(RunnerControl.stopNowLine(told))
+        }
+        // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed. A held
+        // session outlives the cancel.
         work.cancel()
         await withTaskGroup(of: Void.self) { group in
             if let scheduler {
                 group.addTask {
-                    await scheduler.shutdown()
+                    await scheduler.shutdown(reportBy: deadline)
                 }
             }
-            for control in controls {
+            for (slot, isHeld) in zip(slots, held) {
                 group.addTask {
-                    await control.terminateProvisioning()
-                    await control.cancelHealthCheck()
+                    await slot.control.cancelHealthCheck()
+                    let reported = isHeld ? await slot.control.endJob(by: deadline) == .reported : false
+                    // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
+                    async let deregistered: Void = reported ? slot.coordinator.deregister() : ()
+                    await slot.control.terminateProvisioning()
+                    await slot.coordinator.cleanup(reason: "signal shutdown")
+                    await deregistered
                 }
-            }
-            for coordinator in coordinators {
-                group.addTask {
-                    await coordinator.cleanup(reason: "signal shutdown")
-                }
-                // launchd may kill sand before tart stop returns, so deregistration must not wait for it.
-                group.addTask {
-                    await coordinator.deregister()
+                if !isHeld {
+                    group.addTask {
+                        await slot.coordinator.deregister()
+                    }
                 }
             }
         }
         _ = await work.result
         // A slot can activate a VM after the cleanup above and then unwind with CancellationError, which skips its own cleanup.
-        for coordinator in coordinators {
-            await coordinator.cleanup(reason: "signal shutdown")
+        for slot in slots {
+            await slot.coordinator.cleanup(reason: "signal shutdown")
         }
+        if let scheduler, await scheduler.cutJobsAtShutdown {
+            cutOff = true
+        }
+        return cutOff
     }
+}
+
+// One warm loop's runner control and VM coordinator, which a stop uses together.
+struct WarmSlot: Sendable {
+    let control: RunnerControl
+    let coordinator: VMShutdownCoordinator
 }

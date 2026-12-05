@@ -65,6 +65,11 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var lastAnswer = "no answer yet"
     private var namesTaken = 0
     private var shuttingDown = false
+    private var tellDeadline: ContinuousClock.Instant?
+    private var tellStarting = false
+    private var tell: Task<JobEnd, Never>?
+    // A job that ran when sand shut down: the stop cut it off, even when the runner reported it.
+    private(set) var cutJobAtShutdown = false
     private var registrationWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
@@ -409,6 +414,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
 
     private func sawJob(at instant: ContinuousClock.Instant) async {
         jobSeen = true
+        await control.sawJob()
         lastJobSign = max(lastJobSign ?? instant, instant)
         switch phase {
         case .starting, .listening:
@@ -486,6 +492,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         case .busy(let message):
             lastAnswer = "busy: \(message)"
             jobSeen = true
+            await control.sawJob()
             logger.info("runner \(registration.runnerName) of \(vm) is busy: \(message)")
             if sessionAlive {
                 nextRetry = nil
@@ -561,6 +568,32 @@ actor TrackedRunner: OnDemandRunnerEvents {
 
     // MARK: Shutdown
 
+    // True when the runner holds a job and was told to stop it. The teardown waits for its report.
+    func shutdownTell(by deadline: ContinuousClock.Instant) async -> Bool {
+        shuttingDown = true
+        tellDeadline = deadline
+        if phase == .busy || (jobSeen && sessionAlive) {
+            cutJobAtShutdown = true
+        }
+        return await startTell()
+    }
+
+    private func startTell() async -> Bool {
+        guard tell == nil, !tellStarting, sessionAlive, let tellDeadline else {
+            return false
+        }
+        tellStarting = true
+        let holds = await control.holdForStop()
+        tellStarting = false
+        guard holds else {
+            return false
+        }
+        cutJobAtShutdown = true
+        let control = control
+        tell = Task { await control.endJob(by: tellDeadline) }
+        return true
+    }
+
     // One DELETE for a runner with an ID that holds no job. A runner still registering is left to its answer,
     // which the caller waits for no longer than its own limit.
     func shutdownDelete() async {
@@ -585,6 +618,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         defer {
             resumeRegistrationWaiters()
         }
+        let jobEnd = await tell?.value
         switch phase {
         case .gone:
             return
@@ -612,16 +646,29 @@ actor TrackedRunner: OnDemandRunnerEvents {
             stamp("destroying")
             await records.put(record)
         }
-        guard await teardown.destroy(vm) else {
+        // The runner reported its job, so GitHub may let it go now rather than at the next start. The DELETE runs
+        // while the VM stops, so that both fit the signal's cleanup limit.
+        let reported = jobEnd == .reported ? pendingRegistration.flatMap { $0.runnerId == nil ? nil : $0 } : nil
+        let deletion = reported.map { registration in
+            Task { [registrations] in await StopRule.apply(registration, registrations: registrations) }
+        }
+        let stopTimeout = VMDestroyer.stopTimeout(by: tellDeadline.map { $0 + RunnerControl.vmStopWindow })
+        guard await teardown.destroy(vm, stopTimeout: stopTimeout) else {
             logger.warning("VM \(vm) is still listed after its teardown at shutdown")
+            if let deletion, let reported {
+                await recordDuringShutdown(await deletion.value, of: reported)
+            }
             return
         }
         await releaseSlot()
         await control.terminateProvisioning()
-        if pendingRegistration != nil {
+        if let registration = pendingRegistration {
             stamp("vmGone")
             await records.put(record)
             await setPhase(.vmGone)
+            if let deletion {
+                await recordDuringShutdown(await deletion.value, of: registration)
+            }
         } else {
             if recordWritten {
                 await records.remove(vm: vm)
@@ -656,7 +703,14 @@ actor TrackedRunner: OnDemandRunnerEvents {
             } else {
                 await records.put(record)
             }
-        case .busy(let message), .retry(let message):
+        case .busy(let message):
+            lastAnswer = message
+            logger.warning("runner \(registration.runnerName) of \(vm) is not deleted at shutdown: \(message)")
+            cutJobAtShutdown = true
+            // A job GitHub handed over before Running job: showed: its runner is told as the busy ones were.
+            await control.sawJob()
+            _ = await startTell()
+        case .retry(let message):
             lastAnswer = message
             logger.warning("runner \(registration.runnerName) of \(vm) is not deleted at shutdown: \(message)")
         }

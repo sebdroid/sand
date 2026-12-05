@@ -475,7 +475,7 @@ struct ToolCacheDiskTests {
         let shutdown = coordinator(host)
         await shutdown.activate(name: "slot")
 
-        await Run.stopRunners(Task {}, controls: [RunnerControl()], coordinators: [shutdown])
+        await Run.stopRunners(Task {}, slots: [WarmSlot(control: RunnerControl(), coordinator: shutdown)])
 
         #expect(!h.exists(h.clone("slot")))
     }
@@ -507,10 +507,10 @@ struct ToolCacheDiskTests {
             logger: Logger(label: "sand", minimumLevel: .critical)
         )
         try h.makeVMDirectory("plain", withClone: true)
-        await setup.coordinators[0].activate(name: "plain")
+        await setup.warmSlots[0].coordinator.activate(name: "plain")
 
         // ServeLoop stops the setup this way before it replaces the process.
-        await setup.stop(Task {})
+        _ = await setup.stop(Task {})
 
         #expect(!h.exists(h.clone("plain")))
     }

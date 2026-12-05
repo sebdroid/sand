@@ -172,6 +172,11 @@ struct RunnerShareTests {
             #expect(kind(runner + "/bin/" + file) == S_IFREG, "\(file)")
         }
         #expect(FileManager.default.isExecutableFile(atPath: runner + "/bin/Runner.Listener"))
+        // A stop now's pkill -x matches the process name, which is the name of the file the listener starts from. A
+        // Linux process name keeps 15 bytes.
+        let told = String(RunnerControl.tellCommand.split(separator: " ").last ?? "")
+        #expect(kind(runner + "/bin/" + told) == S_IFREG)
+        #expect(told.utf8.count <= 15)
         switch layout {
         case .mixed:
             for file in rest {

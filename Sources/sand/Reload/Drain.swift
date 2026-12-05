@@ -427,6 +427,8 @@ actor WarmDrainHandle {
             jobHeld = true
             phase = .busy
             logger.info("runner \(runnerName) is busy: \(message); keeping it until its job ends")
+            let control = control
+            Task { await control.sawJob() }
         case .retry(let message):
             nextRetry = now + Self.retryInterval
             logger.warning("runner \(runnerName) is not deleted yet: \(message); trying again in \(DoctorJobs.describe(Self.retryInterval))")

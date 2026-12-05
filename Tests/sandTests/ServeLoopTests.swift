@@ -14,6 +14,7 @@ private final class LoopFixture: Sendable {
     let setups = Mutex<[FakeSetup]>([])
     let starts = Mutex<[ConfigSnapshot]>([])
     let shutdownWaits = Mutex(0)
+    let drainsFinished = Mutex(0)
     let directory = TemporaryFolders.path("loop").appendingPathComponent("state/sand")
     let current = CurrentRun()
     let manual = ManualDemandClock()
@@ -69,6 +70,7 @@ private final class LoopFixture: Sendable {
             },
             started: { [self] snapshot in starts.withLock { $0.append(snapshot) } },
             exitsAfterStop: { exits },
+            drainFinished: { [self] in drainsFinished.withLock { $0 += 1 } },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
     }
@@ -225,6 +227,7 @@ struct ServeLoopTests {
         f.controller.drainToStop()
         try await f.waitFor("the answer to a second SIGUSR1") { f.lines.count("drain to stop: SIGUSR1 again; sand is already stopped") == 1 }
         await f.current.stop()
+        #expect(await !f.current.cutOffJobs)
         #expect(f.log.count("stop 1") == 1)
         #expect(f.log.count("close 1") == 1)
 
@@ -242,6 +245,7 @@ struct ServeLoopTests {
         #expect(f.log.count("replace") == 0)
         #expect(f.lines.count("drain to stop: incomplete; the runners did not stop within 45s; sand exits without them, and the next start cleans up what is left") == 1)
         #expect(f.lines.count("drain to stop: done") == 0)
+        #expect(f.drainsFinished.withLock { $0 } == 0)
     }
 
     @Test func aSIGUSR1DuringTheReloadsRestartStopsInsteadOfReplacing() async throws {
@@ -262,16 +266,19 @@ struct ServeLoopTests {
         #expect(f.lines.count("drain to stop: done; the VMs are stopped; exiting") == 1)
     }
 
-    @Test func aSIGTERMDuringADrainToStopStopsAtOnceWithoutWaitingForTheJob() async throws {
+    @Test(arguments: [true, false])
+    func aSIGTERMDuringADrainToStopStopsAtOnceWithoutWaitingForTheJob(cutsOff: Bool) async throws {
         let f = try LoopFixture()
         let loop = f.loop()
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+        f.setup(1)?.cutsOff.withLock { $0 = cutsOff }
         await f.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
         f.controller.drainToStop()
         try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
 
         await f.current.stop()
+        #expect(await f.current.cutOffJobs == cutsOff)
         #expect(f.log.count("stop 1") >= 1)
         #expect(f.lines.count("drain to stop: no job is running") == 0)
         // The signal shutdown ends the process; here the loop goes on to wait for it.
@@ -287,11 +294,13 @@ struct ServeLoopTests {
         try await f.drainToStop()
         try await f.waitFor("the last stop") { f.log.count("stop 1") == 1 }
 
+        f.setup(1)?.cutsOff.withLock { $0 = true }
         let signal = Task { await f.current.stop() }
         f.setup(1)?.stopGate.open()
         await signal.value
         try await running.value
         #expect(f.log.count("stop 1") == 1)
+        #expect(await f.current.cutOffJobs)
     }
 
     // With no job running, the drain ends once the setup is served, without waiting for a tick.
@@ -439,7 +448,7 @@ struct ServeLoopTests {
 
     // MARK: SIGINT
 
-    @Test func aDrainStartedBySIGINTExits130FromATerminalAndRemovesTheRequest() async throws {
+    @Test func aDrainStartedBySIGINTExits0FromATerminalAndRemovesTheRequest() async throws {
         let f = try LoopFixture()
         let loop = f.loop()
         let request = StopRequest(directory: f.directory)
@@ -449,12 +458,13 @@ struct ServeLoopTests {
         #expect(loop.interrupt())
 
         #expect(request.signal == .sigint)
-        try await f.waitFor("the start line") { f.lines.count("drain to stop: started by SIGINT; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and loses them") == 1 }
+        try await f.waitFor("the start line") { f.lines.count("drain to stop: started by SIGINT; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and fails them") == 1 }
         #expect(f.log.count("stop 1") == 0)
         await f.setup(1)?.fakeDrain.set(DrainStatus())
         f.ticks.fire()
-        await #expect(throws: ExitCode(130)) { try await running.value }
+        try await running.value
         #expect(f.lines.count("drain to stop: done; the VMs are stopped; exiting") == 1)
+        #expect(f.drainsFinished.withLock { $0 } == 1)
         #expect(!request.exists)
         #expect(!loop.interrupt())
     }
@@ -490,7 +500,7 @@ struct ServeLoopTests {
         try await running.value
     }
 
-    @Test func aSIGINTDuringTheReloadsRestartStopsInsteadOfReplacingAndExits130() async throws {
+    @Test func aSIGINTDuringTheReloadsRestartStopsInsteadOfReplacingAndExits0() async throws {
         let f = try LoopFixture()
         let loop = f.loop(stopHeld: true)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
@@ -500,7 +510,7 @@ struct ServeLoopTests {
         #expect(loop.interrupt())
         #expect(f.lines.count("drain to stop: started by SIGINT while no runner serves; no runner starts; a second Ctrl-C stops now") == 1)
         f.setup(1)?.stopGate.open()
-        await #expect(throws: ExitCode(130)) { try await running.value }
+        try await running.value
         #expect(f.log.count("replace") == 0)
         #expect(f.setup(2) == nil)
         #expect(f.lines.count("drain to stop: SIGINT during the reload's restart; sand stops once its VMs have stopped, without restarting") == 1)
@@ -552,11 +562,18 @@ struct ServeLoopTests {
         let work = try #require(await current.start { try await Task.sleep(for: .seconds(3_600)) })
         await current.stop()
         #expect(work.isCancelled)
+        #expect(await current.cutOffJobs)
         #expect(await current.start {} == nil)
     }
 
-    // With stopAfter, the last run can end the runners before the drain does; the run still ends as the SIGINT asked.
-    @Test func runnersThatEndOnTheirOwnDuringASIGINTDrainEndItWith130() async throws {
+    @Test func aStopBeforeAnythingIsServedCutsOffTheStart() async {
+        let current = CurrentRun()
+        await current.stop()
+        #expect(await current.cutOffJobs)
+    }
+
+    // With stopAfter, the last run can end the runners before the drain does, which cuts nothing off either.
+    @Test func runnersThatEndOnTheirOwnDuringASIGINTDrainEndItWith0() async throws {
         let f = try LoopFixture()
         let loop = f.loop()
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
@@ -566,9 +583,25 @@ struct ServeLoopTests {
         try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
 
         f.setup(1)?.finished.open()
-        await #expect(throws: ExitCode(130)) { try await running.value }
+        try await running.value
         #expect(f.lines.count("drain to stop: the runners finished on their own") == 1)
         #expect(f.lines.count("drain to stop: done; ") == 1)
+    }
+
+    // A runner that failed under stopAfter keeps the run's exit status, and a later signal keeps its own too.
+    @Test func runnersThatFailDuringADrainEndItWithTheirFailure() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop()
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+        await f.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
+        #expect(loop.interrupt())
+        try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
+
+        f.setup(1)?.fails.withLock { $0 = true }
+        f.setup(1)?.finished.open()
+        await #expect(throws: ExitCode(EXIT_FAILURE)) { try await running.value }
+        #expect(f.drainsFinished.withLock { $0 } == 0)
     }
 
     // A SIGINT that came just before a reload replaced the process is kept in the request; only a sand that the same
@@ -584,13 +617,26 @@ struct ServeLoopTests {
         #expect(loop.interrupt() == !interrupted)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the done line") { f.lines.count("drain to stop: done; ") == 1 }
-        if startedByReload {
-            await #expect(throws: ExitCode(130)) { try await running.value }
-        } else {
+        if !startedByReload {
             running.cancel()
-            try await running.value
         }
+        try await running.value
         #expect(f.lines.count("drain to stop: SIGINT; 0 running jobs left; a second Ctrl-C stops now") == 1)
+    }
+
+    // A signal that comes after the drain has finished, from a terminal or while sand waits, cuts nothing off.
+    @Test(arguments: [true, false])
+    func aFinishedDrainToAStopTellsTheSignalHandler(exits: Bool) async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(exits: exits)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.drainToStop()
+        try await f.waitFor("the done line") { f.lines.count("drain to stop: done; ") == 1 }
+        #expect(f.drainsFinished.withLock { $0 } == 1)
+        if !exits {
+            running.cancel()
+        }
+        try await running.value
     }
 
     @Test func theWorkEndingByItselfEndsTheLoopWithItsResult() async throws {
@@ -893,7 +939,7 @@ struct ServeLoopTests {
         let help = Run.helpMessage()
         let texts = [
             "SIGUSR1", "drain to a stop:", "waits to be stopped", "~/.local/state/sand/drain-to-stop",
-            "SIGINT (Ctrl-C)", "the first drains to a stop", "second stops now", "exits 130",
+            "SIGINT (Ctrl-C)", "the first drains to a stop", "second stops now", "exits 130", "exits 0",
             "SIGTERM", "stop now:", "exits 143", "SIGQUIT (Ctrl-\\)", "quit:", "exits 131", "SIGKILL", "kill:", "SIGHUP", "reload:",
         ]
         for text in texts {

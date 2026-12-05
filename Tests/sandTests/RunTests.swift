@@ -357,8 +357,7 @@ struct RunTests {
         }
         let setup = RunSetup(
             runners: [makeRunner(host: warmHost, provisionerRun: "true")],
-            controls: [],
-            coordinators: [],
+            warmSlots: [],
             scheduler: f.scheduler,
             servesOnDemand: true
         )

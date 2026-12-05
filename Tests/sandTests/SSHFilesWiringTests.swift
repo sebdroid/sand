@@ -37,8 +37,41 @@ struct SSHFilesWiringTests {
         )
         defer { setup.close() }
         #expect(setup.runners.map(\.sshFiles) == [store])
-        #expect(setup.coordinators.map(\.sshFiles) == [store])
+        #expect(setup.warmSlots.map(\.coordinator.sshFiles) == [store])
         #expect(setup.scheduler?.sshFiles == store)
+    }
+
+    // A stop now names each warm VM it tells by the control's name, and the slot's coordinator still removes the VM's
+    // SSH files after the tell.
+    @Test func eachWarmSlotsControlIsNamedForItsVMAndItsCoordinatorHasTheStore() async throws {
+        let root = try TemporaryFolders.make("run")
+        let config = try Config.load(path: writeTempFile(contents: """
+            runners:
+              - name: plain
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: run.sh } }
+              - name: second
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: run.sh } }
+            """).path)
+        let detector = GuestOSDetector(tartHome: root.appendingPathComponent("tart"))
+        let store = SSHFileStore(root: root.appendingPathComponent("state/ssh"), owner: 4242)
+        let setup = try await RunSetup.make(
+            config: config,
+            only: [],
+            level: .critical,
+            logSink: nil,
+            processRunner: FakeVMHost(vmName: "unused", tracksClones: true),
+            guestDetector: detector,
+            stateDirectory: root.appendingPathComponent("state"),
+            keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: [], guest: { detector.guest(for: $0) })),
+            demandSession: FakeGitHubSession(),
+            sshFiles: store,
+            logger: Logger(label: "test", minimumLevel: .critical)
+        )
+        defer { setup.close() }
+        #expect(setup.warmSlots.map(\.control.vm) == ["plain", "second"])
+        #expect(setup.warmSlots.map(\.coordinator.sshFiles) == [store, store])
     }
 }
 
