@@ -376,6 +376,48 @@ struct HostSetupFilesTests {
         }
     }
 
+    // MARK: sand-guest-imds.pf
+
+    static func pfRules() throws -> [String] {
+        try Script("sand-guest-imds.pf").code.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    @Test func theMetadataBlockNamesNoInterfaceOrRangeSinceSoftnetCanTakeTheBridgeTheDefaultNetworkHad() throws {
+        #expect(try Self.pfRules() == [
+            "block drop in quick inet from any to 169.254.169.254",
+            "block drop in quick inet6 from any to fd00:ec2::254",
+        ])
+    }
+
+    @Test func theLoaderAndVerifyLookForTheMetadataRulesAsTheFileWritesThem() throws {
+        let rules = try Self.pfRules()
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let start = try #require(bootstrap.index(of: "readonly pf_block_rules=("))
+        let end = try #require(bootstrap.index(of: ")", after: start))
+        let verified = bootstrap.lines[(start + 1)..<end].map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " '")) }
+        let counter = try Script("sand-pf-load.sh").body(of: "count_block_rules").joined(separator: "\n")
+        let pattern = try #require(counter.firstMatch(of: /grep -Ec '([^']+)'/)?.1)
+
+        #expect(verified == rules)
+        #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["for rule in $pf_block_rules; do", "*$'\\n'\"$rule\"$'\\n'*", "done"]))
+        #expect(rules.allSatisfy { $0.range(of: String(pattern), options: .regularExpression) != nil })
+        #expect(!bootstrap.contains("--guest-if"))
+        #expect(!bootstrap.contains("--guest-net"))
+        #expect(!bootstrap.contains("@GUEST_"))
+    }
+
+    @Test func theBootstrapInstallsThePrivateCopyOfTheMetadataRulesThatPfctlChecked() throws {
+        let install = try Script("sand-host-bootstrap.sh").body(of: "install_pf_rules")
+
+        #expect(Self.inOrder(install, [
+            "cp \"$files_dir/sand-guest-imds.pf\" \"$work/guest-imds.pf\"",
+            "pfctl -n -a \"$pf_anchor\" -f \"$work/guest-imds.pf\"",
+            "install_root_file 644 \"$work/guest-imds.pf\" \"$pf_rules\"",
+        ]))
+        #expect(!install.contains { $0.contains("-f \"$files_dir/sand-guest-imds.pf\"") })
+        #expect(!install.contains { $0.contains("install_root_file 644 \"$files_dir/sand-guest-imds.pf\"") })
+    }
+
     // MARK: user-data.sh
 
     @Test func userDataQuotesItsArgumentsSoAnEmptyValueCannotShiftTheOnesAfterIt() throws {
