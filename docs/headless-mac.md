@@ -126,9 +126,9 @@ To apply a new sand version or a rotated key without losing a job, send sand SIG
 sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
-sand then takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. Only a sand whose `sand run --help` lists `--watch-config` handles SIGHUP; an older one stops at once, and its running jobs are lost. A changed plist, wrapper or `~/.config/sand/env` still needs the restart above, because a reload keeps the arguments and environment the wrapper gave sand. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
+sand then takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. Only a sand whose `sand run --help` lists `--watch-config` handles SIGHUP; an older one stops at once, and its running jobs are lost. A changed plist, wrapper or `~/.config/sand/env` still needs the restart above, because a reload keeps the arguments and environment the wrapper gave sand. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the runners recorded in the run user's `~/.local/state/sand`. It keeps a VM whose runner is still running a job, and then exits 1.
 
-While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78, and `sand destroy` leaves the recorded runners alone and exits 1.
+While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78. While sand runs, `sand destroy` leaves the runners it has recorded alone and exits 1.
 
 ## Logs
 

@@ -103,7 +103,7 @@ docs/signed-in-mac/sand-agent-setup.sh --phase start
 
 To upgrade, set the new `SAND_TAG` and `SAND_SHA256`, run `--phase install`, which moves the link in `~/.local/bin`, and then `--phase reload`. sand lets its running jobs finish and restarts itself on the new binary, as [Reloading the config](../README.md#reloading-the-config) describes. A changed `SAND_CONFIG`, `WATCH_CONFIG` or `SAND_BIN` changes the plist and needs `stop` and `start` instead.
 
-If sand was killed hard, `sand destroy --config ~/.config/sand/config.yml` removes leftover VMs and the on-demand runners recorded in `~/.local/state/sand`.
+If sand was killed hard, `sand destroy --config ~/.config/sand/config.yml` removes leftover VMs and the runners recorded in `~/.local/state/sand`. It keeps a VM whose runner is still running a job, and then exits 1.
 
 ## Sign out, sleep and fast user switching
 
