@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 import Testing
 @testable import sand
 
@@ -27,6 +28,62 @@ private final class FakeDownloader: @unchecked Sendable {
         try payload.write(to: file)
         return file
     }
+}
+
+/// Each unpack call: where it unpacked, and whether the tree's final name existed while it ran.
+private final class UnpackLog: Sendable {
+    private let state = Mutex<[(destination: String, finalExisted: Bool)]>([])
+
+    var count: Int {
+        state.withLock { $0.count }
+    }
+
+    var destinations: [String] {
+        state.withLock { $0.map(\.destination) }
+    }
+
+    var finalExisted: [Bool] {
+        state.withLock { $0.map(\.finalExisted) }
+    }
+
+    func record(_ destination: String, finalExisted: Bool) {
+        state.withLock { $0.append((destination, finalExisted)) }
+    }
+}
+
+private final class Gate: Sendable {
+    private let state = Mutex<(open: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, []))
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = state.withLock { gate -> Bool in
+                if gate.open {
+                    return true
+                }
+                gate.waiters.append(continuation)
+                return false
+            }
+            if resumeNow {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let waiters = state.withLock { gate -> [CheckedContinuation<Void, Never>] in
+            gate.open = true
+            let waiting = gate.waiters
+            gate.waiters = []
+            return waiting
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
+private func offline(_ url: URL) async throws -> URL {
+    throw URLError(.notConnectedToInternet)
 }
 
 @Suite(.removesTemporaryFolders)
@@ -153,5 +210,176 @@ struct RunnerCacheTests {
             "actions-runner-osx-arm64-2.329.0.tar.gz", "actions-runner-osx-arm64-2.329.0.tar.gz.sha256",
             "actions-runner-linux-x64-2.300.0.tar.gz"
         ])
+    }
+
+    private func entries(_ cache: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: cache.path).sorted()
+    }
+
+    private func treePath(_ cache: URL, _ tarball: VerifiedTarball) -> String {
+        cache.appendingPathComponent(RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest)).path
+    }
+
+    @Test func unpackedTreeIsMadeOnceAtomicallyAndReused() async throws {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("tree"))
+        let tarball = try verifiedTarball(in: cache)
+        let final = treePath(cache, tarball)
+        let log = UnpackLog()
+        let runnerCache = RunnerCache(download: offline, unpack: { archive, destination in
+            log.record(destination, finalExisted: FileManager.default.fileExists(atPath: final))
+            try await RunnerCache.unpack(archive, destination)
+        })
+
+        let first = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
+        let second = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
+
+        #expect(first == final)
+        #expect(second == final)
+        #expect(log.count == 1)
+        #expect(log.finalExisted == [false])
+        for destination in log.destinations {
+            #expect((destination as NSString).deletingLastPathComponent == cache.path)
+            #expect((destination as NSString).lastPathComponent.hasPrefix("."))
+        }
+        #expect(try String(contentsOfFile: final + "/bin/Runner.Listener", encoding: .utf8) == "bin/Runner.Listenerosx-arm64\n")
+        #expect(try entries(cache).filter { $0.hasPrefix(".") } == [])
+    }
+
+    @Test func aTreeIsKeyedByTheArchiveDigest() async throws {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("tree"))
+        let runnerCache = RunnerCache(download: offline)
+        let old = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache))
+        let archive = cache.appendingPathComponent(RunnerAsset(platform: "osx-arm64", version: "2.330.0").name)
+        try await makeRunnerArchive(at: archive, marker: "rebuilt")
+        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+
+        let new = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache))
+
+        #expect(new != old)
+        #expect(!FileManager.default.fileExists(atPath: old))
+        #expect(try String(contentsOfFile: new + "/bin/Runner.Listener", encoding: .utf8) == "bin/Runner.Listenerrebuilt\n")
+    }
+
+    @Test func concurrentBootsUnpackOnce() async throws {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("tree"))
+        let tarball = try verifiedTarball(in: cache)
+        let log = UnpackLog()
+        let gate = Gate()
+        let runnerCache = RunnerCache(download: offline, unpack: { archive, destination in
+            log.record(destination, finalExisted: false)
+            await gate.wait()
+            try await RunnerCache.unpack(archive, destination)
+        })
+        let directory = cache.path
+
+        let first = Task { try await runnerCache.unpackedTree(directory: directory, tarball: tarball) }
+        while log.count == 0 {
+            await Task.yield()
+        }
+        let second = Task { try await runnerCache.unpackedTree(directory: directory, tarball: tarball) }
+        for _ in 0..<10_000 where log.count < 2 {
+            await Task.yield()
+        }
+        gate.open()
+        let paths = [try await first.value, try await second.value]
+
+        #expect(log.count == 1)
+        #expect(Set(paths) == [treePath(cache, tarball)])
+    }
+
+    @Test func aTreeAnotherProcessFinishedFirstIsUsed() async throws {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("tree"))
+        let tarball = try verifiedTarball(in: cache)
+        let final = treePath(cache, tarball)
+        let runnerCache = RunnerCache(download: offline, unpack: { archive, destination in
+            try await RunnerCache.unpack(archive, destination)
+            try FileManager.default.createDirectory(atPath: final, withIntermediateDirectories: false)
+            try await RunnerCache.unpack(archive, final)
+            try Data("theirs".utf8).write(to: URL(fileURLWithPath: final + "/marker"))
+        })
+
+        let path = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
+
+        #expect(path == final)
+        #expect(try String(contentsOfFile: final + "/marker", encoding: .utf8) == "theirs")
+        #expect(try entries(cache).filter { $0.hasPrefix(".") } == [])
+    }
+
+    @Test(arguments: ["externals", "bin"])
+    func aDamagedTreeIsMadeAgain(removed: String) async throws {
+        let cache = try await runnerArchiveCache(in: try TemporaryFolders.make("tree"))
+        let tarball = try verifiedTarball(in: cache)
+        let log = UnpackLog()
+        let runnerCache = RunnerCache(download: offline, unpack: { archive, destination in
+            log.record(destination, finalExisted: false)
+            try await RunnerCache.unpack(archive, destination)
+        })
+        let made = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
+        try FileManager.default.removeItem(atPath: made + "/" + removed)
+
+        let path = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
+
+        #expect(path == made)
+        #expect(log.count == 2)
+        for entry in ["bin/Runner.Listener", "run.sh", "externals/node24/bin/node"] {
+            #expect(FileManager.default.fileExists(atPath: path + "/" + entry))
+        }
+        #expect(try entries(cache).filter { $0.hasPrefix(".") } == [])
+    }
+
+    // The first archive is not gzip at all; the second unpacks but has no externals folder.
+    @Test(arguments: [false, true])
+    func anArchiveThatIsNotARunnerLeavesNoTree(unpacks: Bool) async throws {
+        let cache = try verifiedRunnerCache(in: try TemporaryFolders.make("tree"))
+        let archive = cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
+        if unpacks {
+            try await makeRunnerArchive(at: archive, files: ["run.sh", "bin/Runner.Listener"])
+            try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+        }
+        let tarball = try verifiedTarball(in: cache)
+
+        await #expect(throws: RunnerCacheError.self) {
+            _ = try await RunnerCache(download: offline).unpackedTree(directory: cache.path, tarball: tarball)
+        }
+        #expect(try entries(cache) == ["actions-runner-osx-arm64-2.330.0.tar.gz", "actions-runner-osx-arm64-2.330.0.tar.gz.sha256"])
+    }
+
+    @Test func aPrunedArchiveTakesItsTreeWithIt() async throws {
+        let directory = try TemporaryFolders.make("tree")
+        var cache = directory
+        var trees: [String: String] = [:]
+        let runnerCache = RunnerCache(download: offline)
+        for version in ["2.330.0", "2.331.0", "2.332.0"] {
+            cache = try await runnerArchiveCache(in: directory, version: version)
+            trees[version] = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache, version: version))
+        }
+        let newest = TemporaryFolders.path("newest")
+        try await makeRunnerArchive(at: newest, marker: "2.333.0")
+        let payload = try Data(contentsOf: newest)
+        let asset = RunnerAsset(platform: "osx-arm64", version: "2.333.0")
+
+        _ = try await RunnerCache(download: FakeDownloader(payload: payload).download)
+            .verifiedTarball(directory: cache.path, asset: asset, digest: try RunnerCache.sha256(ofFileAt: newest.path))
+
+        #expect(!FileManager.default.fileExists(atPath: cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz").path))
+        #expect(!FileManager.default.fileExists(atPath: cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz.sha256").path))
+        #expect(!FileManager.default.fileExists(atPath: try #require(trees["2.330.0"])))
+        #expect(FileManager.default.fileExists(atPath: try #require(trees["2.331.0"])))
+        #expect(FileManager.default.fileExists(atPath: try #require(trees["2.332.0"])))
+        #expect(try entries(cache).filter { $0.hasPrefix(".") } == [])
+    }
+
+    @Test func aStagingFolderIsSweptOnlyOnceItIsAnHourOld() throws {
+        let cache = try TemporaryFolders.make("tree")
+        let staging = cache.appendingPathComponent(".actions-runner-osx-arm64-2.330.0.unpacked-abc.\(UUID().uuidString)")
+        let removing = cache.appendingPathComponent(".actions-runner-osx-arm64-2.329.0.unpacked-abc.\(UUID().uuidString).removing")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: removing, withIntermediateDirectories: false)
+
+        RunnerCache.pruneTrees(directory: cache.path, platform: "osx-arm64", now: Date().addingTimeInterval(1_800))
+        #expect(try entries(cache) == [staging.lastPathComponent])
+
+        RunnerCache.pruneTrees(directory: cache.path, platform: "osx-arm64", now: Date().addingTimeInterval(7_200))
+        #expect(try entries(cache) == [])
     }
 }

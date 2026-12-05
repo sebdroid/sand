@@ -200,6 +200,48 @@ func verifiedRunnerCache(in directory: URL) throws -> URL {
     return cache
 }
 
+/// A tiny archive in the layout of the real runner's, made with the host's tar. `marker` goes into every file, so two
+/// archives of one version can differ.
+func makeRunnerArchive(
+    at archive: URL,
+    marker: String = "",
+    files: [String] = ["run.sh", "config.sh", "env.sh", "safe_sleep.sh", "bin/Runner.Listener", "bin/sub/x", "externals/node24/bin/node"]
+) async throws {
+    let source = TemporaryFolders.path("runner-tree")
+    for file in files {
+        let url = source.appendingPathComponent(file)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("\(file)\(marker)\n".utf8).write(to: url)
+    }
+    for file in ["run.sh", "bin/Runner.Listener", "externals/node24/bin/node"] where files.contains(file) {
+        chmod(source.appendingPathComponent(file).path, 0o755)
+    }
+    _ = try await SystemProcessRunner().run(
+        executable: "/usr/bin/tar",
+        arguments: ["-czf", archive.path, "-C", source.path, "."],
+        environment: ["COPYFILE_DISABLE": "1"],
+        wait: true
+    )
+    try FileManager.default.removeItem(at: source)
+}
+
+/// A runner cache folder holding a real verified archive of each platform, as sand leaves it after a download.
+func runnerArchiveCache(in directory: URL, platforms: [String] = ["osx-arm64"], version: String = "2.330.0") async throws -> URL {
+    let cache = directory.appendingPathComponent("cache")
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    for platform in platforms {
+        let archive = cache.appendingPathComponent(RunnerAsset(platform: platform, version: version).name)
+        try await makeRunnerArchive(at: archive, marker: platform)
+        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+    }
+    return cache
+}
+
+func verifiedTarball(in cache: URL, platform: String = "osx-arm64", version: String = "2.330.0") throws -> VerifiedTarball {
+    let path = cache.appendingPathComponent(RunnerAsset(platform: platform, version: version).name).path
+    return VerifiedTarball(path: path, platform: platform, version: version, digest: try RunnerCache.sha256(ofFileAt: path))
+}
+
 func offlineRunnerVersionResolver() -> GitHubRunnerVersionResolver {
     let offline = URLSessionConfiguration.ephemeral
     offline.protocolClasses = [OfflineRunnerReleases.self]
