@@ -466,7 +466,7 @@ struct ToolCacheDiskTests {
                 provisioner: { type: script, config: { run: ./job.sh } }
             """).path
         let lines = Mutex<[String]>([])
-        let issues = try await Doctor.parse(["--config", path]).checkConfig(at: path, explicit: true, toolCacheDisk: disk) { line in
+        let issues = try await Doctor.parse(["--config", path]).checkConfig(.given(path), toolCacheDisk: disk) { line in
             lines.withLock { $0.append(line) }
         }
         return (lines.withLock { $0 }.filter { $0.contains("tool cache image") }, issues.filter { $0.message.contains("tool cache image") })

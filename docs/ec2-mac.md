@@ -86,7 +86,7 @@ If your secrets do not share a prefix, for example because Terraform already cre
 
 With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
 
-Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, or name the key with `privateKeyCommand` as the next section describes.
+Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, or name the key with `privateKeyCommand` as the next section describes. The setup keeps the config at `~/sand.yml` and passes that path with `--config`, so the places sand looks in without `--config` do not matter on the host.
 
 ### Loading the key without a file
 
