@@ -292,6 +292,13 @@ final class ConfigValidator {
         if let connectMaxRetries = vm.ssh.connectMaxRetries, connectMaxRetries <= 0 {
             issues.append(.init(severity: .error, message: "vm.ssh.connectMaxRetries must be greater than 0."))
         }
+        if let agentTimeout = vm.ssh.agentTimeout {
+            if ConfigDuration(agentTimeout) == nil {
+                issues.append(.init(severity: .error, message: "vm.ssh.agentTimeout must be an interval, not '\(agentTimeout)'. An interval is \(ConfigDuration.acceptedForms)"))
+            } else if vm.ssh.resolvedVerify == .off {
+                issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
+            }
+        }
 
         for mount in vm.mounts {
             let hostPath = mount.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)

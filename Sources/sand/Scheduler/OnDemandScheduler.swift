@@ -13,6 +13,7 @@ struct OnDemandEnvironment: Sendable {
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     let logger: @Sendable (_ label: String) -> Logger
+    var sshFiles: SSHFileStore? = nil
 }
 
 // Reads every client's queue, runs the picker, boots and stops on-demand runners, and keeps their delays and
@@ -99,6 +100,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
+
+    nonisolated var sshFiles: SSHFileStore? {
+        environment.sshFiles
+    }
     private let topLevelPollInterval: Duration
     private let clock: DemandClock
     private let sleep: Sleep
@@ -762,14 +767,14 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: hostLogger),
+            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles),
             control: control,
             delegate: self,
             clock: clock,
             retryInterval: source.pollInterval,
             logger: hostLogger
         )
-        let destroyer = VMDestroyer(tart: tart, logger: hostLogger)
+        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles)
         let lifecycle = VMLifecycle(
             tart: tart,
             config: route.runnerConfig,
@@ -782,7 +787,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             sshWaitInterval: environment.sshWaitInterval,
             healthCheckProbeTimeout: environment.healthCheckProbeTimeout,
             logger: hostLogger,
-            vmLogger: environment.logger("vm.\(vm)")
+            vmLogger: environment.logger("vm.\(vm)"),
+            sshFiles: environment.sshFiles
         )
         let isOrganization: Bool
         if case .organization = boot.scope {

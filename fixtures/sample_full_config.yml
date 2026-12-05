@@ -35,6 +35,8 @@ runners:
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: auto
+        agentTimeout: 2m
     provisioner:
       type: script
       config:
@@ -62,6 +64,8 @@ runners:
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: required
+        agentTimeout: 3m
     provisioner:
       type: github
       config:

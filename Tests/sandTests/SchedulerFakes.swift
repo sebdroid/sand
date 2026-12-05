@@ -197,7 +197,8 @@ final class SchedulerFixture: Sendable {
         warmRunners: [WarmRunnerInfo] = [],
         jitter: (@Sendable () -> Double)? = nil,
         sleep: OnDemandScheduler.Sleep? = nil,
-        listLimit: Duration = OnDemandScheduler.listLimit
+        listLimit: Duration = OnDemandScheduler.listLimit,
+        sshFiles: SSHFileStore? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -243,7 +244,8 @@ final class SchedulerFixture: Sendable {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,
-            logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) }
+            logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) },
+            sshFiles: sshFiles
         )
         scheduler = OnDemandScheduler(
             routes: routes,

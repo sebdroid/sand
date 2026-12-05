@@ -9,6 +9,10 @@ actor VMShutdownCoordinator {
     private let destroyer: VMDestroyer
     private let logger: Logger
 
+    nonisolated var sshFiles: SSHFileStore? {
+        destroyer.sshFiles
+    }
+
     init(destroyer: VMDestroyer, logger: Logger) {
         self.destroyer = destroyer
         self.logger = logger

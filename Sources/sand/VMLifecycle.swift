@@ -4,6 +4,8 @@ enum BootOutcome: Sendable {
     case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case ipNotReady
     case sshNotReady
+    // vm.ssh.verify is required and the VM could not be verified: it is torn down and never reached over SSH.
+    case untrusted(String)
 }
 
 enum HealthCheckWait: Sendable {
@@ -36,6 +38,7 @@ struct VMLifecycle: Sendable {
     let healthCheckProbeTimeout: TimeInterval
     let logger: Logger
     let vmLogger: Logger
+    var sshFiles: SSHFileStore? = nil
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
 
     func prepareSource() async throws {
@@ -145,7 +148,15 @@ struct VMLifecycle: Sendable {
         }
         logger.info("VM IP \(ip)")
         await logVMStatusAfterBoot(name: name)
-        let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
+        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
+        switch try await guestSSHSetup().run(vm: name) {
+        case .off, .skipped:
+            break
+        case .verified(let identity):
+            ssh.identity = identity
+        case .failed(let reason):
+            return .untrusted(reason)
+        }
         guard await waitForSSH(ssh: ssh, name: name) else {
             logger.debug("waitForSSH failed; scheduling restart")
             return .sshNotReady
@@ -209,6 +220,7 @@ struct VMLifecycle: Sendable {
     func startHealthCheck(
         name vmName: String,
         state: HealthCheckState,
+        identity: SSHIdentity?,
         onFailure: @escaping @Sendable (String) async -> Void
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
@@ -262,7 +274,7 @@ struct VMLifecycle: Sendable {
                 do {
                     let ip = try await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval)
                     self.logger.debug("healthCheck resolved IP: \(ip)")
-                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh)
+                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh, identity: identity)
                     let probeCommand = wrapHealthCheckCommand(healthCheck.command)
                     let result = try await runWithTimeout(healthCheckProbeTimeout) {
                         try await probe.exec(command: probeCommand)
@@ -449,6 +461,17 @@ struct VMLifecycle: Sendable {
             return UInt64.max
         }
         return UInt64(nanos)
+    }
+
+    private func guestSSHSetup() -> GuestSSHSetup {
+        GuestSSHSetup(
+            tart: tart,
+            ssh: config.vm.ssh,
+            image: config.vm.source.resolvedSource,
+            files: sshFiles,
+            pollInterval: sshWaitInterval,
+            logger: logger
+        )
     }
 
     private func applyVMConfigIfNeeded(name: String, vm: Config.VM) async throws {
