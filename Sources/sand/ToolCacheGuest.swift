@@ -17,6 +17,26 @@ enum ToolCacheGuest {
         case loginFile = 7
     }
 
+    // GitHub's Ruby builds load Homebrew libraries by absolute path, and which ones differs from build to build. Base
+    // macOS may lack otool, so grep reads the paths out of the files.
+    static let rubyFormulas = #"""
+RUBY_LIBS='/opt/homebrew/opt/[A-Za-z0-9@._+-]*/[A-Za-z0-9@._+/-]*\.dylib'
+# The Homebrew formulas the Ruby build in $1 loads, or with a second argument those missing under $R. A path that
+# is only text in a file, not a load command, counts as needed all the same.
+ruby_formulas() {
+  {
+    grep -aoh "$RUBY_LIBS" "$1/bin/ruby" "$1/lib/"*.dylib
+    find "$1/lib/ruby" -name '*.bundle' -type f -exec grep -aoh "$RUBY_LIBS" {} +
+  } 2> /dev/null | sort -u | while IFS= read -r lib; do
+    [ -n "${2:-}" ] && [ -e "$R$lib" ] && continue
+    f=${lib#/opt/homebrew/opt/}
+    printf '%s\n' "${f%%/*}"
+  done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+# "a b c" as "a, b and c".
+listed() { printf '%s' "$1" | sed 's| |, |g; s|\(.*\), |\1 and |'; }
+"""#
+
     static let script = #"""
 set -u
 umask 022

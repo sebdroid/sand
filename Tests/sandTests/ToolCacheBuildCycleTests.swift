@@ -281,10 +281,18 @@ struct ToolCacheBuildCycleTests {
 
     @Test func aRubyTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
         let rig = try CycleRig()
-        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB skipped Ruby 3.4.7 Homebrew's gmp is not installed\n" : "SAND_TCB installed Tool 1.0 4\n") } }
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB skipped Ruby 3.4.7 needs Homebrew openssl@4, which this builder does not have\n" : "SAND_TCB installed Tool 1.0 4\n") } }
         let lock = try await rig.build()
         #expect(!lock.tools.contains { $0.tool == .ruby })
-        #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "Homebrew's gmp is not installed")))
+        #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "needs Homebrew openssl@4, which this builder does not have")))
+    }
+
+    @Test func aKeptRubyRecordsTheHomebrewFormulasItNeeds() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB needs Ruby 3.4.7 gmp libyaml openssl@4\nSAND_TCB installed Ruby 3.4.7 4\n" : "SAND_TCB installed Tool 1.0 4\n") } }
+        let lock = try await rig.build()
+        #expect(lock.tools.first { $0.tool == .ruby }?.homebrew == ["gmp", "libyaml", "openssl@4"])
+        #expect(lock.tools.filter { $0.tool != .ruby }.allSatisfy { $0.homebrew == nil })
     }
 
     // MARK: Downloads

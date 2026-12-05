@@ -33,6 +33,8 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var bytes: Int64
         var sha256: String
         var digestChecked: Bool
+        // The Homebrew formulas a Ruby build loads by absolute path, which every guest that runs it needs.
+        var homebrew: [String]?
     }
 
     struct Release: Codable, Sendable, Equatable {

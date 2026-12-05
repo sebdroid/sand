@@ -18,8 +18,33 @@ private final class BuilderTree {
 
     enum Sudo {
         case works
+        /// Runs the command, and lets mkdir make a folder under one only root could write to.
+        case asRoot
         case refused
     }
+
+    /// What GitHub's Ruby builds load from Homebrew, by the file of the build that loads it.
+    static let gmp = "/opt/homebrew/opt/gmp/lib/libgmp.10.dylib"
+    static let libyaml = "/opt/homebrew/opt/libyaml/lib/libyaml-0.2.dylib"
+    static let openSSL4 = ["/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib", "/opt/homebrew/opt/openssl@4/lib/libcrypto.4.dylib"]
+    static let openSSL3 = ["/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"]
+    static let readline = "/opt/homebrew/opt/readline/lib/libreadline.8.dylib"
+    /// 3.3 and newer: gmp from ruby and libruby, OpenSSL 4 and libyaml from their extensions.
+    static let currentBuild = [
+        "bin/ruby": [gmp],
+        "lib/libruby.3.4.dylib": [gmp, "/Users/runner/hostedtoolcache/Ruby/3.4.7/arm64/lib/libruby.3.4.dylib"],
+        "lib/ruby/3.4.0/arm64-darwin24/openssl.bundle": openSSL4,
+        "lib/ruby/3.4.0/arm64-darwin24/psych.bundle": [libyaml],
+        "lib/ruby/3.4.0/arm64-darwin24/zlib.bundle": ["/usr/lib/libz.1.dylib"],
+    ]
+    /// 3.2: no gmp, though its configure flags name it, OpenSSL 3, and readline.
+    static let olderBuild = [
+        "bin/ruby": [],
+        "lib/libruby.3.2.dylib": ["--with-gmp-dir=/opt/homebrew/opt/gmp", "-L/opt/homebrew/Cellar/gmp/6.3.0/lib"],
+        "lib/ruby/3.2.0/arm64-darwin23/openssl.bundle": openSSL3,
+        "lib/ruby/3.2.0/arm64-darwin23/psych.bundle": [libyaml],
+        "lib/ruby/3.2.0/arm64-darwin23/readline.bundle": [readline],
+    ]
 
     let root: URL
     var share: URL { root.appendingPathComponent("Volumes/My Shared Files/sand-tool-cache-build") }
@@ -36,7 +61,7 @@ private final class BuilderTree {
     var extraEnvironment: [String: String] = [:]
     var writesShare = true
 
-    init(mounted: Bool = true, gmp: Bool = true, runnerHome: Bool = true) throws {
+    init(mounted: Bool = true, homebrew: [String] = [gmp, libyaml] + openSSL4, runnerHome: Bool = true) throws {
         root = try TemporaryFolders.make("builder")
         for folder in [share, volume, frameworks, stubs, root.appendingPathComponent("private/tmp")] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -44,8 +69,8 @@ private final class BuilderTree {
         if runnerHome {
             try FileManager.default.createDirectory(at: root.appendingPathComponent("Users/runner"), withIntermediateDirectories: true)
         }
-        if gmp {
-            try file(root.appendingPathComponent("opt/homebrew/opt/gmp/lib/libgmp.10.dylib"))
+        for library in homebrew {
+            try file(root.appendingPathComponent(String(library.dropFirst())))
         }
         if mounted {
             try file(mountedFlag)
@@ -133,15 +158,23 @@ private final class BuilderTree {
         esac
         """
 
-    /// A Ruby that loads only from /Users/runner/hostedtoolcache, as GitHub's builds do.
-    func rubyTarball(_ version: String = "3.4.7", ruby: String? = nil) throws {
-        try tarball("ruby-\(version)-darwin-arm64.tar.gz", ["arm64/bin/ruby": ruby ?? """
+    /// A Ruby that loads only from /Users/runner/hostedtoolcache, as GitHub's builds do. Each file of `loads` holds
+    /// the paths it loads between NUL bytes, as a Mach-O file's load commands do, and `bin/ruby` holds them in a comment.
+    func rubyTarball(_ version: String = "3.4.7", ruby: String? = nil, gem: String = "#!/bin/bash\necho 3.6.9", loads: [String: [String]] = BuilderTree.currentBuild) throws {
+        let script = ruby ?? """
             #!/bin/bash
             case "$0" in
               */Users/runner/hostedtoolcache/Ruby/*) printf '\(version)' ;;
               *) echo "dyld: Library not loaded: /Users/runner/hostedtoolcache/Ruby/\(version)/arm64/lib/libruby.dylib" >&2; exit 1 ;;
             esac
-            """])
+            """
+        var files = ["arm64/bin/gem": gem]
+        for (path, libraries) in loads {
+            files["arm64/" + path] = "\0" + libraries.joined(separator: "\0") + "\0"
+        }
+        let comment = (loads["bin/ruby"] ?? []).map { "# \($0)\n" }.joined()
+        files["arm64/bin/ruby"] = script.replacingOccurrences(of: "#!/bin/bash\n", with: "#!/bin/bash\n" + comment)
+        try tarball("ruby-\(version)-darwin-arm64.tar.gz", files)
         plan.append("ruby\tRuby\t\(version)\truby-\(version)-darwin-arm64.tar.gz\tRuby")
     }
 
@@ -151,13 +184,31 @@ private final class BuilderTree {
         return url.path
     }
 
+    static func sudoBody(_ sudo: Sudo) -> String {
+        switch sudo {
+        case .works:
+            return #"[ "$1" = -n ] && shift; exec "$@""#
+        case .asRoot:
+            return #"""
+                [ "$1" = -n ] && shift
+                if [ "$1" = mkdir ]; then
+                  p=$3; while [ ! -e "$p" ]; do p=$(dirname "$p"); done
+                  if [ -d "$p" ] && [ ! -w "$p" ]; then chmod u+w "$p"; "$@"; rc=$?; chmod u-w "$p"; exit $rc; fi
+                fi
+                exec "$@"
+                """#
+        case .refused:
+            return "exit 1"
+        }
+    }
+
     @discardableResult
     func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], afterResizeKB: String = "99999999") throws -> Result {
         if writesShare {
             try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
             try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
         }
-        let sudoStub = try stub("sudo", sudo == .works ? #"[ "$1" = -n ] && shift; exec "$@""# : "exit 1")
+        let sudoStub = try stub("sudo", Self.sudoBody(sudo))
         let partitionList = partitions.enumerated().map { "    \($0.offset)) echo \($0.element) ;;" }.joined(separator: "\n")
         let diskutilStub = try stub("diskutil", """
             case "$1 $2" in
@@ -367,50 +418,121 @@ struct ToolCacheBuilderScriptTests {
 
     // MARK: Ruby
 
-    @Test func rubyIsCheckedFromRunnersToolCacheAndMarkedComplete() throws {
+    @Test func aBuildThatLoadsGmpOpenSSL4AndLibyamlIsKeptWhenAllThreeExist() throws {
         let t = try BuilderTree()
         try t.rubyTarball()
         let result = try t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
         #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
+        #expect(result.has("SAND_TCB needs Ruby 3.4.7 gmp libyaml openssl@4"))
+        #expect(!result.stdout.contains("skipped"))
     }
 
-    @Test func withoutHomebrewGmpRubyIsLeftOutAndTheBuildGoesOn() throws {
-        let t = try BuilderTree(gmp: false)
+    @Test(arguments: [("gmp", [BuilderTree.libyaml] + BuilderTree.openSSL4), ("libyaml", [BuilderTree.gmp] + BuilderTree.openSSL4), ("openssl@4", [BuilderTree.gmp, BuilderTree.libyaml, BuilderTree.openSSL4[0]])])
+    func aBuildIsSkippedNamingTheFormulaThatIsMissing(missing: String, homebrew: [String]) throws {
+        let t = try BuilderTree(homebrew: homebrew)
         try t.rubyTarball()
         let result = try t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
-        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 Homebrew's gmp is not installed"))
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 needs Homebrew \(missing), which this builder does not have"))
+        #expect(!t.recordedCalls.contains { $0.contains("mkdir") })
     }
 
-    @Test func withoutUsersRunnerRubyIsLeftOut() throws {
-        let t = try BuilderTree(runnerHome: false)
+    @Test func everyMissingFormulaIsNamed() throws {
+        let t = try BuilderTree(homebrew: [BuilderTree.libyaml])
         try t.rubyTarball()
         let result = try t.run("tool", line: 1)
-        #expect(result.exitCode == 0, "\(result.stderr)")
-        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 /Users/runner does not exist"))
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 needs Homebrew gmp and openssl@4, which this builder does not have"))
     }
 
-    @Test func aUsersRunnerTheBuilderCannotWriteLeavesRubyOut() throws {
+    @Test func aBuildThatLoadsOpenSSL3AndReadlineIsNotGatedOnGmp() throws {
+        let t = try BuilderTree(homebrew: [BuilderTree.libyaml, BuilderTree.readline] + BuilderTree.openSSL3)
+        try t.rubyTarball("3.2.11", loads: BuilderTree.olderBuild)
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.2.11/arm64.complete")))
+        #expect(result.has("SAND_TCB needs Ruby 3.2.11 libyaml openssl@3 readline"))
+    }
+
+    @Test func withoutUsersRunnerTheFolderIsMadeWithSudoAndGivenToTheUser() throws {
+        let t = try BuilderTree(runnerHome: false)
+        let users = t.root.appendingPathComponent("Users")
+        try FileManager.default.createDirectory(at: users, withIntermediateDirectories: true)
+        chmod(users.path, 0o555)
+        defer { chmod(users.path, 0o755) }
+        try t.rubyTarball()
+        let result = try t.run("tool", line: 1, sudo: .asRoot)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let folder = t.runnerToolCache.appendingPathComponent("Ruby").path
+        #expect(t.recordedCalls.contains("sudo -n mkdir -p \(folder)"))
+        #expect(t.recordedCalls.contains("sudo -n chown \(NSUserName()) \(folder)"))
+        #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
+    }
+
+    @Test func aUsersRunnerTheBuilderCannotWriteGetsTheFolderWithSudo() throws {
         let t = try BuilderTree()
         let runner = t.root.appendingPathComponent("Users/runner")
         chmod(runner.path, 0o555)
         defer { chmod(runner.path, 0o755) }
         try t.rubyTarball()
+        let result = try t.run("tool", line: 1, sudo: .asRoot)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.recordedCalls.contains("sudo -n mkdir -p \(t.runnerToolCache.path)/Ruby"))
+        #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
+    }
+
+    @Test func withoutUsersRunnerOrSudoRubyIsSkippedAndTheNextToolInstalls() throws {
+        let t = try BuilderTree(runnerHome: false)
+        let users = t.root.appendingPathComponent("Users")
+        try FileManager.default.createDirectory(at: users, withIntermediateDirectories: true)
+        chmod(users.path, 0o555)
+        defer { chmod(users.path, 0o755) }
+        try t.rubyTarball()
+        try t.nodeTarball()
+        let ruby = try t.run("tool", line: 1, sudo: .refused)
+        #expect(ruby.exitCode == 0, "\(ruby.stderr)")
+        #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
+        #expect(ruby.has("SAND_TCB skipped Ruby 3.4.7 cannot make /Users/runner/hostedtoolcache/Ruby, even with sudo -n, and GitHub's Ruby builds run only from there"))
+        let node = try t.run("tool", line: 2, sudo: .refused)
+        #expect(node.exitCode == 0, "\(node.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete")))
+    }
+
+    @Test(arguments: ["openssl", "psych", "zlib"])
+    func aRubyWhoseExtensionCannotLoadIsRemovedAndSkippedWithTheFirstLineOfTheError(_ library: String) throws {
+        let t = try BuilderTree()
+        try t.rubyTarball(ruby: """
+            #!/bin/bash
+            case " $* " in
+              *" -r\(library) "*) echo "<internal:require>:136:in 'require': cannot load such file -- \(library) (LoadError)" >&2; echo "\tfrom -e:1" >&2; exit 1 ;;
+            esac
+            printf 3.4.7
+            """)
         let result = try t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
-        #expect(result.stdout.contains("SAND_TCB skipped Ruby 3.4.7 \(NSUserName()) cannot write /Users/runner/hostedtoolcache/Ruby"))
+        #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: <internal:require>:136:in 'require': cannot load such file -- \(library) (LoadError)"))
+        #expect(!result.stdout.contains("from -e:1"))
     }
 
-    @Test func aRubyThatDoesNotRunStopsWith8() throws {
+    @Test func aGemThatDoesNotRunThroughItsFirstLineSkipsTheVersion() throws {
+        let t = try BuilderTree()
+        try t.rubyTarball(gem: "#!/bin/bash\necho 'bad interpreter: no such file' >&2\nexit 126")
+        let result = try t.run("tool", line: 1)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 gem --version does not run: bad interpreter: no such file"))
+    }
+
+    @Test func aRubyThatDoesNotRunIsSkipped() throws {
         let t = try BuilderTree()
         try t.rubyTarball(ruby: "#!/bin/bash\necho 'dyld: missing symbol' >&2\nexit 1")
         let result = try t.run("tool", line: 1)
-        #expect(result.exitCode == 8)
-        #expect(result.stderr.contains("Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache: dyld: missing symbol"))
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: dyld: missing symbol"))
     }
 
     // MARK: Python

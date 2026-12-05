@@ -331,6 +331,34 @@ struct ToolCacheResolverTests {
         }
     }
 
+    @Test func eachRubysHomebrewFormulasRoundTripAndALockFileWithoutThemStillLoads() throws {
+        let path = try TemporaryFolders.make("images").appendingPathComponent("cache.img.lock.json").path
+        let ruby = ToolCacheLock.Tool(tool: .ruby, version: "3.4.7", pattern: "3.4.*", from: "defaults", url: "u", bytes: 1, sha256: "s", digestChecked: true, homebrew: ["gmp", "libyaml", "openssl@4"])
+        let lock = ToolCacheLock(
+            fingerprint: "f", contentKey: "k", image: .init(inode: 7, bytes: 1), builtAt: Date(timeIntervalSince1970: 1_000), checkedAt: Date(timeIntervalSince1970: 1_000),
+            writer: .init(pid: 1), builder: .init(source: "golden", vm: "sand-tool-cache-x"), defaults: .init(value: "github"),
+            tools: [ruby], removed: [], skipped: [.init(what: "Ruby 3.2.11", reason: "needs Homebrew openssl@3, which this builder does not have")], actions: .init(release: nil, removed: [], added: [], skipped: [])
+        )
+        try lock.write(to: path)
+        #expect(try String(contentsOfFile: path, encoding: .utf8).contains("\"homebrew\""))
+        #expect(ToolCacheLock.read(path) == .lock(lock))
+
+        // A lock file written before the field has no such key at all.
+        let url = URL(fileURLWithPath: path)
+        var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var tools = try #require(json["tools"] as? [[String: Any]])
+        tools[0]["homebrew"] = nil
+        json["tools"] = tools
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        guard case .lock(let older) = ToolCacheLock.read(path) else {
+            Issue.record("a lock file without the Homebrew formulas must still load")
+            return
+        }
+        #expect(older.tools.first?.version == "3.4.7")
+        #expect(older.tools.first?.homebrew == nil)
+        #expect(older.skipped == lock.skipped)
+    }
+
     @Test func backoffGrowsToSixHours() {
         #expect([1, 2, 3, 4, 5, 9].map(ToolCacheAttempt.backoff(failures:)) == [600, 1_800, 3_600, 10_800, 21_600, 21_600])
     }

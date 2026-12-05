@@ -65,7 +65,6 @@ STAT=${SAND_TCB_STAT:-stat}
 SHARE_WAIT=${SAND_TCB_SHARE_WAIT:-30}
 VOLUME_WAIT=${SAND_TCB_VOLUME_WAIT:-180}
 MIN_FREE_KB=${SAND_TCB_MIN_FREE_KB:-3906250}
-GMP=${SAND_TCB_GMP:-/opt/homebrew/opt/gmp/lib/libgmp.10.dylib}
 S="$R/Volumes/My Shared Files/sand-tool-cache-build"
 V=$R/Volumes/SandToolCache
 TC=$V/hostedtoolcache
@@ -81,6 +80,14 @@ limit() { /usr/bin/perl -e '$s = shift @ARGV; alarm $s; exec @ARGV or exit 127' 
 mounted() { "$MOUNT" | grep -qF " on $V (apfs"; }
 free_kb() { "$DF" -k "$1" 2> /dev/null | awk 'NR == 2 { print $4 }'; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
+# sudo only makes a folder that is not there, as in the job guest step.
+mk() {
+  if [ ! -e "$1" ] && ! mkdir -p "$1" 2> /dev/null; then
+    "$SUDO" -n mkdir -p "$1" > /dev/null 2>&1 && "$SUDO" -n chown "$(id -un)" "$1" > /dev/null 2>&1
+  fi
+  [ -d "$1" ] && [ -w "$1" ]
+}
+\#(ToolCacheGuest.rubyFormulas)
 
 # What tart-guest-agent would have done had the second APFS disk not stopped it: repair the GPT of the disk that
 # holds /, then grow its APFS container, which must be the last partition.
@@ -183,31 +190,38 @@ EOF
       dest=$TC/Ruby/$version
       mkdir -p "$dest" && tar -xzf "$S/$file" -C "$dest" 2> /dev/null || stop 8 "$title $version: cannot unpack $file"
       [ -x "$dest/arm64/bin/ruby" ] || stop 8 "$title $version: $file has no arm64/bin/ruby"
-      # GitHub's Ruby builds load libruby from /Users/runner/hostedtoolcache by absolute path, and Homebrew's gmp.
+      # GitHub's Ruby builds have /Users/runner/hostedtoolcache/Ruby/<version>/arm64 compiled in, so they run
+      # through a link there.
+      needs=$(ruby_formulas "$dest/arm64")
+      missing=$(ruby_formulas "$dest/arm64" missing)
+      link=$RUNNER_TC/Ruby/$version
       skip=
-      if [ ! -e "$R$GMP" ]; then
-        skip="Homebrew's gmp is not installed ($GMP), and GitHub's Ruby builds load it"
-      elif [ ! -d "$R/Users/runner" ]; then
-        skip="/Users/runner does not exist, and GitHub's Ruby builds run only from /Users/runner/hostedtoolcache"
-      elif ! { mkdir -p "$RUNNER_TC/Ruby" 2> /dev/null && [ -w "$RUNNER_TC/Ruby" ]; }; then
-        skip="$(id -un) cannot write /Users/runner/hostedtoolcache/Ruby, and GitHub's Ruby builds run only from there"
+      if [ -n "$missing" ]; then
+        skip="needs Homebrew $(listed "$missing"), which this builder does not have"
+      elif ! mk "$RUNNER_TC/Ruby"; then
+        skip="cannot make /Users/runner/hostedtoolcache/Ruby, even with sudo -n, and GitHub's Ruby builds run only from there"
+      else
+        if present "$link"; then
+          "$SUDO" -n mv "$link" "$link.sand-aside" > /dev/null 2>&1 || stop 8 "$title $version: cannot move $link aside"
+        fi
+        ln -s "$dest" "$link" || stop 8 "$title $version: cannot link $link"
+        if ! out=$("$link/arm64/bin/ruby" -ropenssl -rpsych -rzlib -e 'print RUBY_VERSION' 2>&1); then
+          skip="does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: $out"
+        elif [ "$out" != "$version" ]; then
+          skip="printed $out as its version"
+        elif ! out=$("$link/arm64/bin/gem" --version 2>&1); then
+          skip="gem --version does not run: $out"
+        fi
+        rm -f "$link"
       fi
       if [ -n "$skip" ]; then
         rm -rf "$dest"
         rmdir "$TC/Ruby" 2> /dev/null
-        say "skipped Ruby $version $skip"
+        say "skipped Ruby $version $(printf '%s\n' "$skip" | head -n 1)"
         return 0
       fi
-      link=$RUNNER_TC/Ruby/$version
-      if present "$link"; then
-        "$SUDO" -n mv "$link" "$link.sand-aside" > /dev/null 2>&1 || stop 8 "$title $version: cannot move $link aside"
-      fi
-      ln -s "$dest" "$link" || stop 8 "$title $version: cannot link $link"
-      out=$("$link/arm64/bin/ruby" -e 'print RUBY_VERSION' 2>&1)
-      rc=$?
-      rm -f "$link"
-      [ "$rc" = 0 ] && [ "$out" = "$version" ] || stop 8 "$title $version does not run from /Users/runner/hostedtoolcache: $out"
       touch "$dest/arm64.complete"
+      say "needs Ruby $version $needs"
       ;;
     *)
       stop 8 "plan.tsv line ${SAND_TCB_LINE} is not a tool"
