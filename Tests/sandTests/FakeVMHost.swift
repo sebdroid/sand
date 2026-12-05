@@ -25,6 +25,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var vms: [String: Bool] = [:]
     private var tartFailures: [String: (times: Int, stderr: String)] = [:]
     private var ociImages: Set<String>?
+    private var tartRuns: [[String]] = []
+    private var remotes: [String] = []
 
     init(vmName: String, tracksClones: Bool = false, log: EventLog? = nil) {
         self.vmName = vmName
@@ -73,6 +75,16 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { ipHandlers[wait] = handler }
     }
 
+    /// The arguments of every `tart run`, in order.
+    var tartRunArguments: [[String]] {
+        lock.withLock { tartRuns }
+    }
+
+    /// What every ssh and scp call sent to the guest, in order: ssh's remote command and scp's destination.
+    var remoteCommands: [String] {
+        lock.withLock { remotes }
+    }
+
     func callCount(_ match: String) -> Int {
         lock.withLock { calls[match, default: 0] }
     }
@@ -87,6 +99,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         }
         let remote = arguments.last ?? ""
         let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+            remotes.append(remote)
             guard let entry = execHandlers.first(where: { remote.contains($0.match) }) else {
                 return (nil, 0)
             }
@@ -108,6 +121,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             let name = arguments.dropFirst().first ?? vmName
             log?.append("tart run \(name)")
             lock.withLock {
+                tartRuns.append(arguments)
                 vmRunning = true
                 if tracksClones {
                     vms[name] = true
@@ -125,6 +139,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         }
         let remote = arguments.last ?? ""
         let (handler, call) = lock.withLock { () -> (LinesStartHandler?, Int) in
+            remotes.append(remote)
             guard let entry = startHandlers.first(where: { remote.contains($0.match) }) else {
                 return (nil, 0)
             }

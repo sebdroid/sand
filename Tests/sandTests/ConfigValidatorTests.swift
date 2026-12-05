@@ -206,4 +206,96 @@ struct ConfigValidatorTests {
             message: "runner runner-1: provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."
         )))
     }
+
+    private func shareIssues(
+        share: Bool? = true,
+        github: Bool = true,
+        host: String = "/tmp/sand-cache",
+        guest: String? = "macos",
+        mounts: [Config.DirectoryMount] = []
+    ) throws -> [ConfigValidationIssue] {
+        let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        let provisioner = github
+            ? Config.Provisioner(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "acme", repository: nil, privateKeyPath: keyURL.path, runnerName: "runner-1", extraLabels: nil))
+            : Config.Provisioner(type: .script, script: .init(run: "run.sh"), github: nil)
+        let runner = Config.RunnerConfig(
+            name: "runner-1",
+            vm: Config.VM(
+                source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
+                hardware: nil,
+                mounts: mounts,
+                cache: Config.Cache(hostPath: host, name: nil, share: share),
+                run: .default,
+                diskSizeGb: nil,
+                ssh: .standard,
+                guest: guest
+            ),
+            provisioner: provisioner,
+            preRun: nil,
+            postRun: nil,
+            stopAfter: 1,
+            healthCheck: Config.HealthCheck(command: "true")
+        )
+        return ConfigValidator().validate(Config(runners: [runner]))
+    }
+
+    @Test func cacheShareRules() throws {
+        let cache = try TemporaryFolders.make("cache")
+        let inside = cache.appendingPathComponent("inside")
+        let parent = cache.deletingLastPathComponent().path
+
+        #expect(try shareIssues() == [])
+        #expect(try shareIssues(github: false) == [
+            .init(severity: .error, message: "runner runner-1: vm.cache.share needs a github provisioner; a script runner installs no Actions runner.")
+        ])
+        #expect(try shareIssues(share: false, github: false) == [
+            .init(severity: .warning, message: "runner runner-1: vm.cache is set but provisioner is not github; cache will be ignored.")
+        ])
+        #expect(try shareIssues(mounts: [.init(hostPath: "/tmp/tools", name: "Sand-Actions-Runner", mode: .ro)]) == [
+            .init(severity: .error, message: "runner runner-1: vm.mounts name Sand-Actions-Runner is the name of the runner share while vm.cache.share is on; give the mount another name.")
+        ])
+        #expect(try shareIssues(share: false, mounts: [.init(hostPath: "/tmp/tools", name: "sand-actions-runner", mode: .ro)]) == [])
+        #expect(try shareIssues(host: "/tmp/a:b") == [
+            .init(severity: .error, message: "runner runner-1: vm.cache.host must not contain ':' while vm.cache.share is on, because tart run --dir reads ':' as a separator: /tmp/a:b.")
+        ])
+        #expect(try shareIssues(guest: nil) == [
+            .init(severity: .warning, message: "runner runner-1: vm.cache.share: sand cannot tell whether this VM boots macOS or Linux before it starts (vm.guest is not set), so it copies the runner in until it can. Set vm.guest to use the share from the first boot.")
+        ])
+
+        let containing = [Config.DirectoryMount(hostPath: parent, name: "all", mode: .rw)]
+        #expect(try shareIssues(host: cache.path, guest: "linux", mounts: containing) == [
+            .init(severity: .error, message: "runner runner-1: vm.mounts \(parent) is writable and contains the runner cache \(cache.path), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move vm.cache.host elsewhere.")
+        ])
+        #expect(try shareIssues(share: false, host: cache.path, guest: "linux", mounts: containing) == [
+            .init(severity: .warning, message: "runner runner-1: vm.mounts \(parent) is writable and contains the runner cache \(cache.path); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere.")
+        ])
+        let within = [Config.DirectoryMount(hostPath: inside.path, name: "inside", mode: .rw)]
+        #expect(try shareIssues(host: cache.path, guest: "linux", mounts: within) == [
+            .init(severity: .error, message: "runner runner-1: vm.mounts \(inside.path) is writable and inside the runner cache \(cache.path), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move the mount out of vm.cache.host.")
+        ])
+        #expect(try shareIssues(share: false, host: cache.path, guest: "linux", mounts: within) == [])
+        #expect(try shareIssues(host: cache.path, mounts: [.init(hostPath: parent, name: "all", mode: .ro)]) == [])
+
+        let writable = [Config.DirectoryMount(hostPath: "/tmp/data", name: "data", mode: .rw)]
+        #expect(try shareIssues(mounts: writable) == [
+            .init(severity: .error, message: "runner runner-1: vm.mounts /tmp/data is writable while vm.cache.share is on; a macOS guest sees it on the same shared device as the runner, so a job might link a runner file into it and change what later VMs run. Set mode: ro, or turn vm.cache.share off for this VM.")
+        ])
+        #expect(try shareIssues(guest: "linux", mounts: writable) == [])
+        #expect(try shareIssues(share: false, mounts: writable) == [])
+    }
+
+    @Test func theFullFixtureSetsShareToNoEffect() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("fixtures/sample_full_config.yml")
+        let text = try String(contentsOf: fixture, encoding: .utf8)
+        #expect(text.contains("        share: false\n"))
+        let without = try writeTempFile(contents: text.replacingOccurrences(of: "        share: false\n", with: ""), suffix: ".yml")
+        let withKey = try Config.load(path: fixture.path)
+        #expect(withKey.runners.compactMap { $0.vm.cache?.share } == [false])
+        #expect(ConfigValidator().validate(withKey).map(\.message) == ConfigValidator().validate(try Config.load(path: without.path)).map(\.message))
+    }
 }

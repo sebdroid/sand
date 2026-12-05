@@ -57,4 +57,13 @@ struct GitHubProvisionerTests {
         let name = GitHubProvisioner.uniqueRunnerName(base: "runner-1")
         #expect(name.wholeMatch(of: /runner-1-[0-9a-f]{5}/) != nil)
     }
+
+    @Test func assembledScriptsSkipTheExtract() {
+        let provisioner = GitHubProvisioner()
+        let token = provisioner.script(config: config(), host: .dotCom, runnerName: "runner-1-0a1b2", runnerToken: "token", assembled: true)
+        #expect(token == provisioner.script(config: config(), host: .dotCom, runnerName: "runner-1-0a1b2", runnerToken: "token").dropFirst(3).map { $0 })
+        #expect(!token.contains { $0.contains("tar xzf") || $0.contains("rm -rf") })
+        #expect(provisioner.jitScript(encodedJITConfig: "jit", assembled: true) == ["~/actions-runner/run.sh --jitconfig 'jit'"])
+        #expect(provisioner.jitScript(encodedJITConfig: "jit") == provisioner.extractCommands + ["~/actions-runner/run.sh --jitconfig 'jit'"])
+    }
 }

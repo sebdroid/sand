@@ -274,21 +274,29 @@ struct Config: Decodable, Sendable {
 
         let hostPath: String
         let name: String?
+        let share: Bool?
 
-        init(hostPath: String, name: String?) {
+        var sharesRunner: Bool {
+            share == true
+        }
+
+        init(hostPath: String, name: String?, share: Bool? = nil) {
             self.hostPath = hostPath
             self.name = name
+            self.share = share
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.hostPath = try container.decode(String.self, forKey: .host)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
+            self.share = try container.decodeIfPresent(Bool.self, forKey: .share)
         }
 
         private enum CodingKeys: String, CodingKey {
             case host
             case name
+            case share
         }
     }
 
@@ -645,7 +653,7 @@ struct Config: Decodable, Sendable {
     }
 
     private func expandCache(_ cache: Cache) -> Cache {
-        Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name)
+        Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name, share: cache.share)
     }
 
     private func expandVM(_ vm: VM) -> VM {

@@ -270,21 +270,33 @@ final class OnDemandFixture: Sendable {
     let job: QueuedJob
     private let healthy = HealthFlag()
 
-    init(healthCheckDelay: TimeInterval = 3_600, recheck: JobRecheck? = nil, stateCalls: StateFileCalls = .system) async throws {
+    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `share`, `guest` and
+    /// `mounts` go into the VM's config, and `uname` is what the guest answers.
+    init(
+        healthCheckDelay: TimeInterval = 3_600,
+        recheck: JobRecheck? = nil,
+        stateCalls: StateFileCalls = .system,
+        cache: URL? = nil,
+        share: Bool? = nil,
+        guest: String? = nil,
+        mounts: [Config.DirectoryMount] = [],
+        uname: String = "Darwin\narm64\n",
+        logSink: LogFileSink? = nil
+    ) async throws {
         let directory = TemporaryFolders.path("on-demand")
-        let cache = try verifiedRunnerCache(in: directory)
+        let cache = try cache ?? verifiedRunnerCache(in: directory)
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
         registrations = FakeRegistrations(log: log)
         demand = FakeDemandSource(answer: recheck)
         listener = FakeListener(log: log)
-        host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        host.onExec("uname -s") { _ in succeeded(uname) }
         host.onExec(Self.healthCommand) { [healthy] _ in
             succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(healthy.passes ? 0 : 1)\n")
         }
         host.onStart("run.sh", withLines: { [listener] _, lines in listener.handle(lines) })
 
-        let logger = Logger(label: "test", minimumLevel: .critical)
+        let logger = Logger(label: "test", minimumLevel: logSink == nil ? .critical : .info, sink: logSink)
         let tart = Tart(processRunner: host, logger: logger)
         let provisioner = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: "macos-27", extraLabels: ["macos-27"])
         let config = Config.RunnerConfig(
@@ -292,11 +304,12 @@ final class OnDemandFixture: Sendable {
             vm: Config.VM(
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
-                mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil),
+                mounts: mounts,
+                cache: Config.Cache(hostPath: cache.path, name: nil, share: share),
                 run: .default,
                 diskSizeGb: nil,
-                ssh: .standard
+                ssh: .standard,
+                guest: guest
             ),
             provisioner: .init(type: .github, script: nil, github: provisioner),
             preRun: nil,
@@ -310,6 +323,7 @@ final class OnDemandFixture: Sendable {
             imageRefresh: nil,
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            guestDetector: GuestOSDetector(tartHome: directory.appendingPathComponent("tart")),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: control,
             sshRetryDelays: [0.01],

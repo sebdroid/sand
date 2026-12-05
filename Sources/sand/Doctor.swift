@@ -97,11 +97,20 @@ struct Doctor: AsyncParsableCommand {
             var issues = validator.validate(config)
             issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
+            issues.append(contentsOf: Self.checkRunnerShare(config))
             return (config, issues)
         } catch {
             let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
             return (nil, problems.map { ConfigValidationIssue(severity: .error, message: $0) })
         }
+    }
+
+    static func checkRunnerShare(_ config: Config, tar: String = "/usr/bin/tar") -> [ConfigValidationIssue] {
+        let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        guard vms.contains(where: { $0.cache?.sharesRunner == true }), !FileManager.default.isExecutableFile(atPath: tar) else {
+            return []
+        }
+        return [.init(severity: .error, message: "vm.cache.share unpacks the runner on this Mac with \(tar), which is missing or not executable.")]
     }
 
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {

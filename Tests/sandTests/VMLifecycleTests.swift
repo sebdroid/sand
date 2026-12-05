@@ -35,6 +35,7 @@ private func makeLifecycle(
         imageRefresh: nil,
         runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(),
+        guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
         coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
         control: control,
         sshRetryDelays: [],

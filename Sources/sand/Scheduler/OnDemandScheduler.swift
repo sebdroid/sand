@@ -776,6 +776,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             imageRefresh: environment.imageRefresh?.refreshes(route.source) == true ? environment.imageRefresh : nil,
             runnerVersionResolver: environment.runnerVersionResolver,
             runnerCache: environment.runnerCache,
+            guestDetector: environment.guestDetector,
             coordinator: VMShutdownCoordinator(destroyer: destroyer, logger: hostLogger),
             control: control,
             sshRetryDelays: environment.sshRetryDelays,

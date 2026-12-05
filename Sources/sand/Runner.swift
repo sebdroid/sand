@@ -131,6 +131,7 @@ struct Runner: Sendable {
             imageRefresh: imageRefresh,
             runnerVersionResolver: runnerVersionResolver,
             runnerCache: runnerCache,
+            guestDetector: guestDetector,
             coordinator: shutdownCoordinator,
             control: control,
             sshRetryDelays: sshRetryDelays,
@@ -281,9 +282,10 @@ struct Runner: Sendable {
             return .drained
         }
         await report(.booting)
+        let share = try await lifecycle.prepareRunnerShare(name: name)
         let directoryMounts = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         let ssh: SSHClient
-        switch try await lifecycle.boot(name: name, mounts: directoryMounts) {
+        switch try await lifecycle.boot(name: name, mounts: directoryMounts + (share.map { [$0.mount] } ?? [])) {
         case let .ready(_, _, readySSH):
             ssh = readySSH
         case .ipNotReady:
@@ -378,7 +380,7 @@ struct Runner: Sendable {
                 if let drain, await drain.draining {
                     return await stopForDrain(healthCheckTask, reason: "reload drain: not installing the runner")
                 }
-                let platform = try await lifecycle.installRunner(ssh: ssh)
+                let install = try await lifecycle.installRunner(ssh: ssh, share: share)
                 if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
                     return await stopForDrain(healthCheckTask, reason: "reload drain: not registering")
                 }
@@ -389,18 +391,19 @@ struct Runner: Sendable {
                         config: githubConfig,
                         host: github.host,
                         runnerName: runnerName,
-                        runnerToken: registrationToken
+                        runnerToken: registrationToken,
+                        assembled: install.assembled
                     )
                     secret = registrationToken
                     await drain?.registered(name: runnerName, id: nil)
                 } else {
                     let runner = try await github.jitRunner(
                         name: runnerName,
-                        labels: GitHubProvisioner.labels(platform: platform, extraLabels: githubConfig.extraLabels),
+                        labels: GitHubProvisioner.labels(platform: install.platform, extraLabels: githubConfig.extraLabels),
                         runnerGroup: githubConfig.runnerGroup
                     )
                     secret = runner.encodedConfig
-                    commands = provisioner.jitScript(encodedJITConfig: secret)
+                    commands = provisioner.jitScript(encodedJITConfig: secret, assembled: install.assembled)
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await report(.started(runnerName: runnerName))

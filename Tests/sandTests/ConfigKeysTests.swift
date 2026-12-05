@@ -163,6 +163,28 @@ struct ConfigKeysTests {
             #expect(ConfigKeys.issues(yaml: contents).isEmpty, "\(file)")
         }
     }
+
+    @Test func cacheShareIsAKnownKey() throws {
+        let yaml = """
+        runners:
+          - name: slot
+            vm:
+              source:
+                type: local
+                name: golden
+              cache:
+                host: /tmp/sand-cache
+                %@: true
+            provisioner:
+              type: script
+              config:
+                run: "true"
+        """
+        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "share")) == [])
+        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "shared")) == [
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.shared'; did you mean 'vm.cache.share'?")
+        ])
+    }
 }
 
 @Suite(.removesTemporaryFolders)
