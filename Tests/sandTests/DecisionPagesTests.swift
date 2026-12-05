@@ -62,7 +62,7 @@ struct DecisionPagesTests {
         #expect(guide.contains("`tart refuses vm.hardware.ramGb: \"<Tart's message>\"`"))
     }
 
-    @Test(arguments: pages)
+    @Test(arguments: pages + ["docs/ec2-mac.md"])
     func everyLinkToThisRepositoryLeadsToAFileAndHeadingThatExist(_ page: String) throws {
         let markdown = try Self.read(page)
         let directory = Self.root.appendingPathComponent(page).deletingLastPathComponent()
