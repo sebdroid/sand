@@ -82,17 +82,15 @@ Every command takes `--config <path>`. Without it, sand looks for the config as 
 
 ## Exit codes
 
-sand exits with one of these codes:
-
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | The work failed, `validate` or `doctor` found an error, or `destroy` left a recorded on-demand runner in place, for example because another `sand run` holds the state file or the file cannot be read. |
+| 1 | The work failed, `validate` or `doctor` found an error, or `destroy` left a recorded on-demand runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
-| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use, and a `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
-| 128 + N | Stopped by signal N: 130 for SIGINT and 143 for SIGTERM. SIGHUP starts a reload instead of stopping sand. |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 128 + N | Stopped by signal N: 130 for SIGINT and 143 for SIGTERM. SIGHUP starts a reload instead. |
 
-On SIGINT or SIGTERM, sand stops its runners, destroys their VMs and removes their GitHub registrations before it exits. A job that is still running is lost. sand gives up on the cleanup after 45 seconds, and a second signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) has more on exit codes and error messages.
+On SIGINT or SIGTERM, sand destroys its VMs and removes their GitHub registrations before it exits, and a job that is still running is lost. sand gives up on the cleanup after 45 seconds, and a second signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
 
 ## Where files live
 
@@ -136,17 +134,17 @@ To write the log to a file as well, pass `--log-file <path>` or set `SAND_LOG_FI
 > [!WARNING]
 > Only a sand whose `sand run --help` lists `--watch-config` can reload. An older sand stops at once on SIGHUP, and the jobs it was running are lost.
 
-Start sand with `--watch-config`, and it checks the config file every 5 seconds and reloads when the file's content changes:
+With `--watch-config`, sand checks the config file every 5 seconds and reloads when its content changes:
 
 ```sh
 sand run --watch-config
 ```
 
-With or without the flag, sending the running sand SIGHUP makes it reload once, for example with `pkill -HUP -x sand`. SIGHUP reloads even when the file has not changed, which is how sand picks up a rotated GitHub App key or a newer sand installed at the path it was started from.
+SIGHUP makes sand reload once, even when the file has not changed, which is how it picks up a rotated GitHub App key or a newer sand installed at the same path. `pkill -HUP -x sand` sends it.
 
-sand first checks the new config the way a start would. If the check fails, sand logs why and keeps serving with the config it has. Unlike a start, a reload refuses a config with a key that sand does not know, so while the running config has such a key, sand refuses every reload until you fix it.
+sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
 
-When the check passes, sand takes no new jobs, removes its idle runners, lets running jobs finish, and then restarts itself in the same process on the new config. Queued jobs wait until then. The restart keeps the command line and environment that sand started with, so changing either of them needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
+When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
 
 ## Configuration
 
@@ -188,7 +186,7 @@ github:
     organizations: [my-org]
 ```
 
-Keep the key readable only by you, as the Quick start does with `chmod 600`, because `sand validate` warns when other users have any access to it. The numeric App ID also works, as `appId` in place of `clientId`. A `runners` entry names the App under `provisioner.config` with the same `clientId` and `privateKeyPath`, but it takes one `organization`, an optional `repository` in that organization, and a `runnerName`, as the [runners entry example](#runners-entries) shows.
+Keep the key readable only by you, as the Quick start does with `chmod 600`, because `sand validate` warns when other users can access it. You can give the numeric App ID as `appId` instead.
 
 When registering the App, the **minimum required permissions** are each of these that applies to your config:
 
@@ -196,25 +194,25 @@ When registering the App, the **minimum required permissions** are each of these
 - Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. A `runners` entry that names an `organization` and no `repository` needs it too. It covers the whole organization, whatever repositories the App is installed on.
 - Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories` (or named by `repository` in a `runners` entry).
 
-A config whose routes all keep their VMs warm can leave out `Actions`, although `sand doctor --jobs` still asks for it. GitHub adds the repository permission `Metadata` (read-only) by itself. `sand doctor --jobs` prints the permissions each installation has next to the ones sand needs.
+`sand doctor --jobs` asks for `Actions` even when every route keeps its VMs warm. GitHub adds the repository permission `Metadata` (read-only) by itself.
 
-_Note on runner groups:_ the repositories the App is installed on decide which queues sand reads, not which jobs a runner may take. GitHub offers a runner any waiting job whose labels match and whose repository the runner's [runner group](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) allows. Set `runnerGroup` to a group that only the right repositories can use, which works for organization runners only. Without it, runners join the organization's default group, which every private repository in the organization can use unless an owner has restricted it. Public repositories are left out by default.
+_Note on runner groups:_ installing the App on some repositories does not keep other repositories' jobs off the runners, because GitHub offers a runner any matching job that its [runner group](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) allows. Set `runnerGroup` to a group that only the right repositories can use, since every private repository in the organization can use its default group unless an owner restricts it.
 
-Each VM registers a single-use just-in-time runner, so the VM never sees a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>` and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`. A runner of a `runners` entry is named `<runnerName>-<5 hex characters>` and carries the same labels without a type name. A `github` entry whose routes all keep their VMs warm, or a `runners` entry that boots nothing on demand, can set `registration: token` to register with `config.sh` and a reusable registration token instead, and `sand validate` warns when it does.
+By default, each VM registers a single-use just-in-time runner, as [How sand works](docs/how-sand-works.md#runner-registration) explains.
 
 #### Loading the key from a key store
 
-To keep the App's key in a secrets manager or the macOS Keychain instead of a file, set `privateKeyCommand` in place of `privateKeyPath`. Its value is a list with the program first and then each argument. sand runs it without a shell and reads the key from what it prints:
+To keep the key in a secrets manager or the macOS Keychain, set `privateKeyCommand` in place of `privateKeyPath`. sand runs the listed program without a shell and reads the key from what it prints:
 
 ```yaml
 privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/github-app-private-key, --query, SecretString, --output, text]
 ```
 
-[docs/key-stores.md](docs/key-stores.md) has the commands for AWS, the Keychain and 1Password, and says when sand runs the command.
+[docs/key-stores.md](docs/key-stores.md) has the commands for AWS, the Keychain and 1Password.
 
 #### GitHub Enterprise
 
-To serve GitHub Enterprise Server or GHE.com, give a `github` entry the instance's web URL, without a path, as `serverUrl`:
+To serve GitHub Enterprise Server or GHE.com, register the App on that instance and set its web URL as `serverUrl`:
 
 ```yaml
 github:
@@ -224,7 +222,7 @@ github:
     organizations: [platform]
 ```
 
-Register the App on that instance. sand still downloads the runner from github.com and api.github.com, so the Mac needs to reach both. If the instance uses a private CA, both the Mac's System keychain and the VM image need to trust it. A `runners` entry takes `serverUrl` under `provisioner.config` in the same way.
+The Mac still has to reach github.com and api.github.com, where sand gets the Actions runner. If the instance uses a private CA, the Mac's System keychain and the VM image must both trust it. [How sand works](docs/how-sand-works.md#github-enterprise) has the rest.
 
 ### Runner types
 
@@ -280,7 +278,7 @@ The App has to be installed on every organization under `organizations`. sand wa
 
 ### On-demand runners
 
-A route boots its VMs on demand when it keeps none warm, or when it allows more VMs than it keeps warm. sand reads each server's queue every `pollInterval` and boots a VM for a queued job when the job's labels are all among the route's labels and the route has room under its caps. GitHub, not sand, decides which runner takes a job, so a VM may run a different matching job than the one it was booted for.
+A route boots its VMs on demand when it keeps none warm, or when it allows more VMs than it keeps warm. sand reads each server's queue every `pollInterval` and boots a VM for each queued job whose labels all belong to the route, while the route has room. GitHub picks the runner for each job, so a VM may run a different matching job from the one it was booted for.
 
 | Setting | Description | Default |
 | --- | --- | --- |
@@ -289,7 +287,7 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
 | `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
 
-sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so only one `sand run` with on-demand routes can run on a Mac, and a second one exits 78. A job that is still running when sand shuts down is lost. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the rest, including the cleanup after a stop.
+sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. A job still running when sand stops is lost. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
 
 ### Checking the job queue
 
@@ -401,13 +399,13 @@ runners:
         softnetBlockHost: null  # defaults to softnet; keeps jobs away from services on the Mac, false turns it off
 ```
 
-`nested: true` turns on nested virtualization in the guest, which needs a Mac and a guest that support it. `rootDiskOpts` tunes the root disk: because each VM is thrown away after its job, `caching=cached,sync=none` trades crash consistency for much faster writes in the guest.
+Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
 
-Set `softnet: true` to boot the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. sand asks the [Tart guest agent](https://github.com/openai/tart-guest-agent) for the VM's address, so the image has to include the agent, as the Cirrus Labs images do.
+`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
 
-`softnetAllow` and `softnetBlock` take Softnet rules, such as `10.20.0.0/16` or `out proto tcp @host port 8080`, where `@host` is the Mac as the VM sees it. Anything a job needs on a private address, such as a GitHub Enterprise Server, needs an allow entry. The guide _Keeping jobs away from the Mac_ explains how Softnet tracks such a connection, lists the exact rules and says how Softnet ranks them. sand only checks that an entry is not empty and has no comma, so a mistyped rule shows up as a VM that does not boot.
+Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Keeping jobs away from the Mac_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
 
-`softnetBlockHost` is on whenever `softnet` is. It blocks every connection from the guest to the Mac except name lookups, and it blocks multicast. Without it, as on Tart's default network, a job can reach any service that listens on all of the Mac's addresses, such as a dev server, a database or file sharing. To let jobs use one service on the Mac, allow its port:
+`softnetBlockHost`, which is on whenever `softnet` is, blocks multicast and every connection from the guest to the Mac except name lookups. With it set to `false`, as on Tart's default network, a job can reach any service that listens on all of the Mac's addresses. To let jobs use one service on the Mac, allow its port on `@host`, which is the Mac as the VM sees it:
 
 ```yaml
 softnetAllow: ["out proto tcp @host port 8080"]
