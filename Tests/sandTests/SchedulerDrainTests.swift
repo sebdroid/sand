@@ -45,6 +45,8 @@ struct SchedulerDrainTests {
         #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 1, waitingForGitHub: 1))
         #expect(f.lines.count("reload: stopping 1 idle or booting on-demand runners") == 1)
 
+        // The veto window starts from the clock when the delete's answer is handled, so it must not be advanced sooner.
+        try await f.waitFor("the delete's answer") { f.lines.count("deleted runner") == 1 }
         try await f.advance(.seconds(10))
         try await f.waitForPhase(Self.od2, nil)
         #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 1))
