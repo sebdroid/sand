@@ -43,7 +43,7 @@ struct Runner: Sendable {
     private let carriedRuns: Int
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
-    private let slotSettled = SlotSettled()
+    private let slotSettled = Flag()
     private let logger: Logger
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
@@ -259,11 +259,11 @@ struct Runner: Sendable {
 
     // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
     private func takeMacOSSlot() async throws {
-        guard let macOSSlots, !slotSettled.value else {
+        guard let macOSSlots, !slotSettled.isSet else {
             return
         }
         _ = try await macOSSlots.acquireWarm(vmName, guest: guestDetector.guest(for: config.vm), logger: logger)
-        slotSettled.settle()
+        slotSettled.set()
     }
 
     private func runOnce() async throws -> IterationOutcome {
@@ -360,9 +360,15 @@ struct Runner: Sendable {
                 }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
+                let deregistered = Flag()
+                // The coordinator tries again once the VM is gone, and GitHub's list can still show a runner just deleted.
                 await shutdownCoordinator.setDeregistration { [github, logger] in
+                    guard !deregistered.isSet else {
+                        return
+                    }
                     do {
                         if try await github.deleteRunner(named: runnerName) {
+                            deregistered.set()
                             logger.info("deregistered runner \(runnerName)")
                         }
                     } catch {
@@ -584,15 +590,15 @@ struct Runner: Sendable {
     }
 }
 
-private final class SlotSettled: Sendable {
-    private let settled = Mutex(false)
+private final class Flag: Sendable {
+    private let state = Mutex(false)
 
-    var value: Bool {
-        settled.withLock { $0 }
+    var isSet: Bool {
+        state.withLock { $0 }
     }
 
-    func settle() {
-        settled.withLock { $0 = true }
+    func set() {
+        state.withLock { $0 = true }
     }
 }
 
