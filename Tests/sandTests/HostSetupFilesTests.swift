@@ -573,6 +573,15 @@ struct HostSetupFilesTests {
         #expect(try Script("sand-host-bootstrap.sh").body(of: "runner_watches_config").contains { $0.contains("*\" --watch-config \"*") })
     }
 
+    @Test func theKeyStoreCheckUnderLaunchdUsesThePathTheJobSets() throws {
+        let plist = try Script("dev.sand.runner.plist").lines.map { $0.trimmingCharacters(in: .whitespaces) }
+        let key = try #require(plist.firstIndex(of: "<key>PATH</key>"))
+        let path = plist[key + 1].replacingOccurrences(of: "<string>", with: "").replacingOccurrences(of: "</string>", with: "")
+        let check = try #require(Self.codeBlocks(try Self.guide("key-stores.md")).first { $0.contains("env -i") })
+
+        #expect(path.hasPrefix("/") && check.contains(" PATH=\(path) "), "\(path)")
+    }
+
     // MARK: sand-guest-imds.pf
 
     static func pfRules() throws -> [String] {
