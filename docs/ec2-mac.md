@@ -86,21 +86,55 @@ If your secrets do not share a prefix, for example because Terraform already cre
 
 With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
 
-Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
+Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, or name the key with `privateKeyCommand` as the next section describes.
 
 ### Loading the key without a file
 
-The `configure` phase fetches the GitHub App key into `~/.config/sand/github-app.pem`, and `privateKeyPath` points sand at that file. A host that would rather not keep the key in a file can set `privateKeyCommand` instead, and sand then runs the AWS CLI to fetch the key whenever it loads it, which is at start, at a reload and when GitHub rejects the App's token. The AWS CLI gets the instance role's credentials from instance metadata ([credential precedence](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)):
+By default the `configure` phase fetches the GitHub App key into `~/.config/sand/github-app.pem`, and `privateKeyPath` points sand at that file. With `--key-route command` (`KEY_COMMAND=1` in `user-data.sh`), `configure` fetches only the config and writes no key file. The config then names the key with `privateKeyCommand`, and sand runs that command whenever it loads the key, which is at start, at a reload and when GitHub rejects the App's token, and keeps only the parsed key in memory, as [key-stores.md](key-stores.md) describes. The AWS CLI in the command gets the instance role's credentials from instance metadata ([credential precedence](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)).
+
+This is the [example config](#an-example-config) with the key read from Secrets Manager. It is kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml), where the tests load and validate it:
 
 ```yaml
-privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, <region>, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
+runnerTypes:
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
+    organizations: [my-org]
+    runnerGroup: sand
 ```
 
-The role needs `secretsmanager:GetSecretValue` on that secret, which the Secrets Manager policy above grants, or `ssm:GetParameter` for the Parameter Store command in [key-stores.md](key-stores.md), and `kms:Decrypt` as well for a customer managed key. Keep `--region` in the command: the AWS CLI needs a region, and it takes one from `--region`, `AWS_REGION`, `AWS_DEFAULT_REGION` or a profile ([how the AWS CLI picks the region](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-troubleshooting.html)), none of which the [job definition](ec2-mac/dev.sand.runner.plist) sets. Use the path that `command -v aws` prints on the host for the program, and run `sand doctor --config ~/sand.yml` as the run user to try the command before you restart sand.
+For Parameter Store, the `github` entry's key line reads:
+
+```yaml
+    privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
+```
+
+Store the config and the key as described above, and run `configure` with the store option you would use anyway and `--key-route command`. With `--ssm-prefix /sand/prod` or `--secrets-prefix sand/prod`, `configure` reads only `sand.yml` under that prefix and sand itself reads `github-app-private-key`. With secrets named one by one, give only `--config-secret` and put the key's name or ARN in the command; `--key-secret` with `--key-route command` stops with a message, because it would fetch a key that nothing writes. Without any store option, `configure` checks the `~/sand.yml` that is already in place.
+
+The role needs the same permissions as above, `ssm:GetParameter` or `secretsmanager:GetSecretValue` on the key and `kms:Decrypt` as well for a customer managed key, but sand now uses them for as long as it runs and not only during setup. Keep `--region` in the command: the AWS CLI needs a region, and it takes one from `--region`, `AWS_REGION`, `AWS_DEFAULT_REGION` or a profile ([how the AWS CLI picks the region](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-troubleshooting.html)), none of which the [job definition](ec2-mac/dev.sand.runner.plist) sets. Give the program as an absolute path, so that the command does not depend on the `PATH` the job definition sets. The AWS CLI is part of the Amazon macOS AMIs ([default packages](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html#macos-ami-default-packages)); use the path that `configure` logs as `using the AWS CLI at` when it reads a store, or that `command -v aws` prints on the host.
+
+The config decides where sand reads the key, so `configure` checks that the config and the route agree before it changes anything. On the command route it stops if any entry still names its key with `privateKeyPath`. On the file route it stops if the options would fetch a key file but every entry names its key with `privateKeyCommand`, because sand would never read that file. Earlier versions of the script wrote the file anyway, so a host that used `privateKeyCommand` with a store option now needs `--key-route command`.
+
+`configure` never looks for a key file it did not just write, and never deletes one. If a host moves from the file route to the command route, the old key file stays until you remove it, and removing it is not a change that needs a reload or a restart. Remove it only once sand runs from the new `sand.yml`, because until then a running sand still has the old config and can read the file again when GitHub rejects its token. Going back to the file route does need a reload, because the key file is then part of what sand runs from again, so run `--phase start --reload`, or give `--reload` to `--phase all`, after `configure` has written it. The `verify` phase runs `sand doctor --config ~/sand.yml` as the run user, which loads each key the way `sand run` does, so it runs the command with the instance role and stops if the key does not load. It runs with the script's environment, not with `~/.config/sand/env`, which is one more reason to keep `--region` in the command.
+
+A rotated key in the store needs a reload, `sudo launchctl kill SIGHUP system/dev.sand.runner` as in [headless-mac.md](headless-mac.md#stop-and-restart), after which sand runs the command again. `--phase start --reload` sends SIGHUP only when a file sand was started from changed, so on this route it leaves a rotated key alone.
 
 This choice also decides which row of the table under [Instance metadata](#instance-metadata) the host is in. sand runs the command every time it loads the key, so the metadata service has to stay on for as long as sand runs. The role's credentials are then behind the metadata address the whole time, that role can read the key, and the [block](#blocking-guests-from-the-metadata-address) is what keeps guests away from both. A host that fetches the key into a file once can turn the metadata service off afterwards, and then there is nothing behind that address for a guest to take. So the command keeps the key off the host's disk, and the file lets you take the role away from the host while it runs jobs.
-
-The setup script keeps handling the key file as before. With `--ssm-prefix`, `--secrets-prefix` or `--key-secret`, `configure` still writes `~/.config/sand/github-app.pem`, which sand then does not read, and with only `--config-secret` it stops unless that file exists. To keep no key file on the host, put a `sand.yml` that sets `privateKeyCommand` at `~/sand.yml` yourself and run `configure` without any of those options.
 
 ## An example config
 
@@ -139,7 +173,7 @@ The example gives no `hardware`, so each guest keeps its image's size: 4 cores a
 | Phase | What it does |
 | --- | --- |
 | `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
-| `configure` | writes `~/sand.yml` (600) and `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
+| `configure` | writes `~/sand.yml` (600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
 | `start` | loads the pf job if installed, then the sand job; it reloads the pf job when its files changed, and applies changes to sand's own files only when you pass `--reload` or `--restart` |
 | `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH; if no runner is warm, it waits instead until sand has polled GitHub for 2.5 poll intervals without logging a failed poll |
 
@@ -152,17 +186,17 @@ sudo ./sand-host-bootstrap.sh --phase start
 sudo ./sand-host-bootstrap.sh --phase verify
 ```
 
-For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
+For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. Add `--key-route command` to keep no key file on the host, as [Loading the key without a file](#loading-the-key-without-a-file) describes. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
 
 When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. What a change to the files sand was started from needs depends on the file:
 
 - A changed `sand.yml` needs nothing. The wrapper starts sand with `--watch-config`, so sand notices the new file within a few seconds, checks it, lets its running jobs finish and restarts itself on it, as the README's [Reloading the config](../README.md#reloading-the-config) describes. If the new file is invalid, sand keeps its old config and logs why, and `start` and `verify` print what sand reported. This needs a sand whose `sand run --help` lists `--watch-config`; with an older one the wrapper leaves the flag out, and a changed `sand.yml` needs `--restart` as before.
-- A rotated key or a new sand version needs `--phase start --reload`. It sends sand SIGHUP and waits until sand has let its running jobs finish and restarted itself, which can take as long as the longest running job. By default the script waits with no limit. `--reload-timeout SEC` stops the wait after that many seconds, and stopping the script does not stop the reload, which sand finishes by itself.
+- A rotated key file or a new sand version needs `--phase start --reload`. It sends sand SIGHUP and waits until sand has let its running jobs finish and restarted itself, which can take as long as the longest running job. By default the script waits with no limit. `--reload-timeout SEC` stops the wait after that many seconds, and stopping the script does not stop the reload, which sand finishes by itself.
 - A changed plist or `sand-launch.sh`, or a change to `~/.config/sand/env`, needs `--phase start --restart`, because a reload keeps the arguments and environment the wrapper gave sand. A restart stops sand's VMs and any job in them.
 
 Without `--reload` or `--restart`, `start` stops with a message before it changes anything, and `--phase all` stops before it installs anything. The script does not track `~/.config/sand/env`, so restart sand yourself after you change it. Once you have turned the metadata service off, as under [Hardening](#hardening), leave out the store options, and `configure` keeps the files that are already in place.
 
-To pick up a change in Parameter Store or Secrets Manager without logging in to the host, run the `configure` phase with the same store options on a timer, for example from a root launchd job with a `StartInterval`. `configure` replaces `sand.yml` only when its content differs, and sand then reloads it by itself. A key that `configure` replaces this way still needs `--phase start --reload` before sand uses it.
+To pick up a change in Parameter Store or Secrets Manager without logging in to the host, run the `configure` phase with the same options on a timer, including `--key-route command` on a host that uses it, for example from a root launchd job with a `StartInterval`. `configure` replaces `sand.yml` only when its content differs, and sand then reloads it by itself. A key that `configure` replaces this way still needs `--phase start --reload` before sand uses it.
 
 ## User data
 
@@ -174,11 +208,18 @@ To pick up a change in Parameter Store or Secrets Manager without logging in to 
 | `FILES_SHA256` | `shasum -a 256 docs/ec2-mac/SHA256SUMS` at that commit |
 | `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
 | `REGION` | the region of the parameters or secrets |
-| `SSM_PREFIX` or `SECRETS_PREFIX` | the prefix in the store you use, for example `/sand/prod` for Parameter Store or `sand/prod` for Secrets Manager; leave the other one empty |
-| `KEY_SECRET`, `CONFIG_SECRET` | instead of a prefix, the name or ARN of each secret in Secrets Manager; leave one empty only if the AMI already holds that file for `ec2-user` |
 | `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
-| `SOFTNET` | `1` to install Softnet |
-| `BLOCK_IMDS` | `1` (the default) to pass `--block-imds` |
+
+Below them, each choice is a line you leave in or comment out, with a sentence above it that says what it does:
+
+| Choice | Lines |
+| --- | --- |
+| where the config and the key are stored | uncomment one of `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET`, and change the names if yours differ; leave `KEY_SECRET` or `CONFIG_SECRET` commented only if the AMI already holds that file for `ec2-user` |
+| how sand gets the key | `KEY_FILE=1` (the default) writes the key file, and `KEY_COMMAND=1` instead passes `--key-route command`; leave exactly one in |
+| Softnet | uncomment `SOFTNET=1` to install it |
+| the metadata block | `BLOCK_IMDS=1` (the default) passes `--block-imds`; comment it out to leave the block off |
+
+The script stops before it downloads anything if no store line or more than one is left in, if both or neither of `KEY_FILE` and `KEY_COMMAND` are, or if `KEY_COMMAND` is in together with `KEY_SECRET`, and its message names the lines to change.
 
 Its output goes to `/var/log/sand-bootstrap.log`. User data runs once per instance, so re-run phases by hand to change a running host. If you change a file in `docs/ec2-mac/`, regenerate the checksums:
 

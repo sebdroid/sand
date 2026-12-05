@@ -9,11 +9,29 @@ struct EC2ExampleConfigTests {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     private static let fixture = root.appendingPathComponent("fixtures/sample_runner_types_ec2_mac.yml")
+    private static let keyCommandFixture = root.appendingPathComponent("fixtures/sample_runner_types_ec2_mac_key_command.yml")
 
-    @Test func theEC2GuideShowsTheFixtureAsItIs() throws {
-        let fixture = try String(contentsOf: Self.fixture, encoding: .utf8)
+    @Test(arguments: [fixture, keyCommandFixture])
+    func theEC2GuideShowsTheFixtureAsItIs(_ path: URL) throws {
+        let fixture = try String(contentsOf: path, encoding: .utf8)
         let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/ec2-mac.md"), encoding: .utf8)
         #expect(guide.contains("```yaml\n\(fixture)```\n"))
+    }
+
+    // The bootstrap's command route stops while any line names privateKeyPath, so the example names none.
+    @Test func theCommandRouteExampleIsTheSameConfigWithTheKeyFromSecretsManager() throws {
+        let plain = try String(contentsOf: Self.fixture, encoding: .utf8)
+        let yaml = try String(contentsOf: Self.keyCommandFixture, encoding: .utf8)
+        let command = ["/usr/local/bin/aws", "secretsmanager", "get-secret-value", "--region", "us-east-1", "--secret-id",
+                       "sand/prod/github-app-private-key", "--query", "SecretString", "--output", "text"]
+        #expect(!yaml.contains("privateKeyPath"))
+        #expect(yaml.replacingOccurrences(of: "privateKeyCommand: [\(command.joined(separator: ", "))]", with: "privateKeyPath: ~/.config/sand/github-app.pem") == plain)
+
+        let config = try Config.load(data: Data(yaml.utf8))
+        #expect(ConfigValidator().validate(config).isEmpty)
+        #expect(config.github.map(\.privateKeyCommand) == [command])
+        #expect(config.github.allSatisfy { $0.privateKeyPath == nil })
+        #expect(RunPlan(config: config, only: [], guest: { $0.guestOverride }).servesOnDemand)
     }
 
     @Test func theExampleIsValidServesOnDemandAndKeepsEveryRunnerAwayFromTheMac() throws {

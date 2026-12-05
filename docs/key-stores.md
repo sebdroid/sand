@@ -28,6 +28,8 @@ privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --regi
 
 The AWS CLI is part of the Amazon macOS AMIs and gets the role's credentials from instance metadata. Check its path with `command -v aws`.
 
+On an EC2 Mac set up with the bootstrap script, `--key-route command` sets the host up without a key file, as [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) describes.
+
 ## macOS Keychain
 
 Store the key once as the user sand runs as, using Apple's `security` tool. `printf` is a shell builtin and `security -i` reads its command from standard input, so the key never appears in a process's arguments:
