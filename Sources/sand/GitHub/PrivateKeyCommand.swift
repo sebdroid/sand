@@ -319,9 +319,19 @@ final class KeyCommandGroups: @unchecked Sendable {
         }
     }
 
-    // For a path that exits right after. The lock is held throughout, so no leader is reaped while its group is signalled.
+    // For a path that may go on, such as a process replacement. The lock is held throughout, so no leader is reaped
+    // while its group is signalled.
     func stopAll(grace: TimeInterval = PrivateKeyCommand.defaultKillGrace) {
         lock.withLock { stopLocked(grace: grace) }
+    }
+
+    // For a signal's exit: as a guard's, a stopped command's thread never returns, so its caller cannot report the
+    // failure and exit with a code of its own first.
+    func stopAllForExit(grace: TimeInterval) {
+        lock.withLock {
+            exiting = true
+            stopLocked(grace: grace)
+        }
     }
 
     private func stopLocked(grace: TimeInterval) {

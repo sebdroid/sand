@@ -36,6 +36,7 @@ struct VMLifecycle: Sendable {
     let healthCheckProbeTimeout: TimeInterval
     let logger: Logger
     let vmLogger: Logger
+    var runningVMs = RunningVMs.shared
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
 
     func prepareSource() async throws {
@@ -132,8 +133,10 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "tart run failed")
             throw error
         }
+        runningVMs.started(name)
         Task {
             await logTartRunExit(tartRun, name: name)
+            runningVMs.stopped(name)
         }
         logger.info("wait for VM IP")
         let ip: String
