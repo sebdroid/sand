@@ -213,15 +213,21 @@ struct ToolCacheLeftovers: Sendable {
 
     // At start: every image sand keeps state for, and every builder VM, whether the config still names its image or
     // not. A guard another process holds means that process is building, and its leftovers are its own.
-    func cleanAll(listed: [Tart.ListedVM]?) async {
+    // Returns the builds another process runs.
+    @discardableResult
+    func cleanAll(listed: [Tart.ListedVM]?) async -> [ToolCacheGuard.Record] {
         var listed = listed
         if listed == nil {
             listed = try? await tart.list()
         }
         var cleaned = Set<String>()
-        for (_, image) in ToolCacheGuard.knownImages(root: root) {
+        var busy: [ToolCacheGuard.Record] = []
+        for (directory, image) in ToolCacheGuard.knownImages(root: root) {
             guard case .held(let held) = ToolCacheGuard.acquire(root: root, image: image) else {
                 cleaned.insert(ToolCacheBuildSpec.builderVM(image: image))
+                if let record = ToolCacheGuard.read(directory) {
+                    busy.append(record)
+                }
                 continue
             }
             await clean(image: image, listed: listed)
@@ -240,6 +246,7 @@ struct ToolCacheLeftovers: Sendable {
                 logger.info("tool cache build: removed the builder VM \(vm.name), which no image sand knows of uses")
             }
         }
+        return busy
     }
 }
 

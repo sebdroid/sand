@@ -29,17 +29,23 @@ struct ToolCacheDisk: Sendable {
     let clone: Clone
     let volume: Volume
     let refusals: ToolCacheRefusals
+    let attachment: ToolCacheAttachment
+    let building: ToolCacheBuildStatus
 
     init(
         detector: GuestOSDetector,
         clone: @escaping Clone = ToolCacheDisk.systemClone,
         volume: @escaping Volume = ToolCacheDisk.device,
-        refusals: ToolCacheRefusals = .shared
+        refusals: ToolCacheRefusals = .shared,
+        attachment: ToolCacheAttachment = .flockOnly,
+        building: ToolCacheBuildStatus = .shared
     ) {
         self.detector = detector
         self.clone = clone
         self.volume = volume
         self.refusals = refusals
+        self.attachment = attachment
+        self.building = building
     }
 
     static func stamp(of path: String) -> Stamp? {
@@ -102,7 +108,19 @@ struct ToolCacheDisk: Sendable {
         let destination = clonePath(vm: vm, image: image)
         let skip = "VM \(vm) boots without the tool cache"
         guard let stamp = Self.stamp(of: image) else {
-            logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
+            let why = if building.isBuilding(image) {
+                "the image is being built"
+            } else if config.toolCache?.builds == true {
+                "sand has not built the image \(image) yet (sand doctor says why)"
+            } else {
+                "the image \(image) is not ready (it does not exist yet)"
+            }
+            logger.warning("\(skip): \(why)")
+            return nil
+        }
+        // An image attached on the host would give a clone the host is still writing to.
+        guard !attachment.isAttached(image, askHdiutil: config.toolCache?.builds == true) else {
+            logger.warning("\(skip): the image \(image) is attached on this Mac (opened in Finder?); eject it")
             return nil
         }
         guard !refusals.contains(image, stamp: stamp) else {

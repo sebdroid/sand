@@ -11,9 +11,13 @@ struct ToolCacheAttachment: Sendable {
 
     static let system = ToolCacheAttachment(attachedImages: { ToolCacheAttachment.hdiutilImages() })
 
-    func isAttached(_ path: String) -> Bool {
+    // A hand-made image gets only the flock test, so a boot that uses one never waits on a child process.
+    func isAttached(_ path: String, askHdiutil: Bool = true) -> Bool {
         if Self.flockHeld(path) {
             return true
+        }
+        guard askHdiutil else {
+            return false
         }
         let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         return attachedImages().contains { $0 == path || $0 == real }

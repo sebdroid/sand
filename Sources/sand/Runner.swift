@@ -2,6 +2,8 @@ import Foundation
 import Synchronization
 
 enum WarmPhase: Sendable, Equatable {
+    // The runner's slot builds the tool cache image before it boots its next VM, so it is no supply meanwhile.
+    case buildingToolCache
     case booting
     case started(runnerName: String)
     case listening
@@ -47,6 +49,7 @@ struct Runner: Sendable {
     let stopRegistrations: WarmRegistrations?
     let scriptInput: ScriptInputHolder
     let budget: RunBudget?
+    let toolCacheBuilds: ToolCacheBuilds?
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
     private let slotSettled = Flag()
@@ -126,8 +129,11 @@ struct Runner: Sendable {
         restartBackoff: RestartBackoffPolicy = .standard,
         sshFiles: SSHFileStore? = nil,
         scriptInput: ScriptInputHolder = ScriptInputHolder(),
-        budget: RunBudget? = nil
+        budget: RunBudget? = nil,
+        toolCacheBuilds: ToolCacheBuilds? = nil,
+        toolCacheAttachment: ToolCacheAttachment = .flockOnly
     ) {
+        self.toolCacheBuilds = toolCacheBuilds
         self.tart = tart
         self.scriptInput = scriptInput
         self.budget = budget ?? config.stopAfter.map { RunBudget(limit: $0, finished: carriedRuns) }
@@ -163,7 +169,7 @@ struct Runner: Sendable {
             guestDetector: guestDetector,
             coordinator: shutdownCoordinator,
             control: control,
-            toolCache: ToolCacheDisk(detector: guestDetector),
+            toolCache: ToolCacheDisk(detector: guestDetector, attachment: toolCacheAttachment),
             sshRetryDelays: sshRetryDelays,
             sshWaitInterval: sshWaitInterval,
             healthCheckProbeTimeout: healthCheckProbeTimeout,
@@ -446,6 +452,20 @@ struct Runner: Sendable {
         }
     }
 
+    // In this runner's own slot, between its last VM and its next one; a build is no run, so stopAfter and the
+    // restart backoff never see it.
+    private func buildToolCacheIfDue() async throws {
+        guard let toolCacheBuilds, macOSSlots != nil, guestDetector.guest(for: config.vm) != .linux,
+              let claim = await toolCacheBuilds.claim(for: config.vm, by: vmName) else {
+            return
+        }
+        await report(.buildingToolCache)
+        await macOSSlots?.setBuilder(claim.builderVM, in: vmName)
+        await toolCacheBuilds.build(claim, base: config, slot: "in the macOS slot of \(vmName)")
+        await macOSSlots?.setBuilder(nil, in: vmName)
+        try Task.checkCancellation()
+    }
+
     private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
@@ -456,6 +476,7 @@ struct Runner: Sendable {
         let provisionerConfig = config.provisioner
         try await prepareSource()
         try await takeHolds()
+        try await buildToolCacheIfDue()
         if let drain, !(await drain.enterBooting()) {
             logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
             return .drained

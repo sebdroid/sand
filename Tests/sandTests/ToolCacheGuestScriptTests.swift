@@ -243,6 +243,24 @@ struct ToolCacheGuestScriptTests {
         #expect(g.read(g.frameworks.appendingPathComponent("Python.framework/Versions/3.14/bin/python3.14")) == "python 3.14.10")
     }
 
+    @Test func aDiskBuiltByAnotherUIDGivesANote() throws {
+        let g = try GuestTree()
+        try g.makeVolume(marker: "1\nuid=999\nbuilt=2026-12-05T10:00:00Z\n")
+        let result = try g.run()
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.stdout.contains("SAND_TC note the tool cache was built by uid 999 and this job runs as uid \(getuid())"))
+    }
+
+    @Test func aMarkerWithoutAUIDOrWithTheJobsOwnGivesNoNote() throws {
+        for marker in ["1\n", "1\nuid=\(getuid())\n"] {
+            let g = try GuestTree()
+            try g.makeVolume(marker: marker)
+            let result = try g.run()
+            #expect(result.exitCode == 0, "\(result.stderr)")
+            #expect(!result.stdout.contains("SAND_TC note the tool cache was built"))
+        }
+    }
+
     @Test func theImagesOwnEntryWins() throws {
         let g = try GuestTree()
         try g.makeVolume()

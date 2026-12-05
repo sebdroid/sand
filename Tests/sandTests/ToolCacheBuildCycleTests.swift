@@ -30,6 +30,7 @@ final class CycleRig: Sendable {
     let image: String
     let root: URL
     let tartHome: URL
+    let jobFolder: URL
     let host: FakeVMHost
     let diskutil: FakeDiskutil
     let data: GitHubToolData
@@ -52,6 +53,7 @@ final class CycleRig: Sendable {
         self.image = image
         root = try TemporaryFolders.make("state").appendingPathComponent("tool-cache")
         tartHome = try TemporaryFolders.make("tart")
+        jobFolder = try TemporaryFolders.make("jobfolder")
         host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: tartHome)
         diskutil = FakeDiskutil(next: host)
         data = GitHubToolData()
@@ -128,7 +130,7 @@ final class CycleRig: Sendable {
             vm: Config.VM(
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
-                mounts: [Config.DirectoryMount(hostPath: "/Users/someone/work", name: "work", mode: .rw)],
+                mounts: [Config.DirectoryMount(hostPath: jobFolder.path, name: "jobfolder", mode: .rw)],
                 cache: nil,
                 run: .default,
                 diskSizeGb: 80,
@@ -183,7 +185,7 @@ struct ToolCacheBuildCycleTests {
         #expect(share.hasPrefix("sand-tool-cache-build:\(rig.files.folder.path)/cache.share-") && share.hasSuffix(":ro"))
         let disk = try #require(run.firstIndex(of: "--disk").map { run[$0 + 1] })
         #expect(disk.hasPrefix("\(rig.files.folder.path)/cache.new-") && disk.hasSuffix(".img"))
-        #expect(!run.contains { $0.contains("sync=none") || $0.contains("work") })
+        #expect(!run.contains { $0.contains("sync=none") || $0.contains("jobfolder") })
         #expect(rig.diskutil.calls.count == 1)
 
         let steps = rig.host.execCommands.compactMap { command -> String? in

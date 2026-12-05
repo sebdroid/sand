@@ -60,11 +60,11 @@ extension RunSetup: RunningSetup {
     }
 
     func stop(_ work: Task<Void, Error>) async -> Bool {
-        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger)
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, builds: toolCacheBuilds, logger: stopLogger)
     }
 
     func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
-        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger, sparingLeftovers: true)
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, builds: toolCacheBuilds, logger: stopLogger, sparingLeftovers: true)
     }
 
     // After the stop. A warm VM a killed sand left running is not this process's, so only a list finds it.

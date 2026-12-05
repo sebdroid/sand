@@ -1,0 +1,382 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+extension CycleRig {
+    func builds(elsewherePoll: TimeInterval = 60, limits: ToolCacheLimits = ToolCacheLimits(), status: ToolCacheBuildStatus = ToolCacheBuildStatus()) -> ToolCacheBuilds {
+        ToolCacheBuilds(targets: [target], environment: environment(limits: limits), root: root, status: status, elsewherePoll: elsewherePoll)
+    }
+
+    var directory: URL {
+        ToolCacheGuard.directory(root: root, image: image)
+    }
+
+    /// An image and lock file as a finished build leaves them, checked at `checkedAt`.
+    func built(fingerprint: String? = nil, contentKey: String? = nil, checkedAt: Date = Date(timeIntervalSince1970: 1_000_000), writer: ToolCacheLock.Writer = .init(pid: getpid(), config: "/etc/sand.yml")) async throws {
+        try Data("built".utf8).write(to: URL(fileURLWithPath: image))
+        let key: String
+        if let contentKey {
+            key = contentKey
+        } else {
+            key = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: data.http)).resolve(spec).contentKey
+        }
+        try ToolCacheLock(
+            fingerprint: fingerprint ?? spec.fingerprint, contentKey: key, image: toolCacheFileIdentity(image)!, builtAt: checkedAt, checkedAt: checkedAt,
+            writer: writer, builder: .init(source: "golden", vm: builderVM), defaults: .init(value: "github"),
+            tools: [.init(tool: .node, version: "24.23.0", pattern: "24.*", from: "defaults", url: GitHubToolData.downloadURL("node", "24.23.0"), bytes: 1, sha256: "s", digestChecked: false)],
+            removed: [], skipped: [], actions: .init(release: .init(tag: "v1.0.60", url: "u", bytes: 1, sha256: "s", digestChecked: true), removed: [], added: [], skipped: [])
+        ).write(to: files.lockFile)
+    }
+
+    func phase(_ builds: ToolCacheBuilds) async -> ToolCacheBuilds.Phase? {
+        await builds.phase(image)
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct ToolCacheBuildsTests {
+    // MARK: When a build runs
+
+    @Test func aMissingImageIsDueAndBecomesReadyOnlyAfterTheHostWork() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work to finish") { await rig.phase(builds) == .ready }
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.lines.count("tool cache build: \(rig.image) is due: missing") == 1)
+        #expect(ToolCacheAttempt.read(rig.directory)?.state == .running)
+        #expect(await builds.statusLine(rig.image) == "the image is being built")
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func anImageWithoutALockFileIsUsedAndNeverBuilt() async throws {
+        let rig = try CycleRig()
+        try Data("hand made".utf8).write(to: URL(fileURLWithPath: rig.image))
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .operatorImage)
+        #expect(rig.lines.count("was not built by sand (it has no lock file); sand uses it as it is and never replaces it") == 1)
+        #expect(rig.data.http.requests.isEmpty)
+    }
+
+    @Test func anImageReplacedByHandIsUsedAndNeverBuiltOver() async throws {
+        let rig = try CycleRig()
+        try await rig.built()
+        try FileManager.default.removeItem(atPath: rig.image)
+        try Data("replaced".utf8).write(to: URL(fileURLWithPath: rig.image))
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .replacedByHand)
+        #expect(rig.lines.count("so it was replaced by hand; sand uses it as it is and never builds over it") == 1)
+    }
+
+    @Test func anImageAnotherProcessIsRenamingIsLookedAtAgainNotTakenAsReplacedByHand() async throws {
+        let rig = try CycleRig()
+        try await rig.built()
+        guard case .lock(let lock) = ToolCacheLock.read(rig.files.lockFile) else {
+            Issue.record("expected a lock file")
+            return
+        }
+        try FileManager.default.removeItem(atPath: rig.image)
+        try Data("the old image".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try StateFile.prepare(rig.directory, privateParent: true)
+        guard case .held(let other) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
+            Issue.record("expected to hold the guard as the other process")
+            return
+        }
+        defer { other.release() }
+        try ToolCacheAttempt(image: rig.image, state: .running, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "rename", newImage: rig.image + ".new", newInode: lock.image.inode).write(rig.directory)
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .elsewhere(1))
+        #expect(rig.lines.count("replaced by hand") == 0)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aChangedConfigIsDue() async throws {
+        let rig = try CycleRig()
+        try await rig.built(fingerprint: "another config")
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        #expect(rig.lines.count("is due: config changed") == 1)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func anImageAnotherLiveSandBuiltWithOtherSettingsIsLeftToIt() async throws {
+        let rig = try CycleRig()
+        try await rig.built(fingerprint: "another config", writer: .init(pid: 1, config: "/other.yml"))
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .otherProcess(1))
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aRefreshCheckThatFindsNothingNewOnlyMovesCheckedAt() async throws {
+        let rig = try CycleRig()
+        try await rig.built(checkedAt: Date(timeIntervalSince1970: 1_000_000 - 8 * 86_400))
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .idle(nextCheck: Date(timeIntervalSince1970: 1_000_000 + 7 * 86_400)))
+        guard case .lock(let lock) = ToolCacheLock.read(rig.files.lockFile) else {
+            Issue.record("the lock file must stay readable")
+            return
+        }
+        #expect(lock.checkedAt == Date(timeIntervalSince1970: 1_000_000))
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.diskutil.calls.isEmpty)
+        #expect(rig.lines.count("refresh check found nothing new") == 1)
+    }
+
+    @Test func aRefreshCheckThatFindsANewVersionIsDueAndSaysWhatMoved() async throws {
+        let rig = try CycleRig()
+        try await rig.built(contentKey: "an older list", checkedAt: Date(timeIntervalSince1970: 1_000_000 - 8 * 86_400))
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        #expect(rig.lines.count("is due: GitHub's list moved (Node 22.23.5 added") == 1)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func refreshNeverChecksOnlyTheConfigAndTheFile() async throws {
+        let rig = try CycleRig(toolCache: .init(image: nil, refresh: "never"))
+        try await rig.built(contentKey: "k", checkedAt: Date(timeIntervalSince1970: 0))
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .idle(nextCheck: nil))
+        #expect(rig.data.http.requests.isEmpty)
+    }
+
+    @Test func aFailedRefreshCheckKeepsTheImageAndBacksOff() async throws {
+        let rig = try CycleRig()
+        try await rig.built(checkedAt: Date(timeIntervalSince1970: 0))
+        rig.data.http.answer("https://api.github.com/repos/actions/runner-images/commits/main", status: 503, text: "")
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
+        #expect(try String(contentsOfFile: rig.image, encoding: .utf8) == "built")
+        #expect(rig.lines.count("the image stays in use") == 1)
+    }
+
+    @Test func aFailureOfThisConfigWaitsOutItsBackoff() async throws {
+        let rig = try CycleRig()
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "empty image", failures: 2, retryAt: Date(timeIntervalSince1970: 1_001_000)).write(rig.directory)
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_001_000)))
+        #expect(rig.data.http.requests.isEmpty)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aBuildRunningWhenSandStoppedBacksOffAtTheNextStart() async throws {
+        let rig = try CycleRig()
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try Data(rig.image.utf8).write(to: rig.directory.appendingPathComponent("image"))
+        try ToolCacheAttempt(image: rig.image, state: .running, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "install Node 24.23.0").write(rig.directory)
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
+        #expect(ToolCacheAttempt.read(rig.directory)?.reason == "sand stopped during the build")
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aBuildAnotherProcessRunsIsWaitedForAndTakenOverOnceItsGuardIsFree() async throws {
+        let rig = try CycleRig()
+        guard case .held(let other) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
+            Issue.record("the test must hold the guard")
+            return
+        }
+        let builds = rig.builds(elsewherePoll: 0.05)
+        await builds.start()
+        try await waitUntil("the wait for the other build") { if case .elsewhere = await rig.phase(builds) { true } else { false } }
+        #expect(rig.lines.count("is being built by pid \(getpid()); this process waits for it") == 1)
+        other.release()
+        try await waitUntil("the guard to be taken over") { await rig.phase(builds) == .ready }
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aBuildAnotherProcessFinishedWhileThisOneWaitedIsUsedAndNotBuiltAgain() async throws {
+        let rig = try CycleRig()
+        guard case .held(let other) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
+            Issue.record("the test must hold the guard")
+            return
+        }
+        let builds = rig.builds(elsewherePoll: 0.05)
+        await builds.start()
+        try await waitUntil("the wait for the other build") { if case .elsewhere = await rig.phase(builds) { true } else { false } }
+        try await rig.built(checkedAt: Date(timeIntervalSince1970: 1_000_000))
+        other.release()
+        try await waitUntil("the other build to be picked up") { if case .idle = await rig.phase(builds) { true } else { false } }
+        #expect(rig.diskutil.calls.isEmpty)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    // MARK: A whole build through a claim
+
+    @Test func aClaimedBuildWritesTheLockFileClearsTheAttemptAndSchedulesTheNextCheck() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(for: rig.base.vm, by: "slot"))
+        #expect(await builds.claim(for: rig.base.vm, by: "other") == nil)
+        await builds.build(claim, base: rig.base, slot: "in the macOS slot of slot")
+        #expect(await rig.phase(builds) == .idle(nextCheck: Date(timeIntervalSince1970: 1_000_000 + 7 * 86_400)))
+        #expect(ToolCacheAttempt.read(rig.directory) == nil)
+        #expect(ToolCacheGuard.holder(rig.directory) == nil)
+        guard case .lock(let lock) = ToolCacheLock.read(rig.files.lockFile) else {
+            Issue.record("expected a lock file")
+            return
+        }
+        #expect(lock.image.inode == toolCacheFileIdentity(rig.image)?.inode)
+    }
+
+    @Test func aFailedBuildBacksOffAndSaysWhyWithTheTemplateCommandForDiskutil() async throws {
+        let rig = try CycleRig()
+        rig.diskutil.behaviour = .fails(exitCode: 1, stderr: "Operation not permitted")
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+        await builds.build(claim, base: rig.base, slot: "in a free macOS slot")
+        #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
+        let attempt = try #require(ToolCacheAttempt.read(rig.directory))
+        #expect(attempt.state == .failed && attempt.step == "empty image" && attempt.failures == 1)
+        #expect(rig.lines.count("tool cache build failed at empty image: diskutil image create failed (exit status 1: Operation not permitted)") == 1)
+        #expect(rig.lines.count("To make the empty image once in a terminal: \(ToolCacheImageMaker.templateCommand(rig.files)); sand then clones it and never runs diskutil") == 1)
+        #expect(ToolCacheGuard.holder(rig.directory) == nil)
+    }
+
+    @Test func fourFailuresAtOneStepForOneListParkTheTargetUntilTheListMoves() async throws {
+        let rig = try CycleRig()
+        let plan = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: rig.data.http)).resolve(rig.spec)
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "python", failures: 3, retryAt: Date(timeIntervalSince1970: 1), contentKey: plan.contentKey).write(rig.directory)
+        rig.fail("SAND_TCB_STEP=python", exitCode: 9, stderr: "Python 3.12.10 does not run from the volume")
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+        await builds.build(claim, base: rig.base, slot: "in a free macOS slot")
+        #expect(await rig.phase(builds) == .parked)
+        #expect(ToolCacheAttempt.read(rig.directory)?.parked == true)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    // MARK: Drains and stops
+
+    @Test func aCancelDuringTheBuildCleansUpWithNoBackoffAndNoClaimWhileDraining() async throws {
+        let rig = try CycleRig()
+        let reached = Box(false)
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            reached.set(true)
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+        let base = rig.base
+        let building = Task { await builds.build(claim, base: base, slot: "in a free macOS slot") }
+        try await waitUntil("the tools step") { reached.get }
+        await builds.cancelAll(reason: "the reload")
+        await building.value
+        #expect(ToolCacheAttempt.read(rig.directory)?.state == .cancelled)
+        #expect(ToolCacheAttempt.read(rig.directory)?.retryAt == nil)
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(rig.leftovers.isEmpty)
+        #expect(rig.lines.count("tool cache build: cancelled for the reload; it starts again after the restart if still due") == 1)
+        #expect(await rig.phase(builds) == .due("cancelled"))
+        #expect(await builds.claim(image: rig.image, by: rig.builderVM) == nil)
+        await builds.endDrain()
+        try await waitUntil("the host work again after the reload was called off") { await rig.phase(builds) == .ready }
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aClaimTakenBeforeTheDrainDoesNotBuildAfterIt() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+        await builds.cancelAll(reason: "the reload")
+        await builds.build(claim, base: rig.base, slot: "in a free macOS slot")
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.diskutil.calls.isEmpty)
+        #expect(ToolCacheAttempt.read(rig.directory)?.state == .cancelled)
+        #expect(ToolCacheGuard.holder(rig.directory) == nil)
+        #expect(rig.leftovers.isEmpty)
+        #expect(await rig.phase(builds) == .due("cancelled"))
+    }
+
+    @Test func aClaimThatArrivesWhileTheDrainWaitsIsRefused() async throws {
+        let rig = try CycleRig()
+        let other = URL(fileURLWithPath: rig.image).deletingLastPathComponent().appendingPathComponent("other.img").path
+        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(Config.ToolCache(image: other, enabled: true, build: true))!)
+        let downloads = Box(0)
+        let held = Box(false)
+        let sawCancel = Box(false)
+        let release = Box(false)
+        // The second image's download outlives its cancel, so the drain is still waiting on it when the claim comes.
+        rig.data.http.hold(GitHubToolData.downloadURL("go", "1.27.4")) {
+            downloads.update { $0 += 1 }
+            guard downloads.get > 1 else {
+                return
+            }
+            held.set(true)
+            while !release.get {
+                if Task.isCancelled {
+                    sawCancel.set(true)
+                }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            throw CancellationError()
+        }
+        let builds = ToolCacheBuilds(targets: [rig.target, otherTarget], environment: rig.environment(), root: rig.root)
+        await builds.start()
+        try await waitUntil("the first image's host work and the second one's held download") {
+            await rig.phase(builds) == .ready && held.get
+        }
+        let draining = Task { await builds.cancelAll(reason: "the reload") }
+        try await waitUntil("the drain to cancel the second image's host work") { sawCancel.get }
+        #expect(await rig.phase(builds) == .ready)
+        #expect(await builds.claim(image: rig.image, by: rig.builderVM) == nil)
+        release.set(true)
+        await draining.value
+        #expect(await rig.phase(builds) == .due("cancelled"))
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(ToolCacheGuard.holder(rig.directory) == nil)
+    }
+
+    @Test func aCancelDuringTheHostWorkLeavesNoShare() async throws {
+        let rig = try CycleRig()
+        let gate = Box(false)
+        rig.data.http.hold(GitHubToolData.downloadURL("go", "1.27.4")) {
+            gate.set(true)
+            try await Task.sleep(for: .seconds(60))
+        }
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the downloads") { gate.get }
+        await builds.cancelAll(reason: "the drain to stop")
+        #expect(rig.leftovers.isEmpty)
+        #expect(ToolCacheAttempt.read(rig.directory)?.state == .cancelled)
+        #expect(ToolCacheGuard.holder(rig.directory) == nil)
+    }
+
+    // MARK: Targets
+
+    @Test func oneTargetForEachImageAndOnlyForMacOSVMsThatBuild() {
+        let built = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+                              toolCache: Config.ToolCache(image: "/images/a.img", enabled: true, build: true))
+        let handMade = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+                                 toolCache: Config.ToolCache(image: "/images/b.img"))
+        let linux = Config.VM(source: .init(type: .local, image: nil, name: "noble"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux",
+                              toolCache: Config.ToolCache(image: "/images/c.img", enabled: true, build: true))
+        let targets = ToolCacheBuilds.targets(vms: [(built, nil), (built, nil), (handMade, nil), (linux, nil)], guest: { $0.guestOverride }, token: { _ in nil })
+        #expect(targets.map(\.image) == ["/images/a.img"])
+    }
+}

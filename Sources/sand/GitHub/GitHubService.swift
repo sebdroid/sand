@@ -268,6 +268,11 @@ struct GitHubService: Sendable {
         }
     }
 
+    // For the tool cache builder's actions.add: the token this service already mints, from the same cache.
+    func installationToken() async throws -> String {
+        try await installationAccessToken().token
+    }
+
     private func installationAccessToken() async throws -> (token: String, installation: Int) {
         let scope = GitHubCredentialCache.Scope(apiURL: host.apiURL, app: auth.app, organization: organization, repository: repository)
         let installationId = try await credentials.installationID(for: scope) {
