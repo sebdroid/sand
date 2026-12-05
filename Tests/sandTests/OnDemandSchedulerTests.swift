@@ -507,6 +507,49 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 2)
     }
 
+    // The 19:53 stop on a real host: one queued job for two booting runners, where the tie on phase went to the lower
+    // name and stopped od2, 28 s into its boot. Here od1 ends and its name comes back for a later boot, so the runner
+    // booted last has the lower name, and the stop must take it.
+    @Test func ofTwoBootingRunnersForOneJobTheStopTakesTheLaterBootWhateverTheirNames() async throws {
+        let f = try await SchedulerFixture()
+        let released = Mutex(false)
+        f.host.onIP(wait: 180) { call in
+            while call > 1, !released.withLock({ $0 }) {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return succeeded("10.0.0.2\n")
+        }
+        defer { released.withLock { $0 = true } }
+        let first = f.job(7001)
+        f.demand.setJobs([first])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+
+        let second = f.job(7002, queuedFor: 0)
+        f.demand.setJobs([second])
+        try await f.advance(.seconds(30))
+        try await f.waitForPhase(Self.od2, "booting")
+        f.sessions.session(1).end(exitCode: 0)
+        try await f.waitForPhase(Self.od1, nil)
+        try await f.settlePolls()
+
+        let third = f.job(7003, queuedFor: 0)
+        f.demand.setJobs([second, third])
+        try await f.advance(.seconds(30))
+        try await f.waitForPhase(Self.od1, "booting")
+        #expect(f.lines.count("stop macos-27-od") == 0)
+
+        f.demand.setJobs([second])
+        try await f.advance(.seconds(30))
+        try await f.waitFor("the stop") { f.lines.count("stop macos-27-od") == 1 }
+
+        #expect(f.lines.count("stop \(Self.od1): no queued job left") == 1)
+        #expect(f.lines.count("job \(second.job.id) goes to \(Self.od2) (booting, started 1m ago), not to this one (booting, started 30s ago)") == 1)
+        #expect(await f.phase(Self.od2) == "booting")
+    }
+
     private static let warmMix = """
         runnerTypes:
           - name: macos-27
