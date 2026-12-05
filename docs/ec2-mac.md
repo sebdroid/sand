@@ -298,7 +298,7 @@ User data can set up the host with no one signed in only when all of this is in 
 - The user data stays under 16 KB. The script is about 6 KB, and every setting at its longest, with secrets named by ARN, adds about 3 KB.
 - The metadata service is on with tokens required, and the instance can reach GitHub and the AWS endpoints on port 443.
 
-The first boot takes a while, because a Mac instance is slow to start, and `configure` then pulls every image the config names. You can tell that it worked without signing in:
+The first boot takes a while, because a Mac instance is slow to start, and sand then pulls the images it needs when it first starts. While `verify` waits for a VM or for the polls, it waits through a pull, says once a minute which image sand is still pulling, and stops when a pull fails. A pull that runs after `verify` has passed shows only in `sand.log`. You can tell that it worked without signing in:
 
 - With a warm runner, the runner shows as idle in the organization's runner list on GitHub. With on-demand runners only, a job that asks for a runner type's label starts on the host.
 - The log ends with `verify done`, and `/var/db/sand-bootstrap/ready` exists only once `verify` has passed. If the role also has `AmazonSSMManagedInstanceCore`, Session Manager can open a shell to read them with no key pair and no inbound rule.
@@ -318,9 +318,9 @@ These steps still need a person or another tool, because user data cannot do the
 | Phase | What it does |
 | --- | --- |
 | `install` | Installs Tart, sand and optionally Softnet, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
-| `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config and pulls missing images |
+| `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
-| `verify` | Runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH, or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll |
+| `verify` | Runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH, or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
 | `stop` | Lets sand drain to a stop, then takes the job out and leaves it disabled, so that a reboot does not start it. `start` serves again, and `all` never runs `stop` |
 
 Open a shell on the instance and download the files at the commit you chose into one folder, because the script looks for the files it installs in its own folder. Set `FILES_SHA256` as in step 4, so that the files are checked against the commit you pinned:
