@@ -34,6 +34,7 @@ indirect enum ConfigKeys: Sendable {
         ]),
         "diskSizeGb": .value,
         "ssh": .map(["user": .value, "password": .value, "port": .value, "connectMaxRetries": .value]),
+        "toolCache": .map(["image": .value, "enabled": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])

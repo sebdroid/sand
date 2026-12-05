@@ -57,6 +57,9 @@ runners:
         refresh: 1d
       cache:
         host: ~/.cache/sand/actions-runner
+      toolCache:
+        image: ~/.cache/sand/tool-cache.img
+        enabled: true
       ssh:
         user: admin
         password: admin
