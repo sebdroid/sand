@@ -1,0 +1,139 @@
+import Darwin
+import Foundation
+
+// What sand doctor says about each image sand builds, from the files alone: no network, no diskutil, no lock taken.
+struct ToolCacheDoctor: Sendable {
+    let disk: ToolCacheDisk
+    let stateDirectory: URL
+    var now: @Sendable () -> Date = { Date() }
+    var capacity: @Sendable (URL) -> Int64? = ToolCacheBuildEnvironment.freeBytes
+
+    static func date(_ date: Date) -> String {
+        date.formatted(.iso8601)
+    }
+
+    func report(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
+        let vms = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { disk.detector.guest(for: $0) != .linux }
+        var seen = Set<String>()
+        var lines: [String] = []
+        var issues: [ConfigValidationIssue] = []
+        let root = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        for vm in vms {
+            guard let spec = ToolCacheBuildSpec(vm.toolCache), seen.insert(spec.image).inserted else {
+                continue
+            }
+            let result = describe(spec, root: root)
+            lines += result.lines
+            issues += result.issues
+        }
+        for vm in vms where vm.toolCache?.activeImage != nil && vm.toolCache?.builds != true {
+            guard let image = vm.toolCache?.activeImage, seen.insert(image).inserted, vm.toolCache?.build == false else {
+                continue
+            }
+            lines.append("tool cache image \(image): build: false; sand uses the image as it is")
+        }
+        return (lines, issues)
+    }
+
+    private func describe(_ spec: ToolCacheBuildSpec, root: URL) -> (lines: [String], issues: [ConfigValidationIssue]) {
+        let image = spec.image
+        let files = ToolCacheFiles(image: image)
+        let prefix = "tool cache image \(image):"
+        let directory = ToolCacheGuard.directory(root: root, image: image)
+        var lines: [String] = []
+        var issues: [ConfigValidationIssue] = []
+        var lockFile: ToolCacheLock?
+        if let holder = ToolCacheGuard.holder(directory) {
+            lines.append("\(prefix) a build is running in pid \(holder.pid) (builder VM \(holder.builderVM), started \(Self.date(holder.since)))")
+        } else if let identity = toolCacheFileIdentity(image) {
+            switch ToolCacheLock.read(files.lockFile) {
+            case .missing:
+                lines.append("\(prefix) was not built by sand (no lock file); sand uses it as it is and never replaces it")
+            case .unreadable(let reason):
+                lines.append("\(prefix) its lock file cannot be read (\(reason)); sand uses it as it is")
+            case .lock(let lock):
+                lockFile = lock
+                if lock.image.inode != identity.inode {
+                    lines.append("\(prefix) was replaced by hand (its lock file describes another file); sand uses it as it is and never builds over it")
+                } else if lock.fingerprint != spec.fingerprint {
+                    lines.append("\(prefix) the config changed since the last build; sand rebuilds it")
+                } else {
+                    lines.append("\(prefix) \(Self.built(lock, refresh: spec.refresh))")
+                }
+            }
+        } else {
+            lines.append("\(prefix) not built yet; the first build starts when sand runs and a macOS slot is free")
+        }
+        if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed {
+            var line = "\(prefix) last build failed at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded")"
+            if attempt.parked {
+                line += "; it failed this way \(attempt.failures) times, so sand tries again only once GitHub's list or the config changes"
+            } else if let retryAt = attempt.retryAt {
+                line += "; next try at \(Self.date(retryAt))"
+            }
+            if attempt.step == "empty image" {
+                line += "; make the empty image once with: \(ToolCacheImageMaker.templateCommand(files)); sand then clones it and never runs diskutil"
+            }
+            lines.append(line)
+        }
+        if ToolCacheGuard.holder(directory) == nil {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
+            let left = names.filter { files.isNewImage($0) || files.isShare($0) }.sorted()
+            if !left.isEmpty {
+                lines.append("\(prefix) a stopped build left \(left.joined(separator: ", ")); the next start removes them")
+            }
+        }
+        if FileManager.default.fileExists(atPath: files.template), let problem = ToolCacheImageMaker.problem(files.template) {
+            issues.append(.init(severity: .warning, message: "\(prefix) the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(files))"))
+        }
+        let vms = disk.vmsDirectory.path
+        if let imageVolume = disk.volume(image), let vmsVolume = disk.volume(vms), imageVolume != vmsVolume {
+            issues.append(.init(severity: .warning, message: "\(prefix) its folder is not on the same volume as Tart's VMs in \(vms), so its clones cannot be made; macOS VMs boot without the tool cache."))
+        }
+        if let path = spec.dotComTokenPath {
+            var info = stat()
+            if stat(path, &info) != 0 {
+                issues.append(.init(severity: .warning, message: "vm.toolCache.actions.dotComTokenPath \(path) does not exist; builds ask api.github.com without a token."))
+            } else if info.st_mode & 0o077 != 0 {
+                issues.append(.init(severity: .warning, message: "vm.toolCache.actions.dotComTokenPath \(path) can be read by group or others (mode \(String(info.st_mode & 0o777, radix: 8))); chmod 600 it."))
+            }
+        }
+        if let lock = lockFile, let sizes = lock.sizes, let free = capacity(files.folder) {
+            let used = ((sizes.hostedtoolcache ?? 0) + (sizes.frameworks ?? 0) + (sizes.actionarchivecache ?? 0)) * 1_024
+            let wanted = used + 10_000_000_000
+            if free < wanted {
+                issues.append(.init(severity: .warning, message: "\(prefix) its volume has \(ToolCacheBuildCycle.gigabytes(free)) free, less than the last build used plus 10 GB (\(ToolCacheBuildCycle.gigabytes(wanted))); the next build may fail for space."))
+            }
+        }
+        return (lines, issues)
+    }
+
+    static func built(_ lock: ToolCacheLock, refresh: ToolCacheBuildSpec.Refresh) -> String {
+        var from = lock.defaults.value
+        if let commit = lock.defaults.commit {
+            from = "\(lock.defaults.repository ?? ToolCacheResolver.runnerImages)@\(commit.prefix(7))"
+            if let toolset = lock.defaults.toolset {
+                from += " (\(URL(fileURLWithPath: toolset).lastPathComponent))"
+            }
+        }
+        var archives = "action archives \(lock.actions.release?.tag ?? "none")"
+        var counts: [String] = []
+        if let count = lock.actions.archives {
+            counts.append("\(count) archives")
+        }
+        if !lock.actions.removed.isEmpty {
+            counts.append("\(lock.actions.removed.count) removed")
+        }
+        if !lock.actions.added.isEmpty {
+            counts.append("\(lock.actions.added.count) added")
+        }
+        if !lock.actions.skipped.isEmpty {
+            counts.append("\(lock.actions.skipped.count) skipped")
+        }
+        if !counts.isEmpty {
+            archives += " (\(counts.joined(separator: ", ")))"
+        }
+        let next = refresh.seconds.map { "next refresh check \(date(lock.checkedAt.addingTimeInterval(TimeInterval($0))))" } ?? "refresh: never"
+        return "built \(date(lock.builtAt)) from \(from): \(lock.toolSummary); \(archives); \(next)"
+    }
+}

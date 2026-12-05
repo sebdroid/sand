@@ -218,20 +218,29 @@ struct ToolCacheDisk: Sendable {
         return header == Data("EFI PART".utf8) ? nil : noHeader
     }
 
+    static func notADiskImage(_ problem: String) -> String {
+        "\(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it"
+    }
+
     // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
     // cloned or does not look like a disk image. A missing image is already a validation warning.
     func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         let images = ConfigValidator.toolCacheImages(runners: config.runners, types: config.resolvedRunnerTypes, where: { detector.guest(for: $0) != .linux })
-        for image in images {
+        let built = Set(ConfigValidator.toolCacheBuildImages(runners: config.runners, types: config.resolvedRunnerTypes))
+        // An image sand builds and has not built yet gets its line from the builder's report.
+        for image in images where !(built.contains(image) && !FileManager.default.fileExists(atPath: image)) {
             let (line, cloneable) = doctorLine(image: image)
             lines.append(line)
             if !cloneable, FileManager.default.fileExists(atPath: image) {
                 issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
             }
             if let problem = Self.formatProblem(image: image) {
-                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; make it with diskutil image create blank --format RAW as How sand works describes."))
+                let remedy = built.contains(image)
+                    ? "delete it, and sand builds it again"
+                    : "make it with diskutil image create blank --format RAW as How sand works describes"
+                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem)); \(remedy)."))
             }
         }
         return (lines, issues)

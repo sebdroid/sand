@@ -101,7 +101,7 @@ A running `script` command counts as a running job when sand stops now, so sand 
 
 ## Stopping after a number of runs
 
-Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
+Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload. A tool cache build that an entry runs in its own slot between two VMs is no run, so `stopAfter` does not count it.
 
 Once every `stopAfter` entry has finished and nothing else is served, sand exits 0. The launch agent of _Running sand when you sign in_ then leaves it stopped until your next sign-in or Start, and `launchctl kickstart gui/$(id -u)/dev.sand.agent` starts it again.
 

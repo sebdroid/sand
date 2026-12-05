@@ -65,7 +65,7 @@ runners:
         image: ~/.cache/sand/tool-cache.img   # optional with build: true; defaults to ~/.cache/sand/tool-cache/macos-arm64.img
         enabled: true
         build: true            # sand makes and refreshes the image; false uses a hand-made one as it is
-        defaults: github       # GitHub's macOS list; github@<commit> pins it, none starts empty
+        defaults: github       # GitHub's macOS list; github@<commit> pins its patterns, none starts empty
         tools:
           add:
             python: ["3.10.*"]
