@@ -1,17 +1,24 @@
 #!/bin/zsh
 set -euo pipefail
+# user-data.sh runs this under umask 077, and install -d makes every missing parent of a folder through the umask,
+# so a new /usr/local/libexec would be root-only and ec2-user could not run sand. Files that must stay private set
+# their own umask or live in the work directory, which mktemp makes 700.
+umask 022
 
 usage() {
   cat <<'EOF'
 usage: sudo sand-host-bootstrap.sh --phase PHASE --sand-tag TAG --sand-sha256 SHA [options]
 
-Turns a Mac into a sand host. Run as root. Every phase can be re-run.
+Turns a Mac into a sand host. Run as root. Every phase can be re-run, and a re-run changes only what differs.
 
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
-  configure  config and GitHub App key from SSM Parameter Store, then validate and pull missing images
-  start      load the launchd jobs
-  verify     sand doctor, job state, wait for a VM that accepts ssh
+  configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
+             from Secrets Manager), then validate and pull missing images
+  start      load the launchd jobs, reload the pf job when its files changed, and restart sand when
+             its files changed, but only with --restart
+  verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
+             for sand to poll GitHub without a failed poll
   all        install, configure, start, verify (the default)
 
 required for install and all:
@@ -28,11 +35,19 @@ options:
                         and make the runner refuse to start unless they are in force
   --guest-if IF         interface of tart's NAT bridge (default bridge100)
   --guest-net CIDR      subnet of tart's NAT (default 192.168.64.0/24)
-  --region REGION       AWS region, needed with --ssm-prefix
-  --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key
+  --region REGION       AWS region, needed with any of the four options below
+  --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key from Parameter Store
+  --secrets-prefix PREFIX
+                        read them from Secrets Manager instead; give only one of the two
+  --key-secret ID       read only the GitHub App key from this Secrets Manager secret (a name or an ARN)
+  --config-secret ID    read only sand.yml from this Secrets Manager secret (a name or an ARN);
+                        either one works alone, and together they replace --secrets-prefix
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
-  --min-free-gb N       fail install below this much free disk (default 50)
-  --verify-timeout SEC  how long verify waits for a VM (default 900)
+  --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
+                        or key changed; this stops its VMs and any job in them
+  --min-free-gb N       fail the first install below this much free disk (default 50)
+  --verify-timeout SEC  how long verify waits for a VM (default 900); with no warm runner it waits
+                        at least long enough for 2.5 poll intervals
 EOF
 }
 
@@ -52,7 +67,11 @@ guest_if=bridge100
 guest_net=192.168.64.0/24
 region=
 ssm_prefix=
+secrets_prefix=
+key_secret=
+config_secret=
 runner_prefix=
+restart=0
 min_free_gb=50
 verify_timeout=900
 
@@ -66,21 +85,45 @@ readonly pf_anchor=com.apple/050.sand-guest-imds
 readonly pf_rules=/usr/local/etc/sand/guest-imds.pf
 readonly pf_marker=/private/var/db/sand/guest-imds-blocked
 readonly pf_marker_max_age=180
+readonly unload_timeout=120
 
+# user-data.sh leaves Homebrew out of PATH, and on Amazon's macOS AMIs the AWS CLI can be only there.
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 work=
-trap '[[ -z $work ]] || rm -rf "$work"' EXIT
+aws_cli=
+store_prefix=
+store_kind=
+key_source=
+config_source=
+store_read=0
+last_note=
+explained=0
+# A command that fails without a message of its own would otherwise end the script in silence. zsh runs the EXIT trap
+# for such a failure only at the top level, not inside a function, so the ZERR trap does the same work first. A
+# subshell leaves both alone: its failure may be one the script handles, and the work directory is still in use.
+finish() {
+  (( ZSH_SUBSHELL == 0 )) || return 0
+  [[ -z $work ]] || rm -rf "$work"
+  (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
+  explained=1
+}
+trap 'finish $?' EXIT ZERR
+# zsh skips the EXIT trap when a signal kills it, and the work directory can hold the key.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-note() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
-die() { print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
+note() { last_note="$*"; print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) sand-bootstrap: $*"; }
+die() { explained=1; print -u2 -r -- "sand-bootstrap: error: $*"; exit 1; }
 
 while (( $# > 0 )); do
   case $1 in
     -h|--help) usage; exit 0 ;;
     --softnet) softnet=1; shift ;;
     --block-imds) block_imds=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--runner-prefix|--min-free-gb|--verify-timeout)
+    --restart) restart=1; shift ;;
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--guest-if|--guest-net|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -95,6 +138,9 @@ while (( $# > 0 )); do
         --guest-net) guest_net=$2 ;;
         --region) region=$2 ;;
         --ssm-prefix) ssm_prefix=$2 ;;
+        --secrets-prefix) secrets_prefix=$2 ;;
+        --key-secret) key_secret=$2 ;;
+        --config-secret) config_secret=$2 ;;
         --runner-prefix) runner_prefix=$2 ;;
         --min-free-gb) min_free_gb=$2 ;;
         --verify-timeout) verify_timeout=$2 ;;
@@ -103,6 +149,10 @@ while (( $# > 0 )); do
     *) usage >&2; die "unknown option $1" ;;
   esac
 done
+
+# user-data.sh starts this from a folder only root can enter, and the run user's commands inherit the folder.
+files_dir=${files_dir:A}
+cd /
 
 require_match() {
   [[ $2 =~ $3 ]] || die "$1 has an unexpected format: $2"
@@ -125,12 +175,30 @@ render() {
   print -r -- "$content"
 }
 
+# -C leaves a target that already has this content untouched. Recent install(1) always replaces a target through a
+# temporary file and -S makes older ones do the same, so a running process never finds it missing or half written.
 install_root_file() {
-  install -m "$1" -o root -g wheel "$2" "$3"
+  # install -C keeps the content of a file that matches but sets its owner and mode again, which moves its ctime.
+  if [[ -f $3 && ! -L $3 && $(stat -f '%u %g %Mp%Lp' "$3") == "0 0 ${(l:4::0:)1}" ]] && cmp -s "$2" "$3"; then
+    return 0
+  fi
+  install -C -S -m "$1" -o root -g wheel "$2" "$3"
 }
 
 as_user() {
   sudo -u "$run_user" -H env "PATH=$PATH" "$@"
+}
+
+file_sha() {
+  if [[ -f $1 ]]; then
+    shasum -a 256 <"$1" | cut -c1-64
+  else
+    print -r -- none
+  fi
+}
+
+user_file_sha() {
+  sudo -u "$1" -H env "PATH=$PATH" zsh -f -c 'if [[ -f $1 ]]; then shasum -a 256 <"$1" | cut -c1-64; else print -r -- none; fi' _ "$2"
 }
 
 require_root_only_dir() {
@@ -150,6 +218,123 @@ job_loaded() {
   launchctl print "system/$1" >/dev/null 2>&1
 }
 
+unload_job() {
+  launchctl bootout "system/$1" || true
+  local waited=0
+  while job_loaded "$1"; do
+    (( waited < unload_timeout )) || die "$1 is still loaded ${unload_timeout}s after launchctl bootout"
+    sleep 2
+    (( waited += 2 ))
+  done
+}
+
+render_runner_plist() {
+  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds"
+}
+
+installed_sand() {
+  local target sha=none
+  target=$(readlink /usr/local/bin/sand) || { print -r -- none; return 0; }
+  [[ ! -f ${target:h}/.sha256 ]] || sha=$(<"${target:h}/.sha256")
+  print -r -- "$target $sha"
+}
+
+# What the running sand was started from, one "name value" line each, read as the user the installed plist names.
+runner_state() {
+  local user home
+  user=$(plutil -extract UserName raw -o - "$runner_plist" 2>/dev/null) || user=$run_user
+  home=$(plutil -extract EnvironmentVariables.HOME raw -o - "$runner_plist" 2>/dev/null) || home=$run_home
+  print -r -- "plist $(file_sha "$runner_plist")"
+  print -r -- "sand-launch.sh $(file_sha "$libexec_dir/sand-launch.sh")"
+  print -r -- "sand $(installed_sand)"
+  print -r -- "sand.yml $(user_file_sha "$user" "$home/sand.yml")"
+  print -r -- "github-app.pem $(user_file_sha "$user" "$home/.config/sand/github-app.pem")"
+}
+
+# runner_state as it will be once this run's install and configure are done.
+planned_runner_state() {
+  render_runner_plist >"$work/runner.plist"
+  print -r -- "plist $(file_sha "$work/runner.plist")"
+  print -r -- "sand-launch.sh $(file_sha "$files_dir/sand-launch.sh")"
+  print -r -- "sand $libexec_dir/$sand_tag/sand $sand_sha256"
+  if [[ -f $work/sand.yml ]]; then
+    print -r -- "sand.yml $(file_sha "$work/sand.yml")"
+  else
+    print -r -- "sand.yml $(user_file_sha "$run_user" "$run_home/sand.yml")"
+  fi
+  if [[ -f $work/github-app.pem ]]; then
+    print -r -- "github-app.pem $(file_sha "$work/github-app.pem")"
+  else
+    print -r -- "github-app.pem $(user_file_sha "$run_user" "$run_home/.config/sand/github-app.pem")"
+  fi
+}
+
+pf_state() {
+  print -r -- "plist $(file_sha "$pf_plist")"
+  print -r -- "rules $(file_sha "$pf_rules")"
+}
+
+boot_session() {
+  sysctl -n kern.bootsessionuuid
+}
+
+record_loaded() {
+  local file=$state_dir/loaded-$1
+  (umask 077; print -r -- "boot $(boot_session)"$'\n'"$2" >"$file.tmp")
+  mv -f "$file.tmp" "$file"
+}
+
+# Prints the state recorded when the job was loaded in this boot, and fails if there is none.
+loaded_state() {
+  local file=$state_dir/loaded-$1
+  [[ -f $file ]] || return 1
+  local -a lines
+  lines=("${(@f)$(<"$file")}")
+  [[ ${lines[1]} == "boot $(boot_session)" ]] || return 1
+  print -r -- "${(F)lines[2,-1]}"
+}
+
+changed_parts() {
+  local -A was
+  local -a changed=()
+  local line name
+  for line in ${(f)1}; do
+    was[${line%% *}]=${line#* }
+  done
+  for line in ${(f)2}; do
+    name=${line%% *}
+    [[ ${was[$name]-} == "${line#* }" ]] || changed+=($name)
+  done
+  print -r -- ${(j:, :)changed}
+}
+
+# A job loaded at boot, by hand or by an older copy of this script has no record for this boot. As far as this script
+# can tell it was loaded from the files as they are now, and recording that lets start see what this run changes.
+record_jobs_loaded_elsewhere() {
+  if job_loaded "$runner_label" && ! loaded_state "$runner_label" >/dev/null; then
+    record_loaded "$runner_label" "$(runner_state)"
+  fi
+  if job_loaded "$pf_label" && ! loaded_state "$pf_label" >/dev/null; then
+    record_loaded "$pf_label" "$(pf_state)"
+  fi
+}
+
+restart_refusal() {
+  print -r -- "$runner_label is running and $1; run again with --restart to restart it, which stops its VMs and any job in them"
+}
+
+# A run killed by SIGKILL or a power loss leaves its work directory behind. Each name holds the pid of its run.
+remove_stale_work_dirs() {
+  local dir pid
+  for dir in "$state_dir"/work.*(N/); do
+    pid=${${dir:t}#work.}
+    pid=${pid%%.*}
+    if [[ $pid != <-> ]] || ! kill -0 "$pid" 2>/dev/null; then
+      rm -rf "$dir"
+    fi
+  done
+}
+
 prepare() {
   [[ $EUID -eq 0 ]] || die "run as root"
   [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "needs macOS on Apple silicon"
@@ -163,7 +348,9 @@ prepare() {
     require_root_only_dir "$dir"
   done
   install -d -m 755 -o root -g wheel "$state_dir"
-  work=$(mktemp -d "$state_dir/work.XXXXXX")
+  remove_stale_work_dirs
+  work=$(mktemp -d "$state_dir/work.$$.XXXXXX")
+  record_jobs_loaded_elsewhere
 }
 
 require_sand_pin() {
@@ -192,9 +379,10 @@ install_tart() {
     mkdir "$work/tart"
     tar -xzf "$work/tart.tar.gz" --no-same-owner -C "$work/tart"
     [[ -x $work/tart/tart.app/Contents/MacOS/tart ]] || die "tart.tar.gz does not contain tart.app/Contents/MacOS/tart"
-    rm -rf /Applications/tart.app
+    chown -R root:wheel "$work/tart/tart.app"
+    # Two renames leave a running sand without tart for an instant, where removing the old bundle first would not.
+    [[ ! -e /Applications/tart.app ]] || mv /Applications/tart.app "$work/tart-old.app"
     mv "$work/tart/tart.app" /Applications/tart.app
-    chown -R root:wheel /Applications/tart.app
     print -r -- "$tart_version" >"$marker"
   fi
   install -d -m 755 -o root -g wheel /usr/local/bin
@@ -209,7 +397,7 @@ install_softnet() {
   major=$(sw_vers -productVersion | cut -d. -f1)
   (( major >= 26 )) || die "softnet needs macOS 26 or later"
   local marker=$state_dir/softnet-version
-  if [[ -f /usr/local/bin/softnet && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
+  if [[ -f /usr/local/bin/softnet && $(stat -f '%u %Mp%Lp' /usr/local/bin/softnet) == "0 4755" && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
     note "softnet $softnet_version already installed"
     return
   fi
@@ -217,7 +405,7 @@ install_softnet() {
   fetch "https://github.com/openai/softnet/releases/download/$softnet_version/softnet.tar.gz" "$softnet_sha256" "$work/softnet.tar.gz"
   mkdir "$work/softnet"
   tar -xzf "$work/softnet.tar.gz" --no-same-owner -C "$work/softnet" softnet
-  install -m 4755 -o root -g wheel "$work/softnet/softnet" /usr/local/bin/softnet
+  install_root_file 4755 "$work/softnet/softnet" /usr/local/bin/softnet
   chmod 4755 /usr/local/bin/softnet
   print -r -- "$softnet_version" >"$marker"
 }
@@ -236,19 +424,31 @@ install_sand() {
     install_root_file 755 "$work/sand/sand" "$dir/sand"
     print -r -- "$sand_sha256" >"$dir/.sha256"
   fi
+  as_user "$dir/sand" --help >/dev/null 2>&1 || die "$run_user cannot run $dir/sand; every folder above it must be searchable by others"
   install -d -m 755 -o root -g wheel /usr/local/bin
-  ln -sfn "$dir/sand" /usr/local/bin/sand
+  if [[ $(readlink /usr/local/bin/sand) != "$dir/sand" ]]; then
+    ln -s "$dir/sand" "$work/sand-link"
+    mv -fh "$work/sand-link" /usr/local/bin/sand
+  fi
 }
 
+# -dict-add keeps the other keys in bootpd, which -dict would replace.
 set_dhcp_lease() {
-  defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
+  local plist=/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist
+  if [[ $(plutil -extract bootpd.DHCPLeaseTimeSecs raw -expect integer -o - "$plist" 2>/dev/null) != 600 ]]; then
+    defaults write "$plist" bootpd -dict-add DHCPLeaseTimeSecs -int 600
+  fi
+}
+
+require_runner_files() {
+  [[ -f $files_dir/sand-launch.sh && -f $files_dir/dev.sand.runner.plist ]] || die "sand-launch.sh and dev.sand.runner.plist not found in $files_dir"
 }
 
 install_runner_job() {
-  [[ -f $files_dir/sand-launch.sh && -f $files_dir/dev.sand.runner.plist ]] || die "sand-launch.sh and dev.sand.runner.plist not found in $files_dir"
+  require_runner_files
   install -d -m 755 -o root -g wheel "$libexec_dir"
   install_root_file 755 "$files_dir/sand-launch.sh" "$libexec_dir/sand-launch.sh"
-  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds" >"$work/runner.plist"
+  render_runner_plist >"$work/runner.plist"
   plutil -lint "$work/runner.plist" >/dev/null || die "rendered $runner_plist is not a valid plist"
   install_root_file 644 "$work/runner.plist" "$runner_plist"
 }
@@ -269,10 +469,15 @@ install_pf_rules() {
   install_root_file 644 "$files_dir/dev.sand.pf-guest-imds.plist" "$pf_plist"
 }
 
-phase_install() {
+check_install_options() {
   require_sand_pin
   [[ $block_imds == 1 || ! -f $pf_plist ]] || die "$pf_plist is installed, so pass --block-imds again; to drop the metadata block, remove that job first"
-  check_disk
+}
+
+phase_install() {
+  check_install_options
+  # After the first install, the images that this check leaves room for take up that space.
+  [[ -f $state_dir/tart-version ]] || check_disk
   install_tart
   (( softnet == 0 )) || install_softnet
   install_sand
@@ -282,10 +487,49 @@ phase_install() {
   note "install done"
 }
 
+find_aws_cli() {
+  aws_cli=$(command -v aws) || die "the AWS CLI is not installed; looked for aws in ${PATH//:/, }"
+  note "using the AWS CLI at $aws_cli"
+}
+
 fetch_parameter() {
   local name=$1 out=$2
-  aws ssm get-parameter --region "$region" --name "$name" --with-decryption --query Parameter.Value --output text >"$out" || die "could not read parameter $name"
+  "$aws_cli" ssm get-parameter --region "$region" --name "$name" --with-decryption --query Parameter.Value --output text >"$out" || die "could not read parameter $name"
   [[ -s $out ]] || die "parameter $name is empty"
+}
+
+fetch_secret() {
+  local name=$1 out=$2
+  "$aws_cli" secretsmanager get-secret-value --region "$region" --secret-id "$name" --query SecretString --output text >"$out" || die "could not read secret $name"
+  case $(<"$out") in
+    None) die "secret $name has no string value; store it with --secret-string, not --secret-binary" ;;
+    '') die "secret $name is empty" ;;
+  esac
+}
+
+select_store() {
+  local option pattern
+  if [[ -n $ssm_prefix ]]; then
+    option=--ssm-prefix store_prefix=$ssm_prefix store_kind=parameter pattern='^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
+  elif [[ -n $secrets_prefix ]]; then
+    option=--secrets-prefix store_prefix=$secrets_prefix store_kind=secret pattern='^[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]*[A-Za-z0-9_+=.@-]$'
+  elif [[ -n $key_secret$config_secret ]]; then
+    option=--key-secret store_kind=secret pattern='^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:)?[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]*$'
+    [[ -n $key_secret ]] || option=--config-secret
+  else
+    return 0
+  fi
+  [[ -n $region ]] || die "--region is required with $option"
+  require_match --region "$region" '^[a-z0-9-]+$'
+  if [[ -n $store_prefix ]]; then
+    require_match "$option" "$store_prefix" "$pattern"
+    key_source=$store_prefix/github-app-private-key config_source=$store_prefix/sand.yml
+  else
+    [[ -z $key_secret ]] || require_match --key-secret "$key_secret" "$pattern"
+    [[ -z $config_secret ]] || require_match --config-secret "$config_secret" "$pattern"
+    key_source=$key_secret config_source=$config_secret
+  fi
+  [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
 }
 
 fill_runner_prefix() {
@@ -296,29 +540,53 @@ fill_runner_prefix() {
   mv "$file.filled" "$file"
 }
 
+# Leaves a file that already has this content and mode alone, and otherwise replaces it in one rename.
 place_file() {
-  as_user zsh -c 'umask 077; tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"' _ "$2" "$3" <"$1"
+  local result
+  result=$(as_user zsh -f -c '
+    umask 077
+    tmp=$(mktemp "$(dirname "$1")/.sand-parameter.XXXXXX") && cat >"$tmp" || exit 1
+    if [[ -f $1 && ! -L $1 && $(stat -f %Lp "$1") == $2 ]] && cmp -s "$tmp" "$1"; then
+      rm -f "$tmp"
+      print -r -- unchanged
+    else
+      chmod "$2" "$tmp" && mv -f "$tmp" "$1"
+    fi' _ "$2" "$3" <"$1")
+  [[ $result != unchanged ]] || note "$2 is already up to date"
+}
+
+# Reads the store into the work directory once, so that phase all can see what configure will change before install.
+read_store() {
+  (( store_read == 0 )) || return 0
+  store_read=1
+  if [[ -z $config_source && ! -f $run_home/sand.yml ]]; then
+    [[ -z $key_source ]] || die "$run_home/sand.yml does not exist and --key-secret reads only the key; put sand.yml there first, or give --config-secret as well"
+    die "$run_home/sand.yml does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
+  fi
+  if [[ -n $config_source && -z $key_source ]] && ! as_user test -f "$run_home/.config/sand/github-app.pem"; then
+    die "$run_home/.config/sand/github-app.pem does not exist and --config-secret reads only sand.yml; put the key there first, or give --key-secret as well"
+  fi
+  [[ -n $store_kind ]] || return 0
+  find_aws_cli
+  [[ -z $store_prefix ]] || note "reading ${store_kind}s under $store_prefix"
+  if [[ -n $key_source ]]; then
+    [[ -n $store_prefix ]] || note "reading the GitHub App key from secret $key_source"
+    fetch_$store_kind "$key_source" "$work/github-app.pem"
+  fi
+  if [[ -n $config_source ]]; then
+    [[ -n $store_prefix ]] || note "reading sand.yml from secret $config_source"
+    fetch_$store_kind "$config_source" "$work/sand.yml"
+    fill_runner_prefix "$work/sand.yml"
+  fi
 }
 
 phase_configure() {
   local config_dir=$run_home/.config/sand
   local config=$run_home/sand.yml
-  as_user zsh -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
-  if [[ -n $ssm_prefix ]]; then
-    [[ -n $region ]] || die "--region is required with --ssm-prefix"
-    require_match --region "$region" '^[a-z0-9-]+$'
-    require_match --ssm-prefix "$ssm_prefix" '^/[A-Za-z0-9_./-]*[A-Za-z0-9_-]$'
-    command -v aws >/dev/null || die "the AWS CLI is not installed"
-    [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
-    note "reading parameters under $ssm_prefix"
-    fetch_parameter "$ssm_prefix/github-app-private-key" "$work/github-app.pem"
-    fetch_parameter "$ssm_prefix/sand.yml" "$work/sand.yml"
-    fill_runner_prefix "$work/sand.yml"
-    place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
-    place_file "$work/sand.yml" "$config" 600
-  else
-    [[ -f $config ]] || die "$config does not exist and no --ssm-prefix was given"
-  fi
+  read_store
+  as_user zsh -f -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
+  [[ -z $key_source ]] || place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
+  [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
   as_user sand validate --config "$config"
   note "pulling missing images (sand run --dry-run)"
@@ -342,37 +610,184 @@ pf_marker_fresh() {
   [[ $(<"$pf_marker") == "$(sysctl -n kern.bootsessionuuid)" ]]
 }
 
+# For phase all: refuses before install when start would have to restart sand and --restart was not given.
+refuse_unasked_restart() {
+  (( restart == 0 )) || return 0
+  job_loaded "$runner_label" || return 0
+  require_runner_files
+  local was changes
+  was=$(loaded_state "$runner_label") || return 0
+  changes=$(changed_parts "$was" "$(planned_runner_state)")
+  [[ -z $changes ]] || die "$(restart_refusal "this run changes its $changes")"
+}
+
+note_pending_restart() {
+  local was changes
+  job_loaded "$runner_label" || return 0
+  was=$(loaded_state "$runner_label") || return 0
+  changes=$(changed_parts "$was" "$(runner_state)")
+  [[ -z $changes ]] || note "$runner_label still runs from the old $changes until --phase start --restart restarts it"
+}
+
 phase_start() {
   [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
+  local runner_changes= pf_changes= was
+  if job_loaded "$runner_label"; then
+    was=$(loaded_state "$runner_label") || was=$(runner_state)
+    runner_changes=$(changed_parts "$was" "$(runner_state)")
+    [[ -z $runner_changes || $restart == 1 ]] || die "$(restart_refusal "its $runner_changes changed since it was started")"
+  fi
   if [[ -f $pf_plist ]]; then
+    if job_loaded "$pf_label"; then
+      was=$(loaded_state "$pf_label") || was=$(pf_state)
+      pf_changes=$(changed_parts "$was" "$(pf_state)")
+    fi
+    if [[ $pf_changes == *rules* ]]; then
+      note "loading the changed $pf_rules into anchor $pf_anchor"
+      pfctl -q -a "$pf_anchor" -f "$pf_rules"
+    fi
     "$libexec_dir/sand-pf-load.sh" || die "the pf rules could not be put in force; see the lines above"
+    if [[ $pf_changes == *plist* ]]; then
+      note "reloading $pf_label, whose plist changed"
+      unload_job "$pf_label"
+    fi
     job_loaded "$pf_label" || launchctl bootstrap system "$pf_plist"
+    record_loaded "$pf_label" "$(pf_state)"
+  fi
+  if [[ -n $runner_changes ]]; then
+    note "restarting $runner_label, whose $runner_changes changed; this stops its VMs and any job in them"
+    unload_job "$runner_label"
   fi
   if job_loaded "$runner_label"; then
-    note "$runner_label is already loaded; to restart it, launchctl bootout it first"
+    note "$runner_label is already loaded and up to date"
   else
     launchctl bootstrap system "$runner_plist"
+    record_loaded "$runner_label" "$(runner_state)"
   fi
   note "start done"
 }
 
+job_pid() {
+  local pid
+  pid=$(launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = / && !found { print $3; found = 1 }') || return 1
+  [[ -n $pid ]] || return 1
+  print -r -- "$pid"
+}
+
+process_started() {
+  local started
+  started=$(LC_ALL=C ps -o lstart= -p "$1" | sed 's/[[:space:]]*$//')
+  [[ -n $started ]] || return 1
+  LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s
+}
+
+utc_time() {
+  date -u -r "$1" +%Y-%m-%dT%H:%M:%S
+}
+
 job_started_at() {
   local pid started
-  pid=$(launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = / && !found { print $3; found = 1 }')
-  [[ -n $pid ]] || return 1
-  started=$(LC_ALL=C ps -o lstart= -p "$pid" | sed 's/[[:space:]]*$//')
-  [[ -n $started ]] || return 1
-  date -u -r "$(LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s)" +%Y-%m-%dT%H:%M:%S
+  pid=$(job_pid "$1") || return 1
+  started=$(process_started "$pid") || return 1
+  utc_time "$started"
 }
 
 ssh_ready_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 ~ /^host\./ && /SSH ready after [0-9]/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
 }
 
+# Without a Routes table every runners entry keeps one VM warm; with one, a route row reads "  NAME  TARGETS  warm N  max ...".
+has_warm_runner() {
+  local line
+  [[ $'\n'$1 == *$'\n'Routes:* ]] || return 0
+  for line in ${(f)1}; do
+    [[ $line != '  '*'  warm '<1->'  max '* ]] || return 0
+  done
+  return 1
+}
+
+duration_seconds() {
+  local -A unit=(s 1 sec 1 second 1 seconds 1 m 60 min 60 minute 60 minutes 60 h 3600 hr 3600 hour 3600 hours 3600
+    d 86400 day 86400 days 86400 w 604800 week 604800 weeks 604800 month 2592000 months 2592000)
+  [[ $1 =~ '^([0-9]+)[[:space:]]*([a-z]+)$' && -n ${unit[${match[2]}]-} ]] || return 1
+  print -r -- $(( match[1] * unit[${match[2]}] ))
+}
+
+# The longest poll interval sand can use: each github server's from the Routes table, the top-level pollInterval that
+# a client made only of runners entries uses, and sand's default of 30s.
+longest_poll() {
+  local -a intervals
+  local line interval seconds longest=30
+  intervals=(${(f)"$(as_user awk '/^pollInterval:/ { v = $0; sub(/^pollInterval:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/["\047]/, "", v); print v }' "$2" 2>/dev/null || true)"})
+  for line in ${(f)1}; do
+    [[ $line != *', polls every '* ]] || intervals+=("${line##*, polls every }")
+  done
+  for interval in $intervals; do
+    seconds=$(duration_seconds "$interval") || continue
+    (( seconds <= longest )) || longest=$seconds
+  done
+  print -r -- "$longest"
+}
+
+# The scheduler logs "no successful poll of SERVER ..." once no poll of a server has succeeded for 2.5 poll intervals,
+# and "polls of SERVER succeed again" when one does. Prints the last warning not followed by its recovery.
+failed_poll_since() {
+  as_user awk -v since="$1" '
+    $1 < since || $3 != "sand.scheduler" { next }
+    $2 == "[warning]" && sub(/^.* no successful poll of /, "") { server = $0; sub(/ for [0-9][^(]*\([^)]*\)$/, "", server); failed[server] = "no successful poll of " $0; next }
+    $2 == "[info]" && sub(/^.* polls of /, "") && sub(/ succeed again$/, "") { delete failed[$0] }
+    END { for (server in failed) { print failed[server]; exit 0 } exit 1 }' "$2" 2>/dev/null
+}
+
+# Prints the time of the last "=== sand run start ===" line since $1, which comes after sand-launch.sh's wait.
+run_started_since() {
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && / === sand run start ===$/ { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
+}
+
+wait_for_ssh() {
+  local log_file=$1 since waited=0
+  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
+  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
+    (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
+    sleep 10
+    (( waited += 10 ))
+  done
+}
+
+# With no warm runner nothing boots until a job waits, so verify instead waits until sand has run for 2.5 poll
+# intervals (and a margin) holding the on-demand lock, without logging a failed poll.
+wait_for_polls() {
+  local log_file=$1 poll=$2 lock=$run_home/.local/state/sand/on-demand.lock
+  local quiet=$(( (poll * 5 + 1) / 2 + 30 )) limit waited=0 pid started since failed problem ran
+  limit=$(( verify_timeout > quiet + 60 ? verify_timeout : quiet + 60 ))
+  note "no runner is warm, so waiting up to ${limit}s for sand to poll GitHub for ${quiet}s without a failed poll in $log_file"
+  while true; do
+    problem="$runner_label is not running"
+    if pid=$(job_pid "$runner_label") && started=$(process_started "$pid"); then
+      since=$(utc_time "$started")
+      if failed=$(failed_poll_since "$since" "$log_file"); then
+        die "sand cannot read GitHub's queue; it logged: $failed"
+      fi
+      if ! ran=$(run_started_since "$since" "$log_file"); then
+        problem="no '=== sand run start ===' line in $log_file since $runner_label started"
+      elif [[ $(as_user cat "$lock" 2>/dev/null) != "$pid" ]]; then
+        problem="$lock does not hold the pid of $runner_label, so it serves no on-demand runner"
+      elif (( $(date +%s) - $(date -j -u -f '%Y-%m-%dT%H:%M:%S' "$ran" +%s) < quiet )); then
+        problem="$runner_label did not keep running for ${quiet}s"
+      else
+        return 0
+      fi
+    fi
+    (( waited < limit )) || die "$problem after ${limit}s"
+    sleep 10
+    (( waited += 10 ))
+  done
+}
+
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log since job_state anchor_rules
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules routes
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   note "sand doctor"
   as_user sand doctor --config "$config"
@@ -385,27 +800,37 @@ phase_verify() {
   fi
   job_state=$(launchctl print "system/$runner_label" 2>/dev/null) || true
   [[ $job_state =~ $'(^|\n)[[:space:]]*state = running' ]] || die "$runner_label is not running; see launchctl print system/$runner_label and $run_home/Library/Logs/sand-launchd.log"
-  note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file"
-  local waited=0
-  until since=$(job_started_at "$runner_label") && ssh_ready_since "$since" "$log_file"; do
-    (( waited < verify_timeout )) || die "no 'SSH ready' line from $runner_label in $log_file after ${verify_timeout}s"
-    sleep 10
-    (( waited += 10 ))
-  done
+  routes=$(as_user sand validate --config "$config") || { print -u2 -r -- "$routes"; die "sand validate failed for $config"; }
+  if has_warm_runner "$routes"; then
+    wait_for_ssh "$log_file"
+  else
+    wait_for_polls "$log_file" "$(longest_poll "$routes" "$config")"
+  fi
   : >"$state_dir/ready"
   note "verify done"
 }
 
+[[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
+[[ -z $key_secret$config_secret || -z $ssm_prefix$secrets_prefix ]] || die "--key-secret and --config-secret cannot be used with --ssm-prefix or --secrets-prefix; --secrets-prefix is the short form of both"
 case $phase in
-  install|configure|start|verify|all) ;;
+  install|start|verify) ;;
+  configure|all) select_store ;;
   *) usage >&2; die "unknown phase $phase" ;;
 esac
 
 prepare
 case $phase in
-  install) phase_install ;;
-  configure) phase_configure ;;
+  install) phase_install; note_pending_restart ;;
+  configure) phase_configure; note_pending_restart ;;
   start) phase_start ;;
   verify) phase_verify ;;
-  all) phase_install; phase_configure; phase_start; phase_verify ;;
+  all)
+    check_install_options
+    read_store
+    refuse_unasked_restart
+    phase_install
+    phase_configure
+    phase_start
+    phase_verify
+    ;;
 esac
