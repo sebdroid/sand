@@ -381,6 +381,64 @@ struct ServeLoopTests {
         try await running.value
     }
 
+    // sand-host-bootstrap.sh waits for these lines, so each pattern it looks for has to match a line sand writes.
+    @Test func theLinesTheHostScriptWaitsForAreTheLinesSandWrites() async throws {
+        let script = try HostSetupFilesTests.Script("sand-host-bootstrap.sh")
+        func waitedFor(in lines: [String]) -> Set<String> {
+            Set(lines.filter { !HostSetupFilesTests.Script.isComment($0) }.flatMap { line in
+                line.matches(of: #/ drain to stop[^\/"]*/#).map { match in
+                    String(match.output).hasSuffix("$") ? String(match.output.dropLast()) : String(match.output)
+                }
+            })
+        }
+        let patterns = waitedFor(in: script.lines)
+        // The states the stop waits for: each one has to stay in drain_state, not only somewhere in the script.
+        #expect(waitedFor(in: script.body(of: "drain_state")) == [
+            " drain to stop: done; ",
+            " drain to stop: SIGUSR1 again; sand is already stopped",
+            " drain to stop: incomplete; ",
+            " drain to stop: started by ",
+        ])
+
+        let waiting = try LoopFixture()
+        let loop = waiting.loop(exits: false)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await waiting.waitFor("the first setup") { waiting.setup(1) != nil && waiting.ticks.waiting > 0 }
+        await waiting.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
+        waiting.controller.drainToStop()
+        // The start line, not the drain's begin, which the signal does at once: the minute counts from that line.
+        try await waiting.waitFor("the drain to stop") { waiting.lines.count("drain to stop: started by SIGUSR1") == 1 }
+        waiting.manual.advance(by: .seconds(60))
+        waiting.ticks.fire()
+        try await waiting.waitFor("the waiting line") { waiting.lines.count("drain to stop waiting for 1 running jobs") == 1 }
+        await waiting.setup(1)?.fakeDrain.set(DrainStatus())
+        waiting.ticks.fire()
+        try await waiting.waitFor("the done line") { waiting.lines.count("drain to stop: done; ") == 1 }
+        waiting.controller.hangup()
+        waiting.controller.drainToStop()
+        try await waiting.waitFor("the answers") { waiting.lines.count("SIGHUP ignored") == 1 && waiting.lines.count("already stopped") == 1 }
+        running.cancel()
+        try await running.value
+
+        let stuck = try LoopFixture()
+        let stuckLoop = stuck.loop(stopHangs: true)
+        let stuckRun = Task { try await stuckLoop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await stuck.drainToStop()
+        _ = try? await stuckRun.value
+
+        // A sand that launchd starts again during the drain logs its start from the request the first one kept.
+        let left = try LoopFixture()
+        try StopRequest(directory: left.directory).record()
+        left.loop(exits: false).takeLeftRequest(startedByReload: false)
+
+        let written = waiting.lines.lines + stuck.lines.lines
+        #expect(left.lines.lines.contains { $0.contains(" drain to stop: started by ") })
+        #expect(patterns.count >= 6, "\(patterns)")
+        for pattern in patterns {
+            #expect(written.contains { $0.contains(pattern) }, "no line sand writes contains '\(pattern)'")
+        }
+    }
+
     @Test func theWorkEndingByItselfEndsTheLoopWithItsResult() async throws {
         let f = try LoopFixture()
         let loop = f.loop()

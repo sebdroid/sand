@@ -21,7 +21,10 @@ phases:
              reloads a changed sand.yml by itself
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
              for sand to poll GitHub without a failed poll
-  all        install, configure, start, verify (the default)
+  stop       drain sand (SIGUSR1): it takes no new jobs, lets its running jobs finish and stops its VMs;
+             then take its job out of launchd and disable it, so a reboot does not start it; start
+             serves again
+  all        install, configure, start, verify (the default); it never stops sand
 
 required for install and all:
   --sand-tag TAG        release tag of the sand binary to install
@@ -53,6 +56,7 @@ options:
                         waiting until it has restarted itself, once its running jobs finish; a changed
                         plist or sand-launch.sh still needs --restart
   --reload-timeout SEC  how long --reload waits for sand to restart (default 0, no limit)
+  --stop-timeout SEC    how long stop waits for sand's running jobs (default 0, no limit)
   --min-free-gb N       fail the first install below this much free disk (default 50)
   --verify-timeout SEC  how long verify waits for a VM (default 900); with no warm runner it waits
                         at least long enough for 2.5 poll intervals
@@ -81,6 +85,7 @@ runner_prefix=
 restart=0
 reload=0
 reload_timeout=0
+stop_timeout=0
 min_free_gb=50
 verify_timeout=900
 
@@ -100,6 +105,9 @@ readonly pf_block_rules=(
   'block drop in quick inet6 from any to fd00:ec2::254'
 )
 readonly unload_timeout=120
+# launchd starts a KeepAlive job at most once every ThrottleInterval (30s in dev.sand.runner.plist), and stop gives it
+# that long and a margin to start sand again after sand ended during its drain.
+readonly restart_wait=45
 # A reload keeps the arguments and environment sand-launch.sh gave sand, so only a restart applies these.
 readonly restart_only_parts=(plist sand-launch.sh)
 
@@ -115,12 +123,16 @@ config_source=
 store_read=0
 last_note=
 explained=0
+# Set while stop has disabled the job but not yet sent SIGUSR1, so a stop that ends there leaves the host as it was.
+stop_disabled=0
 # A command that fails without a message of its own would otherwise end the script in silence. zsh runs the EXIT trap
 # for such a failure only at the top level, not inside a function, so the ZERR trap does the same work first. A
 # subshell leaves both alone: its failure may be one the script handles, and the work directory is still in use.
 finish() {
   (( ZSH_SUBSHELL == 0 )) || return 0
   [[ -z $work ]] || rm -rf "$work"
+  (( stop_disabled == 0 )) || launchctl enable "system/$runner_label" || true
+  stop_disabled=0
   (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
   explained=1
 }
@@ -140,7 +152,7 @@ while (( $# > 0 )); do
     --block-imds) block_imds=1; shift ;;
     --restart) restart=1; shift ;;
     --reload) reload=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--key-route|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--key-route|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout|--stop-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -161,6 +173,7 @@ while (( $# > 0 )); do
         --min-free-gb) min_free_gb=$2 ;;
         --verify-timeout) verify_timeout=$2 ;;
         --reload-timeout) reload_timeout=$2 ;;
+        --stop-timeout) stop_timeout=$2 ;;
       esac
       shift 2 ;;
     *) usage >&2; die "unknown option $1" ;;
@@ -471,7 +484,7 @@ reload_outcome() {
     $1 < since { next }
     $3 == "sand" && / === sand run start ===$/ { print "started"; found = 1; exit }
     $3 == "sand.reload" && / reload: started again in this process/ { print "in process"; found = 1; exit }
-    $3 == "sand.reload" && (/ reload refused: / || / reload called off: /) {
+    $3 == "sand.reload" && (/ reload refused: / || / reload called off: / || / drain to stop: SIGHUP ignored; /) {
       line = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", line); print line; found = 1; exit
     }
     END { exit !found }' "$(sand_log)" 2>/dev/null
@@ -484,10 +497,11 @@ last_waiting_line() {
 # Sends sand SIGHUP and waits until it has restarted itself, which happens once its running jobs finish. Stopping
 # this script does not stop that.
 reload_runner() {
-  local pid sent outcome line waited=0 reported=0
+  local pid sent outcome line state waited=0 reported=0
   pid=$(job_pid "$runner_label") || die "$runner_label has no running process to reload; run start again"
   [[ ${${(z)$(ps -o command= -p "$pid" 2>/dev/null)}[1]} == */sand ]] || die "$runner_label is still in sand-launch.sh (pid $pid); run start again once sand runs"
   require_watching
+  ! state=$(runner_drain_state) || die "$runner_label has drained to a stop or is draining to one ($state), and sand does not reload then; run --phase start, which starts it again once it has stopped"
   sent=$(date -u +%Y-%m-%dT%H:%M:%S)
   note "sending SIGHUP to $runner_label (pid $pid); sand restarts itself once its running jobs finish"
   launchctl kill SIGHUP "system/$runner_label"
@@ -509,6 +523,176 @@ reload_runner() {
     fi
     (( reload_timeout == 0 || waited < reload_timeout )) || die "sand has not restarted after ${reload_timeout}s; it keeps waiting for its running jobs and restarts by itself, and stopping this script does not stop that"
   done
+}
+
+# Where sand's drain to stop stands in sand.log since $1: "stopped" once sand logged that it is done, "incomplete" when it
+# gave up on its runners and has not finished stopping them since, "draining" while it drains, and nothing (a failure)
+# when no drain to stop began.
+drain_state() {
+  as_user awk -v since="$1" '
+    $1 < since || $3 != "sand.reload" { next }
+    / drain to stop: done; / || / drain to stop: SIGUSR1 again; sand is already stopped$/ { state = "stopped"; next }
+    / drain to stop: incomplete; / { if (state != "stopped") state = "incomplete"; next }
+    / drain to stop: started by / { if (state == "") state = "draining" }
+    END { if (state == "") exit 1; print state }' "$(sand_log)" 2>/dev/null
+}
+
+# sand keeps a drain to stop here, so that a sand launchd starts again drains to a stop too, until the file is deleted.
+stop_request() {
+  print -r -- "$run_home/.local/state/sand/drain-to-stop"
+}
+
+# drain_state since the job's process started.
+runner_drain_state() {
+  local since
+  since=$(job_started_at "$runner_label") || return 1
+  drain_state "$since"
+}
+
+# The last line from sand.reload since $1 that contains $2, without its time, level and label.
+last_reload_line() {
+  as_user awk -v since="$1" -v text="$2" '$1 >= since && $3 == "sand.reload" && index($0, text) { line = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", line) } END { if (line == "") exit 1; print line }' "$(sand_log)" 2>/dev/null
+}
+
+# True when sand started since $1 and logged no drain to stop after that start, so a SIGUSR1 sent before it was lost:
+# sand-launch.sh dies of it, and a sand that launchd started again, or that replaced its image, began without it. The
+# running config line comes once sand keeps SIGUSR1 for itself and names the image that runs, which require_drain_stop
+# asks for its help.
+started_without_drain() {
+  as_user awk -v since="$1" '
+    $1 < since { next }
+    $3 == "sand" && / running config .* sha256 [0-9a-f]+; program / { started = 1; next }
+    $3 == "sand.reload" && / drain to stop: / { started = 0 }
+    END { exit !started }' "$(sand_log)" 2>/dev/null
+}
+
+# The job's pid while it runs sand itself and not sand-launch.sh, which SIGUSR1 would end.
+sand_pid() {
+  local pid
+  pid=$(job_pid "$runner_label") || return 1
+  [[ ${${(z)$(ps -o command= -p "$pid" 2>/dev/null)}[1]} == */sand ]] || return 1
+  print -r -- "$pid"
+}
+
+# SIGUSR1's default action ends a process, so an older sand would end at once without cleaning up, and launchd would
+# start it again into serving. This asks the image that runs now, as its own start line names it, whether its
+# run --help knows the signal.
+runner_drains_to_stop() {
+  local line
+  line=$(running_sand) || return 1
+  [[ $(as_user "${line#* }" run --help 2>/dev/null) == *SIGUSR1* ]]
+}
+
+require_drain_stop() {
+  runner_drains_to_stop && return 0
+  if runner_watches_config; then
+    die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand and apply it with --phase start --reload first, or stop it now with --phase start --restart, which stops its VMs and any job in them"
+  fi
+  die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand and apply it with --phase start --restart, which stops its VMs and any job in them"
+}
+
+# The VMs that tart lists as running for the run user. On a sand host they are sand's, and one can hold a job.
+running_vms() {
+  local list name i=0
+  local -a names=()
+  list=$(as_user tart list --format json) || return 1
+  while name=$(print -r -- "$list" | plutil -extract "$i.Name" raw -o - - 2>/dev/null); do
+    [[ $(print -r -- "$list" | plutil -extract "$i.Running" raw -o - - 2>/dev/null) != true ]] || names+=("$name")
+    (( i += 1 ))
+  done
+  print -r -- ${(j:, :)names}
+}
+
+send_drain_request() {
+  stop_disabled=1
+  launchctl disable "system/$runner_label"
+  note "sending SIGUSR1 to $runner_label (pid $1); sand takes no new jobs and stops once its running jobs finish"
+  launchctl kill SIGUSR1 "system/$runner_label"
+  stop_disabled=0
+}
+
+# sand ended during its drain and launchd has not started it again within its ThrottleInterval and a margin. Its VMs can
+# still be running jobs, and only a sand cleans them up after those jobs, so the job is loaded again; the sand it starts
+# drains to a stop by the request the first one kept. Should this end before the disable, the job stays enabled, and that
+# request still keeps a sand that starts from serving.
+reload_job_for_drain() {
+  note "sand ended before its drain finished and launchd has not started it again; loading $runner_label again so that it takes up its VMs and finishes the drain"
+  unload_job "$runner_label"
+  launchctl enable "system/$runner_label"
+  launchctl bootstrap system "$runner_plist"
+  record_loaded "$runner_label" "$(runner_state)"
+  launchctl disable "system/$runner_label"
+}
+
+# With the job not loaded no sand runs, but a sand that ended during its drain can have left VMs that run jobs.
+stop_unloaded() {
+  local vms
+  launchctl disable "system/$runner_label"
+  vms=$(running_vms) || die "$runner_label is not loaded and is disabled now, but tart list failed as $run_user, so check for running VMs before a reboot"
+  [[ -z $vms ]] || die "$runner_label is not loaded, but these VMs still run: $vms; they may hold a job. It is disabled now; once their jobs have ended, run --phase start, which cleans them up, and then --phase stop"
+  note "$runner_label is not loaded and no VM runs; it is disabled now, so a reboot does not start it; run --phase start to serve again"
+}
+
+# Asks sand to drain to a stop and waits until it has: no new jobs, running jobs finish, VMs stop. Then takes the job
+# out and leaves it disabled, which launchctl keeps across reboots. Stopping this script does not stop the drain.
+phase_stop() {
+  local pid since state sent line vms waited=0 reported=0 gone=0
+  if ! job_loaded "$runner_label"; then
+    stop_unloaded
+    return 0
+  fi
+  pid=$(job_pid "$runner_label") || die "$runner_label has no running process; run stop again in a moment"
+  sand_pid >/dev/null || die "$runner_label is still in sand-launch.sh (pid $pid); run stop again once sand runs"
+  since=$(job_started_at "$runner_label") || die "cannot tell when $runner_label started; run stop again in a moment"
+  sent=$(date -u +%Y-%m-%dT%H:%M:%S)
+  if state=$(drain_state "$since"); then
+    launchctl disable "system/$runner_label"
+  else
+    require_drain_stop
+    send_drain_request "$pid"
+  fi
+  while true; do
+    state=
+    if pid=$(job_pid "$runner_label"); then
+      gone=0
+      since=$(job_started_at "$runner_label") || since=$sent
+      state=$(drain_state "$since") || state=
+      case $state in
+        stopped) break ;;
+        incomplete)
+          line=$(last_reload_line "$since" " drain to stop: incomplete; ") || line=
+          unload_job "$runner_label"
+          die "sand gave up on its runners: $line; $runner_label is taken out and stays disabled, so check tart list for VMs before a reboot" ;;
+      esac
+      if [[ -z $state ]] && started_without_drain "$sent" && pid=$(sand_pid); then
+        require_drain_stop
+        note "sand started again before it took the request; sending SIGUSR1 again"
+        sent=$(date -u +%Y-%m-%dT%H:%M:%S)
+        send_drain_request "$pid"
+      fi
+    elif (( (gone += 10) > restart_wait )); then
+      reload_job_for_drain
+      gone=0
+    fi
+    if (( stop_timeout > 0 && waited >= stop_timeout )); then
+      [[ -z $state ]] || die "sand still waits for its running jobs after ${stop_timeout}s ($(last_reload_line "$sent" " drain to stop waiting for " || print -r -- "no waiting line yet")); it stops by itself once they finish and stays disabled, so a reboot does not start it; run --phase stop again to wait and take it out. Stopping this script does not stop the drain"
+      die "sand has not logged that it drains to a stop ${stop_timeout}s after the request; it does once it has started, and it keeps the request in $(stop_request), so a sand that starts again drains to a stop too. The job stays disabled, so a reboot does not start it; run --phase stop again to wait and take it out"
+    fi
+    sleep 10
+    (( waited += 10 ))
+    if (( waited - reported >= 60 )); then
+      reported=$waited
+      if line=$(last_reload_line "$sent" " drain to stop waiting for "); then
+        note "sand: $line"
+      fi
+    fi
+  done
+  line=$(last_reload_line "$since" " drain to stop: done; ") || line="drain to stop: done"
+  note "sand: $line"
+  unload_job "$runner_label"
+  vms=$(running_vms) || die "$runner_label is stopped and disabled, but tart list failed as $run_user, so check for running VMs before a reboot"
+  [[ -z $vms ]] || die "$runner_label is stopped and disabled, but these VMs still run: $vms; they may hold a job, so do not reboot before their jobs have ended. Run --phase start to serve again, which cleans them up"
+  note "$runner_label is stopped and disabled, so a reboot does not start it; run --phase start to serve again"
 }
 
 # A run killed by SIGKILL or a power loss leaves its work directory behind. Each name holds the pid of its run.
@@ -820,7 +1004,11 @@ refuse_unasked_restart() {
   (( restart == 0 )) || return 0
   job_loaded "$runner_label" || return 0
   require_runner_files
-  local was changes blocked
+  local was changes blocked state
+  if state=$(runner_drain_state); then
+    [[ $state != draining ]] || die "$(draining_refusal)"
+    return 0
+  fi
   was=$(loaded_state "$runner_label") || return 0
   changes=$(changed_parts "$(running_state "$was")" "$(planned_runner_state)")
   ! runner_watches_config || changes=$(drop_parts "$changes" sand.yml)
@@ -853,11 +1041,32 @@ note_pending_restart() {
   [[ -z $blocked ]] || note "$runner_label still runs from the old $blocked until --phase start --restart restarts it"
 }
 
+draining_refusal() {
+  print -r -- "$runner_label is draining to a stop; run --phase stop to wait for it, or --phase start --restart to restart it now, which stops its VMs and any job in them"
+}
+
 phase_start() {
   [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
-  local runner_changes= pf_changes= was blocked config_changed=
+  local runner_changes= pf_changes= was blocked config_changed= state
+  # A stop leaves the job disabled, and one that ended early may have left it so while sand still serves.
+  launchctl enable "system/$runner_label"
+  if job_loaded "$runner_label" && state=$(runner_drain_state); then
+    if [[ $state != draining ]]; then
+      note "$runner_label stopped after a drain; starting it again"
+      unload_job "$runner_label"
+    elif (( restart )); then
+      note "restarting $runner_label, which is draining to a stop; this stops its VMs and any job in them"
+      unload_job "$runner_label"
+    else
+      die "$(draining_refusal)"
+    fi
+  fi
+  if as_user test -e "$(stop_request)"; then
+    note "removing $(stop_request), which kept sand from serving after a drain to stop"
+    as_user rm -f "$(stop_request)"
+  fi
   if job_loaded "$runner_label"; then
     was=$(loaded_state "$runner_label") || was=$(runner_state)
     runner_changes=$(changed_parts "$(running_state "$was")" "$(runner_state)")
@@ -1034,7 +1243,7 @@ wait_for_polls() {
 }
 
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems
+  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems state
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   if config_sets "$run_user" "$config" privateKeyCommand; then
     note "sand doctor, which loads each key and so runs each privateKeyCommand as $run_user"
@@ -1053,6 +1262,10 @@ phase_verify() {
   fi
   job_state=$(launchctl print "system/$runner_label" 2>/dev/null) || true
   [[ $job_state =~ $'(^|\n)[[:space:]]*state = running' ]] || die "$runner_label is not running; see launchctl print system/$runner_label and $run_home/Library/Logs/sand-launchd.log"
+  if state=$(runner_drain_state); then
+    [[ $state == draining ]] || die "$runner_label has drained to a stop and serves nothing; run --phase start to serve again"
+    die "$runner_label is draining to a stop and takes no new jobs; run --phase stop to finish, or --phase start --restart to serve again now"
+  fi
   local yml_sha
   yml_sha=$(user_file_sha "$run_user" "$config")
   if runner_watches_config && [[ $(running_sand) != "$yml_sha "* ]] && problems=$(sand_rejected "$yml_sha"); then
@@ -1071,11 +1284,13 @@ phase_verify() {
 [[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
 (( restart == 0 || reload == 0 )) || die "--restart and --reload cannot be used together; give one of them"
 require_match --reload-timeout "$reload_timeout" '^[0-9]+$'
+require_match --stop-timeout "$stop_timeout" '^[0-9]+$'
+[[ $phase != stop ]] || (( restart == 0 && reload == 0 && reload_timeout == 0 )) || die "--phase stop takes none of --restart, --reload and --reload-timeout; it only drains sand and takes it out"
 [[ $key_route == (file|command) ]] || die "--key-route must be file or command, not $key_route"
 [[ $key_route == file || -z $key_secret ]] || die "--key-secret reads the key into a file, which --key-route command never writes; leave it out and name that secret in the config's privateKeyCommand"
 [[ -z $key_secret$config_secret || -z $ssm_prefix$secrets_prefix ]] || die "--key-secret and --config-secret cannot be used with --ssm-prefix or --secrets-prefix; --secrets-prefix is the short form of both"
 case $phase in
-  install|start|verify) ;;
+  install|start|verify|stop) ;;
   configure|all) select_store ;;
   *) usage >&2; die "unknown phase $phase" ;;
 esac
@@ -1086,6 +1301,7 @@ case $phase in
   configure) phase_configure; note_pending_restart ;;
   start) phase_start ;;
   verify) phase_verify ;;
+  stop) phase_stop ;;
   all)
     check_install_options
     read_store
