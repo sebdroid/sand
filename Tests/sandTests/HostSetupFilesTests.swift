@@ -582,6 +582,75 @@ struct HostSetupFilesTests {
         #expect(try Self.readonlyValue("pull_limit", in: Script("sand-host-bootstrap.sh")) == "10800")
     }
 
+    static let program = "/usr/local/bin/sand -> /opt/sand/1.2.0/sand"
+
+    static func runningLine(_ time: String, sha: String, inPlace: Bool = false) -> String {
+        let snapshot = ConfigSnapshot(path: "/Users/ec2-user/sand.yml", data: Data(sha.utf8))
+        let line = Run.runningConfigLine(snapshot, program: program, inPlace: inPlace)
+        return "logline \(time) '[info] sand \(line)'"
+    }
+
+    // Taking a config without a reload replaces no VM, so an idle warm runner logs no new "SSH ready" line and the one
+    // from before still counts. A start in sand's own process, or a reload's drain that was called off, replaces VMs,
+    // so it still needs a newer one.
+    @Test func verifyCountsAnSSHReadyLineFromBeforeAConfigTakenWithoutAReloadButNotFromBeforeARestartOrACallOff() throws {
+        let ready = "logline 2026-02-01T00:05:00.000Z '[info] host.macos-26-warm1 SSH ready after 12s'"
+        let kept = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second", inPlace: true))
+            """, call: "wait_for_ssh $log_file; print -r -- returned")
+
+        #expect(kept.status == 0 && kept.output.hasSuffix("returned\n") && kept.ticks == 0, "\(kept.output)")
+
+        let restarted = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second"))
+            """, call: "wait_for_ssh $log_file")
+
+        #expect(restarted.status == 1 && restarted.ticks == 6, "\(restarted.output)")
+        #expect(restarted.output.hasSuffix("die: no 'SSH ready' line from dev.sand.runner in \(restarted.folder.path)/sand.log after 60s\n"), "\(restarted.output)")
+
+        // The drain before a call-off removed idle runners, which boot again after it.
+        let calledOff = try Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            logline 2026-02-01T00:08:00.000Z '[info] sand.reload draining for reload: no new jobs; 0 running jobs finish first'
+            logline 2026-02-01T00:10:00.000Z '[info] sand.reload reload called off: /Users/ec2-user/sand.yml no longer changes what sand serves'
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second", inPlace: true))
+            step() { (( $1 != 2 )) || logline 2026-02-01T00:11:00.000Z '[info] host.macos-26-warm1 SSH ready after 15s'; }
+            """, call: "wait_for_ssh $log_file; print -r -- returned")
+
+        #expect(calledOff.status == 0 && calledOff.output.hasSuffix("returned\n") && calledOff.ticks == 2, "\(calledOff.output)")
+    }
+
+    // What runs, and whether the key file changed before sand last read it, come from a config taken without a reload
+    // as from a start.
+    @Test func whatRunsAndWhenTheKeysWereReadComeAlsoFromAConfigTakenWithoutAReload() throws {
+        let setup = """
+            log_file=$dir/Library/Logs/sand.log
+            mkdir -p $dir/Library/Logs $dir/.config/sand
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            : >$dir/.config/sand/github-app.pem
+            \(Self.runningLine("$(command date -u -v+1d +%Y-%m-%dT%H:%M:%S).000Z", sha: "second", inPlace: true))
+            user_file_sha() { print -r -- pem-sha; }
+            """
+        let functions = ["job_pid", "process_started", "utc_time", "job_started_at", "sand_log", "running_sand", "loaded_since", "changed_before", "running_state"]
+        let first = ConfigSnapshot(path: "", data: Data("first".utf8)).sha256
+        let second = ConfigSnapshot(path: "", data: Data("second".utf8)).sha256
+
+        let running = try Self.runFunctions(functions, setup: setup, call: "running_sand")
+        #expect(running.status == 0 && running.output == "\(second) /opt/sand/1.2.0/sand\n", "\(running.output)")
+
+        let state = try Self.runFunctions(functions, setup: setup, call: "running_state $'sand /opt/sand/1.2.0/sand none\\nsand.yml \(first)'")
+        #expect(state.status == 0, "\(state.output)")
+        #expect(state.output == "sand /opt/sand/1.2.0/sand none\nsand.yml \(second)\ngithub-app.pem pem-sha\n", "\(state.output)")
+    }
+
     @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyFileIsMissingOnTheFileRoute() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
@@ -719,7 +788,7 @@ struct HostSetupFilesTests {
             "for entry in ${(f)1}; do",
             "sand.yml) lines+=(\"sand.yml $sha\") ;;",
             "*) lines+=(\"$entry\") ;;",
-            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(served_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
+            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(loaded_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
         ]))
         #expect(!state.contains { $0.contains("github-app.pem)") })
         // A rename or a copy that keeps the modification time would hide a new key from %m.
@@ -730,7 +799,7 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.contains("stat -L -f %m"))
         // Both times compare as text, so they need the same form.
         #expect(bootstrap.body(of: "utc_time").contains("  date -u -r \"$1\" +%Y-%m-%dT%H:%M:%S"))
-        #expect(bootstrap.body(of: "served_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
+        #expect(bootstrap.body(of: "loaded_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
     }
 
     @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
@@ -1118,6 +1187,30 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(stop, ["vms=$(running_vms) || die", "[[ -z $vms ]] || die \"$runner_label is stopped and disabled, but these VMs still run: $vms"]))
     }
 
+    // A config taken without a reload keeps the sand that got the signal, which logs its drain once it takes it, so
+    // only a start since the signal sends it again.
+    @Test func aConfigTakenWithoutAReloadIsNoStartThatLostTheSignal() throws {
+        func run(_ lines: [String]) throws -> Int32 {
+            let stubs = ["as_user() { \"$@\"; }", "sand_log() { print -r -- sand.log; }", "logline() { print -r -- \"$1 $2\" >>sand.log; }"] + lines
+            return try Self.runFunctions(["started_without_drain"], stubs: stubs.joined(separator: "\n"), call: "started_without_drain 2026-02-01T00:01:00").status
+        }
+        let started = Self.runningLine("2026-02-01T00:00:00.000Z", sha: "first")
+        let drain = "logline 2026-02-01T00:03:00.000Z '[info] sand.reload drain to stop: started by SIGUSR1; no new jobs'"
+
+        #expect(try run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second", inPlace: true)]) == 1)
+        #expect(try run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second")]) == 0)
+        #expect(try run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second"), drain]) == 1)
+    }
+
+    // sand takes a config that serves the same at once, and drains for any other.
+    @Test func theNoteForAChangedConfigHoldsWhetherOrNotSandReloads() throws {
+        let stubs = ["run_home=/home", "user_file_sha() { print -r -- sha; }", "sand_rejected() { return 1; }"].joined(separator: "\n")
+        let note = try Self.runFunctions(["config_note"], stubs: stubs, call: "config_note")
+
+        #expect(note.status == 0)
+        #expect(note.output == "sand.yml changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish\n")
+    }
+
     // The states the stop waits for, each from the line sand writes for it.
     @Test func theDrainStateComesFromTheExactLinesSandWrites() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
@@ -1180,11 +1273,12 @@ struct HostSetupFilesTests {
         job_pid() { return 1; }
         launchctl() { print -r -- "launchctl $*"; }
         unload_job() { print -r -- "unload_job $1"; }
+        as_user() { "$@"; }
+        stop_request() { print -r -- request; }
         """
 
-    // launchd may not start a disabled job again, as after a kill while a stop had disabled it, so a stop that waited
-    // for its process would never end. There is nothing to drain, so it takes the job out and looks for VMs as a stop
-    // of a job that is not loaded does.
+    // A job with no process and no request has no sand to drain, and the sand that launchd starts again after its
+    // throttle would serve, so the stop takes it out and looks for VMs as a stop of a job that is not loaded does.
     @Test func stopWithTheJobLoadedButNoProcessTakesItOutAndEnds() throws {
         let idle = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- ''; }", call: "phase_stop")
 
@@ -1208,8 +1302,37 @@ struct HostSetupFilesTests {
         #expect(!busy.output.contains("run stop again in a moment"))
 
         let row = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n").first { $0.hasPrefix("| `stop`: `stop_unloaded` |") })
-        #expect(row.contains("With the job not loaded, or loaded with no process, which it takes out first,"))
-        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process, as after a stop that was cut short, has no sand to drain, so it takes the job out and fails when a VM still runs."))
+        #expect(row.contains("With the job not loaded, or loaded with no process and no request, which it takes out first,"))
+        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process and no request has no sand to drain, so it takes the job out and fails when a VM still runs."))
+    }
+
+    // launchd starts a loaded KeepAlive job again after its throttle even while it is disabled, and with the request
+    // there that sand drains at once, so the stop waits for it to finish the drain an earlier sand began instead of
+    // taking the job out under VMs that may still run its jobs.
+    @Test func stopWithTheJobLoadedButNoProcessWaitsForTheSandThatFinishesAnEarlierDrain() throws {
+        let stubs = Self.stopStubs + """
+
+            restart_wait=45 stop_timeout=0
+            : >request
+            job_pid() { [[ -e started ]] || return 1; print -r -- 7; }
+            sleep() { : >started; }
+            job_started_at() { print -r -- 2026-02-01T00:00:00; }
+            drain_state() { print -r -- stopped; }
+            last_reload_line() { print -r -- 'drain to stop: done; 0 jobs'; }
+            running_vms() { print -r -- ''; }
+            """
+        let resumed = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: stubs, call: "phase_stop")
+
+        #expect(resumed.status == 0, "\(resumed.output)")
+        #expect(resumed.output == """
+            launchctl disable system/dev.sand.runner
+            note: dev.sand.runner is loaded with no process, and request is there, so a sand ended during its drain; waiting for the sand that launchd starts again to finish it
+            note: sand: drain to stop: done; 0 jobs
+            unload_job dev.sand.runner
+            note: dev.sand.runner is stopped and disabled, so a reboot does not start it; run --phase start to serve again
+
+            """, "\(resumed.output)")
+        #expect(try Self.guide("ec2-mac.md").contains("With the request there, it waits instead for the sand that launchd starts again, which drains at once, to finish the drain."))
     }
 
     // launchd can start the sand of an enabled job between the look for its process and the disable, and that sand

@@ -427,7 +427,8 @@ require_watching() {
 }
 
 # At every start sand logs "running config PATH sha256 SHA; program LAUNCH -> TARGET", also after it reloads or
-# starts again in its own process. Prints "SHA TARGET" from the last such line since the job's process started.
+# starts again in its own process, and the same line after "without a reload: " when it takes a config that serves the
+# same. Prints "SHA TARGET" from the last such line since the job's process started.
 running_sand() {
   local since
   since=$(job_started_at "$runner_label") || return 1
@@ -457,7 +458,7 @@ running_state() {
     esac
   done
   if [[ $'\n'$1$'\n' != *$'\n'"sand.yml $sha"$'\n'* && $'\n'$1 != *$'\n'"github-app.pem "* ]] &&
-    since=$(job_started_at "$runner_label") && loaded=$(served_since "$since" "$(sand_log)") && changed_before "$pem" "$loaded"; then
+    since=$(job_started_at "$runner_label") && loaded=$(loaded_since "$since" "$(sand_log)") && changed_before "$pem" "$loaded"; then
     lines+=("github-app.pem $(user_file_sha "$run_user" "$pem")")
   fi
   print -r -- ${(F)lines}
@@ -490,7 +491,7 @@ config_note() {
   if problems=$(sand_rejected "$(user_file_sha "$run_user" "$run_home/sand.yml")"); then
     print -r -- "sand did not apply the current sand.yml and keeps serving its old config; it reported:"$'\n'"$problems"
   else
-    print -r -- "sand.yml changed; sand reloads it by itself once its running jobs finish"
+    print -r -- "sand.yml changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish"
   fi
 }
 
@@ -574,11 +575,11 @@ last_reload_line() {
 # True when sand started since $1 and logged no drain to stop after that start, so a SIGUSR1 sent before it was lost:
 # sand-launch.sh dies of it, and a sand that launchd started again, or that replaced its image, began without it. The
 # running config line comes once sand keeps SIGUSR1 for itself and names the image that runs, which require_drain_stop
-# asks for its help.
+# asks for its help. A config taken without a reload is no start, since the sand that got the signal still runs.
 started_without_drain() {
   as_user awk -v since="$1" '
     $1 < since { next }
-    $3 == "sand" && / running config .* sha256 [0-9a-f]+; program / { started = 1; next }
+    $3 == "sand" && $4 == "running" && / running config .* sha256 [0-9a-f]+; program / { started = 1; next }
     $3 == "sand.reload" && / drain to stop: / { started = 0 }
     END { exit !started }' "$(sand_log)" 2>/dev/null
 }
@@ -591,9 +592,9 @@ sand_pid() {
   print -r -- "$pid"
 }
 
-# For a loaded job whose process logged no drain since it started: true when it has no process, which launchd may not
-# start again while the job is disabled, or when the request is there, which sand-launch.sh or a sand that has not
-# reached it yet would take and drain at once. Loading the job again starts it, since KeepAlive implies RunAtLoad.
+# For a loaded job whose process logged no drain since it started: true when it has no process, as while launchd waits
+# out its throttle, or when the request is there, which sand-launch.sh or a sand that has not reached it yet would take
+# and drain at once. Loading the job again starts it, since KeepAlive implies RunAtLoad.
 runner_has_no_sand() {
   as_user test -e "$(stop_request)" || ! job_pid "$runner_label" >/dev/null
 }
@@ -669,31 +670,38 @@ stop_unloaded() {
 # Asks sand to drain to a stop and waits until it has: no new jobs, running jobs finish, VMs stop. Then takes the job
 # out and leaves it disabled, which launchctl keeps across reboots. Stopping this script does not stop the drain.
 phase_stop() {
-  local pid since state sent line vms waited=0 reported=0 gone=0
+  local pid since state sent line vms waited=0 reported=0 gone=0 resume=0
   if ! job_loaded "$runner_label"; then
     stop_unloaded
     return 0
   fi
-  # launchd may not start a disabled job again, so waiting for a process could last forever. No sand is left to
-  # drain, also when an enabled job waits out its throttle, and the start phase cleans up what one that ended left
-  # behind. A sand that launchd started just before the disable is drained as usual.
+  # A disabled job cannot be loaded, but launchd still starts a loaded KeepAlive job again after its throttle, and that
+  # sand drains at once when a request is there, so the wait below lets it finish the drain an earlier sand began. With
+  # no request no sand is left to drain, so the job goes out now and start cleans up what one that ended left behind. A
+  # sand that launchd started just before the disable drains as usual.
   if ! pid=$(job_pid "$runner_label"); then
     launchctl disable "system/$runner_label"
     if ! pid=$(job_pid "$runner_label"); then
-      note "$runner_label is loaded with no process, so no sand is left to drain; taking it out"
-      unload_job "$runner_label"
-      stop_unloaded
-      return 0
+      if ! as_user test -e "$(stop_request)"; then
+        note "$runner_label is loaded with no process, so no sand is left to drain; taking it out"
+        unload_job "$runner_label"
+        stop_unloaded
+        return 0
+      fi
+      resume=1
+      note "$runner_label is loaded with no process, and $(stop_request) is there, so a sand ended during its drain; waiting for the sand that launchd starts again to finish it"
     fi
   fi
-  sand_pid >/dev/null || die "$runner_label is still in sand-launch.sh (pid $pid); run stop again once sand runs"
-  since=$(job_started_at "$runner_label") || die "cannot tell when $runner_label started; run stop again in a moment"
   sent=$(date -u +%Y-%m-%dT%H:%M:%S)
-  if state=$(drain_state "$since"); then
-    launchctl disable "system/$runner_label"
-  else
-    require_drain_stop
-    send_drain_request "$pid"
+  if (( ! resume )); then
+    sand_pid >/dev/null || die "$runner_label is still in sand-launch.sh (pid $pid); run stop again once sand runs"
+    since=$(job_started_at "$runner_label") || die "cannot tell when $runner_label started; run stop again in a moment"
+    if state=$(drain_state "$since"); then
+      launchctl disable "system/$runner_label"
+    else
+      require_drain_stop
+      send_drain_request "$pid"
+    fi
   fi
   while true; do
     state=
@@ -1138,7 +1146,7 @@ phase_start() {
     fi
   fi
   # A stop leaves the job disabled, and one that ended early may have left it so while sand still serves. The request
-  # is gone first, so a sand that launchd starts once the job is enabled serves.
+  # is gone first, so a sand that launchd starts from now on serves.
   launchctl enable "system/$runner_label"
   if [[ -f $pf_plist ]]; then
     if job_loaded "$pf_label"; then
@@ -1249,8 +1257,14 @@ failed_poll_since() {
     END { for (server in failed) { print failed[server]; exit 0 } exit 1 }' "$2" 2>/dev/null
 }
 
-# Prints the time of sand's last start since $1, counting a reload and a start again in its own process.
+# Prints the time sand last replaced its VMs since $1: at a start, also after a reload or in its own process, or when it
+# called a reload off, since the drain before that removed idle runners. A config taken without a reload replaces none.
 served_since() {
+  as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && ($3 == "sand" && (/ === sand run start ===$/ || $4 == "running" && / running config .* sha256 [0-9a-f]+; program /) || $3 == "sand.reload" && / reload called off: /) { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
+}
+
+# Prints the time sand last loaded its config and keys since $1: at a start, or when it took a config without a reload.
+loaded_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 == "sand" && (/ === sand run start ===$/ || / running config .* sha256 [0-9a-f]+; program /) { last = substr($1, 1, 19) } END { if (last == "") exit 1; print last }' "$2" 2>/dev/null
 }
 
@@ -1308,7 +1322,8 @@ pull_in_progress() {
   fi
 }
 
-# Counts from sand's last start, since a reload keeps the process and its start time.
+# Counts from the time sand last replaced its VMs, since a reload keeps the process and its start time. A config taken
+# without a reload replaces none, so an "SSH ready" line from before it still counts unless a reload was called off.
 wait_for_ssh() {
   local log_file=$1 started since pid pull_image= pull_started=0 pull_noted=0 waited=0
   note "waiting up to ${verify_timeout}s for a VM that accepts ssh in $log_file, and longer while sand pulls an image"

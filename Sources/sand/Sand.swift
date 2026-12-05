@@ -134,10 +134,8 @@ struct Run: AsyncParsableCommand {
         }
         let processRunner = SystemProcessRunner()
 
-        let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
-            logger.info("\(Self.runningConfigLine(snapshot, program: program))")
-        }
-        started(snapshot)
+        let running = Self.runningLines(logger, program: program)
+        running.started(snapshot)
         let only = only
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
@@ -151,10 +149,7 @@ struct Run: AsyncParsableCommand {
             ),
             launchPath: launchPath ?? restartArguments.first ?? "sand",
             program: runningProgram,
-            // Logged again for a change that needs no restart, since docs/ec2-mac/sand-host-bootstrap.sh reads the
-            // running config's checksum and the time keys were last loaded from this line. Its verify also reads it as
-            // a start and then waits for a newer "SSH ready", which an idle host does not log until a VM cycles.
-            adopted: started,
+            adopted: running.adopted,
             rejected: start.rejected,
             logger: reloadLogger
         )
@@ -191,7 +186,7 @@ struct Run: AsyncParsableCommand {
             arguments: restartArguments,
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
-            started: started,
+            started: running.started,
             drainFinished: { signalHandler.drainFinished() },
             logger: reloadLogger
         )
@@ -203,10 +198,18 @@ struct Run: AsyncParsableCommand {
         withExtendedLifetime((hangups, stopRequests)) {}
     }
 
-    // The bootstrap script reads what runs from this line, which comes at every start and when a config change needs no
-    // reload.
-    static func runningConfigLine(_ snapshot: ConfigSnapshot, program: String) -> String {
-        "running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)"
+    // docs/ec2-mac/sand-host-bootstrap.sh reads what runs and when keys were loaded from both forms, and counts only a
+    // start, which replaces every VM, before it waits for a newer "SSH ready". Taking a config without a reload replaces
+    // no VM, so its words come in front, where the script's cuts ignore them.
+    static func runningLines(_ logger: Logger, program: String) -> (started: @Sendable (ConfigSnapshot) -> Void, adopted: @Sendable (ConfigSnapshot) -> Void) {
+        (
+            started: { logger.info("\(runningConfigLine($0, program: program))") },
+            adopted: { logger.info("\(runningConfigLine($0, program: program, inPlace: true))") }
+        )
+    }
+
+    static func runningConfigLine(_ snapshot: ConfigSnapshot, program: String, inPlace: Bool = false) -> String {
+        "\(inPlace ? "without a reload: " : "")running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)"
     }
 
     struct StartConfig {
