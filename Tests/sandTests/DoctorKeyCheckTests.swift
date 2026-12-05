@@ -63,6 +63,42 @@ import Testing
         #expect(try DoctorJobs.appAuth(.runner(github), keys: checked.keys).app == .appId(1))
     }
 
+    private func serverConfig(_ servers: String) throws -> Config {
+        try Config.load(path: writeTempFile(contents: """
+            runnerTypes:
+              - { name: macos-27, vm: { source: { type: local, name: golden } } }
+            github:
+
+            """ + servers).path)
+    }
+
+    @Test func aServerKeyIsCheckedLikeARunnersEntrysKey() async throws {
+        let pem = try writeTempFile(contents: testKeyPEM, suffix: ".pem")
+        let config = try serverConfig("""
+              - { name: work, appId: 1, privateKeyCommand: [cat, \(pem.path)], organizations: [acme] }
+              - { name: other, serverUrl: https://example.ghe.com, appId: 2, privateKeyCommand: [/bin/sh, -c, "echo sentinel-err >&2; exit 5"], organizations: [acme] }
+            """)
+        let lines = Lines()
+        let checked = try await Doctor.parse([]).checkAppKeys(config, validationIssues: []) { lines.all.append($0) }
+        #expect(lines.all == [
+            "- GitHub App key for github work from privateKeyCommand (\(try PrivateKeyCommand.resolve("cat")))",
+            "- GitHub App key for github other from privateKeyCommand (/bin/sh)",
+        ])
+        #expect(checked.issues == [.init(severity: .error, message: "github other: privateKeyCommand: /bin/sh exited with status 5 (it wrote 13 bytes to standard error, not shown)")])
+        #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: checked.keys).app == .appId(1))
+    }
+
+    @Test func aServerWithAValidationErrorIsNotChecked() async throws {
+        let counter = try writeTempFile(contents: "", suffix: ".count")
+        let config = try serverConfig("  - { name: work, appId: 1, privateKeyCommand: [/bin/sh, -c, 'echo run >> \"$1\"', sh, \(counter.path)], organizations: [acme] }\n")
+        let issues = [ConfigValidationIssue(severity: .error, message: "github work: runnerGroup must not be empty when set.")]
+        let lines = Lines()
+        let checked = try await Doctor.parse([]).checkAppKeys(config, validationIssues: issues) { lines.all.append($0) }
+        #expect(checked.issues.isEmpty)
+        #expect(lines.all.isEmpty)
+        #expect(try String(contentsOf: counter, encoding: .utf8).isEmpty)
+    }
+
     @Test func checkConfigRunsTheKeyCheck() async throws {
         let yaml = """
         runners:

@@ -100,6 +100,7 @@ indirect enum ConfigKeys: Sendable {
         "appId": .value,
         "clientId": .value,
         "privateKeyPath": .value,
+        "privateKeyCommand": .value,
         "organizations": .value,
         "repositories": .value,
         "runnerGroup": .value,

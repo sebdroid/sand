@@ -1,6 +1,6 @@
 # Loading the GitHub App key from a key store
 
-If the App's private key lives in a secrets manager or the macOS Keychain rather than in a file, set `privateKeyCommand` instead of `privateKeyPath`. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. Each GitHub App entry sets one of the two settings, not both. [fixtures/sample_key_command_config.yml](../fixtures/sample_key_command_config.yml) has a complete example.
+If the App's private key lives in a secrets manager or the macOS Keychain rather than in a file, set `privateKeyCommand` instead of `privateKeyPath`. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. Both a `runners` entry's `provisioner.config` and a `github` entry take it, and each of them sets one of the two settings, not both. [fixtures/sample_key_command_config.yml](../fixtures/sample_key_command_config.yml) has a complete example.
 
 ## How sand runs the command
 

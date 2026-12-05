@@ -615,6 +615,7 @@ struct Config: Decodable, Sendable {
         let expandedGitHub = github.map { server in
             var expanded = server
             expanded.privateKeyPath = server.privateKeyPath.map(Config.expandPath)
+            expanded.privateKeyCommand = server.privateKeyCommand.map(Config.expandProgram)
             return expanded
         }
         return Config(

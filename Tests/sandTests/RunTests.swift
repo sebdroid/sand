@@ -332,7 +332,7 @@ struct RunTests {
         let s = try Setup()
         let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)
             .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: try s.key("dotcom"))
-            .replacingOccurrences(of: "~/.config/sand/work.pem", with: try s.key("work"))
+            .replacing(#/privateKeyCommand: \[.*\]/#, with: "privateKeyCommand: [/bin/cat, \(try s.key("work"))]")
             .replacingOccurrences(of: "~/.config/sand/other.pem", with: try s.key("other"))
         let config = try load(yaml)
 

@@ -103,6 +103,7 @@ extension Config {
         let appId: Int?
         let clientId: String?
         var privateKeyPath: String?
+        var privateKeyCommand: [String]?
         let organizations: [String]
         let repositories: [String]
         let runnerGroup: String?
@@ -120,6 +121,7 @@ extension Config {
             appId = try container.decodeIfPresent(Int.self, forKey: .appId)
             clientId = try container.decodeIfPresent(String.self, forKey: .clientId)
             privateKeyPath = try container.decodeIfPresent(String.self, forKey: .privateKeyPath)
+            privateKeyCommand = try GitHubAppKeySource.decodeCommand(container, forKey: .privateKeyCommand)
             organizations = try container.decodeIfPresent([String].self, forKey: .organizations) ?? []
             repositories = try container.decodeIfPresent([String].self, forKey: .repositories) ?? []
             runnerGroup = try container.decodeIfPresent(String.self, forKey: .runnerGroup)
@@ -132,7 +134,7 @@ extension Config {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, serverUrl, appId, clientId, privateKeyPath, organizations, repositories, runnerGroup
+            case name, serverUrl, appId, clientId, privateKeyPath, privateKeyCommand, organizations, repositories, runnerGroup
             case extraLabels, maxRunners, pollInterval, registration, offers, overrides
         }
 
@@ -149,7 +151,7 @@ extension Config {
         }
 
         var privateKeySource: GitHubAppKeySource? {
-            privateKeyPath.map(GitHubAppKeySource.file)
+            GitHubAppKeySource(path: privateKeyPath, command: privateKeyCommand)
         }
     }
 

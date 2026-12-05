@@ -6,7 +6,7 @@ enum ConfigFileSafety {
     static func issues(for config: Config, at path: String) -> [ConfigValidationIssue] {
         let runsCommand = config.runners.contains { runner in
             runner.provisioner.type == .github && runner.provisioner.github?.privateKeyCommand != nil
-        }
+        } || config.github.contains { $0.privateKeyCommand != nil }
         var info = stat()
         guard runsCommand, stat(path, &info) == 0 else {
             return []
