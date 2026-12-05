@@ -327,6 +327,8 @@ For every `<tool>/<version>` on the disk that the guest's folder does not have, 
 
 GitHub's macOS builds of Python install into `/Library/Frameworks/Python.framework/Versions/<x.y>`, and their tool cache entry only links into it. So the disk carries the framework too, and the script links `Python.framework` and `PythonT.framework`, and no other framework, into the guest's `/Library/Frameworks` with `sudo -n`. That needs passwordless `sudo` for the SSH user and a `/Users/runner` folder, because on macOS `setup-python` looks only in `/Users/runner/hostedtoolcache`. Without either, the script leaves Python out with a warning and links everything else. When the image has its own framework version of the same `x.y`, the image wins.
 
+Ruby goes to `/Users/runner/hostedtoolcache/Ruby/<version>` whatever folder the login shell names, because GitHub's builds have that path compiled in and `ruby/setup-ruby` on macOS looks only there. Where `/Users/runner/hostedtoolcache/Ruby` is missing, the script makes it with `sudo -n`, and without sudo it leaves Ruby out with a warning. When the guest lacks a Homebrew formula that a version needs, the script warns and links the version anyway, since a download by `setup-ruby` would need the same formulas.
+
 The log says what happened for each VM: `VM <vm> tool cache: <clone> cloned from <image>` for the clone, `VM <vm> tool cache linked: tools 1, python 1, frameworks 1, actions 1, kept 0, failed 0` with `tool cache volume:` and `tool cache folders:` lines next to it, and a warning that starts with `VM <vm> boots without the tool cache` or `VM <vm> tool cache is not available for this job` for each reason to go without it.
 
 ### Building the image
@@ -460,3 +462,5 @@ To replace the image later, prepare the new one next to it and move it over the 
 | Tart 2.27.3 stopped ending every `tart exec` call after one second | [Tart 2.27.3 release](https://github.com/openai/tart/releases/tag/2.27.3) |
 | The setup actions accept a cached version when its `.complete` file exists, and follow links | [actions/toolkit, `tool-cache.ts`](https://github.com/actions/toolkit/blob/main/packages/tool-cache/src/tool-cache.ts) |
 | GitHub's macOS Python builds install a framework that their tool cache entry links into | [actions/python-versions, `macos-pkg-setup-template.sh`](https://github.com/actions/python-versions/blob/main/installers/macos-pkg-setup-template.sh) |
+| GitHub's Ruby builds are built into the runner's tool cache folder, so on macOS they have `/Users/runner/hostedtoolcache/Ruby/<version>/arm64` compiled in | [ruby/ruby-builder, `build.yml`](https://github.com/ruby/ruby-builder/blob/master/.github/workflows/build.yml) |
+| `ruby/setup-ruby` on macOS looks for its builds only in `/Users/runner/hostedtoolcache`, whatever `RUNNER_TOOL_CACHE` says | [ruby/setup-ruby, `common.js`](https://github.com/ruby/setup-ruby/blob/master/common.js) |
