@@ -160,9 +160,9 @@ enum WarmRecords {
     }
 }
 
-// The flock that makes a process the owner of one VM name's records. O_CLOEXEC keeps tart and ssh children, which
-// can outlive a killed sand, from holding it. Taken when the first record is about to be written or read, so a
-// warm-only config with nothing recorded creates nothing.
+// The flock that makes a process the owner of one VM name's records and VM. O_CLOEXEC keeps tart and ssh children,
+// which can outlive a killed sand, from holding it. A warm slot takes it before its first clone, so sand destroy can
+// tell a VM that is being booted from one that a stopped sand left.
 final class WarmVMLock: @unchecked Sendable {
     enum Outcome: Equatable {
         case acquired
@@ -516,7 +516,7 @@ actor WarmLeftovers {
         defer { read = true }
         if !lock.isHeld {
             guard WarmRecords.scan(directory: directory, vms: [vm]).vms.contains(vm) else {
-                return true
+                return takeLock(whenHeld: "waiting for it", whenFailed: "booting it without the lock") || lockFailed
             }
             guard takeLock(whenHeld: "waiting for it", whenFailed: "its records are left alone and the VM is replaced as before") else {
                 return lockFailed

@@ -223,6 +223,46 @@ struct DestroyTests {
         holder.release()
     }
 
+    @Test func aWarmVMWithoutARecordWhoseLockARunningSandHoldsIsLeftAndNamed() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        let holder = WarmVMLock(directory: WarmRecords.directory(stateDirectory: s.directory), vm: "warm")
+        #expect(holder.acquire() == .acquired)
+        let lines = try LogLines()
+
+        let error = await #expect(throws: DestroyError.self) { try await s.destroy(logger: Logger(label: "test", minimumLevel: .debug, sink: lines.sink)) }
+
+        #expect(error == .runLocked(pid: getpid()))
+        #expect(s.host.isRunning("warm"))
+        #expect(s.log.count("tart stop warm") == 0 && s.log.count("tart delete warm") == 0)
+        #expect(lines.count("[warning] test leaving VM warm alone: sand run (pid \(getpid())) holds it") == 1)
+        holder.release()
+    }
+
+    @Test func aWarmVMWhoseLockFileNoSandHoldsGoesUnderTheLockWhichIsGivenBackAfter() async throws {
+        let s = try await Setup()
+        s.host.place("warm", running: true)
+        let directory = WarmRecords.directory(stateDirectory: s.directory)
+        let earlier = WarmVMLock(directory: directory, vm: "warm")
+        #expect(earlier.acquire() == .acquired)
+        earlier.release()
+        let heldWhileDeleted = Mutex<WarmVMLock.Outcome?>(nil)
+        s.host.onTart("delete") { _ in
+            let probe = WarmVMLock(directory: directory, vm: "warm")
+            heldWhileDeleted.withLock { $0 = probe.acquire() }
+            probe.release()
+        }
+
+        try await s.destroy()
+
+        #expect(!s.host.isListed("warm"))
+        #expect(heldWhileDeleted.withLock { $0 } == .held(pid: getpid()))
+        let after = WarmVMLock(directory: directory, vm: "warm")
+        #expect(after.acquire() == .acquired)
+        after.release()
+        #expect(!s.made.withLock { $0 })
+    }
+
     @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {
         let s = try await Setup()
         for name in ["mac-warm1", "mac-warm2", "mac-warm3", "mac-od1"] {
