@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-// The EC2 Mac setup files set up a real host, so these checks only read them. Each one pins the statements a fix added
-// and their order, and some pin message text, so a comment can change freely but a renamed function, a reworded
-// message or a reshaped statement means updating the check.
+// The EC2 Mac setup files set up a real host, so these checks only read them, apart from a copy of user-data.sh that
+// runs against stubs as the test's user. Each one pins the statements a fix added and their order, and some pin message
+// text, so a comment can change freely but a renamed function, a reworded message or a reshaped statement means
+// updating the check.
 @Suite(.removesTemporaryFolders)
 struct HostSetupFilesTests {
     static let directory = URL(fileURLWithPath: #filePath)
@@ -31,10 +32,6 @@ struct HostSetupFilesTests {
 
         func index(of line: String, after start: Int = -1) -> Int? {
             lines.indices.first { $0 > start && lines[$0] == line }
-        }
-
-        func count(of line: String) -> Int {
-            lines.filter { $0 == line }.count
         }
 
         func firstCodeIndex(containing text: String) -> Int? {
@@ -74,11 +71,14 @@ struct HostSetupFilesTests {
         return true
     }
 
-    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory) throws -> (status: Int32, output: String) {
+    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory, environment: [String: String]? = nil) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = folder
+        if let environment {
+            process.environment = environment
+        }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -656,42 +656,432 @@ struct HostSetupFilesTests {
 
     // MARK: user-data.sh
 
-    @Test func userDataLeavesEveryChoiceToALineThatIsCommentedInOrOutWithTheSameDefaults() throws {
-        let userData = try Script("user-data.sh")
-        let commented = ["#SSM_PREFIX=/sand/prod", "#SECRETS_PREFIX=sand/prod", "#KEY_SECRET=sand/prod/github-app-private-key",
-                         "#CONFIG_SECRET=sand/prod/sand.yml", "#KEY_COMMAND=1", "#SOFTNET=1"]
-        let firstCode = try #require(userData.index(of: "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
+    static let userDataSettingNames = [
+        "REPO", "FILES_REF", "FILES_SHA256", "SAND_TAG", "SAND_SHA256", "REGION", "RUNNER_PREFIX",
+        "SSM_PREFIX", "SECRETS_PREFIX", "KEY_SECRET", "CONFIG_SECRET", "KEY_FILE", "KEY_COMMAND", "SOFTNET", "BLOCK_IMDS",
+    ]
 
-        for line in commented + ["KEY_FILE=1", "BLOCK_IMDS=1"] {
-            let index = try #require(userData.index(of: line), "\(line)")
-            #expect(index < firstCode && Script.isComment(userData.lines[index - 1]), "\(line)")
+    struct UserDataSetting {
+        let name: String
+        let commented: Bool
+        let value: String
+    }
+
+    // Each assignment between `set -euo pipefail` and `export PATH=`, with the value inside NAME=${NAME-value}.
+    static func userDataSettings() throws -> [UserDataSetting] {
+        let userData = try Script("user-data.sh")
+        let start = try #require(userData.index(of: "set -euo pipefail"))
+        let end = try #require(userData.lines.firstIndex { $0.hasPrefix("export PATH=") })
+        return userData.lines[(start + 1)..<end].compactMap { line in
+            guard let match = line.firstMatch(of: /^ *(#?)([A-Z][A-Z0-9_]*)=(.*)$/) else {
+                return nil
+            }
+            let name = String(match.2)
+            var value = String(match.3)
+            if value.hasPrefix("${\(name)-") && value.hasSuffix("}") {
+                value = String(value.dropFirst(name.count + 3).dropLast())
+            }
+            return UserDataSetting(name: name, commented: !match.1.isEmpty, value: value)
         }
-        // With set -u, a variable whose line is commented out stops the script unless it is read with a default. Only an
-        // args+= line, which runs after a check that read the variable with one, reads it bare.
-        for name in ["SSM_PREFIX", "SECRETS_PREFIX", "KEY_SECRET", "CONFIG_SECRET", "KEY_FILE", "KEY_COMMAND", "SOFTNET", "BLOCK_IMDS"] {
+    }
+
+    // user-data.sh as someone who downloads it edits it, or with a template's assignments above it.
+    struct UserDataText {
+        var lines: [String]
+
+        init() throws {
+            lines = try Script("user-data.sh").lines
+        }
+
+        mutating func change(_ old: String, to new: String) throws {
+            let found = lines.indices.filter { lines[$0] == old }
+            try #require(found.count == 1, "\(old)")
+            lines[found[0]] = new
+        }
+
+        mutating func fill(_ name: String, _ value: String) throws {
+            try change("\(name)=${\(name)-REPLACE_ME}", to: "\(name)=${\(name)-\(value)}")
+        }
+
+        var text: String {
+            lines.joined(separator: "\n")
+        }
+
+        func withAssignments(_ assignments: [String]) -> String {
+            (["#!/bin/zsh"] + assignments + lines).joined(separator: "\n")
+        }
+    }
+
+    static let filesRef = "0123456789abcdef0123456789abcdef01234567"
+
+    static func requiredSettings(_ filesSHA256: String) -> [(name: String, value: String)] {
+        [("FILES_REF", filesRef), ("FILES_SHA256", filesSHA256), ("SAND_TAG", "v0.0.0-example"),
+         ("SAND_SHA256", String(repeating: "5", count: 64)), ("REGION", "xx-example-1"), ("RUNNER_PREFIX", "ec2-example")]
+    }
+
+    static func requiredAssignments(_ filesSHA256: String) -> [String] {
+        requiredSettings(filesSHA256).map { "\($0.name)=\($0.value)" }
+    }
+
+    static func filledUserData(_ filesSHA256: String) throws -> UserDataText {
+        var text = try UserDataText()
+        for setting in requiredSettings(filesSHA256) {
+            try text.fill(setting.name, setting.value)
+        }
+        return text
+    }
+
+    struct UserDataRun {
+        let status: Int32
+        let log: String
+        let args: [String]?
+        let urls: [String]
+    }
+
+    // A folder that stands in for the instance: curl serves stub host files, and the stub setup script records the
+    // options it was given. The copy of user-data.sh points root's paths into the folder and runs as the test's user.
+    struct UserDataStubs {
+        let folder: URL
+        let filesSHA256: String
+
+        var served: URL {
+            folder.appendingPathComponent("served")
+        }
+
+        init() throws {
+            folder = try TemporaryFolders.make("user-data")
+            let served = folder.appendingPathComponent("served")
+            let bin = folder.appendingPathComponent("bin")
+            for dir in [served, bin] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let hostFiles = ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh"]
+            try Data("#!/bin/zsh\nprint -rl -- \"$@\" >\"${0:A:h:h}/args\"\n".utf8).write(to: served.appendingPathComponent(hostFiles[0]))
+            for name in hostFiles.dropFirst() {
+                try Data("#!/bin/sh\n".utf8).write(to: served.appendingPathComponent(name))
+            }
+            let sums = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256"] + hostFiles, in: served)
+            try #require(sums.status == 0, "\(sums.output)")
+            try Data(sums.output.utf8).write(to: served.appendingPathComponent("SHA256SUMS"))
+            let sum = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256", "SHA256SUMS"], in: served)
+            try #require(sum.status == 0, "\(sum.output)")
+            filesSHA256 = String(sum.output.prefix(64))
+            let curl = bin.appendingPathComponent("curl")
+            try Data("""
+                #!/bin/zsh
+                print -r -- "${@[-1]}" >>'\(folder.path)/urls'
+                [[ ! -e '\(folder.path)/fail-'"${${@[-1]}:t}" ]] || exit 22
+                cp '\(served.path)/'"${${@[-1]}:t}" "${@[${@[(i)-o]}+1]}"
+
+                """.utf8).write(to: curl)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: curl.path)
+        }
+
+        func failDownload(of name: String) throws {
+            try Data().write(to: folder.appendingPathComponent("fail-\(name)"))
+        }
+
+        var expectedArgs: [String] {
+            ["--phase", "all", "--files-dir", folder.appendingPathComponent("files").path, "--repo", "sebdroid/sand",
+             "--sand-tag", "v0.0.0-example", "--sand-sha256", String(repeating: "5", count: 64), "--region", "xx-example-1",
+             "--runner-prefix", "ec2-example"]
+        }
+
+        func run(_ userData: String) throws -> UserDataRun {
+            var lines = userData.components(separatedBy: "\n")
+            for (line, local) in [
+                ("export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "export PATH=\(folder.path)/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+                ("export HOME=/var/root", "export HOME=\(folder.path)"),
+                ("exec >>/var/log/sand-bootstrap.log 2>&1", "exec >>\(folder.path)/sand-bootstrap.log 2>&1"),
+                ("dir=/var/db/sand-bootstrap/files", "dir=\(folder.path)/files"),
+            ] {
+                let found = lines.indices.filter { lines[$0] == line }
+                try #require(found.count == 1, "\(line)")
+                lines[found[0]] = local
+            }
+            for name in ["args", "urls", "sand-bootstrap.log", "files"] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+            let script = folder.appendingPathComponent("user-data.sh")
+            try Data(lines.joined(separator: "\n").utf8).write(to: script)
+            let result = try HostSetupFilesTests.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path])
+            func read(_ name: String) -> String? {
+                try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
+            }
+            return UserDataRun(
+                status: result.status,
+                log: (read("sand-bootstrap.log") ?? "") + result.output,
+                args: read("args").map { $0.split(separator: "\n").map(String.init) },
+                urls: (read("urls") ?? "").split(separator: "\n").map(String.init)
+            )
+        }
+    }
+
+    struct UserDataChoice: CustomTestStringConvertible, Sendable {
+        enum Store: CaseIterable, Sendable {
+            case parameterStore, secretsPrefix, bothSecrets, keySecretOnly, configSecretOnly
+        }
+
+        let store: Store
+        let keyCommand: Bool
+        let softnet: Bool
+        let blockIMDS: Bool
+
+        static let all = Store.allCases.flatMap { store in
+            [false, true].flatMap { keyCommand in
+                [false, true].flatMap { softnet in
+                    [false, true].map { UserDataChoice(store: store, keyCommand: keyCommand, softnet: softnet, blockIMDS: $0) }
+                }
+            }
+        }
+
+        var testDescription: String {
+            "\(store), key \(keyCommand ? "command" : "file"), softnet \(softnet ? "on" : "off"), metadata block \(blockIMDS ? "on" : "off")"
+        }
+
+        // The names a reader gives, which differ from the examples on the commented lines.
+        var stores: [(name: String, value: String)] {
+            switch store {
+            case .parameterStore: [("SSM_PREFIX", "/team/sand")]
+            case .secretsPrefix: [("SECRETS_PREFIX", "team/sand")]
+            case .bothSecrets: [("KEY_SECRET", "team/sand/key"), ("CONFIG_SECRET", "team/sand/config")]
+            case .keySecretOnly: [("KEY_SECRET", "team/sand/key")]
+            case .configSecretOnly: [("CONFIG_SECRET", "team/sand/config")]
+            }
+        }
+
+        static let examples = ["SSM_PREFIX": "/sand/prod", "SECRETS_PREFIX": "sand/prod",
+                               "KEY_SECRET": "sand/prod/github-app-private-key", "CONFIG_SECRET": "sand/prod/sand.yml"]
+        static let options = ["SSM_PREFIX": "--ssm-prefix", "SECRETS_PREFIX": "--secrets-prefix",
+                              "KEY_SECRET": "--key-secret", "CONFIG_SECRET": "--config-secret"]
+
+        // What the reader does to the downloaded file: comment one line out, the other in, and replace its value.
+        func edit(_ text: inout UserDataText) throws {
+            try text.change("  SSM_PREFIX=/sand/prod", to: "  #SSM_PREFIX=/sand/prod")
+            for (name, value) in stores {
+                try text.change("  #\(name)=\(Self.examples[name]!)", to: "  \(name)=\(value)")
+            }
+            if keyCommand {
+                try text.change("  KEY_FILE=1", to: "  #KEY_FILE=1")
+                try text.change("  #KEY_COMMAND=1", to: "  KEY_COMMAND=1")
+            }
+            if softnet {
+                try text.change("#SOFTNET=${SOFTNET-1}", to: "SOFTNET=${SOFTNET-1}")
+            }
+            if !blockIMDS {
+                try text.change("BLOCK_IMDS=${BLOCK_IMDS-1}", to: "#BLOCK_IMDS=${BLOCK_IMDS-1}")
+            }
+        }
+
+        // What a template puts above the script: only the choices it makes, so that every other line keeps its default.
+        var assignments: [String] {
+            stores.map { "\($0.name)=\($0.value)" } + (keyCommand ? ["KEY_COMMAND=1"] : []) + (softnet ? ["SOFTNET=1"] : [])
+                + (blockIMDS ? [] : ["BLOCK_IMDS="])
+        }
+
+        // The setup script's options for this choice, or nil where user data has to refuse it.
+        var options: [String]? {
+            if keyCommand && stores.contains(where: { $0.name == "KEY_SECRET" }) {
+                return nil
+            }
+            return stores.flatMap { [Self.options[$0.name]!, $0.value] } + (keyCommand ? ["--key-route", "command"] : [])
+                + (blockIMDS ? ["--block-imds"] : []) + (softnet ? ["--softnet"] : [])
+        }
+    }
+
+    @Test(arguments: UserDataChoice.all)
+    func userDataPassesTheSameOptionsWhetherAChoiceIsEditedInOrAssignedAboveIt(_ choice: UserDataChoice) throws {
+        let stubs = try UserDataStubs()
+        var edited = try Self.filledUserData(stubs.filesSHA256)
+        try choice.edit(&edited)
+        let byHand = try stubs.run(edited.text)
+        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256) + choice.assignments))
+
+        for run in [byHand, assigned] {
+            if let options = choice.options {
+                #expect(run.status == 0, "\(run.log)")
+                #expect(run.args == stubs.expectedArgs + options, "\(run.log)")
+            } else {
+                #expect(run.status == 1 && run.args == nil && run.urls.isEmpty, "\(run.log)")
+                #expect(run.log == "user-data: KEY_COMMAND fetches no key at setup, so leave KEY_SECRET out and name that secret in the config's privateKeyCommand\n")
+            }
+        }
+    }
+
+    @Test func userDataDefaultsToParameterStoreTheKeyFileAndTheMetadataBlockWithoutSoftnet() throws {
+        let stubs = try UserDataStubs()
+        let byHand = try stubs.run(try Self.filledUserData(stubs.filesSHA256).text)
+        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256)))
+
+        for run in [byHand, assigned] {
+            #expect(run.args == stubs.expectedArgs + ["--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
+            #expect(run.urls.first == "https://raw.githubusercontent.com/sebdroid/sand/\(Self.filesRef)/docs/ec2-mac/SHA256SUMS")
+        }
+    }
+
+    @Test func assignmentsAboveTheScriptWinOverEveryLineOfItsSettingsEvenWhenEmpty() throws {
+        let stubs = try UserDataStubs()
+        var edited = try UserDataText()
+        for (name, value) in [("FILES_REF", String(repeating: "f", count: 40)), ("FILES_SHA256", String(repeating: "0", count: 64)),
+                              ("SAND_TAG", "v9.9.9-edited"), ("SAND_SHA256", String(repeating: "9", count: 64)),
+                              ("REGION", "yy-edited-1"), ("RUNNER_PREFIX", "edited")] {
+            try edited.fill(name, value)
+        }
+        try edited.change("#SOFTNET=${SOFTNET-1}", to: "SOFTNET=${SOFTNET-1}")
+        let assignments = ["REPO=example-org/sand-fork"] + Self.requiredAssignments(stubs.filesSHA256)
+            + ["SECRETS_PREFIX=team/sand", "KEY_COMMAND=1", "SOFTNET=", "BLOCK_IMDS=0"]
+        let run = try stubs.run(edited.withAssignments(assignments))
+        var expected = stubs.expectedArgs
+        expected[5] = "example-org/sand-fork"
+
+        #expect(run.args == expected + ["--secrets-prefix", "team/sand", "--key-route", "command"], "\(run.log)")
+        #expect(run.urls.first == "https://raw.githubusercontent.com/example-org/sand-fork/\(Self.filesRef)/docs/ec2-mac/SHA256SUMS")
+    }
+
+    struct UserDataRefusal: CustomTestStringConvertible, Sendable {
+        let testDescription: String
+        var unfilled: String?
+        var changes: [[String]] = []
+        var assignments: [String] = []
+        let message: String
+
+        static let stores = "set exactly one of SSM_PREFIX, SECRETS_PREFIX, or KEY_SECRET and CONFIG_SECRET before launching"
+        static let routes = "set exactly one of KEY_FILE and KEY_COMMAND to 1 before launching"
+        static let keySecret = "KEY_COMMAND fetches no key at setup, so leave KEY_SECRET out and name that secret in the config's privateKeyCommand"
+        static let ssmOut = ["  SSM_PREFIX=/sand/prod", "  #SSM_PREFIX=/sand/prod"]
+        static let commandIn = [["  KEY_FILE=1", "  #KEY_FILE=1"], ["  #KEY_COMMAND=1", "  KEY_COMMAND=1"]]
+
+        static let all: [UserDataRefusal] =
+            ["FILES_REF", "FILES_SHA256", "SAND_TAG", "SAND_SHA256", "REGION", "RUNNER_PREFIX"].map { (name: String) in
+                UserDataRefusal(testDescription: "\(name) left at REPLACE_ME", unfilled: name, message: "set \(name) before launching")
+            } + [
+                UserDataRefusal(testDescription: "REPO assigned empty", assignments: ["REPO="], message: "set REPO before launching"),
+                UserDataRefusal(testDescription: "FILES_REF assigned empty", assignments: ["FILES_REF="], message: "set FILES_REF before launching"),
+                UserDataRefusal(testDescription: "no store by hand", changes: [ssmOut], message: stores),
+                UserDataRefusal(testDescription: "no store assigned", assignments: ["SSM_PREFIX="], message: stores),
+                UserDataRefusal(testDescription: "two stores by hand", changes: [["  #SECRETS_PREFIX=sand/prod", "  SECRETS_PREFIX=sand/prod"]], message: stores),
+                UserDataRefusal(testDescription: "two stores assigned", assignments: ["SSM_PREFIX=/sand/prod", "CONFIG_SECRET=sand/prod/sand.yml"], message: stores),
+                UserDataRefusal(testDescription: "no key route by hand", changes: [["  KEY_FILE=1", "  #KEY_FILE=1"]], message: routes),
+                UserDataRefusal(testDescription: "no key route assigned", assignments: ["KEY_FILE=0"], message: routes),
+                UserDataRefusal(testDescription: "two key routes by hand", changes: [["  #KEY_COMMAND=1", "  KEY_COMMAND=1"]], message: routes),
+                UserDataRefusal(testDescription: "two key routes assigned", assignments: ["KEY_FILE=1", "KEY_COMMAND=1"], message: routes),
+                UserDataRefusal(testDescription: "a key secret with the command route by hand",
+                                changes: [ssmOut, ["  #KEY_SECRET=sand/prod/github-app-private-key", "  KEY_SECRET=sand/prod/github-app-private-key"]] + commandIn,
+                                message: keySecret),
+                UserDataRefusal(testDescription: "a key secret with the command route assigned",
+                                assignments: ["KEY_SECRET=sand/prod/github-app-private-key", "KEY_COMMAND=1"], message: keySecret),
+            ] + [("KEY_FILE", "2"), ("KEY_COMMAND", "yes"), ("SOFTNET", "on"), ("BLOCK_IMDS", "true")].map { name, value in
+                UserDataRefusal(testDescription: "\(name)=\(value)", assignments: ["\(name)=\(value)"],
+                                message: "set \(name) to 1 to turn it on, or to 0 or nothing to turn it off, not \(value)")
+            }
+    }
+
+    @Test(arguments: UserDataRefusal.all)
+    func userDataRefusesWithOneLineThatNamesTheSettingBeforeItDownloadsAnything(_ refusal: UserDataRefusal) throws {
+        let stubs = try UserDataStubs()
+        var text = try UserDataText()
+        for setting in Self.requiredSettings(stubs.filesSHA256) where setting.name != refusal.unfilled {
+            try text.fill(setting.name, setting.value)
+        }
+        for change in refusal.changes {
+            try text.change(change[0], to: change[1])
+        }
+        let run = try stubs.run(refusal.assignments.isEmpty ? text.text : text.withAssignments(refusal.assignments))
+
+        #expect(run.status == 1)
+        #expect(run.log == "user-data: \(refusal.message)\n")
+        #expect(run.urls.isEmpty && run.args == nil)
+    }
+
+    @Test func userDataSaysWhatToChangeWhenADownloadOrAChecksumFails() throws {
+        let base = "https://raw.githubusercontent.com/sebdroid/sand/\(Self.filesRef)/docs/ec2-mac"
+        func lastLine(_ run: UserDataRun) -> String {
+            run.log.split(separator: "\n").last.map(String.init) ?? ""
+        }
+
+        let stubs = try UserDataStubs()
+        let filled = try Self.filledUserData(stubs.filesSHA256).text
+        try stubs.failDownload(of: "SHA256SUMS")
+        let sums = try stubs.run(filled)
+        #expect(sums.status == 1 && sums.args == nil)
+        #expect(lastLine(sums) == "user-data: could not download \(base)/SHA256SUMS; check REPO and FILES_REF, and that the instance reaches raw.githubusercontent.com on port 443")
+
+        let other = try UserDataStubs()
+        try other.failDownload(of: "sand-launch.sh")
+        let file = try other.run(try Self.filledUserData(other.filesSHA256).text)
+        #expect(file.status == 1 && file.args == nil)
+        #expect(lastLine(file) == "user-data: could not download \(base)/sand-launch.sh; check that the instance reaches raw.githubusercontent.com on port 443")
+
+        let mismatch = try UserDataStubs()
+        let wrongSum = try mismatch.run(try Self.filledUserData(String(repeating: "0", count: 64)).text)
+        #expect(wrongSum.status == 1 && wrongSum.args == nil && wrongSum.urls.count == 1)
+        #expect(lastLine(wrongSum) == "user-data: SHA256SUMS at FILES_REF does not match FILES_SHA256; set FILES_SHA256 to the SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF")
+
+        let changed = try UserDataStubs()
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: changed.served.appendingPathComponent("sand-pf-load.sh"))
+        let wrongFile = try changed.run(try Self.filledUserData(changed.filesSHA256).text)
+        #expect(wrongFile.status == 1 && wrongFile.args == nil)
+        #expect(lastLine(wrongFile) == "user-data: the files at FILES_REF do not match its SHA256SUMS; set FILES_REF to a commit of REPO whose docs/ec2-mac files pass shasum -a 256 -c SHA256SUMS")
+    }
+
+    @Test func userDataWithEverySettingAssignedAboveItStaysUnderTheUserDataLimit() throws {
+        let name = String(repeating: "n", count: 512)
+        let arn = "arn:aws:secretsmanager:xx-example-1:123456789012:secret:\(name)-AbCdEf"
+        let values = [
+            "REPO": "\(String(repeating: "o", count: 39))/\(String(repeating: "r", count: 100))", "FILES_REF": Self.filesRef,
+            "FILES_SHA256": String(repeating: "a", count: 64), "SAND_TAG": "v\(String(repeating: "1", count: 63))",
+            "SAND_SHA256": String(repeating: "b", count: 64), "REGION": "xx-example-1", "RUNNER_PREFIX": String(repeating: "p", count: 64),
+            "SSM_PREFIX": "/\(name)", "SECRETS_PREFIX": name, "KEY_SECRET": arn, "CONFIG_SECRET": arn,
+            "KEY_FILE": "1", "KEY_COMMAND": "0", "SOFTNET": "1", "BLOCK_IMDS": "1",
+        ]
+        let userData = try UserDataText().withAssignments(Self.userDataSettingNames.map { "\($0)=\(values[$0]!)" })
+
+        #expect(Set(values.keys) == Set(try Self.userDataSettings().map(\.name)))
+        #expect(userData.utf8.count <= 16384, "\(userData.utf8.count) bytes")
+    }
+
+    @Test func userDataOffersEveryChoiceAsALineToCommentInOrOutAndEverySettingWithADefaultAnAssignmentAboveKeeps() throws {
+        let userData = try Script("user-data.sh")
+        let settings = try Self.userDataSettings()
+        let groups = [
+            "if [[ -z ${SSM_PREFIX+set}${SECRETS_PREFIX+set}${KEY_SECRET+set}${CONFIG_SECRET+set} ]]; then":
+                ["  SSM_PREFIX=/sand/prod", "  #SECRETS_PREFIX=sand/prod", "  #KEY_SECRET=sand/prod/github-app-private-key", "  #CONFIG_SECRET=sand/prod/sand.yml"],
+            "if [[ -z ${KEY_FILE+set}${KEY_COMMAND+set} ]]; then": ["  KEY_FILE=1", "  #KEY_COMMAND=1"],
+        ]
+
+        #expect(settings.map(\.name) == Self.userDataSettingNames)
+        for (guard_, lines) in groups {
+            let start = try #require(userData.index(of: guard_), "\(guard_)")
+            let end = try #require(userData.index(of: "fi", after: start))
+            for line in lines {
+                let index = try #require(userData.index(of: line), "\(line)")
+                #expect(start < index && index < end && Script.isComment(userData.lines[index - 1]), "\(line)")
+            }
+        }
+        let grouped = Set(groups.values.joined().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " #")).components(separatedBy: "=")[0] })
+        for name in Self.userDataSettingNames where !grouped.contains(name) {
+            let line = try #require(userData.lines.firstIndex { $0.range(of: "^#?\(name)=\\$\\{\(name)-[^}]*\\}$", options: .regularExpression) != nil }, "\(name)")
+            #expect(Script.isComment(userData.lines[line - 1]), "\(name)")
+        }
+        #expect(userData.index(of: "#SOFTNET=${SOFTNET-1}") != nil)
+        #expect(userData.index(of: "BLOCK_IMDS=${BLOCK_IMDS-1}") != nil)
+        // With set -u, a setting whose line is commented out stops the script unless it is read with a default. Only an
+        // args+= line, which runs after a check that read it with one, reads it bare.
+        for name in Self.userDataSettingNames.dropFirst(7) {
             let unguarded = userData.code.filter { $0.range(of: "\\$\(name)\\b|\\$\\{\(name)\\}", options: .regularExpression) != nil }
             #expect(unguarded.allSatisfy { $0.hasPrefix("  args+=(") }, "\(name): \(unguarded)")
         }
-        #expect(userData.contains("if [[ ${BLOCK_IMDS:-0} == 1 ]]; then"))
-        #expect(userData.contains("if [[ ${SOFTNET:-0} == 1 ]]; then"))
     }
 
-    @Test func userDataStopsUnlessExactlyOneStoreAndOneKeyRouteAreLeftIn() throws {
+    @Test func userDataChecksItsSettingsOnceItsLogIsOpenAndBeforeItDownloadsAnything() throws {
         let userData = try Script("user-data.sh")
-        let download = try #require(userData.firstCodeIndex(containing: "curl $curl_opts"))
-        let stores = try #require(userData.index(of: "stores=(${SSM_PREFIX:+ssm} ${SECRETS_PREFIX:+prefix} ${${KEY_SECRET:-${CONFIG_SECRET:-}}:+secrets})"))
-        let routes = try #require(userData.index(of: "[[ ${KEY_COMMAND:-0} != 1 ]] || routes+=(command)"))
-        let secret = try #require(userData.index(of: "if [[ $routes == command && -n ${KEY_SECRET:-} ]]; then"))
+        let log = try #require(userData.index(of: "exec >>/var/log/sand-bootstrap.log 2>&1"))
+        let download = try #require(userData.index(of: "mkdir -p \"$dir\""))
+        let checks = userData.lines.indices.filter { userData.lines[$0].contains("|| fail \"") && !userData.lines[$0].contains("curl ") && !userData.lines[$0].contains("shasum ") }
 
-        #expect(userData.index(of: "[[ ${KEY_FILE:-0} != 1 ]] || routes+=(file)") == routes - 1)
-        #expect(userData.lines[routes + 1] == "if (( ${#routes} != 1 )); then")
-        #expect(userData.lines[routes + 2].contains("exactly one of the KEY_FILE and KEY_COMMAND lines"))
-        #expect(userData.lines[routes + 3] == "  exit 1")
-        #expect(userData.lines[stores + 2].contains("exactly one of the SSM_PREFIX line, the SECRETS_PREFIX line, or the KEY_SECRET and CONFIG_SECRET lines"))
-        #expect(userData.lines[stores + 3] == "  exit 1")
-        #expect(userData.lines[secret + 1].contains("comment out the KEY_SECRET line"))
-        #expect(userData.lines[secret + 2] == "  exit 1")
-        #expect(stores < routes && routes < secret && secret < download)
+        #expect(checks.count == 5, "\(checks.map { userData.lines[$0] })")
+        #expect(checks.allSatisfy { log < $0 && $0 < download })
+        #expect(userData.index(of: "stores=(${SSM_PREFIX:+ssm} ${SECRETS_PREFIX:+prefix} ${${KEY_SECRET:-${CONFIG_SECRET:-}}:+secrets})") != nil)
     }
 
     @Test func userDataPassesTheCommandRouteOnlyWhenKeyCommandIsLeftIn() throws {
@@ -706,5 +1096,63 @@ struct HostSetupFilesTests {
 
         #expect(userData.index(of: "exec \"$dir/sand-host-bootstrap.sh\" \"${args[@]}\"") != nil)
         #expect(!userData.matches(#"sand-host-bootstrap\.sh"? +\$args"#))
+    }
+
+    @Test func theEC2GuideListsEveryUserDataSettingWithTheScriptsDefault() throws {
+        var defaults: [String: String] = [:]
+        for setting in try Self.userDataSettings() {
+            defaults[setting.name] = setting.commented ? "Not set" : setting.value == "REPLACE_ME" ? "**Required.**" : "`\(setting.value)`"
+        }
+        let guide = try Self.guide("ec2-mac.md").components(separatedBy: "\n")
+        let header = try #require(guide.firstIndex(of: "| Variable | Description | Default |"))
+        var listed: [String: String] = [:]
+        for row in guide[(header + 2)...].prefix(while: { $0.hasPrefix("| ") }) {
+            let cells = row.dropFirst(2).dropLast(2).components(separatedBy: " | ")
+            try #require(cells.count == 3, "\(row)")
+            let name = cells[0].trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+            #expect(listed[name] == nil, "\(name)")
+            listed[name] = cells[2]
+        }
+
+        #expect(listed == defaults)
+        #expect(guide.filter { $0 == "| Variable | Description | Default |" }.count == 1)
+    }
+
+    // Builds the user data the way Terraform would: <<- strips the smallest indent its lines share and fills ${...},
+    // while file() returns the script as written. The result runs against the stubs, so the order of the join, the
+    // shebang and every assignment are all checked by what the script then passes to the setup script.
+    @Test func theEC2GuidesTerraformExampleGivesUserDataThatStartsWithItsShebangAndSetsUpTheHost() throws {
+        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.hasPrefix("hcl\n") && $0.contains("aws_instance") })
+        let lines = block.components(separatedBy: "\n")
+        let start = try #require(lines.firstIndex { $0.hasSuffix("sand_settings = <<-EOT") })
+        let end = try #require(lines.indices.first { $0 > start && lines[$0].trimmingCharacters(in: .whitespaces) == "EOT" })
+        let body = lines[(start + 1)..<end]
+        let indent = body.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
+        let stubs = try UserDataStubs()
+        let variables = ["var.sand_files_ref": Self.filesRef, "var.sand_files_sha256": stubs.filesSHA256, "var.sand_tag": "v0.0.0-example",
+                         "var.sand_sha256": String(repeating: "5", count: 64), "var.region": "xx-example-1"]
+        var settings = body.map { String($0.dropFirst(indent)) }.joined(separator: "\n") + "\n"
+        for (name, value) in variables {
+            settings = settings.replacingOccurrences(of: "${\(name)}", with: value)
+        }
+        let names = settings.components(separatedBy: "\n").dropFirst(2).filter { !$0.isEmpty }.map { $0.components(separatedBy: "=")[0] }
+        let join = try #require(lines.lazy.compactMap { $0.firstMatch(of: /^  user_data += join\("", \[(.*)\]\)$/) }.first)
+        let script = try String(contentsOf: Self.directory.appendingPathComponent("user-data.sh"), encoding: .utf8)
+        let pieces = ["local.sand_settings": settings, "file(\"${path.module}/user-data.sh\")": script]
+        let userData = try join.1.components(separatedBy: ", ").map { try #require(pieces[$0], "\($0)") }.joined()
+        let run = try stubs.run(userData)
+
+        #expect(settings.hasPrefix("#!/bin/zsh\nset -e\n"), "\(settings)")
+        #expect(!settings.contains("${") && !settings.contains("REPLACE_ME"), "\(settings)")
+        #expect(!names.isEmpty && names.allSatisfy { Self.userDataSettingNames.contains($0) }, "\(names)")
+        #expect(!block.contains("templatefile"))
+        #expect(run.status == 0, "\(run.log)")
+        #expect(run.args == stubs.expectedArgs.dropLast() + ["ec2-1", "--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
+    }
+
+    @Test func theEC2GuideSaysWhereAFirstBootThatFailedLeftItsReason() throws {
+        let guide = try Self.guide("ec2-mac.md")
+
+        #expect(guide.contains("sudo tail -n 20 /var/log/sand-bootstrap.log"))
     }
 }
