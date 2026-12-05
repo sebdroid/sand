@@ -118,7 +118,7 @@ pgrep -x sand        # wait until this prints nothing
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle.
+`bootout` sends SIGTERM so that sand can stop its VMs. A restart kills any running jobs, so do it while the host is idle. After a [drain to a stop](#draining-to-a-stop), which leaves the job disabled, run `sudo launchctl enable system/dev.sand.runner` and delete `$SAND_HOME/.local/state/sand/drain-to-stop` before the `bootstrap`.
 
 To apply a new sand version or a rotated key without losing a job, send sand SIGHUP instead:
 
@@ -129,6 +129,35 @@ sudo launchctl kill SIGHUP system/dev.sand.runner
 sand then takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. Only a sand whose `sand run --help` lists `--watch-config` handles SIGHUP; an older one stops at once, and its running jobs are lost. A changed plist, wrapper or `~/.config/sand/env` still needs the restart above, because a reload keeps the arguments and environment the wrapper gave sand. If sand was killed hard, `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs, along with the on-demand runners recorded in the run user's `~/.local/state/sand`.
 
 While the job runs a config with on-demand routes, it holds that state file. A second `sand run` as the run user then exits 78, and `sand destroy` leaves the recorded runners alone and exits 1.
+
+## Draining to a stop
+
+To take the host out of service, upgrade it or reboot it without losing a job, let sand drain to a stop. The bootstrap script does it in one step:
+
+```
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase stop --user "$SAND_USER"
+```
+
+The script sends sand SIGUSR1 and waits until sand logs that it is done, then takes the job out and disables it. It fails with a message when a VM still runs at that point, since such a VM can hold a job, and `--stop-timeout SEC` limits how long it waits. To serve again, run `sudo docs/ec2-mac/sand-host-bootstrap.sh --phase start --user "$SAND_USER"`.
+
+These are the steps the script takes, if you would rather run them by hand:
+
+```
+sudo launchctl disable system/dev.sand.runner
+sudo launchctl kill SIGUSR1 system/dev.sand.runner
+tail -f "$SAND_HOME/Library/Logs/sand.log" | grep --line-buffered 'drain to stop'   # until it prints "drain to stop: done"
+sudo launchctl bootout system/dev.sand.runner
+```
+
+And these serve again:
+
+```
+sudo launchctl enable system/dev.sand.runner
+sudo -u "$SAND_USER" rm -f "$SAND_HOME/.local/state/sand/drain-to-stop"
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
+```
+
+sand takes no new jobs, lets the running ones finish and stops its VMs, as [Draining to a stop](../README.md#draining-to-a-stop) describes. It then waits instead of exiting, because launchd starts a job whose `KeepAlive` is true again whenever it exits ([launchd.plist(5)](https://keith.github.io/xcode-man-pages/launchd.plist.5.html)), and `bootout` ends it. sand keeps the request in `~/.local/state/sand/drain-to-stop`, and a sand that launchd starts while that file is there, after a crash or a `kickstart`, drains to a stop too instead of serving, until the file is deleted. `disable` comes first so that a reboot during the drain does not start sand at all: a disabled service cannot be loaded until it is enabled again, and that lasts across reboots ([launchctl(1)](https://keith.github.io/xcode-man-pages/launchctl.1.html)). A reboot during the drain still stops sand at once, because launchd stops its jobs at shutdown with SIGTERM and then SIGKILL once `ExitTimeOut` has passed ([launchd.plist(5)](https://keith.github.io/xcode-man-pages/launchd.plist.5.html)), so the jobs that were running are lost. Only a sand whose `sand run --help` names SIGUSR1 knows the request; an older one ends at once without cleaning up, as with a kill, and launchd starts it again.
 
 ## Logs
 

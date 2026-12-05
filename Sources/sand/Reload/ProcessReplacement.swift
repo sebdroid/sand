@@ -114,7 +114,7 @@ protocol ProcessReplacing: Sendable {
 
 // posix_spawn with POSIX_SPAWN_SETEXEC replaces the image and keeps the pid, like execve. CLOEXEC_DEFAULT closes every
 // descriptor but 0, 1 and 2, SETSIGDEF puts the ignored SIGINT and SIGTERM back to their default action, and an
-// ignored SIGHUP stays ignored, so a SIGHUP cannot end the new image before it listens for one.
+// ignored SIGHUP or SIGUSR1 stays ignored, so neither can end the new image before it listens for it.
 struct PosixSpawnReplacement: ProcessReplacing {
     func replace(path: String, arguments: [String], environment: [String: String]) -> Int32 {
         var attributes: posix_spawnattr_t?

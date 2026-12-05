@@ -211,6 +211,35 @@ struct AgentSetupFilesTests {
         #expect(script.body(of: "phase_reload").contains { $0.contains("launchctl kill SIGHUP \"gui/$uid/$label\"") })
     }
 
+    @Test func theRequestFileIsWhereSandKeepsIt() throws {
+        let home = URL(fileURLWithPath: "/home-of-the-user")
+        let sand = OnDemandStateStore.defaultDirectory(home: home).appendingPathComponent(StopRequest.fileName).path
+
+        #expect(try Self.script().index(of: "readonly stop_request=" + sand.replacingOccurrences(of: home.path, with: "$HOME")) != nil)
+    }
+
+    // A loaded agent's sand waits after a drain to stop, and kickstart leaves a running sand alone, so only a fresh load
+    // serves again. The note is worded as the EC2 script's start words it.
+    @Test func startDeletesTheRequestADrainToStopLeftBeforeItLoadsTheAgent() throws {
+        let start = try Self.script().body(of: "phase_start")
+        let removing = "note \"removing $stop_request, which kept sand from serving after a drain to stop\""
+
+        #expect(Self.inOrder(start, [
+            "if job_loaded; then",
+            "[[ ! -e $stop_request ]] || die \"sand drains to a stop or has drained to one, and serves nothing; once",
+            "run --phase stop and then --phase start\"",
+            "launchctl kickstart \"gui/$uid/$label\"",
+            "return 0",
+            "if [[ -e $stop_request ]]; then",
+            removing,
+            "rm -f \"$stop_request\"",
+            "fi",
+            "launchctl enable \"gui/$uid/$label\"",
+            "launchctl bootstrap \"gui/$uid\" \"$agent_plist\"",
+        ]))
+        #expect(try Script("sand-host-bootstrap.sh").contains(removing.replacingOccurrences(of: "$stop_request", with: "$(stop_request)")))
+    }
+
     @Test func theLoginSessionPhasesStopWhenThereIsNoLoginSession() throws {
         let script = try Self.script()
 
@@ -504,6 +533,20 @@ struct AgentSetupFilesTests {
         ]))
     }
 
+    @Test func statusDoesNotCallASandThatDrainedToAStopHealthy() throws {
+        let status = try Self.script().body(of: "phase_status")
+
+        #expect(Self.inOrder(status, [
+            "if job=$(launchctl print \"gui/$uid/$label\" 2>/dev/null); then",
+            "if [[ -e $stop_request ]]; then",
+            "problems=1",
+            "print -r -- \"agent: sand drains to a stop or has drained to one, so it takes no new jobs;",
+            "fi",
+            "else",
+            "agent: not loaded",
+        ]))
+    }
+
     // MARK: Guides
 
     @Test func theGuideDescribesEveryPhaseTheScriptHas() throws {
@@ -522,6 +565,20 @@ struct AgentSetupFilesTests {
             #expect(guide.contains("| `\(phase)` |"), "\(phase)")
             #expect(script.index(of: "  \(phase)) phase_\(phase) ;;") != nil, "\(phase)")
         }
+    }
+
+    @Test func theGuideSaysHowToDrainTheAgentToAStop() throws {
+        let docs = Self.directory.deletingLastPathComponent()
+        let guide = try String(contentsOf: docs.appendingPathComponent("signed-in-mac.md"), encoding: .utf8)
+        let section = try #require(guide.components(separatedBy: "## Stop, restart and upgrade").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let sources = docs.deletingLastPathComponent().appendingPathComponent("Sources/sand/Reload")
+        let serve = try String(contentsOf: sources.appendingPathComponent("ServeLoop.swift"), encoding: .utf8)
+
+        #expect(section.contains("\nlaunchctl kill SIGUSR1 gui/$(id -u)/dev.sand.agent\n"))
+        #expect(section.contains("`drain to stop: done`") && serve.contains("logger.info(\"drain to stop: done; "))
+        #expect(section.contains("waits, serving nothing, until you run `--phase stop`."))
+        #expect(section.contains("After that, `--phase start` deletes the request sand kept and serves again."))
+        #expect(section.contains("(../README.md#draining-to-a-stop)"))
     }
 
     @Test func theREADMEAndTheHeadlessGuidePointToTheAgentPage() throws {
