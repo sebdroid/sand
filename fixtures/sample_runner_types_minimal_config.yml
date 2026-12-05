@@ -1,0 +1,10 @@
+runnerTypes:
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]

@@ -46,12 +46,23 @@ if [[ -e $env_file ]]; then
   set +a
 fi
 
-(umask 077; mkdir -p "$HOME/Library/Keychains")
-if [[ ! -e $HOME/Library/Keychains/login.keychain-db ]]; then
-  security create-keychain -p '' login.keychain
-  security login-keychain -s login.keychain
-  security set-keychain-settings login.keychain
+# A launchd daemon has no user session, so a keychain named without its path is looked for among the system's
+# keychains and not found. Every command here names the file.
+keychain=$HOME/Library/Keychains/login.keychain-db
+step="making the folder for the login keychain"
+trap 'st=$?; (( st == 0 )) || print -u2 "sand-launch: stopped with status $st while $step"' EXIT
+(umask 077; mkdir -p "${keychain:h}")
+if [[ ! -e $keychain ]]; then
+  step="creating the login keychain"
+  security create-keychain -p '' "$keychain"
 fi
-security unlock-keychain -p '' login.keychain
+step="unlocking the login keychain"
+security unlock-keychain -p '' "$keychain"
+# A new keychain locks itself after five minutes and on sleep, and tart needs it unlocked for every VM it starts.
+security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
+trap - EXIT
 
-exec /usr/local/bin/sand run --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+# A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
+watch=()
+[[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
+exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"

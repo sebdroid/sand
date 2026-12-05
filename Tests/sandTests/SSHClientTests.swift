@@ -25,6 +25,7 @@ final class SSHProcessRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct SSHClientTests {
     @Test func startBuildsSSHCommand() async throws {
         let runner = SSHProcessRunner()

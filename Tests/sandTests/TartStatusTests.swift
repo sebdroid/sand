@@ -13,6 +13,7 @@ private struct FixedListOutput: ProcessRunning {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct TartStatusTests {
     private func status(of name: String, listOutput: String) async throws -> Tart.VMStatus {
         let tart = Tart(processRunner: FixedListOutput(stdout: listOutput), logger: Logger(label: "test", minimumLevel: .critical))

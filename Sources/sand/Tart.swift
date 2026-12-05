@@ -1,8 +1,17 @@
 import Foundation
 
-enum TartError: Error {
+enum TartError: LocalizedError {
     case emptyIP
     case invalidListOutput
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyIP:
+            return "tart ip returned no IP address"
+        case .invalidListOutput:
+            return "tart list returned output that is not a JSON list of VMs"
+        }
+    }
 }
 
 struct Tart: Sendable {
@@ -11,20 +20,29 @@ struct Tart: Sendable {
         case stopped
         case running
     }
-    struct DirectoryMount: Equatable {
-        let hostPath: String
+    struct ListedVM: Sendable, Equatable {
         let name: String
+        let running: Bool
+    }
+
+    // Tart groups shares by tag. One unnamed share on a tag is the root of that tag's mount; several on one tag must
+    // all be named, and a later share silently replaces an earlier one of the same name.
+    struct DirectoryMount: Equatable, Sendable {
+        let hostPath: String
+        let name: String?
         let readOnly: Bool
+        var tag: String? = nil
 
         var runArgument: String {
             var options: [String] = []
             if readOnly {
                 options.append("ro")
             }
-            if options.isEmpty {
-                return "\(name):\(hostPath)"
+            if let tag {
+                options.append("tag=\(tag)")
             }
-            return "\(name):\(hostPath):" + options.joined(separator: ",")
+            let share = name.map { "\($0):\(hostPath)" } ?? hostPath
+            return options.isEmpty ? share : "\(share):" + options.joined(separator: ",")
         }
     }
 
@@ -38,6 +56,7 @@ struct Tart: Sendable {
         var softnet: Bool = false
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
+        var disks: [String] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -137,18 +156,46 @@ struct Tart: Sendable {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
         }
+        // sync=none: a clone dies with its VM, so nothing written to it needs to reach the host's disk.
+        for disk in options.disks {
+            arguments.append("--disk")
+            arguments.append("\(disk):sync=none")
+        }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)
     }
 
-    func ip(name: String, wait: Int) async throws -> String {
-        let result = try await run(arguments: ["ip", name, "--wait", String(wait)], wait: true)
+    /// tart looks an address up in the host's DHCP leases by default. Softnet hands out addresses itself, so a
+    /// Softnet VM is never in those leases, and tart answers with an old lease of the same MAC address or with
+    /// nothing. Only the guest agent knows the address then.
+    func ip(name: String, wait: Int, viaGuestAgent: Bool = false) async throws -> String {
+        let resolver = viaGuestAgent ? ["--resolver", "agent"] : []
+        let result = try await run(arguments: ["ip", name] + resolver + ["--wait", String(wait)], wait: true)
         let value = result?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if value.isEmpty {
             throw TartError.emptyIP
         }
         return value
     }
+
+    /// Runs a command in the guest through the Tart guest agent instead of the network. With standard input it passes
+    /// `-i`, which streams that input to the command until it ends. The agent logs the command line in the guest, so
+    /// anything secret goes on standard input.
+    func exec(name: String, command: [String], standardInput: StandardInput? = nil) async throws -> ProcessResult {
+        let arguments = ["exec"] + (standardInput == nil ? [] : ["-i"]) + [name] + command
+        logger.debug("tart exec \(name) \(command.first ?? "")")
+        let result = try await processRunner.run(
+            executable: "tart",
+            arguments: arguments,
+            environment: [:],
+            outputLimit: Self.execOutputLimit,
+            standardInput: standardInput,
+            wait: true
+        )
+        return result ?? ProcessResult(stdout: "", stderr: "", exitCode: 0)
+    }
+
+    static let execOutputLimit = 64 * 1024
 
     func stop(name: String, timeout: Int? = nil) async throws {
         var arguments = ["stop", name]
@@ -167,15 +214,18 @@ struct Tart: Sendable {
     }
 
     func status(name: String) async throws -> VMStatus {
-        let result = try await run(arguments: ["list", "--format", "json"], wait: true)
-        let output = result?.stdout ?? ""
-        guard let entry = try entryFromJSON(output: output, name: name) else {
+        guard let vm = try await list().first(where: { $0.name == name }) else {
             return .missing
         }
-        if entry.running == true {
-            return .running
+        return vm.running ? .running : .stopped
+    }
+
+    func list() async throws -> [ListedVM] {
+        let result = try await run(arguments: ["list", "--format", "json"], wait: true)
+        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data((result?.stdout ?? "").utf8)) else {
+            throw TartError.invalidListOutput
         }
-        return .stopped
+        return entries.map { ListedVM(name: $0.name, running: $0.running == true) }
     }
 
     func hasOCI(source: String) async throws -> Bool {
@@ -205,14 +255,6 @@ struct Tart: Sendable {
             case running = "Running"
         }
     }
-
-    private func entryFromJSON(output: String, name: String) throws -> TartListEntry? {
-        guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data(output.utf8)) else {
-            throw TartError.invalidListOutput
-        }
-        return entries.first(where: { $0.name == name })
-    }
-
 
     private func run(arguments: [String], wait: Bool) async throws -> ProcessResult? {
         logger.debug("tart \(arguments.joined(separator: " "))")

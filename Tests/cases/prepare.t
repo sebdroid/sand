@@ -29,7 +29,7 @@ runners:
       type: script
       config:
         run: |
-          echo "e2e dry run ${runner}"
+          echo "e2e prepare ${runner}"
 EOF_CONFIG
 
 cleanup() {
@@ -37,7 +37,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-run_with_timeout "$SAND_E2E_TIMEOUT_SEC" "$SAND_BIN" run --dry-run --config "$config"
+run_with_timeout "$SAND_E2E_TIMEOUT_SEC" "$SAND_BIN" prepare --config "$config"
 
 state=$(tart_vm_state "$runner")
 assert_eq "missing" "$state"

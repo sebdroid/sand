@@ -1,0 +1,260 @@
+import ArgumentParser
+import Foundation
+import Testing
+@testable import sand
+
+@Suite(.removesTemporaryFolders)
+struct RouteTableTests {
+    private static let fixtures = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("fixtures")
+
+    private func fixture(_ name: String) throws -> Config {
+        try Config.load(path: Self.fixtures.appendingPathComponent(name).path)
+    }
+
+    // The README's runner types example with a runners entry next to its types, so the table and --only cover both.
+    private func runnerTypesWithLint() throws -> Config {
+        let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_config.yml"), encoding: .utf8) + """
+
+            runners:
+              - name: lint
+                vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
+                provisioner: { type: script, config: { run: ./lint.sh } }
+
+            """
+        return try Config.load(path: writeTempFile(contents: yaml).path)
+    }
+
+    @Test func fullFixtureKeepsEveryNewKey() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        #expect(config.keyIssues.isEmpty)
+        #expect(config.pollInterval == "1m")
+
+        let defaults = try #require(config.defaults)
+        #expect(defaults.vm?.hardware?.cpuCores == 4)
+        #expect(defaults.vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(defaults.vm?.ssh?.user == "admin")
+        #expect(defaults.preRun == "echo \"before every VM\"")
+        #expect(defaults.postRun == "echo \"after every VM\"")
+        #expect(defaults.healthCheck?.delay == 60)
+        #expect(defaults.extraLabels == ["office"])
+        #expect(defaults.idleTimeout == "5m")
+
+        let mac = config.runnerTypes[0]
+        #expect(mac.name == "macos-26")
+        #expect(mac.vm?.guest == "macos")
+        #expect(mac.vm?.mounts?.first?.hostPath == "\(home)/.cache/sand/gha-cache")
+        #expect(mac.vm?.run?.noGraphics == true)
+        #expect(mac.vm?.diskSizeGb == 120)
+        #expect(mac.preRun == "echo \"macos-26 only\"")
+        #expect(mac.postRun == "echo \"macos-26 done\"")
+        #expect(mac.healthCheck?.delay == 360)
+        #expect(mac.extraLabels == ["xcode-26"])
+        #expect(mac.maxRunners == 2)
+        #expect(mac.idleTimeout == "10m")
+
+        let server = config.github[0]
+        #expect(server.resolvedName == "dotcom")
+        #expect(server.appId == 111111)
+        #expect(server.privateKeyPath == "\(home)/.config/sand/dotcom.pem")
+        #expect(server.organizations == ["my-org"])
+        #expect(server.repositories == ["someone/tool"])
+        #expect(server.runnerGroup == "macos")
+        #expect(server.extraLabels == ["dotcom"])
+        #expect(server.maxRunners == 3)
+        #expect(server.pollInterval == "30s")
+        #expect(server.registration == .jit)
+        #expect(server.offers == ["macos-26", "ubuntu"])
+        #expect(config.github[1].serverUrl == "https://example.ghe.com")
+
+        let line = try #require(server.overrides.first)
+        #expect(line.runnerType == "macos-26")
+        #expect(line.organizations == ["my-org"])
+        #expect(line.repositories == [])
+        #expect(line.runnerGroup == "macos-26")
+        #expect(line.extraLabels == ["release"])
+        #expect(line.warm == 1)
+        #expect(line.maxRunners == 2)
+        #expect(line.idleTimeout == "15m")
+
+        let runner = config.runners[0]
+        #expect(runner.warm == 1)
+        #expect(runner.maxRunners == 2)
+        #expect(runner.idleTimeout == "5m")
+    }
+
+    @Test func ownerExampleTable() throws {
+        let config = try runnerTypesWithLint()
+        #expect(RouteTable.shown(for: config))
+        #expect(RouteTable.lines(config, routes: config.routes()) == [
+            "Routes:",
+            "",
+            "github.com  https://github.com, app Iv23liExampleClient0, polls every 30s",
+            "  macos-27  my-org, someone/tool  warm 0  max -       idle 5m",
+            "            labels self-hosted, macOS, ARM64, sand, macos-27",
+            "  macos-26  my-org, someone/tool  warm 0  max -       idle 5m",
+            "            labels self-hosted, macOS, ARM64, sand, macos-26",
+            "  ubuntu    my-org, someone/tool  warm 0  max type 4  idle 5m",
+            "            labels self-hosted, Linux, ARM64, sand, ubuntu",
+            "",
+            "work  https://example.ghe.com, app Iv23liExampleWorkApp, polls every 15s",
+            "  macos-27  ios, platform (group macos-27)  warm 0  max 1       idle 5m",
+            "            labels self-hosted, macOS, ARM64, sand, macos-27, xcode-27",
+            "  macos-26  ios, platform (group macos)     warm 0  max -       idle 5m",
+            "            labels self-hosted, macOS, ARM64, sand, macos-26",
+            "  macos-15  platform (group macos)          warm 0  max -       idle 5m",
+            "            labels self-hosted, macOS, ARM64, sand, macos-15",
+            "  macos-15  ios (group macos)               warm 1  max 1",
+            "            labels self-hosted, macOS, ARM64, sand, macos-15",
+            "  ubuntu    ios, platform (group macos)     warm 0  max type 4  idle 5m",
+            "            labels self-hosted, Linux, ARM64, sand, ubuntu",
+            "",
+            "runners",
+            "  lint  script  warm 1  max 1",
+            "",
+            "sand cannot tell the guest of macos-27, macos-26, macos-15 yet, so it counts",
+            "them as macOS. Set vm.guest or pull the image to be sure.",
+        ])
+    }
+
+    @Test func onlyLimitsTheTableToTheNamedTypesAndEntries() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        #expect(RouteTable.lines(config, routes: config.routes(), only: ["UBUNTU"]) == [
+            "Routes:",
+            "",
+            "dotcom  https://github.com, app 111111, polls every 30s",
+            "  ubuntu  my-org (group macos), someone/tool  warm 0  max type 4, server 3  idle 5m",
+            "          labels self-hosted, Linux, ARM64, sand, ubuntu, office, dotcom",
+            "",
+            "work  https://example.ghe.com, app 42, polls every 1m",
+            "  ubuntu  ios, platform  warm 0  max type 4  idle 5m",
+            "          labels self-hosted, Linux, ARM64, sand, ubuntu, office",
+        ])
+        #expect(RouteTable.lines(config, routes: config.routes(), only: ["mac-burst"]) == [
+            "Routes:",
+            "",
+            "runners",
+            "  mac-burst  other-org on github.com  warm 1  max 2  idle 5m",
+            "             labels self-hosted, macOS, ARM64, sand",
+        ])
+    }
+
+    @Test func todaysFixturesPrintNoTable() throws {
+        for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") {
+            #expect(!RouteTable.shown(for: try fixture(file)), "\(file)")
+        }
+    }
+
+    @Test func onlyNamesMustExist() throws {
+        let config = try runnerTypesWithLint()
+        #expect(ConfigValidator().validateOnly(["ubuntu", "LINT", "macos-72"], config: config) == [
+            .init(severity: .error, message: "--only: unknown runner type or runners entry 'macos-72'; known: macos-27, macos-26, macos-15, ubuntu, lint."),
+        ])
+        let command = try Validate.parse(["--config", Self.fixtures.appendingPathComponent("sample_config.yml").path, "--only", "nope", "--only", "runner-1"])
+        #expect(command.only == ["nope", "runner-1"])
+        #expect(throws: ExitCode(1)) { try command.run() }
+    }
+
+    @Test func onlyLimitsWhatSandRunStarts() throws {
+        let config = try runnerTypesWithLint()
+        let lint = RunPlan(config: config, only: ["lint"], guest: { $0.guestOverride })
+        #expect(!lint.servesOnDemand)
+        #expect(lint.warm.map(\.config.name) == ["lint"])
+        let ubuntu = RunPlan(config: config, only: ["ubuntu", "lint"], guest: { $0.guestOverride })
+        #expect(ubuntu.servesOnDemand)
+        #expect(ubuntu.warm.map(\.config.name) == ["lint"])
+        let mac = RunPlan(config: config, only: ["macos-15"], guest: { $0.guestOverride })
+        #expect(mac.warm.map(\.config.name) == ["macos-15-warm1"])
+    }
+
+    @Test func typesNoServerOffersLeaveNothingToServe() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: box, vm: { source: { type: local, name: golden } } }
+        github:
+          - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [] }
+        """).path)
+        #expect(RouteTable.lines(config, routes: config.routes()).isEmpty)
+        #expect(Run.nothingToServe(config) == "Nothing to serve: no github entry offers box, and this config has no runners entries. sand validate shows how the config resolves.")
+        #expect(Run.nothingToServe(try runnerTypesWithLint(), only: ["lint"]) == nil)
+    }
+
+    @Test func onlyCountsServedRoutesInTheSlotCheck() throws {
+        let yaml = """
+        runners:
+          - { name: a, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
+          - { name: b, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
+          - { name: c, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
+        """
+        let config = try Config.load(path: writeTempFile(contents: yaml).path)
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector).count == 1)
+        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector, only: ["a", "b"]).isEmpty)
+    }
+
+    @Test func aWarmTypeRouteRunsAsTypeWarmOneWithTheRoutesExactLabels() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        let routes = config.routes()
+
+        let warm = config.warmRouteRunners()
+
+        #expect(warm.map(\.vmName) == ["macos-26-warm1"])
+        let runner = try #require(warm.first)
+        #expect(runner.route == routes[runner.routeIndex])
+        #expect(runner.route.label == "github dotcom: overrides[0] (macos-26)")
+        let github = try #require(runner.config.provisioner.github)
+        #expect(runner.config.provisioner.type == .github)
+        #expect(GitHubProvisioner.labels(platform: RunnerRoute.platform(runner.route.guest), extraLabels: github.extraLabels) == runner.route.labels)
+        #expect(runner.route.labels == ["self-hosted", "macOS", "ARM64", "sand", "macos-26", "office", "xcode-26", "dotcom", "release"])
+        #expect(github.appId == 111111)
+        #expect(github.organization == "my-org" && github.repository == nil)
+        #expect(github.runnerGroup == "macos-26")
+        #expect(github.runnerName == "macos-26")
+        #expect(github.registration == .jit)
+        #expect(github.privateKeyPath?.hasSuffix("/.config/sand/dotcom.pem") == true)
+        #expect(runner.config.vm.source.image == "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
+        #expect(runner.config.vm.hardware?.cpuCores == 6)
+        #expect(runner.config.preRun == "echo \"macos-26 only\"")
+        #expect(runner.config.postRun == "echo \"macos-26 done\"")
+        #expect(runner.config.healthCheck?.delay == 360)
+        #expect(runner.config.stopAfter == nil)
+    }
+
+    @Test func warmTypeVMsAreNumberedPerTypeOverTheWholeFile() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other }, guest: linux } }
+        github:
+          - name: one
+            appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios]
+            repositories: [someone/tool]
+            overrides:
+              - { runnerType: mac, organizations: [], repositories: [someone/tool], warm: 2 }
+              - { runnerType: box, organizations: [ios], warm: 1, maxRunners: 3 }
+          - name: two
+            serverUrl: https://example.ghe.com
+            appId: 2
+            privateKeyPath: /k2.pem
+            organizations: [platform]
+            overrides: [{ runnerType: mac, warm: 1 }]
+        """).path)
+
+        let warm = config.warmRouteRunners()
+
+        #expect(warm.map(\.vmName) == ["mac-warm1", "mac-warm2", "box-warm1", "mac-warm3"])
+        let repository = try #require(warm.first?.config.provisioner.github)
+        #expect(repository.organization == "someone" && repository.repository == "tool")
+        #expect(repository.runnerGroup == nil)
+        let other = try #require(warm.last?.config.provisioner.github)
+        #expect(other.appId == 2 && other.serverUrl == "https://example.ghe.com" && other.organization == "platform")
+        #expect(config.warmRouteRunners().map(\.vmName) == warm.map(\.vmName))
+    }
+}
+

@@ -1,9 +1,10 @@
+import Foundation
 import Testing
 @testable import sand
 
 private let sshCheck = "-lc 'true'"
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct SSHConnectRetriesTests {
     private func loadSSH(_ sshBlock: String) throws -> Config.SSH {
         let yaml = """
@@ -49,7 +50,7 @@ struct SSHConnectRetriesTests {
 
     @Test func sshWaitGivesUpAfter120AttemptsWhenUnset() async {
         let host = FakeVMHost(vmName: "slot")
-        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let runner = makeRunner(host: host, provisionerRun: "run-job")
 
@@ -60,13 +61,55 @@ struct SSHConnectRetriesTests {
 
     @Test func sshWaitUsesAnExplicitLimit() async {
         let host = FakeVMHost(vmName: "slot")
-        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 5) }
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
         let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh)
 
         #expect(await earlyEndReason(runner) == .sshNotReady)
         #expect(host.callCount(sshCheck) == 3)
+        #expect(host.callCount("run-job") == 0)
+    }
+
+    @Test func rejectedLoginWarnsOnceAndStopsAtTheLimit() async throws {
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
+        let host = FakeVMHost(vmName: "slot")
+        host.onExec(sshCheck) { _ in
+            throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "admin@10.0.0.2: Permission denied (password).\n", command: ["ssh"])
+        }
+        let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
+        let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh, logLevel: .warning, logSink: try LogFileSink(path: logPath))
+
+        #expect(await earlyEndReason(runner) == .sshNotReady)
+        #expect(host.callCount(sshCheck) == 3)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        #expect(log.components(separatedBy: "SSH login rejected for admin@10.0.0.2").count - 1 == 1)
+    }
+
+    @Test(arguments: [nil, 1] as [Int?])
+    func stopRunnersDuringTheSSHWaitCancelsTheSlotAndDeletesTheVM(stopAfter: Int?) async throws {
+        let host = FakeVMHost(vmName: "slot")
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
+        let logger = Logger(label: "test", minimumLevel: .critical)
+        let tart = Tart(processRunner: host, logger: logger)
+        let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger)
+        let control = RunnerControl()
+        let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 1_000_000)
+        let runner = makeRunner(
+            host: host, provisionerRun: "run-job", ssh: ssh,
+            stopAfter: stopAfter, shutdownCoordinator: coordinator, control: control
+        )
+        let work = Task { try await runner.run() }
+        while host.callCount(sshCheck) == 0 {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let deletesBeforeStop = host.callCount("tart delete")
+
+        await Run.stopRunners(work, slots: [WarmSlot(control: control, coordinator: coordinator)])
+
+        await #expect(throws: CancellationError.self) { try await work.value }
+        #expect(host.callCount("tart clone") == 1)
+        #expect(host.callCount("tart delete") > deletesBeforeStop)
         #expect(host.callCount("run-job") == 0)
     }
 }

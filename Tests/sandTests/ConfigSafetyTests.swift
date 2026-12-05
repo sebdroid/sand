@@ -3,6 +3,7 @@ import Testing
 import Yams
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ConfigSafetyTests {
     private func runner(mounts: [Config.DirectoryMount], cache: Config.Cache? = nil) -> Config.RunnerConfig {
         Config.RunnerConfig(
@@ -29,9 +30,7 @@ struct ConfigSafetyTests {
     }
 
     private func mountTempDirectory() throws -> String {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url.path
+        try TemporaryFolders.make("mount").path
     }
 
     @Test func mountWithoutModeDecodesAsNil() throws {
@@ -74,12 +73,18 @@ struct ConfigSafetyTests {
 }
 
 extension ConfigSafetyTests {
+    private var privateKeyPath: String {
+        let url = try! writeTempFile(contents: "key", suffix: ".pem")
+        try! FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url.path
+    }
+
     private func githubRunner(name: String, mounts: [Config.DirectoryMount] = [], cacheHost: String?) -> Config.RunnerConfig {
         let github = GitHubProvisionerConfig(
             appId: 1,
             organization: "acme",
             repository: nil,
-            privateKeyPath: "/dev/null",
+            privateKeyPath: privateKeyPath,
             runnerName: name,
             extraLabels: nil
         )
@@ -111,9 +116,7 @@ extension ConfigSafetyTests {
     }
 
     private func tempRoot() throws -> String {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        try makeDirectory(root)
-        return root
+        try TemporaryFolders.make("root").path
     }
 
     @Test func writableMountOverDefaultCacheWarns() {

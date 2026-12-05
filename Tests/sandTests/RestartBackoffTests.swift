@@ -1,6 +1,7 @@
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RestartBackoffTests {
     @Test func backoffIncreasesForSameReason() async {
         let policy = RestartBackoffPolicy(baseDelay: 1, maxDelay: 8, multiplier: 2)

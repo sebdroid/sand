@@ -13,8 +13,5 @@ output=$("$SAND_BIN" validate --config "$missing_path" 2>&1)
 status=$?
 set -e
 
-if [ "$status" -eq 0 ]; then
-  fail "expected validate to fail for missing config"
-fi
-
-assert_match "Config file not found" "$output"
+assert_eq 1 "$status"
+assert_eq "Error: config file not found: $missing_path" "$output"

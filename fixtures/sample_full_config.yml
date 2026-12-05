@@ -6,6 +6,7 @@ runners:
         type: oci
         image: "ghcr.io/cirruslabs/ubuntu:latest"
         refresh: 1d
+      guest: linux
       hardware:
         ramGb: null
         cpuCores: null
@@ -27,12 +28,15 @@ runners:
         softnet: false
         softnetAllow: null
         softnetBlock: null
+        softnetBlockHost: null
       diskSizeGb: null
       ssh:
         user: admin
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: auto
+        agentTimeout: 2m
     provisioner:
       type: script
       config:
@@ -55,11 +59,18 @@ runners:
         refresh: 1d
       cache:
         host: ~/.cache/sand/actions-runner
+        share: false
+        shareLayout: null
+      toolCache:
+        image: ~/.cache/sand/tool-cache.img
+        enabled: true
       ssh:
         user: admin
         password: admin
         port: 22
         connectMaxRetries: null
+        verify: required
+        agentTimeout: 3m
     provisioner:
       type: github
       config:
@@ -67,10 +78,12 @@ runners:
         organization: my-org
         repository: null
         privateKeyPath: ~/my-app.private-key.pem
+        privateKeyCommand: null
         runnerName: runner-2
         extraLabels: null
         runnerGroup: null
         serverUrl: null
+        registration: jit
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30

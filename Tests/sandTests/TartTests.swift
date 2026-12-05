@@ -37,6 +37,7 @@ func makeTart(_ runner: ProcessRunning) -> Tart {
     Tart(processRunner: runner, logger: Logger(label: "tart.test", minimumLevel: .info))
 }
 
+@Suite(.removesTemporaryFolders)
 struct TartTests {
     @Test func cloneArgs() async throws {
         let runner = MockProcessRunner()
@@ -92,6 +93,15 @@ struct TartTests {
         let ip = try await tart.ip(name: "ephemeral", wait: 60)
         #expect(ip == "10.0.0.1")
         #expect(runner.calls.first == .init(executable: "tart", arguments: ["ip", "ephemeral", "--wait", "60"], wait: true))
+    }
+
+    @Test func ipAsksTheGuestAgentWhenTold() async throws {
+        let runner = MockProcessRunner()
+        runner.results = [ProcessResult(stdout: "10.190.68.122\n", stderr: "", exitCode: 0)]
+        let tart = makeTart(runner)
+        let ip = try await tart.ip(name: "ephemeral", wait: 60, viaGuestAgent: true)
+        #expect(ip == "10.190.68.122")
+        #expect(runner.calls.first == .init(executable: "tart", arguments: ["ip", "ephemeral", "--resolver", "agent", "--wait", "60"], wait: true))
     }
 
     @Test func prepareSkipsPullWhenPresent() async throws {
@@ -159,5 +169,11 @@ struct TartTests {
         let tart = makeTart(runner)
         let status = try await tart.status(name: "vm-1")
         #expect(status == .stopped)
+    }
+
+    @Test func directoryMountArguments() {
+        #expect(Tart.DirectoryMount(hostPath: "/tmp/dir", name: "dir", readOnly: true).runArgument == "dir:/tmp/dir:ro")
+        #expect(Tart.DirectoryMount(hostPath: "/tmp/dir", name: "dir", readOnly: false).runArgument == "dir:/tmp/dir")
+        #expect(Tart.DirectoryMount(hostPath: "/c/t", name: nil, readOnly: true, tag: "sand-actions-runner").runArgument == "/c/t:ro,tag=sand-actions-runner")
     }
 }

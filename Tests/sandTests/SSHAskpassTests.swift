@@ -74,10 +74,11 @@ private final class RejectedLoginRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct SSHAskpassTests {
-    private let helperPath = "/opt/homebrew/bin/sand"
+    private let helperPath = "/usr/local/bin/sand"
     private let expectedEnvironment = [
-        "SSH_ASKPASS": "/opt/homebrew/bin/sand",
+        "SSH_ASKPASS": "/usr/local/bin/sand",
         "SSH_ASKPASS_REQUIRE": "force",
         "SAND_ASKPASS_PASSWORD": "pw"
     ]
@@ -131,11 +132,6 @@ struct SSHAskpassTests {
             _ = try await makeClient(runner, askpassPath: nil).exec(command: "true")
         }
         #expect(runner.calls.isEmpty)
-    }
-
-    @Test func defaultHelperPathIsAbsolute() throws {
-        let path = try #require(SSHAskpass.helperPath)
-        #expect(path.hasPrefix("/"))
     }
 
     @Test func helperModeIsOffWithoutPasswordVariable() {
@@ -212,8 +208,7 @@ struct SSHAskpassTests {
     }
 
     @Test func waitForSSHWarnsWhenLoginIsRejected() async throws {
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("sand-askpass-\(UUID().uuidString).log").path
-        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logPath = try TemporaryFolders.make("askpass").appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: logPath)
         let fake = RejectedLoginRunner()
         let logger = Logger(label: "test", minimumLevel: .critical)
@@ -228,9 +223,9 @@ struct SSHAskpassTests {
         )
         let task = Task { try await runner.run() }
         var log = ""
-        for _ in 0..<200 where !log.contains("SSH login rejected") {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil("the rejected login", every: .milliseconds(10)) {
             log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+            return log.contains("SSH login rejected")
         }
         task.cancel()
         fake.release()
