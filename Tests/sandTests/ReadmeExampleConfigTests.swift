@@ -54,12 +54,57 @@ struct ReadmeExampleConfigTests {
         #expect(fixture.hasSuffix("\n" + block))
     }
 
+    private static func blocks(_ text: String) -> [[String]] {
+        text.components(separatedBy: "```sh\n").dropFirst().map { $0.components(separatedBy: "```\n")[0].components(separatedBy: "\n") }
+    }
+
+    private static func section(_ heading: String) throws -> String {
+        try #require(try readme().components(separatedBy: "\n## \(heading)\n").dropFirst().first?.components(separatedBy: "\n## ").first, "no section \(heading)")
+    }
+
+    // Every setup takes sand from this block, and the launchd wrapper and the setup script run /usr/local/bin/sand, so
+    // the link moves in one rename once the checked binary is in its tag's folder. A pasted block runs every line even
+    // after one fails, so each command has to stop the ones after it by itself.
     @Test func aFailedChecksumStopsTheInstall() throws {
-        let readme = try Self.readme()
-        let block = try #require(readme.components(separatedBy: "```sh\n").dropFirst().map { $0.components(separatedBy: "```\n")[0] }.first { $0.contains("shasum") })
-        let joined = block.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        #expect(joined.contains("shasum -a 256 -c sand-macos-arm64.tar.gz.sha256 && tar -xzf sand-macos-arm64.tar.gz && sudo install -m 755 sand /usr/local/bin/sand"))
-        #expect(block.components(separatedBy: "\n").filter { $0.contains("shasum") || $0.contains("tar -x") || $0.contains("install -m") }.dropLast().allSatisfy { $0.hasSuffix(" &&") })
+        let install = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("shasum") } })
+        let download = try #require(install.firstIndex { $0.contains("curl ") })
+        let link = try #require(install.firstIndex { $0.contains("sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand") })
+
+        #expect(download < link && install[download..<link].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(HostSetupFilesTests.inOrder(install, [
+            "SAND_TAG=", "SAND_SHA256=", "shasum -a 256 -c -", "tar -xzf ", "sudo install -d -m 755 /usr/local/bin \"/usr/local/libexec/sand/$SAND_TAG\"",
+            "sudo install -m 755 sand \"/usr/local/libexec/sand/$SAND_TAG/sand\"",
+            "sudo ln -s \"/usr/local/libexec/sand/$SAND_TAG/sand\" /usr/local/bin/sand.new &&", "sudo mv -fh ",
+        ]))
+        #expect(!install.contains { $0.range(of: "ln -s[a-z]*f", options: .regularExpression) != nil })
+        #expect(try Self.section("Install").contains("first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`"))
+    }
+
+    // A fully qualified install trusts only that formula, so the reader never has to trust the whole tap.
+    @Test func theInstallTakesTartFromHomebrewAndShortensTheDHCPLease() throws {
+        let tart = try #require(Self.blocks(try Self.section("Install")).first)
+
+        #expect(tart.filter { !$0.isEmpty } == [
+            "brew install openai/tools/tart",
+            "sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600",
+        ])
+        #expect(try !Self.readme().contains("brew trust"))
+    }
+
+    // sand looks there itself without --config, and the folder also holds the key, so only the user may read it.
+    @Test func theQuickStartPutsTheKeyInSandsConfigFolderWhichOnlyYouCanRead() throws {
+        let quickStart = try Self.section("Quick start")
+        let key = try #require(Self.blocks(quickStart).first { $0.contains { $0.contains("github-app.pem") } })
+
+        #expect(HostSetupFilesTests.inOrder(key, [
+            "mkdir -p ~/.config/sand &&",
+            "chmod 700 ~/.config/sand &&",
+            "install -m 400 \"$KEY\" ~/.config/sand/github-app.pem &&",
+            "rm -f \"$KEY\"",
+        ]))
+        #expect(quickStart.contains("save this config as `~/.config/sand/config.yml`"))
+        #expect(quickStart.contains("sand finds `~/.config/sand/config.yml` by itself"))
+        #expect(Self.blocks(quickStart).suffix(2).map { $0.filter { !$0.isEmpty } } == [["sand validate"], ["sand run"]])
     }
 
     @Test func theRunnerTypesExampleIsValid() throws {

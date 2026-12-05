@@ -1,6 +1,6 @@
-# Running sand on an EC2 Mac
+# EC2 Mac user data reference
 
-This guide sets sand up on an EC2 Mac instance from its user data, with the config and the GitHub App key in Parameter Store or Secrets Manager. It installs the launchd job and the wrapper that the [headless Mac guide](headless-mac.md) explains.
+This page is the reference for [First boot on an EC2 Mac](headless-mac.md#first-boot-on-an-ec2-mac). It covers each step of setting up an EC2 Mac instance from its user data, with the config and the GitHub App key in Parameter Store or Secrets Manager. The host it sets up is the one that page describes, with `ec2-user` as the run user, and the table there says which section does each step by hand.
 
 > [!IMPORTANT]
 > A Mac instance runs on a Dedicated Host, which AWS bills for at least 24 hours, and the host can spend up to 4.5 hours scrubbing after you stop or terminate an instance. Fix a live instance by re-running the bootstrap phases rather than relaunching it.
@@ -8,24 +8,15 @@ This guide sets sand up on an EC2 Mac instance from its user data, with the conf
 ## Before you start
 
 - Pick an Apple silicon type from [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/), with enough memory for the host and its VMs. `mac1.metal` is Intel, and Tart needs Apple silicon.
-- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too.
-- Pick a release on the [releases page](https://github.com/sebdroid/sand/releases) and note its tag and the SHA-256 of `sand-macos-arm64.tar.gz`.
+- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too, installed as the key store guide describes.
 - Have your GitHub App's private key ready, as the README's [GitHub App](../README.md#github-app) section describes.
 
 ## Files
 
-sand runs as `ec2-user`.
+sand runs as `ec2-user`, and its files are where the headless page's [Files](headless-mac.md#files) table puts them, with `/Users/ec2-user` as the run user's home, so the config is `/Users/ec2-user/sand.yml`. The key file is left out when sand loads the key with a command. These files exist only on a host that the setup script set up:
 
 | File | Path |
 | --- | --- |
-| Config | `/Users/ec2-user/sand.yml` |
-| GitHub App key, unless sand loads it with a command | `/Users/ec2-user/.config/sand/github-app.pem` |
-| Environment file, if you make one | `/Users/ec2-user/.config/sand/env` |
-| sand's log | `/Users/ec2-user/Library/Logs/sand.log` |
-| Log of the wrapper and launchd | `/Users/ec2-user/Library/Logs/sand-launchd.log` |
-| launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
-| Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
-| sand | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand` |
 | Tart | `/Applications/tart.app`, started through `/usr/local/bin/tart` |
 | Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet` |
 | launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |
@@ -41,7 +32,7 @@ In a `runners` entry, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the 
 
 ### An example config
 
-This config boots Linux and macOS runners on demand for one organization on GitHub Enterprise Cloud with data residency. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the server, the client ID, the organization and the runner group with your own. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
+This config boots Linux and macOS runners on demand for one organization on github.com. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the client ID, the organization and the runner group with your own, and for GitHub Enterprise Server or GHE.com add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
 
 ```yaml
 runnerTypes:
@@ -59,9 +50,7 @@ runnerTypes:
     maxRunners: 2
 
 github:
-  - name: work
-    serverUrl: https://example.ghe.com
-    clientId: Iv23liExampleClient0
+  - clientId: Iv23liExampleClient0
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     runnerGroup: sand
@@ -71,19 +60,19 @@ This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softne
 
 ## 2. Store the config and the key
 
-Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses.
+Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses. Set `KEY` to the path of the key file your browser downloaded, as the README's Quick start does.
 
 For Parameter Store, store the key as a `SecureString`:
 
 ```sh
-aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value file://github-app.private-key.pem
+aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value "file://$KEY"
 aws ssm put-parameter --name /sand/prod/sand.yml --type String --value file://sand.yml
 ```
 
 For Secrets Manager, store each file as plain text with `--secret-string`. The setup stops on a secret stored as binary, and it cannot read the key/value JSON that the console stores:
 
 ```sh
-aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string file://github-app.private-key.pem
+aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string "file://$KEY"
 aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
 ```
 
@@ -380,7 +369,7 @@ Once the metadata service is off, leave out the store options, and `configure` k
 
 ## Loading the key without a file
 
-To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route command` for the phases) and name the key with `privateKeyCommand`. The setup then fetches only the config, and sand reads the key from the store whenever it loads it, as [the key store guide](key-stores.md) describes.
+To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route command` for the phases) and name the key with `privateKeyCommand`. The setup then fetches only the config, and sand reads the key from the store whenever it loads it, as the key store guide describes.
 
 This is the example config with the key read from Secrets Manager, kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml):
 
@@ -400,21 +389,13 @@ runnerTypes:
     maxRunners: 2
 
 github:
-  - name: work
-    serverUrl: https://example.ghe.com
-    clientId: Iv23liExampleClient0
+  - clientId: Iv23liExampleClient0
     privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
     organizations: [my-org]
     runnerGroup: sand
 ```
 
-For Parameter Store, the key line reads:
-
-```yaml
-    privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
-```
-
-Keep `--region` in the command. Neither the launchd job nor the `verify` phase sets a region, and both load the key. Give `aws` by its absolute path, which `command -v aws` prints on the host, so that the command does not depend on `PATH`.
+The [key store guide's Parameter Store section](key-stores.md#using-parameter-store) has the key line for Parameter Store. Keep `--region` in either line, because neither the launchd job nor the `verify` phase sets a region, and give `aws` by the path that `command -v aws` prints on the host.
 
 With a prefix, `configure` reads only `sand.yml` under it, and your `privateKeyCommand` reads `github-app-private-key` under the same prefix. With secrets named one by one, give only `CONFIG_SECRET` and put the key's secret in the command. `configure` stops before it changes anything if the config and the route disagree.
 
@@ -509,7 +490,33 @@ pf cannot report a change, so a root launchd job checks the rules every 10 secon
 
 With `--block-imds`, the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the job sends sand SIGTERM so that sand stops its VMs and their jobs, and the wrapper keeps sand stopped until the rules are back.
 
-Keep `softnetBlockHost` on for every Softnet runner, because the metadata block alone leaves services on the Mac, such as Remote Login, open to jobs, as [Keeping jobs away from the Mac](guest-host-isolation.md) explains.
+Keep `softnetBlockHost` on for every Softnet runner, because the metadata block alone leaves services on the Mac, such as Remote Login, open to jobs, as [Hardening a sand host](guest-host-isolation.md) explains.
+
+#### Installing the block by hand
+
+To install the block without the setup script, do what its install and start phases do, in their order: check that pf parses the rules, install the three files where the script puts them, put the rules in force once, and load their job. Run this from a checkout of this repository:
+
+```sh
+sudo pfctl -n -a com.apple/050.sand-guest-imds -f docs/ec2-mac/sand-guest-imds.pf &&
+  sudo install -d -m 755 -o root -g wheel /usr/local/etc/sand /usr/local/libexec/sand &&
+  sudo install -m 644 -o root -g wheel docs/ec2-mac/sand-guest-imds.pf /usr/local/etc/sand/guest-imds.pf &&
+  sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-pf-load.sh /usr/local/libexec/sand/sand-pf-load.sh &&
+  sudo install -m 644 -o root -g wheel docs/ec2-mac/dev.sand.pf-guest-imds.plist /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist &&
+  sudo /usr/local/libexec/sand/sand-pf-load.sh &&
+  sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist
+```
+
+Then make the launchd job of sand wait for the block: write its plist again with `@REQUIRE_GUEST_IMDS_BLOCK@` set to `1`, and restart the job while the host is idle, because launchd reads a plist only when it loads the job. `SAND_USER` and `SAND_HOME` are the run user and its home, `ec2-user` and `/Users/ec2-user` on an EC2 Mac:
+
+```sh
+sed -e "s|@USER@|$SAND_USER|g" -e "s|@HOME@|$SAND_HOME|g" -e "s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g" docs/ec2-mac/dev.sand.runner.plist \
+  | sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null
+sudo launchctl bootout system/dev.sand.runner
+while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
+```
+
+If you install the block before the launchd job of sand exists, give `@REQUIRE_GUEST_IMDS_BLOCK@` the value `1` when you first install the job, and leave out this second block.
 
 ### Letting jobs use the instance role
 

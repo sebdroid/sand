@@ -218,14 +218,22 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.matches("bootpd -dict( |$)"))
     }
 
+    // The README's Install is the only page that sets the lease, and the headless page's table sends the script's step
+    // there.
     @Test func theGuidesAddTheDHCPLeaseTimeToBootpdAsTheBootstrapDoes() throws {
         let root = Self.directory.deletingLastPathComponent().deletingLastPathComponent()
-        for guide in ["README.md", "docs/headless-mac.md"] {
-            let text = try String(contentsOf: root.appendingPathComponent(guide), encoding: .utf8)
+        let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
+        let pages = try FileManager.default.subpathsOfDirectory(atPath: root.appendingPathComponent("docs").path).filter { $0.hasSuffix(".md") }
 
-            #expect(text.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"), "\(guide)")
-            #expect(text.range(of: "bootpd -dict( |$)", options: .regularExpression) == nil, "\(guide)")
+        #expect(readme.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"))
+        #expect(!pages.isEmpty)
+        for page in ["README.md"] + pages.map({ "docs/" + $0 }) {
+            let text = try String(contentsOf: root.appendingPathComponent(page), encoding: .utf8)
+            #expect(text.range(of: "bootpd -dict( |$)", options: .regularExpression) == nil, "\(page)")
+            #expect(!text.contains("brew trust"), "\(page)")
         }
+        let row = try #require(try Self.firstBootTable().first { $0.contains("`set_dhcp_lease`") })
+        #expect(row.hasSuffix("| The README's Install |"), "\(row)")
     }
 
     @Test func aRerunLeavesMatchingFilesAloneAndMovesTheSandLinkInOneRename() throws {
@@ -562,23 +570,125 @@ struct HostSetupFilesTests {
     }
 
     // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
+    // The README's Install carries the install half of this check.
     @Test func theHeadlessGuideInstallsNothingAfterAFailedChecksumOrValidation() throws {
         let blocks = Self.codeBlocks(try Self.guide("headless-mac.md"))
-        let install = try #require(blocks.first { $0.contains("shasum -a 256 -c") }).components(separatedBy: "\n")
-        let download = try #require(install.firstIndex { $0.contains("curl ") })
-        let link = try #require(install.firstIndex { $0.contains("sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand") })
         let place = try #require(blocks.first { $0.contains("sand validate --config") }).components(separatedBy: "\n")
         let config = try #require(place.firstIndex { $0.contains("install -m 600 ") })
         let validate = try #require(place.firstIndex { $0.contains("sand validate --config") })
 
-        #expect(download < link && install[download..<link].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
-        #expect(Self.inOrder(install, [
-            "shasum -a 256 -c", "tar -xzf ", "sudo install -d ", "sudo install -m 755 sand ",
-            "sudo ln -s ", " /usr/local/bin/sand.new &&", "sudo mv -fh ",
+        #expect(!blocks.contains { $0.contains("shasum -a 256 -c") })
+        #expect(config < validate && place[config...validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
+        #expect(Self.inOrder(place, [
+            "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$SAND_HOME/sand.yml\"",
+            "install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\"",
+            "sand validate --config", "rm -f ~/.config/sand/github-app.pem",
         ]))
-        #expect(!install.contains { $0.range(of: "ln -s[a-z]*f", options: .regularExpression) != nil })
-        #expect(config < validate && place[config..<validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
-        #expect(Self.inOrder(place, ["install -m 600 ", "install -m 400 ", "sand validate --config"]))
+    }
+
+    // The fetch by hand reads the store as fetch_parameter and fetch_secret do, fills @RUNNER_PREFIX@ as
+    // fill_runner_prefix does, and gives the files the modes phase_configure gives them, all before sand validate.
+    @Test func theHeadlessGuideFetchesFromAStoreAsTheConfigurePhaseDoes() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let guide = try Self.guide("headless-mac.md")
+        let block = try #require(Self.codeBlocks(guide).first { $0.contains("aws ssm get-parameter") }).components(separatedBy: "\n")
+        let parameter = try #require(bootstrap.body(of: "fetch_parameter").first { $0.contains(" ssm get-parameter ") })
+        let secret = try #require(bootstrap.body(of: "fetch_secret").first { $0.contains(" secretsmanager get-secret-value ") })
+        func arguments(_ line: String, name: String) throws -> String {
+            let start = try #require(line.range(of: "\"$aws_cli\" ")).upperBound
+            let end = try #require(line.range(of: " >\"$out\"")).lowerBound
+            return String(line[start..<end]).replacingOccurrences(of: "\"$region\"", with: "\"$REGION\"").replacingOccurrences(of: "\"$name\"", with: name)
+        }
+        let first = try #require(block.firstIndex { $0.contains("aws ssm get-parameter") })
+        let last = try #require(block.firstIndex { $0.contains("sand validate --config") })
+
+        #expect(first < last && block[first..<last].allSatisfy { $0.hasSuffix(" &&") || $0 == ") &&" || $0 == "  rm -f github-app.pem sand.yml" }, "\(block)")
+        #expect(block.contains("  umask 077 && cd \"$(mktemp -d)\" &&"))
+        #expect(Self.inOrder(block, [
+            "aws " + (try arguments(parameter, name: "\"$PREFIX/sand.yml\"")) + " > sand.yml &&",
+            "aws " + (try arguments(parameter, name: "\"$PREFIX/github-app-private-key\"")) + " > github-app.pem &&",
+            "sed -i '' \"s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g\" sand.yml &&",
+            "sudo install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" sand.yml \"$SAND_HOME/sand.yml\" &&",
+            "sudo install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\" &&",
+            "sand validate --config \"$SAND_HOME/sand.yml\"",
+        ]), "\(block)")
+        #expect(guide.contains("`aws " + (try arguments(secret, name: "\"$PREFIX/sand.yml\"")) + "`"))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), [
+            "place_file \"$work/github-app.pem\" \"$config_dir/github-app.pem\" 400", "place_file \"$work/sand.yml\" \"$config\" 600", "sand validate --config",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "fill_runner_prefix"), ["render \"$file\" \"@RUNNER_PREFIX@=$runner_prefix\""]))
+        // fetch_secret stops on a binary secret's None, but sand validate never reads the key file, so the page by hand
+        // asks for --secret-string and does not claim that validate catches a key stored as binary.
+        #expect(bootstrap.body(of: "fetch_secret").contains { $0.contains("None) die ") })
+        #expect(guide.contains("store each file as plain text with `--secret-string`"))
+        #expect(!guide.contains("which `sand validate` then rejects"))
+    }
+
+    static func firstBootTable() throws -> [String] {
+        let guide = try Self.guide("headless-mac.md")
+        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        return section.components(separatedBy: "\n").filter { $0.hasPrefix("| ") }.dropFirst(2).map { $0 }
+    }
+
+    // A reader who takes only some of the setup script finds each of its steps as a section to do by hand. Every
+    // function a phase calls is named in the table, except the ones that only log, compare recorded state or wrap a
+    // command, so a step added to a phase fails here until the table has a row for it.
+    @Test func theHeadlessGuideMapsEveryStepOfTheSetupScriptsToASectionByHand() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let rows = try Self.firstBootTable()
+        let named = Set(rows.flatMap { row in row.components(separatedBy: " | ")[0].matches(of: /`([^`]+)`/).map { String($0.1) } })
+        let functions = bootstrap.lines.compactMap { $0.firstMatch(of: /^([a-z_]+)\(\) \{$/).map { String($0.1) } }
+        let bookkeeping: Set<String> = [
+            "note", "die", "require_match", "as_user", "job_loaded", "loaded_state", "record_loaded", "runner_state", "pf_state",
+            "running_state", "changed_parts", "drop_parts", "restart_only", "restart_refusal", "require_watching",
+            "runner_watches_config", "config_note", "user_file_sha", "config_sets", "running_sand", "has_warm_runner", "longest_poll",
+        ]
+        var called: Set<String> = []
+        for phase in ["prepare", "phase_install", "phase_configure", "read_store", "phase_start", "phase_verify"] {
+            let body = bootstrap.body(of: phase).dropFirst().filter { !Script.isComment($0) }
+            #expect(!body.isEmpty, "\(phase)")
+            for function in functions where body.contains(where: { $0.range(of: "(^|[\\s;&|(!$])\(function)($|[\\s;)\"])", options: .regularExpression) != nil }) {
+                called.insert(function)
+            }
+        }
+        called.formUnion(["fetch_parameter", "fetch_secret", "refuse_unasked_restart"])
+
+        #expect(called.contains("install_tart") && called.contains("fill_runner_prefix") && called.contains("wait_for_polls"), "\(called)")
+        #expect(called.subtracting(bookkeeping).subtracting(named).isEmpty, "not in the table: \(called.subtracting(bookkeeping).subtracting(named).sorted())")
+        #expect(named.filter { $0.range(of: "^[a-z_]+$", options: .regularExpression) != nil }.allSatisfy { functions.contains($0) || ["install", "configure", "start", "verify"].contains($0) })
+        for phase in ["install", "configure", "start", "verify"] {
+            #expect(rows.contains { $0.hasPrefix("| `\(phase)`: ") }, "\(phase)")
+        }
+        for step in ["`user-data.sh`: its settings", "`user-data.sh`: `umask 077` and its log", "`user-data.sh`: the download", "`user-data.sh`: `--phase all`"] {
+            #expect(rows.contains { $0.hasPrefix("| \(step) |") }, "\(step)")
+        }
+        #expect(try Script("user-data.sh").contains("umask 077"))
+        #expect(rows.allSatisfy { $0.components(separatedBy: " | ").count == 3 && !$0.hasSuffix("|  |") }, "\(rows)")
+
+        // The rows whose step has no section of its own give the check by hand with the script's own values.
+        let disk = try #require(rows.first { $0.contains("`check_disk`") })
+        let minFree = try Self.readonlyValue("min_free_gb", in: bootstrap, readonly: false)
+        #expect(disk.contains("\(minFree) GB") && disk.contains("`df -g /System/Volumes/Data`"), "\(disk)")
+        let marker = try #require(rows.first { $0.contains("`pf_marker_fresh`") })
+        let markerPath = try Self.readonlyValue("pf_marker", in: bootstrap)
+        let maxAge = try Self.readonlyValue("pf_marker_max_age", in: bootstrap)
+        #expect(marker.contains(markerPath) && marker.contains("\(maxAge) seconds"), "\(marker)")
+        #expect(marker.contains("`sysctl -n kern.bootsessionuuid`") && bootstrap.body(of: "pf_marker_fresh").contains { $0.contains("sysctl -n kern.bootsessionuuid") })
+    }
+
+    // The first boot builds on this page, so the subsection names each numbered step of the EC2 reference page.
+    @Test func theHeadlessFirstBootLinksEveryStepOfTheEC2Page() throws {
+        let guide = try Self.guide("headless-mac.md")
+        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n| ").first)
+        let steps = try Self.guide("ec2-mac.md").components(separatedBy: "\n").filter { $0.range(of: "^## [0-9]+\\. ", options: .regularExpression) != nil }
+
+        #expect(steps.count == 5, "\(steps)")
+        for (index, step) in steps.enumerated() {
+            let title = String(step.dropFirst(3))
+            let anchor = title.lowercased().compactMap { $0 == " " ? "-" : ($0.isLetter || $0.isNumber || $0 == "-") ? String($0) : nil }.joined()
+            let name = String(title.drop { $0 != " " }.dropFirst())
+            #expect(section.contains("\n\(index + 1). [\(name)](ec2-mac.md#\(anchor))"), "\(step)")
+        }
     }
 
     @Test func theHeadlessGuideRestartsOnlyOnceLaunchdHasUnloadedTheJob() throws {
@@ -652,6 +762,78 @@ struct HostSetupFilesTests {
         ]))
         #expect(!install.contains { $0.contains("-f \"$files_dir/sand-guest-imds.pf\"") })
         #expect(!install.contains { $0.contains("install_root_file 644 \"$files_dir/sand-guest-imds.pf\"") })
+    }
+
+    static func readonlyValue(_ name: String, in script: Script, readonly: Bool = true) throws -> String {
+        let prefix = readonly ? "readonly \(name)=" : "\(name)="
+        let line = try #require(script.lines.first { $0.hasPrefix(prefix) }, "no \(prefix)")
+        return String(line.dropFirst(prefix.count))
+    }
+
+    // The block by hand does what install_pf_rules and phase_start do, in their order: the rules parse before anything
+    // is installed, they are in force before their job loads, and only then does the runner job start to require them,
+    // which launchd applies only when it loads the job again.
+    @Test func theEC2GuideInstallsTheMetadataBlockByHandAsTheInstallAndStartPhasesDo() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let anchor = try Self.readonlyValue("pf_anchor", in: bootstrap)
+        let rules = try Self.readonlyValue("pf_rules", in: bootstrap)
+        let plist = try Self.readonlyValue("pf_plist", in: bootstrap)
+        let libexec = try Self.readonlyValue("libexec_dir", in: bootstrap)
+        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let install = try #require(blocks.first { $0.contains("pfctl -n -a ") }).components(separatedBy: "\n")
+        let runner = try #require(blocks.first { $0.contains("@REQUIRE_GUEST_IMDS_BLOCK@|1|g") }).components(separatedBy: "\n")
+        let first = try #require(install.firstIndex { $0.contains("pfctl -n ") })
+        let last = try #require(install.firstIndex { $0.contains("launchctl bootstrap system ") })
+
+        #expect(first < last && install[first..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(Self.inOrder(install, [
+            "sudo pfctl -n -a \(anchor) -f docs/ec2-mac/sand-guest-imds.pf &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/sand-guest-imds.pf \(rules) &&",
+            "sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-pf-load.sh \(libexec)/sand-pf-load.sh &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/dev.sand.pf-guest-imds.plist \(plist) &&",
+            "sudo \(libexec)/sand-pf-load.sh &&",
+            "sudo launchctl bootstrap system \(plist)",
+        ]), "\(install)")
+        #expect(Self.inOrder(bootstrap.body(of: "install_pf_rules"), [
+            "pfctl -n -a \"$pf_anchor\"", "install_root_file 644 \"$work/guest-imds.pf\" \"$pf_rules\"",
+            "install_root_file 755 \"$files_dir/sand-pf-load.sh\" \"$libexec_dir/sand-pf-load.sh\"",
+            "install_root_file 644 \"$files_dir/dev.sand.pf-guest-imds.plist\" \"$pf_plist\"",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_start"), [
+            "\"$libexec_dir/sand-pf-load.sh\" ||", "launchctl bootstrap system \"$pf_plist\"", "launchctl bootstrap system \"$runner_plist\"",
+        ]))
+        #expect(Self.inOrder(runner, [
+            "-e \"s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g\" docs/ec2-mac/dev.sand.runner.plist",
+            "| sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null",
+            "sudo launchctl bootout system/dev.sand.runner",
+            "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+        ]), "\(runner)")
+    }
+
+    // The hardening page's stat line names every folder that prepare refuses to install under unless root alone can
+    // write it, which prepare checks on every run.
+    @Test func theHardeningPageChecksEveryFolderThatTheSetupScriptRequiresRootOnly() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let loop = try #require(bootstrap.body(of: "prepare").first { $0.contains("for dir in /usr/local/bin ") })
+        #expect(loop == "  for dir in /usr/local/bin \"$libexec_dir\" \"${pf_rules:h}\" \"${pf_marker:h}\" \"${runner_plist:h}\"; do")
+        let folders = try ["/usr/local/bin", Self.readonlyValue("libexec_dir", in: bootstrap),
+                           (Self.readonlyValue("pf_rules", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("pf_marker", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("runner_plist", in: bootstrap) as NSString).deletingLastPathComponent]
+        let page = try Self.guide("guest-host-isolation.md")
+        let section = try #require(page.components(separatedBy: "\n## Who can read the config and key\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let command = try #require(Self.codeBlocks(section).first { $0.contains("stat -f ") })
+        let named = Set(command.split(whereSeparator: { " \\\n".contains($0) }).map(String.init).filter { $0.hasPrefix("/") })
+
+        for folder in folders {
+            var prefix = ""
+            for part in folder.split(separator: "/") {
+                prefix += "/\(part)"
+                #expect(named.contains(prefix), "\(prefix)")
+            }
+        }
+        #expect(section.contains("stat -f '%Su %Sp %N' "))
     }
 
     // MARK: user-data.sh

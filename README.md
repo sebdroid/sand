@@ -3,46 +3,60 @@
 sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple silicon Mac. Each runner gets a fresh macOS or Linux VM for one job, and sand removes the VM and its GitHub registration when the job is done. sand can keep VMs booted and waiting, or boot them only when GitHub has a queued job for them.
 
 > [!WARNING]
-> A self-hosted runner runs whatever code the workflows that reach it contain. A job in a sand VM can reach services on the Mac and on your local network unless the runner uses Softnet, so do not offer sand runners to public repositories. [Keeping jobs away from the Mac](docs/guest-host-isolation.md) explains what a job can reach and how to close it off.
+> A self-hosted runner runs whatever code the workflows that reach it contain. A job in a sand VM can reach services on the Mac and on your local network unless the runner uses Softnet, so do not offer sand runners to public repositories. [Hardening a sand host](docs/guest-host-isolation.md) explains what a job can reach and how to close it off.
 
 ## Requirements
 
 - A Mac with Apple silicon and macOS 15 or later.
-- [Tart](https://tart.run/quick-start/) on your `PATH`. sand creates and runs every VM with Tart, so its quick start is worth reading first.
+- Homebrew, which the install uses for Tart. sand creates and runs every VM with [Tart](https://github.com/openai/tart).
+- Free disk for the VM images, which take tens of gigabytes each.
 - A GitHub App that can register runners for your organization or repositories. The GitHub App section below says how to set one up.
 
 ## Install
 
-Download sand from the [latest release](https://github.com/sebdroid/sand/releases/latest), check it, and install it in `/usr/local/bin`:
-
-```sh
-curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz
-curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz.sha256
-shasum -a 256 -c sand-macos-arm64.tar.gz.sha256 &&
-  tar -xzf sand-macos-arm64.tar.gz &&
-  sudo install -m 755 sand /usr/local/bin/sand
-```
-
-If `shasum` prints `FAILED`, nothing is unpacked or installed. Once sand is installed, install Tart with Homebrew:
+Install Tart with Homebrew, and shorten the DHCP lease that the Mac gives each VM from a day to 10 minutes, so that a Mac that boots more than about 253 VMs a day does not run out of addresses:
 
 ```sh
 brew install openai/tools/tart
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
+
+The second command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. Tart can also be installed from its release archive, which is what the setup script for a launchd job does.
+
+Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that its `sand-macos-arm64.tar.gz.sha256` file holds. This block downloads sand, checks it, installs it in a folder named after its tag and links `/usr/local/bin/sand` to it:
+
+```sh
+SAND_TAG=<tag>
+SAND_SHA256=<sha-256 from sand-macos-arm64.tar.gz.sha256>
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" &&
+  echo "$SAND_SHA256  sand-macos-arm64.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf sand-macos-arm64.tar.gz sand &&
+  sudo install -d -m 755 /usr/local/bin "/usr/local/libexec/sand/$SAND_TAG" &&
+  sudo install -m 755 sand "/usr/local/libexec/sand/$SAND_TAG/sand" &&
+  sudo ln -s "/usr/local/libexec/sand/$SAND_TAG/sand" /usr/local/bin/sand.new &&
+  sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand
+)
+```
+
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. The last two commands replace the link in one rename, so a running sand never finds `/usr/local/bin/sand` missing. To upgrade or roll back, run the block again with another release. To uninstall, first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`.
 
 ## Quick start
 
-This setup serves macOS jobs for one organization, with a VM that boots when a job asks for it.
+This setup serves macOS jobs for one organization from a Terminal window on the Mac you are using, with a VM that boots when a job asks for it.
 
-First register a GitHub App, install it on your organization and generate a private key, as [GitHub App](#github-app) describes. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key to sand's config folder and make it readable only by you:
+First register a GitHub App, install it on your organization and generate a private key, as [GitHub App](#github-app) describes. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key into sand's config folder, which only you can read:
 
 ```sh
 KEY=~/Downloads/my-app.private-key.pem
 mkdir -p ~/.config/sand &&
-  mv "$KEY" ~/.config/sand/github-app.pem &&
-  chmod 600 ~/.config/sand/github-app.pem
+  chmod 700 ~/.config/sand &&
+  install -m 400 "$KEY" ~/.config/sand/github-app.pem &&
+  rm -f "$KEY"
 ```
 
-Then save this config as `sand.yml` in a folder of your choice, with your App's client ID and your organization in place of the examples:
+Then save this config as `~/.config/sand/config.yml`, with your App's client ID and your organization in place of the examples:
 
 ```yaml
 runnerTypes:
@@ -57,13 +71,19 @@ github:
     organizations: [my-org]
 ```
 
-From that folder, check the config and start sand:
+Check the config, which prints the runner type and the labels its runners carry. sand finds `~/.config/sand/config.yml` by itself, so it needs no `--config`:
 
 ```sh
-sand validate && sand run
+sand validate
 ```
 
-`sand validate` prints the runner type and the labels its runners carry. sand then boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand.
+Then start sand in Terminal:
+
+```sh
+sand run
+```
+
+sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand.
 
 ## Usage
 
@@ -94,27 +114,32 @@ On SIGINT or SIGTERM, sand destroys its VMs and removes their GitHub registratio
 
 ## Where files live
 
-sand keeps its files in the home folder of the user it runs as. Under the launchd daemon of the headless or EC2 setup, that is the run user's home, such as `/Users/runner`, and not yours. The signed-in setup runs sand as you.
+sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/runner`, under the launchd job.
 
 | File | Path |
 | --- | --- |
-| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The headless and EC2 setups use `~/sand.yml`, and the signed-in setup uses `~/.config/sand/config.yml`. |
+| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/sand.yml`. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
-| Environment file of the headless and EC2 setups | `~/.config/sand/env` |
+| Environment file of the launchd job | `~/.config/sand/env` |
 | Record of on-demand runners, and the files a reload hands over | `~/.local/state/sand/` |
 | Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `vm.cache.host` names |
 | VMs and images | `~/.tart`, which is Tart's own folder |
-| Logs | The macOS unified log, subsystem `sand`. The launchd setups also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
+| Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
 `XDG_CONFIG_HOME` can move the config folder. [Finding the config](docs/how-sand-works.md#finding-the-config) says how, and what sand logs when it finds the config.
 
-## Start up on boot
+## Setup guides
 
-Pick the guide for how the Mac is used:
+Each page adds one thing to what comes before it in its row. Read these pages in order for what you want:
 
-- [A Mac nobody signs in to](docs/headless-mac.md): a launchd daemon that starts sand at boot, as a user of its own.
-- [Your own Mac](docs/signed-in-mac.md): a launch agent that starts sand when you sign in, without `sudo`. The page also lists how the two setups differ.
-- [An EC2 Mac host](docs/ec2-mac.md): a script that sets up the launchd daemon from the instance's user data.
+| If you want sand to | Read, in order |
+| --- | --- |
+| Run while a Terminal window is open | Install and Quick start |
+| Start when you sign in and stop when you sign out | Install, Quick start, then [docs/signed-in-mac.md](docs/signed-in-mac.md) |
+| Start at boot as a user of its own, whether or not anyone signs in | Install, the Quick start without its last two commands, then [docs/headless-mac.md](docs/headless-mac.md) |
+| Set up an EC2 Mac from its user data | The GitHub App section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
+
+Two pages add to any of these: a key store for the GitHub App key, as [Loading the key from a key store](#loading-the-key-from-a-key-store) says, and _Hardening a sand host_, which the warning at the top links.
 
 ## Logs
 
@@ -186,7 +211,7 @@ github:
     organizations: [my-org]
 ```
 
-Keep the key readable only by you, as the Quick start does with `chmod 600`, because `sand validate` warns when other users can access it. You can give the numeric App ID as `appId` instead.
+Keep the key readable only by you, as the Quick start does with mode 400, because `sand validate` warns when other users can access it. You can give the numeric App ID as `appId` instead.
 
 When registering the App, the **minimum required permissions** are each of these that applies to your config:
 
@@ -349,7 +374,7 @@ runners:
 
 ### Custom provisioner script
 
-A `script` provisioner runs your own commands in the VM over SSH instead of an Actions runner:
+A `script` provisioner runs your own commands in the VM over SSH instead of an Actions runner, and a config that uses only `script` provisioners needs no GitHub App key:
 
 ```yaml
 runners:
@@ -401,9 +426,9 @@ runners:
 
 Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
 
-`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
+`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`, which [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) sets up. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
 
-Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Keeping jobs away from the Mac_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
+Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Hardening a sand host_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
 
 `softnetBlockHost`, which is on whenever `softnet` is, blocks multicast and every connection from the guest to the Mac except name lookups. With it set to `false`, as on Tart's default network, a job can reach any service that listens on all of the Mac's addresses. To let jobs use one service on the Mac, allow its port on `@host`, which is the Mac as the VM sees it:
 
@@ -451,13 +476,25 @@ runners:
 
 ## Caveats
 
-macOS hands out DHCP leases for 24 hours, so a Mac that boots more than about 253 VMs a day runs out of addresses. To shorten the lease to 10 minutes, run:
+Expect a job that is running when the Mac sleeps to be interrupted. To keep the Mac awake, turn on "Prevent automatic sleeping when the display is off" in System Settings > Energy. On a laptop, turn on "Prevent automatic sleeping on power adapter when the display is off" in System Settings > Battery > Options. `caffeinate -i -w <pid>`, with the pid that `pgrep -x sand` prints, keeps the Mac from idle sleep until sand exits.
 
-```sh
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
-```
+## Example files
 
-The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`.
+These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The two plists run once their page's sed line fills them, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
+
+| File | What it is | Used on |
+| --- | --- | --- |
+| `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
+| `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
+| `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
+| `fixtures/sample_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
+| `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
+| `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
+| `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
+| `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | `docs/headless-mac.md` |
+| `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |
+| `docs/ec2-mac/user-data.sh` | User data for an EC2 Mac's first boot | `docs/ec2-mac.md` |
+| `docs/ec2-mac/sand-guest-imds.pf`, `docs/ec2-mac/sand-pf-load.sh`, `docs/ec2-mac/dev.sand.pf-guest-imds.plist` | The block that keeps guests away from instance metadata | `docs/ec2-mac.md` |
 
 ## Development
 

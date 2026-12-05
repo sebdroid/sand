@@ -1,6 +1,6 @@
-# Loading the GitHub App key from a key store
+# Storing the key in a key store
 
-To load the App's private key from a secrets manager or the macOS Keychain rather than from a file, set `privateKeyCommand` in place of `privateKeyPath`. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. A `runners` entry's `provisioner.config` and a `github` entry both take it, and each sets one of the two settings, not both. [fixtures/sample_key_command_config.yml](../fixtures/sample_key_command_config.yml) has a complete example.
+To load the App's private key from a secrets manager or the macOS Keychain rather than from a file, set `privateKeyCommand` in place of `privateKeyPath`, whichever way you run sand. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. A `runners` entry's `provisioner.config` and a `github` entry both take it, and each sets one of the two settings, not both. [fixtures/sample_key_command_config.yml](../fixtures/sample_key_command_config.yml) has a complete example.
 
 ## How sand runs the command
 
@@ -12,34 +12,63 @@ sand never logs what the command prints, so when it fails, run it by hand as the
 
 For a pipeline, name the shell yourself, for example `[/bin/zsh, -c, "set -o pipefail; ..."]`. Anyone who can edit the config can now run a command as sand's user, so `sand validate` warns when other users can change the config file.
 
-## AWS
+## Which store suits which way of running
 
-With Parameter Store, the instance role needs `ssm:GetParameter` on the parameter, which the role in the EC2 guide already has:
+The command runs as the user sand runs as, with sand's environment, so a store suits a way of running sand only when that user can reach it there. The table says what each store needs. It does not say which pairs testing covered, and the cells marked Not tried are pairs nobody has tried. A keychain synced through iCloud and a key file in an iCloud Drive folder have not been tried either, so this page gives no steps for them.
 
-```yaml
-privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, <region>, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
+| Store | You install | What it needs in Terminal and under the launch agent | What it needs under the launchd job |
+| --- | --- | --- | --- |
+| A key file, with `privateKeyPath` | Nothing | Nothing more | Nothing more |
+| AWS Secrets Manager or Parameter Store | The AWS CLI | Credentials that the AWS CLI finds for you | The instance role on an EC2 Mac, or credentials in the env file |
+| The macOS Keychain | Nothing | Your login keychain, which is unlocked while you are signed in, and the agent runs only then | Not tried |
+| 1Password | The 1Password CLI | The token in your shell, in Terminal. Not tried with the agent | The token in the env file |
+
+Before you rely on a store, load the key with `sand doctor` as the user sand runs as, as [Under launchd](#under-launchd) shows for the launchd job. The Keychain command runs `/usr/bin/security`, as GitHub's CLI does, so the stored key trusts that program, and an upgrade of sand never changes which program the keychain trusts. Tools that run as a daemon before anyone signs in, such as GitHub's own runner, keep their secrets in files that only their user can read, which is what the key file with mode 400 is.
+
+The commands below that store the key read it from `KEY`, so set that to the key file's path, such as `~/.config/sand/github-app.pem` after the README's Quick start.
+
+## Using AWS Secrets Manager
+
+Install the AWS CLI as [Installing or updating the AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) describes, which links it as `/usr/local/bin/aws`. Amazon's macOS AMIs already have it. Store the key as plain text with `--secret-string`, because the command reads the secret's string:
+
+```sh
+aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string "file://$KEY"
 ```
 
-With Secrets Manager, the role needs `secretsmanager:GetSecretValue` on the secret:
+Then set this line in place of `privateKeyPath`, with your region and the secret's name or ARN:
 
 ```yaml
-privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, <region>, --secret-id, <secret-id>, --query, SecretString, --output, text]
+privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
 ```
 
-The AWS CLI comes with Amazon's macOS AMIs, and `command -v aws` shows its path. On an EC2 Mac, the bootstrap script can set the host up without a key file, as [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) describes.
+Give `aws` by the path that `command -v aws` prints as the user sand runs as, which can be `/opt/homebrew/bin/aws` instead, so that the command does not depend on `PATH`. Keep `--region` in the command, because neither the launchd job nor the setup script's `verify` phase sets a region. The command needs `secretsmanager:GetSecretValue` on the secret. On an EC2 Mac the instance role gives it, as [step 3 of ec2-mac.md](ec2-mac.md#3-create-the-instance-role) shows with the `-??????` that Secrets Manager adds to each name. Elsewhere, put the credentials in the launchd job's env file, as Under launchd describes, or let the AWS CLI find yours in Terminal and under the launch agent.
 
-## macOS Keychain
+## Using Parameter Store
+
+Store the key as a `SecureString`, and give the command `ssm:GetParameter` on the parameter, which the instance role from step 3 of ec2-mac.md has:
+
+```sh
+aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value "file://$KEY"
+```
+
+```yaml
+privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
+```
+
+The notes on the path of `aws` and on `--region` under Secrets Manager apply here too. On an EC2 Mac set up from user data, [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) says how the setup leaves the key file out.
+
+## Using the macOS Keychain
 
 Store the key once, as the user sand runs as. `printf` is built into the shell and `security -i` reads its command from standard input, so the key never appears in a process's arguments:
 
 ```sh
-printf 'add-generic-password -U -s sand-github-app -a sand -X %s\n' "$(xxd -p github-app.pem | tr -d '\n')" | security -i
+printf 'add-generic-password -U -s sand-github-app -a sand -X %s\n' "$(xxd -p "$KEY" | tr -d '\n')" | security -i
 ```
 
 Check that the key reads back, and only then delete the file:
 
 ```sh
-security find-generic-password -s sand-github-app -a sand -w >/dev/null && rm github-app.pem
+security find-generic-password -s sand-github-app -a sand -w >/dev/null && rm -f "$KEY"
 ```
 
 Then point the config at it:
@@ -53,11 +82,9 @@ privateKeyCommand: [/usr/bin/security, find-generic-password, -s, sand-github-ap
 > [!NOTE]
 > The keychain must be unlocked whenever sand loads the key. If it is locked while someone is signed in to the Mac, `security` puts a password dialog on that screen, and the command fails when sand stops it after 60 seconds.
 
-On a host set up with [headless-mac.md](headless-mac.md), use the run user's login keychain: start the job once so that the wrapper creates it, then store the key as the run user. The wrapper unlocks that keychain with an empty password, so there it protects the key about as well as a file with mode 400 does, and only keeps it out of a plain file.
+This route suits sand in Terminal and under the launch agent of [signed-in-mac.md](signed-in-mac.md), which run only while you are signed in and your login keychain is unlocked, so store the key there as yourself. Under the launchd job of [headless-mac.md](headless-mac.md), the command probably needs the keychain file's path as its last argument, because a daemon searches only the System keychain, and this has not been tried.
 
-On a Mac set up with [signed-in-mac.md](signed-in-mac.md), sand runs only while you are signed in, when your login keychain is unlocked, so store the key there as yourself.
-
-## 1Password
+## Using 1Password
 
 With the [1Password CLI](https://www.1password.dev/cli/reference/commands/read/), put a service account token in `OP_SERVICE_ACCOUNT_TOKEN` in sand's environment:
 
@@ -77,3 +104,9 @@ To try a command, run `sand doctor` with the job's environment, so that the resu
 cd "$SAND_HOME" && sudo -u "$SAND_USER" env -i HOME="$SAND_HOME" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
   zsh -c 'set -a; if [[ -e ~/.config/sand/env ]]; then source ~/.config/sand/env; fi; sand doctor --config ~/sand.yml'
 ```
+
+## References
+
+| What it shows | Source |
+| --- | --- |
+| A daemon's keychain search list holds only the System keychain | [Apple TN3137, On Mac keychain APIs and implementations](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains) |

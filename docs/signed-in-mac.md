@@ -1,16 +1,16 @@
-# Running sand while you are signed in
+# Running sand when you sign in
 
-This guide sets sand up as a launch agent on the Mac you sign in to and work on. sand then starts when you sign in, runs as you, and stops when you sign out. For a Mac that nobody signs in to, use the launchd daemon in [headless-mac.md](headless-mac.md) instead, and for an EC2 Mac, read [ec2-mac.md](ec2-mac.md).
+This guide adds a launch agent to the README's [Install](../README.md#install) and [Quick start](../README.md#quick-start), on the Mac you sign in to and work on. sand then starts when you sign in, runs as you, and stops when you sign out. For a Mac that nobody signs in to, or an EC2 Mac, use the launchd job in [headless-mac.md](headless-mac.md) instead.
 
 If you only want sand to run while a Terminal window is open, you need none of this. Run `sand run` in Terminal, and sand finds `~/.config/sand/config.yml` by itself.
 
-A CI job in a VM can reach services that listen on your Mac, such as a dev server or file sharing. [Keeping jobs away from the Mac](guest-host-isolation.md) explains how to prevent that.
+A CI job in a VM can reach services that listen on your Mac, such as a dev server or file sharing. [Hardening a sand host](guest-host-isolation.md) explains how to prevent that.
 
-## How it differs from the daemon
+## How it differs from running at boot
 
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
 - It stops when you sign out, and a job that is still running is lost.
-- It runs as you and writes only to your home folder, so it needs no `sudo`, except to install Softnet or to remove an older setup.
+- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do the README's DHCP lease line, installing Softnet and removing an older setup.
 - macOS may ask whether sand may use the local network, which it never asks a daemon. [The local network question](#the-local-network-question) says what to look for.
 
 ## Before you start
@@ -30,63 +30,23 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
   ```
 
   If that agent is also running for another user, it stops when that user signs out.
-- Register your GitHub App and download its private key, as the README's [GitHub App](../README.md#github-app) section describes. Save your config, such as the one in the README's [Quick start](../README.md#quick-start), as `~/.config/sand/config.yml`. It names the key as `privateKeyPath: ~/.config/sand/github-app.pem`, where step 3 puts it.
-- Pick a release on the [releases page](https://github.com/sebdroid/sand/releases) and note its tag and the SHA-256 of `sand-macos-arm64.tar.gz`.
-- Clone this repository and stay in its folder, because step 4 reads the agent's template from it:
+- Install Tart and sand, and put the key and config in place, as the README's Install and Quick start describe. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
+- If a runner in your config sets `vm.run.softnet`, install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes.
+- Stop any `sand run` that is still open in a Terminal window from the Quick start, with Control-C. While it runs, it holds the record of on-demand runners, so the agent's sand would exit and launchd would start it again every 30 seconds.
+- Clone this repository and stay in its folder, because the agent's template is in it:
 
   ```sh
   git clone https://github.com/sebdroid/sand.git && cd sand
   ```
 
-Set these in the shell you use for the steps. `KEY_FILE` is the key your browser downloaded from GitHub. If you open a new Terminal window during the steps, go back to the repository's folder and set them again. The commands under Status and Sign out use `CONFIG` too.
+Set these in the shell you use for the steps. If you open a new Terminal window, go back to the repository's folder and set them again. The commands under Status and Sign out use them too.
 
 ```sh
-SAND_TAG=<tag>
-SAND_SHA256=<sha-256 of sand-macos-arm64.tar.gz>
-KEY_FILE=~/Downloads/my-app.private-key.pem
 CONFIG=~/.config/sand/config.yml
+SAND=/usr/local/bin/sand
 ```
 
-## Files
-
-Every file in this table is in your own home folder, such as `/Users/you`.
-
-| File | Path |
-| --- | --- |
-| Config | `~/.config/sand/config.yml` |
-| GitHub App key | `~/.config/sand/github-app.pem` |
-| sand | `~/.local/bin/sand` |
-| Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
-| sand's log | `~/Library/Logs/sand.log` |
-| What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
-| Record of on-demand runners | `~/.local/state/sand` |
-| Actions runner downloads | `~/.cache/sand/actions-runner` |
-| VMs and images | `~/.tart` |
-
-## 1. Install Tart
-
-Install Tart with Homebrew. The agent finds it, because the agent's `PATH` includes `/opt/homebrew/bin`:
-
-```sh
-brew install openai/tools/tart
-```
-
-If a runner in your config sets `vm.run.softnet`, also install [Softnet](https://github.com/openai/softnet) 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
-
-```sh
-(
-  cd "$(mktemp -d)" &&
-  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
-  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf softnet.tar.gz softnet &&
-  sudo install -d -m 755 /usr/local/bin &&
-  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
-)
-```
-
-## 2. Install sand
-
-Download the release, check it against its SHA-256, and install it in `~/.local/bin`:
+If you would rather install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. The README's DHCP lease line still needs `sudo`. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
 
 ```sh
 (
@@ -99,21 +59,23 @@ Download the release, check it against its SHA-256, and install it in `~/.local/
 )
 ```
 
-Each command runs only when the one before it worked, so a download that fails the check installs nothing. The parentheses keep your shell in the repository's folder, which step 4 needs.
+## Files
 
-## 3. Put the key in place
+Every file in this table but sand is in your own home folder, such as `/Users/you`.
 
-Make sand's config folder readable only by you, and copy the key into it with mode 400:
+| File | Path |
+| --- | --- |
+| Config | `~/.config/sand/config.yml` |
+| GitHub App key | `~/.config/sand/github-app.pem` |
+| sand | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand`, or `~/.local/bin/sand` |
+| Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
+| sand's log | `~/Library/Logs/sand.log` |
+| What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
+| Record of on-demand runners | `~/.local/state/sand` |
+| Actions runner downloads | `~/.cache/sand/actions-runner` |
+| VMs and images | `~/.tart` |
 
-```sh
-mkdir -p ~/.config/sand &&
-  chmod 700 ~/.config/sand &&
-  install -m 400 "$KEY_FILE" ~/.config/sand/github-app.pem
-```
-
-To keep the key in your login keychain instead, store it as [key-stores.md](key-stores.md#macos-keychain) shows, set `privateKeyCommand` in place of `privateKeyPath`, and skip this step. Give the program in `privateKeyCommand` by its full path, because the agent does not read your shell's profile. A config that uses only a custom provisioner script needs no key, so skip this step for it too.
-
-## 4. Install and start the launch agent
+## Install and start the launch agent
 
 This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
@@ -168,19 +130,19 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
 The commands below replace `@SAND@`, `@CONFIG@` and `@HOME@` with the full paths of sand, your config and your home folder. `@WATCH_CONFIG@` becomes `--watch-config`, so that sand reloads a changed config by itself, and its line is removed when the installed sand does not have that option. The commands use sed, so they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`.
 
-launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, for example once every `stopAfter` entry has finished, launchd leaves it stopped. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs.
+launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, for example once every `stopAfter` entry has finished, launchd leaves it stopped. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
 
-Check the config, then write the plist and load the agent, which starts sand. If you run this step again while the agent is loaded, stop it first, as under Stop.
+Check the config, then write the plist and load the agent, which starts sand. If you run this block again while the agent is loaded, stop it first, as under Stop.
 
 ```sh
-if ~/.local/bin/sand run --help | grep -q -- --watch-config; then
+if "$SAND" run --help | grep -q -- --watch-config; then
   WATCH='s|@WATCH_CONFIG@|--watch-config|'
 else
   WATCH='/@WATCH_CONFIG@/d'
 fi
 mkdir -p ~/Library/LaunchAgents
-~/.local/bin/sand validate --config "$CONFIG" &&
-  sed -e "$WATCH" -e "s|@SAND@|$HOME/.local/bin/sand|g" -e "s|@CONFIG@|$CONFIG|g" -e "s|@HOME@|$HOME|g" \
+"$SAND" validate --config "$CONFIG" &&
+  sed -e "$WATCH" -e "s|@SAND@|$SAND|g" -e "s|@CONFIG@|$CONFIG|g" -e "s|@HOME@|$HOME|g" \
     docs/signed-in-mac/dev.sand.agent.plist > ~/Library/LaunchAgents/dev.sand.agent.plist &&
   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
@@ -188,6 +150,8 @@ mkdir -p ~/Library/LaunchAgents
 If `sand validate` reports an error, nothing is written or loaded, so fix the config and run the block again.
 
 macOS may tell you that a background item was added. If sand is listed under System Settings > General > Login Items & Extensions, leave it turned on.
+
+To load the key with `privateKeyCommand`, as [key-stores.md](key-stores.md) describes, give the program by its full path, because the agent does not read your shell's profile.
 
 ## The local network question
 
@@ -197,7 +161,7 @@ sand connects to each VM over SSH, and the first time it does, macOS may ask whe
 
 ```sh
 launchctl print gui/$(id -u)/dev.sand.agent
-~/.local/bin/sand doctor --config "$CONFIG"
+"$SAND" doctor --config "$CONFIG"
 ```
 
 While sand runs, `launchctl print` shows `state = running` and sand's `pid`, and after sand has stopped it shows the `last exit code`. `sand doctor --config` runs sand's own checks, which also load the GitHub App key.
@@ -247,26 +211,27 @@ To apply a changed config, a rotated key or a new sand binary without losing a j
 launchctl kill SIGHUP gui/$(id -u)/dev.sand.agent
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A reload keeps the command line and environment that sand started with, and launchd does not read a loaded plist again, so a change to the plist needs a stop and then step 4 again.
+sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A reload keeps the command line and environment that sand started with, and launchd does not read a loaded plist again, so a change to the plist needs a stop and then the block under Install and start the launch agent again.
 
 ## Upgrade
 
-To upgrade or roll back, set `SAND_TAG` and `SAND_SHA256` to the other release and run step 2 again, which replaces `~/.local/bin/sand`. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and run step 4 again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade or roll back, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
-## Sign out, sleep and fast user switching
+## Sign out and fast user switching
 
-- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job is lost. If macOS ends sand before it has finished, VMs and on-demand runners can be left behind. After you sign in again, stop sand, run `~/.local/bin/sand destroy --config "$CONFIG"` to remove them, and start sand again. sand has to be stopped first, because while it runs it holds the record of on-demand runners.
-- **Sleep.** Expect a job that is running when the Mac sleeps to be interrupted. To keep the Mac awake, turn on "Prevent automatic sleeping when the display is off" in System Settings > Energy. On a laptop, turn on "Prevent automatic sleeping on power adapter when the display is off" in System Settings > Battery > Options. `caffeinate -i -w <pid>`, with the pid that `launchctl print` shows, keeps the Mac from idle sleep until sand exits.
+- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job is lost. If macOS ends sand before it has finished, VMs and on-demand runners can be left behind. After you sign in again, stop sand, run `"$SAND" destroy --config "$CONFIG"` to remove them, and start sand again. sand has to be stopped first, because while it runs it holds the record of on-demand runners.
 - **Fast user switching.** When someone else switches in, your session keeps running in the background, and so do sand and its VMs.
+
+A job that is running when the Mac sleeps is interrupted too, and the README's [Caveats](../README.md#caveats) say how to keep the Mac awake.
 
 ## Uninstall
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.sand.agent
-rm ~/Library/LaunchAgents/dev.sand.agent.plist ~/.local/bin/sand
+rm ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
 
-This stops sand, which removes its VMs, and then removes the agent and sand. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
+This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
 
 ## References
 

@@ -1,4 +1,4 @@
-# Keeping jobs away from the Mac
+# Hardening a sand host
 
 A job in a VM can reach services that listen on the Mac, such as a dev server, a database or Remote Login, because the VM's network includes the Mac. On runners that use [Softnet](https://github.com/openai/softnet/blob/0.26.0/README.md), sand blocks that by default. On Tart's default network it cannot, so bind the Mac's services to 127.0.0.1 there, or run those runners on Softnet.
 
@@ -19,6 +19,23 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 
 > [!NOTE]
 > Directory mounts (`vm.mounts`, especially with `mode: rw`) and the clipboard reach the Mac without going through the network, so nothing on this page limits them. Mount only what jobs need, and set `vm.run.noClipboard: true` to turn the clipboard off.
+
+## Installing Softnet
+
+If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
+
+```sh
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
+  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf softnet.tar.gz softnet &&
+  sudo install -d -m 755 /usr/local/bin &&
+  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
+)
+```
+
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. The setup script installs the same release with `--softnet`.
 
 ## Softnet runners
 
@@ -61,6 +78,27 @@ sand has no block for Tart's default network, so its guests reach every service 
 > Remote Login, File Sharing and Screen Sharing always listen on every address of the Mac, and you cannot bind them to 127.0.0.1. Turn them off in System Settings if jobs on Tart's default network must not reach them, or run those runners on Softnet.
 
 The test results, the source reading behind each answer in the table, and an untested firewall idea for Tart's default network are in the [notes on guest and host isolation](notes/guest-host-isolation.md).
+
+## Instance metadata on an EC2 Mac
+
+On an EC2 Mac that keeps an instance role, a guest can reach the role's credentials through the metadata service, unless the runner uses Softnet or the host has the metadata block. [Hardening](ec2-mac.md#hardening) on the EC2 user data page says how to turn the service off or block guests from it.
+
+## Which repositories reach the runners
+
+Installing the GitHub App on some repositories does not keep other repositories' jobs off the runners. Set `runnerGroup` to a group that only the right repositories can use, as the README's [note on runner groups](../README.md#github-app) explains.
+
+## Who can read the config and key
+
+Anyone who can read the key can act as the GitHub App, and anyone who can change the config can run a command as sand's user through `privateKeyCommand`. Keep `~/.config/sand` at mode 700 and the key at 400, both owned by the user sand runs as, as the setup guides do. The folder at 700 keeps other users out of a config saved in it, and the headless guide installs the launchd job's `~/sand.yml`, which sits outside it, at 600. `sand validate` warns when other users can access the key or change a config that sets `privateKeyCommand`. The launchd job's env file can hold a store's credentials, so the wrapper refuses to read it unless the run user owns it with mode 600 or 400.
+
+Anyone who can change sand, the wrapper or a launchd plist can run code on the Mac, so every folder above them must be owned by root and writable only by root. The setup script checks all of these folders on every run, before it installs anything, and this command shows them:
+
+```sh
+stat -f '%Su %Sp %N' /usr /usr/local /usr/local/bin /usr/local/libexec /usr/local/libexec/sand /usr/local/etc /usr/local/etc/sand \
+  /private /private/var /private/var/db /private/var/db/sand /Library /Library/LaunchDaemons
+```
+
+Each line should name `root` and show no `w` in the last six characters of its mode. A folder that does not exist yet makes `stat` print an error, which is fine, because the script skips it too.
 
 ## References
 

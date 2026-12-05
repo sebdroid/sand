@@ -16,6 +16,14 @@ struct EC2ExampleConfigTests {
         let fixture = try String(contentsOf: path, encoding: .utf8)
         let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/ec2-mac.md"), encoding: .utf8)
         #expect(guide.contains("```yaml\n\(fixture)```\n"))
+        #expect(!fixture.contains("serverUrl") && !fixture.contains("ghe.com"))
+    }
+
+    // The first config an EC2 reader copies serves github.com, and the page says where the other servers are set.
+    @Test func theEC2ExampleServesGitHubComAndPointsAtGitHubEnterprise() throws {
+        let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/ec2-mac.md"), encoding: .utf8)
+        #expect(guide.contains("for one organization on github.com"))
+        #expect(guide.contains("add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows"))
     }
 
     // The bootstrap's command route stops while any line names privateKeyPath, so the example names none.
