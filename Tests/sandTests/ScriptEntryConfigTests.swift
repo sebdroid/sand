@@ -118,7 +118,7 @@ struct ScriptEntryConfigTests {
     @Test func secretNamesAreNotCheckedAsKeys() throws {
         let config = try load(type + """
         script:
-          - { name: pool, runnerType: agent, run: x, secrets: { ANY_NAME: { path: /t }, OTHER: { command: [/bin/echo] } } }
+          - { name: pool, runnerType: agent, run: x, secrets: { ANY_NAME: { path: /dev/null }, OTHER: { command: [/bin/echo] } } }
         """)
         #expect(config.keyIssues.isEmpty)
     }
@@ -126,10 +126,24 @@ struct ScriptEntryConfigTests {
     // MARK: Validation
 
     @Test func aWellFormedEntryWithoutGitHubIsValid() throws {
+        let token = try writeTempFile(contents: "token")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
         #expect(try issues(type + """
         script:
-          - { name: pool, runnerType: agent, run: x, drain: y, secrets: { TOKEN: { path: /nonexistent/token } } }
+          - { name: pool, runnerType: agent, run: x, drain: y, secrets: { TOKEN: { path: \(token.path) } } }
         """) == [])
+    }
+
+    // As with privateKeyPath, validate reports a secret file it cannot find, and leaves its content to the start.
+    @Test func aSecretFileThatIsMissingOrAFolderIsAnError() throws {
+        let folder = try TemporaryFolders.make("secret-folder")
+        #expect(try errors(type + """
+        script:
+          - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: /nonexistent/token }, OTHER: { path: \(folder.path) } } }
+        """) == [
+            "script pool: Secret OTHER at \(folder.path) is a directory.",
+            "script pool: Secret TOKEN not found at /nonexistent/token.",
+        ])
     }
 
     @Test func runnerTypesWithoutGitHubStillNeedAServerWhenNoEntryUsesThem() throws {
@@ -220,10 +234,10 @@ struct ScriptEntryConfigTests {
             runnerType: agent
             run: x
             secrets:
-              1BAD: { path: /t }
-              sand_vm: { path: /t }
-              HAS-DASH: { path: /t }
-              BOTH: { path: /t, command: [/bin/echo] }
+              1BAD: { path: /dev/null }
+              sand_vm: { path: /dev/null }
+              HAS-DASH: { path: /dev/null }
+              BOTH: { path: /dev/null, command: [/bin/echo] }
               NEITHER: {}
               EMPTY_LIST: { command: [] }
               EMPTY_PROGRAM: { command: [" "] }
@@ -352,7 +366,7 @@ struct ScriptEntryConfigTests {
         let config = try Config.load(path: Self.fixtures.appendingPathComponent(name).path)
         #expect(config.keyIssues.isEmpty)
         #expect(!config.script.isEmpty)
-        #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.map(\.message).filter { !$0.contains(".pem") && !$0.contains("Private key") } == [])
+        #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.map(\.message).filter { !$0.contains(".pem") && !$0.contains("Private key") && !$0.contains("Secret ") } == [])
     }
 
     @Test func theFullFixtureShowsEveryScriptKey() throws {

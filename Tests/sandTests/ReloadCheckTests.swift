@@ -76,6 +76,21 @@ import Testing
         }
     }
 
+    @Test func aCandidateWhoseSecretFileIsMissingIsRefusedAsAHostProblem() async throws {
+        let yaml = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } } }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: /nonexistent/token } } }
+            """
+        let verdict = await checker(Self.newRoot()).check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected a host problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[error] script pool: Secret TOKEN not found at /nonexistent/token."])
+    }
+
     @Test func validatorErrorsComeBackAsTheTextsValidatePrints() async {
         let verdict = await checker().check(snapshot(Self.script + "\n    preRun: \" \""), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {

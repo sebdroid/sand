@@ -143,6 +143,54 @@ struct RouteTableTests {
         ])
     }
 
+    @Test func theFullFixturesTableEndsWithItsScriptEntryAndKeepsItsOtherRows() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        let text = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)
+        let start = try #require(text.range(of: "\n# One entry per pool of agents"))
+        let end = try #require(text.range(of: "\n# Today's entries"))
+        var without = text
+        without.removeSubrange(start.lowerBound..<end.lowerBound)
+        let plain = try Config.load(path: writeTempFile(contents: without).path)
+        let rows = ["", "script", "  buildkite  ubuntu-agent  warm 1", "", "stopAfter", "  ubuntu-agent  50 runs, counted across buildkite"]
+
+        #expect(plain.script.isEmpty && !RouteTable.lines(plain, routes: plain.routes()).isEmpty)
+        #expect(RouteTable.lines(config, routes: config.routes()) == RouteTable.lines(plain, routes: plain.routes()) + rows)
+        #expect(RouteTable.lines(config, routes: config.routes(), only: ["buildkite"]) == ["Routes:"] + rows)
+    }
+
+    // One count serves all of a type's warm loops, so it is shown once with every loop that draws on it.
+    @Test func aTypesStopAfterIsShownOnceWithTheScriptEntriesAndWarmRoutesThatShareIt() throws {
+        let key = try writeTempFile(contents: "key", suffix: ".pem")
+        let config = try Config.load(data: Data("""
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 7 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: \(key.path), organizations: [acme], offers: [agent], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+        script:
+          - { name: pool, runnerType: agent, run: x, warm: 2 }
+          - { name: other, runnerType: agent, run: y }
+          - { name: idle, runnerType: agent, run: z, warm: 0 }
+        """.utf8))
+        let lines = RouteTable.lines(config, routes: config.routes())
+
+        #expect(Array(lines.suffix(7)) == [
+            "script",
+            "  pool   agent  warm 2",
+            "  other  agent  warm 1",
+            "  idle   agent  warm 0",
+            "",
+            "stopAfter",
+            "  agent  7 runs, counted across pool, other, agent on work",
+        ])
+        #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty)
+    }
+
+    @Test func aConfigWithOnlyScriptEntriesShowsThemAlone() throws {
+        let config = try fixture("sample_script_config.yml")
+        #expect(RouteTable.shown(for: config))
+        #expect(RouteTable.lines(config, routes: config.routes()) == ["Routes:", "", "script", "  buildkite  buildkite-mac  warm 2"])
+    }
+
     @Test func todaysFixturesPrintNoTable() throws {
         for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") && !file.contains("script") {
             #expect(!RouteTable.shown(for: try fixture(file)), "\(file)")

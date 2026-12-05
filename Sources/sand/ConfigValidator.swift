@@ -663,15 +663,23 @@ final class ConfigValidator {
     }
 
     static func privateKeyProblem(_ keyPath: String) -> String? {
+        fileProblem(keyPath, what: "Private key")
+    }
+
+    static func secretFileProblem(_ path: String, name: String) -> String? {
+        fileProblem(path, what: "Secret \(name)")
+    }
+
+    private static func fileProblem(_ path: String, what: String) -> String? {
         var isDirectory: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: keyPath, isDirectory: &isDirectory) {
-            return "Private key not found at \(keyPath)."
+        if !FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) {
+            return "\(what) not found at \(path)."
         }
         if isDirectory.boolValue {
-            return "Private key at \(keyPath) is a directory."
+            return "\(what) at \(path) is a directory."
         }
-        if !FileManager.default.isReadableFile(atPath: keyPath) {
-            return "Private key at \(keyPath) cannot be read."
+        if !FileManager.default.isReadableFile(atPath: path) {
+            return "\(what) at \(path) cannot be read."
         }
         return nil
     }

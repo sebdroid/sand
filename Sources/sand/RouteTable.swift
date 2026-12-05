@@ -4,7 +4,7 @@ import Foundation
 // so a row stays readable in an 80-column terminal.
 enum RouteTable {
     static func shown(for config: Config) -> Bool {
-        !config.runnerTypes.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
+        !config.runnerTypes.isEmpty || !config.script.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
     }
 
     static func lines(_ config: Config, routes: [RunnerRoute], only: [String] = []) -> [String] {
@@ -35,6 +35,14 @@ enum RouteTable {
             }
             lines += ["", "runners"] + block(rows)
         }
+        let scripts = config.script.filter { Config.serves($0.name, only: only) }
+        if !scripts.isEmpty {
+            lines += ["", "script"] + scriptBlock(scripts)
+        }
+        let budgets = stopAfterBlock(config, scripts: scripts, routes: served)
+        if !budgets.isEmpty {
+            lines += ["", "stopAfter"] + budgets
+        }
         let unknown = ConfigValidator.unique(served.filter { route in
             if case .runnerType = route.source { return route.guest == nil } else { return false }
         }.map(\.name))
@@ -56,6 +64,35 @@ enum RouteTable {
             }
             return route.labels.isEmpty ? [first] : [first, "\(indent)labels \(route.labels.joined(separator: ", "))"]
         }
+    }
+
+    // One row per entry: its name, its runner type and how many VMs run the command.
+    private static func scriptBlock(_ entries: [Config.ScriptEntry]) -> [String] {
+        let nameWidth = entries.map(\.name.count).max() ?? 0
+        let typeWidth = entries.map(\.runnerType.count).max() ?? 0
+        return entries.map { entry in
+            "  \(pad(entry.name, nameWidth))  \(pad(entry.runnerType, typeWidth))  warm \(entry.resolvedWarm)"
+        }
+    }
+
+    // One row per runner type with stopAfter, naming every warm loop that draws on its one shared count.
+    private static func stopAfterBlock(_ config: Config, scripts: [Config.ScriptEntry], routes: [RunnerRoute]) -> [String] {
+        let rows = config.resolvedRunnerTypes.enumerated().compactMap { index, type -> (name: String, text: String)? in
+            guard let stopAfter = type.stopAfter else {
+                return nil
+            }
+            let entries = scripts.filter { $0.resolvedWarm > 0 && config.scriptRunnerType($0) == index }.map(\.name)
+            let warmRoutes = routes.compactMap { route -> String? in
+                guard case let .runnerType(routeType, server, _) = route.source, routeType == index, route.warm > 0 else {
+                    return nil
+                }
+                return "\(route.name) on \(config.github[server].resolvedName ?? "github[\(server)]")"
+            }
+            let users = entries + warmRoutes
+            return users.isEmpty ? nil : (type.name, "\(stopAfter) runs, counted across \(users.joined(separator: ", "))")
+        }
+        let nameWidth = rows.map(\.name.count).max() ?? 0
+        return rows.map { "  \(pad($0.name, nameWidth))  \($0.text)" }
     }
 
     private static func caps(_ route: RunnerRoute) -> String {
