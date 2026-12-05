@@ -517,6 +517,7 @@ struct Config: Decodable, Sendable {
     let runnerTypes: [RunnerType]
     let github: [GitHubServer]
     let pollInterval: String?
+    // The keys sand does not know, from ConfigKeys.
     let keyIssues: [ConfigValidationIssue]
 
     init(

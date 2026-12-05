@@ -30,18 +30,28 @@ struct ChildValidate: Sendable {
         let arguments = ["validate", "--config", file.path] + only.flatMap { ["--only", $0] }
         let runner = processRunner
         let program = launchPath
+        func problems(in output: String, prefix: String, keep: Int) -> [String] {
+            output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }.map {
+                String($0.dropFirst(keep)).replacingOccurrences(of: file.path, with: snapshot.path)
+            }
+        }
+        // An unknown key outside runnerTypes and github is only a warning, so validate exits 0 on it.
+        func unknownKeys(in stdout: String) -> [String] {
+            problems(in: stdout, prefix: "- [warning] ", keep: 12).filter { ConfigKeys.namesAnUnknownKey($0) }.map {
+                ReloadCheck.unknownKeyProblem("[warning] \($0)", program: program)
+            }
+        }
         do {
-            _ = try await runWithTimeout(limit) {
+            let result = try await runWithTimeout(limit) {
                 try await runner.run(executable: program, arguments: arguments, wait: true)
+            }
+            let found = unknownKeys(in: result?.stdout ?? "")
+            guard found.isEmpty else {
+                return .invalid(.content, found)
             }
             return await unknownRestartOptions()
         } catch ProcessRunnerError.failed(let exitCode, let stdout, let stderr, _) where exitCode == 1 {
-            func problems(in output: String, prefix: String, keep: Int) -> [String] {
-                output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }.map {
-                    String($0.dropFirst(keep)).replacingOccurrences(of: file.path, with: snapshot.path)
-                }
-            }
-            let found = problems(in: stdout, prefix: "- [error] ", keep: 2) + problems(in: stderr, prefix: "Error: ", keep: 7)
+            let found = problems(in: stdout, prefix: "- [error] ", keep: 2) + unknownKeys(in: stdout) + problems(in: stderr, prefix: "Error: ", keep: 7)
             guard found.isEmpty else {
                 return .invalid(.content, found)
             }

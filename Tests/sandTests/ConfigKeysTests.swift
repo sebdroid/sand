@@ -1,6 +1,5 @@
 import Foundation
 import Testing
-import Yams
 @testable import sand
 
 @Suite(.removesTemporaryFolders)
@@ -52,9 +51,30 @@ struct ConfigKeysTests {
         ])
     }
 
-    @Test func keysBelowARunnersEntryStayUnchecked() throws {
-        let yaml = runner.replacingOccurrences(of: "name: golden", with: "name: golden\n        refrsh: 1h")
-        #expect(try issues(yaml).isEmpty)
+    @Test func keysBelowARunnersEntryWarnWithTheirPath() throws {
+        let yaml = """
+        runners:
+          - name: slot
+            vm:
+              source: { type: local, name: golden, refrsh: 1h }
+              hardware: { ramGB: 8 }
+            provisioner:
+              type: script
+              config: { run: "true", rnu: x }
+            healthCheck: { command: "true", intervl: 5 }
+          - name: hub
+            vm: { source: { type: local, name: golden } }
+            provisioner:
+              type: github
+              config: { appId: 1, organization: ios, privateKeyPath: /k.pem, runnerName: hub, runnerGrup: ci }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.source.refrsh'; did you mean 'vm.source.refresh'?"),
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.hardware.ramGB'; did you mean 'vm.hardware.ramGb'?"),
+            .init(severity: .warning, message: "runner slot: unknown key 'provisioner.config.rnu'; did you mean 'provisioner.config.run'?"),
+            .init(severity: .warning, message: "runner slot: unknown key 'healthCheck.intervl'; did you mean 'healthCheck.interval'?"),
+            .init(severity: .warning, message: "runner hub: unknown key 'provisioner.config.runnerGrup'; did you mean 'provisioner.config.runnerGroup'?"),
+        ])
     }
 
     @Test func unknownKeysInTheNewSectionsAreErrorsWithTheirPath() throws {
@@ -141,23 +161,6 @@ struct ConfigKeysTests {
         for file in try FileManager.default.contentsOfDirectory(atPath: fixtures.path) where file.hasSuffix(".yml") {
             let contents = try String(contentsOf: fixtures.appendingPathComponent(file), encoding: .utf8)
             #expect(ConfigKeys.issues(yaml: contents).isEmpty, "\(file)")
-        }
-    }
-
-    // sample_full_config.yml sets every vm and healthCheck key of a runners entry. Checking them as type keys
-    // keeps the hand-written schema in step with the Codable types it mirrors.
-    @Test func everyRunnerVMKeyOfTheFullFixtureIsATypeKey() throws {
-        let fixture = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("fixtures/sample_full_config.yml")
-        let root = try #require(try Yams.compose(yaml: String(contentsOf: fixture, encoding: .utf8)))
-        let entries = try #require(root["runners"]?.sequence)
-        for entry in entries {
-            let keys = ["vm", "healthCheck"].compactMap { key in entry[key].map { (Node(key), $0) } }
-            let yaml = try Yams.serialize(node: Node([(Node("defaults"), Node(keys))]))
-            #expect(ConfigKeys.issues(yaml: yaml).isEmpty, "\(entry["name"]?.string ?? "")")
         }
     }
 }
