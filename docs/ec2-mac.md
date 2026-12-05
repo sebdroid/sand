@@ -1,144 +1,47 @@
 # Running sand on an EC2 Mac
 
-This guide covers what is specific to EC2 Mac instances. [headless-mac.md](headless-mac.md) explains the launchd job, the wrapper and how to restart them.
+This guide sets sand up on an EC2 Mac instance from its user data, with the config and the GitHub App key in Parameter Store or Secrets Manager. It installs the launchd job and the wrapper that the [headless Mac guide](headless-mac.md) explains.
 
-Mac instances run on Dedicated Hosts with a 24 hour minimum allocation, and the host can spend up to 4.5 hours scrubbing after you stop or terminate an instance, so debug on a live instance by re-running bootstrap phases rather than relaunching it.
+> [!IMPORTANT]
+> A Mac instance runs on a Dedicated Host, which AWS bills for at least 24 hours, and the host can spend up to 4.5 hours scrubbing after you stop or terminate an instance. Fix a live instance by re-running the bootstrap phases rather than relaunching it.
 
-## Launch settings
+## Before you start
 
-Any Apple silicon Mac instance type works; `mac1.metal` does not, because it is Intel and Tart needs Apple silicon. See [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/) for the current list. The host and its VMs share memory, so pick an instance with enough for both.
+- Pick an Apple silicon type from [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/), with enough memory for the host and its VMs. `mac1.metal` is Intel, and Tart needs Apple silicon.
+- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too.
+- Pick a release on the [releases page](https://github.com/sebdroid/sand/releases) and note its tag and the SHA-256 of `sand-macos-arm64.tar.gz`.
+- Have your GitHub App's private key ready, as the README's [GitHub App](../README.md#github-app) section describes.
 
-| Setting | Value |
+## Files
+
+sand runs as `ec2-user`.
+
+| File | Path |
 | --- | --- |
-| AMI | an Amazon macOS AMI (Softnet needs macOS 26 or later) |
-| Root volume | gp3, encrypted, 10,000 IOPS, 400 MiB/s, sized for your images |
-| Security group | no inbound rules; egress on 443 |
-| Instance profile | the role below, if the config and key come from Parameter Store or Secrets Manager |
+| Config | `/Users/ec2-user/sand.yml` |
+| GitHub App key, unless sand loads it with a command | `/Users/ec2-user/.config/sand/github-app.pem` |
+| Environment file, if you make one | `/Users/ec2-user/.config/sand/env` |
+| sand's log | `/Users/ec2-user/Library/Logs/sand.log` |
+| Log of the wrapper and launchd | `/Users/ec2-user/Library/Logs/sand-launchd.log` |
+| launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
+| Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
+| sand | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand` |
+| Tart | `/Applications/tart.app`, started through `/usr/local/bin/tart` |
+| Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet` |
+| launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |
+| pf rules and log of the metadata block | `/usr/local/etc/sand/guest-imds.pf`, `/var/log/sand-pf-guest-imds.log` |
+| Log of user data and the bootstrap script | `/var/log/sand-bootstrap.log` |
+| The bootstrap script's records | `/var/db/sand-bootstrap` |
 
-```
-aws ec2 allocate-hosts --instance-type mac-m4pro.metal --availability-zone <az> --quantity 1
+## 1. Write the config
 
-aws ec2 run-instances \
-  --image-id <ami> --instance-type mac-m4pro.metal \
-  --placement Tenancy=host,HostId=<host-id> \
-  --subnet-id <subnet> --security-group-ids <sg> \
-  --iam-instance-profile Name=<profile> \
-  --block-device-mappings 'DeviceName=<root-device>,Ebs={VolumeSize=500,VolumeType=gp3,Iops=10000,Throughput=400,Encrypted=true}' \
-  --user-data file://docs/ec2-mac/user-data.sh
-```
+Write the config as `sand.yml` on your own machine. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, where the setup puts the key, or name the key with `privateKeyCommand` as in [Loading the key without a file](#loading-the-key-without-a-file).
 
-Leave out `--user-data` the first time and run the phases by hand.
+In a `runners` entry, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the setup replaces it with the host's `RUNNER_PREFIX` from step 4, so that names are unique across hosts. Never put it in a runner type's name, because the type's name is also a label, which must be the same on every host.
 
-None of the settings under [Hardening](#hardening) are needed for sand to work, and all of them can be applied to a running instance later.
+### An example config
 
-## Instance role, parameters and secrets
-
-The host needs the config and the GitHub App key, and user data is no place for them because [anything on the instance can read it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html). The `configure` phase reads both through the instance role, either from Systems Manager Parameter Store or from Secrets Manager. They do the same job here, so use the one your organization already uses. Either way, both items can sit under one prefix.
-
-For Parameter Store, store the key as a `SecureString`:
-
-```
-aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value file://github-app.private-key.pem
-aws ssm put-parameter --name /sand/prod/sand.yml --type String --value file://sand.yml
-```
-
-The role only needs to read that prefix:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": ["ssm:GetParameter", "ssm:GetParameters"],
-      "Resource": "arn:aws:ssm:<region>:<account>:parameter/sand/prod/*"
-    }
-  ]
-}
-```
-
-For Secrets Manager, [create the secrets](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/create-secret.html) from the files with `--secret-string`. The `configure` phase reads only a secret's string value, so it stops if a secret was stored as binary:
-
-```
-aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string file://github-app.private-key.pem
-aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
-```
-
-Secrets Manager [adds a hyphen and six random characters](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_iam-policies.html) to the end of each secret's ARN, so the role's policy names each secret followed by `-??????`:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": "secretsmanager:GetSecretValue",
-      "Resource": [
-        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/github-app-private-key-??????",
-        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/sand.yml-??????"
-      ]
-    }
-  ]
-}
-```
-
-If your secrets do not share a prefix, for example because Terraform already created the key under its own name, name each one with `--key-secret` and `--config-secret` instead of `--secrets-prefix`. Each takes a secret's name or ARN, as [`get-secret-value`](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/get-secret-value.html) does, and the policy lists those secrets. Either option works alone. With only `--key-secret`, put `~/sand.yml` in place by hand first, with `@RUNNER_PREFIX@` already replaced, because `--runner-prefix` fills in only a config read from a store. With only `--config-secret`, put the key at `~/.config/sand/github-app.pem` first. If the file you were meant to put in place is missing, `configure` stops with a message before it changes anything. A secret must hold the file itself as plain text, not the JSON key/value pairs that the console stores.
-
-With either store, the role also needs `kms:Decrypt` on the key if you encrypt with a customer managed key instead of the AWS managed one ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html)). Attach `AmazonSSMManagedInstanceCore` as well if you want Session Manager.
-
-Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, or name the key with `privateKeyCommand` as the next section describes. The setup keeps the config at `~/sand.yml` and passes that path with `--config`, so the places sand looks in without `--config` do not matter on the host.
-
-### Loading the key without a file
-
-By default the `configure` phase fetches the GitHub App key into `~/.config/sand/github-app.pem`, and `privateKeyPath` points sand at that file. With `--key-route command` (`KEY_COMMAND=1` in `user-data.sh`), `configure` fetches only the config and writes no key file. The config then names the key with `privateKeyCommand`, and sand runs that command whenever it loads the key, which is at start, at a reload and when GitHub rejects the App's token, and keeps only the parsed key in memory, as [key-stores.md](key-stores.md) describes. The AWS CLI in the command gets the instance role's credentials from instance metadata ([credential precedence](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)).
-
-This is the [example config](#an-example-config) with the key read from Secrets Manager. It is kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml), where the tests load and validate it:
-
-```yaml
-runnerTypes:
-  - name: ubuntu
-    vm:
-      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
-      guest: linux
-      run: { softnet: true, softnetBlockHost: true }
-    maxRunners: 2
-  - name: macos-26
-    vm:
-      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
-      guest: macos
-      run: { softnet: true, softnetBlockHost: true }
-    maxRunners: 2
-
-github:
-  - name: work
-    serverUrl: https://example.ghe.com
-    clientId: Iv23liExampleClient0
-    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
-    organizations: [my-org]
-    runnerGroup: sand
-```
-
-For Parameter Store, the `github` entry's key line reads:
-
-```yaml
-    privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
-```
-
-Store the config and the key as described above, and run `configure` with the store option you would use anyway and `--key-route command`. With `--ssm-prefix /sand/prod` or `--secrets-prefix sand/prod`, `configure` reads only `sand.yml` under that prefix and sand itself reads `github-app-private-key`. With secrets named one by one, give only `--config-secret` and put the key's name or ARN in the command; `--key-secret` with `--key-route command` stops with a message, because it would fetch a key that nothing writes. Without any store option, `configure` checks the `~/sand.yml` that is already in place.
-
-The role needs the same permissions as above, `ssm:GetParameter` or `secretsmanager:GetSecretValue` on the key and `kms:Decrypt` as well for a customer managed key, but sand now uses them for as long as it runs and not only during setup. Keep `--region` in the command: the AWS CLI needs a region, and it takes one from `--region`, `AWS_REGION`, `AWS_DEFAULT_REGION` or a profile ([how the AWS CLI picks the region](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-troubleshooting.html)), none of which the [job definition](ec2-mac/dev.sand.runner.plist) sets. Give the program as an absolute path, so that the command does not depend on the `PATH` the job definition sets. The AWS CLI is part of the Amazon macOS AMIs ([default packages](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html#macos-ami-default-packages)); use the path that `configure` logs as `using the AWS CLI at` when it reads a store, or that `command -v aws` prints on the host.
-
-The config decides where sand reads the key, so `configure` checks that the config and the route agree before it changes anything. On the command route it stops if any entry still names its key with `privateKeyPath`. On the file route it stops if the options would fetch a key file but every entry names its key with `privateKeyCommand`, because sand would never read that file. Earlier versions of the script wrote the file anyway, so a host that used `privateKeyCommand` with a store option now needs `--key-route command`.
-
-`configure` never looks for a key file it did not just write, and never deletes one. If a host moves from the file route to the command route, the old key file stays until you remove it, and removing it is not a change that needs a reload or a restart. Remove it only once sand runs from the new `sand.yml`, because until then a running sand still has the old config and can read the file again when GitHub rejects its token. Going back to the file route does need a reload, because the key file is then part of what sand runs from again, so run `--phase start --reload`, or give `--reload` to `--phase all`, after `configure` has written it. The `verify` phase runs `sand doctor --config ~/sand.yml` as the run user, which loads each key the way `sand run` does, so it runs the command with the instance role and stops if the key does not load. It runs with the script's environment, not with `~/.config/sand/env`, which is one more reason to keep `--region` in the command.
-
-A rotated key in the store needs a reload, `sudo launchctl kill SIGHUP system/dev.sand.runner` as in [headless-mac.md](headless-mac.md#stop-and-restart), after which sand runs the command again. `--phase start --reload` sends SIGHUP only when a file sand was started from changed, so on this route it leaves a rotated key alone.
-
-This choice also decides which row of the table under [Instance metadata](#instance-metadata) the host is in. sand runs the command every time it loads the key, so the metadata service has to stay on for as long as sand runs. The role's credentials are then behind the metadata address the whole time, that role can read the key, and the [block](#blocking-guests-from-the-metadata-address) is what keeps guests away from both. A host that fetches the key into a file once can turn the metadata service off afterwards, and then there is nothing behind that address for a guest to take. So the command keeps the key off the host's disk, and the file lets you take the role away from the host while it runs jobs.
-
-## An example config
-
-This `sand.yml` boots Linux and macOS runners on demand for one organization on a GitHub Enterprise Cloud server with data residency, and runs both on Softnet with `softnetBlockHost`, so that jobs reach the internet but neither the instance metadata nor services on the Mac itself (see [Blocking guests from the metadata address](#blocking-guests-from-the-metadata-address)). Replace the server, the App's client ID, the organization and the runner group with your own. The host needs Softnet, so pass `--softnet` to the `install` phase (`SOFTNET=1` in `user-data.sh`). The `softnetBlockHost` rules have been tested with Linux and macOS guests, as [Keeping jobs away from the Mac](guest-host-isolation.md) describes. The example needs no `@RUNNER_PREFIX@`, and the advice above about it applies to `runners` entries: each runner of a type registers under the type's name with a random suffix of five hex characters, and the type's name is also one of its labels, so a prefix in it would give every host different labels. The same file is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests load and validate it.
+This config boots Linux and macOS runners on demand for one organization on GitHub Enterprise Cloud with data residency. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the server, the client ID, the organization and the runner group with your own. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
 
 ```yaml
 runnerTypes:
@@ -164,20 +67,139 @@ github:
     runnerGroup: sand
 ```
 
-The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) has what those and smaller sizes took in testing, and how to pick sizes and `maxRunners` for the instance you choose.
+This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softnetBlockHost` rules were tested with Linux and macOS guests, as the [notes on guest and host isolation](notes/guest-host-isolation.md#what-testing-showed) describe. The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS, and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) says how to pick sizes and `maxRunners` for your instance.
 
-## The bootstrap script
+## 2. Store the config and the key
 
-`docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.
+Do not put the config or the key in user data, because anything on the instance can read it. Store both under one prefix in Parameter Store or Secrets Manager, whichever your organization already uses.
+
+For Parameter Store, store the key as a `SecureString`:
+
+```sh
+aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value file://github-app.private-key.pem
+aws ssm put-parameter --name /sand/prod/sand.yml --type String --value file://sand.yml
+```
+
+For Secrets Manager, store each file as plain text with `--secret-string`. The setup stops on a secret stored as binary, and it cannot read the key/value JSON that the console stores:
+
+```sh
+aws secretsmanager create-secret --name sand/prod/github-app-private-key --secret-string file://github-app.private-key.pem
+aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
+```
+
+If your secrets do not share a prefix, name each one by its name or ARN with `KEY_SECRET` and `CONFIG_SECRET` in step 4. Either one works alone when the AMI already holds the other file for `ec2-user`: `~/sand.yml`, with `@RUNNER_PREFIX@` already replaced, or the key at `~/.config/sand/github-app.pem`. The setup stops before it changes anything if that file is missing.
+
+## 3. Create the instance role
+
+The setup reads the stores through an instance role, so create a role for EC2 with an instance profile. The **minimum required permissions** are each of these that applies:
+
+- `ssm:GetParameter` on the parameters, to be able to read the config and the key from Parameter Store.
+- `secretsmanager:GetSecretValue` on the secrets, to be able to read them from Secrets Manager.
+- `kms:Decrypt` on the key that encrypts them, only for a customer managed KMS key, to be able to decrypt them.
+
+For Parameter Store, the role only needs to read the prefix:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+      "Resource": "arn:aws:ssm:<region>:<account>:parameter/sand/prod/*"
+    }
+  ]
+}
+```
+
+For Secrets Manager, end each secret's name with `-??????`, because Secrets Manager adds a hyphen and six random characters to each ARN:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": [
+        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/github-app-private-key-??????",
+        "arn:aws:secretsmanager:<region>:<account>:secret:sand/prod/sand.yml-??????"
+      ]
+    }
+  ]
+}
+```
+
+_Note on Session Manager:_ the instance allows no inbound connections, so attach `AmazonSSMManagedInstanceCore` as well if you want to open a shell on it with Session Manager.
+
+## 4. Fill in user data
+
+`docs/ec2-mac/user-data.sh` holds only pointers and checksums. At boot it downloads the files listed in `SHA256SUMS` from the commit you pin, checks them, and runs `sand-host-bootstrap.sh --phase all`. Set the variables at the top, and leave in or comment out the choices below them:
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `FILES_REF` | A full commit SHA that contains `docs/ec2-mac/`. | **Required.** |
+| `FILES_SHA256` | The SHA-256 that `shasum -a 256 docs/ec2-mac/SHA256SUMS` prints at that commit. | **Required.** |
+| `SAND_TAG`, `SAND_SHA256` | The sand release and the SHA-256 of its tarball. | **Required.** |
+| `REGION` | The region of the parameters or secrets. | **Required.** |
+| `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
+| `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET` | Where the config and the key are stored. Uncomment exactly one of the three, and change the names if yours differ. | Commented out |
+| `KEY_FILE`, `KEY_COMMAND` | `KEY_FILE=1` writes the key file. `KEY_COMMAND=1` writes none, for a config that uses `privateKeyCommand`, and then `KEY_SECRET` stays commented out. Leave exactly one in. | `KEY_FILE=1` |
+| `SOFTNET` | `SOFTNET=1` installs Softnet. | Commented out |
+| `BLOCK_IMDS` | `BLOCK_IMDS=1` installs the pf rules that keep guests away from instance metadata, and sand will not start without them. | `BLOCK_IMDS=1` |
+
+If the choices conflict, the script stops before it downloads anything and names the lines to change.
+
+## 5. Launch the instance
+
+| Setting | Value |
+| --- | --- |
+| AMI | An Amazon macOS AMI |
+| Root volume | gp3, encrypted, 10,000 IOPS, 400 MiB/s, sized for your images |
+| Security group | No inbound rules, and egress on 443 |
+| Instance profile | The role from step 3 |
+
+Allocate a Dedicated Host, then launch the instance on it:
+
+```sh
+aws ec2 allocate-hosts --instance-type mac-m4pro.metal --availability-zone <az> --quantity 1
+
+aws ec2 run-instances \
+  --image-id <ami> --instance-type mac-m4pro.metal \
+  --placement Tenancy=host,HostId=<host-id> \
+  --subnet-id <subnet> --security-group-ids <sg> \
+  --iam-instance-profile Name=<profile> \
+  --block-device-mappings 'DeviceName=<root-device>,Ebs={VolumeSize=500,VolumeType=gp3,Iops=10000,Throughput=400,Encrypted=true}' \
+  --user-data file://docs/ec2-mac/user-data.sh
+```
+
+User data logs to `/var/log/sand-bootstrap.log`, which ends with `verify done` once the host serves. It runs only once per instance. On your first instance, you can leave out `--user-data` and [run the phases by hand](#running-the-phases-by-hand), so that you can fix a mistake on the live instance. The settings under [Hardening](#hardening) are optional and can be applied later.
+
+## Running the phases by hand
+
+`sand-host-bootstrap.sh` runs as root, every phase can be re-run, and `--help` lists every option.
 
 | Phase | What it does |
 | --- | --- |
-| `install` | installs Tart, sand and optionally Softnet, sets the DHCP lease time, installs the launchd job and wrapper, and with `--block-imds` the pf rules |
-| `configure` | writes `~/sand.yml` (600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (400) for the run user from Parameter Store or Secrets Manager, validates the config and pulls missing images |
-| `start` | loads the pf job if installed, then the sand job; it reloads the pf job when its files changed, and applies changes to sand's own files only when you pass `--reload` or `--restart` |
-| `verify` | runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH; if no runner is warm, it waits instead until sand has polled GitHub for 2.5 poll intervals without logging a failed poll |
+| `install` | Installs Tart, sand and optionally Softnet, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
+| `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config and pulls missing images |
+| `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
+| `verify` | Runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH, or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll |
 
+Open a shell on the instance and download the files at the commit you chose into one folder, because the script looks for the files it installs in its own folder. Set `FILES_SHA256` as in step 4, so that the files are checked against the commit you pinned:
+
+```sh
+FILES_REF=<full commit SHA>
+FILES_SHA256=<SHA-256 of SHA256SUMS>
+mkdir -p ~/sand-bootstrap && cd ~/sand-bootstrap
+curl -fsSLO "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/SHA256SUMS"
+for f in $(awk '{ print $2 }' SHA256SUMS); do curl -fsSLO "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/$f"; done
+echo "$FILES_SHA256  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS && chmod 755 sand-host-bootstrap.sh
 ```
+
+Go on only when every line printed `OK`, and read `sand-host-bootstrap.sh` before you run it as root. Run the phases from that folder:
+
+```sh
 sudo ./sand-host-bootstrap.sh --phase install \
   --sand-tag <tag> --sand-sha256 <sha-256> --user ec2-user --block-imds
 sudo ./sand-host-bootstrap.sh --phase configure \
@@ -186,115 +208,196 @@ sudo ./sand-host-bootstrap.sh --phase start
 sudo ./sand-host-bootstrap.sh --phase verify
 ```
 
-For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret` as described above. Add `--key-route command` to keep no key file on the host, as [Loading the key without a file](#loading-the-key-without-a-file) describes. The `configure` phase finds the AWS CLI on the script's own `PATH`, which starts with `/usr/local/bin` and `/opt/homebrew/bin`, and logs which one it uses.
+On a host that user data set up, the files are already in `/var/db/sand-bootstrap/files`. Only root can enter that folder, so run the script by its full path, for example `sudo /var/db/sand-bootstrap/files/sand-host-bootstrap.sh --phase verify`.
 
-When you want to check that a host is still set up as it should be, run any phase again, or `--phase all`, with the options you used before. A second run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand or the jobs in its VMs. What a change to the files sand was started from needs depends on the file:
+For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret`. Add `--softnet` to the install phase for Softnet runners. The `configure` phase logs which AWS CLI it uses, looking first in `/usr/local/bin` and `/opt/homebrew/bin`.
 
-- A changed `sand.yml` needs nothing. The wrapper starts sand with `--watch-config`, so sand notices the new file within a few seconds, checks it, lets its running jobs finish and restarts itself on it, as the README's [Reloading the config](../README.md#reloading-the-config) describes. If the new file is invalid, sand keeps its old config and logs why, and `start` and `verify` print what sand reported. This needs a sand whose `sand run --help` lists `--watch-config`; with an older one the wrapper leaves the flag out, and a changed `sand.yml` needs `--restart` as before.
-- A rotated key file or a new sand version needs `--phase start --reload`. It sends sand SIGHUP and waits until sand has let its running jobs finish and restarted itself, which can take as long as the longest running job. By default the script waits with no limit. `--reload-timeout SEC` stops the wait after that many seconds, and stopping the script does not stop the reload, which sand finishes by itself.
-- A changed plist or `sand-launch.sh`, or a change to `~/.config/sand/env`, needs `--phase start --restart`, because a reload keeps the arguments and environment the wrapper gave sand. A restart stops sand's VMs and any job in them.
+## Changing a running host
 
-Without `--reload` or `--restart`, `start` stops with a message before it changes anything, and `--phase all` stops before it installs anything. The script does not track `~/.config/sand/env`, so restart sand yourself after you change it. Once you have turned the metadata service off, as under [Hardening](#hardening), leave out the store options, and `configure` keeps the files that are already in place.
+Run any phase again, or `--phase all`, with the options you used before. A re-run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand.
 
-To pick up a change in Parameter Store or Secrets Manager without logging in to the host, run the `configure` phase with the same options on a timer, including `--key-route command` on a host that uses it, for example from a root launchd job with a `StartInterval`. `configure` replaces `sand.yml` only when its content differs, and sand then reloads it by itself. A key that `configure` replaces this way still needs `--phase start --reload` before sand uses it.
+> [!IMPORTANT]
+> Only a sand whose `sand run --help` lists `--watch-config` can reload. With an older sand, a new `sand.yml` needs `--restart`, and the script refuses `--reload`, because SIGHUP would stop that sand at once and lose its jobs.
 
-## User data
+To apply a change:
 
-`docs/ec2-mac/user-data.sh` holds only pointers and checksums. At boot it downloads `SHA256SUMS` and the files it lists from the pinned commit, checks them, and runs `sand-host-bootstrap.sh --phase all`. Fill in the variables at the top:
-
-| Variable | Value |
+| Change | What to run |
 | --- | --- |
-| `FILES_REF` | a full commit SHA containing `docs/ec2-mac/` |
-| `FILES_SHA256` | `shasum -a 256 docs/ec2-mac/SHA256SUMS` at that commit |
-| `SAND_TAG`, `SAND_SHA256` | the sand release and the SHA-256 of its tarball |
-| `REGION` | the region of the parameters or secrets |
-| `RUNNER_PREFIX` | a name unique to this host, for example `ec2-1` |
+| A new `sand.yml` in the store | `--phase configure`. sand picks up the file within a few seconds, lets its running jobs finish and restarts itself on it. If the file is invalid, sand keeps its old config, and `start` and `verify` print why. |
+| A rotated key in the store, on the file route | `--phase configure`, then `--phase start --reload` |
+| A new sand release | `--phase install` with the new `--sand-tag` and `--sand-sha256`, then `--phase start --reload` |
+| New files from `docs/ec2-mac/` | Download the files at the new commit as above, run `--phase install`, then `--phase start`, adding `--restart` if the plist or `sand-launch.sh` changed |
+| `~/.config/sand/env` | A restart as under [Stop and restart](headless-mac.md#stop-and-restart), because the script does not track this file |
 
-Below them, each choice is a line you leave in or comment out, with a sentence above it that says what it does:
+`--reload` lets running jobs finish before sand restarts itself, as in [Reloading the config](../README.md#reloading-the-config), so the script can wait as long as the longest job. `--reload-timeout SEC` ends that wait, but not the reload. `--restart` stops sand's VMs and any job in them. When sand's files changed and you give neither option, `start` stops before it changes anything.
 
-| Choice | Lines |
-| --- | --- |
-| where the config and the key are stored | uncomment one of `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET`, and change the names if yours differ; leave `KEY_SECRET` or `CONFIG_SECRET` commented only if the AMI already holds that file for `ec2-user` |
-| how sand gets the key | `KEY_FILE=1` (the default) writes the key file, and `KEY_COMMAND=1` instead passes `--key-route command`; leave exactly one in |
-| Softnet | uncomment `SOFTNET=1` to install it |
-| the metadata block | `BLOCK_IMDS=1` (the default) passes `--block-imds`; comment it out to leave the block off |
+Once the metadata service is off, leave out the store options, and `configure` keeps the files in place.
 
-The script stops before it downloads anything if no store line or more than one is left in, if both or neither of `KEY_FILE` and `KEY_COMMAND` are, or if `KEY_COMMAND` is in together with `KEY_SECRET`, and its message names the lines to change.
+## Loading the key without a file
 
-Its output goes to `/var/log/sand-bootstrap.log`. User data runs once per instance, so re-run phases by hand to change a running host. If you change a file in `docs/ec2-mac/`, regenerate the checksums:
+To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route command` for the phases) and name the key with `privateKeyCommand`. The setup then fetches only the config, and sand reads the key from the store whenever it loads it, as [the key store guide](key-stores.md) describes.
 
+This is the example config with the key read from Secrets Manager, kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml):
+
+```yaml
+runnerTypes:
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
+    organizations: [my-org]
+    runnerGroup: sand
 ```
+
+For Parameter Store, the key line reads:
+
+```yaml
+    privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
+```
+
+Keep `--region` in the command. Neither the launchd job nor the `verify` phase sets a region, and both load the key. Give `aws` by its absolute path, which `command -v aws` prints on the host, so that the command does not depend on `PATH`.
+
+With a prefix, `configure` reads only `sand.yml` under it, and your `privateKeyCommand` reads `github-app-private-key` under the same prefix. With secrets named one by one, give only `CONFIG_SECRET` and put the key's secret in the command. `configure` stops before it changes anything if the config and the route disagree.
+
+When a host moves to this route, delete the old key file yourself, but only once sand runs from the new `sand.yml`, because until then sand can still read it. Moving back to the file route needs `--phase start --reload` after `configure`. A rotated key needs a reload that you send yourself, as under [Reload](headless-mac.md#reload), because `--phase start --reload` does not see a change in the store.
+
+On this route sand uses the role for as long as it runs, so the metadata service stays on, and the [metadata block](#blocking-guests-from-the-metadata-address) is all that keeps guests away from the role and the key. On the file route, you can turn the service off once `configure` has run.
+
+## Hardening
+
+Nothing here is needed for sand to work. It limits what a CI job can reach from a guest, and how much you need depends on whether the host keeps an instance role.
+
+### Instance metadata
+
+A guest reaches the metadata service at `169.254.169.254` through the host, and the role's credentials are behind it. Pick the row that fits your host:
+
+| The host needs | Setup | What a guest could take |
+| --- | --- | --- |
+| No AWS access | No instance profile, and the metadata service turned off after the first boot | Nothing |
+| The role only to fetch the config and key | Run `install` and `configure`, turn the metadata service off, then run `start` | Nothing |
+| The role while sand runs | Require tokens, keep the hop limit at 1, and block guests as described below | The role's credentials, if the block fails |
+
+Set the options at launch with `--metadata-options`, or on a running instance, where they apply without a restart:
+
+```sh
+aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1 --http-endpoint enabled
+aws ec2 modify-instance-metadata-options --instance-id <id> --http-endpoint disabled
+```
+
+- `--http-tokens required` turns off the older protocol, in which one plain request returns the role's credentials. The AWS CLI, EC2 macOS Init and SSM Agent already use tokens.
+- `--http-put-response-hop-limit 1` helps, but AWS describes it for containers and not for VMs behind a host's NAT, so do not count on it alone to stop a guest.
+- `--http-endpoint disabled` turns the service off. Leave it on for the first boot, because user data and the key pair arrive through it. Once it is off, `configure` cannot read the stores and Session Manager cannot connect, because both get the role's credentials through it. Turn it back on with `--http-endpoint enabled` when you need a shell.
+
+User data runs every phase in one go, so the service is still on when sand starts. Use the block below as well, which `user-data.sh` turns on by default.
+
+### Blocking guests from the metadata address
+
+If the host keeps its instance role, CI guests must not reach its credentials. Softnet is the recommended way to block them. Use `pf` where the host cannot run Softnet, or for the runners that do not use it:
+
+| | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
+| --- | --- | --- |
+| Blocks | The metadata service's two addresses only | Everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs, and with `softnetBlockHost` the host too, apart from DNS on port 53 |
+| Scope | Every VM whose traffic the Mac routes (Tart's default network and Softnet), whatever its bridge | Each runner that sets it |
+| Needs | Root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
+
+With `--block-imds`, the setup loads `docs/ec2-mac/sand-guest-imds.pf` into the pf anchor `com.apple/050.sand-guest-imds`:
+
+```text
+# No interface and no source range: a guest's packet comes in on its own bridge, whatever that bridge is called and
+# whatever address the guest has. The Mac's own requests to the metadata service go out, so these rules never match them.
+block drop in quick inet from any to 169.254.169.254
+block drop in quick inet6 from any to fd00:ec2::254
+```
+
+Because the rules name no interface and no address range, they cover every guest whichever bridge its network gets, and you tell the script nothing about your VMs' networks. The [notes on guest and host isolation](notes/guest-host-isolation.md#why-the-metadata-rules-name-no-interface) explain why.
+
+> [!WARNING]
+> A VM started by hand with `tart run --net-bridged` is not covered, because it sits on the Mac's network instead of behind its NAT, so the Mac does not route its traffic. sand never starts a VM that way, so do not start one yourself on a host that keeps its role.
+
+These two rules have not yet been tested, so check that they are loaded with `sudo pfctl -a com.apple/050.sand-guest-imds -sr`, and that the Mac itself still gets a metadata token, before you rely on them:
+
+```sh
+sudo pfctl -a com.apple/050.sand-guest-imds -sr
+curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60"
+```
+
+The first command prints the two rules, and the second prints a token.
+
+pf cannot report a change, so a root launchd job checks the rules every 10 seconds, reloads them if needed, and writes a marker only while they are in force. This is its plist, `docs/ec2-mac/dev.sand.pf-guest-imds.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.sand.pf-guest-imds</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/sand/sand-pf-load.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/sand-pf-guest-imds.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/sand-pf-guest-imds.log</string>
+</dict>
+</plist>
+```
+
+With `--block-imds`, the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the job sends sand SIGTERM so that sand stops its VMs and their jobs, and the wrapper keeps sand stopped until the rules are back.
+
+Keep `softnetBlockHost` on for every Softnet runner, because the metadata block alone leaves services on the Mac, such as Remote Login, open to jobs, as [Keeping jobs away from the Mac](guest-host-isolation.md) explains.
+
+### Letting jobs use the instance role
+
+To let jobs use the role on purpose, comment out `BLOCK_IMDS=1` (or leave out `--block-imds`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
+
+```sh
+aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2
+```
+
+Every job can then act as the role, which here can read the config and the GitHub App key. [`aws-actions/configure-aws-credentials`](https://github.com/aws-actions/configure-aws-credentials) does not need this with OIDC or keys from secrets. Only its "AssumeRole using existing credentials" mode reads instance metadata. On Softnet, if the VPC resolves your STS endpoint to a private address, allow that subnet.
+
+## Logs
+
+When user data fails, read `/var/log/sand-bootstrap.log`, or `/var/log/amazon/ec2/ec2-macos-init.log` if that file is missing. When sand does not start, read `sand-launchd.log`, and `/var/log/sand-pf-guest-imds.log` if the wrapper waits for the metadata block.
+
+## Changing the bootstrap files
+
+User data refuses files that do not match `SHA256SUMS`, so after you change a file in `docs/ec2-mac/`, regenerate it and set `FILES_REF` and `FILES_SHA256` to the new commit:
+
+```sh
 cd docs/ec2-mac
 shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds.pf \
   sand-host-bootstrap.sh sand-launch.sh sand-pf-load.sh > SHA256SUMS
 ```
 
-## Hardening
+## References
 
-Nothing in this section is needed for sand to work. It limits what a CI job can reach from inside a guest, and how much of it you want depends on whether the host keeps an instance role.
-
-### Instance metadata
-
-An instance role's credentials are not stored on the Mac. Anything on the instance fetches them from the metadata service at `169.254.169.254`, and a guest's traffic reaches that address through the host. So what matters is whether there is anything behind that address worth taking:
-
-| The host needs | Setup | What a guest could take |
-| --- | --- | --- |
-| no AWS access | no instance profile, and the metadata service turned off after the first boot | nothing |
-| the role only to fetch the config and key | run `install` and `configure`, turn the metadata service off, then run `start` | nothing |
-| the role while sand runs | require tokens, keep the hop limit at 1, and block guests as described below | the role's credentials, if the block fails |
-
-You can set the [metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html) at launch with `--metadata-options`, or [change them on a running instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-existing-instances.html), where they take effect without a restart:
-
-```
-aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1 --http-endpoint enabled
-aws ec2 modify-instance-metadata-options --instance-id <id> --http-endpoint disabled
-```
-
-- `HttpTokens=required` turns off the older protocol, in which one plain request returns the role's credentials. A client then has to ask for a session token first. The AWS CLI, EC2 macOS Init and SSM Agent already do, so nothing on the host changes.
-- `HttpPutResponseHopLimit=1` lets the response that carries the token travel one network hop. AWS describes this for containers and not for VMs behind a host's NAT, so do not count on it alone to stop a guest.
-- `HttpEndpoint=disabled` turns the service off. User data and the key pair's public key are [delivered through it](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html), so leave it on for the first boot. With it off, the AWS CLI and Session Manager have no credentials, so the `configure` phase cannot read Parameter Store or Secrets Manager and you put the config and the key in place by hand, as in [headless-mac.md](headless-mac.md).
-
-User data runs every phase in one go, so with that flow the service is still on when sand starts. Use the block below as well, which `user-data.sh` turns on by default.
-
-### Blocking guests from the metadata address
-
-If the host keeps its instance role, CI guests must not reach the role's credentials. There are two ways to block them. Softnet is the recommended one. Use `pf` on its own where the host cannot run Softnet, or alongside Softnet for the runners that do not use it:
-
-| | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
-| --- | --- | --- |
-| Blocks | the metadata service's two addresses only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs, and with `softnetBlockHost` the host too, apart from DNS on port 53 |
-| Scope | every VM whose traffic the Mac routes (Tart's default network and Softnet), whatever its bridge | each runner that sets it |
-| Needs | root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
-
-With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops every packet that comes in to either address of the metadata service, the IPv4 one and the IPv6 one ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)):
-
-```
-block drop in quick inet from any to 169.254.169.254
-block drop in quick inet6 from any to fd00:ec2::254
-```
-
-The rules name no interface and no address range on purpose. Tart's default network and Softnet each get a bridge of their own, and which one becomes `bridge100` depends on which starts first. In testing, Softnet took `bridge100` and the default network moved to `bridge101`, so an earlier rule tied to `bridge100` missed those guests, and its fallback rule for the default network's IPv4 range left them the IPv6 address. A guest's packet reaches pf as incoming on its bridge whatever the bridge is called, because the bridge does not filter its members' traffic by default ([if_bridge.c](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_bridge.c)). pf applies an `in` rule to incoming packets only ([pf.conf(5)](https://keith.github.io/xcode-man-pages/pf.conf.5.html), under "in or out"), so the Mac's own requests to the metadata service, which go out through its own network interface, never match these rules. A VM started by hand with `tart run --net-bridged` is not covered, because Tart then attaches it straight to the Mac's physical network interface ([VZBridgedNetworkDeviceAttachment](https://developer.apple.com/documentation/virtualization/vzbridgednetworkdeviceattachment)) instead of putting it behind the Mac's NAT ([Tart FAQ](https://tart.run/faq/)), so the Mac does not route its traffic. sand never starts a VM that way. Softnet guests also meet Softnet's own filter, which blocks the metadata service as [Keeping jobs away from the Mac](guest-host-isolation.md) describes.
-
-These two rules have not yet been tested, so check that they are loaded with `sudo pfctl -a com.apple/050.sand-guest-imds -sr`, and that the Mac itself still gets a metadata token, before you rely on them. Earlier versions of the script took `--guest-if` and `--guest-net` to fill in the bridge and the range. Both options are gone, and a command that still passes either one stops with `unknown option` before it changes anything.
-
-Because pf cannot report a change, a root job (`dev.sand.pf-guest-imds`) re-checks the rules every 10 seconds, reloads them if needed, and writes a marker only while they are in force. With `--block-imds` the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the root job also sends sand SIGTERM so that sand stops its VMs and the CI jobs in them, and the wrapper keeps sand stopped until the rules are back.
-
-Softnet with `vm.run.softnetBlockHost`, which is on by default for every Softnet runner, also keeps jobs away from services that listen on the Mac itself, such as Remote Login or anything an operator starts on the instance. Without it, a job on either network can reach a service that listens on all of the Mac's addresses at the job's gateway address, as testing with a listener on the Mac showed. Keep the two protections together on every Softnet runner, and do not set `softnetBlockHost: false` there. The [example config](#an-example-config) sets the key explicitly, so that it says what it relies on: the metadata block alone leaves the Mac open. Runners on Tart's default network have no such setting, so the Mac's services stay reachable from them. The README's [VM run options](../README.md#vm-run-options) and [Keeping jobs away from the Mac](guest-host-isolation.md) explain what the key blocks and what it keeps.
-
-### Letting jobs use the instance role
-
-To let jobs use the instance role on purpose, leave out `--block-imds` (`BLOCK_IMDS=0` in `user-data.sh`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
-
-```
-aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2
-```
-
-Every job can then act as the instance role, which in this setup can read the config and the GitHub App key. [`aws-actions/configure-aws-credentials`](https://github.com/aws-actions/configure-aws-credentials) does not need this, because with OIDC or keys from secrets it only talks to GitHub and AWS STS. Only its "AssumeRole using existing credentials" mode, which starts from the runner's own credentials, reads instance metadata. On Softnet, if the VPC resolves your STS endpoint to a private address, allow that subnet.
-
-## Logs
-
-Look in `/var/log/sand-bootstrap.log`, `~ec2-user/Library/Logs/sand.log`, `~ec2-user/Library/Logs/sand-launchd.log`, `/var/log/sand-pf-guest-imds.log` and `/var/log/amazon/ec2/ec2-macos-init.log`.
-
-## Next steps
-
-There is no Terraform module for the host and instance yet, no AMI with the `install` phase baked in, and no Systems Manager documents for day-to-day tasks.
+| What it shows | Source |
+| --- | --- |
+| User data is readable by anything on the instance | [AWS, Instance metadata and user data](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html) |
+| Secrets Manager adds a hyphen and six random characters to each ARN | [AWS Secrets Manager, IAM policies](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_iam-policies.html) |
+| A customer managed KMS key also needs `kms:Decrypt` | [Parameter Store access](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager policy examples](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html) |
+| The AWS CLI comes with Amazon's macOS AMIs | [AWS, macOS AMI default packages](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html#macos-ami-default-packages) |
+| What the token, hop limit and endpoint options do | [AWS, Configure instance metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html) |
+| User data and the key pair arrive through the metadata service | [AWS, Instance metadata options for new instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html) |
+| The metadata service's IPv6 address is `fd00:ec2::254` | [AWS, Access instance metadata](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html) |

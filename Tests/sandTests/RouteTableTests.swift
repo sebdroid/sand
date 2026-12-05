@@ -80,7 +80,7 @@ struct RouteTableTests {
         #expect(RouteTable.lines(config, routes: config.routes()) == [
             "Routes:",
             "",
-            "github.com  https://github.com, app 111111, polls every 30s",
+            "github.com  https://github.com, app Iv23liExampleClient0, polls every 30s",
             "  macos-27  my-org, someone/tool  warm 0  max -       idle 5m",
             "            labels self-hosted, macOS, ARM64, sand, macos-27",
             "  macos-26  my-org, someone/tool  warm 0  max -       idle 5m",
@@ -88,7 +88,7 @@ struct RouteTableTests {
             "  ubuntu    my-org, someone/tool  warm 0  max type 4  idle 5m",
             "            labels self-hosted, Linux, ARM64, sand, ubuntu",
             "",
-            "work  https://example.ghe.com, app 42, polls every 15s",
+            "work  https://example.ghe.com, app Iv23liExampleWorkApp, polls every 15s",
             "  macos-27  ios, platform (group macos-27)  warm 0  max 1       idle 5m",
             "            labels self-hosted, macOS, ARM64, sand, macos-27, xcode-27",
             "  macos-26  ios, platform (group macos)     warm 0  max -       idle 5m",
