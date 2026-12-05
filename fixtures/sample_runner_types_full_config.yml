@@ -29,9 +29,18 @@ defaults:
     # warning, when the agent does not answer within agentTimeout; required fails the VM then, and off never uses the
     # agent. password is only used by off and the auto fallback, so it may be empty with required.
     ssh: { user: admin, password: admin, verify: auto, agentTimeout: 2m }
-    # A disk image of tools and action archives. Every macOS VM gets its own copy-on-write clone of it, and a
-    # missing image only means VMs boot without it. enabled: false turns it off for a type.
-    toolCache: { image: ~/.cache/sand/tool-cache.img, enabled: true }
+    # A disk image of tools and action archives. Every macOS VM gets its own copy-on-write clone of it. With build:
+    # true sand makes it and keeps it current; VMs that boot before it exists run without it. enabled: false turns
+    # it off for a type.
+    toolCache:
+      image: ~/.cache/sand/tool-cache.img
+      enabled: true
+      build: true
+      defaults: github@5f2c1d0
+      tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"] } }
+      actions: { add: ["actions/setup-go@v5"], remove: ["github/codeql-action"], dotComTokenPath: ~/.config/sand/github-com-token }
+      script: echo "runs last in the builder VM"
+      refresh: never
   preRun: echo "before every VM"
   postRun: echo "after every VM"
   healthCheck:

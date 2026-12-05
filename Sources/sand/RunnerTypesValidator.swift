@@ -42,6 +42,7 @@ extension ConfigValidator {
         }
         let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
         let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
+        let toolCacheBuildImages = Self.toolCacheBuildImages(runners: config.runners, types: types)
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
             let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -73,7 +74,7 @@ extension ConfigValidator {
                 validateVM(vm, issues: &typeIssues)
                 validateRunnerCache(vm, github: true, issues: &typeIssues)
                 validateMountsAvoidRunnerCache(vm.mounts, cacheDirs: cacheDirs, issues: &typeIssues)
-                validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, issues: &typeIssues)
+                validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, buildImages: toolCacheBuildImages, issues: &typeIssues)
             } else {
                 typeIssues.append(.init(severity: .error, message: "vm.source is required, here or in defaults.vm."))
             }
@@ -362,6 +363,14 @@ extension ConfigValidator {
 
     static func list(_ names: [String]) -> String {
         names.isEmpty ? "none" : names.joined(separator: ", ")
+    }
+
+    // "a", "a and b", "a, b and c".
+    static func prose(_ names: [String]) -> String {
+        guard let last = names.last, names.count > 1 else {
+            return names.first ?? "none"
+        }
+        return names.dropLast().joined(separator: ", ") + " and " + last
     }
 
     static func unique(_ names: [String]) -> [String] {

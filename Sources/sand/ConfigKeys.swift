@@ -44,7 +44,17 @@ indirect enum ConfigKeys: Sendable {
             "verify": .value,
             "agentTimeout": .value,
         ]),
-        "toolCache": .map(["image": .value, "enabled": .value]),
+        "toolCache": .map([
+            "image": .value,
+            "enabled": .value,
+            "build": .value,
+            "defaults": .value,
+            // The tool names are free keys, which the validator checks.
+            "tools": .map(["add": .value, "remove": .value]),
+            "actions": .map(["add": .value, "remove": .value, "dotComTokenPath": .value]),
+            "script": .value,
+            "refresh": .value,
+        ]),
     ])
 
     // Each resource is a map of its limits or the word unlimited. Keys for more than limits can sit beside them.

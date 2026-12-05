@@ -1,0 +1,384 @@
+import CryptoKit
+import Foundation
+
+// What a VM's vm.toolCache asks sand to build, normalized so that two VMs that ask for the same thing compare equal.
+struct ToolCacheBuildSpec: Sendable, Equatable {
+    // Bumped whenever the build steps change what lands on the image, which rebuilds every image once.
+    static let builderRevision = 1
+    static let layoutVersion = 1
+    static let architecture = "arm64"
+    static let defaultRefresh = "7d"
+
+    enum Tool: String, CaseIterable, Sendable, Codable, Comparable {
+        case node
+        case go
+        case python
+        case ruby
+
+        // The tool's folder in the tool cache, as GitHub's builds name it.
+        var folder: String {
+            switch self {
+            case .node: "node"
+            case .go: "go"
+            case .python: "Python"
+            case .ruby: "Ruby"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .node: "Node"
+            case .go: "Go"
+            case .python: "Python"
+            case .ruby: "Ruby"
+            }
+        }
+
+        static func < (lhs: Tool, rhs: Tool) -> Bool {
+            allCases.firstIndex(of: lhs)! < allCases.firstIndex(of: rhs)!
+        }
+
+        // Config keys are matched without regard to case.
+        static func named(_ key: String) -> Tool? {
+            Tool(rawValue: key.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+    }
+
+    enum Defaults: Sendable, Equatable {
+        case github
+        case pinned(String)
+        case none
+
+        init?(_ text: String) {
+            let value = text.trimmingCharacters(in: .whitespaces)
+            switch value {
+            case "github":
+                self = .github
+            case "none":
+                self = .none
+            default:
+                let commit = value.hasPrefix("github@") ? String(value.dropFirst("github@".count)) : ""
+                guard (7...40).contains(commit.count), commit.allSatisfy({ $0.isHexDigit && ($0.isNumber || $0.isLowercase) }) else {
+                    return nil
+                }
+                self = .pinned(commit)
+            }
+        }
+
+        var text: String {
+            switch self {
+            case .github: "github"
+            case .pinned(let commit): "github@\(commit)"
+            case .none: "none"
+            }
+        }
+    }
+
+    enum Refresh: Sendable, Equatable {
+        case never
+        case every(ConfigDuration)
+
+        init?(_ text: String) {
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value == "never" {
+                self = .never
+            } else if let duration = ConfigDuration(value) {
+                self = .every(duration)
+            } else {
+                return nil
+            }
+        }
+
+        var seconds: Int? {
+            if case .every(let duration) = self {
+                return duration.seconds
+            }
+            return nil
+        }
+    }
+
+    // owner/repo[/path]@ref. The archive is per repository, so the path only says which action of it is meant.
+    struct ActionRef: Sendable, Equatable, Hashable, Comparable {
+        let owner: String
+        let repo: String
+        let path: String?
+        let ref: String
+
+        init?(_ text: String) {
+            let value = text.trimmingCharacters(in: .whitespaces)
+            guard let at = value.lastIndex(of: "@") else {
+                return nil
+            }
+            let name = value[..<at]
+            let ref = String(value[value.index(after: at)...])
+            let parts = name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2, Self.isOwner(parts[0]), Self.isRepo(parts[1]), !ref.isEmpty,
+                  !ref.contains(where: { $0.isWhitespace }), parts.dropFirst(2).allSatisfy({ !$0.isEmpty }) else {
+                return nil
+            }
+            owner = parts[0]
+            repo = parts[1]
+            path = parts.count > 2 ? parts.dropFirst(2).joined(separator: "/") : nil
+            self.ref = ref
+        }
+
+        var repository: String {
+            "\(owner)/\(repo)"
+        }
+
+        // The runner's folder name in the action archive cache.
+        var folder: String {
+            "\(owner)_\(repo)"
+        }
+
+        var text: String {
+            repository + (path.map { "/\($0)" } ?? "") + "@\(ref)"
+        }
+
+        static func < (lhs: ActionRef, rhs: ActionRef) -> Bool {
+            lhs.text < rhs.text
+        }
+
+        static func isOwner(_ text: String) -> Bool {
+            !text.isEmpty && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+
+        static func isRepo(_ text: String) -> Bool {
+            !text.isEmpty && text != "." && text != ".." && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+        }
+
+        // owner/repo, as actions.remove takes it.
+        static func isRepository(_ text: String) -> Bool {
+            let parts = text.trimmingCharacters(in: .whitespaces).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            return parts.count == 2 && isOwner(parts[0]) && isRepo(parts[1])
+        }
+    }
+
+    let image: String
+    let defaults: Defaults
+    let add: [Tool: [String]]
+    let remove: [Tool: [String]]
+    let actionsAdd: [ActionRef]
+    // owner_repo folder names, lowercased, since the runner's folders are matched without regard to case.
+    let actionsRemove: [String]
+    let script: String?
+    let refresh: Refresh
+    let dotComTokenPath: String?
+
+    // nil unless the VM builds its image. Parts the validator refuses are left out, since such a config never runs.
+    init?(_ toolCache: Config.ToolCache?) {
+        guard let toolCache, toolCache.builds, let image = toolCache.activeImage else {
+            return nil
+        }
+        self.image = image
+        defaults = toolCache.defaults.flatMap(Defaults.init) ?? .github
+        add = Self.patterns(toolCache.tools?.add)
+        remove = Self.patterns(toolCache.tools?.remove)
+        actionsAdd = Array(Set((toolCache.actions?.add ?? []).compactMap(ActionRef.init))).sorted()
+        actionsRemove = Array(Set((toolCache.actions?.remove ?? []).filter(ActionRef.isRepository).map {
+            $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "_").lowercased()
+        })).sorted()
+        script = toolCache.script.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        refresh = toolCache.refresh.flatMap(Refresh.init) ?? Refresh(Self.defaultRefresh)!
+        dotComTokenPath = toolCache.actions?.dotComTokenPath
+    }
+
+    private static func patterns(_ lists: [String: [String]]?) -> [Tool: [String]] {
+        var result: [Tool: [String]] = [:]
+        for (key, list) in lists ?? [:] {
+            guard let tool = Tool.named(key) else {
+                continue
+            }
+            let valid = list.map { $0.trimmingCharacters(in: .whitespaces) }.filter { VersionPattern.problem($0) == nil }
+            result[tool] = Array(Set((result[tool] ?? []) + valid)).sorted()
+        }
+        return result.filter { !$0.value.isEmpty }
+    }
+
+    var scriptSHA256: String? {
+        script.map { Self.sha256Hex(Data($0.utf8)) }
+    }
+
+    // A hash of what decides the image's contents, with no network: the same config builds the same list.
+    var fingerprint: String {
+        struct Canonical: Encodable {
+            let layout: Int
+            let architecture: String
+            let builderRevision: Int
+            let defaults: String
+            let add: [String: [String]]
+            let remove: [String: [String]]
+            let actionsAdd: [String]
+            let actionsRemove: [String]
+            let script: String?
+        }
+        let canonical = Canonical(
+            layout: Self.layoutVersion,
+            architecture: Self.architecture,
+            builderRevision: Self.builderRevision,
+            defaults: defaults.text,
+            add: Dictionary(uniqueKeysWithValues: add.map { ($0.key.rawValue, $0.value) }),
+            remove: Dictionary(uniqueKeysWithValues: remove.map { ($0.key.rawValue, $0.value) }),
+            actionsAdd: actionsAdd.map(\.text),
+            actionsRemove: actionsRemove,
+            script: scriptSHA256
+        )
+        return Self.sha256Hex(Self.canonicalJSON(canonical))
+    }
+
+    static func canonicalJSON<T: Encodable>(_ value: T) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(value)) ?? Data()
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: Names for one image
+
+    // Spelled from the real path of the image's folder, so another spelling of the same file gets the same name.
+    static func id(image: String) -> String {
+        let url = URL(fileURLWithPath: image)
+        let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+        return String(sha256Hex(Data((folder + "/" + url.lastPathComponent).utf8)).prefix(12))
+    }
+
+    static let builderPrefix = "sand-tool-cache-"
+
+    static func builderVM(image: String) -> String {
+        builderPrefix + id(image: image)
+    }
+}
+
+// The files sand keeps next to an image: what an image path must not collide with, and how each is spelled.
+struct ToolCacheFiles: Sendable, Equatable {
+    let image: String
+
+    var folder: URL {
+        URL(fileURLWithPath: image).deletingLastPathComponent()
+    }
+
+    var name: String {
+        URL(fileURLWithPath: image).lastPathComponent
+    }
+
+    // The name without its extension, and the extension with its dot, or "" without one.
+    var stem: String {
+        let url = URL(fileURLWithPath: image)
+        return url.pathExtension.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+    }
+
+    var dotExtension: String {
+        let pathExtension = URL(fileURLWithPath: image).pathExtension
+        return pathExtension.isEmpty ? "" : ".\(pathExtension)"
+    }
+
+    var lockFile: String {
+        image + ".lock.json"
+    }
+
+    var template: String {
+        folder.appendingPathComponent("\(stem).empty\(dotExtension)").path
+    }
+
+    var downloads: URL {
+        folder.appendingPathComponent("\(stem).downloads", isDirectory: true)
+    }
+
+    func newImage(_ token: String) -> String {
+        folder.appendingPathComponent("\(stem).new-\(token)\(dotExtension)").path
+    }
+
+    func share(_ token: String) -> URL {
+        folder.appendingPathComponent("\(stem).share-\(token)", isDirectory: true)
+    }
+
+    func isNewImage(_ name: String) -> Bool {
+        name.hasPrefix("\(stem).new-") && name.hasSuffix(dotExtension)
+    }
+
+    func isShare(_ name: String) -> Bool {
+        name.hasPrefix("\(stem).share-")
+    }
+
+    // A name that one of sand's own files next to an image could take.
+    static func reservedSuffix(of image: String) -> String? {
+        let name = URL(fileURLWithPath: image).lastPathComponent
+        if name.hasSuffix(".lock.json") {
+            return ".lock.json"
+        }
+        for part in [".empty.", ".new-", ".share-", ".downloads"] where name.contains(part) {
+            return part
+        }
+        return nil
+    }
+}
+
+// Version patterns as GitHub's toolset files write them: * is any run of characters, ? is one.
+enum VersionPattern {
+    static func problem(_ pattern: String) -> String? {
+        if pattern.isEmpty {
+            return "must not be empty"
+        }
+        if pattern.lowercased().hasSuffix("t") {
+            return "names a free-threaded build, which GitHub's macOS builds offer only as a separate framework that sand does not install"
+        }
+        guard pattern.allSatisfy({ $0.isASCII && ($0.isNumber || ".*?".contains($0)) }) else {
+            return "may only use digits, '.', '*' and '?'"
+        }
+        return nil
+    }
+
+    static func matches(_ pattern: String, _ version: String) -> Bool {
+        let p = Array(pattern)
+        let v = Array(version)
+        var memo: [Int: Bool] = [:]
+        func match(_ i: Int, _ j: Int) -> Bool {
+            let key = i * (v.count + 1) + j
+            if let known = memo[key] {
+                return known
+            }
+            let result: Bool
+            if i == p.count {
+                result = j == v.count
+            } else if p[i] == "*" {
+                result = match(i + 1, j) || (j < v.count && match(i, j + 1))
+            } else if j < v.count, p[i] == "?" || p[i] == v[j] {
+                result = match(i + 1, j + 1)
+            } else {
+                result = false
+            }
+            memo[key] = result
+            return result
+        }
+        return match(0, 0)
+    }
+
+    // Two to four whole numbers joined by dots, as PowerShell's [version] reads them, so prereleases are left out.
+    static func numeric(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (2...4).contains(parts.count) else {
+            return nil
+        }
+        let numbers = parts.map { part -> Int? in
+            part.allSatisfy({ $0.isASCII && $0.isNumber }) ? Int(part) : nil
+        }
+        guard numbers.allSatisfy({ $0 != nil }) else {
+            return nil
+        }
+        return numbers.map { $0! }
+    }
+
+    static func isNewer(_ lhs: [Int], than rhs: [Int]) -> Bool {
+        for index in 0..<max(lhs.count, rhs.count) {
+            let a = index < lhs.count ? lhs[index] : 0
+            let b = index < rhs.count ? rhs[index] : 0
+            if a != b {
+                return a > b
+            }
+        }
+        return false
+    }
+}

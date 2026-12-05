@@ -182,6 +182,29 @@ import Yams
         #expect(!change(old, "runnerTypes:\n" + Self.type("agent", "")).isEmpty)
     }
 
+    // A build drains and restarts like any other change to what sand serves, and a rewrite of the block does not.
+    @Test func theToolCacheBlockCountsByValueNotByLayout() {
+        let old = "runnerTypes:\n" + Self.type("mac", "") + "defaults:\n  vm:\n    toolCache: { enabled: true, tools: { add: { python: [\"3.10.*\"] } }, refresh: 7d }\n"
+        let rewritten = """
+            runnerTypes:
+              - { name: mac, vm: { source: { name: golden, type: local } } }
+            defaults:
+              vm:
+                # built by sand
+                toolCache:
+                  refresh: "7d"
+                  tools:
+                    add:
+                      python: ['3.10.*']
+                  enabled: true
+
+            """
+        #expect(change(old, rewritten).isEmpty, "\(change(old, rewritten))")
+        let found = change(old, old.replacingOccurrences(of: "refresh: 7d", with: "refresh: 1d"))
+        #expect(found.runnerTypes == ConfigChange.Group(changed: ["mac"]))
+        #expect(change(old, old.replacingOccurrences(of: "3.10.*", with: "3.11.*")).summary == "runner types changed mac.")
+    }
+
     @Test func aConfigThatDoesNotLoadIsAChange() {
         #expect(change("runners: [\n", "runners: []\n").summary == "the content changed")
         #expect(!change("runners: [\n", "runners: []\n").isEmpty)
@@ -223,7 +246,15 @@ import Yams
         run: { noGraphics: true, noClipboard: false, nested: false, rootDiskOpts: sync=none, softnet: true, softnetAllow: [10.0.0.0/8], softnetBlock: [192.168.0.0/16], softnetBlockHost: true }
         diskSizeGb: 100
         ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 10, verify: auto, agentTimeout: 2m }
-        toolCache: { image: /tmp/tool-cache.img, enabled: true }
+        toolCache:
+          image: /tmp/tool-cache.img
+          enabled: true
+          build: true
+          defaults: github
+          tools: { add: { python: ["3.10.*"] }, remove: { go: ["*"] } }
+          actions: { add: [ruby/setup-ruby@v1], remove: [github/codeql-action], dotComTokenPath: /tmp/github-com-token }
+          script: echo built
+          refresh: 7d
         """
 
     static func vm(indent: Int) -> String {
@@ -489,6 +520,12 @@ import Yams
             if !items.isEmpty {
                 found.append(.sequence(Node.Sequence(Array(items.dropFirst()))))
             }
+        case .mapping(let pairs)?:
+            // A map of operator's names, such as the tools of vm.toolCache.tools.add, gains a pair or loses its first.
+            found.append(.mapping(Node.Mapping(Array(pairs) + [(key: Node("x"), value: .sequence(Node.Sequence([Node("x")])))])))
+            if !pairs.isEmpty {
+                found.append(.mapping(Node.Mapping(Array(pairs.dropFirst()))))
+            }
         default:
             break
         }
@@ -508,6 +545,27 @@ import Yams
     @Test func theBaseLoadsWithNoUnknownKey() throws {
         #expect(ConfigKeys.issues(yaml: Self.base).isEmpty)
         _ = try Config.load(data: Data(Self.base.utf8))
+    }
+
+    @Test func theBaseSetsEveryToolCacheKeyInDefaultsTypesAndRunners() throws {
+        let config = try Config.load(data: Data(Self.base.utf8))
+        let every = Config.ToolCache(
+            image: "/tmp/tool-cache.img",
+            enabled: true,
+            build: true,
+            defaults: "github",
+            tools: .init(add: ["python": ["3.10.*"]], remove: ["go": ["*"]]),
+            actions: .init(add: ["ruby/setup-ruby@v1"], remove: ["github/codeql-action"], dotComTokenPath: "/tmp/github-com-token"),
+            script: "echo built",
+            refresh: "7d"
+        )
+        #expect(config.defaults?.vm?.toolCache == every)
+        #expect(config.runnerTypes.first?.vm?.toolCache == every)
+        #expect(config.runners.map(\.vm.toolCache) == [every, every])
+        for section in ["defaults", "runnerTypes", "runners"] {
+            let walked = (Self.sections[section] ?? []).filter { $0.map(\.description).joined().contains(".vm.toolCache.") }
+            #expect(walked.count == (section == "runners" ? 22 : 11))
+        }
     }
 
     @Test func theBaseSetsEveryKeyUnderHost() throws {
