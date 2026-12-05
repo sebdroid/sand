@@ -59,14 +59,15 @@ struct HostSetupFilesTests {
         }
     }
 
-    // Whether each fragment appears in the lines after the one before it.
+    // Whether each fragment appears in the code after the one before it.
     static func inOrder(_ lines: [String], _ fragments: [String]) -> Bool {
-        var next = lines.startIndex
+        let code = lines.filter { !Script.isComment($0) }.joined(separator: "\n")
+        var rest = code[...]
         for fragment in fragments {
-            guard let found = lines[next...].firstIndex(where: { !Script.isComment($0) && $0.contains(fragment) }) else {
+            guard let found = rest.range(of: fragment) else {
                 return false
             }
-            next = found + 1
+            rest = rest[found.upperBound...]
         }
         return true
     }
@@ -111,5 +112,22 @@ struct HostSetupFilesTests {
         #expect(finish.contains { $0.contains("$1 == 0 || explained") && $0.contains("stopped with status $1 during: ${last_note") })
         #expect(bootstrap.body(of: "note").first?.contains("last_note=\"$*\"") == true)
         #expect(bootstrap.body(of: "die").first?.contains("explained=1") == true)
+    }
+
+    @Test func aRootFileThatAlreadyMatchesIsLeftAloneSinceInstallWouldMoveItsCtime() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let guarded = bootstrap.body(of: "install_root_file")
+        let installs = bootstrap.code.filter {
+            $0.range(of: #"\binstall +-"#, options: .regularExpression) != nil
+                && $0.range(of: #"\binstall +-d "#, options: .regularExpression) == nil
+        }
+
+        #expect(Self.inOrder(guarded, [
+            "$(stat -f '%u %g %Mp%Lp' \"$3\") == \"0 0 ${(l:4::0:)1}\"",
+            "cmp -s \"$2\" \"$3\"",
+            "return 0",
+            "install -C -S -m \"$1\" -o root -g wheel \"$2\" \"$3\"",
+        ]))
+        #expect(installs.count == 1 && installs.allSatisfy(guarded.contains), "\(installs)")
     }
 }
