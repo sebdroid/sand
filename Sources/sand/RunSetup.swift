@@ -136,15 +136,18 @@ struct RunSetup: Sendable {
     var orphans: [WarmLeftovers] = []
     var warmLocks: [WarmVMLock] = []
     var recordRegistrations: GitHubRegistrations? = nil
+    let keys: GitHubAppKeys
 
     var holdsStateLock: Bool {
         store != nil
     }
 
-    // The parts of make that can throw, with no side effect but a lock taken and given back and each key and secret
-    // loaded and dropped: what a reload checks before it gives up any runner. A process that holds the state file
-    // cannot take its lock a second time. The keys and secrets come last, since loading one can run a command.
-    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws {
+    // The parts of make that can throw, with no side effect but a lock taken and given back and each secret loaded and
+    // dropped: what a reload checks before it gives up any runner. A process that holds the state file cannot take its
+    // lock a second time. The keys and secrets come last, since loading one can run a command, and the keys are
+    // returned for a change that needs no reload.
+    @discardableResult
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws -> GitHubAppKeys {
         let plan = RunPlan(config: config, only: only, guest: guest)
         let uses = try keyUses(config: config, only: only, guest: guest)
         for warm in plan.warm where warm.config.provisioner.type == .github {
@@ -157,8 +160,9 @@ struct RunSetup: Sendable {
                 throw CommandFailure(problems: [refusal.description])
             }
         }
-        _ = try await loadKeys(uses)
+        let keys = try await loadKeys(uses)
         _ = try await ScriptSecretLoader.loadAll(config: config, only: only)
+        return keys
     }
 
     // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
@@ -406,7 +410,8 @@ struct RunSetup: Sendable {
             stopLogger: makeLogger("sand.shutdown"),
             orphans: orphans,
             warmLocks: Array(warmStart.locks.values) + Array(warmStart.orphanLocks.values),
-            recordRegistrations: shared
+            recordRegistrations: shared,
+            keys: keys
         )
     }
 

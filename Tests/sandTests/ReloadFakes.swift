@@ -172,9 +172,11 @@ final class FakeSetup: RunningSetup, Sendable {
     private let log: EventLog
     private let stopHangs: Bool
     private let stopHeld: Bool
+    let appKeys: GitHubAppKeys
 
-    init(number: Int, config: Config, carriedRuns: [String: Int], log: EventLog, stopHangs: Bool = false, stopHeld: Bool = false) {
+    init(number: Int, config: Config, carriedRuns: [String: Int], log: EventLog, stopHangs: Bool = false, stopHeld: Bool = false, keys: GitHubAppKeys = GitHubAppKeys()) {
         self.number = number
+        appKeys = keys
         self.config = config
         self.carriedRuns = carriedRuns
         self.log = log

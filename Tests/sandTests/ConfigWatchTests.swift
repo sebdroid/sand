@@ -37,6 +37,8 @@ private final class WatchFixture: Sendable {
             read: reads.read,
             checker: checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: ManualDemandClock().clock,
             sleep: { _ in },
             rejected: rejected,
@@ -74,23 +76,6 @@ struct ConfigWatchTests {
         #expect(f.lines.count("config change in \(ReloadSamples.path)") == 1)
         #expect(f.lines.count("runners entries changed slot.") == 1)
         #expect(f.checker.checks.count == 1)
-    }
-
-    @Test func aChangeToOnlyACommentStillDrainsAndRestarts() async throws {
-        let commented = "# reload\n" + ReloadSamples.first
-        let f = try await WatchFixture()
-        defer { f.lines.remove() }
-        f.reads.play(commented)
-        await f.tick()
-
-        #expect(await f.drain.events == ["begin"])
-        #expect(f.lines.count("no change to runner types, runners entries, servers or defaults") == 1)
-        await f.drain.set(DrainStatus())
-        guard case .restart(let target) = await f.controller.handle(.tick) else {
-            Issue.record("expected a restart")
-            return
-        }
-        #expect(target.snapshot == ReloadSamples.snapshot(commented))
     }
 
     @Test func aChangeIsActedOnOnlyOnceTwoReadsAgree() async throws {

@@ -1,6 +1,6 @@
 import Foundation
 
-struct GitHubProvisionerConfig: Decodable, Sendable {
+struct GitHubProvisionerConfig: Decodable, Equatable, Sendable {
     enum Registration: String, ConfigEnum, Sendable {
         case jit
         case token

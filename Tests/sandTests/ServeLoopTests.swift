@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import Security
 import Synchronization
 import Testing
 @testable import sand
@@ -20,15 +21,18 @@ private final class LoopFixture: Sendable {
     let manual = ManualDemandClock()
     let controller: ReloadController
 
-    init() throws {
+    init(watch: Bool = false) throws {
         lines = try LogLines()
         replacer = FakeReplacer(log: log)
         let ticks = ticks
         controller = ReloadController(
             running: ReloadSamples.snapshot(ReloadSamples.first),
+            watch: watch,
             read: file.read,
             checker: checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: manual.clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {
@@ -39,7 +43,15 @@ private final class LoopFixture: Sendable {
         )
     }
 
-    func loop(replacement: SignalHandler.ReplaceOutcome? = nil, stopHangs: Bool = false, stopHeld: Bool = false, launchPath: String? = "/usr/local/bin/sand", makeFails: Bool = false, exits: Bool = true) -> ServeLoop {
+    func loop(
+        replacement: SignalHandler.ReplaceOutcome? = nil,
+        stopHangs: Bool = false,
+        stopHeld: Bool = false,
+        launchPath: String? = "/usr/local/bin/sand",
+        makeFails: Bool = false,
+        exits: Bool = true,
+        keys: GitHubAppKeys = GitHubAppKeys()
+    ) -> ServeLoop {
         ServeLoop(
             controller: controller,
             makeSetup: { [self] config, runs in
@@ -48,7 +60,7 @@ private final class LoopFixture: Sendable {
                     throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
-                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty)
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys)
                     all.append(setup)
                     return setup
                 }
@@ -138,6 +150,44 @@ struct ServeLoopTests {
         f.setup(2)?.finished.open()
         try await running.value
         #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeys() async throws {
+        let directory = try TemporaryFolders.make("loop-key")
+        let path = directory.appendingPathComponent("app.pem").path
+        let use = GitHubAppKeys.Use(source: .file(path), owners: [.server("github work")])
+        func load(_ key: GeneratedRSAKey) async throws -> GitHubAppKeys {
+            try Data(key.pem.utf8).write(to: URL(fileURLWithPath: path))
+            return try await GitHubAppKeys.load([use])
+        }
+        let first = try generateRSAKey()
+        let second = try generateRSAKey()
+        let keys = try await load(first)
+        let commented = "# the slot runner\n" + ReloadSamples.first
+        let f = try LoopFixture(watch: true)
+        f.checker.answer(commented, .valid(ReloadSamples.config(commented), keys: try await load(second)))
+        let loop = f.loop(keys: keys)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+        await f.setup(1)?.fakeDrain.setRuns(["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        f.file.set(commented)
+        f.ticks.fire()
+        try await f.waitFor("the change") { await f.controller.running == ReloadSamples.snapshot(commented) }
+
+        #expect(f.log.entries.filter { !$0.hasPrefix("run ") } == ["make 1"])
+        #expect(await f.setup(1)?.fakeDrain.events == [])
+        #expect(f.lines.count("running it without a reload") == 1)
+        let current = keys.holder(for: .file(path)).flatMap { SecKeyCopyPublicKey($0.current) }.flatMap { SecKeyCopyExternalRepresentation($0, nil) as Data? }
+        #expect(current == SecKeyCopyExternalRepresentation(second.publicKey, nil) as Data?)
+
+        // The runs counted before it, of a runners entry and of a runner type, still reach the next restart.
+        f.file.set(ReloadSamples.second)
+        try await f.waitFor("the tick to be taken") { f.ticks.waiting > 0 }
+        f.ticks.fire()
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+        #expect(f.setup(2)?.carriedRuns == ["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        f.setup(2)?.finished.open()
+        try await running.value
     }
 
     // A signal stops a key command that the setup is waiting for, so the failure must not exit before the shutdown does.
@@ -796,6 +846,8 @@ struct ServeLoopTests {
             read: file.read,
             checker: ChildOnly(child: child(runner, restartArguments: Self.restartArguments)),
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: ManualDemandClock().clock,
             sleep: { _ in },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)

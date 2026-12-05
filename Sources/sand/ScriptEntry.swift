@@ -32,7 +32,7 @@ extension Config {
 
     // Fresh VMs of a runner type that each run the operator's command over SSH in place of an Actions runner, and
     // are replaced when it exits.
-    struct ScriptEntry: Decodable, Sendable {
+    struct ScriptEntry: Decodable, Equatable, Sendable {
         static let defaultWarm = 1
 
         let name: String

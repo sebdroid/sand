@@ -40,6 +40,36 @@ enum LaunchPath {
     }
 }
 
+// The content of the program at the launch path when sand started, which a config change that needs no reload compares
+// with what the path holds now: a newer sand installed at that path still takes a full reload to run. Content, because
+// a copy over the file keeps its path, inode and, with `cp -p`, its date.
+struct RunningProgram: Sendable {
+    let path: String
+    let sha256: String?
+    private let read: @Sendable (String) -> String?
+
+    init(path: String, read: @escaping @Sendable (String) -> String? = RunningProgram.sha256(of:)) {
+        self.path = path
+        self.read = read
+        sha256 = read(path)
+    }
+
+    // Why a reload is still needed for the program, or nil when the path holds the program that runs.
+    func replaced() -> String? {
+        guard let sha256 else {
+            return "sand could not read \(path) when it started, so it cannot tell whether a newer sand is there"
+        }
+        guard let now = read(path) else {
+            return "sand cannot read \(path)"
+        }
+        return now == sha256 ? nil : "\(path) holds another program than the one that runs"
+    }
+
+    static func sha256(of path: String) -> String? {
+        (try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)).map(ConfigFile.sha256)
+    }
+}
+
 // What a reload hands to the process that replaces it: the checked config's bytes, in a file only the user can read,
 // and the runs each stopAfter entry has completed.
 struct ReloadCarry: Codable, Sendable, Equatable {

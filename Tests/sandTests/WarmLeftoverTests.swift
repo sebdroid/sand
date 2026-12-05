@@ -995,7 +995,8 @@ struct WarmLeftoverTests {
             warmSlots: [],
             scheduler: nil,
             servesOnDemand: false,
-            orphans: [orphan]
+            orphans: [orphan],
+            keys: GitHubAppKeys()
         )
         let work = Task { try await setup.run() }
 
@@ -1032,7 +1033,8 @@ struct WarmLeftoverTests {
             warmSlots: [],
             scheduler: nil,
             servesOnDemand: false,
-            orphans: [orphan]
+            orphans: [orphan],
+            keys: GitHubAppKeys()
         )
         let work = Task { try await setup.run() }
 

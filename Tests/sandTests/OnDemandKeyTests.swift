@@ -92,6 +92,11 @@ struct OnDemandKeyTests {
         #expect(setup.scheduler != nil)
         #expect(setup.runners.map(\.vmName) == ["mac"])
         #expect(try runs(counter) == 1)
+        let github = try #require(config.runners.first?.provisioner.github)
+        let holder = try #require(keys.holder(for: github))
+        #expect(setup.appKeys.holder(for: github) === holder)
+        let auth = try #require(try DoctorJobs.appAuth(.runner(github), keys: setup.appKeys) as? GitHubAuth)
+        #expect(auth.key === holder)
         setup.close()
     }
 
