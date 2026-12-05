@@ -89,7 +89,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | --- | --- |
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
-| `sand run --only <name>` | Serves only the named runner type. Repeat it to name more. |
+| `sand run --only <name>` | Serves only the named runner type or script entry. Repeat it to name more. |
 | `sand prepare` | Checks the config and pulls the missing images it names without booting a VM. It takes `--only` as `run` does. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
@@ -105,7 +105,7 @@ Every command takes `--config <path>`. Without it, sand looks for the config in 
 | 0 | Success, including a `run` that drained to a stop, or that was stopped by SIGTERM or SIGINT while no job was running, once the stop finished. |
 | 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
-| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use, or a secret of a script entry. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
 | 128 + N | Stopped by signal N while a job was running, while sand was still starting, during `prepare`, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 
 On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub registrations before it exits. It gives up on the cleanup after 45 seconds, and one more signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
@@ -182,9 +182,9 @@ These are the ways to end or change a running sand:
 | --- | --- | --- |
 | Drain to a stop | SIGUSR1, or the first SIGINT (Control-C) | Finishes, and then sand stops its VMs and exits 0, or under launchd waits and serves nothing |
 | Reload | SIGHUP, or a changed config with `--watch-config` | Finishes, and then sand restarts itself on the config |
-| Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running |
+| Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running. A script entry's command always counts as a running job |
 | Quit | SIGQUIT (Control-\\) | Goes on in its VM. sand exits 131 at once without cleaning up |
-| Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM |
+| Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM, except a script entry's VM, which it removes at once |
 
 sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts while the file is there, after a crash or a reboot, drains at once and serves nothing. A sand started from a terminal deletes the file by itself. Under launchd, Drain to a stop in [docs/signed-in-mac.md](docs/signed-in-mac.md#drain-to-a-stop) and [docs/headless-mac.md](docs/headless-mac.md#drain-to-a-stop), and `--phase stop` in [docs/ec2-mac.md](docs/ec2-mac.md#changing-a-running-host), send the signal and delete the file before sand starts again. [How sand works](docs/how-sand-works.md#draining-to-a-stop) covers the log lines and the edge cases.
 
@@ -325,6 +325,31 @@ healthCheck:
 ```
 
 Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
+
+### Agents of other CI systems
+
+A `script` entry keeps fresh VMs of a runner type running your own command over SSH in place of an Actions runner. When the command exits, sand throws the VM away and boots a new one. With an agent that takes one job and exits, such as Buildkite's, sand becomes a pool of clean VMs for that CI system:
+
+```yaml
+runnerTypes:
+  - name: buildkite-mac
+    vm:
+      source: { type: oci, image: ghcr.io/my-org/macos-buildkite:latest }
+      guest: macos
+
+script:
+  - name: buildkite
+    runnerType: buildkite-mac
+    warm: 2
+    secrets:
+      BUILDKITE_AGENT_TOKEN: { path: ~/.config/sand/buildkite-token }
+    run: exec buildkite-agent start --disconnect-after-job --name "$SAND_VM_NAME" --build-path "$HOME/builds" --tags queue=mac
+    drain: pkill -TERM -f '^buildkite-agent start'
+```
+
+`warm` is how many VMs run the command at once, here `buildkite-1` and `buildkite-2`, and the image needs the agent installed with its service off. Each secret is read on the Mac from a file, or from a `command` as the App key can be, and reaches the command as an environment variable without appearing in a command line or the log. `drain` runs in the VM when sand drains or reloads, until it exits 0, so that the agent finishes its job first.
+
+Set `stopAfter: 50` on the runner type to stop its warm VMs after 50 runs, and sand exits 0 once nothing else is left to serve. A run is one VM whose command exited, not one job. No server may boot such a type on demand, so leave it out of each server's `offers`. [How sand works](docs/how-sand-works.md#script-entries) covers failures, stops and the agent's side.
 
 ### On-demand runners
 
@@ -497,6 +522,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | --- | --- | --- |
 | `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
 | `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
+| `fixtures/sample_script_config.yml` | The script entry example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
