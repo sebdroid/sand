@@ -392,7 +392,7 @@ Every step above works over SSH, because the launchd job needs no login session,
 
 An EC2 Mac is a Mac that nobody signs in to, and its first boot can run this page's steps from user data. `docs/ec2-mac/user-data.sh` downloads the host files at a commit you pin, checks them and runs `docs/ec2-mac/sand-host-bootstrap.sh --phase all` as root, with `ec2-user` as the run user. [ec2-mac.md](ec2-mac.md) is the reference for each of these steps:
 
-1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine, with `@RUNNER_PREFIX@` in the names of each `runners` entry.
+1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine.
 2. [Store the config and the key](ec2-mac.md#2-store-the-config-and-the-key) in Parameter Store or Secrets Manager, and never in user data.
 3. [Create the instance role](ec2-mac.md#3-create-the-instance-role) that reads them.
 4. [Fill in user data](ec2-mac.md#4-fill-in-user-data) with your release, region, store and options.

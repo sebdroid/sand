@@ -1,0 +1,27 @@
+runnerTypes:
+  - name: macos-26
+    vm:
+      source:
+        type: oci
+        image: ghcr.io/cirruslabs/macos-runner:tahoe
+
+github:
+  - clientId: Iv23liExampleClient0
+    organizations: [my-org]
+    privateKeyCommand:
+      - /usr/local/bin/aws
+      - ssm
+      - get-parameter
+      - --region
+      - us-east-1
+      - --name
+      - /sand/prod/github-app-private-key
+      - --with-decryption
+      - --query
+      - Parameter.Value
+      - --output
+      - text
+  - name: other
+    clientId: Iv23liExampleOther0
+    organizations: [other-org]
+    privateKeyCommand: [/usr/bin/security, find-generic-password, -s, sand-github-app, -a, sand, -w]

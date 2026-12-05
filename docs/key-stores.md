@@ -1,6 +1,6 @@
 # Storing the key in a key store
 
-To load the App's private key from a secrets manager or the macOS Keychain rather than from a file, set `privateKeyCommand` in place of `privateKeyPath`, whichever way you run sand. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. A `runners` entry's `provisioner.config` and a `github` entry both take it, and each sets one of the two settings, not both. [fixtures/sample_key_command_config.yml](../fixtures/sample_key_command_config.yml) has a complete example.
+To load the App's private key from a secrets manager or the macOS Keychain rather than from a file, set `privateKeyCommand` in place of `privateKeyPath`, whichever way you run sand. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell and reads the key from what it prints. A `github` entry sets one of the two settings, not both. [fixtures/sample_runner_types_key_command_config.yml](../fixtures/sample_runner_types_key_command_config.yml) has a complete example.
 
 ## How sand runs the command
 

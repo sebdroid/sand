@@ -28,7 +28,7 @@ sand runs as `ec2-user`, and its files are where the headless page's [Files](hea
 
 Write the config as `sand.yml` on your own machine. Point `privateKeyPath` at `~/.config/sand/github-app.pem`, where the setup puts the key, or name the key with `privateKeyCommand` as in [Loading the key without a file](#loading-the-key-without-a-file).
 
-In a `runners` entry, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the setup replaces it with the host's `RUNNER_PREFIX` from step 4, so that names are unique across hosts. Never put it in a runner type's name, because the type's name is also a label, which must be the same on every host.
+Runner types need no host prefix, because sand names each runner after its type with a random suffix, and a type's name must stay the same on every host because it is also a label.
 
 ### An example config
 
@@ -291,7 +291,7 @@ User data can set up the host with no one signed in only when all of this is in 
   | `KEY_SECRET=N` | The secret `N`, holding the key. Without it, and with `KEY_FILE`, the key file must be on the AMI. |
   | `KEY_COMMAND=1` | The key, wherever the config's `privateKeyCommand` reads it |
 
-- The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`, and each `runners` entry puts `@RUNNER_PREFIX@` in its names, as step 1 says.
+- The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`.
 - A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings and an AMI with macOS 26 or later.
 - The instance is on a Dedicated Host, with an Amazon macOS AMI on Apple silicon or another AMI that has the AWS CLI, as listed under [Before you start](#before-you-start).
 - The four pinned values come from one release, as step 4 shows.
