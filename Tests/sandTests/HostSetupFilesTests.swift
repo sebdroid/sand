@@ -16,8 +16,8 @@ struct HostSetupFilesTests {
     struct Script {
         let lines: [String]
 
-        init(_ name: String) throws {
-            let text = try String(contentsOf: HostSetupFilesTests.directory.appendingPathComponent(name), encoding: .utf8)
+        init(_ name: String, in directory: URL = HostSetupFilesTests.directory) throws {
+            let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
             lines = text.components(separatedBy: "\n")
         }
 
@@ -74,11 +74,11 @@ struct HostSetupFilesTests {
         return true
     }
 
-    static func run(_ executable: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
+    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.currentDirectoryURL = directory
+        process.currentDirectoryURL = folder
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -380,7 +380,7 @@ struct HostSetupFilesTests {
 
         #expect(bootstrap.index(of: "  as_user sand doctor --config \"$config\"") != nil)
         #expect(!bootstrap.matches(#"(as_user +|^\s*|[;&|(]\s*)(\S*/)?sand doctor(?! --config)"#))
-        for guide in ["headless-mac.md", "ec2-mac.md"] {
+        for guide in ["headless-mac.md", "ec2-mac.md", "signed-in-mac.md"] {
             let lines = try String(contentsOf: docs.appendingPathComponent(guide), encoding: .utf8).components(separatedBy: "\n")
             #expect(lines.contains { $0.contains("sand doctor --config") }, "\(guide)")
             #expect(!lines.contains { $0.range(of: "sand doctor(`|\\)|$)", options: .regularExpression) != nil }, "\(guide)")

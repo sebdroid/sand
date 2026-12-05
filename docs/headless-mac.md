@@ -149,4 +149,4 @@ sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkA
 sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 ```
 
-If VMs will not start from the daemon, run sand in a GUI session instead. Turn on automatic login for the run user, install the same plist in `/Library/LaunchAgents` without `UserName`, and load it with `sudo launchctl bootstrap gui/$(id -u $SAND_USER) /Library/LaunchAgents/dev.sand.runner.plist`. Launch agents are not exempt from local network privacy, so apply the setting above as well.
+If VMs will not start from the daemon, run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself, and remove the daemon first. Launch agents need local network access to reach the VMs, so on a Mac where nobody is at the screen to answer the alert, apply the setting above instead, as [The local network question](signed-in-mac.md#the-local-network-question) explains.

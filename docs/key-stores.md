@@ -47,6 +47,8 @@ The keychain has to be unlocked whenever sand loads the key. If it is locked whi
 
 On a host set up with [headless-mac.md](headless-mac.md), that is the run user's login keychain: start the job once so the wrapper creates it, then store the key as the run user. The wrapper unlocks only that keychain, and it does so with an empty password, so there the Keychain protects the key about as well as a file with mode 400 does. What you gain is that the key is not a plain file.
 
+On a Mac set up with [signed-in-mac.md](signed-in-mac.md), sand runs only while you are signed in, and macOS unlocks your login keychain when you sign in ([Keychain Access User Guide](https://support.apple.com/guide/keychain-access/aside/glos72713c11/mac)), so store the key there as yourself.
+
 ## 1Password
 
 With [1Password](https://www.1password.dev/cli/reference/commands/read/), put a service account token in `OP_SERVICE_ACCOUNT_TOKEN`:
