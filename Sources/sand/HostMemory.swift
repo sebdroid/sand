@@ -29,6 +29,11 @@ enum MemoryText {
         mb % 1024 == 0 ? "\(mb / 1024) GB" : "\(mb) MiB"
     }
 
+    // 4 GB of the 24 GB, never below 0 GB.
+    static func free(_ mb: Int, of total: Int) -> String {
+        "\(describe(max(0, mb))) of the \(describe(total))"
+    }
+
     // 16 of the 24 GB, or 6113 MiB of the 24 GB.
     static func part(_ mb: Int, of total: Int) -> String {
         mb % 1024 == 0 && total % 1024 == 0 ? "\(mb / 1024) of the \(describe(total))" : "\(describe(mb)) of the \(describe(total))"
