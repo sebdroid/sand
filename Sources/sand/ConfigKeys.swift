@@ -33,7 +33,14 @@ indirect enum ConfigKeys: Sendable {
             "softnetBlockHost": .value,
         ]),
         "diskSizeGb": .value,
-        "ssh": .map(["user": .value, "password": .value, "port": .value, "connectMaxRetries": .value]),
+        "ssh": .map([
+            "user": .value,
+            "password": .value,
+            "port": .value,
+            "connectMaxRetries": .value,
+            "verify": .value,
+            "agentTimeout": .value,
+        ]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])

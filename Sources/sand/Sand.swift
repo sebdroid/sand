@@ -97,6 +97,8 @@ struct Run: AsyncParsableCommand {
         started(snapshot)
         let only = only
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
+        Self.sweepSSHFiles(sshFiles, logger: logger)
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -136,6 +138,7 @@ struct Run: AsyncParsableCommand {
                     stateDirectory: stateDirectory,
                     keys: keys,
                     carriedRuns: carriedRuns,
+                    sshFiles: sshFiles,
                     logger: logger
                 )
             },
@@ -181,6 +184,13 @@ struct Run: AsyncParsableCommand {
     // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
     // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
     // them, and handed to the controller so it does not log them a second time.
+    /// Removes the per-VM SSH files of this process's predecessor in a reload and of every sand that was killed.
+    static func sweepSSHFiles(_ store: SSHFileStore, logger: Logger) {
+        for folder in store.sweep() {
+            logger.info("removed SSH files left by an earlier sand at \(folder.path)")
+        }
+    }
+
     static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
         var file: ConfigSnapshot?
         do {

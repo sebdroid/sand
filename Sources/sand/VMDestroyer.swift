@@ -3,8 +3,12 @@ import Foundation
 struct VMDestroyer {
     let tart: Tart
     let logger: Logger
+    var sshFiles: SSHFileStore? = nil
 
     func destroy(name: String, stop: Bool = true) async throws {
+        defer {
+            sshFiles?.remove(vm: name)
+        }
         if stop {
             logger.info("stop VM \(name)")
             do {

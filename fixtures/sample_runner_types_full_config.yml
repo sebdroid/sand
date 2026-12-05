@@ -9,7 +9,11 @@ defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
     cache: { host: ~/.cache/sand/actions-runner }
-    ssh: { user: admin, password: admin }
+    # verify: auto pins a fresh host key and installs a login key of its own in each VM through the Tart guest agent,
+    # turning password login off inside the VM, and falls back to password login without a host key check, with a
+    # warning, when the agent does not answer within agentTimeout; required fails the VM then, and off never uses the
+    # agent. password is only used by off and the auto fallback, so it may be empty with required.
+    ssh: { user: admin, password: admin, verify: auto, agentTimeout: 2m }
   preRun: echo "before every VM"
   postRun: echo "after every VM"
   healthCheck:

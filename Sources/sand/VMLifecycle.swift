@@ -4,6 +4,8 @@ enum BootOutcome: Sendable {
     case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case ipNotReady
     case sshNotReady
+    // The VM could not be verified and must not be used: it is torn down and never reached over SSH.
+    case untrusted(String)
 }
 
 enum HealthCheckWait: Sendable {
@@ -36,7 +38,15 @@ struct VMLifecycle: Sendable {
     let healthCheckProbeTimeout: TimeInterval
     let logger: Logger
     let vmLogger: Logger
+    var sshFiles: SSHFileStore? = nil
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
+    static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
+
+    private enum SSHWait {
+        case ready
+        case notReady
+        case hostKeyRejected
+    }
 
     func prepareSource() async throws {
         let vm = config.vm
@@ -145,12 +155,24 @@ struct VMLifecycle: Sendable {
         }
         logger.info("VM IP \(ip)")
         await logVMStatusAfterBoot(name: name)
-        let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
-        guard await waitForSSH(ssh: ssh, name: name) else {
+        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
+        switch try await guestSSHSetup().run(vm: name) {
+        case .off, .skipped:
+            break
+        case .verified(let identity):
+            ssh.identity = identity
+        case .failed(let reason):
+            return .untrusted(reason)
+        }
+        switch await waitForSSH(ssh: ssh, name: name) {
+        case .ready:
+            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+        case .notReady:
             logger.debug("waitForSSH failed; scheduling restart")
             return .sshNotReady
+        case .hostKeyRejected:
+            return .untrusted(Self.hostKeyRejection)
         }
-        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
     }
 
     func runPreRun(ssh: SSHClient) async throws {
@@ -209,6 +231,7 @@ struct VMLifecycle: Sendable {
     func startHealthCheck(
         name vmName: String,
         state: HealthCheckState,
+        identity: SSHIdentity?,
         onFailure: @escaping @Sendable (String) async -> Void
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
@@ -262,7 +285,7 @@ struct VMLifecycle: Sendable {
                 do {
                     let ip = try await resolveHealthCheckIP(name: vmName, interval: healthCheck.interval)
                     self.logger.debug("healthCheck resolved IP: \(ip)")
-                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh)
+                    let probe = SSHClient(processRunner: tart.processRunner, host: ip, config: ssh, identity: identity)
                     let probeCommand = wrapHealthCheckCommand(healthCheck.command)
                     let result = try await runWithTimeout(healthCheckProbeTimeout) {
                         try await probe.exec(command: probeCommand)
@@ -291,6 +314,13 @@ struct VMLifecycle: Sendable {
                     }
                 } catch {
                     if Task.isCancelled {
+                        return
+                    }
+                    if Runner.isHostKeyRejected(error) {
+                        logger.error("VM \(vmName): host key verification failed during \(healthCheckDescriptor): \(Self.hostKeyRejection)")
+                        let message = "host key verification failed"
+                        await state.markFailed(message: message)
+                        await onFailure(message)
                         return
                     }
                     consecutiveProbeErrors += 1
@@ -451,6 +481,17 @@ struct VMLifecycle: Sendable {
         return UInt64(nanos)
     }
 
+    private func guestSSHSetup() -> GuestSSHSetup {
+        GuestSSHSetup(
+            tart: tart,
+            ssh: config.vm.ssh,
+            image: config.vm.source.resolvedSource,
+            files: sshFiles,
+            pollInterval: sshWaitInterval,
+            logger: logger
+        )
+    }
+
     private func applyVMConfigIfNeeded(name: String, vm: Config.VM) async throws {
         let hardware = vm.hardware
         let display: Tart.Display? = hardware?.display.map {
@@ -481,7 +522,7 @@ struct VMLifecycle: Sendable {
         return platform
     }
 
-    private func waitForSSH(ssh: SSHClient, name vmName: String) async -> Bool {
+    private func waitForSSH(ssh: SSHClient, name vmName: String) async -> SSHWait {
         var attempt = 0
         var stoppedChecks = 0
         let maxRetries = ssh.config.resolvedConnectMaxRetries
@@ -496,7 +537,7 @@ struct VMLifecycle: Sendable {
                 let statusErrorLabel = lastStatusError ?? "none"
                 let sshErrorLabel = lastSSHError ?? "none"
                 logger.warning("SSH not ready after \(maxRetries) attempts (lastStatus=\(statusLabel), statusError=\(statusErrorLabel), sshError=\(sshErrorLabel)), restarting VM")
-                return false
+                return .notReady
             }
             attempt += 1
             do {
@@ -508,18 +549,18 @@ struct VMLifecycle: Sendable {
                     let reason = status == .missing ? "missing" : "stopped"
                     if status == .missing {
                         logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), restarting VM")
-                        return false
+                        return .notReady
                     }
                     stoppedChecks += 1
                     if stoppedChecks >= 5 {
                         logger.warning("VM \(vmName) not running (\(reason)) after \(stoppedChecks) checks, restarting VM")
-                        return false
+                        return .notReady
                     }
                     logger.info("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), retrying")
                     do {
                         try await Task.sleep(nanoseconds: Self.nanos(from: sshWaitInterval))
                     } catch {
-                        return false
+                        return .notReady
                     }
                     continue
                 }
@@ -532,10 +573,14 @@ struct VMLifecycle: Sendable {
                 stoppedChecks = 0
                 lastSSHError = nil
                 logger.info("SSH ready after \(attempt) attempt(s)")
-                return true
+                return .ready
             } catch {
                 lastSSHError = String(describing: error)
                 logger.debug("SSH checkConnection failed (attempt \(attempt)): \(String(describing: error))")
+                if Runner.isHostKeyRejected(error) {
+                    logger.error("VM \(vmName): host key verification failed: \(Self.hostKeyRejection); not trying again")
+                    return .hostKeyRejected
+                }
                 if !loginRejectionLogged, Runner.isSSHLoginRejected(error) {
                     loginRejectionLogged = true
                     logger.warning("SSH login rejected for \(ssh.config.user)@\(ssh.host), check vm.ssh.user and vm.ssh.password")
@@ -544,7 +589,7 @@ struct VMLifecycle: Sendable {
                 do {
                     try await Task.sleep(nanoseconds: Self.nanos(from: sshWaitInterval))
                 } catch {
-                    return false
+                    return .notReady
                 }
             }
         }
@@ -637,6 +682,10 @@ struct VMLifecycle: Sendable {
             do {
                 return try await ssh.exec(command: command)
             } catch {
+                if Runner.isHostKeyRejected(error) {
+                    logger.error("host key verification failed during \(stage): \(Self.hostKeyRejection); not trying again")
+                    throw error
+                }
                 if await retrySSHIfNeeded(error: error, stage: stage, attempt: &attempt) {
                     continue
                 }

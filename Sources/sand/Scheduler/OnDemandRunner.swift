@@ -31,6 +31,7 @@ struct OnDemandRegistration: Sendable {
 enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
     case ipNotReady
     case sshNotReady
+    case untrusted(String)
 
     var description: String {
         switch self {
@@ -38,6 +39,8 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
             return "the VM got no IP address"
         case .sshNotReady:
             return "SSH to the VM did not become ready"
+        case .untrusted(let reason):
+            return "the VM could not be verified: \(reason)"
         }
     }
 
@@ -78,11 +81,13 @@ struct OnDemandRunner: Sendable {
                 throw OnDemandRunnerError.ipNotReady
             case .sshNotReady:
                 throw OnDemandRunnerError.sshNotReady
+            case .untrusted(let reason):
+                throw OnDemandRunnerError.untrusted(reason)
             }
             stage = "preRun"
             try await lifecycle.runPreRun(ssh: ssh)
             let healthCheckState = HealthCheckState()
-            healthCheck = lifecycle.startHealthCheck(name: vm, state: healthCheckState) { [events] message in
+            healthCheck = lifecycle.startHealthCheck(name: vm, state: healthCheckState, identity: ssh.identity) { [events] message in
                 await events.healthCheckFailed(message)
             }
             stage = "install runner"

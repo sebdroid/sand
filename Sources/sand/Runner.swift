@@ -54,6 +54,10 @@ struct Runner: Sendable {
     static let defaultHealthCheckProbeTimeout: TimeInterval = 60
     static let healthCheckMaxProbeErrors = 3
 
+    var sshFiles: SSHFileStore? {
+        lifecycle.sshFiles
+    }
+
     enum RunnerError: LocalizedError {
         case missingGitHub
         case missingScript
@@ -105,7 +109,8 @@ struct Runner: Sendable {
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
         carriedRuns: Int = 0,
-        restartBackoff: RestartBackoffPolicy = .standard
+        restartBackoff: RestartBackoffPolicy = .standard,
+        sshFiles: SSHFileStore? = nil
     ) {
         self.tart = tart
         self.restartBackoff = RestartBackoff(policy: restartBackoff)
@@ -139,7 +144,8 @@ struct Runner: Sendable {
             sshWaitInterval: sshWaitInterval,
             healthCheckProbeTimeout: healthCheckProbeTimeout,
             logger: logger,
-            vmLogger: vmLogger
+            vmLogger: vmLogger,
+            sshFiles: sshFiles
         )
     }
 
@@ -296,6 +302,10 @@ struct Runner: Sendable {
             await scheduleRestart(reason: .sshNotReady)
             await shutdownCoordinator.cleanup(reason: "ssh not ready")
             return .ran
+        case .untrusted:
+            await scheduleRestart(reason: .stageFailed("ssh verify"))
+            await shutdownCoordinator.cleanup(reason: "ssh verify failed")
+            return .ran
         }
         if let drain, await drain.draining {
             await shutdownCoordinator.cleanup(reason: "reload drain: not running preRun")
@@ -313,7 +323,7 @@ struct Runner: Sendable {
         }
         let healthCheckState = HealthCheckState()
         logger.debug("healthCheck task preparing (vm=\(name))")
-        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState) { [control] _ in
+        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity) { [control] _ in
             await control.terminateProvisioning()
         }
         await control.setHealthCheckTask(healthCheckTask)
@@ -495,7 +505,15 @@ struct Runner: Sendable {
               ["ssh", "scp"].contains(command.first) else {
             return false
         }
-        return !isSSHLoginRejected(error)
+        return !isSSHLoginRejected(error) && !isHostKeyRejected(error)
+    }
+
+    // OpenSSH's words when the VM presents a key other than the pinned one. Asking again would only ask the same machine.
+    static func isHostKeyRejected(_ error: Error) -> Bool {
+        guard case let .failed(exitCode, _, stderr, command)? = error as? ProcessRunnerError else {
+            return false
+        }
+        return exitCode == 255 && ["ssh", "scp"].contains(command.first) && stderr.contains("Host key verification failed")
     }
 
     static func isSSHLoginRejected(_ error: Error) -> Bool {

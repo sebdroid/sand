@@ -168,6 +168,25 @@ struct Tart: Sendable {
         return value
     }
 
+    /// Runs a command in the guest through the Tart guest agent instead of the network. With standard input it passes
+    /// `-i`, which streams that input to the command until it ends. The agent logs the command line in the guest, so
+    /// anything secret goes on standard input.
+    func exec(name: String, command: [String], standardInput: StandardInput? = nil) async throws -> ProcessResult {
+        let arguments = ["exec"] + (standardInput == nil ? [] : ["-i"]) + [name] + command
+        logger.debug("tart exec \(name) \(command.first ?? "")")
+        let result = try await processRunner.run(
+            executable: "tart",
+            arguments: arguments,
+            environment: [:],
+            outputLimit: Self.execOutputLimit,
+            standardInput: standardInput,
+            wait: true
+        )
+        return result ?? ProcessResult(stdout: "", stderr: "", exitCode: 0)
+    }
+
+    static let execOutputLimit = 64 * 1024
+
     func stop(name: String, timeout: Int? = nil) async throws {
         var arguments = ["stop", name]
         if let timeout {
