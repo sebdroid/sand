@@ -21,7 +21,7 @@ struct DestroyTests {
         let tart: Tart
         let registrations: FakeRegistrations
         let directory: URL
-        let made = Mutex(false)
+        let made = Mutex<[AppIdentity]>([])
 
         init() async throws {
             host = FakeVMHost(vmName: "unused", tracksClones: true, log: log)
@@ -47,8 +47,8 @@ struct DestroyTests {
                 validationErrors: validationErrors,
                 tart: tart,
                 stateDirectory: directory,
-                registrations: {
-                    self.made.withLock { $0 = true }
+                registrations: { app in
+                    self.made.withLock { $0.append(app) }
                     return self.registrations
                 },
                 logger: logger
@@ -67,7 +67,7 @@ struct DestroyTests {
 
         #expect(!s.host.isListed("warm"))
         #expect(!FileManager.default.fileExists(atPath: s.directory.path))
-        #expect(!s.made.withLock { $0 })
+        #expect(s.made.withLock { $0 }.isEmpty)
     }
 
     @Test func itDeletesARecordedRegistrationBeforeTheVMAndDropsTheRecord() async throws {
@@ -95,6 +95,7 @@ struct DestroyTests {
         #expect(!s.host.isListed("warm"))
         #expect(s.host.isRunning(Self.od1))
         #expect(s.log.count("DELETE") == 0)
+        #expect(s.made.withLock { $0 }.isEmpty)
         _ = holder
     }
 
@@ -116,6 +117,32 @@ struct DestroyTests {
         #expect(try s.index("DELETE 42") < s.index("tart stop \(Self.od1)"))
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.isEmpty == true)
         #expect(s.host.isListed("warm"))
+    }
+
+    @Test func theRegistrationsOfAnAppAreMadeOnceAtItsFirstRequestAndOnlyForAnAppAskedAbout() async throws {
+        let s = try await Setup()
+        try await s.runVM(Self.od1)
+        try await s.runVM("macos-27-od2")
+        try s.writeState(OnDemandState(pid: 1, runners: [
+            SchedulerFixture.record(Self.od1),
+            SchedulerFixture.record("macos-27-od2", runnerName: "macos-27-3c4d5", runnerId: 43),
+        ]))
+
+        try await s.destroy()
+
+        #expect(s.made.withLock { $0 } == [AppIdentity(apiURL: "https://api.github.com", app: .appId(1))])
+        #expect(s.log.count("DELETE 42") == 1 && s.log.count("DELETE 43") == 1)
+    }
+
+    @Test func recordsThatNeedNoRequestLoadNoKey() async throws {
+        let s = try await Setup()
+        try await s.runVM(Self.od1)
+        try s.writeState(OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1, registrationGone: true)]))
+
+        try await s.destroy()
+
+        #expect(!s.host.isListed(Self.od1))
+        #expect(s.made.withLock { $0 }.isEmpty)
     }
 
     @Test func aRecentCloningRecordWhoseVMIsMissingStaysForALaterDestroy() async throws {
@@ -202,7 +229,7 @@ struct DestroyTests {
         try await s.destroy()
 
         #expect(FileManager.default.fileExists(atPath: url.path))
-        #expect(s.log.count("DELETE") == 0 && !s.made.withLock { $0 })
+        #expect(s.log.count("DELETE") == 0 && s.made.withLock { $0 }.isEmpty)
         #expect(!s.host.isListed("warm"))
     }
 
@@ -220,6 +247,7 @@ struct DestroyTests {
         #expect(s.host.isRunning("warm"))
         #expect(s.log.count("DELETE") == 0)
         #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(s.made.withLock { $0 }.isEmpty)
         holder.release()
     }
 
@@ -260,7 +288,7 @@ struct DestroyTests {
         let after = WarmVMLock(directory: directory, vm: "warm")
         #expect(after.acquire() == .acquired)
         after.release()
-        #expect(!s.made.withLock { $0 })
+        #expect(s.made.withLock { $0 }.isEmpty)
     }
 
     @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {

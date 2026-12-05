@@ -18,18 +18,23 @@ enum RecordCleanup {
         return Set(keys.compactMap { key in key.app.map { AppIdentity(apiURL: key.apiURL, app: $0) } })
     }
 
-    private static func keyUses(config: Config) -> [GitHubAppKeys.Use] {
-        let sources = Set(((try? GitHubDemandClient.clientKeys(config: config)) ?? []).compactMap {
-            GitHubDemandClient.credential(for: $0, config: config)?.keySource
-        })
+    private static func keyUses(config: Config, clientKeys: [DemandClientKey]) -> [GitHubAppKeys.Use] {
+        let sources = Set(clientKeys.compactMap { GitHubDemandClient.credential(for: $0, config: config)?.keySource })
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
 
     // A recorded runner can need the key of an App that nothing here serves, so the keys not loaded yet are loaded
-    // too. One that cannot be loaded is logged, and the runners recorded for its App are kept until it can.
-    static func registrationApps(config: Config, loaded: GitHubAppKeys, logger: Logger) async -> [RegistrationApp] {
-        let keys = await loaded.adding(keyUses(config: config)) { logger.error($0) }
-        return ((try? GitHubDemandClient.clientKeys(config: config)) ?? []).compactMap { key in
+    // too, or only those of the Apps in `only`. One that cannot be loaded is logged, and the runners recorded for its
+    // App are kept until it can.
+    static func registrationApps(config: Config, loaded: GitHubAppKeys, only: Set<AppIdentity>? = nil, logger: Logger) async -> [RegistrationApp] {
+        let clientKeys = ((try? GitHubDemandClient.clientKeys(config: config)) ?? []).filter { key in
+            guard let only else {
+                return true
+            }
+            return key.app.map { only.contains(AppIdentity(apiURL: key.apiURL, app: $0)) } ?? false
+        }
+        let keys = await loaded.adding(keyUses(config: config, clientKeys: clientKeys)) { logger.error($0) }
+        return clientKeys.compactMap { key in
             guard let credential = GitHubDemandClient.credential(for: key, config: config) else {
                 return nil
             }

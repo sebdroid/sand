@@ -47,17 +47,20 @@ struct Destroy: AsyncParsableCommand {
             logger.warning("\(warning.message)")
         }
         let tart = Tart(processRunner: SystemProcessRunner(), logger: Logger(label: "tart.destroy", minimumLevel: level, sink: logSink))
+        let session = GitHubTransport.makeDemandSession()
+        let credentials = GitHubCredentialCache()
+        let holds = GitHubHolds()
         try await Self.destroy(
             config: config,
             validationErrors: errors,
             tart: tart,
             stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
-            registrations: {
+            registrations: { app in
                 GitHubRegistrations(
-                    apps: await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), logger: logger),
-                    session: GitHubTransport.makeDemandSession(),
-                    credentials: GitHubCredentialCache(),
-                    holds: GitHubHolds()
+                    apps: await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), only: [app], logger: logger),
+                    session: session,
+                    credentials: credentials,
+                    holds: holds
                 )
             },
             logger: logger
@@ -82,7 +85,7 @@ struct Destroy: AsyncParsableCommand {
         validationErrors: [String],
         tart: Tart,
         stateDirectory: URL,
-        registrations: () async -> RunnerRegistrations,
+        registrations: @escaping @Sendable (AppIdentity) async -> RunnerRegistrations,
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
@@ -90,12 +93,12 @@ struct Destroy: AsyncParsableCommand {
         let warmDirectory = WarmRecords.directory(stateDirectory: stateDirectory)
         let warmScan = WarmRecords.scan(directory: warmDirectory, vms: Set(warmNames))
         let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)
-        let shared: RunnerRegistrations? = stateExists || !warmScan.vms.isEmpty ? await registrations() : nil
+        let shared = AppRegistrations(make: registrations)
         let apps = RecordCleanup.apps(config: config)
         async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
         var recordsError: DestroyError?
         var left: [String] = []
-        if stateExists, let shared {
+        if stateExists {
             do {
                 left = try await destroyRecords(
                     config: config,
@@ -167,7 +170,7 @@ struct Destroy: AsyncParsableCommand {
         scan: WarmRecords.Scan,
         directory: URL,
         tart: Tart,
-        registrations: RunnerRegistrations?,
+        registrations: RunnerRegistrations,
         apps: Set<AppIdentity>,
         deadline: Duration,
         logger: Logger
@@ -204,9 +207,6 @@ struct Destroy: AsyncParsableCommand {
                 logger.error("\(message); leaving VM \(vm) alone")
                 outcome.keep.insert(vm)
                 outcome.unchecked.append(vm)
-                continue
-            }
-            guard let registrations else {
                 continue
             }
             let found = scan.found.filter { $0.record.vm == vm }
@@ -330,5 +330,48 @@ struct Destroy: AsyncParsableCommand {
         }
         await records.flush()
         return left.sorted()
+    }
+}
+
+// Each App's registrations are made at its first request, so no key is loaded for an App that nothing is asked about,
+// and every request of one App waits for the same one.
+actor AppRegistrations: RunnerRegistrations {
+    private let make: @Sendable (AppIdentity) async -> RunnerRegistrations
+    private var made: [AppIdentity: Task<RunnerRegistrations, Never>] = [:]
+
+    init(make: @escaping @Sendable (AppIdentity) async -> RunnerRegistrations) {
+        self.make = make
+    }
+
+    func register(apiURL: String, app: GitHubApp, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
+        await registrations(AppIdentity(apiURL: apiURL, app: app)).register(apiURL: apiURL, app: app, scope: scope, name: name, labels: labels, runnerGroup: runnerGroup)
+    }
+
+    func delete(_ registration: RecordedRegistration) async -> DeleteAnswer {
+        await registrations(registration.identity).delete(registration)
+    }
+
+    func check(_ registration: RecordedRegistration) async -> RunnerCheck {
+        await registrations(registration.identity).check(registration)
+    }
+
+    func find(_ registration: RecordedRegistration) async -> NameLookup {
+        await registrations(registration.identity).find(registration)
+    }
+
+    private func registrations(_ app: AppIdentity) async -> RunnerRegistrations {
+        if let task = made[app] {
+            return await task.value
+        }
+        let make = self.make
+        let task = Task { await make(app) }
+        made[app] = task
+        return await task.value
+    }
+}
+
+private extension RecordedRegistration {
+    var identity: AppIdentity {
+        AppIdentity(apiURL: apiURL, app: app)
     }
 }

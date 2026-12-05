@@ -139,7 +139,7 @@ sand records every on-demand VM in `~/.local/state/sand/on-demand.json` before i
 
 At start, sand removes the registration and then the VM of every recorded runner, while the warm runners start at once. A recorded VM whose runner may still be running a job is kept, and it holds its slot until GitHub lets sand delete the registration. `sand destroy` does the same for every record, and exits 1 if a record stays or another `sand run` holds the file. If the file cannot be read, a `sand run` with on-demand routes refuses to start, says how to recover, and exits 78.
 
-A recorded runner may belong to an App that none of the served routes use, for example after `--only` or a change to the config. So when sand serves on-demand routes or finds runners that an earlier run recorded, it also loads the keys of the config's other Apps, and `sand destroy` does the same. A key that cannot be loaded this way is only logged, and sand keeps the records of that App's runners until it can load the key.
+A recorded runner may belong to an App that none of the served routes use, for example after `--only` or a change to the config. So when sand serves on-demand routes or finds runners that an earlier run recorded, it also loads the keys of the config's other Apps. `sand destroy` loads an App's key only when it asks GitHub about one of that App's runners. A key that cannot be loaded this way is only logged, and sand keeps the records of that App's runners until it can load the key.
 
 ### Shutdown
 

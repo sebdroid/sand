@@ -530,7 +530,7 @@ struct ToolCacheDiskTests {
             validationErrors: [],
             tart: Tart(processRunner: host, logger: logger),
             stateDirectory: TemporaryFolders.path("state"),
-            registrations: { FakeRegistrations(log: EventLog()) },
+            registrations: { _ in FakeRegistrations(log: EventLog()) },
             logger: logger
         )
 
