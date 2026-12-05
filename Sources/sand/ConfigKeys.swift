@@ -11,7 +11,7 @@ indirect enum ConfigKeys: Sendable {
     case list(ConfigKeys)
     case value
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval"]
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "hostMemoryReserveGb", "memoryCheck"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),

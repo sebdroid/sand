@@ -208,4 +208,36 @@ struct ConfigTests {
             #expect(throws: Never.self, "\(file)") { try Config.load(path: fixtures.appendingPathComponent(file).path) }
         }
     }
+
+    @Test func theMemoryKeysParseWithTheirDefaultsAndExpandedKeepsThem() throws {
+        let runner = """
+        runners:
+          - name: slot
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+        """
+        let plain = try Config.load(path: writeTempFile(contents: runner).path)
+        #expect(plain.hostMemoryReserveGb == nil && plain.memoryCheck == nil)
+        #expect(plain.resolvedHostMemoryReserveGb == HostMemory.defaultReserveGb && plain.resolvedMemoryCheck)
+
+        let set = try Config.load(path: writeTempFile(contents: runner + "\nhostMemoryReserveGb: 4\nmemoryCheck: false\n").path)
+        #expect(set.hostMemoryReserveGb == 4 && set.memoryCheck == false)
+        #expect(set.resolvedHostMemoryReserveGb == 4 && !set.resolvedMemoryCheck)
+        #expect(set.keyIssues.isEmpty)
+
+        #expect(throws: (any Error).self) { try Config.load(path: writeTempFile(contents: runner + "\nhostMemoryReserveGb: 2.5\n").path) }
+    }
+
+    @Test func theFullFixturesSetBothMemoryKeys() throws {
+        let fixtures = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("fixtures")
+        let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
+        let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
+
+        #expect(runners.hostMemoryReserveGb == 0 && runners.memoryCheck == true)
+        #expect(types.hostMemoryReserveGb == 4 && types.memoryCheck == true)
+    }
 }

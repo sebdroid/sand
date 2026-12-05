@@ -81,6 +81,13 @@ import Yams
         #expect(found.summary == "pollInterval changed.")
     }
 
+    @Test func theMemoryKeysAreNoticed() {
+        let reserve = change("pollInterval: 30s\n", "pollInterval: 30s\nhostMemoryReserveGb: 4\n")
+        #expect(!reserve.isEmpty)
+        #expect(reserve.summary == "hostMemoryReserveGb changed.")
+        #expect(change("hostMemoryReserveGb: 4\nmemoryCheck: true\n", "hostMemoryReserveGb: 2\nmemoryCheck: false\n").summary == "hostMemoryReserveGb and memoryCheck changed.")
+    }
+
     @Test func aCommentALayoutChangeOrAnXKeyIsNoChange() {
         let old = "runners:\n  - name: slot\n    vm: { source: { type: local, name: golden } }\n    provisioner: { type: script, config: { run: \"true\" } }\n"
         let new = """
@@ -214,6 +221,8 @@ import Yams
 
     static let base = """
         pollInterval: 1m
+        hostMemoryReserveGb: 2
+        memoryCheck: true
         defaults:
           vm:
         \(vm(indent: 4))
@@ -338,6 +347,8 @@ import Yams
         "runners": leaves(ConfigKeys.runnerEntry(provisionerType: "github"), [.key("runners"), .index(0)])
             + leaves(ConfigKeys.runnerEntry(provisionerType: "script"), [.key("runners"), .index(1)]),
         "script": leaves(ConfigKeys.scriptEntry, [.key("script"), .index(0)]),
+        "hostMemoryReserveGb": [[.key("hostMemoryReserveGb")]],
+        "memoryCheck": [[.key("memoryCheck")]],
     ]
 
     static func node(at path: ArraySlice<Step>, in node: Node?) -> Node? {
