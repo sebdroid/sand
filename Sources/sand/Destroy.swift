@@ -26,8 +26,8 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
 struct Destroy: AsyncParsableCommand {
     static let recordsDeadline: Duration = .seconds(60)
 
-    @Option(name: .shortAndLong)
-    var config: String = Config.defaultPath
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
+    var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
 
@@ -36,9 +36,10 @@ struct Destroy: AsyncParsableCommand {
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand.destroy", minimumLevel: level, sink: logSink)
         try DependencyChecker.requireCommands(["tart"])
-        let config = try Config.loadForCommand(path: config)
+        let path = try Self.configPath(self.config, lookup: ConfigLookup(), logger: logger)
+        let config = try Config.loadForCommand(path: path)
         let issues = ConfigValidator().validate(config)
-        let errors = CommandFailure(configErrorsIn: issues, path: self.config)?.problems ?? []
+        let errors = CommandFailure(configErrorsIn: issues, path: path)?.problems ?? []
         for warning in issues where errors.isEmpty && warning.severity == .warning {
             logger.warning("\(warning.message)")
         }
@@ -58,6 +59,15 @@ struct Destroy: AsyncParsableCommand {
             },
             logger: logger
         )
+    }
+
+    static func configPath(_ config: String?, lookup: ConfigLookup, logger: Logger) throws -> String {
+        let location = ConfigLocation.lookup(config, in: lookup)
+        let path = try location.path()
+        if case .found = location {
+            logger.info("config \(path)")
+        }
+        return path
     }
 
     // Warm VMs go as today unless the config has validation errors. Recorded on-demand runners are handled even

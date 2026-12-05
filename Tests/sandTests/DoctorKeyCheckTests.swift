@@ -117,7 +117,7 @@ import Testing
         """
         let path = try writeTempFile(contents: yaml, suffix: ".yml").path
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-        let issues = try await Doctor.parse(["--config", path]).checkConfig(at: path, explicit: true)
+        let issues = try await Doctor.parse(["--config", path]).checkConfig(.given(path))
         #expect(issues == [.init(severity: .error, message: "runner mac-1: provisioner.config.privateKeyCommand: /usr/bin/true printed nothing on standard output")])
     }
 }

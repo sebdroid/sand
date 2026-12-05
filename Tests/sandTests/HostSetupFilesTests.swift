@@ -16,8 +16,8 @@ struct HostSetupFilesTests {
     struct Script {
         let lines: [String]
 
-        init(_ name: String) throws {
-            let text = try String(contentsOf: HostSetupFilesTests.directory.appendingPathComponent(name), encoding: .utf8)
+        init(_ name: String, in directory: URL = HostSetupFilesTests.directory) throws {
+            let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
             lines = text.components(separatedBy: "\n")
         }
 
@@ -74,11 +74,11 @@ struct HostSetupFilesTests {
         return true
     }
 
-    static func run(_ executable: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
+    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.currentDirectoryURL = directory
+        process.currentDirectoryURL = folder
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -334,15 +334,140 @@ struct HostSetupFilesTests {
         #expect(bootstrap.body(of: "run_started_since").contains { $0.contains("/ === sand run start ===$/") })
     }
 
-    @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyIsMissing() throws {
+    @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyFileIsMissingOnTheFileRoute() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
         #expect(Self.inOrder(bootstrap.body(of: "read_store"), [
-            "[[ -n $config_source && -z $key_source ]] && ! as_user test -f \"$run_home/.config/sand/github-app.pem\"; then",
+            "[[ $key_route == file && -n $config_source && -z $key_source ]] && ! as_user test -f \"$run_home/.config/sand/github-app.pem\"; then",
             "die",
             "find_aws_cli",
         ]))
         #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["read_store", "place_file"]))
+    }
+
+    // MARK: The key's route
+
+    @Test func theKeyRouteIsFileUnlessChosenAndAnythingElseStopsBeforeAnyChange() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let check = try #require(bootstrap.index(of: "[[ $key_route == (file|command) ]] || die \"--key-route must be file or command, not $key_route\""))
+        let phases = try #require(bootstrap.index(of: "case $phase in", after: check))
+
+        #expect(bootstrap.index(of: "key_route=file") != nil)
+        #expect(bootstrap.contains("        --key-route) key_route=$2 ;;"))
+        #expect(bootstrap.matches(#"^    --phase\|.*\|--key-route\|.*\)$"#))
+        #expect(check < phases)
+        #expect(bootstrap.lines.contains { $0.hasPrefix("  --key-route ROUTE ") })
+    }
+
+    @Test func theCommandRouteRefusesTheKeySecretSinceItWouldFetchAKeyNothingWrites() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let refusal = try #require(bootstrap.lines.firstIndex { $0.hasPrefix("[[ $key_route == file || -z $key_secret ]] || die ") })
+        let phases = try #require(bootstrap.index(of: "case $phase in", after: refusal))
+
+        #expect(bootstrap.lines[refusal].contains("--key-route command never writes"))
+        #expect(refusal < phases)
+    }
+
+    @Test func theCommandRouteReadsNoKeyFromAPrefixStore() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "select_store"), [
+            "key_source=$store_prefix/github-app-private-key",
+            "key_source=$key_secret",
+            "[[ $key_route == file ]] || key_source=",
+            "--runner-prefix",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["[[ -z $key_source ]] || place_file \"$work/github-app.pem\""]))
+    }
+
+    @Test func theConfigIsCheckedAgainstTheRouteAfterItIsReadAndAlsoWithoutAStore() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let read = bootstrap.body(of: "read_store")
+
+        #expect(Self.inOrder(read, ["if [[ -n $store_kind ]]; then", "fill_runner_prefix \"$work/sand.yml\"", "  fi", "  check_key_route", "}"]))
+        #expect(!read.contains("  [[ -n $store_kind ]] || return 0"))
+        #expect(Self.inOrder(bootstrap.lines, ["  all)", "read_store", "refuse_unasked_restart", "phase_install"]))
+    }
+
+    @Test func theCommandRouteStopsWhileAnEntryStillNamesAKeyFile() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "check_key_route")
+
+        #expect(Self.inOrder(check, [
+            "if [[ $key_route == command ]]; then",
+            "! planned_config_sets privateKeyPath || die \"--key-route command writes no key file, but sand.yml names a key with privateKeyPath;",
+            "if planned_config_sets privateKeyCommand; then",
+            "note \"sand.yml names every key with privateKeyCommand, so configure fetches no key and writes no key file\"",
+            "\n    else\n",
+            "note \"--key-route command, so configure fetches no key and writes no key file; sand.yml names no key with privateKeyCommand\"",
+            "\n    fi\n  elif [[ -n $key_source ]]",
+        ]))
+    }
+
+    @Test func theFileRouteStopsWhenTheKeyFileItWouldWriteIsOneTheConfigNeverReads() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "check_key_route")
+
+        #expect(Self.inOrder(check, [
+            "elif [[ -n $key_source ]] && ! planned_config_sets privateKeyPath && planned_config_sets privateKeyCommand; then",
+            "die \"sand.yml names every key with privateKeyCommand, and sand loads a key only from where the config names it,",
+            "run with --key-route command",
+        ]))
+    }
+
+    @Test func theKeySettingIsFoundOutsideCommentsByAReaderThatTakesAllItsInput() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let sets = bootstrap.body(of: "sets_key").joined(separator: "\n")
+
+        #expect(sets.contains("awk -v key=\"$1\" '{ sub(/(^|[ \\t])#.*/, \"\") }"))
+        #expect(sets.contains(#"$0 ~ "(^|[ \t{,])[\"\047]?" key "[\"\047]?[ \t]*:""#))
+        #expect(!sets.contains("grep"))
+        #expect(Self.inOrder(bootstrap.body(of: "config_sets"), ["sudo -u \"$1\" -H env \"PATH=$PATH\" cat \"$2\" 2>/dev/null | sets_key \"$3\""]))
+        #expect(Self.inOrder(bootstrap.body(of: "planned_config_sets"), [
+            "if [[ -f $work/sand.yml ]]; then",
+            "sets_key \"$1\" <\"$work/sand.yml\"",
+            "else",
+            "config_sets \"$run_user\" \"$run_home/sand.yml\" \"$1\"",
+        ]))
+    }
+
+    @Test func configureNeitherLooksForNorRemovesAKeyFileItDidNotWrite() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let configure = bootstrap.body(of: "phase_configure")
+
+        #expect(Self.inOrder(configure, [
+            "[[ -z $key_source ]] || place_file \"$work/github-app.pem\" \"$config_dir/github-app.pem\" 400",
+            "[[ -z $config_source ]] || place_file \"$work/sand.yml\" \"$config\" 600",
+            "note \"validating $config\"",
+        ]))
+        #expect(!configure.contains("test -f \"$config_dir/github-app.pem\""))
+        #expect(!bootstrap.matches(#"\brm\b.*github-app\.pem"#))
+    }
+
+    @Test func aKeyFileTheConfigDoesNotNameIsNoPartOfWhatSandRunsFrom() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "runner_state"), [
+            "if config_sets \"$user\" \"$home/sand.yml\" privateKeyPath; then",
+            "print -r -- \"github-app.pem $(user_file_sha \"$user\" \"$home/.config/sand/github-app.pem\")\"",
+            "fi",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "planned_runner_state"), [
+            "print -r -- \"sand.yml",
+            "if ! planned_config_sets privateKeyPath; then",
+            "return 0",
+            "elif [[ -f $work/github-app.pem ]]; then",
+        ]))
+    }
+
+    @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
+        let verify = try Script("sand-host-bootstrap.sh").body(of: "phase_verify")
+
+        #expect(Self.inOrder(verify, [
+            "if config_sets \"$run_user\" \"$config\" privateKeyCommand; then",
+            "note \"sand doctor, which loads each key and so runs each privateKeyCommand as $run_user\"",
+            "else",
+            "note \"sand doctor\"",
+            "as_user sand doctor --config \"$config\"",
+        ]))
     }
 
     @Test func theStoreOptionsAreCheckedBeforePrepareSoPhaseAllFailsBeforeALongInstall() throws {
@@ -380,7 +505,7 @@ struct HostSetupFilesTests {
 
         #expect(bootstrap.index(of: "  as_user sand doctor --config \"$config\"") != nil)
         #expect(!bootstrap.matches(#"(as_user +|^\s*|[;&|(]\s*)(\S*/)?sand doctor(?! --config)"#))
-        for guide in ["headless-mac.md", "ec2-mac.md"] {
+        for guide in ["headless-mac.md", "ec2-mac.md", "signed-in-mac.md"] {
             let lines = try String(contentsOf: docs.appendingPathComponent(guide), encoding: .utf8).components(separatedBy: "\n")
             #expect(lines.contains { $0.contains("sand doctor --config") }, "\(guide)")
             #expect(!lines.contains { $0.range(of: "sand doctor(`|\\)|$)", options: .regularExpression) != nil }, "\(guide)")
@@ -430,6 +555,51 @@ struct HostSetupFilesTests {
     }
 
     // MARK: user-data.sh
+
+    @Test func userDataLeavesEveryChoiceToALineThatIsCommentedInOrOutWithTheSameDefaults() throws {
+        let userData = try Script("user-data.sh")
+        let commented = ["#SSM_PREFIX=/sand/prod", "#SECRETS_PREFIX=sand/prod", "#KEY_SECRET=sand/prod/github-app-private-key",
+                         "#CONFIG_SECRET=sand/prod/sand.yml", "#KEY_COMMAND=1", "#SOFTNET=1"]
+        let firstCode = try #require(userData.index(of: "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
+
+        for line in commented + ["KEY_FILE=1", "BLOCK_IMDS=1"] {
+            let index = try #require(userData.index(of: line), "\(line)")
+            #expect(index < firstCode && Script.isComment(userData.lines[index - 1]), "\(line)")
+        }
+        // With set -u, a variable whose line is commented out stops the script unless it is read with a default. Only an
+        // args+= line, which runs after a check that read the variable with one, reads it bare.
+        for name in ["SSM_PREFIX", "SECRETS_PREFIX", "KEY_SECRET", "CONFIG_SECRET", "KEY_FILE", "KEY_COMMAND", "SOFTNET", "BLOCK_IMDS"] {
+            let unguarded = userData.code.filter { $0.range(of: "\\$\(name)\\b|\\$\\{\(name)\\}", options: .regularExpression) != nil }
+            #expect(unguarded.allSatisfy { $0.hasPrefix("  args+=(") }, "\(name): \(unguarded)")
+        }
+        #expect(userData.contains("if [[ ${BLOCK_IMDS:-0} == 1 ]]; then"))
+        #expect(userData.contains("if [[ ${SOFTNET:-0} == 1 ]]; then"))
+    }
+
+    @Test func userDataStopsUnlessExactlyOneStoreAndOneKeyRouteAreLeftIn() throws {
+        let userData = try Script("user-data.sh")
+        let download = try #require(userData.firstCodeIndex(containing: "curl $curl_opts"))
+        let stores = try #require(userData.index(of: "stores=(${SSM_PREFIX:+ssm} ${SECRETS_PREFIX:+prefix} ${${KEY_SECRET:-${CONFIG_SECRET:-}}:+secrets})"))
+        let routes = try #require(userData.index(of: "[[ ${KEY_COMMAND:-0} != 1 ]] || routes+=(command)"))
+        let secret = try #require(userData.index(of: "if [[ $routes == command && -n ${KEY_SECRET:-} ]]; then"))
+
+        #expect(userData.index(of: "[[ ${KEY_FILE:-0} != 1 ]] || routes+=(file)") == routes - 1)
+        #expect(userData.lines[routes + 1] == "if (( ${#routes} != 1 )); then")
+        #expect(userData.lines[routes + 2].contains("exactly one of the KEY_FILE and KEY_COMMAND lines"))
+        #expect(userData.lines[routes + 3] == "  exit 1")
+        #expect(userData.lines[stores + 2].contains("exactly one of the SSM_PREFIX line, the SECRETS_PREFIX line, or the KEY_SECRET and CONFIG_SECRET lines"))
+        #expect(userData.lines[stores + 3] == "  exit 1")
+        #expect(userData.lines[secret + 1].contains("comment out the KEY_SECRET line"))
+        #expect(userData.lines[secret + 2] == "  exit 1")
+        #expect(stores < routes && routes < secret && secret < download)
+    }
+
+    @Test func userDataPassesTheCommandRouteOnlyWhenKeyCommandIsLeftIn() throws {
+        let userData = try Script("user-data.sh")
+
+        #expect(Self.inOrder(userData.lines, ["if [[ $routes == command ]]; then", "args+=(--key-route command)", "fi", "exec \"$dir/sand-host-bootstrap.sh\""]))
+        #expect(userData.code.filter { $0.contains("--key-route") } == ["  args+=(--key-route command)"])
+    }
 
     @Test func userDataQuotesItsArgumentsSoAnEmptyValueCannotShiftTheOnesAfterIt() throws {
         let userData = try Script("user-data.sh")

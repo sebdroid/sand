@@ -13,7 +13,7 @@ struct StderrOutputStream: TextOutputStream {
 struct Doctor: AsyncParsableCommand {
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .shortAndLong, help: "Config file to check (default: \(Config.defaultPath)).")
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
     @Flag(name: .long, help: "Also read the queued jobs on each github server and show the route each would get. Sends only GET requests, plus the token mint every run makes.")
     var jobs = false
@@ -49,15 +49,15 @@ struct Doctor: AsyncParsableCommand {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())
         }
-        let configPath = Config.expandPath(config ?? Config.defaultPath)
-        report("- config at \(configPath)")
+        let location = ConfigLocation.lookup(config)
+        report("- config at \(Config.expandPath(location.looked))")
         if jobs {
             let session = GitHubTransport.makeDemandSession()
             let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
-            issues += await checkConfig(at: configPath, explicit: config != nil, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), report: report)
+            issues += await checkConfig(location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), report: report)
             session.finishTasksAndInvalidate()
         } else {
-            issues += await checkConfig(at: configPath, explicit: config != nil, report: report)
+            issues += await checkConfig(location, report: report)
         }
         return issues
     }
@@ -78,8 +78,8 @@ struct Doctor: AsyncParsableCommand {
         let stateDirectory: URL?
     }
 
-    func checkConfig(at path: String, explicit: Bool, jobs: JobCheck? = nil, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
-        let loaded = loadConfig(at: path, explicit: explicit)
+    func checkConfig(_ location: ConfigLocation, jobs: JobCheck? = nil, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
+        let loaded = loadConfig(location)
         var issues = loaded.issues
         var keys = GitHubAppKeys()
         if let config = loaded.config {
@@ -104,9 +104,13 @@ struct Doctor: AsyncParsableCommand {
         return issues + checked.issues
     }
 
-    func loadConfig(at path: String, explicit: Bool) -> (config: Config?, issues: [ConfigValidationIssue]) {
-        if !explicit, !FileManager.default.fileExists(atPath: path) {
-            return (nil, [ConfigValidationIssue(severity: .warning, message: "No config file at \(path); pass --config to check one.")])
+    func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
+        let path: String
+        switch location {
+        case .given(let given), .found(let given):
+            path = Config.expandPath(given)
+        case .notFound:
+            return (nil, [ConfigValidationIssue(severity: .warning, message: "No config file at \(location.looked); pass --config to check one.")])
         }
         do {
             let config = try Config.loadForCommand(path: path)

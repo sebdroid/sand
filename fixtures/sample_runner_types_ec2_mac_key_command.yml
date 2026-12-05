@@ -1,0 +1,21 @@
+runnerTypes:
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
+    organizations: [my-org]
+    runnerGroup: sand

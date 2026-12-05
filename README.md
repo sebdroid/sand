@@ -49,7 +49,9 @@ sand doctor --config config.yml
 sand doctor --jobs --config config.yml
 ```
 
-`--config` defaults to `./sand.yml`.
+Without `--config`, every command uses `./sand.yml` when that file exists, and otherwise `config.yml` in sand's config folder. That folder is `$XDG_CONFIG_HOME/sand` when `XDG_CONFIG_HOME` is set to an absolute path, and `$HOME/.config/sand` otherwise, as the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/) describes. When sand found the file this way, `run` and `destroy` log its full path, `validate` names it in its first line and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A [reload](#reloading-the-config) keeps the file sand started with.
+
+sand keeps its other files in the same kind of folders. The GitHub App key that the setup scripts install goes in `~/.config/sand` next to the config, the record of on-demand runners and the files a reload hands over go in `~/.local/state/sand`, and the runner downloads go in `~/.cache/sand` unless `vm.cache.host` says otherwise. Only the config folder follows `XDG_CONFIG_HOME`. Logs go to the macOS log, and to a file only when you ask for one, as [Logs](#logs) describes.
 
 Exit codes:
 
@@ -58,7 +60,7 @@ Exit codes:
 | 0 | success |
 | 1 | work failed, or `validate` or `doctor` found an error. `destroy` also exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file |
 | 64 | bad command line, including an `--only` name that `run` cannot find in the config (`validate` reports it as an error) |
-| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, the config leaves nothing to serve, or `run` cannot load a GitHub App key. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid (without `--config`, the config is missing when neither default file exists), the config leaves nothing to serve, or `run` cannot load a GitHub App key. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
 | 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM). SIGHUP does not stop `sand run`: it starts a [reload](#reloading-the-config), which never changes the exit code |
 
 When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
@@ -84,7 +86,7 @@ The same program is also asked for its `sand run --help`, and the reload is call
 
 A valid config makes sand drain. It takes no new jobs, removes idle runners from GitHub with the same rule it uses to stop on-demand runners, lets a VM that is already booting finish its boot and removes it before its `preRun`, its runner install or its registration starts, and lets running jobs finish. If GitHub has not confirmed an idle runner's removal after 5 minutes, sand stops waiting for it and leaves it to the shutdown before the restart, as a normal shutdown would. Once nothing runs, sand checks the file once more, stops its VMs as a shutdown would, and restarts itself in the same process (with the same pid) on the new config. If the file goes back to the running config or turns invalid before then, sand calls the reload off and serves as before, without a restart. `stopAfter` counts the runs completed before a reload.
 
-The log says when sand sees a change and what it changes, how many jobs it still waits for (at most once a minute), and when it restarts or calls the reload off. While it waits, queued jobs wait too, so a reload during a long job holds back capacity until that job ends. SIGINT and SIGTERM still stop sand at once. A reload keeps the command line and environment sand was started with, so changing those needs a restart.
+The log says when sand sees a change and what it changes, how many jobs it still waits for (at most once a minute), and when it restarts or calls the reload off. While it waits, queued jobs wait too, so a reload during a long job holds back capacity until that job ends. SIGINT and SIGTERM still stop sand at once. A reload keeps the command line and environment sand was started with, so changing those needs a restart. The one difference is that sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
 
 ## Local test suite
 
@@ -121,19 +123,13 @@ sand keeps only the last 1 MiB of stdout and of stderr from each command it runs
 
 ## Start up on boot
 
-If you want sand to start on boot on a headless Mac, [docs/headless-mac.md](docs/headless-mac.md) describes two ways to do it. The usual one is a launchd daemon with no GUI session. The fallback is a launch agent in the run user's GUI session, with automatic login turned on.
-
-| | launchd daemon (no GUI) | launch agent (GUI session) |
-| --- | --- | --- |
-| Starts | at boot, with nobody logged in | when automatic login signs in the run user |
-| Local network access | usually allowed, since daemons are exempt ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)) | needs the local network setting from the guide, since launch agents are not exempt |
-| Password | the daemon never uses it | automatic login needs the run user's password |
+To start sand at boot on a Mac that nobody signs in to, run it as a launchd daemon as [docs/headless-mac.md](docs/headless-mac.md) describes. To start it whenever you sign in to your own Mac, without `sudo`, run it as a launch agent with the script in [docs/signed-in-mac.md](docs/signed-in-mac.md), which also lists how the two differ.
 
 For EC2 Mac hosts, see [docs/ec2-mac.md](docs/ec2-mac.md).
 
 ## Configuration
 
-Create a `config.yml` and run the CLI with `--config`. 
+Create `~/.config/sand/config.yml`, or keep the config anywhere and pass it with `--config`.
 
 ### VM source
 
