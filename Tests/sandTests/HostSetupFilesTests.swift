@@ -458,6 +458,33 @@ struct HostSetupFilesTests {
         ]))
     }
 
+    // The record lists the key file only when the config that was started names it, and changed_parts reports a line
+    // the record lacks, so a sand that reloaded onto a config naming the key file would otherwise count as changed. A
+    // recorded key line stays, so a key file that changed under a sand whose config named it still counts.
+    @Test func aSandThatLoadedAnotherConfigByItselfRunsOnTheKeyFileChangedBeforeThatLoad() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let state = bootstrap.body(of: "running_state")
+
+        #expect(Self.inOrder(state, [
+            "pem=$run_home/.config/sand/github-app.pem",
+            "line=$(running_sand) || { print -r -- \"$1\"; return 0; }",
+            "for entry in ${(f)1}; do",
+            "sand.yml) lines+=(\"sand.yml $sha\") ;;",
+            "*) lines+=(\"$entry\") ;;",
+            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(served_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
+        ]))
+        #expect(!state.contains { $0.contains("github-app.pem)") })
+        // A rename or a copy that keeps the modification time would hide a new key from %m.
+        #expect(Self.inOrder(bootstrap.body(of: "changed_before"), [
+            "link=$(as_user stat -f %c \"$1\" 2>/dev/null) && target=$(as_user stat -L -f %c \"$1\" 2>/dev/null) || return 1",
+            "[[ $(utc_time $(( link > target ? link : target ))) < $2 ]]",
+        ]))
+        #expect(!bootstrap.contains("stat -L -f %m"))
+        // Both times compare as text, so they need the same form.
+        #expect(bootstrap.body(of: "utc_time").contains("  date -u -r \"$1\" +%Y-%m-%dT%H:%M:%S"))
+        #expect(bootstrap.body(of: "served_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
+    }
+
     @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
         let verify = try Script("sand-host-bootstrap.sh").body(of: "phase_verify")
 

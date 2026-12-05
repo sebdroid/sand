@@ -438,9 +438,11 @@ running_sand() {
 }
 
 # The loaded record $1 with its sand and sand.yml lines as sand itself last reported them, since a reload can change
-# both without this script. A sand too old to report them leaves the record as it is.
+# both without this script. A record made from a config that named no key file has no line for it, but a sand that
+# then loaded another config by itself read the key file that config names, so one changed before that load is the one
+# it runs on. A sand too old to report them leaves the record as it is.
 running_state() {
-  local line sha target sand_sha=none entry
+  local line sha target sand_sha=none entry since loaded pem=$run_home/.config/sand/github-app.pem
   local -a lines=()
   line=$(running_sand) || { print -r -- "$1"; return 0; }
   sha=${line%% *} target=${line#* }
@@ -452,7 +454,20 @@ running_state() {
       *) lines+=("$entry") ;;
     esac
   done
+  if [[ $'\n'$1$'\n' != *$'\n'"sand.yml $sha"$'\n'* && $'\n'$1 != *$'\n'"github-app.pem "* ]] &&
+    since=$(job_started_at "$runner_label") && loaded=$(served_since "$since" "$(sand_log)") && changed_before "$pem" "$loaded"; then
+    lines+=("github-app.pem $(user_file_sha "$run_user" "$pem")")
+  fi
   print -r -- ${(F)lines}
+}
+
+# Whether the run user's file $1 last changed before $2, a UTC time as sand.log writes it. The inode change time is
+# the one that a rename or a copy that keeps the modification time still moves, and pointing a link elsewhere moves
+# the link's own.
+changed_before() {
+  local link target
+  link=$(as_user stat -f %c "$1" 2>/dev/null) && target=$(as_user stat -L -f %c "$1" 2>/dev/null) || return 1
+  [[ $(utc_time $(( link > target ? link : target ))) < $2 ]]
 }
 
 # sand's problems with the sand.yml whose SHA-256 is $1, from its "not applied" lines since the job started.
