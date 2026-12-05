@@ -25,20 +25,24 @@ struct Tart: Sendable {
         let running: Bool
     }
 
-    struct DirectoryMount: Equatable {
+    // Tart groups shares by tag. One unnamed share on a tag is the root of that tag's mount; several on one tag must
+    // all be named, and a later share silently replaces an earlier one of the same name.
+    struct DirectoryMount: Equatable, Sendable {
         let hostPath: String
-        let name: String
+        let name: String?
         let readOnly: Bool
+        var tag: String? = nil
 
         var runArgument: String {
             var options: [String] = []
             if readOnly {
                 options.append("ro")
             }
-            if options.isEmpty {
-                return "\(name):\(hostPath)"
+            if let tag {
+                options.append("tag=\(tag)")
             }
-            return "\(name):\(hostPath):" + options.joined(separator: ",")
+            let share = name.map { "\($0):\(hostPath)" } ?? hostPath
+            return options.isEmpty ? share : "\(share):" + options.joined(separator: ",")
         }
     }
 

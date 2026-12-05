@@ -21,7 +21,7 @@ indirect enum ConfigKeys: Sendable {
             "audio": .value,
         ]),
         "mounts": .list(.map(["host": .value, "name": .value, "mode": .value])),
-        "cache": .map(["host": .value, "name": .value]),
+        "cache": .map(["host": .value, "name": .value, "share": .value, "shareLayout": .value]),
         "run": .map([
             "noGraphics": .value,
             "noClipboard": .value,

@@ -166,6 +166,20 @@ github:
 
 The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) has what those and smaller sizes took in testing, and how to pick sizes and `maxRunners` for the instance you choose.
 
+### Sharing the unpacked runner
+
+To stop copying the runner archive into every VM, turn on `vm.cache.share` for both types at once in `defaults`:
+
+```yaml
+defaults:
+  vm:
+    cache: { host: ~/.cache/sand/actions-runner, share: true }
+```
+
+Both types in the example set `guest`, which the share needs before boot, and neither has a writable `vm.mounts` folder, which would keep the share off for the macOS type. The macOS image mounts the share by itself, and testing found passwordless `sudo` for `admin` in the Ubuntu image, which the Linux mount needs. Measured in testing on one Mac with an Apple M2, macOS 26.7.3, Tart 2.42.0 and runner 2.338.2, putting the runner together from the share took 1.85 seconds in a macOS guest and 0.19 seconds in a Linux guest, where copying the archive in and unpacking it had taken 24 and 21 seconds of a macOS runner's 76 seconds from boot to listening. The key stays out of the example until sand itself has been tested booting runners with it. [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) in the README describes what the guest needs, the fallback and why a job still cannot change the runner later VMs use.
+
+While three ways of putting the runner together from the share are compared, `vm.cache.shareLayout` picks one, for example `cache: { host: ~/.cache/sand/actions-runner, share: true, shareLayout: copy }`. `mixed`, the default, is the layout measured above. `copy` copies the whole runner to the guest's disk and links nothing; on macOS it leaves extended attributes behind, because a plain copy of the whole tree failed on them in testing, and on Linux the copy took 4.0 seconds in testing. `links` copies the top-level files and the runner's three programs with the files of the same name next to them, links every other file in `bin` and the whole of `externals`, and took 1.7 seconds on macOS and 0.29 seconds on Linux in testing. Linking `bin` itself took 0.75 seconds on macOS, but the runner then takes its root from the read-only share and cannot write its log folder, so it never starts. The host's log line for the share and the guest's line once the runner is assembled both name the layout. Which layout stays will be decided after the comparison.
+
 ## The bootstrap script
 
 `docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.

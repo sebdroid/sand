@@ -47,7 +47,7 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
 }
 
 // One on-demand VM from the recheck of its job to the end of run.sh. It reports each step and decides nothing.
-// The runner registers after the tarball is extracted, so the registration exists for the shortest time.
+// The runner registers once it is in the guest, so the registration exists for the shortest time.
 struct OnDemandRunner: Sendable {
     let vm: String
     let job: QueuedJob
@@ -66,12 +66,13 @@ struct OnDemandRunner: Sendable {
         var healthCheck: Task<Void, Never>?
         do {
             try await lifecycle.prepareSource()
+            let share = try await lifecycle.prepareRunnerShare(name: vm)
             stage = "clone"
             let mounts = try await lifecycle.cloneFresh(name: vm, deleteLeftover: false)
             await events.booting()
             stage = "boot"
             let ssh: SSHClient
-            switch try await lifecycle.boot(name: vm, mounts: mounts) {
+            switch try await lifecycle.boot(name: vm, mounts: mounts + (share.map { [$0.mount] } ?? [])) {
             case let .ready(_, _, readySSH):
                 ssh = readySSH
             case .ipNotReady:
@@ -86,12 +87,14 @@ struct OnDemandRunner: Sendable {
                 await events.healthCheckFailed(message)
             }
             stage = "install runner"
-            let platform = try await lifecycle.installRunner(ssh: ssh)
-            stage = "extract"
-            if case let .failed(error) = await lifecycle.runCommands(provisioner.extractCommands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .ignored) {
-                throw error
+            let install = try await lifecycle.installRunner(ssh: ssh, share: share)
+            if !install.assembled {
+                stage = "extract"
+                if case let .failed(error) = await lifecycle.runCommands(provisioner.extractCommands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .ignored) {
+                    throw error
+                }
             }
-            guard let runner = await register(platform: platform) else {
+            guard let runner = await register(platform: install.platform) else {
                 healthCheck?.cancel()
                 return
             }

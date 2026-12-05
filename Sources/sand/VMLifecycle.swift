@@ -29,6 +29,7 @@ struct VMLifecycle: Sendable {
     let imageRefresh: ImageRefreshCoordinator?
     let runnerVersionResolver: GitHubRunnerVersionResolver
     let runnerCache: RunnerCache
+    let guestDetector: GuestOSDetector
     let coordinator: VMShutdownCoordinator
     let control: RunnerControl
     let sshRetryDelays: [TimeInterval]
@@ -181,29 +182,93 @@ struct VMLifecycle: Sendable {
         logger.info("postRun finished")
     }
 
-    func installRunner(ssh: SSHClient) async throws -> String {
+    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
+    // failure here means no share and today's copy, never a VM without a runner.
+    func prepareRunnerShare(name: String) async throws -> RunnerShare? {
+        guard config.provisioner.type == .github, let cache = config.vm.cache, cache.sharesRunner else {
+            return nil
+        }
+        guard let guest = guestDetector.guest(for: config.vm) else {
+            logger.warning("vm.cache.share: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
+            return nil
+        }
+        if guest == .macos, let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
+            logger.warning("vm.cache.share: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
+            return nil
+        }
+        let platform = RunnerRoute.platform(guest)
+        do {
+            try ensureDirectoryExists(runnerCacheDirectory)
+            let tarball = try await resolveVerifiedTarball(platform: platform)
+            let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
+            try Task.checkCancellation()
+            let layout = cache.runnerShareLayout
+            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
+            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
+        } catch where error is CancellationError || Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            logger.warning("vm.cache.share: \(error.localizedDescription); copying the runner into \(name) instead")
+            return nil
+        }
+    }
+
+    func installRunner(ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
-        let directory = config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
-        try ensureDirectoryExists(directory)
-        let tarball: String
+        if let share {
+            if share.platform != platform {
+                logger.warning("vm.cache.share: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
+            } else if try await assembleFromShare(share, ssh: ssh) {
+                return RunnerInstall(platform: platform, assembled: true)
+            }
+        }
+        try ensureDirectoryExists(runnerCacheDirectory)
+        let tarball: VerifiedTarball
+        do {
+            tarball = try await resolveVerifiedTarball(platform: platform)
+        } catch {
+            logger.error("failed to obtain a verified Actions runner: \(String(describing: error))")
+            throw error
+        }
+        _ = try await ssh.copy(localPath: tarball.path, remotePath: GitHubProvisioner.tarballRemotePath)
+        return RunnerInstall(platform: platform, assembled: false)
+    }
+
+    private var runnerCacheDirectory: String {
+        config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
+    }
+
+    private func resolveVerifiedTarball(platform: String) async throws -> VerifiedTarball {
+        let directory = runnerCacheDirectory
         do {
             let release = try await runnerVersionResolver.latestRelease()
             let asset = RunnerAsset(platform: platform, version: release.version)
             guard let digest = release.digests[asset.name] else {
                 throw RunnerCacheError.missingDigest(asset.name)
             }
-            tarball = try await runnerCache.verifiedTarball(directory: directory, asset: asset, digest: digest)
-            logger.info("runner \(release.version) verified at \(tarball)")
+            let path = try await runnerCache.verifiedTarball(directory: directory, asset: asset, digest: digest)
+            logger.info("runner \(release.version) verified at \(path)")
+            return VerifiedTarball(path: path, platform: platform, version: release.version, digest: digest)
         } catch {
             guard let cached = RunnerCache.newestVerifiedTarball(directory: directory, platform: platform) else {
-                logger.error("failed to obtain a verified Actions runner: \(String(describing: error))")
                 throw error
             }
             logger.warning("failed to obtain the latest Actions runner; using verified cached \(cached.version): \(String(describing: error))")
-            tarball = cached.path
+            return VerifiedTarball(path: cached.path, platform: platform, version: cached.version, digest: cached.digest)
         }
-        _ = try await ssh.copy(localPath: tarball, remotePath: GitHubProvisioner.tarballRemotePath)
-        return platform
+    }
+
+    // An ssh exit of 255 that outlasts the retries means SSH itself is down, and the copy would fail the same way.
+    private func assembleFromShare(_ share: RunnerShare, ssh: SSHClient) async throws -> Bool {
+        do {
+            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, layout: share.layout), ssh: ssh, stage: "runner share")
+            logIfNonEmpty(label: "stdout (runner share)", text: result?.stdout ?? "")
+            logger.info("runner \(share.version) put together from the read-only share")
+            return true
+        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
+            logger.warning("vm.cache.share: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
+            return false
+        }
     }
 
     func startHealthCheck(
@@ -704,7 +769,7 @@ struct VMLifecycle: Sendable {
         }
         for mount in options.directoryMounts {
             let mode = mount.readOnly ? "ro" : "rw"
-            logger.info("VM \(name) mount: \(mount.name) <- \(mount.hostPath) (\(mode))")
+            logger.info("VM \(name) mount: \(mount.name ?? "tag \(mount.tag ?? "")") <- \(mount.hostPath) (\(mode))")
         }
     }
 

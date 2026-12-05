@@ -57,6 +57,8 @@ runners:
         refresh: 1d
       cache:
         host: ~/.cache/sand/actions-runner
+        share: false
+        shareLayout: null
       ssh:
         user: admin
         password: admin

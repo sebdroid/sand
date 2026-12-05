@@ -200,6 +200,48 @@ func verifiedRunnerCache(in directory: URL) throws -> URL {
     return cache
 }
 
+/// A tiny archive in the layout of the real runner's, made with the host's tar. `marker` goes into every file, so two
+/// archives of one version can differ.
+func makeRunnerArchive(
+    at archive: URL,
+    marker: String = "",
+    files: [String] = ["run.sh", "config.sh", "env.sh", "safe_sleep.sh", "bin/Runner.Listener", "bin/sub/x", "externals/node24/bin/node"]
+) async throws {
+    let source = TemporaryFolders.path("runner-tree")
+    for file in files {
+        let url = source.appendingPathComponent(file)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("\(file)\(marker)\n".utf8).write(to: url)
+    }
+    for file in ["run.sh", "bin/Runner.Listener", "externals/node24/bin/node"] where files.contains(file) {
+        chmod(source.appendingPathComponent(file).path, 0o755)
+    }
+    _ = try await SystemProcessRunner().run(
+        executable: "/usr/bin/tar",
+        arguments: ["-czf", archive.path, "-C", source.path, "."],
+        environment: ["COPYFILE_DISABLE": "1"],
+        wait: true
+    )
+    try FileManager.default.removeItem(at: source)
+}
+
+/// A runner cache folder holding a real verified archive of each platform, as sand leaves it after a download.
+func runnerArchiveCache(in directory: URL, platforms: [String] = ["osx-arm64"], version: String = "2.330.0") async throws -> URL {
+    let cache = directory.appendingPathComponent("cache")
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    for platform in platforms {
+        let archive = cache.appendingPathComponent(RunnerAsset(platform: platform, version: version).name)
+        try await makeRunnerArchive(at: archive, marker: platform)
+        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+    }
+    return cache
+}
+
+func verifiedTarball(in cache: URL, platform: String = "osx-arm64", version: String = "2.330.0") throws -> VerifiedTarball {
+    let path = cache.appendingPathComponent(RunnerAsset(platform: platform, version: version).name).path
+    return VerifiedTarball(path: path, platform: platform, version: version, digest: try RunnerCache.sha256(ofFileAt: path))
+}
+
 func offlineRunnerVersionResolver() -> GitHubRunnerVersionResolver {
     let offline = URLSessionConfiguration.ephemeral
     offline.protocolClasses = [OfflineRunnerReleases.self]
@@ -228,21 +270,34 @@ final class OnDemandFixture: Sendable {
     let job: QueuedJob
     private let healthy = HealthFlag()
 
-    init(healthCheckDelay: TimeInterval = 3_600, recheck: JobRecheck? = nil, stateCalls: StateFileCalls = .system) async throws {
+    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `share`, `shareLayout`,
+    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers.
+    init(
+        healthCheckDelay: TimeInterval = 3_600,
+        recheck: JobRecheck? = nil,
+        stateCalls: StateFileCalls = .system,
+        cache: URL? = nil,
+        share: Bool? = nil,
+        shareLayout: RunnerShare.Layout? = nil,
+        guest: String? = nil,
+        mounts: [Config.DirectoryMount] = [],
+        uname: String = "Darwin\narm64\n",
+        logSink: LogFileSink? = nil
+    ) async throws {
         let directory = TemporaryFolders.path("on-demand")
-        let cache = try verifiedRunnerCache(in: directory)
+        let cache = try cache ?? verifiedRunnerCache(in: directory)
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
         registrations = FakeRegistrations(log: log)
         demand = FakeDemandSource(answer: recheck)
         listener = FakeListener(log: log)
-        host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        host.onExec("uname -s") { _ in succeeded(uname) }
         host.onExec(Self.healthCommand) { [healthy] _ in
             succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(healthy.passes ? 0 : 1)\n")
         }
         host.onStart("run.sh", withLines: { [listener] _, lines in listener.handle(lines) })
 
-        let logger = Logger(label: "test", minimumLevel: .critical)
+        let logger = Logger(label: "test", minimumLevel: logSink == nil ? .critical : .info, sink: logSink)
         let tart = Tart(processRunner: host, logger: logger)
         let provisioner = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: "macos-27", extraLabels: ["macos-27"])
         let config = Config.RunnerConfig(
@@ -250,11 +305,12 @@ final class OnDemandFixture: Sendable {
             vm: Config.VM(
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
-                mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil),
+                mounts: mounts,
+                cache: Config.Cache(hostPath: cache.path, name: nil, share: share, shareLayout: shareLayout),
                 run: .default,
                 diskSizeGb: nil,
-                ssh: .standard
+                ssh: .standard,
+                guest: guest
             ),
             provisioner: .init(type: .github, script: nil, github: provisioner),
             preRun: nil,
@@ -268,6 +324,7 @@ final class OnDemandFixture: Sendable {
             imageRefresh: nil,
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            guestDetector: GuestOSDetector(tartHome: directory.appendingPathComponent("tart")),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: control,
             sshRetryDelays: [0.01],

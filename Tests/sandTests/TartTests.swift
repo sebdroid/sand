@@ -170,4 +170,10 @@ struct TartTests {
         let status = try await tart.status(name: "vm-1")
         #expect(status == .stopped)
     }
+
+    @Test func directoryMountArguments() {
+        #expect(Tart.DirectoryMount(hostPath: "/tmp/dir", name: "dir", readOnly: true).runArgument == "dir:/tmp/dir:ro")
+        #expect(Tart.DirectoryMount(hostPath: "/tmp/dir", name: "dir", readOnly: false).runArgument == "dir:/tmp/dir")
+        #expect(Tart.DirectoryMount(hostPath: "/c/t", name: nil, readOnly: true, tag: "sand-actions-runner").runArgument == "/c/t:ro,tag=sand-actions-runner")
+    }
 }
