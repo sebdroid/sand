@@ -1,0 +1,22 @@
+runnerTypes:
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      hardware: { ramGb: 2, cpuCores: 2 }
+      diskSizeGb: 40
+    maxRunners: 2
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+      hardware: { ramGb: 6, cpuCores: 2 }
+    maxRunners: 2
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    runnerGroup: sand
