@@ -11,11 +11,22 @@ private struct ToolCacheHost {
     let lines: LogLines
 
     init(imageContents: String = "tool cache image", imageName: String = "tool-cache.img") throws {
+        try self.init(imageData: Data(imageContents.utf8), imageName: imageName)
+    }
+
+    init(imageData: Data, imageName: String = "tool-cache.img") throws {
         tartHome = try TemporaryFolders.make("tart")
         let images = try TemporaryFolders.make("images")
         image = images.appendingPathComponent(imageName).path
-        try Data(imageContents.utf8).write(to: URL(fileURLWithPath: image))
+        try imageData.write(to: URL(fileURLWithPath: image))
         lines = try LogLines()
+    }
+
+    /// The first sectors of a raw disk image with a GPT partition map: a protective MBR, then the GPT header.
+    static var partitioned: Data {
+        var data = Data(count: 4_096)
+        data.replaceSubrange(512..<520, with: Data("EFI PART".utf8))
+        return data
     }
 
     var logger: Logger {
@@ -696,7 +707,7 @@ struct ToolCacheDiskTests {
     }
 
     @Test func doctorSaysAnImageOnTartsVolumeCanBeCloned() async throws {
-        let h = try ToolCacheHost()
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned)
         let checked = try await doctorLines(image: h.image, disk: h.disk)
         #expect(checked.lines == ["- tool cache image \(h.image): exists and can be cloned into \(h.tartHome.path)/vms"])
         #expect(checked.issues.isEmpty)
@@ -725,7 +736,7 @@ struct ToolCacheDiskTests {
     }
 
     @Test func doctorSaysAnImageOnAnotherVolumeCannotBeClonedAndWarns() async throws {
-        let h = try ToolCacheHost()
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), volume: { path in
             path.hasPrefix(h.tartHome.path) ? 2 : 1
         })
@@ -733,5 +744,35 @@ struct ToolCacheDiskTests {
         let line = "tool cache image \(h.image): exists, but it is not on the same volume as Tart's VMs in \(h.tartHome.path)/vms, so it cannot be cloned there"
         #expect(checked.lines == ["- \(line)"])
         #expect(checked.issues == [.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache.")])
+    }
+
+    private static func formatWarning(_ image: String, _ problem: String) -> ConfigValidationIssue {
+        .init(severity: .warning, message: "tool cache image \(image): \(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; make it with diskutil image create blank --format RAW as How sand works describes.")
+    }
+
+    @Test func doctorWarnsAboutAnImageWhoseSizeIsNotWholeSectors() async throws {
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned + Data(count: 100))
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.lines == ["- tool cache image \(h.image): exists and can be cloned into \(h.tartHome.path)/vms"])
+        #expect(checked.issues == [Self.formatWarning(h.image, "its size, 4196 bytes, is not a whole number of 512-byte sectors")])
+    }
+
+    @Test(arguments: [0, 512, 4_096])
+    func doctorWarnsAboutAnImageWithNoGPTHeader(size: Int) async throws {
+        let h = try ToolCacheHost(imageData: Data(count: size))
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.issues == [Self.formatWarning(h.image, "it has no GPT header at byte 512")])
+    }
+
+    @Test func theFormatLookReadsOnlyAndAnUnreadableImageGivesNoFormatWarning() throws {
+        let h = try ToolCacheHost(imageData: Data(count: 4_096))
+        let before = try #require(ToolCacheDisk.stamp(of: h.image))
+        #expect(ToolCacheDisk.formatProblem(image: h.image) == "it has no GPT header at byte 512")
+        #expect(ToolCacheDisk.stamp(of: h.image) == before)
+        chmod(h.image, 0)
+        defer { chmod(h.image, 0o644) }
+        #expect(ToolCacheDisk.formatProblem(image: h.image) == nil)
+        #expect(ToolCacheDisk.formatProblem(image: h.image + ".missing") == nil)
+        #expect(ToolCacheDisk.formatProblem(image: h.tartHome.path) == nil)
     }
 }
