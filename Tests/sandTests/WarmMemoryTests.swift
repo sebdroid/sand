@@ -1,0 +1,308 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+private let quiet = Logger(label: "test", minimumLevel: .critical)
+
+/// A provisioner command that ends with exit 0 once the test opens it.
+private final class Gate: Sendable {
+    private let opened = Mutex(false)
+
+    func open() {
+        opened.withLock { $0 = true }
+    }
+
+    func handle() -> ProcessHandle {
+        ProcessHandle(
+            waitAsync: { [self] in
+                while !opened.withLock({ $0 }) {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return succeeded()
+            },
+            terminate: {}
+        )
+    }
+}
+
+private func holders(_ memory: MemoryBudget) async -> [String] {
+    await memory.view().holders.map { "\($0.name) \($0.mb) \($0.kind)" }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct WarmMemoryTests {
+    private let lines: LogLines
+    private let tartHome = TemporaryFolders.path("tart")
+
+    init() throws {
+        lines = try LogLines()
+    }
+
+    private func runner(
+        _ host: FakeVMHost,
+        memory: MemoryBudget?,
+        ramGb: Int? = nil,
+        source: Config.VMSource = .init(type: .local, image: nil, name: "golden"),
+        stopAfter: Int? = 1,
+        guest: String = "linux",
+        slots: MacOSSlots? = nil,
+        log: Bool = false
+    ) -> Runner {
+        let tart = Tart(processRunner: host, logger: quiet)
+        let vm = Config.VM(
+            source: source,
+            hardware: ramGb.map { Config.Hardware(ramGb: $0, cpuCores: nil, display: nil, audio: nil) },
+            mounts: [],
+            cache: nil,
+            run: .default,
+            diskSizeGb: nil,
+            ssh: .standard,
+            guest: guest
+        )
+        let config = Config.RunnerConfig(
+            name: host.vmName,
+            vm: vm,
+            provisioner: .init(type: .script, script: .init(run: "run-\(host.vmName)"), github: nil),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: stopAfter,
+            healthCheck: nil
+        )
+        return Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: RunnerCache(),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
+            control: RunnerControl(),
+            vmName: host.vmName,
+            logLabel: host.vmName,
+            logLevel: log ? .info : .critical,
+            logSink: log ? lines.sink : nil,
+            sshRetryDelays: [],
+            sshWaitInterval: 0.001,
+            macOSSlots: slots,
+            memory: memory,
+            guestDetector: GuestOSDetector(tartHome: tartHome)
+        )
+    }
+
+    @Test func aWarmLinuxEntryWaitsForMemoryWithOneLineAndBootsOnceAnotherReleases() async throws {
+        let memory = MemoryBudget(budgetMb: 8192, warmReservations: [("a", 6144), ("b", 4096)])
+        let log = EventLog()
+        let gate = Gate()
+        let first = FakeVMHost(vmName: "a", log: log)
+        first.onStart("run-a") { _ in gate.handle() }
+        let second = FakeVMHost(vmName: "b", log: log)
+        let ended = EventLog()
+        let a = Task { [runner = runner(first, memory: memory, ramGb: 6)] in
+            defer { ended.append("a") }
+            try await runner.run()
+        }
+        try await waitUntil("a to hold its memory") { await holders(memory).first == "a 6144 warm" }
+        let b = Task { [runner = runner(second, memory: memory, ramGb: 4, log: true)] in
+            defer { ended.append("b") }
+            try await runner.run()
+        }
+        try await waitUntil("b to wait") { lines.count("waiting for memory") == 1 }
+        #expect(log.count("tart clone") == 1)
+
+        gate.open()
+        // An unstructured task's value does not end with the test's time limit, so the test waits for both to end.
+        try await waitUntil("both entries to end") { ended.entries.count == 2 }
+        try await a.value
+        try await b.value
+
+        #expect(lines.count("waiting for memory: b needs 4 GB; 2 GB of the 8 GB for guests is free (held by a 6 GB)") == 1)
+        #expect(lines.count("got memory after") == 1)
+        #expect(log.count("tart clone") == 2)
+        #expect(await holders(memory) == [])
+    }
+
+    @Test func aReplacementVMKeepsItsMemoryAndAFinishedEntryGivesItBack() async throws {
+        let memory = MemoryBudget(budgetMb: 4096, warmReservations: [("a", 4096)])
+        let host = FakeVMHost(vmName: "a")
+        let seen = EventLog()
+        host.onTart("clone") { _ in
+            let held = await holders(memory)
+            let taken = await memory.takeOnDemand("ubuntu-od1", mb: 1024)
+            seen.append("\(held) \(taken)")
+        }
+
+        try await runner(host, memory: memory, ramGb: 4, stopAfter: 3, log: true).run()
+
+        #expect(seen.entries == Array(repeating: #"["a 4096 warm"] false"#, count: 3))
+        #expect(lines.count("waiting for memory") == 0)
+        #expect(await holders(memory) == [])
+        #expect(await memory.view().freeMb == 4096)
+    }
+
+    @Test func anEntryThatFitsRunsTheSameTartCallsAsWithoutTheCheck() async throws {
+        func calls(_ memory: MemoryBudget?) async throws -> [String] {
+            let log = EventLog()
+            try await runner(FakeVMHost(vmName: "a", log: log), memory: memory, ramGb: 4, stopAfter: 2).run()
+            return log.entries
+        }
+
+        let without = try await calls(nil)
+        let with = try await calls(MemoryBudget(budgetMb: 24576, warmReservations: [("a", 4096)]))
+
+        #expect(!without.isEmpty)
+        #expect(with == without)
+    }
+
+    @Test func anEntryLargerThanTheBudgetBootsNothingUntilAReloadAndHoldsNoMemory() async throws {
+        let memory = MemoryBudget(budgetMb: 16384, warmReservations: [("a", 32768)])
+        let log = EventLog()
+        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, ramGb: 32, log: true)] in try await runner.run() }
+
+        try await waitUntil("the parking line") { lines.count("a needs 32 GB, more than the 16 GB for guests on this Mac; it boots nothing until the config is reloaded or sand restarts") == 1 }
+        try await waitUntil("its reservation to go") { await memory.view().holders.isEmpty }
+
+        #expect(log.count("tart clone") == 0)
+        work.cancel()
+        _ = await work.result
+    }
+
+    @Test func anImageWithoutAReadableSizeBootsNothingAndSaysHowToGiveOne() async throws {
+        let image = "ghcr.io/acme/ubuntu:latest"
+        let memory = MemoryBudget(budgetMb: 16384, warmReservations: [("a", nil)])
+        let log = EventLog()
+        let source = Config.VMSource(type: .oci, image: image, name: nil)
+        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, source: source, log: true)] in try await runner.run() }
+        let path = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/acme/ubuntu/latest/config.json").path
+
+        try await waitUntil("the parking line") {
+            lines.count("cannot read the memory size of \(image) from Tart's config.json (\(path)); set vm.hardware.ramGb on a, or memoryCheck: false; a boots no VM until the config is reloaded or sand restarts") == 1
+        }
+        try await waitUntil("its unknown size to stop holding on-demand boots") { await memory.view().warmSizeUnknown.isEmpty }
+
+        #expect(log.count("tart clone") == 0)
+        work.cancel()
+        _ = await work.result
+    }
+
+    @Test func aPulledMacOSEntryWaitingForASlotReservesItsSizeAndNoLongerHoldsOnDemandBootsBack() async throws {
+        let slots = MacOSSlots(warmReservations: [])
+        #expect(await slots.takeOnDemand("macos-od1"))
+        #expect(await slots.takeOnDemand("macos-od2"))
+        let memory = MemoryBudget(budgetMb: 16384, warmReservations: [("a", nil)])
+        let host = FakeVMHost(vmName: "a")
+        let config = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/acme/macos/latest/config.json")
+        host.onTart("pull") { _ in
+            try? FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(#"{"os":"darwin","memorySize":8589934592}"#.utf8).write(to: config)
+        }
+        let source = Config.VMSource(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil)
+        let work = Task { [runner = runner(host, memory: memory, source: source, guest: "macos", slots: slots, log: true)] in try await runner.run() }
+
+        try await waitUntil("the slot wait") { lines.count("waiting for a macOS slot") == 1 }
+
+        #expect(await memory.view().warmSizeUnknown == [])
+        #expect(await holders(memory) == ["a 8192 reserved"])
+        #expect(await memory.takeOnDemand("ubuntu-od1", mb: 4096))
+        #expect(await !memory.takeOnDemand("ubuntu-od2", mb: 8192))
+        work.cancel()
+        _ = await work.result
+    }
+
+    @Test func aMacOSEntryPastTheSlotsReservesNoMemoryUntilItGetsASlot() async throws {
+        let slots = MacOSSlots(warmReservations: ["a", "b", "c"])
+        _ = try await slots.acquireWarm("a", guest: .macos, logger: quiet)
+        _ = try await slots.acquireWarm("b", guest: .macos, logger: quiet)
+        let memory = MemoryBudget(budgetMb: 24576, warmReservations: [("a", 8192), ("b", 8192)])
+        try await memory.acquireWarm("a", mb: 8192, logger: quiet)
+        try await memory.acquireWarm("b", mb: 8192, logger: quiet)
+        let log = EventLog()
+        let ended = EventLog()
+        let work = Task { [runner = runner(FakeVMHost(vmName: "c", log: log), memory: memory, ramGb: 8, guest: "macos", slots: slots, log: true)] in
+            defer { ended.append("c") }
+            try await runner.run()
+        }
+
+        try await waitUntil("the slot wait") { lines.count("waiting for a macOS slot") == 1 }
+        #expect(await holders(memory) == ["a 8192 warm", "b 8192 warm"])
+        #expect(await memory.view().freeMb == 8192)
+
+        await slots.release(.warm("a"))
+        await memory.release(.warm("a"))
+
+        try await waitUntil("c to end") { ended.entries.count == 1 }
+        try await work.value
+
+        #expect(log.count("tart clone") == 1)
+        #expect(lines.count("waiting for memory") == 0)
+        #expect(await holders(memory) == ["b 8192 warm"])
+    }
+
+    @Test func aWarmEntryWhosePullFailsStopsHoldingOnDemandBootsBackWithOneLine() async throws {
+        let memory = MemoryBudget(budgetMb: 16384, warmReservations: [("a", nil)])
+        let host = FakeVMHost(vmName: "a")
+        host.failTart("pull", times: 1_000, stderr: "manifest unknown")
+        let source = Config.VMSource(type: .oci, image: "ghcr.io/acme/ubuntu:nope", name: nil)
+        let work = Task { [runner = runner(host, memory: memory, source: source, log: true)] in try await runner.run() }
+
+        try await waitUntil("the line") { lines.count("cannot pull the image of a, so its memory size stays unknown and on-demand VMs no longer wait for it; set vm.hardware.ramGb on a to count it from the start") == 1 }
+
+        #expect(await memory.view().warmSizeUnknown == [])
+        work.cancel()
+        _ = await work.result
+    }
+
+    @Test func onlyTheWarmMacOSEntriesThatGetASlotReserveMemoryAtStart() throws {
+        let yaml = """
+            runners:
+              - name: mac1
+                vm:
+                  source: { type: local, name: golden }
+                  guest: macos
+                provisioner: { type: script, config: { run: "true" } }
+              - name: mac2
+                vm:
+                  source: { type: local, name: golden }
+                  guest: macos
+                provisioner: { type: script, config: { run: "true" } }
+              - name: mac3
+                vm:
+                  source: { type: local, name: golden }
+                  guest: macos
+                provisioner: { type: script, config: { run: "true" } }
+              - name: ubuntu
+                vm:
+                  source: { type: local, name: golden }
+                  guest: linux
+                provisioner: { type: script, config: { run: "true" } }
+            """
+        let config = try Config.load(path: writeTempFile(contents: yaml).path)
+        let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+
+        #expect(plan.warm.map(\.config.name) == ["mac1", "mac2", "mac3", "ubuntu"])
+        #expect(plan.memoryReservers(guest: { $0.guestOverride }).map(\.config.name) == ["mac1", "mac2", "ubuntu"])
+        #expect(plan.memoryReservers(guest: { _ in nil }).map(\.config.name) == ["mac1", "mac2", "mac3", "ubuntu"])
+    }
+
+    @Test func aKeptLeftoverGivesItsMemoryBackOnceItsRecordsAreSettled() async throws {
+        let directory = try TemporaryFolders.make("warm")
+        let memory = MemoryBudget(budgetMb: 8192, warmReservations: [])
+        await memory.addKept("renamed", mb: 4096)
+        let leftovers = WarmLeftovers(
+            vm: "renamed",
+            lock: WarmVMLock(directory: directory, vm: "renamed"),
+            directory: directory,
+            registrations: WarmRecordRegistrations(own: nil, others: nil, apps: []),
+            tart: Tart(processRunner: FakeVMHost(vmName: "renamed"), logger: quiet),
+            coordinator: nil,
+            slots: nil,
+            memory: memory,
+            adoptedMemory: .kept("renamed"),
+            logger: quiet
+        )
+
+        try await leftovers.settle()
+
+        #expect(await holders(memory) == [])
+    }
+}

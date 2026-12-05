@@ -81,7 +81,7 @@ struct RunTests {
             try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: try key("app"))).path)
         }
 
-        func make(_ config: Config, only: [String] = [], carriedRuns: [String: Int] = [:]) async throws -> RunSetup {
+        func make(_ config: Config, only: [String] = [], carriedRuns: [String: Int] = [:], hostMemory: HostMemory = HostMemory(physicalMb: 24576)) async throws -> RunSetup {
             let detector = detector
             return try await RunSetup.make(
                 config: config,
@@ -94,8 +94,16 @@ struct RunTests {
                 keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { detector.guest(for: $0) })),
                 demandSession: FakeGitHubSession(),
                 carriedRuns: carriedRuns,
+                hostMemory: hostMemory,
                 logger: logger
             )
+        }
+
+        // The config.json Tart keeps beside a local VM, giving it `mb` of memory.
+        func writeMemorySize(vm: String, mb: Int) throws {
+            let url = root.appendingPathComponent("tart/vms/\(vm)/config.json")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(#"{"os":"linux","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
         }
 
         func writeState(_ state: OnDemandState) throws {
@@ -272,6 +280,60 @@ struct RunTests {
         setup.close()
     }
 
+    @Test func aConfigThatSetsNeitherMemoryKeyGetsALedgerOfTheMacsMemoryAndMemoryCheckFalseGetsNone() async throws {
+        let s = try Setup()
+        try s.writeMemorySize(vm: "golden", mb: 8192)
+
+        let plain = try await s.make(try s.config(Self.mixed))
+        let memory = try #require(plain.runners.first?.memory)
+        #expect(memory.budgetMb == 24576)
+        #expect(await memory.view().holders == [.init(name: "plain", mb: 8192, kind: .reserved)])
+        plain.close()
+
+        let reserved = try await s.make(try s.config(Self.mixed + "\nhostMemoryReserveGb: 4\n"))
+        #expect(reserved.runners.first?.memory?.budgetMb == 20480)
+        reserved.close()
+
+        let off = try await s.make(try s.config(Self.mixed + "\nmemoryCheck: false\n"))
+        #expect(off.runners.allSatisfy { $0.memory == nil })
+        #expect(s.lines.count("memory") == 0)
+        off.close()
+    }
+
+    @Test func aRunningLinuxLeftoverTakesItsEntrysMemoryAtItsOwnSize() async throws {
+        let s = try Setup()
+        s.host.place("plain", running: true)
+        try s.writeMemorySize(vm: "plain", mb: 4096)
+        try writeWarmRecord(warmRecord(vm: "plain", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        #expect(await setup.runners.first?.memory?.view().holders == [.init(name: "plain", mb: 4096, kind: .warm)])
+        setup.close()
+    }
+
+    @Test func aRunningLinuxRecordFromBeforeTheRestartIsKeptAtItsOwnSize() async throws {
+        let s = try Setup()
+        let tart = Tart(processRunner: s.host, logger: s.logger)
+        try await tart.clone(source: "golden", name: "ubuntu-od1")
+        _ = try tart.run(name: "ubuntu-od1")
+        try s.writeMemorySize(vm: "ubuntu-od1", mb: 2048)
+        var record = SchedulerFixture.record("ubuntu-od1")
+        record = OnDemandRecord(
+            vm: record.vm, route: record.route, type: record.type, guest: "linux", apiURL: record.apiURL, app: record.app,
+            scope: record.scope, runnerName: record.runnerName, runnerId: record.runnerId, phase: record.phase,
+            registrationGone: record.registrationGone, createdAt: record.createdAt, phaseSince: record.phaseSince
+        )
+        try s.writeState(OnDemandState(pid: 1, runners: [record]))
+
+        let setup = try await s.make(try s.config(Self.warmOnly))
+
+        let holders = await setup.runners.first?.memory?.view().holders ?? []
+        #expect(holders.contains(.init(name: "ubuntu-od1", mb: 2048, kind: .kept)))
+        #expect(await setup.runners.first?.macOSSlots?.holders() == [])
+        setup.close()
+    }
+
     @Test func aRecordOfAnotherScopeIsRemovedThroughTheRegistrationsOfEveryApp() async throws {
         let s = try Setup()
         try writeWarmRecord(record("plain", scope: .repository("acme/tool")), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
@@ -295,6 +357,7 @@ struct RunTests {
 
         #expect(setup.orphans.map(\.vm) == ["renamed"])
         #expect(await setup.runners.first?.macOSSlots?.holders() == [.kept("renamed")])
+        #expect(await setup.runners.first?.memory?.view().holders.filter { $0.kind == .kept } == [.init(name: "renamed", mb: 0, kind: .kept)])
         #expect(s.lines.count("settling the warm runner records of VM renamed, which this config does not keep warm") == 1)
         #expect(s.lines.count("the warm runner records of VM theirs belong to another sand process (pid \(getpid())); leaving them and the VM alone") == 1)
         setup.close()
