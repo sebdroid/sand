@@ -6,7 +6,7 @@ extension ConfigValidator {
         if config.runnerTypes.isEmpty, !config.github.isEmpty {
             issues.append(.init(severity: .error, message: "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."))
         }
-        if config.github.isEmpty, !config.runnerTypes.isEmpty {
+        if config.github.isEmpty, config.script.isEmpty, !config.runnerTypes.isEmpty {
             issues.append(.init(severity: .error, message: "runnerTypes lists types, but github is empty; list the GitHub servers that offer them under github."))
         }
         if config.defaults != nil, config.runnerTypes.isEmpty {
@@ -19,6 +19,8 @@ extension ConfigValidator {
         issues.append(contentsOf: validateServers(config, routes: routes))
         issues.append(contentsOf: validateCaps(config, routes: routes))
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
+        issues.append(contentsOf: validateScriptEntries(config, types: types))
+        issues.append(contentsOf: validateTypeStopAfter(config, routes: routes))
         return issues
     }
 
@@ -83,7 +85,8 @@ extension ConfigValidator {
             if let healthCheck = resolved.healthCheck {
                 validateHealthCheck(healthCheck, issues: &typeIssues)
             }
-            if !config.github.isEmpty, !config.github.contains(where: { config.offeredTypeIndices($0).contains(index) }) {
+            if !config.github.isEmpty, !config.github.contains(where: { config.offeredTypeIndices($0).contains(index) }),
+               !config.script.contains(where: { config.scriptRunnerType($0) == index }) {
                 typeIssues.append(.init(severity: .warning, message: "no github entry offers it."))
             }
             issues.append(contentsOf: typeIssues.map { $0.labelled(label) })

@@ -26,7 +26,7 @@ final class ConfigValidator {
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues = config.keyIssues
-        if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty {
+        if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
         }
@@ -214,8 +214,16 @@ final class ConfigValidator {
         let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
         let runners = config.runners.filter { Config.serves($0.name, only: only) && $0.resolvedWarm > 0 }
         let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
+        let types = config.resolvedRunnerTypes
+        let scripts: [Warm] = config.script.compactMap { entry in
+            guard entry.resolvedWarm > 0, Config.serves(entry.name, only: only), let type = config.scriptRunnerType(entry), let vm = types[type].vm else {
+                return nil
+            }
+            return Warm(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
+        }
         let warm = (runners.map { Warm(name: "runner \($0.name)", count: $0.resolvedWarm, guest: guest(for: $0.vm)) }
-            + typeRoutes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) })
+            + typeRoutes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) }
+            + scripts)
         let known = warm.filter { $0.guest == .macos }
         let unknown = warm.filter { $0.guest == nil }
         let knownTotal = known.reduce(0) { $0 + $1.count }
