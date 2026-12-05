@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import sand
 
 // The EC2 Mac setup files set up a real host, so these checks only read them. Each one pins the statements a fix added
 // and their order, and some pin message text, so a comment can change freely but a renamed function, a reworded
@@ -185,5 +186,39 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(start, ["if [[ $pf_changes == *rules* ]]; then", "pfctl -q -a \"$pf_anchor\" -f \"$pf_rules\""]))
         #expect(Self.inOrder(start, ["if [[ $pf_changes == *plist* ]]; then", "unload_job \"$pf_label\""]))
         #expect(Self.inOrder(start, ["launchctl bootstrap system \"$runner_plist\"", "record_loaded \"$runner_label\""]))
+    }
+
+    // has_warm_runner's glob '  '*'  warm '<1->'  max '* as a regular expression.
+    private static func warmRow(_ line: String) -> Bool {
+        line.range(of: "^  .*  warm 0*[1-9][0-9]*  max ", options: .regularExpression) != nil
+    }
+
+    @Test func verifyWaitsForPollsInsteadOfAnSSHReadyLineWhenNoRunnerIsWarm() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["if has_warm_runner \"$routes\"; then", "wait_for_ssh", "else", "wait_for_polls"]))
+        #expect(Self.inOrder(bootstrap.body(of: "has_warm_runner"), ["*$'\\n'Routes:*", "[[ $line != '  '*'  warm '<1->'  max '* ]] || return 0"]))
+    }
+
+    @Test func theRoutesTableStillTellsVerifyWhetherARunnerIsWarm() throws {
+        let types = """
+            runnerTypes:
+              - { name: macos-27, vm: { source: { type: local, name: golden } } }
+            github:
+              - name: work
+                appId: 1
+                privateKeyPath: /dev/null
+                organizations: [ios]
+            """
+        let onDemand = try Config.load(path: writeTempFile(contents: types).path)
+        let warm = try Config.load(path: writeTempFile(contents: types + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]").path)
+        let detector = GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent("tart-\(UUID().uuidString)"))
+        let onDemandTable = RouteTable.lines(onDemand, routes: onDemand.routes(guest: detector.guest(for:)))
+        let warmTable = RouteTable.lines(warm, routes: warm.routes(guest: detector.guest(for:)))
+
+        #expect(RouteTable.shown(for: onDemand) && RouteTable.shown(for: warm))
+        #expect(onDemandTable.first == "Routes:" && warmTable.first == "Routes:")
+        #expect(onDemandTable.filter(Self.warmRow).isEmpty)
+        #expect(warmTable.filter(Self.warmRow).count == 1)
     }
 }
