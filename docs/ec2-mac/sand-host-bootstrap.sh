@@ -14,7 +14,8 @@ Turns a Mac into a sand host. Run as root. Every phase can be re-run, and a re-r
 phases:
   install    tart, sand (and optionally softnet), the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
-             from Secrets Manager), then validate and pull missing images
+             from Secrets Manager; with --key-route command, the config alone), then validate and pull
+             missing images
   start      load the launchd jobs, reload the pf job when its files changed, and apply changes to
              sand's files only with --reload or --restart; a sand started with --watch-config
              reloads a changed sand.yml by itself
@@ -34,11 +35,15 @@ options:
   --softnet             also install softnet (needs macOS 26 or later)
   --block-imds          install the pf rules that keep guests away from instance metadata,
                         and make the runner refuse to start unless they are in force
+  --key-route ROUTE     how sand gets the GitHub App key: file (the default) has configure write the key
+                        to ~/.config/sand/github-app.pem for privateKeyPath; command has configure fetch
+                        and write no key, for a sand.yml that names every key with privateKeyCommand
   --region REGION       AWS region, needed with any of the four options below
   --ssm-prefix PREFIX   read PREFIX/sand.yml and PREFIX/github-app-private-key from Parameter Store
   --secrets-prefix PREFIX
                         read them from Secrets Manager instead; give only one of the two
-  --key-secret ID       read only the GitHub App key from this Secrets Manager secret (a name or an ARN)
+  --key-secret ID       read only the GitHub App key from this Secrets Manager secret (a name or an ARN);
+                        not with --key-route command
   --config-secret ID    read only sand.yml from this Secrets Manager secret (a name or an ARN);
                         either one works alone, and together they replace --secrets-prefix
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
@@ -66,6 +71,7 @@ softnet=0
 softnet_version=0.26.0
 softnet_sha256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82
 block_imds=0
+key_route=file
 region=
 ssm_prefix=
 secrets_prefix=
@@ -134,7 +140,7 @@ while (( $# > 0 )); do
     --block-imds) block_imds=1; shift ;;
     --restart) restart=1; shift ;;
     --reload) reload=1; shift ;;
-    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
+    --phase|--user|--repo|--files-dir|--sand-tag|--sand-sha256|--tart-version|--tart-sha256|--key-route|--region|--ssm-prefix|--secrets-prefix|--key-secret|--config-secret|--runner-prefix|--min-free-gb|--verify-timeout|--reload-timeout)
       (( $# >= 2 )) || die "$1 needs a value"
       case $1 in
         --phase) phase=$2 ;;
@@ -145,6 +151,7 @@ while (( $# > 0 )); do
         --sand-sha256) sand_sha256=$2 ;;
         --tart-version) tart_version=$2 ;;
         --tart-sha256) tart_sha256=$2 ;;
+        --key-route) key_route=$2 ;;
         --region) region=$2 ;;
         --ssm-prefix) ssm_prefix=$2 ;;
         --secrets-prefix) secrets_prefix=$2 ;;
@@ -249,6 +256,26 @@ installed_sand() {
   print -r -- "$target $sha"
 }
 
+# Whether the sand.yml on standard input sets $1 outside a comment. awk reads all of it, so with pipefail a writer
+# into this never dies of SIGPIPE.
+sets_key() {
+  awk -v key="$1" '{ sub(/(^|[ \t])#.*/, "") } $0 ~ "(^|[ \t{,])[\"\047]?" key "[\"\047]?[ \t]*:" { found = 1 } END { exit !found }'
+}
+
+# Whether the sand.yml at $2, read as user $1, sets $3.
+config_sets() {
+  sudo -u "$1" -H env "PATH=$PATH" cat "$2" 2>/dev/null | sets_key "$3"
+}
+
+# Whether the sand.yml that configure leaves in place, the one read from the store or the one already there, sets $1.
+planned_config_sets() {
+  if [[ -f $work/sand.yml ]]; then
+    sets_key "$1" <"$work/sand.yml"
+  else
+    config_sets "$run_user" "$run_home/sand.yml" "$1"
+  fi
+}
+
 # What the running sand was started from, one "name value" line each, read as the user the installed plist names.
 runner_state() {
   local user home
@@ -258,7 +285,11 @@ runner_state() {
   print -r -- "sand-launch.sh $(file_sha "$libexec_dir/sand-launch.sh")"
   print -r -- "sand $(installed_sand)"
   print -r -- "sand.yml $(user_file_sha "$user" "$home/sand.yml")"
-  print -r -- "github-app.pem $(user_file_sha "$user" "$home/.config/sand/github-app.pem")"
+  # A config that names every key with privateKeyCommand never reads the key file, so removing one left from an
+  # earlier setup is no change to what sand runs from.
+  if config_sets "$user" "$home/sand.yml" privateKeyPath; then
+    print -r -- "github-app.pem $(user_file_sha "$user" "$home/.config/sand/github-app.pem")"
+  fi
 }
 
 # runner_state as it will be once this run's install and configure are done.
@@ -272,7 +303,9 @@ planned_runner_state() {
   else
     print -r -- "sand.yml $(user_file_sha "$run_user" "$run_home/sand.yml")"
   fi
-  if [[ -f $work/github-app.pem ]]; then
+  if ! planned_config_sets privateKeyPath; then
+    return 0
+  elif [[ -f $work/github-app.pem ]]; then
     print -r -- "github-app.pem $(file_sha "$work/github-app.pem")"
   else
     print -r -- "github-app.pem $(user_file_sha "$run_user" "$run_home/.config/sand/github-app.pem")"
@@ -683,6 +716,7 @@ select_store() {
     [[ -z $config_secret ]] || require_match --config-secret "$config_secret" "$pattern"
     key_source=$key_secret config_source=$config_secret
   fi
+  [[ $key_route == file ]] || key_source=
   [[ -z $runner_prefix ]] || require_match --runner-prefix "$runner_prefix" '^[A-Za-z0-9_-]+$'
 }
 
@@ -717,20 +751,36 @@ read_store() {
     [[ -z $key_source ]] || die "$run_home/sand.yml does not exist and --key-secret reads only the key; put sand.yml there first, or give --config-secret as well"
     die "$run_home/sand.yml does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
   fi
-  if [[ -n $config_source && -z $key_source ]] && ! as_user test -f "$run_home/.config/sand/github-app.pem"; then
+  if [[ $key_route == file && -n $config_source && -z $key_source ]] && ! as_user test -f "$run_home/.config/sand/github-app.pem"; then
     die "$run_home/.config/sand/github-app.pem does not exist and --config-secret reads only sand.yml; put the key there first, or give --key-secret as well"
   fi
-  [[ -n $store_kind ]] || return 0
-  find_aws_cli
-  [[ -z $store_prefix ]] || note "reading ${store_kind}s under $store_prefix"
-  if [[ -n $key_source ]]; then
-    [[ -n $store_prefix ]] || note "reading the GitHub App key from secret $key_source"
-    fetch_$store_kind "$key_source" "$work/github-app.pem"
+  if [[ -n $store_kind ]]; then
+    find_aws_cli
+    [[ -z $store_prefix ]] || note "reading ${store_kind}s under $store_prefix"
+    if [[ -n $key_source ]]; then
+      [[ -n $store_prefix ]] || note "reading the GitHub App key from secret $key_source"
+      fetch_$store_kind "$key_source" "$work/github-app.pem"
+    fi
+    if [[ -n $config_source ]]; then
+      [[ -n $store_prefix ]] || note "reading sand.yml from secret $config_source"
+      fetch_$store_kind "$config_source" "$work/sand.yml"
+      fill_runner_prefix "$work/sand.yml"
+    fi
   fi
-  if [[ -n $config_source ]]; then
-    [[ -n $store_prefix ]] || note "reading sand.yml from secret $config_source"
-    fetch_$store_kind "$config_source" "$work/sand.yml"
-    fill_runner_prefix "$work/sand.yml"
+  check_key_route
+}
+
+# sand loads a key only from where sand.yml names it, so the config decides the route and the options have to match it.
+check_key_route() {
+  if [[ $key_route == command ]]; then
+    ! planned_config_sets privateKeyPath || die "--key-route command writes no key file, but sand.yml names a key with privateKeyPath; set privateKeyCommand in every entry instead, or leave out --key-route command"
+    if planned_config_sets privateKeyCommand; then
+      note "sand.yml names every key with privateKeyCommand, so configure fetches no key and writes no key file"
+    else
+      note "--key-route command, so configure fetches no key and writes no key file; sand.yml names no key with privateKeyCommand"
+    fi
+  elif [[ -n $key_source ]] && ! planned_config_sets privateKeyPath && planned_config_sets privateKeyCommand; then
+    die "sand.yml names every key with privateKeyCommand, and sand loads a key only from where the config names it, so sand would never read the key file configure writes; run with --key-route command, which writes none, or point privateKeyPath at ~/.config/sand/github-app.pem"
   fi
 }
 
@@ -986,7 +1036,11 @@ wait_for_polls() {
 phase_verify() {
   local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
-  note "sand doctor"
+  if config_sets "$run_user" "$config" privateKeyCommand; then
+    note "sand doctor, which loads each key and so runs each privateKeyCommand as $run_user"
+  else
+    note "sand doctor"
+  fi
   as_user sand doctor --config "$config"
   if imds_block_required || [[ -f $pf_plist ]]; then
     pf_enabled || die "pf is not enabled; see /var/log/sand-pf-guest-imds.log"
@@ -1017,6 +1071,8 @@ phase_verify() {
 [[ -z $ssm_prefix || -z $secrets_prefix ]] || die "--ssm-prefix and --secrets-prefix cannot be used together; give one of them"
 (( restart == 0 || reload == 0 )) || die "--restart and --reload cannot be used together; give one of them"
 require_match --reload-timeout "$reload_timeout" '^[0-9]+$'
+[[ $key_route == (file|command) ]] || die "--key-route must be file or command, not $key_route"
+[[ $key_route == file || -z $key_secret ]] || die "--key-secret reads the key into a file, which --key-route command never writes; leave it out and name that secret in the config's privateKeyCommand"
 [[ -z $key_secret$config_secret || -z $ssm_prefix$secrets_prefix ]] || die "--key-secret and --config-secret cannot be used with --ssm-prefix or --secrets-prefix; --secrets-prefix is the short form of both"
 case $phase in
   install|start|verify) ;;
