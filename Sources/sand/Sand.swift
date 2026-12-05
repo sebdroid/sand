@@ -16,119 +16,259 @@ struct Sand: AsyncParsableCommand {
         }
         await main(nil)
     }
+
+    // AsyncParsableCommand.main(_:) plus a catch for CommandFailure: the parser prints a message only with exit 1 or 64.
+    static func main(_ arguments: [String]?) async {
+        do {
+            var command = try parseAsRoot(arguments)
+            if var asyncCommand = command as? AsyncParsableCommand {
+                try await asyncCommand.run()
+            } else {
+                try command.run()
+            }
+        } catch let failure as CommandFailure {
+            var stderr = StderrOutputStream()
+            for problem in failure.problems {
+                print("Error: \(problem)", to: &stderr)
+            }
+            Darwin.exit(failure.exitCode)
+        } catch {
+            exit(withError: error)
+        }
+    }
 }
 
 @available(macOS 15.0, *)
 struct Run: AsyncParsableCommand {
-    @Option(name: .shortAndLong)
-    var config: String = Config.defaultPath
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
+    var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
     @Flag(name: .long, help: "Validate configuration and prepare VM images without booting.")
     var dryRun: Bool = false
+    @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
+    var only: [String] = []
+    @Flag(name: .long, help: "Check the config file every few seconds and reload when its content changes. Running jobs finish first.")
+    var watchConfig: Bool = false
 
     mutating func run() async throws {
+        // First, so a SIGHUP during start is kept for the reload instead of ending sand.
+        let hangups = dryRun ? nil : HangupSignal()
+        let carry = dryRun ? nil : ReloadCarry.take()
+        let launchPath = LaunchPath.current()
+        let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
-        let requiredDependencies = dryRun ? ["tart"] : ["tart", "ssh", "scp"]
-        let missing = DependencyChecker.missingCommands(requiredDependencies)
-        if !missing.isEmpty {
-            throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
+        if carry != nil {
+            logger.info("started by a reload")
         }
-        let config = try Config.load(path: config)
-        let validator = ConfigValidator()
-        let issues = validator.validate(config)
-        let errors = issues.filter { $0.severity == .error }
-        if !errors.isEmpty {
-            let message = errors.map(\.message).joined(separator: " ")
-            throw ValidationError("Config validation failed: \(message)")
-        }
-        for warning in issues where warning.severity == .warning {
+        try DependencyChecker.requireCommands(dryRun ? ["tart"] : ["tart", "ssh", "scp"])
+        let guestDetector = GuestOSDetector()
+        let reloadLogger = Logger(label: "sand.reload", minimumLevel: level, sink: logSink)
+        let (start, location, restartArguments) = try Self.startConfig(
+            config: self.config,
+            lookup: ConfigLookup(),
+            arguments: CommandLine.arguments,
+            only: only,
+            validator: ConfigValidator(detector: guestDetector),
+            carry: carry,
+            logger: reloadLogger
+        )
+        let (snapshot, config) = (start.snapshot, start.config)
+        carry?.remove()
+        for warning in start.warnings {
             logger.warning("\(warning.message)")
         }
         let processRunner = SystemProcessRunner()
         if dryRun {
-            for (index, runnerConfig) in config.runners.enumerated() {
-                let runnerIndex = index + 1
-                let runnerName = runnerConfig.name
-                let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
-                let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(logLabel)", minimumLevel: level, sink: logSink))
-                let source = runnerConfig.vm.source.resolvedSource
-                if runnerConfig.vm.source.type == .oci {
-                    logger.info("dry-run: prepare source \(source) for \(logLabel)")
-                    try await tart.prepare(source: source)
-                } else {
-                    logger.info("dry-run: local source \(source) for \(logLabel); skipping registry pull")
-                }
+            if case .found = location {
+                logger.info("dry-run: config \(snapshot.path)")
             }
-            logger.info("dry-run complete")
+            try await Self.dryRun(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger)
             return
         }
 
-        let provisioner = GitHubProvisioner()
-        let runnerVersionResolver = GitHubRunnerVersionResolver()
-        let runnerCache = RunnerCache()
-        let imageRefresh = ImageRefreshCoordinator(sources: config.runners.map(\.vm.source))
-        var runners: [Runner] = []
-        var cleanupTargets: [VMShutdownCoordinator] = []
-        var runnerControls: [RunnerControl] = []
-        for (index, runnerConfig) in config.runners.enumerated() {
-            let runnerIndex = index + 1
-            let runnerName = runnerConfig.name
-            let logLabel = runnerName.isEmpty ? "runner\(runnerIndex)" : runnerName
-            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(logLabel)", minimumLevel: level, sink: logSink))
-            let shutdownLogger = Logger(label: "sand.shutdown.\(runnerIndex)", minimumLevel: level, sink: logSink)
-            let destroyer = VMDestroyer(tart: tart, logger: shutdownLogger)
-            let shutdownCoordinator = VMShutdownCoordinator(destroyer: destroyer, logger: shutdownLogger)
-            let runnerControl = RunnerControl()
-            cleanupTargets.append(shutdownCoordinator)
-            runnerControls.append(runnerControl)
-            let github = try githubService(for: runnerConfig.provisioner)
-            if let github {
-                logger.info("\(logLabel): GitHub host \(github.host)")
-            }
-            let runner = Runner(
-                tart: tart,
-                github: github,
-                provisioner: provisioner,
-                runnerVersionResolver: runnerVersionResolver,
-                runnerCache: runnerCache,
-                config: runnerConfig,
-                shutdownCoordinator: shutdownCoordinator,
-                control: runnerControl,
-                vmName: runnerName,
-                logLabel: logLabel,
-                logLevel: level,
-                logSink: logSink,
-                imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil
-            )
-            runners.append(runner)
+        // The bootstrap script reads what runs from this line.
+        let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
+            logger.info("running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)")
         }
-        let work = Task { [runners] in
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                for runner in runners {
-                    group.addTask {
-                        try await runner.run()
-                    }
-                }
-                try await group.waitForAll()
-            }
-        }
+        started(snapshot)
+        let only = only
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let controller = ReloadController(
+            running: snapshot,
+            watch: watchConfig,
+            checker: FullReloadCheck(
+                base: ReloadCheck(only: only, guestDetector: guestDetector, stateDirectory: stateDirectory, logger: reloadLogger),
+                child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner, restartArguments: restartArguments) }
+            ),
+            launchPath: launchPath ?? restartArguments.first ?? "sand",
+            rejected: start.rejected,
+            logger: reloadLogger
+        )
+        hangups?.attach { controller.hangup() }
+        let current = CurrentRun()
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
-        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) { [runnerControls, cleanupTargets] in
-            await Run.stopRunners(work, controls: runnerControls, coordinators: cleanupTargets)
+        let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
+            // A key reload runs in its own process group, which the signal does not reach.
+            KeyCommandGroups.shared.cancelAll()
+            await current.stop()
         }
-        let result = await work.result
-        await signalHandler.waitForShutdown()
-        try result.get()
+        let loop = ServeLoop(
+            controller: controller,
+            makeSetup: { config, carriedRuns in
+                let keys: GitHubAppKeys
+                do {
+                    keys = try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { guestDetector.guest(for: $0) }))
+                } catch let failure as CommandFailure {
+                    failure.problems.forEach { logger.error($0) }
+                    throw failure
+                }
+                return try await RunSetup.make(
+                    config: config,
+                    only: only,
+                    level: level,
+                    logSink: logSink,
+                    processRunner: processRunner,
+                    guestDetector: guestDetector,
+                    stateDirectory: stateDirectory,
+                    keys: keys,
+                    carriedRuns: carriedRuns,
+                    logger: logger
+                )
+            },
+            current: current,
+            replacer: PosixSpawnReplacement(),
+            guardReplacement: { signalHandler.replaceProcess($0) },
+            waitForShutdown: { await signalHandler.waitForShutdown() },
+            launchPath: launchPath,
+            arguments: restartArguments,
+            environment: ProcessInfo.processInfo.environment,
+            stateDirectory: stateDirectory,
+            started: started,
+            logger: reloadLogger
+        )
+        try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
+        withExtendedLifetime(hangups) {}
     }
 
-    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator]) async {
+    struct StartConfig {
+        let snapshot: ConfigSnapshot
+        let config: Config
+        let warnings: [ConfigValidationIssue]
+        var rejected: ReloadRejection?
+    }
+
+    // The lookup runs once, here. The file it found is the one the controller watches and the one a restart passes
+    // with --config, so a reload never looks again.
+    static func startConfig(
+        config: String?,
+        lookup: ConfigLookup,
+        arguments: [String],
+        only: [String],
+        validator: ConfigValidator,
+        carry: ReloadCarry?,
+        logger: Logger
+    ) throws -> (start: StartConfig, location: ConfigLocation, restartArguments: [String]) {
+        let location = ConfigLocation.lookup(config, in: lookup)
+        let start = try startConfig(path: try location.path(), only: only, validator: validator, carry: carry, logger: logger)
+        return (start, location, location.restartArguments(arguments))
+    }
+
+    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
+    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
+    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
+    // them, and handed to the controller so it does not log them a second time.
+    static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
+        var file: ConfigSnapshot?
+        do {
+            let snapshot = try ConfigFile.readForCommand(path: path)
+            file = snapshot
+            let config = try Config.loadForCommand(snapshot)
+            let warnings = try check(config, path: path, only: only, validator: validator)
+            if let carry, carry.sha256 != snapshot.sha256, config.keyIssues.contains(where: { $0.severity == .warning }),
+               let carried = carried(carry, file: snapshot, error: nil, path: path, only: only, validator: validator, logger: logger) {
+                return carried
+            }
+            return StartConfig(snapshot: snapshot, config: config, warnings: warnings)
+        } catch {
+            guard let carried = carried(carry, file: file, error: error, path: path, only: only, validator: validator, logger: logger) else {
+                throw error
+            }
+            return carried
+        }
+    }
+
+    private static func carried(_ carry: ReloadCarry?, file: ConfigSnapshot?, error: Error?, path: String, only: [String], validator: ConfigValidator, logger: Logger) -> StartConfig? {
+        guard let carried = carry?.snapshot(path: path), let config = try? Config.loadForCommand(carried),
+              let warnings = try? check(config, path: path, only: only, validator: validator) else {
+            return nil
+        }
+        var rejected: ReloadRejection?
+        if let file, case .invalid(let kind, let problems) = ReloadCheck.fileChecks(file, only: only, validator: validator) {
+            let rejection = ReloadRejection(snapshot: file, kind: kind, problems: problems)
+            ReloadController.logRejection(rejection, logger: logger)
+            rejected = rejection
+        } else if let error {
+            for problem in ReloadCheck.describe(error) {
+                logger.error("config \(carried.path) not applied: \(problem)")
+            }
+        }
+        logger.warning("serving the config the reload checked (sha256 \(carried.shortSHA)) until \(carried.path) changes again or sand gets SIGHUP")
+        return StartConfig(snapshot: carried, config: config, warnings: warnings, rejected: rejected)
+    }
+
+    // The checks sand run makes before it starts anything. Returns the warnings to log. An --only name the config
+    // does not know is a bad command line; a config that leaves nothing to serve cannot start.
+    static func check(_ config: Config, path: String, only: [String], validator: ConfigValidator) throws -> [ConfigValidationIssue] {
+        let result = StartCheck(config, only: only, validator: validator)
+        if let failure = CommandFailure(configErrorsIn: result.errors, path: path) {
+            throw failure
+        }
+        if !result.unknownOnly.isEmpty {
+            throw ValidationError(result.unknownOnly.map(\.message).joined(separator: " "))
+        }
+        if let refusal = result.nothingToServe {
+            throw CommandFailure(problems: ["\(Config.expandPath(path)): \(refusal)"])
+        }
+        return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
+    }
+
+    static func dryRun(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {
+        for (label, source) in RunPlan.dryRunSources(config: config, only: only) {
+            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink))
+            if source.type == .oci {
+                logger.info("dry-run: prepare source \(source.resolvedSource) for \(label)")
+                try await tart.prepare(source: source.resolvedSource)
+            } else {
+                logger.info("dry-run: local source \(source.resolvedSource) for \(label); skipping registry pull")
+            }
+        }
+        logger.info("dry-run complete")
+    }
+
+    // Runner types left here are ones no github entry offers, or ones --only leaves out.
+    static func nothingToServe(_ config: Config, only: [String] = []) -> String? {
+        let servesRoute = config.routes().contains { Config.serves($0.name, only: only) }
+        guard !servesRoute, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
+            return nil
+        }
+        let types = config.runnerTypes.map(\.name).filter { Config.serves($0, only: only) }
+        let entries = only.isEmpty ? "this config has no runners entries" : "--only names no runners entry"
+        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
+    }
+
+    static func stopRunners(_ work: Task<Void, Error>, controls: [RunnerControl], coordinators: [VMShutdownCoordinator], scheduler: OnDemandScheduler? = nil) async {
         // Cancel first so a slot cannot loop back into a new clone, or retry ssh after its session is killed.
         work.cancel()
         await withTaskGroup(of: Void.self) { group in
+            if let scheduler {
+                group.addTask {
+                    await scheduler.shutdown()
+                }
+            }
             for control in controls {
                 group.addTask {
                     await control.terminateProvisioning()
@@ -150,19 +290,5 @@ struct Run: AsyncParsableCommand {
         for coordinator in coordinators {
             await coordinator.cleanup(reason: "signal shutdown")
         }
-    }
-
-    private func githubService(for provisioner: Config.Provisioner?) throws -> GitHubService? {
-        guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
-            return nil
-        }
-        let auth = try GitHubAuth(appId: githubConfig.appId, privateKeyPath: githubConfig.privateKeyPath)
-        return GitHubService(
-            auth: auth,
-            session: URLSession.shared,
-            organization: githubConfig.organization,
-            repository: githubConfig.repository,
-            host: try GitHubHost(serverUrl: githubConfig.serverUrl)
-        )
     }
 }

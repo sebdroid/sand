@@ -1,0 +1,376 @@
+import Foundation
+
+extension ConfigValidator {
+    func validateRunnerTypes(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        if config.runnerTypes.isEmpty, !config.github.isEmpty {
+            issues.append(.init(severity: .error, message: "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."))
+        }
+        if config.github.isEmpty, !config.runnerTypes.isEmpty {
+            issues.append(.init(severity: .error, message: "runnerTypes lists types, but github is empty; list the GitHub servers that offer them under github."))
+        }
+        if config.defaults != nil, config.runnerTypes.isEmpty {
+            issues.append(.init(severity: .warning, message: "defaults applies only to runnerTypes entries, and this file defines none, so nothing reads it."))
+        }
+        Self.checkDuration(config.pollInterval, key: "pollInterval", label: nil, issues: &issues)
+        Self.checkDuration(config.defaults?.idleTimeout, key: "idleTimeout", label: "defaults", issues: &issues)
+        let routes = config.routes(guest: guest(for:))
+        issues.append(contentsOf: validateTypes(config, types: types))
+        issues.append(contentsOf: validateServers(config, routes: routes))
+        issues.append(contentsOf: validateCaps(config, routes: routes))
+        issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
+        return issues
+    }
+
+    func validateOnly(_ only: [String], config: Config) -> [ConfigValidationIssue] {
+        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name)
+        let lowered = Set(known.map { $0.lowercased() })
+        return only.filter { !lowered.contains($0.lowercased()) }.map { name in
+            .init(severity: .error, message: "--only: unknown runner type or runners entry '\(name)'; known: \(Self.list(known)).")
+        }
+    }
+
+    private func validateTypes(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        var owners: [String: String] = [:]
+        for runner in config.runners {
+            let name = runner.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            owners[name] = owners[name] ?? "runner \(runner.name)"
+        }
+        let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
+        for (index, type) in config.runnerTypes.enumerated() {
+            let resolved = types[index]
+            let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = name.isEmpty ? "runnerTypes[\(index)]" : "runnerType \(name)"
+            var typeIssues: [ConfigValidationIssue] = []
+            if name.isEmpty {
+                typeIssues.append(.init(severity: .error, message: "name must not be empty."))
+            } else {
+                if name.contains(where: { !($0.isASCII && ($0.isLetter || $0.isNumber)) && !"-_.".contains($0) }) {
+                    typeIssues.append(.init(severity: .error, message: "name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
+                }
+                if let builtIn = Self.builtInLabels.first(where: { $0.lowercased() == name.lowercased() }) {
+                    typeIssues.append(.init(
+                        severity: .warning,
+                        message: "name is the label \(builtIn), which sand gives runners itself, so a job cannot ask for this type by its name; rename it."
+                    ))
+                }
+                if let owner = owners[name.lowercased()] {
+                    typeIssues.append(.init(severity: .error, message: "name is also used by \(owner); names must be unique across runnerTypes and runners, ignoring case."))
+                } else {
+                    owners[name.lowercased()] = label
+                }
+            }
+            if let maxRunners = type.maxRunners, maxRunners <= 0 {
+                typeIssues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
+            }
+            Self.checkDuration(type.idleTimeout, key: "idleTimeout", label: nil, issues: &typeIssues)
+            if let vm = resolved.vm {
+                validateVM(vm, issues: &typeIssues)
+                validateRunnerCache(vm, github: true, issues: &typeIssues)
+                validateMountsAvoidRunnerCache(vm.mounts, cacheDirs: cacheDirs, issues: &typeIssues)
+            } else {
+                typeIssues.append(.init(severity: .error, message: "vm.source is required, here or in defaults.vm."))
+            }
+            if let preRun = resolved.preRun, preRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                typeIssues.append(.init(severity: .error, message: "preRun must not be empty when provided."))
+            }
+            if let postRun = resolved.postRun, postRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                typeIssues.append(.init(severity: .error, message: "postRun must not be empty when provided."))
+            }
+            if let healthCheck = resolved.healthCheck {
+                validateHealthCheck(healthCheck, issues: &typeIssues)
+            }
+            if !config.github.isEmpty, !config.github.contains(where: { config.offeredTypeIndices($0).contains(index) }) {
+                typeIssues.append(.init(severity: .warning, message: "no github entry offers it."))
+            }
+            issues.append(contentsOf: typeIssues.map { $0.labelled(label) })
+        }
+        return issues
+    }
+
+    private func validateServers(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        var names: [String: String] = [:]
+        var targetOwners: [String: String] = [:]
+        let knownTypes = Self.list(config.runnerTypes.map(\.name))
+        for (index, server) in config.github.enumerated() {
+            let label = config.githubLabel(index)
+            var serverIssues: [ConfigValidationIssue] = []
+            func error(_ message: String) {
+                serverIssues.append(.init(severity: .error, message: message))
+            }
+            if let name = server.name, name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                error("name must not be empty when set.")
+            } else if let name = server.resolvedName {
+                if let other = names[name.lowercased()] {
+                    error("name is also used by \(other); give each github entry its own name, ignoring case. Two entries on one host need a name each.")
+                } else {
+                    names[name.lowercased()] = "github[\(index)]"
+                }
+            }
+            Self.appIssues(appId: server.appId, clientId: server.clientId, prefix: "").forEach(error)
+            if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, prefix: nil, issues: &serverIssues) {
+                validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
+            }
+            var host: GitHubHost?
+            do {
+                host = try GitHubHost(serverUrl: server.serverUrl)
+                if host?.webURL.hasPrefix("http://") == true {
+                    serverIssues.append(.init(severity: .warning, message: "serverUrl uses http; the GitHub App token and the runner configs are sent unencrypted."))
+                }
+            } catch {
+                serverIssues.append(.init(severity: .error, message: "serverUrl \(error)"))
+            }
+            if server.organizations.isEmpty, server.repositories.isEmpty {
+                error("list at least one organization or repository.")
+            }
+            let organizations = Set(server.organizations.map { $0.lowercased() })
+            for (position, organization) in server.organizations.enumerated() {
+                if organization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    error("organizations[\(position)] must not be empty.")
+                } else if organization.contains("/") {
+                    error("organizations[\(position)]: '\(organization)' is not an organization name; list repositories under repositories.")
+                }
+            }
+            for (position, repository) in server.repositories.enumerated() {
+                let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+                    error("repositories[\(position)]: '\(repository)' must be owner/name.")
+                    continue
+                }
+                if organizations.contains(parts[0].lowercased()) {
+                    serverIssues.append(.init(severity: .warning, message: "repository '\(repository)' belongs to the listed organization \(parts[0]); its jobs get a repository runner."))
+                }
+            }
+            if let host {
+                for (kind, targets) in [("organization", server.organizations), ("repository", server.repositories)] {
+                    for target in targets {
+                        let key = "\(host.webURL) \(kind) \(target.lowercased())"
+                        if let other = targetOwners[key] {
+                            error("\(kind) '\(target)' on \(host.webURL) is also listed in \(other); a target belongs to one github entry.")
+                        } else {
+                            targetOwners[key] = label
+                        }
+                    }
+                }
+            }
+            if let runnerGroup = server.runnerGroup {
+                if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    error("runnerGroup must not be empty when set.")
+                } else if server.organizations.isEmpty {
+                    error("runnerGroup needs an organization; repository runners always register in the default group.")
+                }
+            }
+            if let maxRunners = server.maxRunners, maxRunners <= 0 {
+                error("maxRunners must be greater than 0.")
+            }
+            Self.checkDuration(server.pollInterval, key: "pollInterval", label: nil, issues: &serverIssues)
+            if let offers = server.offers {
+                if offers.isEmpty {
+                    serverIssues.append(.init(severity: .warning, message: "offers is empty, so this server offers no runner types; leave it out to offer every type."))
+                }
+                var offered: [String: Int] = [:]
+                for (position, name) in offers.enumerated() {
+                    if config.runnerTypeIndex(named: name) == nil {
+                        error("offers[\(position)]: unknown runner type '\(name)'; known: \(knownTypes).")
+                    }
+                    if let earlier = offered[name.lowercased()] {
+                        serverIssues.append(.init(severity: .warning, message: "offers[\(position)]: '\(name)' repeats offers[\(earlier)]."))
+                    } else {
+                        offered[name.lowercased()] = position
+                    }
+                }
+            }
+            serverIssues.append(contentsOf: validateOverrides(config, server: server, knownTypes: knownTypes))
+
+            let onDemand = routes.filter { if case .runnerType(_, index, _) = $0.source { return $0.isOnDemand } else { return false } }
+            if server.resolvedRegistration == .token {
+                if onDemand.isEmpty {
+                    serverIssues.append(.init(severity: .warning, message: "registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
+                } else {
+                    let names = Self.unique(onDemand.map(\.name))
+                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit.")
+                }
+            }
+            issues.append(contentsOf: serverIssues.map { $0.labelled(label) })
+        }
+        return issues
+    }
+
+    private func validateOverrides(_ config: Config, server: Config.GitHubServer, knownTypes: String) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        let offered = config.offeredTypeIndices(server)
+        var covered: [Int: [(line: Int, organizations: [String], repositories: [String])]] = [:]
+        for (index, line) in server.overrides.enumerated() {
+            let type = line.runnerType.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = type.isEmpty ? "overrides[\(index)]" : "overrides[\(index)] (\(type))"
+            func error(_ message: String) {
+                issues.append(.init(severity: .error, message: "\(label): \(message)"))
+            }
+            let typeIndex = config.runnerTypeIndex(named: type)
+            if type.isEmpty {
+                error("runnerType is required.")
+            } else if typeIndex == nil {
+                issues.append(.init(severity: .error, message: "overrides[\(index)]: unknown runner type '\(type)'; known: \(knownTypes)."))
+            } else if let typeIndex, !offered.contains(typeIndex) {
+                error("runner type '\(type)' is not offered here; offers lists \(Self.list(server.offers ?? [])).")
+            }
+            for (kind, named, listed) in [
+                ("organization", line.organizations ?? [], server.organizations),
+                ("repository", line.repositories ?? [], server.repositories),
+            ] {
+                let known = Set(listed.map { $0.lowercased() })
+                for target in named where !known.contains(target.lowercased()) {
+                    error("\(kind) '\(target)' is not listed on this server; listed: \(Self.list(listed)).")
+                }
+            }
+            let targets = line.targets(serverOrganizations: server.organizations, serverRepositories: server.repositories)
+            let all = targets.organizations + targets.repositories
+            if all.isEmpty {
+                error("covers no target; list some of the server's organizations or repositories, or leave both out.")
+            }
+            if let runnerGroup = line.runnerGroup {
+                if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    error("runnerGroup must not be empty when set.")
+                } else if targets.organizations.isEmpty {
+                    error("runnerGroup needs an organization in this line; repository runners always register in the default group.")
+                }
+            }
+            let warm = line.warm ?? 0
+            if warm < 0 {
+                error("warm must be 0 or more.")
+            } else if warm > 0, all.count > 1 {
+                error("warm: \(warm) needs exactly one target, but this line covers \(Self.list(all)).")
+            }
+            if let maxRunners = line.maxRunners {
+                if maxRunners <= 0 {
+                    error("maxRunners must be greater than 0.")
+                } else if maxRunners < warm {
+                    error("maxRunners (\(maxRunners)) must not be below warm (\(warm)).")
+                }
+            }
+            Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
+            if line.idleTimeout != nil, warm > 0, (line.maxRunners ?? warm) <= warm {
+                issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this line keeps \(warm) warm and boots none on demand."))
+            }
+            if let typeIndex {
+                for earlier in covered[typeIndex] ?? [] {
+                    let overlap = Self.intersection(targets.organizations, earlier.organizations) + Self.intersection(targets.repositories, earlier.repositories)
+                    if !overlap.isEmpty {
+                        error("\(Self.list(overlap)) \(overlap.count == 1 ? "is" : "are") already covered by overrides[\(earlier.line)]; two lines for one type must not cover the same target.")
+                    }
+                }
+                covered[typeIndex, default: []].append((index, targets.organizations, targets.repositories))
+            }
+        }
+        return issues
+    }
+
+    private func validateCaps(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        var warmByType: [Int: Int] = [:]
+        var warmByServer: [Int: Int] = [:]
+        for route in routes {
+            guard case let .runnerType(type, server, override) = route.source else {
+                continue
+            }
+            warmByType[type, default: 0] += route.warm
+            warmByServer[server, default: 0] += route.warm
+            if route.isOnDemand, route.guest == .linux, route.maxRunners == nil, route.typeMaxRunners == nil, route.serverMaxRunners == nil {
+                issues.append(.init(
+                    severity: .error,
+                    message: "\(route.label): an on-demand Linux route needs a cap, so a burst of jobs cannot boot one VM each; set maxRunners on the type, the server or an overrides line."
+                ))
+            }
+            if let override, let maxRunners = config.github[server].overrides[override].maxRunners, let typeMax = route.typeMaxRunners, typeMax > 0, maxRunners > typeMax {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "\(route.label): maxRunners (\(maxRunners)) is above the type's maxRunners (\(typeMax)), which still applies."
+                ))
+            }
+        }
+        for (index, type) in config.runnerTypes.enumerated() {
+            if let maxRunners = type.maxRunners, maxRunners > 0, let warm = warmByType[index], warm > maxRunners {
+                issues.append(.init(severity: .error, message: "runnerType \(type.name): its routes keep \(warm) VMs warm, above its maxRunners (\(maxRunners))."))
+            }
+        }
+        for (index, server) in config.github.enumerated() {
+            if let maxRunners = server.maxRunners, maxRunners > 0, let warm = warmByServer[index], warm > maxRunners {
+                issues.append(.init(severity: .error, message: "\(config.githubLabel(index)): its routes keep \(warm) VMs warm, above its maxRunners (\(maxRunners))."))
+            }
+        }
+        return issues
+    }
+
+    // On-demand VMs are named <name>-od<n> and the warm VMs of a type's routes <type>-warm<n>, so no other VM
+    // sand creates or clones from may look like one.
+    private func validateGeneratedNames(_ config: Config, types: [Config.ResolvedRunnerType], routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        let onDemand = Self.unique(routes.filter(\.isOnDemand).map(\.name))
+        let warm = Self.unique(routes.filter { route in
+            guard case .runnerType = route.source else {
+                return false
+            }
+            return route.warm > 0
+        }.map(\.name))
+        let stems = onDemand.map { (prefix: $0, marker: "od", kind: "on-demand") } + warm.map { (prefix: $0, marker: "warm", kind: "warm") }
+        guard !stems.isEmpty else {
+            return []
+        }
+        var names: [(name: String, owner: String)] = config.runnerTypes.map { ($0.name, "runnerType \($0.name)") }
+        names += config.runners.map { ($0.name, "runner \($0.name)") }
+        for (name, vm) in config.runners.map({ ($0.name, $0.vm) }) + types.compactMap({ type in type.vm.map { (type.name, $0) } }) {
+            if vm.source.type == .local, let source = vm.source.name {
+                names.append((source, "the local vm.source.name of \(name)"))
+            }
+        }
+        var issues: [ConfigValidationIssue] = []
+        for (prefix, marker, kind) in stems {
+            let stem = "\(prefix.lowercased())-\(marker)"
+            for (name, owner) in names {
+                let lowered = name.lowercased()
+                guard lowered.hasPrefix(stem) else {
+                    continue
+                }
+                let suffix = lowered.dropFirst(stem.count)
+                if !suffix.isEmpty, suffix.allSatisfy(\.isASCII), suffix.allSatisfy(\.isNumber) {
+                    issues.append(.init(
+                        severity: .error,
+                        message: "\(owner) is named '\(name)', which could clash with the \(kind) VMs of \(prefix) (\(prefix)-\(marker)<n>); rename one of them."
+                    ))
+                }
+            }
+        }
+        return issues
+    }
+
+    private static let builtInLabels = ["self-hosted", "macOS", "Linux", "ARM64", "sand"]
+
+    static func checkDuration(_ value: String?, key: String, label: String?, issues: inout [ConfigValidationIssue]) {
+        guard let value, ConfigDuration(value) == nil else {
+            return
+        }
+        let message = "\(key) must be an interval, not '\(value)'. An interval is \(ConfigDuration.acceptedForms)"
+        issues.append(.init(severity: .error, message: label.map { "\($0): \(message)" } ?? message))
+    }
+
+    static func list(_ names: [String]) -> String {
+        names.isEmpty ? "none" : names.joined(separator: ", ")
+    }
+
+    static func unique(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        return names.filter { seen.insert($0.lowercased()).inserted }
+    }
+
+    private static func intersection(_ lhs: [String], _ rhs: [String]) -> [String] {
+        let other = Set(rhs.map { $0.lowercased() })
+        return lhs.filter { other.contains($0.lowercased()) }
+    }
+}
+
+extension ConfigValidationIssue {
+    func labelled(_ label: String) -> ConfigValidationIssue {
+        ConfigValidationIssue(severity: severity, message: "\(label): \(message)")
+    }
+}

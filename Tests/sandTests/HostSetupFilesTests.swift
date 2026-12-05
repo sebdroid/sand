@@ -1,0 +1,1340 @@
+import Foundation
+import Testing
+@testable import sand
+
+// The EC2 Mac setup files set up a real host, so these checks only read them, apart from a copy of user-data.sh that
+// runs against stubs as the test's user. Each one pins the statements a fix added and their order, and some pin message
+// text, so a comment can change freely but a renamed function, a reworded message or a reshaped statement means
+// updating the check.
+@Suite(.removesTemporaryFolders)
+struct HostSetupFilesTests {
+    static let directory = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("docs/ec2-mac")
+
+    struct Script {
+        let lines: [String]
+
+        init(_ name: String, in directory: URL = HostSetupFilesTests.directory) throws {
+            let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+            lines = text.components(separatedBy: "\n")
+        }
+
+        static func isComment(_ line: String) -> Bool {
+            line.trimmingCharacters(in: .whitespaces).hasPrefix("#")
+        }
+
+        var code: [String] {
+            lines.filter { !Self.isComment($0) }
+        }
+
+        func index(of line: String, after start: Int = -1) -> Int? {
+            lines.indices.first { $0 > start && lines[$0] == line }
+        }
+
+        func firstCodeIndex(containing text: String) -> Int? {
+            lines.indices.first { !Self.isComment(lines[$0]) && lines[$0].contains(text) }
+        }
+
+        func contains(_ text: String) -> Bool {
+            code.contains { $0.contains(text) }
+        }
+
+        func matches(_ pattern: String) -> Bool {
+            code.contains { $0.range(of: pattern, options: .regularExpression) != nil }
+        }
+
+        // From the line that opens `name() {` to the first line that is only `}`.
+        func body(of name: String) -> [String] {
+            guard let start = lines.firstIndex(where: { $0.hasPrefix("\(name)() {") }) else {
+                return []
+            }
+            guard let end = lines.indices.first(where: { $0 > start && lines[$0] == "}" }) else {
+                return [lines[start]]
+            }
+            return Array(lines[start...end])
+        }
+    }
+
+    // Whether each fragment appears in the code after the one before it.
+    static func inOrder(_ lines: [String], _ fragments: [String]) -> Bool {
+        let code = lines.filter { !Script.isComment($0) }.joined(separator: "\n")
+        var rest = code[...]
+        for fragment in fragments {
+            guard let found = rest.range(of: fragment) else {
+                return false
+            }
+            rest = rest[found.upperBound...]
+        }
+        return true
+    }
+
+    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory, environment: [String: String]? = nil) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.currentDirectoryURL = folder
+        if let environment {
+            process.environment = environment
+        }
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: output, as: UTF8.self))
+    }
+
+    // MARK: Every file
+
+    @Test func everyHostFileMatchesSHA256SUMSSinceUserDataRefusesTheFilesOtherwise() throws {
+        let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        let listed = sums.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) }
+        let names = listed.compactMap(\.last)
+        let present = try FileManager.default.contentsOfDirectory(atPath: Self.directory.path)
+            .filter { !$0.hasPrefix(".") && $0 != "SHA256SUMS" && $0 != "user-data.sh" }
+        let computed = try Self.run("/usr/bin/shasum", ["-a", "256"] + names)
+
+        #expect(computed.status == 0, "\(computed.output)")
+        #expect(computed.output.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) } == listed)
+        #expect(Set(names) == Set(present))
+    }
+
+    @Test func aHostScriptOrPlistThatDoesNotParseWouldStopTheHostSetup() throws {
+        for script in ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh", "user-data.sh"] {
+            let result = try Self.run("/bin/zsh", ["-n", script])
+            #expect(result.status == 0, "\(script): \(result.output)")
+        }
+        for plist in ["dev.sand.runner.plist", "dev.sand.pf-guest-imds.plist"] {
+            let result = try Self.run("/usr/bin/plutil", ["-lint", plist])
+            #expect(result.status == 0, "\(plist): \(result.output)")
+        }
+    }
+
+    // MARK: sand-launch.sh
+
+    @Test func theWrapperNamesTheLoginKeychainByPathSinceALaunchDaemonFindsNoKeychainByName() throws {
+        let launch = try Script("sand-launch.sh")
+        let assignment = "keychain=$HOME/Library/Keychains/login.keychain-db"
+        let security = launch.code.filter { $0.range(of: #"(^|[\s;&|(!])security +[a-z]"#, options: .regularExpression) != nil }
+
+        #expect(launch.index(of: assignment) != nil)
+        #expect(security.count >= 2)
+        #expect(security.allSatisfy { $0.contains("\"$keychain\"") }, "\(security)")
+        #expect(launch.code.filter { $0.contains("login.keychain") } == [assignment])
+    }
+
+    @Test func theWrapperTurnsOffTheLockTimeoutOnEveryStartAndGoesOnWhenThatFails() throws {
+        let launch = try Script("sand-launch.sh")
+        let create = try #require(launch.index(of: "if [[ ! -e $keychain ]]; then"))
+        let close = try #require(launch.index(of: "fi", after: create))
+        let settings = try #require(launch.lines.firstIndex { $0.hasPrefix("security set-keychain-settings \"$keychain\" || ") })
+        let trapOff = try #require(launch.index(of: "trap - EXIT"))
+
+        #expect(close < settings && settings < trapOff)
+        #expect(launch.contains("stopped with status $st while $step"))
+    }
+
+    @Test func theWrapperNoLongerSetsTheLoginKeychainWhichExitsSilentlyForAUserWithNoSession() throws {
+        let launch = try Script("sand-launch.sh")
+
+        #expect(!launch.lines.contains { $0.contains("login-keychain") })
+    }
+
+    // MARK: sand-host-bootstrap.sh
+
+    @Test func theBootstrapSaysWhichStepItStoppedInWhenACommandFailsWithoutAMessage() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let finish = bootstrap.body(of: "finish")
+
+        #expect(bootstrap.code.filter { $0.range(of: #"^\s*trap .*\b(EXIT|ZERR)\b"#, options: .regularExpression) != nil } == ["trap 'finish $?' EXIT ZERR"])
+        #expect(finish.contains { $0.contains("$1 == 0 || explained") && $0.contains("stopped with status $1 during: ${last_note") })
+        #expect(bootstrap.body(of: "note").first?.contains("last_note=\"$*\"") == true)
+        #expect(bootstrap.body(of: "die").first?.contains("explained=1") == true)
+    }
+
+    // zsh runs the EXIT trap for a `set -e` failure only at the top level, and every phase is a function, so the ZERR
+    // trap has to do the same work. A subshell's failure may be one the script handles, so it must not remove the work
+    // directory, and the line must not come twice when both traps run.
+    @Test func theBootstrapReportsAndCleansUpWhenAStepFailsInsideAFunction() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.contains("trap 'finish $?' EXIT ZERR"))
+        #expect(Self.inOrder(bootstrap.body(of: "finish"), [
+            "(( ZSH_SUBSHELL == 0 )) || return 0",
+            "rm -rf \"$work\"",
+            "stopped with status $1 during:",
+            "explained=1",
+        ]))
+    }
+
+    @Test func aRootFileThatAlreadyMatchesIsLeftAloneSinceInstallWouldMoveItsCtime() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let guarded = bootstrap.body(of: "install_root_file")
+        let installs = bootstrap.code.filter {
+            $0.range(of: #"\binstall +-"#, options: .regularExpression) != nil
+                && $0.range(of: #"\binstall +-d "#, options: .regularExpression) == nil
+        }
+
+        #expect(Self.inOrder(guarded, [
+            "$(stat -f '%u %g %Mp%Lp' \"$3\") == \"0 0 ${(l:4::0:)1}\"",
+            "cmp -s \"$2\" \"$3\"",
+            "return 0",
+            "install -C -S -m \"$1\" -o root -g wheel \"$2\" \"$3\"",
+        ]))
+        #expect(installs.count == 1 && installs.allSatisfy(guarded.contains), "\(installs)")
+    }
+
+    @Test func theBootstrapSetsUmask022BeforeAnyFolderSoAFirstBootUnder077LeavesLibexecUsable() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let umask = try #require(bootstrap.index(of: "umask 022"))
+        let firstFolder = try #require(bootstrap.firstCodeIndex(containing: "install -d"))
+        let trap = try #require(bootstrap.index(of: "trap 'finish $?' EXIT ZERR"))
+
+        #expect(bootstrap.code.filter { $0.hasPrefix("umask") } == ["umask 022"])
+        #expect(umask < firstFolder && umask < trap)
+        #expect(Self.inOrder(bootstrap.body(of: "install_sand"), ["as_user \"$dir/sand\" --help", "|| die"]))
+    }
+
+    @Test func theBootstrapRunsFromTheRootFolderSoTheRunUserNeverInheritsARootOnlyOne() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let option = try #require(bootstrap.firstCodeIndex(containing: "--files-dir) files_dir=$2"))
+        let absolute = try #require(bootstrap.index(of: "files_dir=${files_dir:A}"))
+        let prepare = try #require(bootstrap.index(of: "prepare"))
+
+        #expect(option < absolute)
+        #expect(bootstrap.lines[absolute + 1] == "cd /")
+        #expect(bootstrap.code.filter { $0.range(of: #"(^|[;&|(])\s*cd "#, options: .regularExpression) != nil } == ["cd /"])
+        #expect(absolute + 1 < prepare)
+    }
+
+    @Test func theDHCPLeaseTimeIsAddedToBootpdSinceDictWouldReplaceItsOtherKeys() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"))
+        #expect(!bootstrap.matches("bootpd -dict( |$)"))
+    }
+
+    // The README's Install is the only page that sets the lease, and the headless page's table sends the script's step
+    // there.
+    @Test func theGuidesAddTheDHCPLeaseTimeToBootpdAsTheBootstrapDoes() throws {
+        let root = Self.directory.deletingLastPathComponent().deletingLastPathComponent()
+        let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
+        let pages = try FileManager.default.subpathsOfDirectory(atPath: root.appendingPathComponent("docs").path).filter { $0.hasSuffix(".md") }
+
+        #expect(readme.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"))
+        #expect(!pages.isEmpty)
+        for page in ["README.md"] + pages.map({ "docs/" + $0 }) {
+            let text = try String(contentsOf: root.appendingPathComponent(page), encoding: .utf8)
+            #expect(text.range(of: "bootpd -dict( |$)", options: .regularExpression) == nil, "\(page)")
+            #expect(!text.contains("brew trust"), "\(page)")
+        }
+        let row = try #require(try Self.firstBootTable().first { $0.contains("`set_dhcp_lease`") })
+        #expect(row.hasSuffix("| The README's Install |"), "\(row)")
+    }
+
+    @Test func aRerunLeavesMatchingFilesAloneAndMovesTheSandLinkInOneRename() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "install_tart"), ["$(<\"$marker\") == \"$tart_version\"", "already installed", "else"]))
+        #expect(Self.inOrder(bootstrap.body(of: "install_sand"), [
+            "if [[ $(readlink /usr/local/bin/sand) != \"$dir/sand\" ]]; then",
+            "ln -s \"$dir/sand\" \"$work/sand-link\"",
+            "mv -fh \"$work/sand-link\" /usr/local/bin/sand",
+        ]))
+        #expect(!bootstrap.matches("ln -s[a-z]*f.*/usr/local/bin/sand"))
+        #expect(bootstrap.contains("[[ -f $state_dir/tart-version ]] || check_disk"))
+        #expect(Self.inOrder(bootstrap.body(of: "place_file"), ["cmp -s \"$tmp\" \"$1\"", "print -r -- unchanged", "else", "mv -f \"$tmp\" \"$1\""]))
+    }
+
+    @Test func startRefusesToIgnoreChangedFilesAndPhaseAllRefusesBeforeInstall() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let all = try #require(bootstrap.index(of: "  all)"))
+        let start = bootstrap.body(of: "phase_start")
+
+        #expect(Self.inOrder(Array(bootstrap.lines[all...]), ["refuse_unasked_restart", "phase_install"]))
+        #expect(Self.inOrder(start, ["changed_parts \"$(running_state \"$was\")\" \"$(runner_state)\"", "die \"$(restart_refusal"]))
+        #expect(Self.inOrder(start, ["if [[ $pf_changes == *rules* ]]; then", "pfctl -q -a \"$pf_anchor\" -f \"$pf_rules\""]))
+        #expect(Self.inOrder(start, ["if [[ $pf_changes == *plist* ]]; then", "unload_job \"$pf_label\""]))
+        #expect(Self.inOrder(start, ["launchctl bootstrap system \"$runner_plist\"", "record_loaded \"$runner_label\""]))
+    }
+
+    // has_warm_runner's glob '  '*'  warm '<1->'  max '* as a regular expression.
+    private static func warmRow(_ line: String) -> Bool {
+        line.range(of: "^  .*  warm 0*[1-9][0-9]*  max ", options: .regularExpression) != nil
+    }
+
+    @Test func verifyWaitsForPollsInsteadOfAnSSHReadyLineWhenNoRunnerIsWarm() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["if has_warm_runner \"$routes\"; then", "wait_for_ssh", "else", "wait_for_polls"]))
+        #expect(Self.inOrder(bootstrap.body(of: "has_warm_runner"), ["*$'\\n'Routes:*", "[[ $line != '  '*'  warm '<1->'  max '* ]] || return 0"]))
+    }
+
+    @Test func theRoutesTableStillTellsVerifyWhetherARunnerIsWarm() throws {
+        let types = """
+            runnerTypes:
+              - { name: macos-27, vm: { source: { type: local, name: golden } } }
+            github:
+              - name: work
+                appId: 1
+                privateKeyPath: /dev/null
+                organizations: [ios]
+            """
+        let onDemand = try Config.load(path: writeTempFile(contents: types).path)
+        let warm = try Config.load(path: writeTempFile(contents: types + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]").path)
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        let onDemandTable = RouteTable.lines(onDemand, routes: onDemand.routes(guest: detector.guest(for:)))
+        let warmTable = RouteTable.lines(warm, routes: warm.routes(guest: detector.guest(for:)))
+
+        #expect(RouteTable.shown(for: onDemand) && RouteTable.shown(for: warm))
+        #expect(onDemandTable.first == "Routes:" && warmTable.first == "Routes:")
+        #expect(onDemandTable.filter(Self.warmRow).isEmpty)
+        #expect(warmTable.filter(Self.warmRow).count == 1)
+    }
+
+    @Test func aSignalStillRemovesTheWorkDirectoryThatCanHoldTheKey() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.index(of: "trap 'exit 129' HUP") != nil)
+        #expect(bootstrap.index(of: "trap 'exit 130' INT") != nil)
+        #expect(bootstrap.index(of: "trap 'exit 143' TERM") != nil)
+        #expect(Self.inOrder(bootstrap.body(of: "prepare"), ["remove_stale_work_dirs", "mktemp -d \"$state_dir/work.$$.XXXXXX\""]))
+    }
+
+    @Test func aNewTartReplacesTheOldOneByRenamesSoARunningSandIsNeverWithoutTart() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(!bootstrap.matches(#"rm +-[a-zA-Z]*r[a-zA-Z]* +"?/Applications/tart\.app"#))
+        #expect(Self.inOrder(bootstrap.body(of: "install_tart"), [
+            "chown -R root:wheel \"$work/tart/tart.app\"",
+            "mv /Applications/tart.app \"$work/tart-old.app\"",
+            "mv \"$work/tart/tart.app\" /Applications/tart.app",
+        ]))
+    }
+
+    @Test func installOrConfigureAloneSaysTheRunningSandStillUsesTheOldFiles() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.index(of: "  install) phase_install; note_pending_restart ;;") != nil)
+        #expect(bootstrap.index(of: "  configure) phase_configure; note_pending_restart ;;") != nil)
+        #expect(bootstrap.body(of: "note_pending_restart").contains { $0.contains("still runs from the old") })
+    }
+
+    @Test func whatTheRunUserHashesOrWritesSkipsItsZshenvSoItsOutputCannotLookLikeAChange() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(!bootstrap.matches(#"\bzsh +-c"#))
+        for function in ["user_file_sha", "place_file", "phase_configure"] {
+            #expect(bootstrap.body(of: function).contains { $0.contains("zsh -f -c") }, "\(function)")
+        }
+    }
+
+    @Test func verifyTimesItsQuietWindowFromSandsOwnStartNotFromTheWrapperWaitingBeforeIt() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let polls = bootstrap.body(of: "wait_for_polls")
+
+        #expect(Self.inOrder(polls, ["ran=$(run_started_since \"$since\" \"$log_file\")", "\"$ran\" +%s) < quiet"]))
+        #expect(!polls.contains { $0.contains("- started < quiet") })
+        #expect(bootstrap.body(of: "run_started_since").contains { $0.contains("/ === sand run start ===$/") })
+    }
+
+    @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyFileIsMissingOnTheFileRoute() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "read_store"), [
+            "[[ $key_route == file && -n $config_source && -z $key_source ]] && ! as_user test -f \"$run_home/.config/sand/github-app.pem\"; then",
+            "die",
+            "find_aws_cli",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["read_store", "place_file"]))
+    }
+
+    // MARK: The key's route
+
+    @Test func theKeyRouteIsFileUnlessChosenAndAnythingElseStopsBeforeAnyChange() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let check = try #require(bootstrap.index(of: "[[ $key_route == (file|command) ]] || die \"--key-route must be file or command, not $key_route\""))
+        let phases = try #require(bootstrap.index(of: "case $phase in", after: check))
+
+        #expect(bootstrap.index(of: "key_route=file") != nil)
+        #expect(bootstrap.contains("        --key-route) key_route=$2 ;;"))
+        #expect(bootstrap.matches(#"^    --phase\|.*\|--key-route\|.*\)$"#))
+        #expect(check < phases)
+        #expect(bootstrap.lines.contains { $0.hasPrefix("  --key-route ROUTE ") })
+    }
+
+    @Test func theCommandRouteRefusesTheKeySecretSinceItWouldFetchAKeyNothingWrites() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let refusal = try #require(bootstrap.lines.firstIndex { $0.hasPrefix("[[ $key_route == file || -z $key_secret ]] || die ") })
+        let phases = try #require(bootstrap.index(of: "case $phase in", after: refusal))
+
+        #expect(bootstrap.lines[refusal].contains("--key-route command never writes"))
+        #expect(refusal < phases)
+    }
+
+    @Test func theCommandRouteReadsNoKeyFromAPrefixStore() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "select_store"), [
+            "key_source=$store_prefix/github-app-private-key",
+            "key_source=$key_secret",
+            "[[ $key_route == file ]] || key_source=",
+            "--runner-prefix",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["[[ -z $key_source ]] || place_file \"$work/github-app.pem\""]))
+    }
+
+    @Test func theConfigIsCheckedAgainstTheRouteAfterItIsReadAndAlsoWithoutAStore() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let read = bootstrap.body(of: "read_store")
+
+        #expect(Self.inOrder(read, ["if [[ -n $store_kind ]]; then", "fill_runner_prefix \"$work/sand.yml\"", "  fi", "  check_key_route", "}"]))
+        #expect(!read.contains("  [[ -n $store_kind ]] || return 0"))
+        #expect(Self.inOrder(bootstrap.lines, ["  all)", "read_store", "refuse_unasked_restart", "phase_install"]))
+    }
+
+    @Test func theCommandRouteStopsWhileAnEntryStillNamesAKeyFile() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "check_key_route")
+
+        #expect(Self.inOrder(check, [
+            "if [[ $key_route == command ]]; then",
+            "! planned_config_sets privateKeyPath || die \"--key-route command writes no key file, but sand.yml names a key with privateKeyPath;",
+            "if planned_config_sets privateKeyCommand; then",
+            "note \"sand.yml names every key with privateKeyCommand, so configure fetches no key and writes no key file\"",
+            "\n    else\n",
+            "note \"--key-route command, so configure fetches no key and writes no key file; sand.yml names no key with privateKeyCommand\"",
+            "\n    fi\n  elif [[ -n $key_source ]]",
+        ]))
+    }
+
+    @Test func theFileRouteStopsWhenTheKeyFileItWouldWriteIsOneTheConfigNeverReads() throws {
+        let check = try Script("sand-host-bootstrap.sh").body(of: "check_key_route")
+
+        #expect(Self.inOrder(check, [
+            "elif [[ -n $key_source ]] && ! planned_config_sets privateKeyPath && planned_config_sets privateKeyCommand; then",
+            "die \"sand.yml names every key with privateKeyCommand, and sand loads a key only from where the config names it,",
+            "run with --key-route command",
+        ]))
+    }
+
+    @Test func theKeySettingIsFoundOutsideCommentsByAReaderThatTakesAllItsInput() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let sets = bootstrap.body(of: "sets_key").joined(separator: "\n")
+
+        #expect(sets.contains("awk -v key=\"$1\" '{ sub(/(^|[ \\t])#.*/, \"\") }"))
+        #expect(sets.contains(#"$0 ~ "(^|[ \t{,])[\"\047]?" key "[\"\047]?[ \t]*:""#))
+        #expect(!sets.contains("grep"))
+        #expect(Self.inOrder(bootstrap.body(of: "config_sets"), ["sudo -u \"$1\" -H env \"PATH=$PATH\" cat \"$2\" 2>/dev/null | sets_key \"$3\""]))
+        #expect(Self.inOrder(bootstrap.body(of: "planned_config_sets"), [
+            "if [[ -f $work/sand.yml ]]; then",
+            "sets_key \"$1\" <\"$work/sand.yml\"",
+            "else",
+            "config_sets \"$run_user\" \"$run_home/sand.yml\" \"$1\"",
+        ]))
+    }
+
+    @Test func configureNeitherLooksForNorRemovesAKeyFileItDidNotWrite() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let configure = bootstrap.body(of: "phase_configure")
+
+        #expect(Self.inOrder(configure, [
+            "[[ -z $key_source ]] || place_file \"$work/github-app.pem\" \"$config_dir/github-app.pem\" 400",
+            "[[ -z $config_source ]] || place_file \"$work/sand.yml\" \"$config\" 600",
+            "note \"validating $config\"",
+        ]))
+        #expect(!configure.contains("test -f \"$config_dir/github-app.pem\""))
+        #expect(!bootstrap.matches(#"\brm\b.*github-app\.pem"#))
+    }
+
+    @Test func aKeyFileTheConfigDoesNotNameIsNoPartOfWhatSandRunsFrom() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "runner_state"), [
+            "if config_sets \"$user\" \"$home/sand.yml\" privateKeyPath; then",
+            "print -r -- \"github-app.pem $(user_file_sha \"$user\" \"$home/.config/sand/github-app.pem\")\"",
+            "fi",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "planned_runner_state"), [
+            "print -r -- \"sand.yml",
+            "if ! planned_config_sets privateKeyPath; then",
+            "return 0",
+            "elif [[ -f $work/github-app.pem ]]; then",
+        ]))
+    }
+
+    @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
+        let verify = try Script("sand-host-bootstrap.sh").body(of: "phase_verify")
+
+        #expect(Self.inOrder(verify, [
+            "if config_sets \"$run_user\" \"$config\" privateKeyCommand; then",
+            "note \"sand doctor, which loads each key and so runs each privateKeyCommand as $run_user\"",
+            "else",
+            "note \"sand doctor\"",
+            "as_user sand doctor --config \"$config\"",
+        ]))
+    }
+
+    @Test func theStoreOptionsAreCheckedBeforePrepareSoPhaseAllFailsBeforeALongInstall() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let check = try #require(bootstrap.index(of: "  configure|all) select_store ;;"))
+        let prepare = try #require(bootstrap.index(of: "prepare"))
+
+        #expect(check < prepare)
+        #expect(Self.inOrder(bootstrap.body(of: "select_store"), ["die \"--region is required with $option\"", "require_match \"$option\" \"$store_prefix\" \"$pattern\""]))
+    }
+
+    @Test func aSecretNameStartingWithAHyphenIsRefusedSinceTheAWSCLIWouldReadItAsAnOption() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let patterns = bootstrap.code.compactMap { line -> String? in
+            guard let range = line.range(of: "store_kind=secret pattern='[^']+'", options: .regularExpression) else {
+                return nil
+            }
+            return String(line[range].dropFirst("store_kind=secret pattern='".count).dropLast())
+        }
+
+        #expect(patterns.count == 2)
+        for pattern in patterns {
+            let regex = try NSRegularExpression(pattern: pattern)
+            func accepts(_ value: String) -> Bool {
+                regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+            }
+            #expect(!accepts("-x/y") && !accepts("--debug"), "\(pattern)")
+            #expect(accepts("sand/prod"), "\(pattern)")
+        }
+    }
+
+    @Test func verifyAndTheGuidesRunDoctorWithConfigSinceWithoutItAMissingSandYmlIsOnlyAWarning() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let docs = Self.directory.deletingLastPathComponent()
+
+        #expect(bootstrap.index(of: "  as_user sand doctor --config \"$config\"") != nil)
+        #expect(!bootstrap.matches(#"(as_user +|^\s*|[;&|(]\s*)(\S*/)?sand doctor(?! --config)"#))
+        for guide in ["headless-mac.md", "ec2-mac.md", "signed-in-mac.md"] {
+            let lines = try String(contentsOf: docs.appendingPathComponent(guide), encoding: .utf8).components(separatedBy: "\n")
+            #expect(lines.contains { $0.contains("sand doctor --config") }, "\(guide)")
+            #expect(!lines.contains { $0.range(of: "sand doctor(`|\\)|$)", options: .regularExpression) != nil }, "\(guide)")
+        }
+    }
+
+    // MARK: The guides that show these files
+
+    static func guide(_ name: String) throws -> String {
+        try String(contentsOf: directory.deletingLastPathComponent().appendingPathComponent(name), encoding: .utf8)
+    }
+
+    static func codeBlocks(_ text: String) -> [String] {
+        text.components(separatedBy: "```").enumerated().filter { $0.offset % 2 == 1 }.map(\.element)
+    }
+
+    @Test func theHeadlessGuideShowsTheWrapperAndTheJobAsTheyAre() throws {
+        let guide = try Self.guide("headless-mac.md")
+        let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
+        let plist = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.runner.plist"), encoding: .utf8)
+
+        #expect(guide.contains("```sh\n\(wrapper)```\n"))
+        #expect(guide.contains("```xml\n\(plist)```\n"))
+    }
+
+    @Test func theEC2GuideShowsThePfRulesAndTheirJobAsTheyAre() throws {
+        let guide = try Self.guide("ec2-mac.md")
+        let rules = try String(contentsOf: Self.directory.appendingPathComponent("sand-guest-imds.pf"), encoding: .utf8)
+        let plist = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.pf-guest-imds.plist"), encoding: .utf8)
+
+        #expect(guide.contains("```text\n\(rules)```\n"))
+        #expect(guide.contains("```xml\n\(plist)```\n"))
+    }
+
+    @Test func theEC2GuidesChecksumCommandListsEveryFileThatUserDataChecks() throws {
+        let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        let listed = Set(sums.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) })
+        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.contains("> SHA256SUMS") })
+        let command = try #require(block.replacingOccurrences(of: "\\\n", with: " ").components(separatedBy: "\n").first { $0.contains("> SHA256SUMS") })
+        let words = command.split(separator: " ").map(String.init)
+        let named = words.dropFirst(3).dropLast(2)
+
+        #expect(words.prefix(3) == ["shasum", "-a", "256"] && words.suffix(2) == [">", "SHA256SUMS"], "\(command)")
+        #expect(named.count == listed.count && Set(named) == listed, "\(command)")
+    }
+
+    // A pasted block runs every line even after one fails, so a failed check must leave the script unrunnable.
+    @Test func theEC2GuideMakesTheBootstrapRunnableOnlyAfterItsFilesPassTheirChecksums() throws {
+        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let download = try #require(blocks.first { $0.contains("shasum -a 256 -c SHA256SUMS") })
+
+        #expect(download.contains("\nFILES_SHA256=<"))
+        #expect(download.contains("\necho \"$FILES_SHA256  SHA256SUMS\" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS && chmod 755 sand-host-bootstrap.sh\n"))
+    }
+
+    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
+    // The README's Install carries the install half of this check.
+    @Test func theHeadlessGuideInstallsNothingAfterAFailedChecksumOrValidation() throws {
+        let blocks = Self.codeBlocks(try Self.guide("headless-mac.md"))
+        let place = try #require(blocks.first { $0.contains("sand validate --config") }).components(separatedBy: "\n")
+        let config = try #require(place.firstIndex { $0.contains("install -m 600 ") })
+        let validate = try #require(place.firstIndex { $0.contains("sand validate --config") })
+
+        #expect(!blocks.contains { $0.contains("shasum -a 256 -c") })
+        #expect(config < validate && place[config...validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
+        #expect(Self.inOrder(place, [
+            "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$SAND_HOME/sand.yml\"",
+            "install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\"",
+            "sand validate --config", "rm -f ~/.config/sand/github-app.pem",
+        ]))
+    }
+
+    // The fetch by hand reads the store as fetch_parameter and fetch_secret do, fills @RUNNER_PREFIX@ as
+    // fill_runner_prefix does, and gives the files the modes phase_configure gives them, all before sand validate.
+    @Test func theHeadlessGuideFetchesFromAStoreAsTheConfigurePhaseDoes() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let guide = try Self.guide("headless-mac.md")
+        let block = try #require(Self.codeBlocks(guide).first { $0.contains("aws ssm get-parameter") }).components(separatedBy: "\n")
+        let parameter = try #require(bootstrap.body(of: "fetch_parameter").first { $0.contains(" ssm get-parameter ") })
+        let secret = try #require(bootstrap.body(of: "fetch_secret").first { $0.contains(" secretsmanager get-secret-value ") })
+        func arguments(_ line: String, name: String) throws -> String {
+            let start = try #require(line.range(of: "\"$aws_cli\" ")).upperBound
+            let end = try #require(line.range(of: " >\"$out\"")).lowerBound
+            return String(line[start..<end]).replacingOccurrences(of: "\"$region\"", with: "\"$REGION\"").replacingOccurrences(of: "\"$name\"", with: name)
+        }
+        let first = try #require(block.firstIndex { $0.contains("aws ssm get-parameter") })
+        let last = try #require(block.firstIndex { $0.contains("sand validate --config") })
+
+        #expect(first < last && block[first..<last].allSatisfy { $0.hasSuffix(" &&") || $0 == ") &&" || $0 == "  rm -f github-app.pem sand.yml" }, "\(block)")
+        #expect(block.contains("  umask 077 && cd \"$(mktemp -d)\" &&"))
+        #expect(Self.inOrder(block, [
+            "aws " + (try arguments(parameter, name: "\"$PREFIX/sand.yml\"")) + " > sand.yml &&",
+            "aws " + (try arguments(parameter, name: "\"$PREFIX/github-app-private-key\"")) + " > github-app.pem &&",
+            "sed -i '' \"s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g\" sand.yml &&",
+            "sudo install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" sand.yml \"$SAND_HOME/sand.yml\" &&",
+            "sudo install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\" &&",
+            "sand validate --config \"$SAND_HOME/sand.yml\"",
+        ]), "\(block)")
+        #expect(guide.contains("`aws " + (try arguments(secret, name: "\"$PREFIX/sand.yml\"")) + "`"))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), [
+            "place_file \"$work/github-app.pem\" \"$config_dir/github-app.pem\" 400", "place_file \"$work/sand.yml\" \"$config\" 600", "sand validate --config",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "fill_runner_prefix"), ["render \"$file\" \"@RUNNER_PREFIX@=$runner_prefix\""]))
+        // fetch_secret stops on a binary secret's None, but sand validate never reads the key file, so the page by hand
+        // asks for --secret-string and does not claim that validate catches a key stored as binary.
+        #expect(bootstrap.body(of: "fetch_secret").contains { $0.contains("None) die ") })
+        #expect(guide.contains("store each file as plain text with `--secret-string`"))
+        #expect(!guide.contains("which `sand validate` then rejects"))
+    }
+
+    static func firstBootTable() throws -> [String] {
+        let guide = try Self.guide("headless-mac.md")
+        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        return section.components(separatedBy: "\n").filter { $0.hasPrefix("| ") }.dropFirst(2).map { $0 }
+    }
+
+    // A reader who takes only some of the setup script finds each of its steps as a section to do by hand. Every
+    // function a phase calls is named in the table, except the ones that only log, compare recorded state or wrap a
+    // command, so a step added to a phase fails here until the table has a row for it.
+    @Test func theHeadlessGuideMapsEveryStepOfTheSetupScriptsToASectionByHand() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let rows = try Self.firstBootTable()
+        let named = Set(rows.flatMap { row in row.components(separatedBy: " | ")[0].matches(of: /`([^`]+)`/).map { String($0.1) } })
+        let functions = bootstrap.lines.compactMap { $0.firstMatch(of: /^([a-z_]+)\(\) \{$/).map { String($0.1) } }
+        let bookkeeping: Set<String> = [
+            "note", "die", "require_match", "as_user", "job_loaded", "loaded_state", "record_loaded", "runner_state", "pf_state",
+            "running_state", "changed_parts", "drop_parts", "restart_only", "restart_refusal", "require_watching",
+            "runner_watches_config", "config_note", "user_file_sha", "config_sets", "running_sand", "has_warm_runner", "longest_poll",
+        ]
+        var called: Set<String> = []
+        for phase in ["prepare", "phase_install", "phase_configure", "read_store", "phase_start", "phase_verify"] {
+            let body = bootstrap.body(of: phase).dropFirst().filter { !Script.isComment($0) }
+            #expect(!body.isEmpty, "\(phase)")
+            for function in functions where body.contains(where: { $0.range(of: "(^|[\\s;&|(!$])\(function)($|[\\s;)\"])", options: .regularExpression) != nil }) {
+                called.insert(function)
+            }
+        }
+        called.formUnion(["fetch_parameter", "fetch_secret", "refuse_unasked_restart"])
+
+        #expect(called.contains("install_tart") && called.contains("fill_runner_prefix") && called.contains("wait_for_polls"), "\(called)")
+        #expect(called.subtracting(bookkeeping).subtracting(named).isEmpty, "not in the table: \(called.subtracting(bookkeeping).subtracting(named).sorted())")
+        #expect(named.filter { $0.range(of: "^[a-z_]+$", options: .regularExpression) != nil }.allSatisfy { functions.contains($0) || ["install", "configure", "start", "verify"].contains($0) })
+        for phase in ["install", "configure", "start", "verify"] {
+            #expect(rows.contains { $0.hasPrefix("| `\(phase)`: ") }, "\(phase)")
+        }
+        for step in ["`user-data.sh`: its settings", "`user-data.sh`: `umask 077` and its log", "`user-data.sh`: the download", "`user-data.sh`: `--phase all`"] {
+            #expect(rows.contains { $0.hasPrefix("| \(step) |") }, "\(step)")
+        }
+        #expect(try Script("user-data.sh").contains("umask 077"))
+        #expect(rows.allSatisfy { $0.components(separatedBy: " | ").count == 3 && !$0.hasSuffix("|  |") }, "\(rows)")
+
+        // The rows whose step has no section of its own give the check by hand with the script's own values.
+        let disk = try #require(rows.first { $0.contains("`check_disk`") })
+        let minFree = try Self.readonlyValue("min_free_gb", in: bootstrap, readonly: false)
+        #expect(disk.contains("\(minFree) GB") && disk.contains("`df -g /System/Volumes/Data`"), "\(disk)")
+        let marker = try #require(rows.first { $0.contains("`pf_marker_fresh`") })
+        let markerPath = try Self.readonlyValue("pf_marker", in: bootstrap)
+        let maxAge = try Self.readonlyValue("pf_marker_max_age", in: bootstrap)
+        #expect(marker.contains(markerPath) && marker.contains("\(maxAge) seconds"), "\(marker)")
+        #expect(marker.contains("`sysctl -n kern.bootsessionuuid`") && bootstrap.body(of: "pf_marker_fresh").contains { $0.contains("sysctl -n kern.bootsessionuuid") })
+    }
+
+    // The first boot builds on this page, so the subsection names each numbered step of the EC2 reference page.
+    @Test func theHeadlessFirstBootLinksEveryStepOfTheEC2Page() throws {
+        let guide = try Self.guide("headless-mac.md")
+        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n| ").first)
+        let steps = try Self.guide("ec2-mac.md").components(separatedBy: "\n").filter { $0.range(of: "^## [0-9]+\\. ", options: .regularExpression) != nil }
+
+        #expect(steps.count == 5, "\(steps)")
+        for (index, step) in steps.enumerated() {
+            let title = String(step.dropFirst(3))
+            let anchor = title.lowercased().compactMap { $0 == " " ? "-" : ($0.isLetter || $0.isNumber || $0 == "-") ? String($0) : nil }.joined()
+            let name = String(title.drop { $0 != " " }.dropFirst())
+            #expect(section.contains("\n\(index + 1). [\(name)](ec2-mac.md#\(anchor))"), "\(step)")
+        }
+    }
+
+    @Test func theHeadlessGuideRestartsOnlyOnceLaunchdHasUnloadedTheJob() throws {
+        let restart = try #require(Self.codeBlocks(try Self.guide("headless-mac.md")).first { $0.contains("launchctl bootstrap system") && $0.contains("bootout") })
+
+        #expect(Self.inOrder(restart.components(separatedBy: "\n"), [
+            "sudo launchctl bootout system/dev.sand.runner",
+            "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+        ]), "\(restart)")
+    }
+
+    // SIGHUP stops a sand that cannot reload, and the installed binary may already be newer than the running one, so the
+    // check reads the running process's arguments, as the bootstrap does.
+    @Test func theHeadlessGuideChecksTheRunningSandBeforeASIGHUP() throws {
+        let reload = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n## ").first { $0.hasPrefix("Reload\n") })
+        let wrapper = try Script("sand-launch.sh")
+
+        #expect(reload.contains("`pgrep -lf -u \"$SAND_USER\" 'sand run'`") && reload.contains("`--watch-config`"))
+        #expect(!reload.contains("--help"))
+        #expect(wrapper.contains("exec /usr/local/bin/sand run $watch "))
+        #expect(try Script("sand-host-bootstrap.sh").body(of: "runner_watches_config").contains { $0.contains("*\" --watch-config \"*") })
+    }
+
+    @Test func theKeyStoreCheckUnderLaunchdUsesThePathTheJobSets() throws {
+        let plist = try Script("dev.sand.runner.plist").lines.map { $0.trimmingCharacters(in: .whitespaces) }
+        let key = try #require(plist.firstIndex(of: "<key>PATH</key>"))
+        let path = plist[key + 1].replacingOccurrences(of: "<string>", with: "").replacingOccurrences(of: "</string>", with: "")
+        let check = try #require(Self.codeBlocks(try Self.guide("key-stores.md")).first { $0.contains("env -i") })
+
+        #expect(path.hasPrefix("/") && check.contains(" PATH=\(path) "), "\(path)")
+    }
+
+    // MARK: sand-guest-imds.pf
+
+    static func pfRules() throws -> [String] {
+        try Script("sand-guest-imds.pf").code.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    @Test func theMetadataBlockNamesNoInterfaceOrRangeSinceSoftnetCanTakeTheBridgeTheDefaultNetworkHad() throws {
+        #expect(try Self.pfRules() == [
+            "block drop in quick inet from any to 169.254.169.254",
+            "block drop in quick inet6 from any to fd00:ec2::254",
+        ])
+    }
+
+    @Test func theLoaderAndVerifyLookForTheMetadataRulesAsTheFileWritesThem() throws {
+        let rules = try Self.pfRules()
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let start = try #require(bootstrap.index(of: "readonly pf_block_rules=("))
+        let end = try #require(bootstrap.index(of: ")", after: start))
+        let verified = bootstrap.lines[(start + 1)..<end].map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " '")) }
+        let counter = try Script("sand-pf-load.sh").body(of: "count_block_rules").joined(separator: "\n")
+        let pattern = try #require(counter.firstMatch(of: /grep -Ec '([^']+)'/)?.1)
+
+        #expect(verified == rules)
+        #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["for rule in $pf_block_rules; do", "*$'\\n'\"$rule\"$'\\n'*", "done"]))
+        #expect(rules.allSatisfy { $0.range(of: String(pattern), options: .regularExpression) != nil })
+        #expect(!bootstrap.contains("--guest-if"))
+        #expect(!bootstrap.contains("--guest-net"))
+        #expect(!bootstrap.contains("@GUEST_"))
+    }
+
+    @Test func theBootstrapInstallsThePrivateCopyOfTheMetadataRulesThatPfctlChecked() throws {
+        let install = try Script("sand-host-bootstrap.sh").body(of: "install_pf_rules")
+
+        #expect(Self.inOrder(install, [
+            "cp \"$files_dir/sand-guest-imds.pf\" \"$work/guest-imds.pf\"",
+            "pfctl -n -a \"$pf_anchor\" -f \"$work/guest-imds.pf\"",
+            "install_root_file 644 \"$work/guest-imds.pf\" \"$pf_rules\"",
+        ]))
+        #expect(!install.contains { $0.contains("-f \"$files_dir/sand-guest-imds.pf\"") })
+        #expect(!install.contains { $0.contains("install_root_file 644 \"$files_dir/sand-guest-imds.pf\"") })
+    }
+
+    static func readonlyValue(_ name: String, in script: Script, readonly: Bool = true) throws -> String {
+        let prefix = readonly ? "readonly \(name)=" : "\(name)="
+        let line = try #require(script.lines.first { $0.hasPrefix(prefix) }, "no \(prefix)")
+        return String(line.dropFirst(prefix.count))
+    }
+
+    // The block by hand does what install_pf_rules and phase_start do, in their order: the rules parse before anything
+    // is installed, they are in force before their job loads, and only then does the runner job start to require them,
+    // which launchd applies only when it loads the job again.
+    @Test func theEC2GuideInstallsTheMetadataBlockByHandAsTheInstallAndStartPhasesDo() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let anchor = try Self.readonlyValue("pf_anchor", in: bootstrap)
+        let rules = try Self.readonlyValue("pf_rules", in: bootstrap)
+        let plist = try Self.readonlyValue("pf_plist", in: bootstrap)
+        let libexec = try Self.readonlyValue("libexec_dir", in: bootstrap)
+        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let install = try #require(blocks.first { $0.contains("pfctl -n -a ") }).components(separatedBy: "\n")
+        let runner = try #require(blocks.first { $0.contains("@REQUIRE_GUEST_IMDS_BLOCK@|1|g") }).components(separatedBy: "\n")
+        let first = try #require(install.firstIndex { $0.contains("pfctl -n ") })
+        let last = try #require(install.firstIndex { $0.contains("launchctl bootstrap system ") })
+
+        #expect(first < last && install[first..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(Self.inOrder(install, [
+            "sudo pfctl -n -a \(anchor) -f docs/ec2-mac/sand-guest-imds.pf &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/sand-guest-imds.pf \(rules) &&",
+            "sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-pf-load.sh \(libexec)/sand-pf-load.sh &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/dev.sand.pf-guest-imds.plist \(plist) &&",
+            "sudo \(libexec)/sand-pf-load.sh &&",
+            "sudo launchctl bootstrap system \(plist)",
+        ]), "\(install)")
+        #expect(Self.inOrder(bootstrap.body(of: "install_pf_rules"), [
+            "pfctl -n -a \"$pf_anchor\"", "install_root_file 644 \"$work/guest-imds.pf\" \"$pf_rules\"",
+            "install_root_file 755 \"$files_dir/sand-pf-load.sh\" \"$libexec_dir/sand-pf-load.sh\"",
+            "install_root_file 644 \"$files_dir/dev.sand.pf-guest-imds.plist\" \"$pf_plist\"",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_start"), [
+            "\"$libexec_dir/sand-pf-load.sh\" ||", "launchctl bootstrap system \"$pf_plist\"", "launchctl bootstrap system \"$runner_plist\"",
+        ]))
+        #expect(Self.inOrder(runner, [
+            "-e \"s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g\" docs/ec2-mac/dev.sand.runner.plist",
+            "| sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null",
+            "sudo launchctl bootout system/dev.sand.runner",
+            "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+        ]), "\(runner)")
+    }
+
+    // The hardening page's stat line names every folder that prepare refuses to install under unless root alone can
+    // write it, which prepare checks on every run.
+    @Test func theHardeningPageChecksEveryFolderThatTheSetupScriptRequiresRootOnly() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let loop = try #require(bootstrap.body(of: "prepare").first { $0.contains("for dir in /usr/local/bin ") })
+        #expect(loop == "  for dir in /usr/local/bin \"$libexec_dir\" \"${pf_rules:h}\" \"${pf_marker:h}\" \"${runner_plist:h}\"; do")
+        let folders = try ["/usr/local/bin", Self.readonlyValue("libexec_dir", in: bootstrap),
+                           (Self.readonlyValue("pf_rules", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("pf_marker", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("runner_plist", in: bootstrap) as NSString).deletingLastPathComponent]
+        let page = try Self.guide("guest-host-isolation.md")
+        let section = try #require(page.components(separatedBy: "\n## Who can read the config and key\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let command = try #require(Self.codeBlocks(section).first { $0.contains("stat -f ") })
+        let named = Set(command.split(whereSeparator: { " \\\n".contains($0) }).map(String.init).filter { $0.hasPrefix("/") })
+
+        for folder in folders {
+            var prefix = ""
+            for part in folder.split(separator: "/") {
+                prefix += "/\(part)"
+                #expect(named.contains(prefix), "\(prefix)")
+            }
+        }
+        #expect(section.contains("stat -f '%Su %Sp %N' "))
+    }
+
+    // MARK: user-data.sh
+
+    static let userDataSettingNames = [
+        "REPO", "FILES_REF", "FILES_SHA256", "SAND_TAG", "SAND_SHA256", "REGION", "RUNNER_PREFIX",
+        "SSM_PREFIX", "SECRETS_PREFIX", "KEY_SECRET", "CONFIG_SECRET", "KEY_FILE", "KEY_COMMAND", "SOFTNET", "BLOCK_IMDS",
+    ]
+
+    struct UserDataSetting {
+        let name: String
+        let commented: Bool
+        let value: String
+    }
+
+    // Each assignment between `set -euo pipefail` and `export PATH=`, with the value inside NAME=${NAME-value}.
+    static func userDataSettings() throws -> [UserDataSetting] {
+        let userData = try Script("user-data.sh")
+        let start = try #require(userData.index(of: "set -euo pipefail"))
+        let end = try #require(userData.lines.firstIndex { $0.hasPrefix("export PATH=") })
+        return userData.lines[(start + 1)..<end].compactMap { line in
+            guard let match = line.firstMatch(of: /^ *(#?)([A-Z][A-Z0-9_]*)=(.*)$/) else {
+                return nil
+            }
+            let name = String(match.2)
+            var value = String(match.3)
+            if value.hasPrefix("${\(name)-") && value.hasSuffix("}") {
+                value = String(value.dropFirst(name.count + 3).dropLast())
+            }
+            return UserDataSetting(name: name, commented: !match.1.isEmpty, value: value)
+        }
+    }
+
+    // user-data.sh as someone who downloads it edits it, or with a template's assignments above it.
+    struct UserDataText {
+        var lines: [String]
+
+        init() throws {
+            lines = try Script("user-data.sh").lines
+        }
+
+        mutating func change(_ old: String, to new: String) throws {
+            let found = lines.indices.filter { lines[$0] == old }
+            try #require(found.count == 1, "\(old)")
+            lines[found[0]] = new
+        }
+
+        mutating func fill(_ name: String, _ value: String) throws {
+            try change("\(name)=${\(name)-REPLACE_ME}", to: "\(name)=${\(name)-\(value)}")
+        }
+
+        var text: String {
+            lines.joined(separator: "\n")
+        }
+
+        func withAssignments(_ assignments: [String]) -> String {
+            (["#!/bin/zsh"] + assignments + lines).joined(separator: "\n")
+        }
+    }
+
+    static let filesRef = "0123456789abcdef0123456789abcdef01234567"
+
+    static func requiredSettings(_ filesSHA256: String) -> [(name: String, value: String)] {
+        [("FILES_REF", filesRef), ("FILES_SHA256", filesSHA256), ("SAND_TAG", "v0.0.0-example"),
+         ("SAND_SHA256", String(repeating: "5", count: 64)), ("REGION", "xx-example-1"), ("RUNNER_PREFIX", "ec2-example")]
+    }
+
+    static func requiredAssignments(_ filesSHA256: String) -> [String] {
+        requiredSettings(filesSHA256).map { "\($0.name)=\($0.value)" }
+    }
+
+    static func filledUserData(_ filesSHA256: String) throws -> UserDataText {
+        var text = try UserDataText()
+        for setting in requiredSettings(filesSHA256) {
+            try text.fill(setting.name, setting.value)
+        }
+        return text
+    }
+
+    struct UserDataRun {
+        let status: Int32
+        let log: String
+        let args: [String]?
+        let urls: [String]
+    }
+
+    // A folder that stands in for the instance: curl serves stub host files, and the stub setup script records the
+    // options it was given. The copy of user-data.sh points root's paths into the folder and runs as the test's user.
+    struct UserDataStubs {
+        let folder: URL
+        let filesSHA256: String
+
+        var served: URL {
+            folder.appendingPathComponent("served")
+        }
+
+        init() throws {
+            folder = try TemporaryFolders.make("user-data")
+            let served = folder.appendingPathComponent("served")
+            let bin = folder.appendingPathComponent("bin")
+            for dir in [served, bin] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let hostFiles = ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh"]
+            try Data("#!/bin/zsh\nprint -rl -- \"$@\" >\"${0:A:h:h}/args\"\n".utf8).write(to: served.appendingPathComponent(hostFiles[0]))
+            for name in hostFiles.dropFirst() {
+                try Data("#!/bin/sh\n".utf8).write(to: served.appendingPathComponent(name))
+            }
+            let sums = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256"] + hostFiles, in: served)
+            try #require(sums.status == 0, "\(sums.output)")
+            try Data(sums.output.utf8).write(to: served.appendingPathComponent("SHA256SUMS"))
+            let sum = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256", "SHA256SUMS"], in: served)
+            try #require(sum.status == 0, "\(sum.output)")
+            filesSHA256 = String(sum.output.prefix(64))
+            let curl = bin.appendingPathComponent("curl")
+            try Data("""
+                #!/bin/zsh
+                print -r -- "${@[-1]}" >>'\(folder.path)/urls'
+                [[ ! -e '\(folder.path)/fail-'"${${@[-1]}:t}" ]] || exit 22
+                cp '\(served.path)/'"${${@[-1]}:t}" "${@[${@[(i)-o]}+1]}"
+
+                """.utf8).write(to: curl)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: curl.path)
+        }
+
+        func failDownload(of name: String) throws {
+            try Data().write(to: folder.appendingPathComponent("fail-\(name)"))
+        }
+
+        var expectedArgs: [String] {
+            ["--phase", "all", "--files-dir", folder.appendingPathComponent("files").path, "--repo", "sebdroid/sand",
+             "--sand-tag", "v0.0.0-example", "--sand-sha256", String(repeating: "5", count: 64), "--region", "xx-example-1",
+             "--runner-prefix", "ec2-example"]
+        }
+
+        func run(_ userData: String) throws -> UserDataRun {
+            var lines = userData.components(separatedBy: "\n")
+            for (line, local) in [
+                ("export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "export PATH=\(folder.path)/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+                ("export HOME=/var/root", "export HOME=\(folder.path)"),
+                ("exec >>/var/log/sand-bootstrap.log 2>&1", "exec >>\(folder.path)/sand-bootstrap.log 2>&1"),
+                ("dir=/var/db/sand-bootstrap/files", "dir=\(folder.path)/files"),
+            ] {
+                let found = lines.indices.filter { lines[$0] == line }
+                try #require(found.count == 1, "\(line)")
+                lines[found[0]] = local
+            }
+            for name in ["args", "urls", "sand-bootstrap.log", "files"] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+            let script = folder.appendingPathComponent("user-data.sh")
+            try Data(lines.joined(separator: "\n").utf8).write(to: script)
+            let result = try HostSetupFilesTests.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path])
+            func read(_ name: String) -> String? {
+                try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
+            }
+            return UserDataRun(
+                status: result.status,
+                log: (read("sand-bootstrap.log") ?? "") + result.output,
+                args: read("args").map { $0.split(separator: "\n").map(String.init) },
+                urls: (read("urls") ?? "").split(separator: "\n").map(String.init)
+            )
+        }
+    }
+
+    struct UserDataChoice: CustomTestStringConvertible, Sendable {
+        enum Store: CaseIterable, Sendable {
+            case parameterStore, secretsPrefix, bothSecrets, keySecretOnly, configSecretOnly
+        }
+
+        let store: Store
+        let keyCommand: Bool
+        let softnet: Bool
+        let blockIMDS: Bool
+
+        static let all = Store.allCases.flatMap { store in
+            [false, true].flatMap { keyCommand in
+                [false, true].flatMap { softnet in
+                    [false, true].map { UserDataChoice(store: store, keyCommand: keyCommand, softnet: softnet, blockIMDS: $0) }
+                }
+            }
+        }
+
+        var testDescription: String {
+            "\(store), key \(keyCommand ? "command" : "file"), softnet \(softnet ? "on" : "off"), metadata block \(blockIMDS ? "on" : "off")"
+        }
+
+        // The names a reader gives, which differ from the examples on the commented lines.
+        var stores: [(name: String, value: String)] {
+            switch store {
+            case .parameterStore: [("SSM_PREFIX", "/team/sand")]
+            case .secretsPrefix: [("SECRETS_PREFIX", "team/sand")]
+            case .bothSecrets: [("KEY_SECRET", "team/sand/key"), ("CONFIG_SECRET", "team/sand/config")]
+            case .keySecretOnly: [("KEY_SECRET", "team/sand/key")]
+            case .configSecretOnly: [("CONFIG_SECRET", "team/sand/config")]
+            }
+        }
+
+        static let examples = ["SSM_PREFIX": "/sand/prod", "SECRETS_PREFIX": "sand/prod",
+                               "KEY_SECRET": "sand/prod/github-app-private-key", "CONFIG_SECRET": "sand/prod/sand.yml"]
+        static let options = ["SSM_PREFIX": "--ssm-prefix", "SECRETS_PREFIX": "--secrets-prefix",
+                              "KEY_SECRET": "--key-secret", "CONFIG_SECRET": "--config-secret"]
+
+        // What the reader does to the downloaded file: comment one line out, the other in, and replace its value.
+        func edit(_ text: inout UserDataText) throws {
+            try text.change("  SSM_PREFIX=/sand/prod", to: "  #SSM_PREFIX=/sand/prod")
+            for (name, value) in stores {
+                try text.change("  #\(name)=\(Self.examples[name]!)", to: "  \(name)=\(value)")
+            }
+            if keyCommand {
+                try text.change("  KEY_FILE=1", to: "  #KEY_FILE=1")
+                try text.change("  #KEY_COMMAND=1", to: "  KEY_COMMAND=1")
+            }
+            if softnet {
+                try text.change("#SOFTNET=${SOFTNET-1}", to: "SOFTNET=${SOFTNET-1}")
+            }
+            if !blockIMDS {
+                try text.change("BLOCK_IMDS=${BLOCK_IMDS-1}", to: "#BLOCK_IMDS=${BLOCK_IMDS-1}")
+            }
+        }
+
+        // What a template puts above the script: only the choices it makes, so that every other line keeps its default.
+        var assignments: [String] {
+            stores.map { "\($0.name)=\($0.value)" } + (keyCommand ? ["KEY_COMMAND=1"] : []) + (softnet ? ["SOFTNET=1"] : [])
+                + (blockIMDS ? [] : ["BLOCK_IMDS="])
+        }
+
+        // The setup script's options for this choice, or nil where user data has to refuse it.
+        var options: [String]? {
+            if keyCommand && stores.contains(where: { $0.name == "KEY_SECRET" }) {
+                return nil
+            }
+            return stores.flatMap { [Self.options[$0.name]!, $0.value] } + (keyCommand ? ["--key-route", "command"] : [])
+                + (blockIMDS ? ["--block-imds"] : []) + (softnet ? ["--softnet"] : [])
+        }
+    }
+
+    @Test(arguments: UserDataChoice.all)
+    func userDataPassesTheSameOptionsWhetherAChoiceIsEditedInOrAssignedAboveIt(_ choice: UserDataChoice) throws {
+        let stubs = try UserDataStubs()
+        var edited = try Self.filledUserData(stubs.filesSHA256)
+        try choice.edit(&edited)
+        let byHand = try stubs.run(edited.text)
+        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256) + choice.assignments))
+
+        for run in [byHand, assigned] {
+            if let options = choice.options {
+                #expect(run.status == 0, "\(run.log)")
+                #expect(run.args == stubs.expectedArgs + options, "\(run.log)")
+            } else {
+                #expect(run.status == 1 && run.args == nil && run.urls.isEmpty, "\(run.log)")
+                #expect(run.log == "user-data: KEY_COMMAND fetches no key at setup, so leave KEY_SECRET out and name that secret in the config's privateKeyCommand\n")
+            }
+        }
+    }
+
+    @Test func userDataDefaultsToParameterStoreTheKeyFileAndTheMetadataBlockWithoutSoftnet() throws {
+        let stubs = try UserDataStubs()
+        let byHand = try stubs.run(try Self.filledUserData(stubs.filesSHA256).text)
+        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256)))
+
+        for run in [byHand, assigned] {
+            #expect(run.args == stubs.expectedArgs + ["--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
+            #expect(run.urls.first == "https://raw.githubusercontent.com/sebdroid/sand/\(Self.filesRef)/docs/ec2-mac/SHA256SUMS")
+        }
+    }
+
+    @Test func assignmentsAboveTheScriptWinOverEveryLineOfItsSettingsEvenWhenEmpty() throws {
+        let stubs = try UserDataStubs()
+        var edited = try UserDataText()
+        for (name, value) in [("FILES_REF", String(repeating: "f", count: 40)), ("FILES_SHA256", String(repeating: "0", count: 64)),
+                              ("SAND_TAG", "v9.9.9-edited"), ("SAND_SHA256", String(repeating: "9", count: 64)),
+                              ("REGION", "yy-edited-1"), ("RUNNER_PREFIX", "edited")] {
+            try edited.fill(name, value)
+        }
+        try edited.change("#SOFTNET=${SOFTNET-1}", to: "SOFTNET=${SOFTNET-1}")
+        let assignments = ["REPO=example-org/sand-fork"] + Self.requiredAssignments(stubs.filesSHA256)
+            + ["SECRETS_PREFIX=team/sand", "KEY_COMMAND=1", "SOFTNET=", "BLOCK_IMDS=0"]
+        let run = try stubs.run(edited.withAssignments(assignments))
+        var expected = stubs.expectedArgs
+        expected[5] = "example-org/sand-fork"
+
+        #expect(run.args == expected + ["--secrets-prefix", "team/sand", "--key-route", "command"], "\(run.log)")
+        #expect(run.urls.first == "https://raw.githubusercontent.com/example-org/sand-fork/\(Self.filesRef)/docs/ec2-mac/SHA256SUMS")
+    }
+
+    struct UserDataRefusal: CustomTestStringConvertible, Sendable {
+        let testDescription: String
+        var unfilled: String?
+        var changes: [[String]] = []
+        var assignments: [String] = []
+        let message: String
+
+        static let stores = "set exactly one of SSM_PREFIX, SECRETS_PREFIX, or KEY_SECRET and CONFIG_SECRET before launching"
+        static let routes = "set exactly one of KEY_FILE and KEY_COMMAND to 1 before launching"
+        static let keySecret = "KEY_COMMAND fetches no key at setup, so leave KEY_SECRET out and name that secret in the config's privateKeyCommand"
+        static let ssmOut = ["  SSM_PREFIX=/sand/prod", "  #SSM_PREFIX=/sand/prod"]
+        static let commandIn = [["  KEY_FILE=1", "  #KEY_FILE=1"], ["  #KEY_COMMAND=1", "  KEY_COMMAND=1"]]
+
+        static let all: [UserDataRefusal] =
+            ["FILES_REF", "FILES_SHA256", "SAND_TAG", "SAND_SHA256", "REGION", "RUNNER_PREFIX"].map { (name: String) in
+                UserDataRefusal(testDescription: "\(name) left at REPLACE_ME", unfilled: name, message: "set \(name) before launching")
+            } + [
+                UserDataRefusal(testDescription: "REPO assigned empty", assignments: ["REPO="], message: "set REPO before launching"),
+                UserDataRefusal(testDescription: "FILES_REF assigned empty", assignments: ["FILES_REF="], message: "set FILES_REF before launching"),
+                UserDataRefusal(testDescription: "no store by hand", changes: [ssmOut], message: stores),
+                UserDataRefusal(testDescription: "no store assigned", assignments: ["SSM_PREFIX="], message: stores),
+                UserDataRefusal(testDescription: "two stores by hand", changes: [["  #SECRETS_PREFIX=sand/prod", "  SECRETS_PREFIX=sand/prod"]], message: stores),
+                UserDataRefusal(testDescription: "two stores assigned", assignments: ["SSM_PREFIX=/sand/prod", "CONFIG_SECRET=sand/prod/sand.yml"], message: stores),
+                UserDataRefusal(testDescription: "no key route by hand", changes: [["  KEY_FILE=1", "  #KEY_FILE=1"]], message: routes),
+                UserDataRefusal(testDescription: "no key route assigned", assignments: ["KEY_FILE=0"], message: routes),
+                UserDataRefusal(testDescription: "two key routes by hand", changes: [["  #KEY_COMMAND=1", "  KEY_COMMAND=1"]], message: routes),
+                UserDataRefusal(testDescription: "two key routes assigned", assignments: ["KEY_FILE=1", "KEY_COMMAND=1"], message: routes),
+                UserDataRefusal(testDescription: "a key secret with the command route by hand",
+                                changes: [ssmOut, ["  #KEY_SECRET=sand/prod/github-app-private-key", "  KEY_SECRET=sand/prod/github-app-private-key"]] + commandIn,
+                                message: keySecret),
+                UserDataRefusal(testDescription: "a key secret with the command route assigned",
+                                assignments: ["KEY_SECRET=sand/prod/github-app-private-key", "KEY_COMMAND=1"], message: keySecret),
+            ] + [("KEY_FILE", "2"), ("KEY_COMMAND", "yes"), ("SOFTNET", "on"), ("BLOCK_IMDS", "true")].map { name, value in
+                UserDataRefusal(testDescription: "\(name)=\(value)", assignments: ["\(name)=\(value)"],
+                                message: "set \(name) to 1 to turn it on, or to 0 or nothing to turn it off, not \(value)")
+            }
+    }
+
+    @Test(arguments: UserDataRefusal.all)
+    func userDataRefusesWithOneLineThatNamesTheSettingBeforeItDownloadsAnything(_ refusal: UserDataRefusal) throws {
+        let stubs = try UserDataStubs()
+        var text = try UserDataText()
+        for setting in Self.requiredSettings(stubs.filesSHA256) where setting.name != refusal.unfilled {
+            try text.fill(setting.name, setting.value)
+        }
+        for change in refusal.changes {
+            try text.change(change[0], to: change[1])
+        }
+        let run = try stubs.run(refusal.assignments.isEmpty ? text.text : text.withAssignments(refusal.assignments))
+
+        #expect(run.status == 1)
+        #expect(run.log == "user-data: \(refusal.message)\n")
+        #expect(run.urls.isEmpty && run.args == nil)
+    }
+
+    @Test func userDataSaysWhatToChangeWhenADownloadOrAChecksumFails() throws {
+        let base = "https://raw.githubusercontent.com/sebdroid/sand/\(Self.filesRef)/docs/ec2-mac"
+        func lastLine(_ run: UserDataRun) -> String {
+            run.log.split(separator: "\n").last.map(String.init) ?? ""
+        }
+
+        let stubs = try UserDataStubs()
+        let filled = try Self.filledUserData(stubs.filesSHA256).text
+        try stubs.failDownload(of: "SHA256SUMS")
+        let sums = try stubs.run(filled)
+        #expect(sums.status == 1 && sums.args == nil)
+        #expect(lastLine(sums) == "user-data: could not download \(base)/SHA256SUMS; check REPO and FILES_REF, and that the instance reaches raw.githubusercontent.com on port 443")
+
+        let other = try UserDataStubs()
+        try other.failDownload(of: "sand-launch.sh")
+        let file = try other.run(try Self.filledUserData(other.filesSHA256).text)
+        #expect(file.status == 1 && file.args == nil)
+        #expect(lastLine(file) == "user-data: could not download \(base)/sand-launch.sh; check that the instance reaches raw.githubusercontent.com on port 443")
+
+        let mismatch = try UserDataStubs()
+        let wrongSum = try mismatch.run(try Self.filledUserData(String(repeating: "0", count: 64)).text)
+        #expect(wrongSum.status == 1 && wrongSum.args == nil && wrongSum.urls.count == 1)
+        #expect(lastLine(wrongSum) == "user-data: SHA256SUMS at FILES_REF does not match FILES_SHA256; set FILES_SHA256 to the SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF")
+
+        let changed = try UserDataStubs()
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: changed.served.appendingPathComponent("sand-pf-load.sh"))
+        let wrongFile = try changed.run(try Self.filledUserData(changed.filesSHA256).text)
+        #expect(wrongFile.status == 1 && wrongFile.args == nil)
+        #expect(lastLine(wrongFile) == "user-data: the files at FILES_REF do not match its SHA256SUMS; set FILES_REF to a commit of REPO whose docs/ec2-mac files pass shasum -a 256 -c SHA256SUMS")
+    }
+
+    @Test func userDataWithEverySettingAssignedAboveItStaysUnderTheUserDataLimit() throws {
+        let name = String(repeating: "n", count: 512)
+        let arn = "arn:aws:secretsmanager:xx-example-1:123456789012:secret:\(name)-AbCdEf"
+        let values = [
+            "REPO": "\(String(repeating: "o", count: 39))/\(String(repeating: "r", count: 100))", "FILES_REF": Self.filesRef,
+            "FILES_SHA256": String(repeating: "a", count: 64), "SAND_TAG": "v\(String(repeating: "1", count: 63))",
+            "SAND_SHA256": String(repeating: "b", count: 64), "REGION": "xx-example-1", "RUNNER_PREFIX": String(repeating: "p", count: 64),
+            "SSM_PREFIX": "/\(name)", "SECRETS_PREFIX": name, "KEY_SECRET": arn, "CONFIG_SECRET": arn,
+            "KEY_FILE": "1", "KEY_COMMAND": "0", "SOFTNET": "1", "BLOCK_IMDS": "1",
+        ]
+        let userData = try UserDataText().withAssignments(Self.userDataSettingNames.map { "\($0)=\(values[$0]!)" })
+
+        #expect(Set(values.keys) == Set(try Self.userDataSettings().map(\.name)))
+        #expect(userData.utf8.count <= 16384, "\(userData.utf8.count) bytes")
+    }
+
+    @Test func userDataOffersEveryChoiceAsALineToCommentInOrOutAndEverySettingWithADefaultAnAssignmentAboveKeeps() throws {
+        let userData = try Script("user-data.sh")
+        let settings = try Self.userDataSettings()
+        let groups = [
+            "if [[ -z ${SSM_PREFIX+set}${SECRETS_PREFIX+set}${KEY_SECRET+set}${CONFIG_SECRET+set} ]]; then":
+                ["  SSM_PREFIX=/sand/prod", "  #SECRETS_PREFIX=sand/prod", "  #KEY_SECRET=sand/prod/github-app-private-key", "  #CONFIG_SECRET=sand/prod/sand.yml"],
+            "if [[ -z ${KEY_FILE+set}${KEY_COMMAND+set} ]]; then": ["  KEY_FILE=1", "  #KEY_COMMAND=1"],
+        ]
+
+        #expect(settings.map(\.name) == Self.userDataSettingNames)
+        for (guard_, lines) in groups {
+            let start = try #require(userData.index(of: guard_), "\(guard_)")
+            let end = try #require(userData.index(of: "fi", after: start))
+            for line in lines {
+                let index = try #require(userData.index(of: line), "\(line)")
+                #expect(start < index && index < end && Script.isComment(userData.lines[index - 1]), "\(line)")
+            }
+        }
+        let grouped = Set(groups.values.joined().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " #")).components(separatedBy: "=")[0] })
+        for name in Self.userDataSettingNames where !grouped.contains(name) {
+            let line = try #require(userData.lines.firstIndex { $0.range(of: "^#?\(name)=\\$\\{\(name)-[^}]*\\}$", options: .regularExpression) != nil }, "\(name)")
+            #expect(Script.isComment(userData.lines[line - 1]), "\(name)")
+        }
+        #expect(userData.index(of: "#SOFTNET=${SOFTNET-1}") != nil)
+        #expect(userData.index(of: "BLOCK_IMDS=${BLOCK_IMDS-1}") != nil)
+        // With set -u, a setting whose line is commented out stops the script unless it is read with a default. Only an
+        // args+= line, which runs after a check that read it with one, reads it bare.
+        for name in Self.userDataSettingNames.dropFirst(7) {
+            let unguarded = userData.code.filter { $0.range(of: "\\$\(name)\\b|\\$\\{\(name)\\}", options: .regularExpression) != nil }
+            #expect(unguarded.allSatisfy { $0.hasPrefix("  args+=(") }, "\(name): \(unguarded)")
+        }
+    }
+
+    @Test func userDataChecksItsSettingsOnceItsLogIsOpenAndBeforeItDownloadsAnything() throws {
+        let userData = try Script("user-data.sh")
+        let log = try #require(userData.index(of: "exec >>/var/log/sand-bootstrap.log 2>&1"))
+        let download = try #require(userData.index(of: "mkdir -p \"$dir\""))
+        let checks = userData.lines.indices.filter { userData.lines[$0].contains("|| fail \"") && !userData.lines[$0].contains("curl ") && !userData.lines[$0].contains("shasum ") }
+
+        #expect(checks.count == 5, "\(checks.map { userData.lines[$0] })")
+        #expect(checks.allSatisfy { log < $0 && $0 < download })
+        #expect(userData.index(of: "stores=(${SSM_PREFIX:+ssm} ${SECRETS_PREFIX:+prefix} ${${KEY_SECRET:-${CONFIG_SECRET:-}}:+secrets})") != nil)
+    }
+
+    @Test func userDataPassesTheCommandRouteOnlyWhenKeyCommandIsLeftIn() throws {
+        let userData = try Script("user-data.sh")
+
+        #expect(Self.inOrder(userData.lines, ["if [[ $routes == command ]]; then", "args+=(--key-route command)", "fi", "exec \"$dir/sand-host-bootstrap.sh\""]))
+        #expect(userData.code.filter { $0.contains("--key-route") } == ["  args+=(--key-route command)"])
+    }
+
+    @Test func userDataQuotesItsArgumentsSoAnEmptyValueCannotShiftTheOnesAfterIt() throws {
+        let userData = try Script("user-data.sh")
+
+        #expect(userData.index(of: "exec \"$dir/sand-host-bootstrap.sh\" \"${args[@]}\"") != nil)
+        #expect(!userData.matches(#"sand-host-bootstrap\.sh"? +\$args"#))
+    }
+
+    @Test func theEC2GuideListsEveryUserDataSettingWithTheScriptsDefault() throws {
+        var defaults: [String: String] = [:]
+        for setting in try Self.userDataSettings() {
+            defaults[setting.name] = setting.commented ? "Not set" : setting.value == "REPLACE_ME" ? "**Required.**" : "`\(setting.value)`"
+        }
+        let guide = try Self.guide("ec2-mac.md").components(separatedBy: "\n")
+        let header = try #require(guide.firstIndex(of: "| Variable | Description | Default |"))
+        var listed: [String: String] = [:]
+        for row in guide[(header + 2)...].prefix(while: { $0.hasPrefix("| ") }) {
+            let cells = row.dropFirst(2).dropLast(2).components(separatedBy: " | ")
+            try #require(cells.count == 3, "\(row)")
+            let name = cells[0].trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+            #expect(listed[name] == nil, "\(name)")
+            listed[name] = cells[2]
+        }
+
+        #expect(listed == defaults)
+        #expect(guide.filter { $0 == "| Variable | Description | Default |" }.count == 1)
+    }
+
+    // Builds the user data the way Terraform would: <<- strips the smallest indent its lines share and fills ${...},
+    // while file() returns the script as written. The result runs against the stubs, so the order of the join, the
+    // shebang and every assignment are all checked by what the script then passes to the setup script.
+    @Test func theEC2GuidesTerraformExampleGivesUserDataThatStartsWithItsShebangAndSetsUpTheHost() throws {
+        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.hasPrefix("hcl\n") && $0.contains("aws_instance") })
+        let lines = block.components(separatedBy: "\n")
+        let start = try #require(lines.firstIndex { $0.hasSuffix("sand_settings = <<-EOT") })
+        let end = try #require(lines.indices.first { $0 > start && lines[$0].trimmingCharacters(in: .whitespaces) == "EOT" })
+        let body = lines[(start + 1)..<end]
+        let indent = body.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
+        let stubs = try UserDataStubs()
+        let variables = ["var.sand_files_ref": Self.filesRef, "var.sand_files_sha256": stubs.filesSHA256, "var.sand_tag": "v0.0.0-example",
+                         "var.sand_sha256": String(repeating: "5", count: 64), "var.region": "xx-example-1"]
+        var settings = body.map { String($0.dropFirst(indent)) }.joined(separator: "\n") + "\n"
+        for (name, value) in variables {
+            settings = settings.replacingOccurrences(of: "${\(name)}", with: value)
+        }
+        let names = settings.components(separatedBy: "\n").dropFirst(2).filter { !$0.isEmpty }.map { $0.components(separatedBy: "=")[0] }
+        let join = try #require(lines.lazy.compactMap { $0.firstMatch(of: /^  user_data += join\("", \[(.*)\]\)$/) }.first)
+        let script = try String(contentsOf: Self.directory.appendingPathComponent("user-data.sh"), encoding: .utf8)
+        let pieces = ["local.sand_settings": settings, "file(\"${path.module}/user-data.sh\")": script]
+        let userData = try join.1.components(separatedBy: ", ").map { try #require(pieces[$0], "\($0)") }.joined()
+        let run = try stubs.run(userData)
+
+        #expect(settings.hasPrefix("#!/bin/zsh\nset -e\n"), "\(settings)")
+        #expect(!settings.contains("${") && !settings.contains("REPLACE_ME"), "\(settings)")
+        #expect(!names.isEmpty && names.allSatisfy { Self.userDataSettingNames.contains($0) }, "\(names)")
+        #expect(!block.contains("templatefile"))
+        #expect(run.status == 0, "\(run.log)")
+        #expect(run.args == stubs.expectedArgs.dropLast() + ["ec2-1", "--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
+    }
+
+    @Test func theEC2GuideSaysWhereAFirstBootThatFailedLeftItsReason() throws {
+        let guide = try Self.guide("ec2-mac.md")
+
+        #expect(guide.contains("sudo tail -n 20 /var/log/sand-bootstrap.log"))
+    }
+}

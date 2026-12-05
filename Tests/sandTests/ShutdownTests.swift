@@ -160,7 +160,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
     )
 }
 
-@Suite struct ShutdownTests {
+@Suite(.removesTemporaryFolders) struct ShutdownTests {
     @Test func noCloneAfterCancellation() async {
         let gate = Gate()
         let fake = FakeTart(deleteGate: gate)
@@ -225,7 +225,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
     }
 }
 
-@Suite struct SignalHandlerExitTests {
+@Suite(.removesTemporaryFolders) struct SignalHandlerExitTests {
     @Test func exitsWith128PlusSignalAfterShutdown() async {
         let result = await #expect(processExitsWith: .exitCode(130), observing: [\.standardOutputContent]) {
             let handler = SignalHandler(signals: [SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
@@ -252,11 +252,15 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
 
     @Test func secondSignalExitsImmediately() async {
         await #expect(processExitsWith: .exitCode(130)) {
+            let (shutdownStarted, started) = AsyncStream.makeStream(of: Void.self)
             let handler = SignalHandler(signals: [SIGTERM, SIGINT], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
+                started.yield()
                 try? await Task.sleep(for: .seconds(60))
             }
             kill(getpid(), SIGTERM)
-            try await Task.sleep(for: .milliseconds(200))
+            for await _ in shutdownStarted {
+                break
+            }
             kill(getpid(), SIGINT)
             try await Task.sleep(for: .seconds(30))
             withExtendedLifetime(handler) {}
@@ -290,7 +294,7 @@ private actor DeregistrationProbe {
     }
 }
 
-@Suite struct EarlyDeregistrationTests {
+@Suite(.removesTemporaryFolders) struct EarlyDeregistrationTests {
     @Test func deregisterDoesNotWaitForVMDestroy() async {
         let gate = Gate()
         let fake = FakeTart(stopGate: gate)
@@ -356,11 +360,79 @@ private actor DeregistrationProbe {
         let work = Task<Void, Error> {}
         let shutdown = Task { await Run.stopRunners(work, controls: [], coordinators: [coordinator]) }
         await gate.waitUntilEntered()
-        for _ in 0..<200 where await probe.deletedAtAttempt.isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil("the first deregistration") { await !probe.deletedAtAttempt.isEmpty }
         await gate.release()
         await shutdown.value
         #expect(await probe.deletedAtAttempt == [false, true])
+    }
+}
+
+/// GitHub's runner list by name keeps showing the runner after its DELETE, as a lookup soon after can.
+private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
+    let base = FakeGitHubSession()
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = request.url, request.httpMethod == "GET", url.path == "/orgs/org/actions/runners",
+              let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "name" })?.value else {
+            return try await base.data(for: request)
+        }
+        let body = #"{"total_count":1,"runners":[{"id":42,"name":"\#(name)"}]}"#
+        return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
+    // In testing, sand logged `deregistered runner` twice at shutdown for one runner.
+    @Test func aRegisteredWarmRunnerIsDeregisteredOnceAtShutdown() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let directory = TemporaryFolders.path("shutdown")
+        let cache = try verifiedRunnerCache(in: directory)
+        let session = StaleRunnerList()
+        session.base.answer("GET", "/orgs/org/installation", status: 200, body: #"{"id":1}"#)
+        session.base.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"ghs_access"}"#)
+        session.base.answer("GET", "/orgs/org/actions/runner-groups?per_page=100&page=1", status: 200, body: #"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","default":true}]}"#)
+        session.base.answer("POST", "/orgs/org/actions/runners/generate-jitconfig", status: 201, body: #"{"runner":{"id":42},"encoded_jit_config":"jit-config-secret"}"#)
+        session.base.answer("DELETE", "/orgs/org/actions/runners/42", status: 204)
+        let host = FakeVMHost(vmName: "slot", tracksClones: true)
+        host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        let listener = LongRunningCommand()
+        host.onStart("--jitconfig") { _ in listener.handle() }
+        let tart = Tart(processRunner: host, logger: quietLogger)
+        let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quietLogger), logger: quietLogger)
+        let control = RunnerControl()
+        let config = Config.RunnerConfig(
+            name: "slot",
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: nil,
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+        )
+        let runner = Runner(
+            tart: tart,
+            github: GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil, host: .dotCom),
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            config: config,
+            shutdownCoordinator: coordinator,
+            control: control,
+            vmName: "slot",
+            logLabel: "slot",
+            logLevel: .info,
+            logSink: lines.sink,
+            sshRetryDelays: [0.01],
+            sshWaitInterval: 0.001
+        )
+        let work = Task<Void, Error> { try await runner.run() }
+        try await waitUntil("run.sh") { host.callCount("--jitconfig") > 0 }
+        #expect(host.callCount("--jitconfig") == 1)
+
+        await Run.stopRunners(work, controls: [control], coordinators: [coordinator])
+
+        #expect(lines.count("deregistered runner slot-") == 1)
+        #expect(!host.isListed("slot"))
     }
 }

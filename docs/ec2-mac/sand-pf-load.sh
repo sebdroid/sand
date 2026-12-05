@@ -23,7 +23,7 @@ failed() {
 }
 
 count_block_rules() {
-  print -r -- "$1" | grep -Ec '^block drop in quick .* to (169\.254\.169\.254|fd00:ec2::254)$' || true
+  print -r -- "$1" | grep -Ec '^block drop in quick inet6? from any to (169\.254\.169\.254|fd00:ec2::254)$' || true
 }
 
 pf_enabled() {

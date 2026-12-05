@@ -2,11 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.serialized)
+@Suite(.removesTemporaryFolders, .serialized)
 struct LoggerFileTests {
     @Test func loggerWritesToFile() throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tempDir = try TemporaryFolders.make("log")
         let path = tempDir.appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: path)
         let logger = Logger(label: "test.logger", minimumLevel: .info, sink: sink)
@@ -17,8 +16,7 @@ struct LoggerFileTests {
     }
 
     @Test func concurrentLoggersWriteEveryLine() async throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tempDir = try TemporaryFolders.make("log")
         let path = tempDir.appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: path)
         let taskCount = ProcessInfo.processInfo.activeProcessorCount * 4

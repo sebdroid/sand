@@ -1,6 +1,6 @@
 import Foundation
 
-enum GitHubHostError: Error, Equatable, CustomStringConvertible {
+enum GitHubHostError: LocalizedError, Equatable, CustomStringConvertible {
     case empty
     case invalidURL(String)
     case missingScheme(String)
@@ -44,6 +44,10 @@ enum GitHubHostError: Error, Equatable, CustomStringConvertible {
         case let .apiHost(host, webHost):
             return "points at the API host '\(host)'; use the web URL https://\(webHost) instead."
         }
+    }
+
+    var errorDescription: String? {
+        "serverUrl \(description)"
     }
 }
 

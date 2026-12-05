@@ -1,164 +1,334 @@
 # sand
 
-Self-hosted macOS CI Runners powered by Tart - Apple's Virtualization framework.
+sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple silicon Mac. Each runner gets a fresh macOS or Linux VM for one job, and sand removes the VM and its GitHub registration when the job is done. sand can keep VMs booted and waiting, or boot them only when GitHub has a queued job for them.
+
+> [!WARNING]
+> A self-hosted runner runs whatever code the workflows that reach it contain. A job in a sand VM can reach services on the Mac and on your local network unless the runner uses Softnet, so do not offer sand runners to public repositories. [Hardening a sand host](docs/guest-host-isolation.md) explains what a job can reach and how to close it off.
 
 ## Requirements
 
-- macOS 15+ running on Apple Silicon machines.
-- Tart installed and available in PATH
-- sand uses tart. it helps understanding tart before using sand (https://tart.run/quick-start/)
-
-## Caveats
-
-macOS DHCP leases last 24 hours by default, causing IP exhaustion if you run more than ~253 VMs per day. To reduce lease time to 10 minutes:
-
-```
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
-```
+- A Mac with Apple silicon and macOS 15 or later.
+- Homebrew, which the install uses for Tart. sand creates and runs every VM with [Tart](https://github.com/openai/tart).
+- Free disk for the VM images, which take tens of gigabytes each.
+- A GitHub App that can register runners for your organization or repositories. The GitHub App section below says how to set one up.
 
 ## Install
 
-Download the binary from the [latest release](https://github.com/sebdroid/sand/releases/latest):
+Install Tart with Homebrew, and shorten the DHCP lease that the Mac gives each VM from a day to 10 minutes, so that a Mac that boots more than about 253 VMs a day does not run out of addresses:
 
-```
-curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz
-curl -fsSLO https://github.com/sebdroid/sand/releases/latest/download/sand-macos-arm64.tar.gz.sha256
-shasum -a 256 -c sand-macos-arm64.tar.gz.sha256
-tar -xzf sand-macos-arm64.tar.gz
-sudo install -m 755 sand /usr/local/bin/sand
-```
-
-sand needs `tart` in your `PATH`:
-
-```
-brew trust openai/tools
+```sh
 brew install openai/tools/tart
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
+
+The second command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. Tart can also be installed from its release archive, which is what the setup script for a launchd job does.
+
+Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that its `sand-macos-arm64.tar.gz.sha256` file holds. This block downloads sand, checks it, installs it in a folder named after its tag and links `/usr/local/bin/sand` to it:
+
+```sh
+SAND_TAG=<tag>
+SAND_SHA256=<sha-256 from sand-macos-arm64.tar.gz.sha256>
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" &&
+  echo "$SAND_SHA256  sand-macos-arm64.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf sand-macos-arm64.tar.gz sand &&
+  sudo install -d -m 755 /usr/local/bin "/usr/local/libexec/sand/$SAND_TAG" &&
+  sudo install -m 755 sand "/usr/local/libexec/sand/$SAND_TAG/sand" &&
+  sudo ln -s "/usr/local/libexec/sand/$SAND_TAG/sand" /usr/local/bin/sand.new &&
+  sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand
+)
+```
+
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. The last two commands replace the link in one rename, so a running sand never finds `/usr/local/bin/sand` missing. To upgrade or roll back, run the block again with another release. To uninstall, first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`.
+
+## Quick start
+
+This setup serves macOS jobs for one organization from a Terminal window on the Mac you are using, with a VM that boots when a job asks for it.
+
+First register a GitHub App, install it on your organization and generate a private key, as [GitHub App](#github-app) describes. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key into sand's config folder, which only you can read:
+
+```sh
+KEY=~/Downloads/my-app.private-key.pem
+mkdir -p ~/.config/sand &&
+  chmod 700 ~/.config/sand &&
+  install -m 400 "$KEY" ~/.config/sand/github-app.pem &&
+  rm -f "$KEY"
+```
+
+Then save this config as `~/.config/sand/config.yml`, with your App's client ID and your organization in place of the examples:
+
+```yaml
+runnerTypes:
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+```
+
+Check the config, which prints the runner type and the labels its runners carry. sand finds `~/.config/sand/config.yml` by itself, so it needs no `--config`:
+
+```sh
+sand validate
+```
+
+Then start sand in Terminal:
+
+```sh
+sand run
+```
+
+sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand.
 
 ## Usage
 
-```
-sand run --config config.yml
-sand destroy --config config.yml
-sand run --dry-run --config config.yml
-sand doctor --config config.yml
-```
+| Command | What it does |
+| --- | --- |
+| `sand run` | Serves jobs until you stop it. |
+| `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
+| `sand run --dry-run` | Checks the config and pulls missing images without booting a VM. |
+| `sand run --only <name>` | Serves only the named runner type or `runners` entry. Repeat it to name more. |
+| `sand validate` | Checks the config and prints the routes it makes. |
+| `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
+| `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
+| `sand destroy` | Removes the VMs and on-demand runners that a stopped sand left behind. |
 
-## Local test suite
+Every command takes `--config <path>`. Without it, sand looks for the config as [Where files live](#where-files-live) describes.
 
-To run the local bash e2e tests (no CI):
+## Exit codes
 
-```
-./Tests/run
-```
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | The work failed, `validate` or `doctor` found an error, or `destroy` left a recorded on-demand runner in place. |
+| 64 | The command line is wrong, including an `--only` name that is not in the config. |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 128 + N | Stopped by signal N: 130 for SIGINT and 143 for SIGTERM. SIGHUP starts a reload instead. |
 
-These tests spin up real VMs and require `tart` and `ssh` on your machine. See `Tests/README.md` for environment overrides (image, timeout, SSH creds, etc).
+On SIGINT or SIGTERM, sand destroys its VMs and removes their GitHub registrations before it exits, and a job that is still running is lost. sand gives up on the cleanup after 45 seconds, and a second signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
+
+## Where files live
+
+sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/runner`, under the launchd job.
+
+| File | Path |
+| --- | --- |
+| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/sand.yml`. |
+| GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
+| Environment file of the launchd job | `~/.config/sand/env` |
+| Record of on-demand runners, and the files a reload hands over | `~/.local/state/sand/` |
+| Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `vm.cache.host` names |
+| VMs and images | `~/.tart`, which is Tart's own folder |
+| Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
+
+`XDG_CONFIG_HOME` can move the config folder. [Finding the config](docs/how-sand-works.md#finding-the-config) says how, and what sand logs when it finds the config.
+
+## Setup guides
+
+Each page adds one thing to what comes before it in its row. Read these pages in order for what you want:
+
+| If you want sand to | Read, in order |
+| --- | --- |
+| Run while a Terminal window is open | Install and Quick start |
+| Start when you sign in and stop when you sign out | Install, Quick start, then [docs/signed-in-mac.md](docs/signed-in-mac.md) |
+| Start at boot as a user of its own, whether or not anyone signs in | Install, the Quick start without its last two commands, then [docs/headless-mac.md](docs/headless-mac.md) |
+| Set up an EC2 Mac from its user data | The GitHub App section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
+
+Two pages add to any of these: a key store for the GitHub App key, as [Loading the key from a key store](#loading-the-key-from-a-key-store) says, and _Hardening a sand host_, which the warning at the top links.
 
 ## Logs
 
-sand logs to macOS default logging system using `os_log`. To see the log
+sand logs to the macOS unified log under the subsystem `sand`. These commands show the last hour of the log and follow it as sand writes it:
 
-```
-log show --predicate "subsystem == \"sand\"" --last 1h --info --debug
-log stream --predicate 'subsystem == "sand"' --debug --info --style compact --color always
-```
-
-You can also write logs to a file:
-
-```
-sand run --config config.yml --log-file /tmp/sand.log
+```sh
+log show --predicate 'subsystem == "sand"' --last 1h --info --debug
+log stream --predicate 'subsystem == "sand"' --info --debug --style compact
 ```
 
-New log files are created with mode 0600. An existing log file keeps its mode.
+To write the log to a file as well, pass `--log-file <path>` or set `SAND_LOG_FILE`. sand creates a new log file with mode 0600 and leaves the mode of an existing one as it is. The level is `info` unless you pass `--log-level` with `trace`, `debug`, `notice`, `warning`, `error` or `critical`, or `-v` for `debug` and `-vv` for `trace`.
+
+## Reloading the config
+
+`sand run` can move to a new config without losing a job.
+
+> [!WARNING]
+> Only a sand whose `sand run --help` lists `--watch-config` can reload. An older sand stops at once on SIGHUP, and the jobs it was running are lost.
+
+With `--watch-config`, sand checks the config file every 5 seconds and reloads when its content changes:
+
+```sh
+sand run --watch-config
+```
+
+SIGHUP makes sand reload once, even when the file has not changed, which is how it picks up a rotated GitHub App key or a newer sand installed at the same path. `pkill -HUP -x sand` sends it.
+
+sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
+
+When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
 
 ## Configuration
 
-Create a `config.yml` and run the CLI with `--config`. 
+The config is a YAML file. The [Quick start](#quick-start) shows the smallest one, and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does.
 
 ### VM source
 
-`vm.source` selects the base VM that sand clones for each ephemeral runner.
+`vm.source` names the VM that sand clones for each runner. An `oci` source is an image that sand pulls from a registry:
 
-OCI image pulled from a registry:
-
-```
+```yaml
 vm:
   source:
     type: oci
     image: ghcr.io/cirruslabs/macos-runner:tahoe
+    refresh: 1d   # never, always, or an interval such as 30s, 15m, 2h, 1d, 1w or 1month (default 1h)
 ```
 
-`refresh` sets when sand pulls the image again:
+`refresh` sets when sand pulls the image again. With an interval, sand pulls when it creates the first VM after it starts and again once the interval has passed, and it keeps using the cached image when a pull fails. With `always`, it pulls before every VM, and some registries count each of those pulls toward their rate limits.
 
-```
-vm:
-  source:
-    type: oci
-    image: ghcr.io/cirruslabs/macos-runner:tahoe
-    refresh: 1d   # never, always, or an interval (default 1h): 30s, 15m, 2h, 1d, 1w, 1month
-```
+A `local` source is a VM that already exists in Tart, named as `tart list` shows it. sand clones it without pulling anything:
 
-`always` pulls before every VM creation, which some registries count toward their rate limits. An interval pulls on the first VM creation after it has passed. If a pull fails, sand keeps using the cached image and tries again later. Runners that share an image share one schedule.
-
-Existing local Tart VM, referenced by name (as shown by `tart list`):
-
-```
+```yaml
 vm:
   source:
     type: local
     name: expo-runner
 ```
 
-For `local` sources sand skips the registry pull and clones the named VM directly (`tart clone <name> <ephemeral>`), so the VM must already exist in `~/.tart/vms`.
+`vm.guest` is `macos` or `linux`. Without it, sand reads the guest from the configuration that Tart keeps for the image or VM. A Mac runs at most two macOS VMs at a time, so further macOS VMs wait for a free slot, and sand counts a VM whose guest it cannot tell as macOS.
 
-### GitHub Actions setup
+### GitHub App
 
-1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
-2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
-4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
+A GitHub App is **required** for every `github` entry and for the `github` provisioner of a `runners` entry. Follow [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) on the GitHub server your runners serve, install the App on the organizations or repositories that sand should serve, and generate a private key. Then put the App's client ID, which is on its settings page, and the key's path in the config:
 
-Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
+```yaml
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+```
+
+Keep the key readable only by you, as the Quick start does with mode 400, because `sand validate` warns when other users can access it. You can give the numeric App ID as `appId` instead.
+
+When registering the App, the **minimum required permissions** are each of these that applies to your config:
+
+- Repository permission `Actions`: read-only, to be able to read the queue of waiting jobs. Every route that boots VMs on demand needs it, and a runner type boots its VMs on demand unless an override keeps them warm.
+- Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. A `runners` entry that names an `organization` and no `repository` needs it too. It covers the whole organization, whatever repositories the App is installed on.
+- Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories` (or named by `repository` in a `runners` entry).
+
+`sand doctor --jobs` asks for `Actions` even when every route keeps its VMs warm. GitHub adds the repository permission `Metadata` (read-only) by itself.
+
+_Note on runner groups:_ installing the App on some repositories does not keep other repositories' jobs off the runners, because GitHub offers a runner any matching job that its [runner group](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) allows. Set `runnerGroup` to a group that only the right repositories can use, since every private repository in the organization can use its default group unless an owner restricts it.
+
+By default, each VM registers a single-use just-in-time runner, as [How sand works](docs/how-sand-works.md#runner-registration) explains.
+
+#### Loading the key from a key store
+
+To keep the key in a secrets manager or the macOS Keychain, set `privateKeyCommand` in place of `privateKeyPath`. sand runs the listed program without a shell and reads the key from what it prints:
+
+```yaml
+privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/github-app-private-key, --query, SecretString, --output, text]
+```
+
+[docs/key-stores.md](docs/key-stores.md) has the commands for AWS, the Keychain and 1Password.
 
 #### GitHub Enterprise
 
-Set `serverUrl` to register runners with GitHub Enterprise Server or GHE.com instead of github.com:
+To serve GitHub Enterprise Server or GHE.com, register the App on that instance and set its web URL as `serverUrl`:
 
-```
-    provisioner:
-      type: github
-      config:
-        serverUrl: https://github.example.com   # the instance's web URL, without a path
-        appId: 12
-        organization: platform
-        privateKeyPath: ~/ghes-app.private-key.pem
-        runnerName: mac-ghes
+```yaml
+github:
+  - serverUrl: https://github.example.com
+    clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [platform]
 ```
 
-The GitHub App has to be registered on that instance. sand still downloads the runner from github.com, so the host needs to reach it. An instance with a private CA must be trusted by the host's System keychain and by the VM image. [fixtures/sample_ghes_config.yml](fixtures/sample_ghes_config.yml) has a config with a github.com runner and an enterprise one.
+The Mac still has to reach github.com and api.github.com, where sand gets the Actions runner. If the instance uses a private CA, the Mac's System keychain and the VM image must both trust it. [How sand works](docs/how-sand-works.md#github-enterprise) has the rest.
 
-Runners that use the same app can share its settings with a YAML anchor:
+### Runner types
 
-```
-x-ghes: &ghes
-  serverUrl: https://github.example.com
-  appId: 12
-  organization: platform
-  privateKeyPath: ~/ghes-app.private-key.pem
+Define each kind of VM once under `runnerTypes` and each GitHub server once under `github`, and sand makes a route for every type on every server that offers it. This example serves four types for github.com and for a GHE.com instance, next to one `runners` entry:
+
+```yaml
+defaults:
+  vm:
+    hardware: { ramGb: 8, cpuCores: 4 }
+    cache: { host: ~/.cache/sand/actions-runner }
+  healthCheck:
+    command: pgrep -fl /Users/admin/actions-runner/run.sh
+
+runnerTypes:
+  - name: macos-27
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+  - name: macos-26
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest } }
+  - name: macos-15
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-sequoia-xcode:latest } }
+  - name: ubuntu
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    maxRunners: 4
+
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    repositories: [someone/tool]
+    offers: [macos-27, macos-26, ubuntu]
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
+    organizations: [ios, platform]
+    runnerGroup: macos
+    pollInterval: 15s
+    overrides:
+      - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      - { runnerType: macos-15, organizations: [ios], warm: 1 }
 
 runners:
-  - name: mac-1
-    provisioner:
-      type: github
-      config: {<<: *ghes, runnerName: mac-1}
-  - name: mac-2
-    provisioner:
-      type: github
-      config: {<<: *ghes, runnerName: mac-2}
+  - name: lint
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
+    provisioner: { type: script, config: { run: ./lint.sh } }
 ```
 
-### GitHub Actions runner provisioner
-```
+Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
+
+The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
+
+`sand validate` prints every route with its targets, labels, warm VMs and caps. To serve only some types and `runners` entries on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+
+### On-demand runners
+
+A route boots its VMs on demand when it keeps none warm, or when it allows more VMs than it keeps warm. sand reads each server's queue every `pollInterval` and boots a VM for each queued job whose labels all belong to the route, while the route has room. GitHub picks the runner for each job, so a VM may run a different matching job from the one it was booted for.
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `warm` | VMs a route keeps booted and registered. | `0` for a runner type, `1` for a `runners` entry |
+| `maxRunners` | The most VMs at once, warm ones included. An on-demand Linux type needs one. | No cap on a type or server. On an `overrides` line, the line's `warm` when it sets one, otherwise no cap. `1` on a `runners` entry |
+| `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
+| `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
+
+sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. A job still running when sand stops is lost. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
+
+### Checking the job queue
+
+`sand doctor --jobs` reads each server's queue once, the way `sand run` does, and changes nothing on GitHub. It prints each App installation's permissions next to the ones sand needs, and each queued job with the route it would get or the reason it gets none. It exits 1 when a server cannot be reached or an installation is missing, suspended or short of a permission, but not for a job that no route matches, because other runners' jobs share the queue. It also warns when one round through the watched repositories takes longer than five minutes, because a queued job can wait that long before sand sees it.
+
+### Runner download and cache
+
+sand downloads the Actions runner on the Mac, checks it against the SHA-256 digest that GitHub publishes for the release, and copies it into each VM over `scp`, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
+
+The cache is `vm.cache.host`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached.
+
+### Runners entries
+
+A `runners` entry describes one VM and its GitHub registration in one place, without runner types. It keeps one VM warm unless it sets `warm`:
+
+```yaml
 runners:
   - name: runner-1
     vm:
@@ -170,51 +340,43 @@ runners:
     provisioner:
       type: github
       config:
-        appId: 123456
+        clientId: Iv23liExampleClient0
         organization: my-org
         repository: my-repo
-        privateKeyPath: ~/my-app.private-key.pem
+        privateKeyPath: ~/.config/sand/github-app.pem
         runnerName: runner-1
+        registration: jit   # or token
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30
       delay: 60
 ```
 
-Sand downloads the Actions runner on the host, checks it against the SHA-256 digest GitHub publishes for the release, and copies the verified tarball into each VM over `scp`. The guest never downloads the runner and never gets write access to the cache, so a job cannot tamper with the runner used by later VMs.
+Entries that use the same App can share its settings with a YAML anchor. Keep the anchor under a top-level key that starts with `x-`, which sand ignores without a warning. Any other top-level name is either a setting or an unknown key that sand warns about:
 
-Verified tarballs are kept in `vm.cache.host` (default `~/.cache/sand/actions-runner`), with a `.sha256` file next to each and the three newest versions retained per platform. Sand checks for a new runner release once a day; if GitHub is unreachable it falls back to the newest verified tarball in the cache.
+```yaml
+x-app: &app
+  serverUrl: https://github.example.com
+  clientId: Iv23liExampleClient0
+  organization: platform
+  privateKeyPath: ~/.config/sand/github-app.pem
 
-Common pitfalls:
-- `vm.cache.host` must be a directory (missing paths are created; file paths are rejected).
-- `vm.cache` is ignored unless the provisioner type is `github`.
-- `scp` must be available on the host.
-
-### Caching
-
-Dependency caching (`actions/cache`, the `cache:` input of the setup actions) works on sand runners as it does anywhere else.
-
-Tools are different. Every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a host directory read-only and copy it in before the runner starts:
-
-```
 runners:
-  - name: runner-1
-    vm:
-      mounts:
-        - host: ~/.cache/sand/toolcache
-          name: toolcache
-          mode: ro
-    preRun: |
-      mkdir -p /Users/runner/hostedtoolcache
-      cp -R "/Volumes/My Shared Files/toolcache/." /Users/runner/hostedtoolcache/
-      echo 'export RUNNER_TOOL_CACHE=/Users/runner/hostedtoolcache' >> ~/.bash_profile
+  - name: mac-1
+    provisioner:
+      type: github
+      config: {<<: *app, runnerName: mac-1}
+  - name: mac-2
+    provisioner:
+      type: github
+      config: {<<: *app, runnerName: mac-2}
 ```
-
-`mode: rw` avoids the copy, but lets one job change what the next one runs.
 
 ### Custom provisioner script
 
-```
+A `script` provisioner runs your own commands in the VM over SSH instead of an Actions runner, and a config that uses only `script` provisioners needs no GitHub App key:
+
+```yaml
 runners:
   - name: runner-1
     vm:
@@ -227,6 +389,7 @@ runners:
         user: admin
         password: admin
         port: 22
+        connectMaxRetries: 120  # default 120; SSH attempts before the VM is restarted
     provisioner:
       type: script
       config:
@@ -236,17 +399,17 @@ runners:
       command: "true"
 ```
 
-If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s delay.
+Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay.
 
 ### Stopping after a number of runs
 
-Set `stopAfter: N` on a runner to stop after `N` runs instead of starting a fresh VM forever. A run that ends early (no IP, SSH never ready, a failed health check or stage) exits sand with code 1 instead of counting as a run.
+Set `stopAfter: N` on a `runners` entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished.
 
 ### VM run options
 
-`vm.run` controls how each VM is booted via `tart run`:
+`vm.run` sets how sand boots each VM with `tart run`:
 
-```
+```yaml
 runners:
   - name: runner-1
     vm:
@@ -258,17 +421,28 @@ runners:
         softnet: false      # default false; pass --net-softnet when true
         softnetAllow: null  # optional list; passed as --net-softnet-allow (needs softnet: true)
         softnetBlock: null  # optional list; passed as --net-softnet-block (needs softnet: true)
+        softnetBlockHost: null  # defaults to softnet; keeps jobs away from services on the Mac, false turns it off
 ```
 
-Set `nested: true` to boot the VM with `tart run --nested`, enabling nested virtualization inside the guest. This requires an Apple Silicon host and guest that support it (see the [Tart docs](https://tart.run/)).
+Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
 
-Set `rootDiskOpts` to tune the root disk with `tart run --root-disk-opts`. Since runner VMs are thrown away after each job, `caching=cached,sync=none` trades crash consistency for much faster guest fsync.
+`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`, which [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) sets up. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
 
-Set `softnet: true` to boot the VM with `tart run --net-softnet`. [Softnet](https://github.com/openai/softnet) keeps the VM away from other VMs and from private addresses. It needs macOS 26 on the host and the `softnet` binary with the SUID bit set (or passwordless sudo). `softnetAllow` and `softnetBlock` take CIDRs; anything a job needs on a private address, such as a GitHub Enterprise Server instance, needs an allow entry.
+Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Hardening a sand host_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
+
+`softnetBlockHost`, which is on whenever `softnet` is, blocks multicast and every connection from the guest to the Mac except name lookups. With it set to `false`, as on Tart's default network, a job can reach any service that listens on all of the Mac's addresses. To let jobs use one service on the Mac, allow its port on `@host`, which is the Mac as the VM sees it:
+
+```yaml
+softnetAllow: ["out proto tcp @host port 8080"]
+```
+
+`softnetBlockHost` needs Softnet 0.26.0 and Tart 2.30.0 or later. With an older version, the VM is expected to fail to boot rather than run without the block.
 
 ### Directory mounts
 
-```
+To share a folder on the Mac with a runner's VMs, list it under `vm.mounts`:
+
+```yaml
 runners:
   - name: runner-1
     vm:
@@ -278,13 +452,69 @@ runners:
           mode: ro          # ro or rw; defaults to rw
 ```
 
-`sand validate` warns when a mount has no `mode`: it is then read-write, and files a job leaves there are seen by later jobs.
+In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use.
 
-It also warns when a writable mount contains the runner cache (`vm.cache.host`), since a job could then replace the runner that later VMs use.
+### Caching
 
-Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
+Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. Tools are different: every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a folder of tools read-only and copy it in before the runner starts:
+
+```yaml
+runners:
+  - name: runner-1
+    vm:
+      mounts:
+        - host: ~/.cache/sand/toolcache
+          name: toolcache
+          mode: ro
+    preRun: |
+      mkdir -p "$HOME/hostedtoolcache"
+      cp -R "/Volumes/My Shared Files/toolcache/." "$HOME/hostedtoolcache/"
+      echo "export RUNNER_TOOL_CACHE=$HOME/hostedtoolcache" >> ~/.bash_profile
+```
+
+`preRun` and `postRun` are shell commands that sand runs over SSH in each VM before and after the provisioner. A `rw` mount would save the copy, but then one job could change the tools that later jobs use.
+
+## Caveats
+
+Expect a job that is running when the Mac sleeps to be interrupted. To keep the Mac awake, turn on "Prevent automatic sleeping when the display is off" in System Settings > Energy. On a laptop, turn on "Prevent automatic sleeping on power adapter when the display is off" in System Settings > Battery > Options. `caffeinate -i -w <pid>`, with the pid that `pgrep -x sand` prints, keeps the Mac from idle sleep until sand exits.
+
+## Example files
+
+These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The two plists run once their page's sed line fills them, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
+
+| File | What it is | Used on |
+| --- | --- | --- |
+| `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
+| `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
+| `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
+| `fixtures/sample_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
+| `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
+| `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
+| `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
+| `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | `docs/headless-mac.md` |
+| `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |
+| `docs/ec2-mac/user-data.sh` | User data for an EC2 Mac's first boot | `docs/ec2-mac.md` |
+| `docs/ec2-mac/sand-guest-imds.pf`, `docs/ec2-mac/sand-pf-load.sh`, `docs/ec2-mac/dev.sand.pf-guest-imds.plist` | The block that keeps guests away from instance metadata | `docs/ec2-mac.md` |
+
+## Development
+
+Build sand with `swift build` and run the unit tests with `swift test`. The end-to-end tests boot real VMs, and they need `tart`, `ssh`, `scp` and `python3` on the Mac, and `swift` too unless `SAND_BIN` points at a built sand:
+
+```sh
+./Tests/run
+```
+
+[Tests/README.md](Tests/README.md) lists the environment variables that change the image, the timeout and the SSH login.
 
 ## Acknowledgements
 
-- https://github.com/cirruslabs/tart - doing all the heavy lifting interacting with VMs.
+- https://github.com/openai/tart - doing all the heavy lifting interacting with VMs.
 - https://github.com/traderepublic/Cilicon - sand is heavily inspired by Cilicon
+
+## References
+
+| What it shows | Source |
+| --- | --- |
+| GitHub recommends an App's client ID over its App ID as the issuer of the token sand signs | [Generating a JSON Web Token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) |
+| A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
+| Which App permission each endpoint that sand calls needs | [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) |

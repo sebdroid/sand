@@ -84,18 +84,18 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     return await fake.calls
 }
 
-@Test func unsetRefreshPullsBeforeCloning() async {
+@Test(.removesTemporaryFolders) func unsetRefreshPullsBeforeCloning() async {
     let calls = await firstRunCommands(source: oci(refresh: nil))
     #expect(calls == [["pull", image], ["list", "--format", "json"], ["delete", "slot"], ["clone", image, "slot"]])
 }
 
-@Test func neverRestoresThePullOnlyWhenMissingPath() async {
+@Test(.removesTemporaryFolders) func neverRestoresThePullOnlyWhenMissingPath() async {
     #expect(ImageRefreshCoordinator(sources: [oci(refresh: "never")]) == nil)
     let calls = await firstRunCommands(source: oci(refresh: "never"))
     #expect(calls == [["list", "--source", "oci", "--quiet"], ["list", "--format", "json"], ["delete", "slot"], ["clone", image, "slot"]])
 }
 
-@Test func unsetRefreshPullsAgainEveryHour() async throws {
+@Test(.removesTemporaryFolders) func unsetRefreshPullsAgainEveryHour() async throws {
     let fake = RecordingTart(cached: [image])
     let tart = Tart(processRunner: fake, logger: quiet)
     let clock = ManualClock()
@@ -109,7 +109,7 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     #expect(await fake.count("pull") == 2)
 }
 
-@Test func unsetRefreshOnALocalSourceDoesNotWarn() {
+@Test(.removesTemporaryFolders) func unsetRefreshOnALocalSourceDoesNotWarn() {
     let unset = Config.VMSource(type: .local, image: nil, name: "golden", refresh: nil)
     #expect(issues([runner("slot", unset)]).isEmpty)
     #expect(ImageRefreshCoordinator(sources: [unset]) == nil)
@@ -119,12 +119,12 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     ])
 }
 
-@Test func unsetRefreshNextToAnHourlyRunnerDoesNotWarn() {
+@Test(.removesTemporaryFolders) func unsetRefreshNextToAnHourlyRunnerDoesNotWarn() {
     #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: "1h"))]).isEmpty)
     #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: "60m"))]).isEmpty)
 }
 
-@Test(arguments: ["1d", "never"])
+@Test(.removesTemporaryFolders, arguments: ["1d", "never"])
 func unsetRefreshNextToADifferentValueWarns(other: String) {
     #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: other))]) == [
         .init(

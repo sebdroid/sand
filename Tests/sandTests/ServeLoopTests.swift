@@ -1,0 +1,490 @@
+import ArgumentParser
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+private final class LoopFixture: Sendable {
+    let log = EventLog()
+    let lines: LogLines
+    let file = FakeConfigFile(ReloadSamples.first)
+    let checker = FakeChecker()
+    let ticks = TickGate()
+    let replacer: FakeReplacer
+    let setups = Mutex<[FakeSetup]>([])
+    let starts = Mutex<[ConfigSnapshot]>([])
+    let shutdownWaits = Mutex(0)
+    let directory = TemporaryFolders.path("loop").appendingPathComponent("state/sand")
+    let controller: ReloadController
+
+    init() throws {
+        lines = try LogLines()
+        replacer = FakeReplacer(log: log)
+        let ticks = ticks
+        controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            read: file.read,
+            checker: checker,
+            launchPath: "/usr/local/bin/sand",
+            sleep: { duration in
+                if duration == ReloadController.tickInterval {
+                    try await ticks.wait()
+                }
+            },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+    }
+
+    func loop(replacement: SignalHandler.ReplaceOutcome? = nil, stopHangs: Bool = false, launchPath: String? = "/usr/local/bin/sand", makeFails: Bool = false) -> ServeLoop {
+        ServeLoop(
+            controller: controller,
+            makeSetup: { [self] config, runs in
+                if makeFails {
+                    log.append("make failed")
+                    throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
+                }
+                let setup = setups.withLock { all -> FakeSetup in
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty)
+                    all.append(setup)
+                    return setup
+                }
+                log.append("make \(setup.number)")
+                return setup
+            },
+            current: CurrentRun(),
+            replacer: replacer,
+            guardReplacement: { body in replacement ?? .failed(body()) },
+            waitForShutdown: { [self] in shutdownWaits.withLock { $0 += 1 } },
+            launchPath: launchPath,
+            arguments: ["/usr/local/bin/sand", "run", "--config", ReloadSamples.path],
+            environment: ["PATH": "/usr/bin:/bin"],
+            stateDirectory: directory,
+            sleep: { _ in
+                if !stopHangs {
+                    try await Task.sleep(for: .seconds(3_600))
+                }
+            },
+            started: { [self] snapshot in starts.withLock { $0.append(snapshot) } },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+    }
+
+    func setup(_ number: Int) -> FakeSetup? {
+        setups.withLock { $0.count >= number ? $0[number - 1] : nil }
+    }
+
+    func waitFor(_ what: String, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool) async throws {
+        if try await eventually(condition) {
+            return
+        }
+        Issue.record("timed out waiting for \(what); events: \(log.entries)", sourceLocation: sourceLocation)
+        throw CancellationError()
+    }
+
+    // A SIGHUP, then a tick once the drain has begun, which finds it quiet and restarts.
+    func reload(sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await waitFor("the first setup", sourceLocation: sourceLocation) { self.setup(1) != nil && self.ticks.waiting > 0 }
+        controller.hangup()
+        try await waitFor("the drain", sourceLocation: sourceLocation) { await self.setup(1)?.fakeDrain.events == ["begin"] }
+        ticks.fire()
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct ServeLoopTests {
+    @Test func aRestartStopsThenClosesThenReplacesAndAFailedReplaceStartsAgainHere() async throws {
+        let f = try LoopFixture()
+        f.file.set(ReloadSamples.second)
+        let loop = f.loop()
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        await f.setup(1)?.fakeDrain.setRuns(["slot": 1])
+        try await f.reload()
+
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+        let order = ["make 1", "stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
+        #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
+
+        let call = try #require(f.replacer.all.first)
+        #expect(call.path == "/usr/local/bin/sand")
+        #expect(call.arguments == ["/usr/local/bin/sand", "run", "--config", ReloadSamples.path])
+        #expect(call.environment["PATH"] == "/usr/bin:/bin")
+        let carry = try #require(call.environment[ReloadCarry.variable].flatMap { try? JSONDecoder().decode(ReloadCarry.self, from: Data($0.utf8)) })
+        #expect(carry.runs == ["slot": 1])
+        #expect(carry.sha256 == ReloadSamples.snapshot(ReloadSamples.second).sha256)
+        #expect(!FileManager.default.fileExists(atPath: carry.file))
+
+        #expect(f.setup(2)?.carriedRuns == ["slot": 1])
+        #expect(f.setup(2)?.config.runners.first?.stopAfter == 3)
+        #expect(f.starts.withLock { $0 } == [ReloadSamples.snapshot(ReloadSamples.second)])
+        #expect(f.lines.count("cannot restart with /usr/local/bin/sand: no such file or directory") == 1)
+        #expect(f.lines.count("reload: started again in this process; /usr/local/bin/sand was not run") == 1)
+        #expect(await f.controller.running == ReloadSamples.snapshot(ReloadSamples.second))
+
+        f.setup(2)?.finished.open()
+        try await running.value
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    // A signal stops a key command that the setup is waiting for, so the failure must not exit before the shutdown does.
+    @Test func aSetupThatFailsWaitsForAShutdownUnderWay() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(makeFails: true)
+
+        await #expect(throws: CommandFailure.self) { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+
+        #expect(f.log.entries == ["make failed"])
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    @Test func aSignalShutdownUnderWayIsLeftToEndTheProcess() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(replacement: .shutdownUnderway)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.reload()
+
+        try await running.value
+        #expect(f.setup(2) == nil)
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    @Test func aCleanupPastItsLimitFollowedByAFailedReplaceExitsOne() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(stopHangs: true)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.reload()
+
+        await #expect(throws: ExitCode(EXIT_FAILURE)) { try await running.value }
+        #expect(f.log.count("replace") == 1)
+        #expect(f.setup(2) == nil)
+        #expect(f.lines.count("the runners did not stop within 45s") == 1)
+    }
+
+    @Test func withoutALaunchPathTheRestartHappensInThisProcess() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop(launchPath: nil)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.reload()
+
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+        #expect(f.log.count("replace") == 0)
+        f.setup(2)?.finished.open()
+        try await running.value
+    }
+
+    @Test func theWorkEndingByItselfEndsTheLoopWithItsResult() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop()
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        f.setup(1)?.finished.open()
+        try await running.value
+        #expect(f.setup(2) == nil)
+    }
+}
+
+@Suite(.removesTemporaryFolders) struct StartConfigTests {
+    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")))
+    private let logger = Logger(label: "sand", minimumLevel: .critical)
+
+    private func carry(_ yaml: String) throws -> ReloadCarry {
+        let snapshot = ConfigSnapshot(path: "/x", data: Data(yaml.utf8))
+        let directory = TemporaryFolders.path("start")
+        let file = try ReloadCarry.write(snapshot, directory: directory)
+        return ReloadCarry(file: file.path, sha256: snapshot.sha256, runs: [:])
+    }
+
+    @Test func aProcessStartedByAReloadServesTheCarriedConfigWhenTheFileFailsItsChecks() throws {
+        let path = try writeTempFile(contents: "runners: [\n").path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: logger)
+        #expect(start.snapshot.path == path)
+        #expect(start.snapshot.sha256 == ConfigFile.sha256(Data(ReloadSamples.second.utf8)))
+        #expect(start.config.runners.first?.stopAfter == 3)
+    }
+
+    @Test func theFallbackLogsTheFileAsTheReloadDoesAndHandsItOn() throws {
+        let lines = try LogLines()
+        let bad = "runners: [\n"
+        let path = try writeTempFile(contents: bad).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink))
+        let sha = ConfigFile.sha256(Data(bad.utf8))
+        #expect(start.rejected?.snapshot.sha256 == sha)
+        #expect(start.rejected?.kind == .content)
+        #expect(lines.count(" sand.reload config \(path) (sha256 \(sha)) not applied: ") == 1)
+        #expect(lines.count("config \(path) stays unapplied until it changes again or sand gets SIGHUP") == 1)
+    }
+
+    @Test func aValidFileWinsOverTheCarriedConfig() throws {
+        let path = try writeTempFile(contents: ReloadSamples.third).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: logger)
+        #expect(start.snapshot.data == Data(ReloadSamples.third.utf8))
+        #expect(start.rejected == nil)
+    }
+
+    // The file can gain an unknown key after the reload's last check, while sand stops its VMs before the restart.
+    @Test func aProcessStartedByAReloadServesTheCarriedConfigWhenTheFileGainedAnUnknownKey() throws {
+        let lines = try LogLines()
+        let yaml = ReloadSamples.third + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink))
+        #expect(start.snapshot.sha256 == ConfigFile.sha256(Data(ReloadSamples.second.utf8)))
+        #expect(start.rejected?.snapshot.sha256 == ConfigFile.sha256(Data(yaml.utf8)))
+        #expect(start.rejected?.kind == .content)
+        #expect(start.rejected?.problems == ["[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)"])
+        #expect(lines.count("not applied: [warning] unknown key 'pollIntervall'") == 1)
+    }
+
+    // A reload never carries a file with an unknown key, but a sand from before reloads refused one could.
+    @Test func aProcessStartedByAReloadOfTheSameFileServesItDespiteAnUnknownKey() throws {
+        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(yaml), logger: logger)
+        #expect(start.snapshot.data == Data(yaml.utf8))
+        #expect(start.rejected == nil)
+        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?"])
+    }
+
+    @Test func aStartOnAFileWithAnUnknownKeyServesItWithAWarning() throws {
+        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let path = try writeTempFile(contents: yaml).path
+        let start = try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger)
+        #expect(start.snapshot.data == Data(yaml.utf8))
+        #expect(start.rejected == nil)
+        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?")])
+        #expect(StartCheck(start.config, only: [], validator: validator).problems.isEmpty)
+    }
+
+    @Test func withoutACarryAnInvalidFileStillFailsTheStart() throws {
+        let path = try writeTempFile(contents: "runners: [\n").path
+        #expect(throws: CommandFailure.self) { try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger) }
+    }
+}
+
+@Suite(.removesTemporaryFolders) struct ChildValidateTests {
+    private final class FakeValidate: ProcessRunning, @unchecked Sendable {
+        let answer: @Sendable (_ arguments: [String]) async throws -> ProcessResult
+        private let lock = NSLock()
+        private var seen: [[String]] = []
+
+        init(_ answer: @escaping @Sendable (_ arguments: [String]) async throws -> ProcessResult) {
+            self.answer = answer
+        }
+
+        var calls: [[String]] {
+            lock.withLock { seen }
+        }
+
+        func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
+            lock.withLock { seen.append([executable] + arguments) }
+            return try await answer(arguments)
+        }
+
+        func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+            ProcessHandle(waitAsync: { succeeded() }, terminate: {})
+        }
+    }
+
+    private let directory = TemporaryFolders.path("child")
+
+    private func child(_ runner: FakeValidate, only: [String] = [], limit: TimeInterval = ChildValidate.limit, restartArguments: [String] = []) -> ChildValidate {
+        ChildValidate(launchPath: "/usr/local/bin/sand", only: only, directory: directory, processRunner: runner, limit: limit, restartArguments: restartArguments)
+    }
+
+    private struct ChildOnly: ReloadChecking {
+        let child: ChildValidate
+
+        func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
+            await child.check(snapshot) ?? .valid(ReloadSamples.config(String(decoding: snapshot.data, as: UTF8.self)))
+        }
+    }
+
+    private static let restartArguments = ["/usr/local/bin/sand", "run", "--watch-config", "--config", "/Users/runner/sand.yml", "--log-level=debug", "-v"]
+    private static let olderHelp = """
+        USAGE: sand run [--config <config>] [--log-level <level>] [--verbose ...] [--log-file <path>] [--dry-run] [--only <only> ...]
+
+        OPTIONS:
+          -c, --config <config>   (default: sand.yml)
+          --log-level <level>     Log level.
+          -v, --verbose           Increase verbosity (-v, -vv, -vvv, -vvvv).
+          --log-file <path>       Write logs to a file.
+          --dry-run               Validate configuration and prepare VM images without booting.
+          --only <only>           Serve only this runner type or runners entry.
+          -h, --help              Show help information.
+        """
+    private static let currentHelp = olderHelp.replacingOccurrences(of: "[--only <only> ...]", with: "[--only <only> ...] [--watch-config]")
+
+    // A reload back to a sand from before --watch-config would exec it with an option it exits on, and launchd
+    // would start it again only 30 seconds later.
+    @Test func aReloadToAProgramThatDoesNotKnowARestartOptionIsCalledOffBeforeItDrains() async throws {
+        let runner = FakeValidate { arguments in
+            arguments == ["run", "--help"] ? succeeded(Self.olderHelp) : succeeded("Config is valid.\n")
+        }
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let file = FakeConfigFile(ReloadSamples.first)
+        let drain = FakeDrain()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            watch: true,
+            read: file.read,
+            checker: ChildOnly(child: child(runner, restartArguments: Self.restartArguments)),
+            launchPath: "/usr/local/bin/sand",
+            clock: ManualDemandClock().clock,
+            sleep: { _ in },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+        await controller.attach(drain: drain, holdsStateLock: false)
+
+        file.set(ReloadSamples.second)
+        for _ in 0..<3 {
+            #expect(await controller.handle(.tick) == nil)
+        }
+
+        #expect(await drain.events.isEmpty)
+        #expect(await !controller.isDraining)
+        #expect(runner.calls.map { Array($0.prefix(2)) } == [["/usr/local/bin/sand", "validate"], ["/usr/local/bin/sand", "run"]])
+        #expect(runner.calls.last == ["/usr/local/bin/sand", "run", "--help"])
+        #expect(lines.count("[error]") == 1)
+        #expect(lines.count("[error] sand.reload config \(ReloadSamples.path) (sha256 \(ReloadSamples.snapshot(ReloadSamples.second).sha256)) not applied: /usr/local/bin/sand does not know --watch-config, which the restart passes (its run --help does not list it), so sand does not restart with it") == 1)
+    }
+
+    @Test func aProgramWhoseRunHelpListsEveryRestartOptionIsNoProblem() async {
+        let runner = FakeValidate { arguments in
+            arguments == ["run", "--help"] ? succeeded(Self.currentHelp) : succeeded("Config is valid.\n")
+        }
+        #expect(await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+        #expect(ChildValidate.longOptions(in: Self.restartArguments) == ["--watch-config", "--config", "--log-level"])
+        #expect(ChildValidate.longOptions(in: ["sand", "run", "--only", "a", "--", "--not-an-option"]) == ["--only"])
+    }
+
+    @Test func aRunHelpThatFailsIsAnEnvironmentProblem() async {
+        let runner = FakeValidate { arguments in
+            guard arguments == ["run", "--help"] else {
+                return succeeded("Config is valid.\n")
+            }
+            throw ProcessRunnerError.failed(exitCode: 64, stdout: "", stderr: "Error: Unknown option '--help'\n", command: ["sand"])
+        }
+        let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected an environment problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["/usr/local/bin/sand run --help exited 64: Error: Unknown option '--help'"])
+    }
+
+    @Test func aPassingValidateIsNoProblemAndItsFileIsGone() async {
+        let runner = FakeValidate { _ in succeeded("Config is valid.\n") }
+        #expect(await child(runner, only: ["mac"]).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+        let call = runner.calls.first ?? []
+        #expect(call.prefix(3) == ["/usr/local/bin/sand", "validate", "--config"])
+        #expect(call.suffix(2) == ["--only", "mac"])
+        #expect(!FileManager.default.fileExists(atPath: call[3]))
+    }
+
+    @Test func aValidateThatExitsOneIsAContentProblemNamingTheConfig() async {
+        let runner = FakeValidate { arguments in
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "sand validate found issues:\n- [warning] fine\n- [error] \(arguments[2]): runnerTypes: unknown key\n", stderr: "", command: ["sand"])
+        }
+        let verdict = await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["[error] \(ReloadSamples.path): runnerTypes: unknown key"])
+    }
+
+    // The running sand can be older than the program behind the launch path, and know fewer or other keys.
+    @Test func aPassingValidateThatWarnsOfAnUnknownKeyIsAContentProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
+        }
+        let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["[warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'? (a reload refuses a config with a key /usr/local/bin/sand, the program sand restarts with, does not know)"])
+        #expect(runner.calls.count == 1)
+    }
+
+    @Test func aPassingValidateWithAnotherWarningIsNoProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
+        }
+        #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+    }
+
+    @Test func aWarningWhoseRunnerNameHoldsTheUnknownKeyTextIsNoProblem() async {
+        let runner = FakeValidate { _ in
+            succeeded("sand validate found issues:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
+        }
+        #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+    }
+
+    @Test func aValidateThatExitsOneAlsoNamesItsUnknownKeys() async {
+        let runner = FakeValidate { _ in
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "sand validate found issues:\n- [warning] unknown key 'pollIntervall'; did you mean 'pollInterval'?\n- [error] runners must not be empty.\n", stderr: "", command: ["sand"])
+        }
+        let verdict = await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == [
+            "[error] runners must not be empty.",
+            "[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key /usr/local/bin/sand, the program sand restarts with, does not know)",
+        ])
+    }
+
+    @Test func aConfigTheNewProgramCannotLoadIsAContentProblemFromStderr() async {
+        let runner = FakeValidate { arguments in
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "Error: Failed to parse \(arguments[2]): unknown key 'runnerTypes'\n", command: ["sand"])
+        }
+        let verdict = await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["Failed to parse \(ReloadSamples.path): unknown key 'runnerTypes'"])
+    }
+
+    @Test func aValidateThatCannotRunOrExitsOtherwiseIsAnEnvironmentProblem() async {
+        let answers: [(limit: TimeInterval, problem: String, answer: @Sendable ([String]) async throws -> ProcessResult)] = [
+            (ChildValidate.limit, "/usr/local/bin/sand validate exited 127: env: sand: No such file or directory", { _ in
+                throw ProcessRunnerError.failed(exitCode: 127, stdout: "", stderr: "env: sand: No such file or directory\n", command: ["sand"])
+            }),
+            (0.01, "/usr/local/bin/sand validate failed: timed out after 0.01s", { _ in try await Task.sleep(for: .seconds(3_600)); return succeeded() })
+        ]
+        for (limit, problem, answer) in answers {
+            let verdict = await child(FakeValidate(answer), limit: limit).check(ReloadSamples.snapshot(ReloadSamples.first))
+            guard case .invalid(.environment, let problems) = verdict else {
+                Issue.record("expected an environment problem, got \(String(describing: verdict))")
+                continue
+            }
+            #expect(problems == [problem])
+        }
+    }
+}
+
+@Suite(.removesTemporaryFolders) struct HangupSignalExitTests {
+    @Test func aSIGHUPBeforeTheHandlerIsAttachedIsKeptForIt() async {
+        await #expect(processExitsWith: .success) {
+            let hangups = HangupSignal()
+            kill(getpid(), SIGHUP)
+            try await Task.sleep(for: .milliseconds(200))
+            hangups.attach { exit(EXIT_SUCCESS) }
+            try await Task.sleep(for: .seconds(10))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    // Guards the SIG_IGN disposition: tart and ssh children must not inherit an ignored SIGHUP.
+    @Test func childrenDoNotInheritAnIgnoredSIGHUP() async {
+        await #expect(processExitsWith: .success) {
+            let hangups = HangupSignal()
+            let result = try? await SystemProcessRunner().run(executable: "sh", arguments: ["-c", "kill -HUP $$; exit 0"], wait: true)
+            withExtendedLifetime(hangups) {}
+            exit(result == nil ? EXIT_SUCCESS : EXIT_FAILURE)
+        }
+    }
+}

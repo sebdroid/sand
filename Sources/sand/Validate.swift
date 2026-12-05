@@ -3,33 +3,56 @@ import Foundation
 
 @available(macOS 15.0, *)
 struct Validate: ParsableCommand {
-    @Option(name: .shortAndLong)
-    var config: String = Config.defaultPath
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
+    var config: String?
+    @Option(name: .long, help: "Check this Mac as serving only this runner type or runners entry. Repeat it to name more.")
+    var only: [String] = []
     @OptionGroup
     var logLevel: LogLevelOptions
 
     func run() throws {
-        let expandedPath = Config.expandPath(config)
-        guard FileManager.default.fileExists(atPath: expandedPath) else {
-            throw ValidationError("Config file not found at \(expandedPath).")
-        }
+        try run(lookup: ConfigLookup())
+    }
+
+    func run(lookup: ConfigLookup) throws {
+        let location = ConfigLocation.lookup(self.config, in: lookup)
+        let path: String
         let config: Config
         do {
-            config = try Config.load(path: expandedPath)
-        } catch {
-            throw ValidationError("Failed to load config at \(expandedPath): \(Config.describeLoadError(error))")
+            path = try location.path()
+            config = try Config.loadForCommand(path: path)
+        } catch var failure as CommandFailure {
+            failure.exitCode = EXIT_FAILURE
+            throw failure
         }
-        let issues = ConfigValidator().validate(config)
-        if issues.isEmpty {
-            print("Config is valid.")
-            return
-        }
-        print("sand validate found issues:")
+        let detector = GuestOSDetector()
+        let validator = ConfigValidator(detector: detector)
+        let issues = validator.validate(config)
+            + validator.validateOnly(only, config: config)
+            + validator.validateMacOSGuests(config, detector: detector, only: only)
+            + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
+        let failed = issues.contains { $0.severity == .error }
+        print(Self.heading(issues: issues, location: location))
         for issue in issues {
             print("- [\(issue.severity.rawValue)] \(issue.message)")
         }
-        if issues.contains(where: { $0.severity == .error }) {
+        if !failed, RouteTable.shown(for: config) {
+            let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only)
+            if !table.isEmpty {
+                print("")
+                table.forEach { print($0) }
+            }
+        }
+        if failed {
             throw ExitCode(1)
         }
+    }
+
+    // A config the lookup found is named, so nobody has to guess which of the two files was checked.
+    static func heading(issues: [ConfigValidationIssue], location: ConfigLocation) -> String {
+        guard case .found(let path) = location else {
+            return issues.isEmpty ? "Config is valid." : "sand validate found issues:"
+        }
+        return issues.isEmpty ? "Config \(path) is valid." : "sand validate found issues in \(path):"
     }
 }

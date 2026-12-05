@@ -13,8 +13,10 @@ struct StderrOutputStream: TextOutputStream {
 struct Doctor: AsyncParsableCommand {
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .shortAndLong, help: "Config file to check (default: \(Config.defaultPath)).")
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
+    @Flag(name: .long, help: "Also read the queued jobs on each github server and show the route each would get. Sends only GET requests, plus the token mint every run makes.")
+    var jobs = false
 
     func run() async throws {
         var stderr = StderrOutputStream()
@@ -42,17 +44,21 @@ struct Doctor: AsyncParsableCommand {
         report("- dependencies: \(dependencies.joined(separator: ", "))")
         let missing = DependencyChecker.missingCommands(dependencies)
         if !missing.isEmpty {
-            issues.append(.init(
-                severity: .error,
-                message: "Missing required dependencies in PATH: \(missing.joined(separator: ", "))."
-            ))
+            issues.append(.init(severity: .error, message: DependencyChecker.missingMessage(missing)))
         } else {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())
         }
-        let configPath = Config.expandPath(config ?? Config.defaultPath)
-        report("- config at \(configPath)")
-        issues.append(contentsOf: checkConfig(at: configPath, explicit: config != nil))
+        let location = ConfigLocation.lookup(config)
+        report("- config at \(Config.expandPath(location.looked))")
+        if jobs {
+            let session = GitHubTransport.makeDemandSession()
+            let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+            issues += await checkConfig(location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), report: report)
+            session.finishTasksAndInvalidate()
+        } else {
+            issues += await checkConfig(location, report: report)
+        }
         return issues
     }
 
@@ -66,28 +72,78 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
-        guard FileManager.default.fileExists(atPath: path) else {
-            return [ConfigValidationIssue(
-                severity: explicit ? .error : .warning,
-                message: explicit
-                    ? "Config file not found at \(path)."
-                    : "No config file at \(path); pass --config to check one."
-            )]
-        }
-        return validateConfig(at: path)
+    struct JobCheck {
+        let session: URLSessionProtocol
+        let clock: DemandClock
+        let stateDirectory: URL?
     }
 
-    private func validateConfig(at path: String) -> [ConfigValidationIssue] {
-        do {
-            let config = try Config.load(path: path)
-            let validator = ConfigValidator()
-            var issues = validator.validate(config)
-            issues.append(contentsOf: checkRunnerCacheAssets(config))
-            return issues
-        } catch {
-            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
+    func checkConfig(_ location: ConfigLocation, jobs: JobCheck? = nil, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
+        let loaded = loadConfig(location)
+        var issues = loaded.issues
+        var keys = GitHubAppKeys()
+        if let config = loaded.config {
+            let checked = await checkAppKeys(config, validationIssues: issues, report: report)
+            issues += checked.issues
+            keys = checked.keys
         }
+        guard let jobs else {
+            return issues
+        }
+        let detector = GuestOSDetector()
+        let checked = await DoctorJobs.afterConfigCheck(
+            config: loaded.config,
+            issues: issues,
+            session: jobs.session,
+            auth: { try DoctorJobs.appAuth($0, keys: keys) },
+            guest: { detector.guest(for: $0) },
+            clock: jobs.clock,
+            stateDirectory: jobs.stateDirectory
+        )
+        checked.lines.forEach(report)
+        return issues + checked.issues
+    }
+
+    func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
+        let path: String
+        switch location {
+        case .given(let given), .found(let given):
+            path = Config.expandPath(given)
+        case .notFound:
+            return (nil, [ConfigValidationIssue(severity: .warning, message: "No config file at \(location.looked); pass --config to check one.")])
+        }
+        do {
+            let config = try Config.loadForCommand(path: path)
+            let detector = GuestOSDetector()
+            let validator = ConfigValidator(detector: detector)
+            var issues = validator.validate(config)
+            issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
+            issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
+            issues.append(contentsOf: checkRunnerCacheAssets(config))
+            return (config, issues)
+        } catch {
+            let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
+            return (nil, problems.map { ConfigValidationIssue(severity: .error, message: $0) })
+        }
+    }
+
+    // Loads each key the way `sand run` does, so a key store problem shows up before the daemon starts. The keys are
+    // kept only for --jobs. An entry that already has a validation error is skipped.
+    func checkAppKeys(_ config: Config, validationIssues: [ConfigValidationIssue], report: (String) -> Void) async -> (issues: [ConfigValidationIssue], keys: GitHubAppKeys) {
+        let failed = validationIssues.filter { $0.severity == .error }.map(\.message)
+        var issues: [ConfigValidationIssue] = []
+        var keys = GitHubAppKeys()
+        for var use in GitHubAppKeys.uses(in: config) {
+            use.owners.removeAll { owner in failed.contains { $0.hasPrefix("\(owner.label): ") } }
+            guard !use.owners.isEmpty else {
+                continue
+            }
+            report("- GitHub App key for \(use.names.joined(separator: ", ")) from \(use.source.setting) (\(use.source.location))")
+            keys = await keys.adding([use]) { line in
+                issues.append(.init(severity: .error, message: line))
+            }
+        }
+        return (issues, keys)
     }
 
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {

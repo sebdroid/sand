@@ -1,0 +1,92 @@
+# Every key of runnerTypes, github and defaults, and the keys runners entries gained for on-demand VMs.
+
+# The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
+pollInterval: 1m
+
+# Type keys set once for every runner type. A type's own value replaces each of these, and each
+# vm key is replaced as a whole. extraLabels are added to the type's own instead.
+defaults:
+  vm:
+    hardware: { ramGb: 8, cpuCores: 4 }
+    cache: { host: ~/.cache/sand/actions-runner }
+    ssh: { user: admin, password: admin }
+  preRun: echo "before every VM"
+  postRun: echo "after every VM"
+  healthCheck:
+    command: pgrep -fl /Users/admin/actions-runner/run.sh
+    interval: 30
+    delay: 60
+  extraLabels: [office]
+  idleTimeout: 5m   # how long an on-demand VM may wait for a job before sand removes it
+
+# One entry per kind of VM. The name becomes a runner label and the prefix of its VMs' names,
+# and list order breaks ties when a job's labels match several types.
+runnerTypes:
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
+      guest: macos
+      hardware: { ramGb: 12, cpuCores: 6 }
+      mounts:
+        - { host: ~/.cache/sand/gha-cache, name: gha-cache, mode: ro }
+      run: { noGraphics: true }
+      diskSizeGb: 120
+    preRun: echo "macos-26 only"
+    postRun: echo "macos-26 done"
+    healthCheck:
+      command: pgrep -fl Runner.Listener
+      interval: 30
+      delay: 360
+    extraLabels: [xcode-26]
+    maxRunners: 2        # most VMs of this type at once on this Mac, across every server
+    idleTimeout: 10m
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+    maxRunners: 4        # an on-demand Linux type needs a cap somewhere
+
+# One entry per GitHub server and App. Every server offers every type unless offers lists some.
+github:
+  - name: dotcom                     # defaults to the host, github.com here
+    appId: 111111
+    privateKeyPath: ~/.config/sand/dotcom.pem
+    organizations: [my-org]          # the App is installed on each; a VM registers in the organization of its job
+    repositories: [someone/tool]     # owner/name; gets a repository runner
+    runnerGroup: macos               # for organization runners only
+    extraLabels: [dotcom]            # added to every type offered here
+    maxRunners: 3                    # most VMs for this server's jobs at once, across types
+    pollInterval: 30s
+    registration: jit                # token is allowed only where every route is warm
+    offers: [macos-26, ubuntu]       # restricts the types this server offers
+    overrides:                       # settings for one type on this server; restricts nothing
+      - runnerType: macos-26
+        organizations: [my-org]      # the targets the line covers; others keep the server's settings
+        repositories: []
+        runnerGroup: macos-26
+        extraLabels: [release]
+        warm: 1                      # VMs kept booted and registered; needs exactly one target
+        maxRunners: 2                # warm VMs included; above warm, the route boots on demand
+        idleTimeout: 15m
+  - name: work
+    serverUrl: https://example.ghe.com
+    appId: 42
+    # Instead of privateKeyPath: a program and its arguments, run without a shell, that print the key.
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/work-app-key, --query, SecretString, --output, text]
+    organizations: [ios, platform]
+
+# Today's entries keep working unchanged. warm: 0 moves one to on demand for its one target.
+runners:
+  - name: mac-burst
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
+    provisioner:
+      type: github
+      config:
+        appId: 7
+        organization: other-org
+        privateKeyPath: ~/.config/sand/other.pem
+        runnerName: mac-burst
+    warm: 1          # 1 is today's behaviour, 0 boots only when a job needs it
+    maxRunners: 2    # one warm VM and one more on demand
+    idleTimeout: 5m

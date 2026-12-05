@@ -1,6 +1,4 @@
-guest_if = "@GUEST_IF@"
-guest_net = "@GUEST_NET@"
-metadata = "{ 169.254.169.254 fd00:ec2::254 }"
-
-block drop in quick on $guest_if from any to $metadata
-block drop in quick from $guest_net to $metadata
+# No interface and no source range: a guest's packet comes in on its own bridge, whatever that bridge is called and
+# whatever address the guest has. The Mac's own requests to the metadata service go out, so these rules never match them.
+block drop in quick inet from any to 169.254.169.254
+block drop in quick inet6 from any to fd00:ec2::254

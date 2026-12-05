@@ -35,13 +35,13 @@ private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue]
     ConfigValidator().validate(Config(runners: runners))
 }
 
-@Test func refreshDefaultsToHourly() throws {
+@Test(.removesTemporaryFolders) func refreshDefaultsToHourly() throws {
     let source = try load(refreshLine: "")
     #expect(source.refresh == nil)
     #expect(source.refreshPolicy == .every(ConfigDuration(seconds: 3_600)))
 }
 
-@Test(arguments: [
+@Test(.removesTemporaryFolders, arguments: [
     ("refresh: never", Refresh.never),
     ("refresh: always", .always),
     ("refresh: 1d", .every(ConfigDuration(seconds: 86_400))),
@@ -52,24 +52,24 @@ func decodesRefresh(line: String, expected: Config.VMSource.Refresh) throws {
     #expect(try load(refreshLine: line).refreshPolicy == expected)
 }
 
-@Test func bareNumberDecodesButIsNotAValidRefresh() throws {
+@Test(.removesTemporaryFolders) func bareNumberDecodesButIsNotAValidRefresh() throws {
     let source = try load(refreshLine: "refresh: 30")
     #expect(source.refresh == "30")
     #expect(source.refreshPolicy == nil)
 }
 
-@Test func fullFixtureRefreshesDaily() throws {
+@Test(.removesTemporaryFolders) func fullFixtureRefreshesDaily() throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_full_config.yml").path)
     #expect(config.runners.map(\.vm.source.refreshPolicy) == [.every(ConfigDuration(seconds: 86_400)), .every(ConfigDuration(seconds: 86_400))])
 }
 
-@Test(arguments: ["", "Never", "ALWAYS", "sometimes", "0s", "1.5h", "30", "-1d"])
+@Test(.removesTemporaryFolders, arguments: ["", "Never", "ALWAYS", "sometimes", "0s", "1.5h", "30", "-1d"])
 func rejectsUnknownRefreshValues(text: String) {
     #expect(Refresh(text) == nil)
 }
 
-@Test func moreFrequentPicksTheShorterSchedule() {
+@Test(.removesTemporaryFolders) func moreFrequentPicksTheShorterSchedule() {
     let hour = Refresh.every(ConfigDuration(seconds: 3_600))
     let day = Refresh.every(ConfigDuration(seconds: 86_400))
     #expect(Refresh.never.moreFrequent(.never) == .never)
@@ -81,7 +81,7 @@ func rejectsUnknownRefreshValues(text: String) {
     #expect(Refresh.always.moreFrequent(.never) == .always)
 }
 
-@Test func invalidRefreshIsAnErrorListingTheAcceptedForms() throws {
+@Test(.removesTemporaryFolders) func invalidRefreshIsAnErrorListingTheAcceptedForms() throws {
     let found = issues([runner("slot", oci("ghcr.io/example/a:latest", refresh: "3x"))])
     let issue = try #require(found.first)
     #expect(found.count == 1)
@@ -90,12 +90,12 @@ func rejectsUnknownRefreshValues(text: String) {
     #expect(issue.message.contains(ConfigDuration.acceptedForms))
 }
 
-@Test(arguments: ["never", "always", "1d", "2 weeks"])
+@Test(.removesTemporaryFolders, arguments: ["never", "always", "1d", "2 weeks"])
 func validRefreshHasNoIssues(text: String) {
     #expect(issues([runner("slot", oci("ghcr.io/example/a:latest", refresh: text))]).isEmpty)
 }
 
-@Test func refreshOnALocalSourceIsIgnoredWithAWarning() {
+@Test(.removesTemporaryFolders) func refreshOnALocalSourceIsIgnoredWithAWarning() {
     let local = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "1d")
     #expect(issues([runner("slot", local)]) == [
         .init(severity: .warning, message: "runner slot: vm.source.refresh only applies to oci sources and is ignored for local sources."),
@@ -104,7 +104,7 @@ func validRefreshHasNoIssues(text: String) {
     #expect(issues([runner("slot", never)]).isEmpty)
 }
 
-@Test func differingRefreshOnASharedImageWarns() {
+@Test(.removesTemporaryFolders) func differingRefreshOnASharedImageWarns() {
     let found = issues([
         runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
         runner("b", oci("oci://ghcr.io/example/a:latest", refresh: "1d")),
@@ -118,7 +118,7 @@ func validRefreshHasNoIssues(text: String) {
     ])
 }
 
-@Test func sameRefreshOnASharedImageDoesNotWarn() {
+@Test(.removesTemporaryFolders) func sameRefreshOnASharedImageDoesNotWarn() {
     #expect(issues([
         runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
         runner("b", oci("ghcr.io/example/a:latest", refresh: "never")),

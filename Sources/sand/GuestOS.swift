@@ -1,0 +1,108 @@
+import Foundation
+
+enum GuestOS: String, Sendable, CaseIterable {
+    case macos
+    case linux
+
+    init?(configValue: String) {
+        self.init(rawValue: configValue.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+// Reads the config.json Tart keeps next to every pulled image and local VM. The layout is
+// Tart's, not a documented interface, so anything unexpected means unknown.
+struct GuestOSDetector: Sendable {
+    static let maxConfigBytes = 1 << 20
+
+    let tartHome: URL
+
+    init(tartHome: URL) {
+        self.tartHome = tartHome
+    }
+
+    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+        if let home = environment["TART_HOME"], !home.isEmpty {
+            tartHome = URL(fileURLWithPath: home, isDirectory: true)
+        } else {
+            tartHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tart", isDirectory: true)
+        }
+    }
+
+    func guest(for vm: Config.VM) -> GuestOS? {
+        vm.guestOverride ?? guest(for: vm.source)
+    }
+
+    func guest(for source: Config.VMSource) -> GuestOS? {
+        configURL(for: source).flatMap(Self.guest(configAt:))
+    }
+
+    // A VM in Tart's list, read the way a local source is.
+    func guest(vmNamed name: String) -> GuestOS? {
+        guest(for: Config.VMSource(type: .local, image: nil, name: name))
+    }
+
+    func configURL(for source: Config.VMSource) -> URL? {
+        let components: [String]
+        switch source.type {
+        case .oci:
+            guard let image = source.image, let path = Self.ociCachePath(image) else {
+                return nil
+            }
+            components = ["cache", "OCIs"] + path
+        case .local:
+            guard let name = source.name, Self.isPlainComponent(name) else {
+                return nil
+            }
+            components = ["vms", name]
+        }
+        return (components + ["config.json"]).reduce(tartHome) { $0.appendingPathComponent($1) }
+    }
+
+    // Mirrors Tart's RemoteName: host (':' encoded), namespace, then the tag (default latest) or digest.
+    static func ociCachePath(_ image: String) -> [String]? {
+        let name = Tart.normalizeOCI(image.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let slash = name.firstIndex(of: "/") else {
+            return nil
+        }
+        let host = name[..<slash].replacingOccurrences(of: ":", with: "%3A")
+        var repository = String(name[name.index(after: slash)...])
+        let reference: String
+        if let at = repository.firstIndex(of: "@") {
+            reference = String(repository[repository.index(after: at)...])
+            repository = String(repository[..<at])
+        } else if let colon = repository.lastIndex(of: ":"), !repository[colon...].contains("/") {
+            reference = String(repository[repository.index(after: colon)...])
+            repository = String(repository[..<colon])
+        } else {
+            reference = "latest"
+        }
+        let namespace = repository.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let path = [host] + namespace + [reference]
+        return path.allSatisfy(isPlainComponent) ? path : nil
+    }
+
+    static func guest(configAt url: URL) -> GuestOS? {
+        let resolved = url.resolvingSymlinksInPath()
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size <= maxConfigBytes,
+              let data = try? Data(contentsOf: resolved),
+              let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        switch config["os"] {
+        case nil:
+            return .macos
+        case let os as String where os == "darwin":
+            return .macos
+        case let os as String where os == "linux":
+            return .linux
+        default:
+            return nil
+        }
+    }
+
+    private static func isPlainComponent(_ component: String) -> Bool {
+        !component.isEmpty && component != "." && component != ".." && !component.contains("/")
+    }
+}

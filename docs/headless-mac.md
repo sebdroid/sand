@@ -1,78 +1,248 @@
-# Running sand on a headless Mac
+# Running sand at boot
 
-For a Mac nobody logs in to. sand runs as a launchd daemon from boot, as a named user, with no GUI session. Daemons are exempt from macOS local network privacy (Apple TN3179), so sand can reach its VMs without an approval prompt. For EC2, see [ec2-mac.md](ec2-mac.md).
+This guide adds a launchd job to the README's [Install](../README.md#install) and [Quick start](../README.md#quick-start), so that sand starts at boot, whether or not anyone signs in. sand runs as a launchd job in the system domain, under a standard user of its own called the run user. macOS never asks a launchd daemon about local network access. The last section, [When nobody signs in](#when-nobody-signs-in), adds what changes on a Mac that nobody signs in to, such as one in a cupboard or an EC2 Mac.
 
-Run everything as an admin user. The run user owns the VMs:
+A CI job in a VM can reach services that listen on the Mac itself, such as a dev server or file sharing. [Hardening a sand host](guest-host-isolation.md) explains how to prevent that.
 
-```
+## Before you start
+
+- Run every command as an admin, in one shell.
+- Clone this repository and stay in its folder, because the job's files are in it, under `docs/ec2-mac/` because the EC2 setup uses them too:
+
+  ```sh
+  git clone https://github.com/sebdroid/sand.git && cd sand
+  ```
+
+- Install Tart and sand as the README's Install describes, or leave both to the setup script, as [Using the bootstrap script instead](#using-the-bootstrap-script-instead) explains.
+- Register the GitHub App and put its key and the config in `~/.config/sand/`, as the README's Quick start does, but leave out its last two commands, `sand validate` and `sand run`. Step 2 moves the key and config to the run user and checks the config as that user. A `sand run` of your own would pull the images into your home rather than the run user's, and over SSH Tart has no unlocked keychain to start a VM with. If the config and key are in Parameter Store or Secrets Manager, skip this, because step 2 can fetch them.
+- If a runner in your config sets `vm.run.softnet`, install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes.
+
+Set this once, in the shell you use for every step:
+
+```sh
 SAND_USER=runner
-SAND_HOME=$(dscl . -read /Users/$SAND_USER NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-The files below are in `docs/ec2-mac/`; run the commands from a checkout. `docs/ec2-mac/sand-host-bootstrap.sh --phase install` does steps 1, 2, 3 and 5 for you, and `--phase start` loads the job.
+## Files
 
-## 1. Tart
+All but the last three files are in the run user's home, not yours. The paths assume a run user called `runner`.
 
-Install from the release tarball. Run it as `tart.app/Contents/MacOS/tart`, not a copy of the binary, so macOS picks up its provisioning profile.
+| File | Path |
+| --- | --- |
+| Config | `/Users/runner/sand.yml` |
+| GitHub App key | `/Users/runner/.config/sand/github-app.pem` |
+| Environment file, if you make one | `/Users/runner/.config/sand/env` |
+| sand's log | `/Users/runner/Library/Logs/sand.log` |
+| Log of the wrapper and launchd | `/Users/runner/Library/Logs/sand-launchd.log` |
+| Login keychain, which the wrapper creates | `/Users/runner/Library/Keychains/login.keychain-db` |
+| Record of on-demand runners | `/Users/runner/.local/state/sand` |
+| VMs and images | `/Users/runner/.tart` |
+| launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
+| Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
+| sand, as the README's Install puts it | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand` |
 
-```
-TART_VERSION=2.42.0
-TART_SHA256=a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf
-cd "$(mktemp -d)"
-curl -fsSLO "https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz"
-echo "$TART_SHA256  tart.tar.gz" | shasum -a 256 -c -
-tar -xzf tart.tar.gz
-sudo rm -rf /Applications/tart.app
-sudo mv tart.app /Applications/tart.app
-sudo install -d -m 755 /usr/local/bin
-printf '#!/bin/sh\nexec /Applications/tart.app/Contents/MacOS/tart "$@"\n' | sudo tee /usr/local/bin/tart >/dev/null
-sudo chmod 755 /usr/local/bin/tart
-```
+## 1. Create the run user
 
-## 2. sand
+> [!WARNING]
+> Do not sign in as the run user before the launchd job has run once. The wrapper in step 3 creates the user's login keychain with an empty password, so that it can unlock it at every start. If the user signs in first, macOS creates that keychain with the user's password, and the wrapper cannot unlock it.
 
-Take the tag and the SHA-256 of `sand-macos-arm64.tar.gz` from the release page.
+Create the run user as a standard user, not an admin, and look up its home folder. `sysadminctl` asks for a password, and `createhomedir` makes the home folder:
 
-```
-SAND_TAG=<tag>
-SAND_SHA256=<sha-256 of sand-macos-arm64.tar.gz>
-cd "$(mktemp -d)"
-curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz"
-echo "$SAND_SHA256  sand-macos-arm64.tar.gz" | shasum -a 256 -c -
-tar -xzf sand-macos-arm64.tar.gz sand
-sudo install -d -m 755 "/usr/local/libexec/sand/$SAND_TAG"
-sudo install -m 755 sand "/usr/local/libexec/sand/$SAND_TAG/sand"
-sudo ln -sfn "/usr/local/libexec/sand/$SAND_TAG/sand" /usr/local/bin/sand
+```sh
+sudo sysadminctl -addUser "$SAND_USER" -password -
+sudo createhomedir -c -u "$SAND_USER"
+SAND_HOME=$(dscl . -read "/Users/$SAND_USER" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-To upgrade or roll back, install the other tag and point the symlink at it.
+If the user exists already, run only the last line.
 
-## 3. DHCP lease time
+## 2. Put the config and key in the run user's home
 
-```
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600
-```
+The config goes to `~/sand.yml` in the run user's home, which the wrapper reads unless the env file sets `SAND_CONFIG`. It names the key as `privateKeyPath: ~/.config/sand/github-app.pem`, and sand reads `~` as the run user's home. First make the folders, with the config folder readable only by the run user:
 
-## 4. Config and GitHub App key
-
-The config goes at `~/sand.yml` (mode 600) and the key at `~/.config/sand/github-app.pem` (mode 400), both owned by the run user. Set `privateKeyPath: ~/.config/sand/github-app.pem` in the config.
-
-```
+```sh
 SAND_GROUP=$(id -gn "$SAND_USER")
 sudo -u "$SAND_USER" mkdir -p "$SAND_HOME/.config/sand" "$SAND_HOME/Library/Logs"
 sudo chmod 700 "$SAND_HOME/.config/sand"
-sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" sand.yml "$SAND_HOME/sand.yml"
-sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" github-app.private-key.pem "$SAND_HOME/.config/sand/github-app.pem"
-sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml"
 ```
 
-Secrets and host settings such as `TART_REGISTRY_USERNAME`, `TART_REGISTRY_PASSWORD` or `TART_HOME` can go in `~/.config/sand/env`, which the wrapper reads only if it is owned by the run user with mode 600 or 400. `SAND_CONFIG` there points the wrapper at a config other than `~/sand.yml`.
+Then move the config and key from your `~/.config/sand/` into them, and check the config as the run user:
 
-## 5. The launchd job
-
+```sh
+sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/config.yml "$SAND_HOME/sand.yml" &&
+  sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
+  sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml" &&
+  rm -f ~/.config/sand/github-app.pem
 ```
-sudo install -d -m 755 /usr/local/libexec/sand
+
+Go on to step 3 only when `sand validate` reports no errors. The last command deletes your own copy of the key, so that only the run user's copy is left.
+
+To load the key with `privateKeyCommand` instead, leave out the second `install` command and the `rm`. Which stores suit the launchd job, and which have not been tried under it, is in [key-stores.md](key-stores.md#which-store-suits-which-way-of-running).
+
+### If the config and key are in Parameter Store or Secrets Manager
+
+If the config and key are in a store, as on an EC2 Mac, fetch them as the setup script's configure phase does. Set `SAND_USER` as under Before you start and `SAND_HOME` as in step 1, and run the first block of step 2, which sets `SAND_GROUP` and makes the folders. Then run the block below in place of the second one. It needs the AWS CLI, which [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager) says how to install. Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
+
+```sh
+REGION=<region>
+PREFIX=/sand/prod
+RUNNER_PREFIX=<a name unique to this host>
+(
+  umask 077 && cd "$(mktemp -d)" &&
+  aws ssm get-parameter --region "$REGION" --name "$PREFIX/sand.yml" --with-decryption --query Parameter.Value --output text > sand.yml &&
+  aws ssm get-parameter --region "$REGION" --name "$PREFIX/github-app-private-key" --with-decryption --query Parameter.Value --output text > github-app.pem &&
+  sed -i '' "s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g" sand.yml &&
+  sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" sand.yml "$SAND_HOME/sand.yml" &&
+  sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
+  rm -f github-app.pem sand.yml
+) &&
+  sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml"
+```
+
+For Secrets Manager, store each file as plain text with `--secret-string`, and read each one with `aws secretsmanager get-secret-value --region "$REGION" --secret-id "$PREFIX/sand.yml" --query SecretString --output text` and the same for `github-app-private-key`. A secret stored as binary prints `None`. `sand validate` rejects that as `sand.yml`, but it only checks that the key file can be read, so a key stored as binary first shows up when step 4 runs `sand doctor --config`. With `privateKeyCommand`, leave out the key's `aws` line, its `install`, and `github-app.pem` in the `rm`.
+
+Environment variables for sand and Tart, such as `TART_REGISTRY_PASSWORD` or `TART_HOME`, go in `$SAND_HOME/.config/sand/env`, which the wrapper reads at every start. The wrapper refuses to start unless the run user owns that file with mode 600 or 400. A `SAND_CONFIG` set there replaces `~/sand.yml` as the config.
+
+## 3. Install the wrapper
+
+The launchd job starts this wrapper, `docs/ec2-mac/sand-launch.sh`:
+
+```sh
+#!/bin/zsh
+set -euo pipefail
+
+guest_imds_marker=/private/var/db/sand/guest-imds-blocked
+guest_imds_max_age=180
+guest_imds_wait=120
+
+guest_imds_blocked() {
+  local -a st
+  [[ -f $guest_imds_marker && ! -L $guest_imds_marker ]] || return 1
+  st=($(stat -f '%u %m' "$guest_imds_marker")) || return 1
+  (( st[1] == 0 )) || return 1
+  local age=$(( $(date +%s) - st[2] ))
+  (( age >= 0 && age <= guest_imds_max_age )) || return 1
+  [[ $(<"$guest_imds_marker") == "$(sysctl -n kern.bootsessionuuid)" ]]
+}
+
+case ${SAND_REQUIRE_GUEST_IMDS_BLOCK:-0} in
+  0) ;;
+  1)
+    waited=0
+    until guest_imds_blocked; do
+      if (( waited >= guest_imds_wait )); then
+        print -u2 "refusing to start sand: SAND_REQUIRE_GUEST_IMDS_BLOCK is 1 and $guest_imds_marker is missing, stale or not from this boot, so guests may be able to reach instance metadata; see /var/log/sand-pf-guest-imds.log"
+        exit 75
+      fi
+      (( waited > 0 )) || print -u2 "waiting up to ${guest_imds_wait}s for $guest_imds_marker"
+      sleep 5
+      (( waited += 5 ))
+    done
+    ;;
+  *)
+    print -u2 "refusing to start sand: SAND_REQUIRE_GUEST_IMDS_BLOCK must be 0 or 1, not '$SAND_REQUIRE_GUEST_IMDS_BLOCK'"
+    exit 78
+    ;;
+esac
+
+env_file="$HOME/.config/sand/env"
+if [[ -e $env_file ]]; then
+  if [[ $(stat -f '%Lp %u' "$env_file") != (600|400)" "$(id -u) ]]; then
+    print -u2 "refusing to read $env_file: it must be owned by $(id -un) with mode 600 or 400"
+    exit 78
+  fi
+  set -a
+  source "$env_file"
+  set +a
+fi
+
+# A launchd daemon has no user session, so a keychain named without its path is looked for among the system's
+# keychains and not found. Every command here names the file.
+keychain=$HOME/Library/Keychains/login.keychain-db
+step="making the folder for the login keychain"
+trap 'st=$?; (( st == 0 )) || print -u2 "sand-launch: stopped with status $st while $step"' EXIT
+(umask 077; mkdir -p "${keychain:h}")
+if [[ ! -e $keychain ]]; then
+  step="creating the login keychain"
+  security create-keychain -p '' "$keychain"
+fi
+step="unlocking the login keychain"
+security unlock-keychain -p '' "$keychain"
+# A new keychain locks itself after five minutes and on sleep, and tart needs it unlocked for every VM it starts.
+security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
+trap - EXIT
+
+# A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
+watch=()
+[[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
+exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+```
+
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
+
+Install the wrapper:
+
+```sh
 sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-launch.sh /usr/local/libexec/sand/sand-launch.sh
+```
+
+If you would rather pull every image the config names now than while the first job waits, run the wrapper once as the run user with `--dry-run`, which checks the config and pulls missing images without booting a VM. It also creates the run user's login keychain, as the job would. The pull takes a while, because each image is tens of gigabytes:
+
+```sh
+sudo -u "$SAND_USER" -H env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/local/libexec/sand/sand-launch.sh --dry-run
+```
+
+## 4. Install and start the launchd job
+
+The job starts the wrapper as the run user at every boot. This is its template, `docs/ec2-mac/dev.sand.runner.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.sand.runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/sand/sand-launch.sh</string>
+	</array>
+	<key>UserName</key>
+	<string>@USER@</string>
+	<key>WorkingDirectory</key>
+	<string>@HOME@</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>@HOME@</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>SAND_LOG_FILE</key>
+		<string>@HOME@/Library/Logs/sand.log</string>
+		<key>SAND_REQUIRE_GUEST_IMDS_BLOCK</key>
+		<string>@REQUIRE_GUEST_IMDS_BLOCK@</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+	<key>StandardOutPath</key>
+	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+</dict>
+</plist>
+```
+
+`@USER@` is the run user and `@HOME@` its home. `@REQUIRE_GUEST_IMDS_BLOCK@` is `1` only on an EC2 Mac that blocks its VMs from instance metadata, so leave it at `0`. launchd starts the wrapper again whenever it exits, at most once every 30 seconds. The job's `PATH` puts `/opt/homebrew/bin` first, so sand finds the Tart that Homebrew installed.
+
+Write the job's plist and start the job:
+
+```sh
 sed -e "s|@USER@|$SAND_USER|g" -e "s|@HOME@|$SAND_HOME|g" -e "s|@REQUIRE_GUEST_IMDS_BLOCK@|0|g" docs/ec2-mac/dev.sand.runner.plist \
   | sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null
 sudo chown root:wheel /Library/LaunchDaemons/dev.sand.runner.plist
@@ -80,43 +250,145 @@ sudo chmod 644 /Library/LaunchDaemons/dev.sand.runner.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-The job runs `sand-launch.sh` as the run user at every boot, restarts it if it exits (`KeepAlive`, 30 second `ThrottleInterval`), and runs it as `Interactive` so launchd does not throttle the VMs. `ExitTimeOut` gives sand time to stop its VMs on shutdown.
+Then check the host as the run user, with the `SAND_CONFIG` path if you set one:
 
-The wrapper creates `login.keychain` if it is missing and unlocks it on every start, because Virtualization.framework needs an unlocked login keychain even on a headless Mac (Tart FAQ). It then reads the env file and `exec`s `sand run --config ~/sand.yml`. With `SAND_REQUIRE_GUEST_IMDS_BLOCK` set to `1` it first waits for the metadata block described in [ec2-mac.md](ec2-mac.md); leave it at `0` here.
-
-Check the host from the directory that holds `sand.yml`, since `sand doctor` reads `./sand.yml`:
-
+```sh
+sudo -u "$SAND_USER" -H sand doctor --config "$SAND_HOME/sand.yml"
 ```
-cd "$SAND_HOME" && sudo -u "$SAND_USER" -H sand doctor
+
+sand serves once `sand.log` shows `SSH ready after` for a warm runner, or, with on-demand runners only, once a job that asks for a runner type's label starts on the Mac. A line with `no successful poll of` means that sand cannot read GitHub's queue, and a line with `not applied` names what is wrong with a changed config that sand did not take.
+
+## Using the bootstrap script instead
+
+If you would rather have a script install Tart, sand and the job, use the EC2 setup's bootstrap script, which is written for any Apple silicon Mac. Its install phase does the README's Install and steps 3 and 4, but it installs Tart from its GitHub release into `/Applications` rather than with Homebrew, and refuses a first install with less than 50 GB of free disk. Do not install Tart with Homebrew as well, because the job's `PATH` puts `/opt/homebrew/bin` before `/usr/local/bin`, so the job would run Homebrew's Tart rather than the script's. Set the release as the README's Install does, check out its tag in your clone, so that the script matches the release, and read `docs/ec2-mac/sand-host-bootstrap.sh` before you run it as root. After step 1, run the install phase:
+
+```sh
+SAND_TAG=<tag>
+SAND_SHA256=<sha-256 from sand-macos-arm64.tar.gz.sha256>
+git checkout "$SAND_TAG"
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
+```
+
+Then do step 2, and start the job with the start phase:
+
+```sh
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase start --user "$SAND_USER"
 ```
 
 ## Stop and restart
 
-```
+```sh
 sudo launchctl bootout system/dev.sand.runner
-pgrep -x sand        # wait until this prints nothing
+while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-`bootout` sends SIGTERM so sand can stop its VMs; restarting kills running jobs, so do it when the host is idle. If sand was killed hard, `sand destroy --config "$SAND_HOME/sand.yml"` removes leftover VMs.
+`bootout` sends SIGTERM, and sand stops its VMs before it exits. `bootout` can return before that, so the second line waits until launchd has unloaded the job. A restart ends any running jobs, so do it while the host is idle. A changed plist, wrapper or environment file needs a restart, because a reload keeps the arguments and environment sand started with.
+
+If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and on-demand runners it left behind, and start the job again with the last line. The job has to be stopped first. While it runs, it holds the record of on-demand runners, so `sand destroy` leaves them alone and exits 1, as [On-demand runners](../README.md#on-demand-runners) describes.
+
+## Reload
+
+> [!WARNING]
+> Before you send SIGHUP, run `pgrep -lf -u "$SAND_USER" 'sand run'` and check that the running sand was started with `--watch-config`. An older sand cannot reload, so SIGHUP stops it at once and the jobs it was running are lost. If the option is missing, restart while the host is idle instead.
+
+To apply a new sand version or a rotated key without losing a job, send sand SIGHUP:
+
+```sh
+sudo launchctl kill SIGHUP system/dev.sand.runner
+```
+
+sand takes no new jobs, lets the running ones finish and restarts itself, as [Reloading the config](../README.md#reloading-the-config) describes. A sand started with `--watch-config` also reloads a changed config without a signal.
+
+## Upgrade
+
+To upgrade or roll back, run the README's Install block with the other release, or the script's install phase with the other `--sand-tag` and `--sand-sha256`. Then reload, which lets running jobs finish on the old version, or restart while the host is idle if the warning under Reload applies.
+
+## Uninstall
+
+```sh
+sudo launchctl bootout system/dev.sand.runner
+sudo rm /Library/LaunchDaemons/dev.sand.runner.plist
+sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand
+```
+
+The run user's home keeps the config, the key, the logs and the VM images, and the shorter DHCP lease from the README's Install stays in place. A host set up with the bootstrap script also has Tart in `/Applications/tart.app` and `/usr/local/bin/tart`, and the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /Applications/tart.app /usr/local/bin/tart /var/db/sand-bootstrap`.
 
 ## Logs
 
-```
+```sh
 tail -f "$SAND_HOME/Library/Logs/sand.log"
 tail -f "$SAND_HOME/Library/Logs/sand-launchd.log"
 sudo launchctl print system/dev.sand.runner
 ```
 
-`sand-launchd.log` holds startup failures and the wrapper's messages. Neither file is rotated.
+`sand-launchd.log` holds the wrapper's messages and failures at startup. Neither file is rotated.
 
-## If the daemon does not work
+## If the launchd job does not work
 
-If sand cannot reach its VMs, allow local network access (macOS 15.5 or later) and reboot:
+A launchd daemon should never need this, so treat it as a last resort. If sand cannot reach its VMs, allow local network access to the private address ranges (macOS 15.5 or later), as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#avoiding-the-local-network-permission-pop-up) shows, and restart the Mac:
 
-```
+```sh
 sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 ```
 
-If VMs will not start from the daemon, fall back to a GUI session: turn on automatic login for the run user, install the same plist in `/Library/LaunchAgents` without `UserName`, load it with `sudo launchctl bootstrap gui/$(id -u $SAND_USER) /Library/LaunchAgents/dev.sand.runner.plist`, and apply the local network setting above, since agents are not exempt.
+If VMs will not start from the launchd job, remove it with the first two commands under Uninstall, and run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself. If sand then cannot reach a VM, [The local network question](signed-in-mac.md#the-local-network-question) says what to look for.
+
+## When nobody signs in
+
+Every step above works over SSH, because the launchd job needs no login session, unlike the launch agent. On a Mac that nobody signs in to, three things matter more:
+
+- Keep the key in a file, or in a store that the run user reaches without a login session, such as AWS through the instance role or through credentials in the env file. The Keychain route has not been tried under the launchd job, as the key store page says.
+- Keep the Mac from sleeping, as the README's [Caveats](../README.md#caveats) describe, because nobody is there to wake it.
+- Leave the run user signed out, as the warning in step 1 says, so that the wrapper keeps the keychain it can unlock.
+
+### First boot on an EC2 Mac
+
+An EC2 Mac is a Mac that nobody signs in to, and its first boot can run this page's steps from user data. `docs/ec2-mac/user-data.sh` downloads the host files at a commit you pin, checks them and runs `docs/ec2-mac/sand-host-bootstrap.sh --phase all` as root, with `ec2-user` as the run user. [ec2-mac.md](ec2-mac.md) is the reference for each of these steps:
+
+1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine, with `@RUNNER_PREFIX@` in the names of each `runners` entry.
+2. [Store the config and the key](ec2-mac.md#2-store-the-config-and-the-key) in Parameter Store or Secrets Manager, and never in user data.
+3. [Create the instance role](ec2-mac.md#3-create-the-instance-role) that reads them.
+4. [Fill in user data](ec2-mac.md#4-fill-in-user-data) with your release, region, store and options.
+5. [Launch the instance](ec2-mac.md#5-launch-the-instance) on a Dedicated Host, and read `/var/log/sand-bootstrap.log` until it ends with `verify done`.
+
+Both scripts only automate sections of these pages, so you can take some of their steps by hand and leave the rest, for example only the launchd job and the key fetch. This table names each step of the two scripts and the section that does it by hand:
+
+| Script step | What it does | By hand |
+| --- | --- | --- |
+| `user-data.sh`: its settings | Stops with one line that names a missing or wrong setting, before it downloads anything | Script only. Step 4 above lists the settings |
+| `user-data.sh`: `umask 077` and its log | Makes its files readable only by root, and writes every line to `/var/log/sand-bootstrap.log` | Script only |
+| `user-data.sh`: the download | Downloads `SHA256SUMS` at `FILES_REF`, checks it against `FILES_SHA256`, then downloads and checks every file it lists | [Running the phases by hand](ec2-mac.md#running-the-phases-by-hand) |
+| `user-data.sh`: `--phase all` | Runs the four phases below with the settings as options | Running the phases by hand |
+| `prepare` | Checks that it runs as root on Apple silicon, and that the run user and its home exist | [Step 1](#1-create-the-run-user) |
+| `require_root_only_dir` | Refuses to install under a folder that anyone but root can write | [Who can read the config and key](guest-host-isolation.md#who-can-read-the-config-and-key) |
+| `remove_stale_work_dirs`, `record_jobs_loaded_elsewhere`, `refuse_unasked_restart` | Keeps its own records in `/var/db/sand-bootstrap`, and with `--phase all` stops before installing when `start` would have to restart a running sand | Script only |
+| `install`: `check_install_options` | Needs the release's tag and SHA-256, and refuses to leave out `--block-imds` once the metadata block's job is installed | Script only |
+| `install`: `check_disk` | Refuses a first install with less than 50 GB free | `df -g /System/Volumes/Data`, whose `Available` column shows the free space in GB |
+| `install`: `install_tart` | Installs Tart 2.42.0 from its release into `/Applications`, started through `/usr/local/bin/tart` | The README's Install, with Homebrew |
+| `install`: `install_softnet` | Installs Softnet 0.26.0 with the SUID bit, with `--softnet` | [Installing Softnet](guest-host-isolation.md#installing-softnet) |
+| `install`: `install_sand` | Installs sand in `/usr/local/libexec/sand/<tag>`, linked from `/usr/local/bin/sand` | The README's Install |
+| `install`: `set_dhcp_lease` | Shortens the DHCP lease to 10 minutes | The README's Install |
+| `install`: `install_runner_job` | Installs the wrapper and the launchd job's plist | [Step 3](#3-install-the-wrapper) and [step 4](#4-install-and-start-the-launchd-job) |
+| `install`: `install_pf_rules` | Installs the metadata block's rules, loader and job, with `--block-imds` | [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand) |
+| `configure`: `read_store`, `find_aws_cli`, `fetch_parameter`, `fetch_secret` | Reads the config and key from the store with the AWS CLI, or stops when the file it would leave in place is missing | [If the config and key are in Parameter Store or Secrets Manager](#if-the-config-and-key-are-in-parameter-store-or-secrets-manager) |
+| `configure`: `fill_runner_prefix` | Replaces `@RUNNER_PREFIX@` in the config | The `sed` line in that block |
+| `configure`: `check_key_route` | Stops when the config names its key in another way than `--key-route` says | Check that the config names the key with `privateKeyPath` when step 2 installs a key file, and with `privateKeyCommand` when it does not |
+| `configure`: `place_file` | Writes `sand.yml` with mode 600 and the key with mode 400 as the run user, in folders it makes | [Step 2](#2-put-the-config-and-key-in-the-run-users-home) |
+| `configure`: `sand validate` and `sand-launch.sh --dry-run` | Checks the config as the run user, then pulls missing images | Step 2, then the optional pull in step 3 |
+| `start`: `sand-pf-load.sh` and the metadata block's job | Puts the rules in force and loads their job before the runner job | Installing the block by hand |
+| `start`: the runner job, `reload_runner`, `unload_job` | Loads the job, or applies changed files with a SIGHUP for `--reload` or a restart for `--restart` | Step 4, [Reload](#reload) and [Stop and restart](#stop-and-restart) |
+| `start`: `imds_block_required` | Refuses to start a job that needs the metadata block when the block is not installed | Script only |
+| `verify`: `sand doctor --config` | Checks Tart, the config and the key as the run user | Step 4 |
+| `verify`: `pf_enabled` | Checks that pf is on and the two rules are loaded | The check under [Blocking guests from the metadata address](ec2-mac.md#blocking-guests-from-the-metadata-address), and `sudo pfctl -s info`, which shows `Status: Enabled` |
+| `verify`: `pf_marker_fresh` | Checks that the marker is owned by root, at most 180 seconds old and from this boot | `stat -f '%Su %m' /private/var/db/sand/guest-imds-blocked` names `root` and a time within 180 seconds of `date +%s`, and the file holds what `sysctl -n kern.bootsessionuuid` prints |
+| `verify`: the job's state and `sand_rejected` | Checks that the job runs and that sand took the current config | [Logs](#logs) |
+| `verify`: `wait_for_ssh`, `wait_for_polls` | Waits for a VM that accepts SSH, or with no warm runner, for polls without a failure | The `sand.log` lines named at the end of step 4 |
+| `verify`: the ready marker | Writes `/var/db/sand-bootstrap/ready` once everything above has passed | Script only |
+
+## References
+
+| What it shows | Source |
+| --- | --- |
+| A launchd daemon, such as this job, is exempt from local network privacy, so it reaches its VMs without an approval prompt | [Apple TN3179, Understanding local network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) |

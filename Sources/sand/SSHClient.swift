@@ -1,10 +1,14 @@
 import Foundation
 
-enum SSHClientError: Error, CustomStringConvertible {
+enum SSHClientError: LocalizedError, CustomStringConvertible {
     case askpassHelperUnavailable
 
     var description: String {
         "could not find the path of the sand executable to use as the ssh askpass helper"
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 
@@ -32,20 +36,29 @@ struct SSHClient {
         "-o", "ServerAliveCountMax=6"
     ]
 
+    static let outputLimit = 1 << 20
+
     func exec(command: String) async throws -> ProcessResult? {
         return try await processRunner.run(
             executable: "ssh",
             arguments: sshArguments(command: command),
             environment: askpassEnvironment(),
+            outputLimit: Self.outputLimit,
             wait: true
         )
     }
 
     func start(command: String) throws -> ProcessHandle {
-        return try processRunner.start(
+        try start(command: command, lines: nil)
+    }
+
+    func start(command: String, lines: OutputLines?) throws -> ProcessHandle {
+        try processRunner.start(
             executable: "ssh",
             arguments: sshArguments(command: command),
-            environment: askpassEnvironment()
+            environment: askpassEnvironment(),
+            outputLimit: Self.outputLimit,
+            lines: lines
         )
     }
 
@@ -58,6 +71,7 @@ struct SSHClient {
                 "\(config.user)@\(host):\(remotePath)"
             ],
             environment: askpassEnvironment(),
+            outputLimit: Self.outputLimit,
             wait: true
         )
     }

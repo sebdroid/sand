@@ -2,8 +2,6 @@ import Foundation
 import Yams
 
 struct Config: Decodable, Sendable {
-    static let defaultPath = "sand.yml"
-
     struct VM: Decodable, Sendable {
         let source: VMSource
         let hardware: Hardware?
@@ -12,6 +10,7 @@ struct Config: Decodable, Sendable {
         let run: RunOptions
         let diskSizeGb: Int?
         let ssh: SSH
+        let guest: String?
 
         init(
             source: VMSource,
@@ -20,7 +19,8 @@ struct Config: Decodable, Sendable {
             cache: Cache?,
             run: RunOptions,
             diskSizeGb: Int?,
-            ssh: SSH
+            ssh: SSH,
+            guest: String? = nil
         ) {
             self.source = source
             self.hardware = hardware
@@ -29,6 +29,11 @@ struct Config: Decodable, Sendable {
             self.run = run
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
+            self.guest = guest
+        }
+
+        var guestOverride: GuestOS? {
+            guest.flatMap(GuestOS.init(configValue:))
         }
 
         init(from decoder: Decoder) throws {
@@ -40,6 +45,7 @@ struct Config: Decodable, Sendable {
             self.run = try container.decodeIfPresent(RunOptions.self, forKey: .run) ?? .default
             self.diskSizeGb = try container.decodeIfPresent(Int.self, forKey: .diskSizeGb)
             self.ssh = try container.decodeIfPresent(SSH.self, forKey: .ssh) ?? .standard
+            self.guest = try container.decodeIfPresent(String.self, forKey: .guest)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -50,11 +56,77 @@ struct Config: Decodable, Sendable {
             case run
             case diskSizeGb
             case ssh
+            case guest
+        }
+    }
+
+    // A vm map whose keys may all be left out. Each key is replaced as a whole when overlaid,
+    // so the merge is one level deep.
+    struct PartialVM: Decodable, Sendable {
+        let source: VMSource?
+        let hardware: Hardware?
+        let mounts: [DirectoryMount]?
+        let cache: Cache?
+        let run: RunOptions?
+        let diskSizeGb: Int?
+        let ssh: SSH?
+        let guest: String?
+
+        init(
+            source: VMSource? = nil,
+            hardware: Hardware? = nil,
+            mounts: [DirectoryMount]? = nil,
+            cache: Cache? = nil,
+            run: RunOptions? = nil,
+            diskSizeGb: Int? = nil,
+            ssh: SSH? = nil,
+            guest: String? = nil
+        ) {
+            self.source = source
+            self.hardware = hardware
+            self.mounts = mounts
+            self.cache = cache
+            self.run = run
+            self.diskSizeGb = diskSizeGb
+            self.ssh = ssh
+            self.guest = guest
+        }
+
+        func overlaid(on base: PartialVM?) -> PartialVM {
+            guard let base else {
+                return self
+            }
+            return PartialVM(
+                source: source ?? base.source,
+                hardware: hardware ?? base.hardware,
+                mounts: mounts ?? base.mounts,
+                cache: cache ?? base.cache,
+                run: run ?? base.run,
+                diskSizeGb: diskSizeGb ?? base.diskSizeGb,
+                ssh: ssh ?? base.ssh,
+                guest: guest ?? base.guest
+            )
+        }
+
+        var resolved: VM? {
+            guard let source else {
+                return nil
+            }
+            return VM(
+                source: source,
+                hardware: hardware,
+                mounts: mounts ?? [],
+                cache: cache,
+                run: run ?? .default,
+                diskSizeGb: diskSizeGb,
+                ssh: ssh ?? .standard,
+                guest: guest
+            )
         }
     }
 
     struct VMSource: Decodable, Sendable {
-        enum SourceType: String, Decodable, Sendable {
+        enum SourceType: String, ConfigEnum, Sendable {
             case oci
             case local
         }
@@ -154,7 +226,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct Display: Decodable, Sendable {
-        enum Unit: String, Decodable, Sendable {
+        enum Unit: String, ConfigEnum, Sendable {
             case pt
             case px
         }
@@ -166,7 +238,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct DirectoryMount: Decodable, Sendable {
-        enum Mode: String, Decodable, Sendable {
+        enum Mode: String, ConfigEnum, Sendable {
             case ro
             case rw
         }
@@ -226,10 +298,20 @@ struct Config: Decodable, Sendable {
         let softnet: Bool
         let softnetAllow: [String]
         let softnetBlock: [String]
+        let softnetBlockHost: Bool?
 
         static let `default` = RunOptions(noGraphics: true, noClipboard: false, nested: false)
 
-        init(noGraphics: Bool, noClipboard: Bool, nested: Bool, rootDiskOpts: String? = nil, softnet: Bool = false, softnetAllow: [String] = [], softnetBlock: [String] = []) {
+        init(
+            noGraphics: Bool,
+            noClipboard: Bool,
+            nested: Bool,
+            rootDiskOpts: String? = nil,
+            softnet: Bool = false,
+            softnetAllow: [String] = [],
+            softnetBlock: [String] = [],
+            softnetBlockHost: Bool? = nil
+        ) {
             self.noGraphics = noGraphics
             self.noClipboard = noClipboard
             self.nested = nested
@@ -237,6 +319,11 @@ struct Config: Decodable, Sendable {
             self.softnet = softnet
             self.softnetAllow = softnetAllow
             self.softnetBlock = softnetBlock
+            self.softnetBlockHost = softnetBlockHost
+        }
+
+        var blocksHost: Bool {
+            softnetBlockHost ?? softnet
         }
 
         init(from decoder: Decoder) throws {
@@ -248,6 +335,7 @@ struct Config: Decodable, Sendable {
             self.softnet = try container.decodeIfPresent(Bool.self, forKey: .softnet) ?? false
             self.softnetAllow = try container.decodeIfPresent([String].self, forKey: .softnetAllow) ?? []
             self.softnetBlock = try container.decodeIfPresent([String].self, forKey: .softnetBlock) ?? []
+            self.softnetBlockHost = try container.decodeIfPresent(Bool.self, forKey: .softnetBlockHost)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -258,6 +346,7 @@ struct Config: Decodable, Sendable {
             case softnet
             case softnetAllow
             case softnetBlock
+            case softnetBlockHost
         }
     }
 
@@ -332,7 +421,7 @@ struct Config: Decodable, Sendable {
     }
 
     struct Provisioner: Decodable, Sendable {
-        enum ProvisionerType: String, Decodable, Sendable {
+        enum ProvisionerType: String, ConfigEnum, Sendable {
             case script
             case github
         }
@@ -380,23 +469,111 @@ struct Config: Decodable, Sendable {
         let postRun: String?
         let stopAfter: Int?
         let healthCheck: HealthCheck?
+        let warm: Int?
+        let maxRunners: Int?
+        let idleTimeout: String?
+
+        init(
+            name: String,
+            vm: VM,
+            provisioner: Provisioner,
+            preRun: String?,
+            postRun: String?,
+            stopAfter: Int?,
+            healthCheck: HealthCheck?,
+            warm: Int? = nil,
+            maxRunners: Int? = nil,
+            idleTimeout: String? = nil
+        ) {
+            self.name = name
+            self.vm = vm
+            self.provisioner = provisioner
+            self.preRun = preRun
+            self.postRun = postRun
+            self.stopAfter = stopAfter
+            self.healthCheck = healthCheck
+            self.warm = warm
+            self.maxRunners = maxRunners
+            self.idleTimeout = idleTimeout
+        }
+
+        var resolvedWarm: Int {
+            warm ?? 1
+        }
+
+        var resolvedMaxRunners: Int {
+            maxRunners ?? 1
+        }
+
+        var isOnDemand: Bool {
+            resolvedMaxRunners > resolvedWarm
+        }
     }
 
     let runners: [RunnerConfig]
+    let defaults: Defaults?
+    let runnerTypes: [RunnerType]
+    let github: [GitHubServer]
+    let pollInterval: String?
+    // The keys sand does not know, from ConfigKeys.
+    let keyIssues: [ConfigValidationIssue]
 
-    init(runners: [RunnerConfig]) {
+    init(
+        runners: [RunnerConfig],
+        defaults: Defaults? = nil,
+        runnerTypes: [RunnerType] = [],
+        github: [GitHubServer] = [],
+        pollInterval: String? = nil,
+        keyIssues: [ConfigValidationIssue] = []
+    ) {
         self.runners = runners
+        self.defaults = defaults
+        self.runnerTypes = runnerTypes
+        self.github = github
+        self.pollInterval = pollInterval
+        self.keyIssues = keyIssues
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            runners: try container.decodeIfPresent([RunnerConfig].self, forKey: .runners) ?? [],
+            defaults: try container.decodeIfPresent(Defaults.self, forKey: .defaults),
+            runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
+            github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
+            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runners
+        case defaults
+        case runnerTypes
+        case github
+        case pollInterval
     }
 
     static func load(path: String) throws -> Config {
-        let expandedPath = expandPath(path)
-        let contents = try String(contentsOfFile: expandedPath, encoding: .utf8)
-        let decoder = YAMLDecoder()
-        let decoded = try decoder.decode(Config.self, from: contents)
-        return decoded.expanded()
+        try load(data: Data(contentsOf: URL(fileURLWithPath: expandPath(path))))
     }
 
-    private func expanded() -> Config {
+    static func load(data: Data) throws -> Config {
+        guard let contents = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        let decoder = YAMLDecoder()
+        let decoded = try decoder.decode(Config.self, from: contents)
+        return decoded.expanded(keyIssues: ConfigKeys.issues(yaml: contents))
+    }
+
+    static func githubHostName(serverUrl: String?) -> String? {
+        guard let host = try? GitHubHost(serverUrl: serverUrl) else {
+            return nil
+        }
+        return URLComponents(string: host.webURL)?.host
+    }
+
+    private func expanded(keyIssues: [ConfigValidationIssue]) -> Config {
         let expandedRunners = runners.map { runner in
             RunnerConfig(
                 name: runner.name,
@@ -405,34 +582,81 @@ struct Config: Decodable, Sendable {
                 preRun: runner.preRun,
                 postRun: runner.postRun,
                 stopAfter: runner.stopAfter,
-                healthCheck: runner.healthCheck
+                healthCheck: runner.healthCheck,
+                warm: runner.warm,
+                maxRunners: runner.maxRunners,
+                idleTimeout: runner.idleTimeout
             )
         }
-        return Config(runners: expandedRunners)
+        let expandedDefaults = defaults.map { defaults in
+            Defaults(
+                vm: defaults.vm.map(expandPartialVM),
+                preRun: defaults.preRun,
+                postRun: defaults.postRun,
+                healthCheck: defaults.healthCheck,
+                extraLabels: defaults.extraLabels,
+                idleTimeout: defaults.idleTimeout
+            )
+        }
+        let expandedTypes = runnerTypes.map { type in
+            RunnerType(
+                name: type.name,
+                vm: type.vm.map(expandPartialVM),
+                preRun: type.preRun,
+                postRun: type.postRun,
+                healthCheck: type.healthCheck,
+                extraLabels: type.extraLabels,
+                maxRunners: type.maxRunners,
+                idleTimeout: type.idleTimeout
+            )
+        }
+        let expandedGitHub = github.map { server in
+            var expanded = server
+            expanded.privateKeyPath = server.privateKeyPath.map(Config.expandPath)
+            expanded.privateKeyCommand = server.privateKeyCommand.map(Config.expandProgram)
+            return expanded
+        }
+        return Config(
+            runners: expandedRunners,
+            defaults: expandedDefaults,
+            runnerTypes: expandedTypes,
+            github: expandedGitHub,
+            pollInterval: pollInterval,
+            keyIssues: keyIssues
+        )
+    }
+
+    private func expandPartialVM(_ vm: PartialVM) -> PartialVM {
+        PartialVM(
+            source: vm.source,
+            hardware: vm.hardware,
+            mounts: vm.mounts.map(expandMounts),
+            cache: vm.cache.map(expandCache),
+            run: vm.run,
+            diskSizeGb: vm.diskSizeGb,
+            ssh: vm.ssh,
+            guest: vm.guest
+        )
+    }
+
+    private func expandMounts(_ mounts: [DirectoryMount]) -> [DirectoryMount] {
+        mounts.map { DirectoryMount(hostPath: Config.expandPath($0.hostPath), name: $0.name, mode: $0.mode) }
+    }
+
+    private func expandCache(_ cache: Cache) -> Cache {
+        Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name)
     }
 
     private func expandVM(_ vm: VM) -> VM {
-        let mounts = vm.mounts.map { mount in
-            DirectoryMount(
-                hostPath: Config.expandPath(mount.hostPath),
-                name: mount.name,
-                mode: mount.mode
-            )
-        }
-        let cache = vm.cache.map { cache in
-            Cache(
-                hostPath: Config.expandPath(cache.hostPath),
-                name: cache.name
-            )
-        }
-        return VM(
+        VM(
             source: vm.source,
             hardware: vm.hardware,
-            mounts: mounts,
-            cache: cache,
+            mounts: expandMounts(vm.mounts),
+            cache: vm.cache.map(expandCache),
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
-            ssh: vm.ssh
+            ssh: vm.ssh,
+            guest: vm.guest
         )
     }
 
@@ -441,6 +665,14 @@ struct Config: Decodable, Sendable {
             return (path as NSString).expandingTildeInPath
         }
         return path
+    }
+
+    // Only the program: the arguments go to it exactly as written.
+    static func expandProgram(_ command: [String]) -> [String] {
+        guard let program = command.first else {
+            return command
+        }
+        return [expandPath(program)] + command.dropFirst()
     }
 
     static func resolveMountName(hostPath: String, name: String?) -> String {
@@ -467,7 +699,8 @@ extension Config.Provisioner {
                 return self
             }
             var expanded = github
-            expanded.privateKeyPath = Config.expandPath(github.privateKeyPath)
+            expanded.privateKeyPath = github.privateKeyPath.map(Config.expandPath)
+            expanded.privateKeyCommand = github.privateKeyCommand.map(Config.expandProgram)
             return Config.Provisioner(type: type, script: nil, github: expanded)
         }
     }

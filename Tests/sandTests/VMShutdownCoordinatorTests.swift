@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import sand
 
@@ -51,14 +52,15 @@ private struct GatedStopRunner: ProcessRunning {
     }
 }
 
-@Suite(.serialized)
+@Suite(.removesTemporaryFolders, .serialized)
 struct VMShutdownCoordinatorTests {
     @Test func concurrentCleanupWaitsForInFlightDestroy() async throws {
         let gate = StopGate()
         let logger = Logger(label: "shutdown.test", minimumLevel: .critical)
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         let coordinator = VMShutdownCoordinator(
             destroyer: VMDestroyer(tart: makeTart(GatedStopRunner(gate: gate)), logger: logger),
-            logger: logger
+            logger: Logger(label: "shutdown.test", minimumLevel: .debug, sink: try LogFileSink(path: logPath))
         )
         await coordinator.activate(name: "vm")
         let first = Task { await coordinator.cleanup(reason: "runner") }
@@ -67,7 +69,9 @@ struct VMShutdownCoordinatorTests {
             await coordinator.cleanup(reason: "signal")
             return await gate.deleted
         }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil("the second cleanup to start while the first is still destroying the VM", every: .milliseconds(10)) {
+            ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "").contains("cleanup already started")
+        }
         await gate.release()
         let deletedBeforeSecondReturned = await second.value
         await first.value
