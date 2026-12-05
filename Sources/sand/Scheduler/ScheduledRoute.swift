@@ -10,7 +10,7 @@ struct ScheduledRoute: Sendable {
     let type: TypeKey
     let server: Int?
     let apiURL: String
-    let appId: Int
+    let app: GitHubApp
     let served: Bool
     let onDemand: Bool
     let warm: Int
@@ -43,7 +43,8 @@ struct ScheduledRoute: Sendable {
                 // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first.
                 let extraLabels = Array(route.labels.dropFirst(4))
                 let github = GitHubProvisionerConfig(
-                    appId: server.appId ?? 0,
+                    appId: server.appId,
+                    clientId: server.clientId,
                     organization: route.organizations.first ?? route.repositories.first.map(JobRouting.owner(of:)) ?? "",
                     repository: nil,
                     privateKeyPath: server.privateKeyPath ?? "",
@@ -62,7 +63,7 @@ struct ScheduledRoute: Sendable {
                     type: .runnerType(typeIndex),
                     server: serverIndex,
                     apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL,
-                    appId: server.appId ?? 0,
+                    app: server.app ?? .appId(0),
                     served: served,
                     onDemand: route.isOnDemand,
                     warm: served ? route.warm : 0,
@@ -97,7 +98,7 @@ struct ScheduledRoute: Sendable {
                     type: .runner(runnerIndex),
                     server: nil,
                     apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL,
-                    appId: github.appId,
+                    app: github.app ?? .appId(0),
                     served: served,
                     onDemand: route.isOnDemand,
                     warm: served ? route.warm : 0,

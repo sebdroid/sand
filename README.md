@@ -124,7 +124,8 @@ If more than two warm VMs boot macOS guests, `sand run` starts two of them and t
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `appId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
+3) Download the private key and set `clientId`, `organization`, `repository` (optional), and `privateKeyPath` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users can read it.
+   The client ID is on the App's settings page, and GitHub [recommends it over the App ID](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) as the issuer of the token that sand signs to authenticate as the App. `appId` with the numeric App ID still works in its place. sand cannot tell that an App ID and a client ID belong to the same App, so entries that name one App both ways share no token and no rate-limit hold, and `sand validate` warns about it.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.

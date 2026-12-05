@@ -324,7 +324,7 @@ struct DoctorJobsTests {
                 type: "macos-27",
                 guest: "macos",
                 apiURL: "https://api.example.ghe.com",
-                appId: 42,
+                app: .appId(42),
                 scope: .organization("ios"),
                 runnerName: "macos-27-1a2b3",
                 runnerId: 99,

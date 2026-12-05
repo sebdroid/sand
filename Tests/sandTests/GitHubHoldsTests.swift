@@ -7,7 +7,7 @@ struct GitHubHoldsTests {
     static let apiURL = "https://api.github.com"
 
     private func key(_ counter: GitHubCounter, installation: Int? = 1) -> HoldKey {
-        HoldKey(apiURL: Self.apiURL, appId: 42, installation: installation, counter: counter)
+        HoldKey(apiURL: Self.apiURL, app: .appId(42), installation: installation, counter: counter)
     }
 
     private func numbers(remaining: Int, resetIn seconds: Int) -> [String: String] {

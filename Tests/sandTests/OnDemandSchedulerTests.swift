@@ -406,7 +406,7 @@ struct OnDemandSchedulerTests {
     @Test func onDemandNamesSkipNumbersUsedByRecordsAndByTart() async throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let recorded = OnDemandRecord(
-            vm: Self.od1, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", appId: 1,
+            vm: Self.od1, route: "github work: macos-27", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", app: .appId(1),
             scope: .organization("ios"), runnerName: nil, runnerId: nil, phase: "cloning", registrationGone: false, createdAt: date, phaseSince: date
         )
         let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [recorded]))

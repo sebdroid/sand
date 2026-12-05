@@ -21,15 +21,15 @@ struct GitHubRegistrationsTests {
     }
 
     private func recorded(_ id: Int?, scope: RunnerScope = .organization("ios")) -> RecordedRegistration {
-        RecordedRegistration(apiURL: Self.apiURL, appId: 1, scope: scope, runnerName: Self.name, runnerId: id)
+        RecordedRegistration(apiURL: Self.apiURL, app: .appId(1), scope: scope, runnerName: Self.name, runnerId: id)
     }
 
     private func registrationKey(_ installation: Int = 1234) -> HoldKey {
-        HoldKey(apiURL: Self.apiURL, appId: 1, installation: installation, counter: .registration)
+        HoldKey(apiURL: Self.apiURL, app: .appId(1), installation: installation, counter: .registration)
     }
 
     private func register(_ registrations: GitHubRegistrations) async -> RegistrationAnswer {
-        await registrations.register(apiURL: Self.apiURL, appId: 1, scope: .organization("ios"), name: Self.name, labels: ["self-hosted", "macos-27"], runnerGroup: nil)
+        await registrations.register(apiURL: Self.apiURL, app: .appId(1), scope: .organization("ios"), name: Self.name, labels: ["self-hosted", "macos-27"], runnerGroup: nil)
     }
 
     private func answerGroups(_ fixture: DemandFixture) {
@@ -202,7 +202,7 @@ struct GitHubRegistrationsTests {
             credentials: fixture.credentials,
             holds: fixture.holds
         )
-        let appKey = HoldKey(apiURL: Self.apiURL, appId: 1, installation: nil, counter: .app)
+        let appKey = HoldKey(apiURL: Self.apiURL, app: .appId(1), installation: nil, counter: .app)
 
         let lookupHeld = await register(registrations)
         let appHold = try #require(await fixture.holds.hold(for: appKey))
@@ -217,7 +217,7 @@ struct GitHubRegistrationsTests {
 
     @Test func anAppTheConfigDoesNotNameFailsWithoutARequest() async throws {
         let (fixture, registrations) = try setUp()
-        let other = RecordedRegistration(apiURL: "https://api.github.com", appId: 9, scope: .organization("ios"), runnerName: Self.name, runnerId: 23)
+        let other = RecordedRegistration(apiURL: "https://api.github.com", app: .appId(9), scope: .organization("ios"), runnerName: Self.name, runnerId: 23)
 
         #expect(await registrations.delete(other) == .failed("this config names no App 9 on https://api.github.com"))
         #expect(await registrations.delete(recorded(nil)) == .failed("runner \(Self.name) has no recorded id"))

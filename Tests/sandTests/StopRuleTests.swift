@@ -166,7 +166,7 @@ struct StopRuleTests {
     @Test func aVMGoneRecordIsDroppedWithAnErrorAfter24Hours() async throws {
         let f = try await OnDemandFixture()
         let record = OnDemandRecord(
-            vm: Self.vm, route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", appId: 1,
+            vm: Self.vm, route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", app: .appId(1),
             scope: .organization("ios"), runnerName: "macos-27-0a1b2", runnerId: 42, phase: "vmGone", registrationGone: false,
             createdAt: f.manual.startDate, phaseSince: f.manual.startDate
         )
@@ -500,7 +500,7 @@ struct StopRuleAnswerTests {
     }
 
     private func recorded(_ id: Int?) -> RecordedRegistration {
-        RecordedRegistration(apiURL: "https://api.example.ghe.com", appId: 1, scope: .organization("ios"), runnerName: Self.name, runnerId: id)
+        RecordedRegistration(apiURL: "https://api.example.ghe.com", app: .appId(1), scope: .organization("ios"), runnerName: Self.name, runnerId: id)
     }
 
     private func deletes(_ fixture: DemandFixture) -> Int {
@@ -603,7 +603,7 @@ struct OnDemandRecordsTests {
         let store = try OnDemandStateStore.open(directory: directory, calls: calls)
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let record = OnDemandRecord(
-            vm: "macos-27-od1", route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", appId: 1,
+            vm: "macos-27-od1", route: "macos-27 on work", type: "macos-27", guest: "macos", apiURL: "https://api.github.com", app: .appId(1),
             scope: .organization("ios"), runnerName: nil, runnerId: nil, phase: "cloning", registrationGone: false,
             createdAt: date, phaseSince: date
         )

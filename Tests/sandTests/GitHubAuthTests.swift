@@ -35,12 +35,12 @@ struct GitHubAuthTests {
         -----END PRIVATE KEY-----
         """
         let keyURL = try writeTempFile(contents: key, suffix: ".pem")
-        let auth = try GitHubAuth(appId: 123, privateKeyPath: keyURL.path)
+        let auth = try GitHubAuth(app: .appId(123), privateKeyPath: keyURL.path)
         let now = Date(timeIntervalSince1970: 1000)
         let token = try auth.token(now: now)
         let claims = try decodeJWTClaims(token)
         #expect(claims["iss"] as? String == "123")
-        #expect((claims["iat"] as? NSNumber)?.intValue == 990)
+        #expect((claims["iat"] as? NSNumber)?.intValue == 940)
         #expect((claims["exp"] as? NSNumber)?.intValue == 1060)
     }
 }
