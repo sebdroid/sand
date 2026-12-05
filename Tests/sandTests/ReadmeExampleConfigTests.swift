@@ -80,14 +80,15 @@ struct ReadmeExampleConfigTests {
         #expect(try Self.section("Install").contains("first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`"))
     }
 
-    // A fully qualified install trusts only that formula, so the reader never has to trust the whole tap.
-    @Test func theInstallTakesTartFromHomebrewAndShortensTheDHCPLease() throws {
-        let tart = try #require(Self.blocks(try Self.section("Install")).first)
+    // A fully qualified install trusts only that formula, so the reader never has to trust the whole tap. Install sets
+    // up Tart and sand and nothing else; the DHCP lease is for a busy host only, and Caveats points to it.
+    @Test func theInstallTakesTartFromHomebrewAndLeavesTheDHCPLeaseToABusyHost() throws {
+        let install = try Self.section("Install")
+        let tart = try #require(Self.blocks(install).first)
 
-        #expect(tart.filter { !$0.isEmpty } == [
-            "brew install openai/tools/tart",
-            "sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600",
-        ])
+        #expect(tart.filter { !$0.isEmpty } == ["brew install openai/tools/tart"])
+        #expect(!install.contains("DHCP") && !install.contains("defaults write"))
+        #expect(try Self.section("Caveats").contains("](docs/sizing.md#a-host-that-boots-many-vms-a-day)"))
         #expect(try !Self.readme().contains("brew trust"))
     }
 

@@ -265,7 +265,7 @@ sand serves once `sand.log` shows `SSH ready after` for a warm runner, or, with 
 
 ## Using the bootstrap script instead
 
-If you would rather have a script install Tart, sand and the job, use the EC2 setup's bootstrap script, which is written for any Apple silicon Mac. Its install phase does the README's Install and steps 3 and 4, but it installs Tart from its GitHub release into `/Applications` rather than with Homebrew, and refuses a first install with less than 50 GB of free disk. Do not install Tart with Homebrew as well, because the job's `PATH` puts `/opt/homebrew/bin` before `/usr/local/bin`, so the job would run Homebrew's Tart rather than the script's. Set the release as the README's Install does, check out its tag in your clone, so that the script matches the release, and read `docs/ec2-mac/sand-host-bootstrap.sh` before you run it as root. After step 1, run the install phase:
+If you would rather have a script install Tart, sand and the job, use the EC2 setup's bootstrap script, which is written for any Apple silicon Mac. Its install phase does the README's Install and steps 3 and 4, and also shortens the DHCP lease to 10 minutes. It installs Tart from its GitHub release into `/Applications` rather than with Homebrew, and refuses a first install with less than 50 GB of free disk. Do not install Tart with Homebrew as well, because the job's `PATH` puts `/opt/homebrew/bin` before `/usr/local/bin`, so the job would run Homebrew's Tart rather than the script's. Set the release as the README's Install does, check out its tag in your clone, so that the script matches the release, and read `docs/ec2-mac/sand-host-bootstrap.sh` before you run it as root. After step 1, run the install phase:
 
 ```sh
 SAND_TAG=<tag>
@@ -357,7 +357,7 @@ sudo rm /Library/LaunchDaemons/dev.sand.runner.plist
 sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand
 ```
 
-The run user's home keeps the config, the key, the logs and the VM images, and the shorter DHCP lease from the README's Install stays in place. A host set up with the bootstrap script also has Tart in `/Applications/tart.app` and `/usr/local/bin/tart`, and the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /Applications/tart.app /usr/local/bin/tart /var/db/sand-bootstrap`.
+The run user's home keeps the config, the key, the logs and the VM images, and a shorter DHCP lease, if you set one, stays in place. A host set up with the bootstrap script also has Tart in `/Applications/tart.app` and `/usr/local/bin/tart`, and the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /Applications/tart.app /usr/local/bin/tart /var/db/sand-bootstrap`.
 
 ## Logs
 
@@ -414,7 +414,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `install`: `install_tart` | Installs Tart 2.42.0 from its release into `/Applications`, started through `/usr/local/bin/tart` | The README's Install, with Homebrew |
 | `install`: `install_softnet` | Installs Softnet 0.26.0 with the SUID bit, with `--softnet` | [Installing Softnet](guest-host-isolation.md#installing-softnet) |
 | `install`: `install_sand` | Installs sand in `/usr/local/libexec/sand/<tag>`, linked from `/usr/local/bin/sand` | The README's Install |
-| `install`: `set_dhcp_lease` | Shortens the DHCP lease to 10 minutes | The README's Install |
+| `install`: `set_dhcp_lease` | Shortens the DHCP lease to 10 minutes, which a Mac that boots more than about 253 VMs a day needs | [A host that boots many VMs a day](sizing.md#a-host-that-boots-many-vms-a-day) |
 | `install`: `install_runner_job` | Installs the wrapper and the launchd job's plist | [Step 3](#3-install-the-wrapper) and [step 4](#4-install-and-start-the-launchd-job) |
 | `install`: `install_pf_rules` | Installs the metadata block's rules, loader and job, with `--block-imds` | [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand) |
 | `configure`: `read_store`, `find_aws_cli`, `fetch_parameter`, `fetch_secret` | Reads the config and key from the store with the AWS CLI, or stops when the file it would leave in place is missing | [If the config and key are in Parameter Store or Secrets Manager](#if-the-config-and-key-are-in-parameter-store-or-secrets-manager) |

@@ -102,6 +102,16 @@ The sums for it on that Mac:
 
 The 8 GB left over is more than the host used on its own in testing, which was about 2.5 GB on average and 5.6 GB at most. The cores add up to exactly what the host has, so four guests that each keep both of their cores busy leave none for the host and slow each other down. Four busy guests at once were not tried.
 
+## A host that boots many VMs a day
+
+The Mac hands each VM an address from a pool of about 253 for a day, and keeps it for that day after the VM is gone. A host that boots more than about 253 VMs a day, such as one that serves many short jobs, therefore runs out of addresses. On such a host, shorten the lease to 10 minutes:
+
+```sh
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
+```
+
+The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. The EC2 setup script sets the same lease on every host it sets up.
+
 ## Measuring your own host
 
 To see what one guest takes, run these on the Mac as the user that runs sand, while exactly one guest is running. Take a reading when the runner starts listening, one in the middle of the job and one near the end, then run `df` once more after the VM is deleted to see that the space came back.

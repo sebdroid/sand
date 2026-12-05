@@ -261,22 +261,30 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.matches("bootpd -dict( |$)"))
     }
 
-    // The README's Install is the only page that sets the lease, and the headless page's table sends the script's step
-    // there.
+    // Only a host that boots more than about 253 VMs a day needs the lease, so the sizing page is the only one that sets
+    // it, and the headless page's table sends the script's step there.
     @Test func theGuidesAddTheDHCPLeaseTimeToBootpdAsTheBootstrapDoes() throws {
         let root = Self.directory.deletingLastPathComponent().deletingLastPathComponent()
-        let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
         let pages = try FileManager.default.subpathsOfDirectory(atPath: root.appendingPathComponent("docs").path).filter { $0.hasSuffix(".md") }
+        let command = "sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600"
 
-        #expect(readme.contains("bootpd -dict-add DHCPLeaseTimeSecs -int 600"))
         #expect(!pages.isEmpty)
+        var setting: [String] = []
         for page in ["README.md"] + pages.map({ "docs/" + $0 }) {
             let text = try String(contentsOf: root.appendingPathComponent(page), encoding: .utf8)
             #expect(text.range(of: "bootpd -dict( |$)", options: .regularExpression) == nil, "\(page)")
             #expect(!text.contains("brew trust"), "\(page)")
+            if text.contains("DHCPLeaseTimeSecs") {
+                setting.append(page)
+            }
         }
+        #expect(setting == ["docs/sizing.md"])
+        let sizing = try Self.guide("sizing.md")
+        let section = try #require(sizing.components(separatedBy: "\n## A host that boots many VMs a day\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        #expect(section.contains("more than about 253 VMs a day"))
+        #expect(section.contains("```sh\n\(command)\n```\n"))
         let row = try #require(try Self.firstBootTable().first { $0.contains("`set_dhcp_lease`") })
-        #expect(row.hasSuffix("| The README's Install |"), "\(row)")
+        #expect(row.hasSuffix("about 253 VMs a day needs | [A host that boots many VMs a day](sizing.md#a-host-that-boots-many-vms-a-day) |"), "\(row)")
     }
 
     @Test func aRerunLeavesMatchingFilesAloneAndMovesTheSandLinkInOneRename() throws {

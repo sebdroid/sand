@@ -259,8 +259,8 @@ struct AgentSetupFilesTests {
         #expect(writes.count >= 5)
         #expect(!writes.contains { $0.range(of: #"(^|[\s"'=>])/(usr|opt|Library|Applications)/"#, options: .regularExpression) != nil }, "\(writes)")
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
-        #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do the README's DHCP lease line"))
-        #expect(guide.contains("The README's DHCP lease line still needs `sudo`."))
+        #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
+        #expect(!guide.contains("DHCP lease line"))
         #expect(guide.contains("install Softnet as [Installing Softnet](guest-host-isolation.md#installing-softnet) describes"))
     }
 

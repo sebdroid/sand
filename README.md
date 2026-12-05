@@ -14,14 +14,13 @@ sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple 
 
 ## Install
 
-Install Tart with Homebrew, and shorten the DHCP lease that the Mac gives each VM from a day to 10 minutes, so that a Mac that boots more than about 253 VMs a day does not run out of addresses:
+Install Tart with Homebrew:
 
 ```sh
 brew install openai/tools/tart
-sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
 
-The second command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. Tart can also be installed from its release archive, which is what the setup script for a launchd job does.
+Tart can also be installed from its release archive, which is what the setup script for a launchd job does.
 
 Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that the page shows next to `sand-macos-arm64`, without the `sha256:` in front. This block downloads sand, checks it, installs it in a folder named after its tag and links `/usr/local/bin/sand` to it:
 
@@ -546,6 +545,8 @@ A job writes only to its own VM's clone, which goes with the VM, so no job can c
 ## Caveats
 
 Expect a job that is running when the Mac sleeps to be interrupted. To keep the Mac awake, turn on "Prevent automatic sleeping when the display is off" in System Settings > Energy. On a laptop, turn on "Prevent automatic sleeping on power adapter when the display is off" in System Settings > Battery > Options. `caffeinate -i -w <pid>`, with the pid that `pgrep -x sand` prints, keeps the Mac from idle sleep until sand exits.
+
+A Mac that boots more than about 253 VMs a day runs out of addresses for them, so on such a host shorten the DHCP lease with the command in [A host that boots many VMs a day](docs/sizing.md#a-host-that-boots-many-vms-a-day).
 
 ## Example files
 

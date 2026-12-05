@@ -10,7 +10,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
 - It stops when you sign out, and a job that is still running fails.
-- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do the README's DHCP lease line, installing Softnet and removing an older setup.
+- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, installing Softnet and removing an older setup.
 - macOS may ask whether sand may use the local network, which it never asks a daemon. [The local network question](#the-local-network-question) says what to look for.
 
 ## Before you start
@@ -46,7 +46,7 @@ CONFIG=~/.config/sand/config.yml
 SAND=/usr/local/bin/sand
 ```
 
-If you would rather install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. The README's DHCP lease line still needs `sudo`. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
+If you would rather install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
 
 ```sh
 (
