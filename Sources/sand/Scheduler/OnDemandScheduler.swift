@@ -116,6 +116,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private(set) var bootDelays: [BootDelayKey: BootDelay] = [:]
     private(set) var typeBackoffs: [TypeKey: Backoff] = [:]
     private(set) var registrationBackoffs: [RegistrationKey: Backoff] = [:]
+    private(set) var refusedRoutes: [Int: String] = [:]
     private var warnedWithoutMarker: Set<TypeKey> = []
     private var lastWaiting: [Int: String] = [:]
     private var guests: [Int: GuestOS] = [:]
@@ -340,6 +341,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             if let route {
                 await typeFailed(route.type, error: error)
             }
+        case .refused(let refusal):
+            if let route, refusedRoutes[route.index] == nil {
+                refusedRoutes[route.index] = refusal.localizedDescription
+                logger.error("\(refusal.localizedDescription); \(route.title) boots no on-demand VM until the config is reloaded or sand restarts, and its jobs stay queued")
+            }
         case .markerSeen:
             if let route {
                 await clearTypeBackoff(route.type, by: vm)
@@ -547,7 +553,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             maxRunners: route.maxRunners,
             typeMaxRunners: route.typeMaxRunners,
             serverMaxRunners: route.serverMaxRunners,
-            idleTimeout: route.idleTimeout
+            idleTimeout: route.idleTimeout,
+            refused: refusedRoutes[route.index]
         )
     }
 

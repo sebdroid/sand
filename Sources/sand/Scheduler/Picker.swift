@@ -82,6 +82,8 @@ struct PickerRoute: Sendable, Equatable {
     let typeMaxRunners: Int?
     let serverMaxRunners: Int?
     let idleTimeout: Duration
+    // What tart refused in this route's config, which only a reload or a restart clears.
+    var refused: String? = nil
 }
 
 struct PickerJob: Sendable, Equatable {
@@ -323,6 +325,10 @@ private struct PickerPass {
             }
             guard route.onDemand else {
                 waiting.append(.init(jobID: job.job.id, reason: "route \(route.title) has no on-demand VMs; it waits for its warm runner"))
+                continue
+            }
+            if let refused = route.refused {
+                waiting.append(.init(jobID: job.job.id, reason: "route \(route.title) boots nothing until the config is reloaded or sand restarts: \(refused)"))
                 continue
             }
             unmet.append((job, route))

@@ -165,6 +165,8 @@ struct Runner: Sendable {
                 } catch where error is CancellationError || Task.isCancelled {
                     await reportFinished()
                     throw CancellationError()
+                } catch let refusal as TartSizeRefusal {
+                    try await waitForConfigChange(refusal)
                 } catch {
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
                     await reportFinished()
@@ -196,6 +198,8 @@ struct Runner: Sendable {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
                 await reportFinished()
                 throw CancellationError()
+            } catch let refusal as TartSizeRefusal {
+                try await waitForConfigChange(refusal)
             } catch {
                 // A transient failure (e.g. two slots cloning the same image at once) must not
                 // retire this slot for good: sand keeps running the other slots, so launchd never restarts it.
@@ -502,6 +506,18 @@ struct Runner: Sendable {
             logger.warning("restart scheduled in \(delay)s (\(reason))")
         } else {
             logger.warning("restart scheduled (\(reason))")
+        }
+    }
+
+    // A reload starts sand again, so the slot waits for that or for the end without a VM or a macOS slot, and a
+    // drain counts it as quiet.
+    private func waitForConfigChange(_ refusal: TartSizeRefusal) async throws -> Never {
+        logger.error("\(refusal.localizedDescription); \(vmName) boots no VM until the config is reloaded or sand restarts")
+        await reportFinished()
+        await drain?.iterationFinished(counted: false)
+        await macOSSlots?.release(.warm(vmName))
+        while true {
+            try await Task.sleep(for: .seconds(3_600))
         }
     }
 

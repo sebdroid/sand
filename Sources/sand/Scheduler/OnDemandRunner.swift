@@ -11,6 +11,7 @@ protocol OnDemandRunnerEvents: Sendable {
     func rechecked(_ answer: JobRecheck) async -> Bool
     func booting() async
     func failed(stage: String, error: String) async
+    func refused(_ refusal: TartSizeRefusal) async
     func healthCheckFailed(_ message: String) async
     func registering(name: String) async -> Bool
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext
@@ -97,6 +98,8 @@ struct OnDemandRunner: Sendable {
             let exitCode = await listen(runner, ssh: ssh, healthCheckState: healthCheckState)
             healthCheck?.cancel()
             await events.sessionEnded(exitCode: exitCode)
+        } catch let refusal as TartSizeRefusal {
+            await events.refused(refusal)
         } catch {
             healthCheck?.cancel()
             await events.failed(stage: stage, error: error.localizedDescription)

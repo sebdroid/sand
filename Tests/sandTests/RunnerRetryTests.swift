@@ -62,4 +62,30 @@ struct RunnerRetryTests {
         #expect(Date().timeIntervalSince(started) < 1.5)
         #expect(fake.clones == clones, "no further clone after cancel")
     }
+
+    // Stage 3v on the real host: tart refused a disk smaller than the image's, and the boot was retried with backoff.
+    @Test(arguments: [nil, 1] as [Int?])
+    func aSizeTartRefusesIsOneConfigErrorAndTheWarmSlotWaitsWithoutRetrying(stopAfter: Int?) async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let host = FakeVMHost(vmName: "slot", tracksClones: true)
+        let sentence = "new disk size of 10 GB should be larger than the current disk size of 20 GB"
+        host.failTart("set", times: 100, stderr: sentence)
+        let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: stopAfter, logLevel: .info, logSink: lines.sink, diskSizeGb: 10)
+
+        let task = Task { try await runner.run() }
+        for _ in 0..<2_500 where lines.count("[error]") == 0 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+
+        #expect(lines.count("[error]") == 1)
+        #expect(lines.count("[error] host.slot tart refuses vm.diskSizeGb: \"\(sentence)\"; slot boots no VM until the config is reloaded or sand restarts") == 1)
+        #expect(lines.count("restart scheduled") == 0)
+        #expect(host.callCount("tart clone") == 1)
+        #expect(host.callCount("tart set") == 1)
+        #expect(!host.isListed("slot"))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(host.callCount("tart clone") == 1)
+    }
 }

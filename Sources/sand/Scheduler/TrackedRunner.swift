@@ -5,6 +5,8 @@ enum RunnerReport: Sendable, Equatable {
     // Any recheck answer but queued: the slot is already released.
     case rechecked(JobRecheck)
     case typeFailed(String)
+    // tart refused a size in the route's config: the route boots nothing more until a reload or a restart.
+    case refused(TartSizeRefusal)
     // Listening for Jobs, which clears the type backoff.
     case markerSeen
     case listeningWithoutMarker
@@ -146,6 +148,15 @@ actor TrackedRunner: OnDemandRunnerEvents {
         }
         logger.warning("\(vm) failed during \(stage): \(error)")
         await report(.typeFailed("\(stage): \(error)"))
+        await destroy()
+    }
+
+    // The scheduler logs the refusal once for its route, so the runner logs nothing and only goes.
+    func refused(_ refusal: TartSizeRefusal) async {
+        guard phase == .cloning, !stopWanted, !shuttingDown else {
+            return
+        }
+        await report(.refused(refusal))
         await destroy()
     }
 

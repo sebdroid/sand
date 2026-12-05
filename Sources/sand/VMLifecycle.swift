@@ -98,7 +98,7 @@ struct VMLifecycle: Sendable {
             try await applyVMConfigIfNeeded(name: name, vm: vm)
         } catch {
             await coordinator.cleanup(reason: "apply VM config failed")
-            throw error
+            throw TartSizeRefusal(error) ?? error
         }
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
