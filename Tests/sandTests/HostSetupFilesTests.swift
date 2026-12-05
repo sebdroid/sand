@@ -278,4 +278,42 @@ struct HostSetupFilesTests {
         ]))
         #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["read_store", "place_file"]))
     }
+
+    @Test func theStoreOptionsAreCheckedBeforePrepareSoPhaseAllFailsBeforeALongInstall() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let check = try #require(bootstrap.index(of: "  configure|all) select_store ;;"))
+        let prepare = try #require(bootstrap.index(of: "prepare"))
+
+        #expect(check < prepare)
+        #expect(Self.inOrder(bootstrap.body(of: "select_store"), ["die \"--region is required with $option\"", "require_match \"$option\" \"$store_prefix\" \"$pattern\""]))
+    }
+
+    @Test func aSecretNameStartingWithAHyphenIsRefusedSinceTheAWSCLIWouldReadItAsAnOption() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let patterns = bootstrap.code.compactMap { line -> String? in
+            guard let range = line.range(of: "store_kind=secret pattern='[^']+'", options: .regularExpression) else {
+                return nil
+            }
+            return String(line[range].dropFirst("store_kind=secret pattern='".count).dropLast())
+        }
+
+        #expect(patterns.count == 2)
+        for pattern in patterns {
+            let regex = try NSRegularExpression(pattern: pattern)
+            func accepts(_ value: String) -> Bool {
+                regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+            }
+            #expect(!accepts("-x/y") && !accepts("--debug"), "\(pattern)")
+            #expect(accepts("sand/prod"), "\(pattern)")
+        }
+    }
+
+    // MARK: user-data.sh
+
+    @Test func userDataQuotesItsArgumentsSoAnEmptyValueCannotShiftTheOnesAfterIt() throws {
+        let userData = try Script("user-data.sh")
+
+        #expect(userData.index(of: "exec \"$dir/sand-host-bootstrap.sh\" \"${args[@]}\"") != nil)
+        #expect(!userData.matches(#"sand-host-bootstrap\.sh"? +\$args"#))
+    }
 }
