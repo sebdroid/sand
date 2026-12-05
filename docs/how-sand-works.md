@@ -224,7 +224,7 @@ When the agent answers, every VM gets a fresh host key and has password login tu
 ### What it does not close
 
 - Before the setup turns password login off, anything that can reach the VM can log in with the image's password, so a neighbour that is fast enough gets root in that VM for its whole life on the Cirrus Labs images. The setup does not undo such a login: the login key is added next to any key already in `authorized_keys`, and root can change `sudoers`, sshd or the agent.
-- Anything that answers on a verified VM's address with another host key makes sand remove that VM, and nothing is sent to it.
+- Anything that answers on a verified VM's address with another host key makes sand remove that VM, and nothing is sent to it. When that happens during a job, sand opens no new connection to the VM, but removes it only once GitHub lets its runner go.
 - sand does not control whether one VM reaches another's SSH port on Tart's default network, and [Tart's default network](guest-host-isolation.md#tarts-default-network) says what testing found. Softnet keeps a VM away from other VMs and from private addresses, which narrows the window above and the fallback of an image without the agent, but it does not prove which machine answers.
 - With Softnet, sand asks the guest agent for the VM's address, so a job with `sudo` controls the address that sand connects to. With a pinned host key, that job can only end its own VM. With `verify: off`, or after an `auto` fallback, sand sends `vm.ssh.password` to whatever address the guest names.
 
