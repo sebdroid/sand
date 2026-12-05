@@ -150,6 +150,7 @@ final class WarmLeftoverFixture: Sendable {
     let leftovers: WarmLeftovers
     let drain: WarmDrainHandle
     let runner: Runner
+    private let probeFails = OnceFlag()
 
     init(
         registration: Registration = .jit,
@@ -158,7 +159,8 @@ final class WarmLeftoverFixture: Sendable {
         calls: StateFileCalls = .system,
         slots: MacOSSlots? = nil,
         adopted: MacOSSlots.Holder? = nil,
-        askSleeps: SleepGate? = nil
+        askSleeps: SleepGate? = nil,
+        healthCheckDelay: TimeInterval = 3_600
     ) throws {
         lines = try LogLines()
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
@@ -172,6 +174,12 @@ final class WarmLeftoverFixture: Sendable {
         directory = WarmRecords.directory(stateDirectory: state)
         let cache = try verifiedRunnerCache(in: root)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        host.onExec("probe-health") { [probeFails] _ in
+            if probeFails.isSet {
+                throw sshFailure(exitCode: 255)
+            }
+            return succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n")
+        }
         host.onStart("echo \"Runner configured") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         host.onStart(registration == .script ? "run-job" : "run.sh", withLines: { [sessions] _, lines in sessions.handle(lines) })
         let quiet = Logger(label: "test", minimumLevel: .critical)
@@ -197,7 +205,7 @@ final class WarmLeftoverFixture: Sendable {
             preRun: nil,
             postRun: nil,
             stopAfter: stopAfter,
-            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 0.01, delay: healthCheckDelay)
         )
         coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: hostLogger)
         lock = WarmVMLock(directory: directory, vm: Self.vm)
@@ -258,6 +266,11 @@ final class WarmLeftoverFixture: Sendable {
 
     func stopLeftover() {
         host.place(Self.vm, running: false)
+    }
+
+    /// From now on every health probe fails as a guest that does not answer, so the check fails after three.
+    func failHealthProbes() {
+        probeFails.set()
     }
 
     @discardableResult

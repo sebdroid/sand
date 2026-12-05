@@ -22,6 +22,8 @@ private enum TartStart {
 
 enum HealthCheckWait: Sendable {
     case endsCommand
+    // A failure ends the command once this returns, which it may put off while the runner holds a job.
+    case endsCommandAfter(@Sendable (_ message: String) async -> Void)
     case ignored
 }
 
@@ -426,7 +428,7 @@ struct VMLifecycle: Sendable {
         name vmName: String,
         state: HealthCheckState,
         identity: SSHIdentity?,
-        onFailure: @escaping @Sendable (String) async -> Void
+        onFailure: @escaping @Sendable (String) async -> Void = { _ in }
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
         let ssh = config.vm.ssh
@@ -625,7 +627,7 @@ struct VMLifecycle: Sendable {
         healthCheckState: HealthCheckState,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
-        if healthCheckWait == .ignored {
+        if case .ignored = healthCheckWait {
             do {
                 return .completed(try await handle.waitAsync(terminateOnCancel: false))
             } catch {
@@ -644,6 +646,12 @@ struct VMLifecycle: Sendable {
             group.addTask {
                 do {
                     let message = try await healthCheckState.waitForFailure()
+                    if case .endsCommandAfter(let wait) = healthCheckWait {
+                        await wait(message)
+                        guard !Task.isCancelled else {
+                            return nil
+                        }
+                    }
                     return .healthCheckFailed(message)
                 } catch is CancellationError {
                     return nil

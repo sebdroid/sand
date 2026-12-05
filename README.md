@@ -446,7 +446,7 @@ runners:
       command: "true"
 ```
 
-If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s delay.
+If `healthCheck` is omitted, sand runs `echo healthcheck` every 30s after a 60s delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
 
 ### Stopping after a number of runs
 
