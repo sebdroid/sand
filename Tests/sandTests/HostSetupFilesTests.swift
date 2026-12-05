@@ -512,6 +512,76 @@ struct HostSetupFilesTests {
         }
     }
 
+    // MARK: The guides that show these files
+
+    static func guide(_ name: String) throws -> String {
+        try String(contentsOf: directory.deletingLastPathComponent().appendingPathComponent(name), encoding: .utf8)
+    }
+
+    static func codeBlocks(_ text: String) -> [String] {
+        text.components(separatedBy: "```").enumerated().filter { $0.offset % 2 == 1 }.map(\.element)
+    }
+
+    @Test func theHeadlessGuideShowsTheWrapperAndTheJobAsTheyAre() throws {
+        let guide = try Self.guide("headless-mac.md")
+        let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
+        let plist = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.runner.plist"), encoding: .utf8)
+
+        #expect(guide.contains("```sh\n\(wrapper)```\n"))
+        #expect(guide.contains("```xml\n\(plist)```\n"))
+    }
+
+    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
+    @Test func theHeadlessGuideInstallsNothingAfterAFailedChecksumOrValidation() throws {
+        let blocks = Self.codeBlocks(try Self.guide("headless-mac.md"))
+        let install = try #require(blocks.first { $0.contains("shasum -a 256 -c") }).components(separatedBy: "\n")
+        let download = try #require(install.firstIndex { $0.contains("curl ") })
+        let link = try #require(install.firstIndex { $0.contains("sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand") })
+        let place = try #require(blocks.first { $0.contains("sand validate --config") }).components(separatedBy: "\n")
+        let config = try #require(place.firstIndex { $0.contains("install -m 600 ") })
+        let validate = try #require(place.firstIndex { $0.contains("sand validate --config") })
+
+        #expect(download < link && install[download..<link].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(Self.inOrder(install, [
+            "shasum -a 256 -c", "tar -xzf ", "sudo install -d ", "sudo install -m 755 sand ",
+            "sudo ln -s ", " /usr/local/bin/sand.new &&", "sudo mv -fh ",
+        ]))
+        #expect(!install.contains { $0.range(of: "ln -s[a-z]*f", options: .regularExpression) != nil })
+        #expect(config < validate && place[config..<validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
+        #expect(Self.inOrder(place, ["install -m 600 ", "install -m 400 ", "sand validate --config"]))
+    }
+
+    @Test func theHeadlessGuideRestartsOnlyOnceLaunchdHasUnloadedTheJob() throws {
+        let restart = try #require(Self.codeBlocks(try Self.guide("headless-mac.md")).first { $0.contains("launchctl bootstrap system") && $0.contains("bootout") })
+
+        #expect(Self.inOrder(restart.components(separatedBy: "\n"), [
+            "sudo launchctl bootout system/dev.sand.runner",
+            "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+        ]), "\(restart)")
+    }
+
+    // SIGHUP stops a sand that cannot reload, and the installed binary may already be newer than the running one, so the
+    // check reads the running process's arguments, as the bootstrap does.
+    @Test func theHeadlessGuideChecksTheRunningSandBeforeASIGHUP() throws {
+        let reload = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n## ").first { $0.hasPrefix("Reload\n") })
+        let wrapper = try Script("sand-launch.sh")
+
+        #expect(reload.contains("`pgrep -lf -u \"$SAND_USER\" 'sand run'`") && reload.contains("`--watch-config`"))
+        #expect(!reload.contains("--help"))
+        #expect(wrapper.contains("exec /usr/local/bin/sand run $watch "))
+        #expect(try Script("sand-host-bootstrap.sh").body(of: "runner_watches_config").contains { $0.contains("*\" --watch-config \"*") })
+    }
+
+    @Test func theKeyStoreCheckUnderLaunchdUsesThePathTheJobSets() throws {
+        let plist = try Script("dev.sand.runner.plist").lines.map { $0.trimmingCharacters(in: .whitespaces) }
+        let key = try #require(plist.firstIndex(of: "<key>PATH</key>"))
+        let path = plist[key + 1].replacingOccurrences(of: "<string>", with: "").replacingOccurrences(of: "</string>", with: "")
+        let check = try #require(Self.codeBlocks(try Self.guide("key-stores.md")).first { $0.contains("env -i") })
+
+        #expect(path.hasPrefix("/") && check.contains(" PATH=\(path) "), "\(path)")
+    }
+
     // MARK: sand-guest-imds.pf
 
     static func pfRules() throws -> [String] {
