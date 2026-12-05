@@ -88,6 +88,34 @@ With either store, the role also needs `kms:Decrypt` on the key if you encrypt w
 
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
 
+## An example config
+
+This `sand.yml` boots Linux and macOS runners on demand for one organization on a GitHub Enterprise Cloud server with data residency, and runs both on Softnet with `softnetBlockHost`, so that jobs reach the internet but neither the instance metadata nor services on the Mac itself (see [Blocking guests from the metadata address](#blocking-guests-from-the-metadata-address)). Replace the server, the App's client ID, the organization and the runner group with your own. The host needs Softnet, so pass `--softnet` to the `install` phase (`SOFTNET=1` in `user-data.sh`). The `softnetBlockHost` rules have so far run on a real Mac with a Linux guest only, so check a macOS runner with them before you rely on it. The example needs no `@RUNNER_PREFIX@`, and the advice above about it applies to `runners` entries: each runner of a type registers under the type's name with a random suffix of five hex characters, and the type's name is also one of its labels, so a prefix in it would give every host different labels. The same file is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests load and validate it.
+
+```yaml
+runnerTypes:
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+  - name: macos-26
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-base:latest }
+      guest: macos
+      run: { softnet: true, softnetBlockHost: true }
+    maxRunners: 2
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    runnerGroup: sand
+```
+
 ## The bootstrap script
 
 `docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.
@@ -177,13 +205,15 @@ If the host keeps its instance role, CI guests must not reach the role's credent
 
 | | `pf` (`--block-imds`) | Softnet (`--softnet`, then `vm.run.softnet: true`) |
 | --- | --- | --- |
-| Blocks | the metadata address only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs |
+| Blocks | the metadata address only | everything except public IPv4 addresses and the host, so also the VPC, the LAN and other VMs, and with `softnetBlockHost` the host too, apart from DNS on port 53 |
 | Scope | every guest on Tart's default network | each runner that sets it |
 | Needs | root at setup, any macOS | macOS 26 or later, `softnet` with the SUID bit or passwordless sudo |
 
 With `--block-imds`, a pf anchor (`com.apple/050.sand-guest-imds`) drops guest traffic to the metadata address on Tart's NAT bridge and subnet. The bridge defaults to `bridge100` and the subnet to `192.168.64.0/24`. Check both while a VM runs, and override them with `--guest-if` and `--guest-net` if they differ. Softnet guests get their own vmnet bridge and a random private `/29`, so these rules may not match them, and Softnet's own filter blocks them instead.
 
 Because pf cannot report a change, a root job (`dev.sand.pf-guest-imds`) re-checks the rules every 10 seconds, reloads them if needed, and writes a marker only while they are in force. With `--block-imds` the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the root job also sends sand SIGTERM so that sand stops its VMs and the CI jobs in them, and the wrapper keeps sand stopped until the rules are back.
+
+Softnet with `vm.run.softnetBlockHost: true` also keeps jobs away from services that listen on the Mac itself, such as Remote Login or anything an operator starts on the instance. Without it, a job on either network can reach a service that listens on all of the Mac's addresses at the job's gateway address, as a test with a listener on an EC2 Mac showed. Keep the two protections together on every Softnet runner, as the [example config](#an-example-config) does: the metadata block alone leaves the Mac open. Runners on Tart's default network have no such setting, so the Mac's services stay reachable from them. The README's [VM run options](../README.md#vm-run-options) and [Keeping jobs away from the Mac](guest-host-isolation.md) explain what the key blocks and what it keeps.
 
 ### Letting jobs use the instance role
 
