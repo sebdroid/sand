@@ -1,0 +1,75 @@
+import Foundation
+import Testing
+@testable import sand
+
+@Suite(.removesTemporaryFolders) struct DoctorKeyCheckTests {
+    private final class Lines: @unchecked Sendable {
+        var all: [String] = []
+    }
+
+    private func check(_ runners: [Config.RunnerConfig], validationIssues: [ConfigValidationIssue] = []) async throws -> (issues: [ConfigValidationIssue], progress: [String]) {
+        let lines = Lines()
+        let issues = try await Doctor.parse([]).checkAppKeys(Config(runners: runners), validationIssues: validationIssues) { lines.all.append($0) }
+        return (issues, lines.all)
+    }
+
+    @Test func keyThatLoadsAddsNoIssueAndShowsTheResolvedProgram() async throws {
+        let pem = try writeTempFile(contents: try generateRSAKey().pem, suffix: ".pem")
+        let command = ["cat", pem.path]
+        let result = try await check([githubRunner(name: "mac-1", privateKeyCommand: command), githubRunner(name: "mac-2", privateKeyCommand: command)])
+        #expect(result.issues.isEmpty)
+        #expect(result.progress == ["- GitHub App key for mac-1, mac-2 from privateKeyCommand (\(try PrivateKeyCommand.resolve("cat")))"])
+    }
+
+    @Test func keyFileIsCheckedToo() async throws {
+        let pem = try writeTempFile(contents: try generateRSAKey().pem, suffix: ".pem")
+        let result = try await check([githubRunner(name: "mac-1", privateKeyPath: pem.path)])
+        #expect(result.issues.isEmpty)
+        #expect(result.progress == ["- GitHub App key for mac-1 from privateKeyPath (\(pem.path))"])
+    }
+
+    @Test(arguments: [
+        (["/bin/sh", "-c", "echo sentinel-err >&2; exit 44"], "/bin/sh exited with status 44 (it wrote 13 bytes to standard error, not shown)"),
+        (["sand-no-such-program-4b1d"], "program not found: sand-no-such-program-4b1d (searched PATH \(ProcessInfo.processInfo.environment["PATH"] ?? ""))"),
+        (["/usr/bin/true"], "/usr/bin/true printed nothing on standard output"),
+        (["/bin/echo", "sentinel-out"], "the output of /bin/echo is not an RSA private key: no PEM BEGIN line found")
+    ])
+    func failureGivesTheSameLineAsRun(command: [String], detail: String) async throws {
+        let result = try await check([githubRunner(name: "mac-1", privateKeyCommand: command), githubRunner(name: "mac-2", privateKeyCommand: command)])
+        let line = "runner mac-1: provisioner.config.privateKeyCommand: \(detail) (also used by mac-2)"
+        #expect(result.issues == [.init(severity: .error, message: line)])
+        #expect(!line.contains("sentinel"))
+    }
+
+    @Test func runnerWithAValidationErrorIsNotChecked() async throws {
+        let counter = try writeTempFile(contents: "", suffix: ".count")
+        let command = ["/bin/sh", "-c", "echo run >> \"$1\"", "sh", counter.path]
+        let issues = [ConfigValidationIssue(severity: .error, message: "runner mac-1: provisioner.config.appId must be greater than 0.")]
+        let result = try await check([githubRunner(name: "mac-1", privateKeyCommand: command)], validationIssues: issues)
+        #expect(result.issues.isEmpty)
+        #expect(result.progress.isEmpty)
+        #expect(try String(contentsOf: counter, encoding: .utf8).isEmpty)
+    }
+
+    @Test func checkConfigRunsTheKeyCheck() async throws {
+        let yaml = """
+        runners:
+          - name: mac-1
+            vm:
+              source:
+                type: oci
+                image: ghcr.io/acme/vm:latest
+            provisioner:
+              type: github
+              config:
+                appId: 1
+                organization: acme
+                runnerName: mac-1
+                privateKeyCommand: [/usr/bin/true]
+        """
+        let path = try writeTempFile(contents: yaml, suffix: ".yml").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        let issues = try await Doctor.parse(["--config", path]).checkConfig(at: path, explicit: true)
+        #expect(issues == [.init(severity: .error, message: "runner mac-1: provisioner.config.privateKeyCommand: /usr/bin/true printed nothing on standard output")])
+    }
+}

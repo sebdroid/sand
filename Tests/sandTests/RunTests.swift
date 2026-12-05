@@ -71,7 +71,7 @@ struct RunTests {
         func key(_ name: String) throws -> String {
             let url = root.appendingPathComponent("keys/\(name).pem")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("not a real key".utf8).write(to: url)
+            try Data(testKeyPEM.utf8).write(to: url)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return url.path
         }
@@ -82,7 +82,8 @@ struct RunTests {
         }
 
         func make(_ config: Config, only: [String] = []) async throws -> RunSetup {
-            try await RunSetup.make(
+            let detector = detector
+            return try await RunSetup.make(
                 config: config,
                 only: only,
                 level: .critical,
@@ -90,6 +91,7 @@ struct RunTests {
                 processRunner: host,
                 guestDetector: detector,
                 stateDirectory: stateDirectory,
+                keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { detector.guest(for: $0) })),
                 demandSession: FakeGitHubSession(),
                 logger: logger
             )

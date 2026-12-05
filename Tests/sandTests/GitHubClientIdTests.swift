@@ -22,7 +22,7 @@ struct GitHubClientIdTests {
     private let key: String
 
     init() throws {
-        let url = try writeTempFile(contents: "key", suffix: ".pem")
+        let url = try writeTempFile(contents: testKeyPEM, suffix: ".pem")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         key = url.path
     }

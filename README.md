@@ -58,7 +58,7 @@ Exit codes:
 | 0 | success |
 | 1 | work failed, or `validate` or `doctor` found an error. `destroy` also exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file |
 | 64 | bad command line, including an `--only` name that `run` cannot find in the config (`validate` reports it as an error) |
-| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
+| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, the config leaves nothing to serve, or `run` cannot load a GitHub App key. A `run` with on-demand routes also exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until that is fixed |
 | 128 + N | stopped by signal N (130 for SIGINT, 143 for SIGTERM). SIGHUP does not stop `sand run`: it starts a [reload](#reloading-the-config), which never changes the exit code |
 
 When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
@@ -177,7 +177,7 @@ If more than two warm VMs boot macOS guests, `sand run` starts two of them and t
 
 1) Create a GitHub App and grant `Self-hosted runners` permission set to `Read & Write` at the organization level. https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app
 2) Install the app on the organization or the specific repository you want to run against.
-3) Download the private key and set `clientId`, `organization`, `repository` (optional), `privateKeyPath` and `runnerName` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users have any access to it.
+3) Download the private key and set `clientId`, `organization`, `repository` (optional), `privateKeyPath` and `runnerName` in your config. Keep the key private with `chmod 600`; `sand validate` warns when group or other users have any access to it. To keep the key in a secrets manager or the Keychain instead of a file, use `privateKeyCommand` as described below.
    The client ID is on the App's settings page, and GitHub [recommends it over the App ID](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) as the issuer of the token that sand signs to authenticate as the App. `appId` with the numeric App ID still works in its place. sand cannot tell that an App ID and a client ID belong to the same App, so entries that name one App both ways share no token and no rate-limit hold, and `sand validate` warns about it.
 4) Optionally set `runnerGroup` to register organization-level runners into a runner group (requires omitting `repository`).
 5) Optionally set `extraLabels` to add labels next to the default `sand` label.
@@ -197,6 +197,16 @@ So installing the App on one repository does not keep other repositories' jobs o
 Each VM boot registers the runner as `<runnerName>-<5 hex chars>` so a VM killed mid-session never collides with the next boot's GitHub session. Sand deletes that registration from GitHub when it tears the VM down.
 
 Each runner gets its own single-use just-in-time config from GitHub, so the VM never sees a registration token. Sand sets its labels to `self-hosted`, the OS, the architecture, `sand`, then `extraLabels`. Set `registration: token` to register with `config.sh` and a registration token instead.
+
+#### Loading the key from a key store
+
+If the App's private key lives in a secrets manager or the macOS Keychain rather than in a file, set `privateKeyCommand` instead of `privateKeyPath`. Its value is a list with the program first and then each argument exactly as written. sand runs it without a shell when `sand run` starts and reads the key from what it prints:
+
+```
+privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/github-app-private-key, --query, SecretString, --output, text]
+```
+
+[docs/key-stores.md](docs/key-stores.md) has the commands for AWS, the Keychain and 1Password, and says how sand runs the command.
 
 #### GitHub Enterprise
 

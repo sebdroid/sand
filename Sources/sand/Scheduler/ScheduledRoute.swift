@@ -47,7 +47,7 @@ struct ScheduledRoute: Sendable {
                     clientId: server.clientId,
                     organization: route.organizations.first ?? route.repositories.first.map(JobRouting.owner(of:)) ?? "",
                     repository: nil,
-                    privateKeyPath: server.privateKeyPath ?? "",
+                    privateKeyPath: server.privateKeyPath,
                     runnerName: type.name,
                     extraLabels: extraLabels,
                     runnerGroup: route.runnerGroup,

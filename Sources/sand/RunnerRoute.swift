@@ -168,7 +168,7 @@ extension Config {
                 clientId: server.clientId,
                 organization: repository == nil ? target : JobRouting.owner(of: target),
                 repository: repository,
-                privateKeyPath: server.privateKeyPath ?? "",
+                privateKeyPath: server.privateKeyPath,
                 runnerName: type.name,
                 extraLabels: Array(route.labels.dropFirst(4)),
                 runnerGroup: route.runnerGroup,

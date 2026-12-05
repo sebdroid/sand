@@ -75,7 +75,14 @@ struct ServeLoop: Sendable {
         var config = config
         var carriedRuns = carriedRuns
         while true {
-            let setup = try await makeSetup(config, carriedRuns)
+            let setup: any RunningSetup
+            do {
+                setup = try await makeSetup(config, carriedRuns)
+            } catch {
+                // A signal can stop a key command while the setup is made; the shutdown then ends the process.
+                await waitForShutdown()
+                throw error
+            }
             let work = Task { try await setup.run() }
             await current.set { await setup.stop(work) }
             switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, work: work) {

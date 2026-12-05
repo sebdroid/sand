@@ -44,6 +44,7 @@ indirect enum ConfigKeys: Sendable {
         "organization": .value,
         "repository": .value,
         "privateKeyPath": .value,
+        "privateKeyCommand": .value,
         "runnerName": .value,
         "extraLabels": .value,
         "runnerGroup": .value,

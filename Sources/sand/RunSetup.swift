@@ -136,8 +136,8 @@ struct RunSetup: Sendable {
                 _ = try DoctorJobs.appAuth(credential)
             }
         }
-        for warm in plan.warm {
-            _ = try githubService(for: warm.config.provisioner, credentials: GitHubCredentialCache())
+        for warm in plan.warm where warm.config.provisioner.type == .github {
+            _ = try GitHubHost(serverUrl: warm.config.provisioner.github?.serverUrl)
         }
         if plan.servesOnDemand, !holdsStateLock {
             do {
@@ -145,6 +145,24 @@ struct RunSetup: Sendable {
             } catch let refusal as RunStateError {
                 throw CommandFailure(problems: [refusal.description])
             }
+        }
+    }
+
+    // The keys of the warm runners, each named once with every entry that uses it.
+    static func keyUses(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?) -> [GitHubAppKeys.Use] {
+        let sources = Set(RunPlan(config: config, only: only, guest: guest).warm.compactMap { warm in
+            warm.config.provisioner.type == .github ? warm.config.provisioner.github?.privateKeySource : nil
+        })
+        return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
+    }
+
+    // Each key is loaded once and only its SecKey kept. One that cannot be loaded stops the start with the line sand
+    // doctor prints for it.
+    static func loadKeys(_ uses: [GitHubAppKeys.Use]) async throws -> GitHubAppKeys {
+        do {
+            return try await GitHubAppKeys.load(uses)
+        } catch {
+            throw CommandFailure(problems: [error.description])
         }
     }
 
@@ -168,6 +186,7 @@ struct RunSetup: Sendable {
         processRunner: ProcessRunning,
         guestDetector: GuestOSDetector,
         stateDirectory: URL,
+        keys: GitHubAppKeys,
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
         carriedRuns: [String: Int] = [:],
         logger: Logger
@@ -268,11 +287,12 @@ struct RunSetup: Sendable {
             let control = RunnerControl()
             coordinators.append(coordinator)
             controls.append(control)
-            let github = try githubService(for: runnerConfig.provisioner, credentials: credentials)
+            let log: @Sendable (LogLevel, String) -> Void = { level, message in logger.log(level, "runner \(logLabel): \(message)") }
+            let github = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, log: log)
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
-            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, cachePolicy: .reloadIgnoringLocalCacheData).map(WarmRegistrations.init)
+            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, cachePolicy: .reloadIgnoringLocalCacheData, log: log).map(WarmRegistrations.init)
             let carried = carriedRuns[logLabel] ?? 0
             let handle = WarmDrainHandle(
                 label: logLabel,
@@ -349,20 +369,22 @@ struct RunSetup: Sendable {
     private static func githubService(
         for provisioner: Config.Provisioner?,
         credentials: GitHubCredentialCache,
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+        keys: GitHubAppKeys,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        log: @escaping @Sendable (LogLevel, String) -> Void
     ) throws -> GitHubService? {
         guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
             return nil
         }
-        let auth = try GitHubAuth(app: githubConfig.app ?? .appId(0), privateKeyPath: githubConfig.privateKeyPath)
         return GitHubService(
-            auth: auth,
+            auth: try keys.auth(app: githubConfig.app ?? .appId(0), source: githubConfig.privateKeySource),
             session: URLSession.shared,
             organization: githubConfig.organization,
             repository: githubConfig.repository,
             host: try GitHubHost(serverUrl: githubConfig.serverUrl),
             credentials: credentials,
-            cachePolicy: cachePolicy
+            cachePolicy: cachePolicy,
+            log: log
         )
     }
 }

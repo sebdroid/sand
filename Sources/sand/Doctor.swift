@@ -52,13 +52,17 @@ struct Doctor: AsyncParsableCommand {
         let configPath = Config.expandPath(config ?? Config.defaultPath)
         report("- config at \(configPath)")
         let loaded = loadConfig(at: configPath, explicit: config != nil)
-        issues.append(contentsOf: loaded.issues)
+        var configIssues = loaded.issues
+        if let config = loaded.config {
+            configIssues += await checkAppKeys(config, validationIssues: configIssues, report: report)
+        }
+        issues.append(contentsOf: configIssues)
         if jobs {
             let session = GitHubTransport.makeDemandSession()
             let detector = GuestOSDetector()
             let checked = await DoctorJobs.afterConfigCheck(
                 config: loaded.config,
-                issues: loaded.issues,
+                issues: configIssues,
                 session: session,
                 auth: DoctorJobs.appAuth,
                 guest: { detector.guest(for: $0) },
@@ -82,8 +86,12 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
-        loadConfig(at: path, explicit: explicit).issues
+    func checkConfig(at path: String, explicit: Bool, report: (String) -> Void = { _ in }) async -> [ConfigValidationIssue] {
+        let loaded = loadConfig(at: path, explicit: explicit)
+        guard let config = loaded.config else {
+            return loaded.issues
+        }
+        return loaded.issues + (await checkAppKeys(config, validationIssues: loaded.issues, report: report))
     }
 
     func loadConfig(at path: String, explicit: Bool) -> (config: Config?, issues: [ConfigValidationIssue]) {
@@ -96,12 +104,33 @@ struct Doctor: AsyncParsableCommand {
             let validator = ConfigValidator(detector: detector)
             var issues = validator.validate(config)
             issues.append(contentsOf: validator.validateMacOSGuests(config, detector: detector))
+            issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             return (config, issues)
         } catch {
             let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
             return (nil, problems.map { ConfigValidationIssue(severity: .error, message: $0) })
         }
+    }
+
+    // Loads each key the way `sand run` does and discards it, so a key store problem shows up before the daemon starts.
+    // An entry that already has a validation error is skipped.
+    func checkAppKeys(_ config: Config, validationIssues: [ConfigValidationIssue], report: (String) -> Void) async -> [ConfigValidationIssue] {
+        let failed = validationIssues.filter { $0.severity == .error }.map(\.message)
+        var issues: [ConfigValidationIssue] = []
+        for var use in GitHubAppKeys.uses(in: config) {
+            use.owners.removeAll { owner in failed.contains { $0.hasPrefix("\(owner.label): ") } }
+            guard !use.owners.isEmpty else {
+                continue
+            }
+            report("- GitHub App key for \(use.names.joined(separator: ", ")) from \(use.source.setting) (\(use.source.location))")
+            do {
+                _ = try await GitHubAppKeyLoader.load(use.source)
+            } catch {
+                issues.append(.init(severity: .error, message: GitHubAppKeys.failureLine(for: use, error)))
+            }
+        }
+        return issues
     }
 
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {

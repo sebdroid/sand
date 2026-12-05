@@ -668,6 +668,14 @@ struct Config: Decodable, Sendable {
         return path
     }
 
+    // Only the program: the arguments go to it exactly as written.
+    static func expandProgram(_ command: [String]) -> [String] {
+        guard let program = command.first else {
+            return command
+        }
+        return [expandPath(program)] + command.dropFirst()
+    }
+
     static func resolveMountName(hostPath: String, name: String?) -> String {
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedName.isEmpty {
@@ -692,7 +700,8 @@ extension Config.Provisioner {
                 return self
             }
             var expanded = github
-            expanded.privateKeyPath = Config.expandPath(github.privateKeyPath)
+            expanded.privateKeyPath = github.privateKeyPath.map(Config.expandPath)
+            expanded.privateKeyCommand = github.privateKeyCommand.map(Config.expandProgram)
             return Config.Provisioner(type: type, script: nil, github: expanded)
         }
     }

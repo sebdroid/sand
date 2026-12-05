@@ -88,7 +88,8 @@ struct RuntimeErrorMessageTests {
 
     @Test func invalidGitHubKeyNamesTheFile() throws {
         let path = try writeTempFile(contents: "not a pem\n", suffix: ".pem").path
-        let auth = try GitHubAuth(app: .appId(1), privateKeyPath: path)
-        #expect(throws: GitHubAuthError.invalidPrivateKeyFile(path: path, reason: "no PEM BEGIN line found")) { try auth.token() }
+        #expect(throws: GitHubAppKeyError.notAKey(subject: path, reason: "no PEM BEGIN line found")) {
+            _ = try GitHubAuth(app: .appId(1), privateKeyPath: path)
+        }
     }
 }

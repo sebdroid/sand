@@ -17,7 +17,7 @@ import Testing
     private func onDemand(_ root: URL) throws -> String {
         let key = root.appendingPathComponent("app.pem")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data("not a real key".utf8).write(to: key)
+        try Data(testKeyPEM.utf8).write(to: key)
         return """
             runnerTypes:
               - name: macos-27
@@ -168,7 +168,7 @@ import Testing
         }
         #expect(problems == ["[error] github github.com: Private key not found at \(key.path)."])
 
-        try Data("not a real key".utf8).write(to: key)
+        try Data(testKeyPEM.utf8).write(to: key)
         guard case .valid = Self.keyCheck(root, key: "app.pem") else {
             Issue.record("expected the candidate to pass once the key is there")
             return

@@ -147,6 +147,10 @@ extension Config {
         var app: GitHubApp? {
             GitHubApp(appId: appId, clientId: clientId)
         }
+
+        var privateKeySource: GitHubAppKeySource? {
+            privateKeyPath.map(GitHubAppKeySource.file)
+        }
     }
 
     struct ResolvedRunnerType: Sendable {

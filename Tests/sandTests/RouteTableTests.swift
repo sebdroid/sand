@@ -202,7 +202,7 @@ struct RouteTableTests {
         #expect(github.runnerGroup == "macos-26")
         #expect(github.runnerName == "macos-26")
         #expect(github.registration == .jit)
-        #expect(github.privateKeyPath.hasSuffix("/.config/sand/dotcom.pem"))
+        #expect(github.privateKeyPath?.hasSuffix("/.config/sand/dotcom.pem") == true)
         #expect(runner.config.vm.source.image == "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
         #expect(runner.config.vm.hardware?.cpuCores == 6)
         #expect(runner.config.preRun == "echo \"macos-26 only\"")
