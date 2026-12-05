@@ -76,6 +76,12 @@ struct RunnerShareTests {
         #expect(!entries.contains { $0.hasSuffix(".tar.gz") || $0.hasSuffix(".sha256") })
     }
 
+    @Test func linksIsTheDefaultLayout() {
+        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true).runnerShareLayout == .links)
+        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true, shareLayout: .mixed).runnerShareLayout == .mixed)
+        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true, shareLayout: .copy).runnerShareLayout == .copy)
+    }
+
     @Test func guestCommandsAreThoseThatWorkedInTesting() {
         let macOS = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/Volumes/My Shared Files/sand-actions-runner"; R=~/actions-runner; i=0; while [ ! -d "$S" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done; "#
         let linux = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/mnt/sand-actions-runner"; R=~/actions-runner; if ! mount | grep -qF " on $S "; then sudo -n true || exit 5; sudo -n mkdir -p "$S" && sudo -n mount -t virtiofs -o ro sand-actions-runner "$S" || exit 6; fi; "#
@@ -319,7 +325,7 @@ struct RunnerShareTests {
 
         try await runUntilListening(f)
 
-        let used = layout ?? .mixed
+        let used = layout ?? .links
         #expect(f.host.remoteCommands == [
             "/bin/bash -lc 'true'",
             "/bin/bash -lc 'uname -s; uname -m'",
@@ -339,7 +345,7 @@ struct RunnerShareTests {
 
         #expect(host.tartRunArguments.first?.last?.hasPrefix("sand-actions-runner:") == true)
         #expect(Array(host.remoteCommands.suffix(2)) == [
-            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'",
+            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'",
             #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
         ])
         #expect(!host.remoteCommands.contains(Self.copied))

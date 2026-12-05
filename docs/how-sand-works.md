@@ -167,9 +167,9 @@ The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-run
 
 ### The layouts
 
-`vm.cache.shareLayout` picks how the guest puts the runner together. The layouts are provisional while they are compared, and which of them stay has not been decided. The setting only means something with `share: true`, and `sand validate` refuses it otherwise.
+`vm.cache.shareLayout` picks how the guest puts the runner together. `links` is the default, and `mixed` and `copy` stay available. The setting only means something with `share: true`, and `sand validate` refuses it otherwise.
 
-- `mixed`, the default, copies the runner's top-level files and its `bin` folder, and makes `externals` a link into the share. `bin` has to be a real copy, because the runner takes its root folder from where `bin` really is and writes its log folder, its `run-helper.sh` and its registration there.
+- `mixed` copies the runner's top-level files and its `bin` folder, and makes `externals` a link into the share. `bin` has to be a real copy, because the runner takes its root folder from where `bin` really is and writes its log folder, its `run-helper.sh` and its registration there.
 - `copy` copies the whole runner and links nothing, so a job no longer needs the share once the runner is put together. In a macOS guest it copies with `cp -pRX`, because a plain `cp -pR` failed in testing on files under `externals` whose extended attributes it could not copy.
 - `links` copies the top-level files and builds a real `bin` folder, in which `Runner.Listener`, `Runner.Worker` and `Runner.PluginHost` are copied with their `.dll`, `.deps.json` and `.runtimeconfig.json`, and every other file is a link into the share. `externals` is a link. Linking `bin` itself is not offered, because the runner then takes its root from the read-only share, cannot write its log folder there and never starts.
 
@@ -177,7 +177,7 @@ The Mac's log says `runner <version> shared read-only with <vm> from <folder> (l
 
 ### What testing measured
 
-In testing on a Mac with 8 cores and 24 GB of memory, a macOS guest took about 50 seconds from SSH being ready to a listening runner without the share, and about 20 seconds with the `links` layout. A Linux guest took about 8 seconds without the share and about 3 with it. On macOS, `mixed` and `copy` gained little over no share at all. Each unpacked runner took about 450 MB for macOS and 470 MB for Linux, so with the three versions that sand keeps for each platform, the share adds about 1.4 GB per platform to the archives. An unpacked runner is removed together with its archive.
+In testing on a Mac with 8 cores and 24 GB of memory, a macOS guest took about 50 seconds from SSH being ready to a listening runner without the share, and about 20 seconds with the `links` layout, which is why it is the default. A Linux guest took about 8 seconds without the share and about 3 with it. On macOS, `mixed` and `copy` gained little over no share at all. Each unpacked runner took about 450 MB for macOS and 470 MB for Linux, so with the three versions that sand keeps for each platform, the share adds about 1.4 GB per platform to the archives. An unpacked runner is removed together with its archive.
 
 ### What the guest needs
 

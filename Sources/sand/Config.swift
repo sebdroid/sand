@@ -290,7 +290,7 @@ struct Config: Decodable, Sendable {
         }
 
         var runnerShareLayout: RunnerShare.Layout {
-            shareLayout ?? .mixed
+            shareLayout ?? .links
         }
 
         init(hostPath: String, name: String?, share: Bool? = nil, shareLayout: RunnerShare.Layout? = nil) {

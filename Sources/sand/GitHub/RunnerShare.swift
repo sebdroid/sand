@@ -15,10 +15,10 @@ struct RunnerShare: Sendable, Equatable {
     static let linuxPath = "/mnt/sand-actions-runner"
     static let defaultWaitSeconds = 30
 
-    // Provisional, while the three are compared in testing. Each copies the top-level files, because run.sh
-    // resolves its own path and writes run-helper.sh next to it, and each keeps bin a real folder, because the apphosts
-    // resolve their own path and the runner takes its root from there: with bin linked, the root lands on the
-    // read-only share and the runner cannot start. links copies only the apphosts and their entry files into bin.
+    // Each copies the top-level files, because run.sh resolves its own path and writes run-helper.sh next to it, and
+    // each keeps bin a real folder, because the apphosts resolve their own path and the runner takes its root from there:
+    // with bin linked, the root lands on the read-only share and the runner cannot start. links copies only the apphosts
+    // and their entry files into bin.
     enum Layout: String, ConfigEnum, Sendable {
         case mixed
         case copy
