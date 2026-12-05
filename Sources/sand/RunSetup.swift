@@ -212,6 +212,7 @@ struct RunSetup: Sendable {
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
         carriedRuns: [String: Int] = [:],
         sshFiles: SSHFileStore? = nil,
+        hostMemory: HostMemory = .thisMac,
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -229,6 +230,11 @@ struct RunSetup: Sendable {
         // Only a guest known to be macOS reserves at start. One known only after its pull, such as a Linux image not
         // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
+        // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
+        let memory = config.resolvedMemoryCheck ? MemoryBudget(
+            budgetMb: hostMemory.budgetMb(reserveGb: config.hostMemoryReserveGb),
+            warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).mb) }
+        ) : nil
         let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
         let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)
         var listed: [Tart.ListedVM]?
@@ -239,8 +245,17 @@ struct RunSetup: Sendable {
             for vm in RecordCleanup.keptSlots(state: records.state, listed: listed) {
                 await slots.addKept(vm)
             }
+            if let memory {
+                for kept in RecordCleanup.keptMemory(state: records.state, listed: listed, detector: guestDetector, logger: logger) {
+                    await memory.addKept(kept.vm, mb: kept.mb)
+                }
+            }
         }
         let adopted = await warmStart.adopt(slots: slots, listed: listed)
+        var adoptedMemory: [String: MemoryBudget.Holder] = [:]
+        if let memory {
+            adoptedMemory = await warmStart.adopt(memory: memory, listed: listed, detector: guestDetector, logger: logger)
+        }
         let imageRefresh = ImageRefreshCoordinator(sources: plan.sources)
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
@@ -297,6 +312,7 @@ struct RunSetup: Sendable {
                 apps: apps,
                 records: OnDemandRecords(store: records.store, state: records.state, logger: schedulerLogger),
                 slots: slots,
+                memory: memory,
                 environment: OnDemandEnvironment(
                     tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand")),
                     imageRefresh: imageRefresh,
@@ -347,6 +363,8 @@ struct RunSetup: Sendable {
                 coordinator: coordinator,
                 slots: slots,
                 adopted: adopted[runnerConfig.name],
+                memory: memory,
+                adoptedMemory: adoptedMemory[runnerConfig.name],
                 logger: makeLogger("host.\(logLabel)")
             )
             let handle = WarmDrainHandle(
@@ -374,6 +392,7 @@ struct RunSetup: Sendable {
                 logSink: logSink,
                 imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
                 macOSSlots: slots,
+                memory: memory,
                 guestDetector: guestDetector,
                 observer: scheduler,
                 drain: handle,
@@ -395,6 +414,8 @@ struct RunSetup: Sendable {
                 coordinator: nil,
                 slots: slots,
                 adopted: adopted[vm],
+                memory: memory,
+                adoptedMemory: adoptedMemory[vm],
                 waitsForMissingApp: false,
                 logger: makeLogger("host.\(vm)")
             )
@@ -581,11 +602,47 @@ struct WarmStart {
         return adopted
     }
 
+    // Every leftover VM that runs, Linux too, at the size in its own config.json: a slot's own memory when its place
+    // in config order lets it, an earlier name's as kept.
+    func adopt(memory: MemoryBudget, listed: [Tart.ListedVM]?, detector: GuestOSDetector, logger: Logger) async -> [String: MemoryBudget.Holder] {
+        var adopted: [String: MemoryBudget.Holder] = [:]
+        for vm in warmOrder + orphanLocks.keys.sorted() {
+            guard let newest = owned.filter({ $0.record.vm == vm }).max(by: { $0.record.createdAt < $1.record.createdAt })?.record,
+                  RecordCleanup.runs(newest, listed: listed) else {
+                continue
+            }
+            let mb = RecordCleanup.keptMemory(of: vm, detector: detector, logger: logger)
+            if orphanLocks[vm] != nil {
+                await memory.addKept(vm, mb: mb)
+                adopted[vm] = .kept(vm)
+            } else {
+                adopted[vm] = await memory.adoptLeftover(vm, mb: mb)
+            }
+        }
+        return adopted
+    }
+
     static func identity(of provisioner: Config.Provisioner) -> WarmRecordRegistrations.Identity? {
         guard provisioner.type == .github, let github = provisioner.github, let apiURL = try? GitHubHost(serverUrl: github.serverUrl).apiURL else {
             return nil
         }
         let scope: RunnerScope = github.repository.map { .repository("\(github.organization)/\($0)") } ?? .organization(github.organization)
         return (apiURL, github.app ?? .appId(0), scope)
+    }
+}
+
+extension RunPlan {
+    // Warm entries known to be macOS past the macOS slots would wait for an earlier warm entry to end, so they reserve
+    // no memory. sand run refuses such a config, so this keeps the sums that sand validate and sand doctor print for it
+    // to the VMs that would boot.
+    func memoryReservers(guest: (Config.VM) -> GuestOS?) -> [Warm] {
+        var macOS = 0
+        return warm.filter { entry in
+            guard guest(entry.config.vm) == .macos else {
+                return true
+            }
+            macOS += 1
+            return macOS <= ConfigValidator.macOSGuestsPerHost
+        }
     }
 }

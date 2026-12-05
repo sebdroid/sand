@@ -53,7 +53,7 @@ actor MemoryBudget {
         let continuation: CheckedContinuation<Void, Error>
     }
 
-    let budgetMb: Int
+    nonisolated let budgetMb: Int
     private let admitsWarm: Bool
     private var held: [(holder: Holder, mb: Int)] = []
     private var pending: [(name: String, mb: Int?)] = []

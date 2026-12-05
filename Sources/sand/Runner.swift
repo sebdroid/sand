@@ -38,6 +38,7 @@ struct Runner: Sendable {
     let control: RunnerControl
     let vmName: String
     let macOSSlots: MacOSSlots?
+    let memory: MemoryBudget?
     let observer: RunnerObserver?
     let drain: WarmDrainHandle?
     let leftovers: WarmLeftovers?
@@ -111,6 +112,7 @@ struct Runner: Sendable {
         sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval,
         healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
         macOSSlots: MacOSSlots? = nil,
+        memory: MemoryBudget? = nil,
         guestDetector: GuestOSDetector = GuestOSDetector(),
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
@@ -136,6 +138,7 @@ struct Runner: Sendable {
         self.control = control
         self.vmName = vmName
         self.macOSSlots = macOSSlots
+        self.memory = memory
         self.observer = observer
         self.drain = drain
         self.leftovers = leftovers
@@ -183,13 +186,18 @@ struct Runner: Sendable {
             asking?.cancel()
             await leftovers?.end()
             await drain?.ended()
-            await macOSSlots?.release(.warm(vmName))
+            await releaseHolds()
             throw error
         }
         asking?.cancel()
         await leftovers?.end()
         await drain?.ended()
+        await releaseHolds()
+    }
+
+    private func releaseHolds() async {
         await macOSSlots?.release(.warm(vmName))
+        await memory?.release(.warm(vmName))
     }
 
     // A drained iteration counts as no run, so stopAfter counts only runs that completed, here or before a reload.
@@ -211,7 +219,10 @@ struct Runner: Sendable {
                     throw CancellationError()
                 } catch let refusal as TartSizeRefusal {
                     await budget.finish(counted: false)
-                    try await waitForConfigChange(refusal)
+                    try await waitForConfigChange(Self.parkLine(refusal, vm: vmName))
+                } catch let parked as WarmParked {
+                    await budget.finish(counted: false)
+                    try await waitForConfigChange(parked.line)
                 } catch {
                     await budget.finish(counted: false)
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
@@ -251,7 +262,9 @@ struct Runner: Sendable {
                 await reportFinished()
                 throw CancellationError()
             } catch let refusal as TartSizeRefusal {
-                try await waitForConfigChange(refusal)
+                try await waitForConfigChange(Self.parkLine(refusal, vm: vmName))
+            } catch let parked as WarmParked {
+                try await waitForConfigChange(parked.line)
             } catch {
                 // A transient failure (e.g. two slots cloning the same image at once) must not
                 // retire this slot for good: sand keeps running the other slots, so launchd never restarts it.
@@ -350,13 +363,56 @@ struct Runner: Sendable {
         }
     }
 
-    // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
-    private func takeMacOSSlot() async throws {
-        guard let macOSSlots, !slotSettled.isSet else {
-            return
+    // After the prepare, so a pulled image's guest and size are known. The slot and the memory are kept until run()
+    // ends, and the memory is asked for again before every boot, since an image refresh can change the image's size.
+    private func takeHolds() async throws {
+        let size = try memory == nil ? nil : memorySize()
+        do {
+            if let macOSSlots, !slotSettled.isSet {
+                let guest = guestDetector.guest(for: config.vm)
+                if let memory, let size, guest != .linux {
+                    // On-demand boots stop waiting for the size now. An entry past the macOS slots waits for another
+                    // warm entry to end, so it reserves nothing until it has its slot.
+                    if await macOSSlots.isInLine(vmName) {
+                        try await memory.setWarmSize(vmName, mb: size)
+                    } else {
+                        await memory.release(.warm(vmName))
+                    }
+                }
+                _ = try await macOSSlots.acquireWarm(vmName, guest: guest, logger: logger)
+                slotSettled.set()
+            }
+            if let memory, let size {
+                try await memory.acquireWarm(vmName, mb: size, logger: logger)
+            }
+        } catch let never as MemoryNeverFits {
+            throw WarmParked(line: "\(vmName) needs \(MemoryText.describe(never.needMb)), more than the \(MemoryText.describe(never.budgetMb)) for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")
         }
-        _ = try await macOSSlots.acquireWarm(vmName, guest: guestDetector.guest(for: config.vm), logger: logger)
-        slotSettled.set()
+    }
+
+    private func memorySize() throws -> Int {
+        let unreadable: String
+        switch guestDetector.memoryMb(for: config.vm) {
+        case .known(let mb, _):
+            return mb
+        case .notPulled:
+            unreadable = guestDetector.configURL(for: config.vm.source)?.path ?? config.vm.source.resolvedSource
+        case .unreadable(let path):
+            unreadable = path
+        }
+        throw WarmParked(line: "cannot read the memory size of \(config.vm.source.resolvedSource) from Tart's config.json (\(unreadable)); set vm.hardware.ramGb on \(vmName), or memoryCheck: false; \(vmName) boots no VM until the config is reloaded or sand restarts")
+    }
+
+    // A pull that keeps failing would otherwise hold every on-demand boot back for as long as it fails.
+    private func prepareSource() async throws {
+        do {
+            try await lifecycle.prepareSource()
+        } catch {
+            if !(error is CancellationError), !Task.isCancelled, let memory, await memory.forgetUnknownSize(vmName) {
+                logger.warning("cannot pull the image of \(vmName), so its memory size stays unknown and on-demand VMs no longer wait for it; set vm.hardware.ramGb on \(vmName) to count it from the start")
+            }
+            throw error
+        }
     }
 
     private func runOnce() async throws -> IterationOutcome {
@@ -367,8 +423,8 @@ struct Runner: Sendable {
         }
         let name = vmName
         let provisionerConfig = config.provisioner
-        try await lifecycle.prepareSource()
-        try await takeMacOSSlot()
+        try await prepareSource()
+        try await takeHolds()
         if let drain, !(await drain.enterBooting()) {
             logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
             return .drained
@@ -657,13 +713,17 @@ struct Runner: Sendable {
         }
     }
 
-    // A reload starts sand again, so the slot waits for that or for the end without a VM or a macOS slot, and a
-    // drain counts it as quiet.
-    private func waitForConfigChange(_ refusal: TartSizeRefusal) async throws -> Never {
-        logger.error("\(refusal.localizedDescription); \(vmName) boots no VM until the config is reloaded or sand restarts")
+    static func parkLine(_ refusal: TartSizeRefusal, vm: String) -> String {
+        "\(refusal.localizedDescription); \(vm) boots no VM until the config is reloaded or sand restarts"
+    }
+
+    // A reload starts sand again, so the slot waits for that or for the end without a VM, a macOS slot or memory, and
+    // a drain counts it as quiet.
+    private func waitForConfigChange(_ line: String) async throws -> Never {
+        logger.error(line)
         await reportFinished()
         await drain?.iterationFinished(counted: false)
-        await macOSSlots?.release(.warm(vmName))
+        await releaseHolds()
         while true {
             try await Task.sleep(for: .seconds(3_600))
         }
@@ -733,6 +793,11 @@ struct Runner: Sendable {
 }
 
 private struct StoppedDuringRun: Error {}
+
+// What keeps a warm entry from booting until the config is reloaded or sand restarts, as its log line.
+private struct WarmParked: Error {
+    let line: String
+}
 
 private final class Flag: Sendable {
     private let state = Mutex(false)

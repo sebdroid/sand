@@ -143,6 +143,16 @@ actor MacOSSlots {
         foreign = names.subtracting(heldNames).sorted()
     }
 
+    // Whether a warm entry holds its slot or gets one once on-demand and kept VMs end, without waiting for another warm
+    // entry to end.
+    func isInLine(_ name: String) -> Bool {
+        if held.contains(.warm(name)) {
+            return true
+        }
+        let warmHeld = held.filter { if case .warm = $0 { true } else { false } }.count
+        return (pendingWarm.firstIndex(of: name) ?? pendingWarm.count) < capacity - warmHeld
+    }
+
     func freeForOnDemand() -> Int {
         max(0, capacity - held.count - pendingWarm.count - foreign.count)
     }
