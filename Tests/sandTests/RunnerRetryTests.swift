@@ -59,7 +59,7 @@ struct RunnerRetryTests {
         #expect(fake.clones == clones, "no further clone after cancel")
     }
 
-    // Stage 3v on the real host: tart refused a disk smaller than the image's, and the boot was retried with backoff.
+    // In testing, tart refused a disk smaller than the image's, and the boot was retried with backoff.
     @Test(arguments: [nil, 1] as [Int?])
     func aSizeTartRefusesIsOneConfigErrorAndTheWarmSlotWaitsWithoutRetrying(stopAfter: Int?) async throws {
         let lines = try LogLines()

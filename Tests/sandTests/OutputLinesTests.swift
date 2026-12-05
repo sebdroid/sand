@@ -107,10 +107,10 @@ struct OutputLinesTests {
             "√ Connected to GitHub",
             "",
             "Current runner version: '2.330.0'",
-            "2026-12-04 10:00:00Z: Listening for Jobs",
+            "2026-01-01 10:00:00Z: Listening for Jobs",
             "noise",
-            "2026-12-04 10:00:03Z: Running job: build",
-            "2026-12-04 10:00:09Z: Job build completed with result: Succeeded"
+            "2026-01-01 10:00:03Z: Running job: build",
+            "2026-01-01 10:00:09Z: Job build completed with result: Succeeded"
         ].joined(separator: "\n") + "\n"
         let pipe = Pipe()
         let drain = PipeDrain(pipe: pipe, limit: nil, lines: stream.lines)

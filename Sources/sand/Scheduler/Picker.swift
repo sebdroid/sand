@@ -216,7 +216,7 @@ struct PickerDecision: Sendable, Equatable {
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
 enum Picker {
     static let idleWhileWaiting: Duration = .seconds(60)
-    // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in the live tests), so
+    // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in testing), so
     // only a listing confirmed this long after a take is trusted to show it.
     static let takeSettle: Duration = .seconds(10)
 

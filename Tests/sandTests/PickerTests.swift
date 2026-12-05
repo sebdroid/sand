@@ -510,22 +510,22 @@ struct PickerTests {
         #expect(registeringLeftOver.stops.map(\.kind) == [.notNeeded])
     }
 
-    // The real host: od2 had booted for 28 s when od1 started for the same job, and both read booting.
+    // In testing, od2 had booted for 28 s when od1 started for the same job, and both read booting.
     @Test func ofTwoRunnersInOnePhaseTheOneBootedLastIsStoppedWhateverTheirNames() {
         let decision = pick(
             routes: [route(0)],
-            jobs: [job(2022275072, route: 0, age: 57)],
+            jobs: [job(700000006, route: 0, age: 57)],
             runners: [
                 runner("type0-od1", route: 0, .booting, started: 3_600),
                 runner("type0-od2", route: 0, .booting, started: 3_572),
             ]
         )
 
-        #expect(reason(decision, job: 2022275072) == "served by type0-od2 (booting)")
+        #expect(reason(decision, job: 700000006) == "served by type0-od2 (booting)")
         #expect(decision.stops == [PickerDecision.Stop(
             runnerID: "type0-od1",
             kind: .notNeeded,
-            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 2022275072 goes to type0-od2 (booting, started 28s ago), not to this one (booting, started 0s ago)"
+            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 700000006 goes to type0-od2 (booting, started 28s ago), not to this one (booting, started 0s ago)"
         )])
 
         let phaseFirst = pick(
@@ -715,10 +715,10 @@ struct PickerTests {
         #expect(reason(decision, job: 4) == "no free macOS slot")
     }
 
-    // The real host: warm1 read starting 23 s into its boot, od1 read booting 41 s into its own and was unpacking.
+    // In testing, warm1 read starting 23 s into its boot, od1 read booting 41 s into its own and was unpacking.
     @Test func aWarmRunnerThatIsStartingIsAsFarAlongAsItsBootAndOnlyAheadMakesAnOnDemandRunnerSurplus() {
         let routes = [route(0, warm: 1, maxRunners: 2)]
-        let jobs = [job(2022726727, route: 0, age: 57)]
+        let jobs = [job(700000007, route: 0, age: 57)]
         let behind = pick(
             routes: routes,
             jobs: jobs,
@@ -729,7 +729,7 @@ struct PickerTests {
             free: 1
         )
 
-        #expect(reason(behind, job: 2022726727) == "served by type0-od1 (booting)")
+        #expect(reason(behind, job: 700000007) == "served by type0-od1 (booting)")
         #expect(behind.stops.isEmpty)
         #expect(behind.boots.isEmpty)
 
@@ -743,11 +743,11 @@ struct PickerTests {
             free: 1
         )
 
-        #expect(reason(ahead, job: 2022726727) == "served by type0-warm1 (starting)")
+        #expect(reason(ahead, job: 700000007) == "served by type0-warm1 (starting)")
         #expect(ahead.stops == [PickerDecision.Stop(
             runnerID: "type0-od1",
             kind: .notNeeded,
-            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 2022726727 goes to type0-warm1 (starting, started 41s ago), not to this one (booting, started 23s ago)"
+            reason: "stop type0-od1: no queued job left for it on type0 on work (route 0) (1 queued, 2 booting or idle runners); job 700000007 goes to type0-warm1 (starting, started 41s ago), not to this one (booting, started 23s ago)"
         )])
 
         let tied = pick(
@@ -760,7 +760,7 @@ struct PickerTests {
             free: 1
         )
 
-        #expect(reason(tied, job: 2022726727) == "served by type0-od1 (booting)")
+        #expect(reason(tied, job: 700000007) == "served by type0-od1 (booting)")
         #expect(tied.stops.isEmpty)
     }
 
