@@ -531,6 +531,36 @@ struct HostSetupFilesTests {
         #expect(guide.contains("```xml\n\(plist)```\n"))
     }
 
+    @Test func theEC2GuideShowsThePfRulesAndTheirJobAsTheyAre() throws {
+        let guide = try Self.guide("ec2-mac.md")
+        let rules = try String(contentsOf: Self.directory.appendingPathComponent("sand-guest-imds.pf"), encoding: .utf8)
+        let plist = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.pf-guest-imds.plist"), encoding: .utf8)
+
+        #expect(guide.contains("```text\n\(rules)```\n"))
+        #expect(guide.contains("```xml\n\(plist)```\n"))
+    }
+
+    @Test func theEC2GuidesChecksumCommandListsEveryFileThatUserDataChecks() throws {
+        let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        let listed = Set(sums.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) })
+        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.contains("> SHA256SUMS") })
+        let command = try #require(block.replacingOccurrences(of: "\\\n", with: " ").components(separatedBy: "\n").first { $0.contains("> SHA256SUMS") })
+        let words = command.split(separator: " ").map(String.init)
+        let named = words.dropFirst(3).dropLast(2)
+
+        #expect(words.prefix(3) == ["shasum", "-a", "256"] && words.suffix(2) == [">", "SHA256SUMS"], "\(command)")
+        #expect(named.count == listed.count && Set(named) == listed, "\(command)")
+    }
+
+    // A pasted block runs every line even after one fails, so a failed check must leave the script unrunnable.
+    @Test func theEC2GuideMakesTheBootstrapRunnableOnlyAfterItsFilesPassTheirChecksums() throws {
+        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let download = try #require(blocks.first { $0.contains("shasum -a 256 -c SHA256SUMS") })
+
+        #expect(download.contains("\nFILES_SHA256=<"))
+        #expect(download.contains("\necho \"$FILES_SHA256  SHA256SUMS\" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS && chmod 755 sand-host-bootstrap.sh\n"))
+    }
+
     // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
     @Test func theHeadlessGuideInstallsNothingAfterAFailedChecksumOrValidation() throws {
         let blocks = Self.codeBlocks(try Self.guide("headless-mac.md"))
