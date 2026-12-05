@@ -100,7 +100,7 @@ struct ServeLoop: Sendable {
         let sleeper = Task { try? await sleep(limit) }
         let first = Mutex<Bool?>(nil)
         let stopped = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            func finish(_ value: Bool) {
+            @Sendable func finish(_ value: Bool) {
                 let resume = first.withLock { taken -> Bool in
                     guard taken == nil else {
                         return false
