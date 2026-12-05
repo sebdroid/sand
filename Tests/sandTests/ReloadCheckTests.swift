@@ -51,6 +51,17 @@ import Testing
         #expect(config.runners.map(\.name) == ["slot"])
     }
 
+    @Test func aTypeLargerThanThisMacsMemoryStillPasses() async throws {
+        let root = Self.newRoot()
+        let yaml = try onDemand(root).replacingOccurrences(of: "vm: { source: { type: local, name: golden } }", with: "vm: { source: { type: local, name: golden }, hardware: { ramGb: 4096 } }")
+        #expect(yaml.contains("ramGb: 4096"))
+
+        guard case .valid = await checker(root).check(snapshot(yaml), holdsStateLock: false) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+    }
+
     // A token rotated at the source is read again at each reload, so one that cannot be read keeps the running config.
     @Test func aCandidateWhoseSecretCannotBeReadIsRefusedAsAHostProblem() async throws {
         let root = Self.newRoot()

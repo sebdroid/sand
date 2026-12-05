@@ -91,6 +91,7 @@ struct Doctor: AsyncParsableCommand {
         var issues = loaded.issues
         var keys = GitHubAppKeys()
         if let config = loaded.config {
+            Self.memoryLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
             let toolCache = toolCacheDisk.doctorReport(config)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
@@ -110,10 +111,18 @@ struct Doctor: AsyncParsableCommand {
             auth: { try DoctorJobs.appAuth($0, keys: keys) },
             guest: { detector.guest(for: $0) },
             clock: jobs.clock,
-            stateDirectory: jobs.stateDirectory
+            stateDirectory: jobs.stateDirectory,
+            memory: (.thisMac, detector)
         )
         checked.lines.forEach(report)
         return issues + checked.issues
+    }
+
+    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostMemory) -> [String] {
+        guard config.resolvedMemoryCheck else {
+            return ["- memory: \(MemoryPlan.checkOffLine)"]
+        }
+        return MemoryPlan(config: config, detector: detector, host: host).doctorLines
     }
 
     func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
@@ -130,6 +139,7 @@ struct Doctor: AsyncParsableCommand {
             let validator = ConfigValidator(detector: detector)
             var issues = validator.validate(config)
             issues.append(contentsOf: validator.validateMacOSGuests(config))
+            issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             issues.append(contentsOf: Self.checkRunnerShare(config))

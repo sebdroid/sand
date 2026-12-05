@@ -379,6 +379,39 @@ struct DoctorJobsTests {
         #expect(issues.isEmpty)
     }
 
+    @Test func aRunningSandRunsMemoryIsListedAndNotedOnAJobWhoseVMDoesNotFit() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        let tartHome = directory.deletingLastPathComponent().appendingPathComponent("tart")
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+        for (path, mb) in [("vms/macos-27-od1", 12288), ("cache/OCIs/ghcr.io/cirruslabs/macos-27-xcode/latest", 8192)] {
+            let url = tartHome.appendingPathComponent(path).appendingPathComponent("config.json")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+        }
+        func lines(memory: (host: HostMemory, detector: GuestOSDetector)?) async -> [String] {
+            await DoctorJobs.run(
+                config: fixture.config,
+                session: fixture.session,
+                auth: { _ in MockAuth() },
+                guest: { $0.guestOverride },
+                clock: fixture.manual.clock,
+                stateDirectory: directory,
+                isRunning: { _ in true },
+                memory: memory
+            ).lines
+        }
+
+        let found = await lines(memory: (HostMemory(physicalMb: 16384), GuestOSDetector(tartHome: tartHome)))
+
+        #expect(found.contains("    memory: sand run holds 12 of the 16 GB for guests (warm 0 GB; macos-27-od1 12 GB)"))
+        #expect(found.contains { $0.contains("-> macos-27 on work (ios), organization ios") && $0.hasSuffix("; needs 8 GB, 4 GB of 16 GB for guests free now") })
+
+        let roomy = await lines(memory: (HostMemory(physicalMb: 32768), GuestOSDetector(tartHome: tartHome)))
+        #expect(!roomy.contains { $0.contains("for guests free now") })
+        #expect(await lines(memory: nil).allSatisfy { !$0.contains("memory") })
+    }
+
     @Test func endedDelaysAndBackoffsAreNotAddedToAJob() async throws {
         let fixture = try organization()
         var state = pacedState()
