@@ -48,6 +48,7 @@ protocol RunnerRegistrations: Sendable {
 struct RegistrationApp: Sendable {
     let host: GitHubHost
     let auth: GitHubAuthenticating
+    var log: (@Sendable (LogLevel, String) -> Void)? = nil
 }
 
 // One GitHubService per API URL, App and scope, sharing the credential cache and holds with the demand
@@ -151,7 +152,8 @@ actor GitHubRegistrations: RunnerRegistrations {
             host: registrationApp.host,
             credentials: credentials,
             holds: holds,
-            cachePolicy: .reloadIgnoringLocalCacheData
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            log: registrationApp.log
         )
         services[key] = service
         return service

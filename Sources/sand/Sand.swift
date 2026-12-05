@@ -102,12 +102,21 @@ struct Run: AsyncParsableCommand {
         let current = CurrentRun()
         let shutdownLogger = Logger(label: "sand.shutdown", minimumLevel: level, sink: logSink)
         let signalHandler = SignalHandler(signals: [SIGINT, SIGTERM], logger: shutdownLogger, timeout: 45) {
+            // A key reload runs in its own process group, which the signal does not reach.
+            KeyCommandGroups.shared.cancelAll()
             await current.stop()
         }
         let loop = ServeLoop(
             controller: controller,
             makeSetup: { config, carriedRuns in
-                try await RunSetup.make(
+                let keys: GitHubAppKeys
+                do {
+                    keys = try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { guestDetector.guest(for: $0) }))
+                } catch let failure as CommandFailure {
+                    failure.problems.forEach { logger.error($0) }
+                    throw failure
+                }
+                return try await RunSetup.make(
                     config: config,
                     only: only,
                     level: level,
@@ -115,6 +124,7 @@ struct Run: AsyncParsableCommand {
                     processRunner: processRunner,
                     guestDetector: guestDetector,
                     stateDirectory: stateDirectory,
+                    keys: keys,
                     carriedRuns: carriedRuns,
                     logger: logger
                 )
@@ -197,7 +207,7 @@ struct Run: AsyncParsableCommand {
         if let refusal = result.nothingToServe {
             throw CommandFailure(problems: ["\(Config.expandPath(path)): \(refusal)"])
         }
-        return result.warnings
+        return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 
     static func dryRun(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {

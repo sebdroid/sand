@@ -121,6 +121,40 @@ import Testing
         }
     }
 
+    // The command writes its pid into a fifo and then waits, so reading the fifo returns once it runs.
+    @Test func aReplacementStopsARunningKeyCommandAndAFailedOneLetsKeysLoadAgain() async {
+        let folder = TemporaryFolders.path("replace-key").path
+        await #expect(processExitsWith: .exitCode(0)) { [folder = folder as String] in
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            let fifo = folder + "/pid"
+            guard mkfifo(fifo, 0o600) == 0 else {
+                exit(40)
+            }
+            let groups = KeyCommandGroups(guardsSignals: false)
+            let command = PrivateKeyCommand(killGrace: 1, groups: groups)
+            let running = Task { try await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
+            let text = FileHandle(forReadingAtPath: fifo).map { String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) } ?? ""
+            guard let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                exit(41)
+            }
+            let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60, keyCommands: groups) {}
+            let outcome = handler.replaceProcess {
+                var info = siginfo_t()
+                guard waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid else {
+                    exit(42)
+                }
+                return ENOENT
+            }
+            guard outcome == .failed(ENOENT), case .failure = await running.result else {
+                exit(43)
+            }
+            guard (try? await command.run(program: "/usr/bin/printf", arguments: ["x"])) == Array("x".utf8) else {
+                exit(44)
+            }
+            exit(0)
+        }
+    }
+
     @Test func aFailedReplacementPutsTheSignalHandlersBack() async {
         await #expect(processExitsWith: .exitCode(143)) {
             let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {}

@@ -87,6 +87,24 @@ struct DemandClientKey: Sendable, Equatable {
 enum DemandCredential {
     case server(Config.GitHubServer)
     case runner(GitHubProvisionerConfig)
+
+    var app: GitHubApp? {
+        switch self {
+        case .server(let server):
+            return server.app
+        case .runner(let github):
+            return github.app
+        }
+    }
+
+    var keySource: GitHubAppKeySource? {
+        switch self {
+        case .server(let server):
+            return server.privateKeySource
+        case .runner(let github):
+            return github.privateKeySource
+        }
+    }
 }
 
 extension GitHubDemandClient {
@@ -172,6 +190,7 @@ actor GitHubDemandClient {
     private let credentials: GitHubCredentialCache
     private let holds: GitHubHolds
     private let clock: DemandClock
+    private let log: (@Sendable (LogLevel, String) -> Void)?
 
     private var memories: [Int: InstallationMemory] = [:]
     private var details: [Int: InstallationDetails] = [:]
@@ -202,7 +221,8 @@ actor GitHubDemandClient {
         guest: (Config.VM) -> GuestOS?,
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
-        clock: DemandClock
+        clock: DemandClock,
+        log: (@Sendable (LogLevel, String) -> Void)? = nil
     ) throws {
         let servers = entries.map { config.github[$0] }
         let runners = runnerEntries.compactMap { index in config.runners[index].provisioner.github.map { (name: config.runners[index].name, github: $0) } }
@@ -229,6 +249,7 @@ actor GitHubDemandClient {
         self.credentials = credentials
         self.holds = holds
         self.clock = clock
+        self.log = log
     }
 
     static func decoder() -> JSONDecoder {
@@ -466,7 +487,24 @@ actor GitHubDemandClient {
         }
     }
 
+    // A 401 can mean the key was deleted on GitHub, so the key is loaded again once, as GitHubService does.
     private func sendWithJWT(method: String, path: String, urgent: Bool = false) async throws -> Exchange {
+        let generation = auth.keyGeneration
+        let exchange = try await sendSignedOnce(method: method, path: path, urgent: urgent)
+        guard exchange.response?.status == 401 else {
+            return exchange
+        }
+        let reload = await auth.reloadKey(rejectedGeneration: generation)
+        if let line = reload?.logLine {
+            log?(line.level, line.message)
+        }
+        guard reload?.outcome == .replaced else {
+            return exchange
+        }
+        return try await sendSignedOnce(method: method, path: path, urgent: urgent)
+    }
+
+    private func sendSignedOnce(method: String, path: String, urgent: Bool) async throws -> Exchange {
         let jwt: String
         do {
             jwt = try auth.token(now: clock.date())

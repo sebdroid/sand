@@ -88,6 +88,20 @@ With either store, the role also needs `kms:Decrypt` on the key if you encrypt w
 
 Use `@RUNNER_PREFIX@` in `runnerName` and `name` in `sand.yml`; the `configure` phase replaces it with `--runner-prefix` so names are unique across hosts. Point `privateKeyPath` at `~/.config/sand/github-app.pem`.
 
+### Loading the key without a file
+
+The `configure` phase fetches the GitHub App key into `~/.config/sand/github-app.pem`, and `privateKeyPath` points sand at that file. A host that would rather not keep the key in a file can set `privateKeyCommand` instead, and sand then runs the AWS CLI to fetch the key whenever it loads it, which is at start, at a reload and when GitHub rejects the App's token. The AWS CLI gets the instance role's credentials from instance metadata ([credential precedence](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)):
+
+```yaml
+privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, <region>, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
+```
+
+The role needs `secretsmanager:GetSecretValue` on that secret, which the Secrets Manager policy above grants, or `ssm:GetParameter` for the Parameter Store command in [key-stores.md](key-stores.md), and `kms:Decrypt` as well for a customer managed key. Keep `--region` in the command: the AWS CLI needs a region, and it takes one from `--region`, `AWS_REGION`, `AWS_DEFAULT_REGION` or a profile ([how the AWS CLI picks the region](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-troubleshooting.html)), none of which the [job definition](ec2-mac/dev.sand.runner.plist) sets. Use the path that `command -v aws` prints on the host for the program, and run `sand doctor --config ~/sand.yml` as the run user to try the command before you restart sand.
+
+This choice also decides which row of the table under [Instance metadata](#instance-metadata) the host is in. sand runs the command every time it loads the key, so the metadata service has to stay on for as long as sand runs. The role's credentials are then behind the metadata address the whole time, that role can read the key, and the [block](#blocking-guests-from-the-metadata-address) is what keeps guests away from both. A host that fetches the key into a file once can turn the metadata service off afterwards, and then there is nothing behind that address for a guest to take. So the command keeps the key off the host's disk, and the file lets you take the role away from the host while it runs jobs.
+
+The setup script keeps handling the key file as before. With `--ssm-prefix`, `--secrets-prefix` or `--key-secret`, `configure` still writes `~/.config/sand/github-app.pem`, which sand then does not read, and with only `--config-secret` it stops unless that file exists. To keep no key file on the host, put a `sand.yml` that sets `privateKeyCommand` at `~/sand.yml` yourself and run `configure` without any of those options.
+
 ## An example config
 
 This `sand.yml` boots Linux and macOS runners on demand for one organization on a GitHub Enterprise Cloud server with data residency, and runs both on Softnet with `softnetBlockHost`, so that jobs reach the internet but neither the instance metadata nor services on the Mac itself (see [Blocking guests from the metadata address](#blocking-guests-from-the-metadata-address)). Replace the server, the App's client ID, the organization and the runner group with your own. The host needs Softnet, so pass `--softnet` to the `install` phase (`SOFTNET=1` in `user-data.sh`). The `softnetBlockHost` rules have run on a real EC2 Mac with Linux and macOS guests, as [Keeping jobs away from the Mac](guest-host-isolation.md) describes. The example needs no `@RUNNER_PREFIX@`, and the advice above about it applies to `runners` entries: each runner of a type registers under the type's name with a random suffix of five hex characters, and the type's name is also one of its labels, so a prefix in it would give every host different labels. The same file is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests load and validate it.
@@ -115,6 +129,8 @@ github:
     organizations: [my-org]
     runnerGroup: sand
 ```
+
+The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) has what those and smaller sizes took on a `mac2-m2.metal` instance, and how to pick sizes and `maxRunners` for the instance you choose.
 
 ### Sharing the unpacked runner
 

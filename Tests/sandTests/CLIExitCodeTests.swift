@@ -60,7 +60,7 @@ struct CLIExitCodeTests {
             (Runner.RunnerError.iterationFailed(.ipNotReady), "Error: run did not complete: ip not ready"),
             (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "boom\n", command: ["tart", "pull"]), "Error: tart exited with code 1: boom"),
             (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "first\n  second\n\n", command: ["tart", "pull"]), "Error: tart exited with code 1: first; second"),
-            (GitHubAuthError.invalidPrivateKeyFile(path: "/k.pem", reason: "no PEM BEGIN line found"), "Error: invalid GitHub App private key /k.pem: no PEM BEGIN line found"),
+            (GitHubAppKeyError.notAKey(subject: "/k.pem", reason: "no PEM BEGIN line found"), "Error: /k.pem is not an RSA private key: no PEM BEGIN line found"),
             (Runner.RunnerError.cannotCreateDirectory(path: "/a/b", reason: "read-only file system"), "Error: cannot create directory /a/b: read-only file system"),
             (GitHubServiceError.httpError(status: 401, url: "https://api.github.com/x", body: #"{"message":"Bad credentials"}"#), "Error: GitHub API returned 401 for https://api.github.com/x: Bad credentials"),
             (GitHubServiceError.httpError(status: 502, url: "https://api.github.com/x", body: "<html>\n</html>"), "Error: GitHub API returned 502 for https://api.github.com/x"),
@@ -282,17 +282,17 @@ struct CLIExitCodeTests {
         #expect(fake.lists == 0)
     }
 
-    @Test func doctorWarnsWhenDefaultConfigIsMissing() throws {
+    @Test func doctorWarnsWhenDefaultConfigIsMissing() async throws {
         let doctor = try Doctor.parse([])
-        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
+        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: false)
         #expect(issues.count == 1)
         #expect(issues.first?.severity == .warning)
     }
 
-    @Test func doctorFailsWhenExplicitConfigIsMissing() throws {
+    @Test func doctorFailsWhenExplicitConfigIsMissing() async throws {
         let doctor = try Doctor.parse(["--config", "/nonexistent/sand.yml"])
         #expect(doctor.config == "/nonexistent/sand.yml")
-        let issues = doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
+        let issues = await doctor.checkConfig(at: "/nonexistent/sand.yml", explicit: true)
         #expect(issues == [ConfigValidationIssue(severity: .error, message: "config file not found: /nonexistent/sand.yml")])
     }
 
@@ -312,16 +312,16 @@ struct CLIExitCodeTests {
         #expect(doctor.config == nil)
     }
 
-    @Test func doctorAcceptsValidConfig() throws {
+    @Test func doctorAcceptsValidConfig() async throws {
         let path = try writeTempFile(contents: runnerYAML()).path
         let doctor = try Doctor.parse(["--config", path])
-        #expect(doctor.checkConfig(at: path, explicit: true).isEmpty)
+        #expect(await doctor.checkConfig(at: path, explicit: true).isEmpty)
     }
 
-    @Test func doctorReportsKeyPathForLoadErrors() throws {
+    @Test func doctorReportsKeyPathForLoadErrors() async throws {
         let path = try writeTempFile(contents: "runners: [\n").path
         let doctor = try Doctor.parse(["--config", path])
-        let issues = doctor.checkConfig(at: path, explicit: true)
+        let issues = await doctor.checkConfig(at: path, explicit: true)
         #expect(issues == [ConfigValidationIssue(severity: .error, message: loadFailure(path)?.problems.first ?? "")])
         #expect(issues.first?.message.hasPrefix("\(path): line 2, column 1: not valid YAML") == true)
     }

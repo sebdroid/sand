@@ -71,7 +71,8 @@ github:
   - name: work
     serverUrl: https://example.ghe.com
     appId: 42
-    privateKeyPath: ~/.config/sand/work.pem
+    # Instead of privateKeyPath: a program and its arguments, run without a shell, that print the key.
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/work-app-key, --query, SecretString, --output, text]
     organizations: [ios, platform]
 
 # Today's entries keep working unchanged. warm: 0 moves one to on demand for its one target.

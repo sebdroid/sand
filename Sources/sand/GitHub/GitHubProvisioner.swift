@@ -1,3 +1,5 @@
+import Foundation
+
 struct GitHubProvisionerConfig: Decodable, Sendable {
     enum Registration: String, ConfigEnum, Sendable {
         case jit
@@ -8,7 +10,8 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
     let clientId: String?
     let organization: String
     let repository: String?
-    var privateKeyPath: String
+    var privateKeyPath: String?
+    var privateKeyCommand: [String]?
     let runnerName: String
     let extraLabels: [String]?
     let runnerGroup: String?
@@ -28,7 +31,8 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         clientId: String? = nil,
         organization: String,
         repository: String?,
-        privateKeyPath: String,
+        privateKeyPath: String?,
+        privateKeyCommand: [String]? = nil,
         runnerName: String,
         extraLabels: [String]?,
         runnerGroup: String? = nil,
@@ -40,11 +44,38 @@ struct GitHubProvisionerConfig: Decodable, Sendable {
         self.organization = organization
         self.repository = repository
         self.privateKeyPath = privateKeyPath
+        self.privateKeyCommand = privateKeyCommand
         self.runnerName = runnerName
         self.extraLabels = extraLabels
         self.runnerGroup = runnerGroup
         self.serverUrl = serverUrl
         self.registration = registration
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            appId: try container.decodeIfPresent(Int.self, forKey: .appId),
+            clientId: try container.decodeIfPresent(String.self, forKey: .clientId),
+            organization: try container.decode(String.self, forKey: .organization),
+            repository: try container.decodeIfPresent(String.self, forKey: .repository),
+            privateKeyPath: try container.decodeIfPresent(String.self, forKey: .privateKeyPath),
+            privateKeyCommand: try GitHubAppKeySource.decodeCommand(container, forKey: .privateKeyCommand),
+            runnerName: try container.decode(String.self, forKey: .runnerName),
+            extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
+            runnerGroup: try container.decodeIfPresent(String.self, forKey: .runnerGroup),
+            serverUrl: try container.decodeIfPresent(String.self, forKey: .serverUrl),
+            registration: try container.decodeIfPresent(Registration.self, forKey: .registration)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case appId, clientId, organization, repository, privateKeyPath, privateKeyCommand
+        case runnerName, extraLabels, runnerGroup, serverUrl, registration
+    }
+
+    var privateKeySource: GitHubAppKeySource? {
+        GitHubAppKeySource(path: privateKeyPath, command: privateKeyCommand)
     }
 }
 

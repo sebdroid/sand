@@ -71,7 +71,7 @@ struct RunTests {
         func key(_ name: String) throws -> String {
             let url = root.appendingPathComponent("keys/\(name).pem")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("not a real key".utf8).write(to: url)
+            try Data(testKeyPEM.utf8).write(to: url)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return url.path
         }
@@ -82,7 +82,8 @@ struct RunTests {
         }
 
         func make(_ config: Config, only: [String] = []) async throws -> RunSetup {
-            try await RunSetup.make(
+            let detector = detector
+            return try await RunSetup.make(
                 config: config,
                 only: only,
                 level: .critical,
@@ -90,6 +91,7 @@ struct RunTests {
                 processRunner: host,
                 guestDetector: detector,
                 stateDirectory: stateDirectory,
+                keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { detector.guest(for: $0) })),
                 demandSession: FakeGitHubSession(),
                 logger: logger
             )
@@ -249,14 +251,14 @@ struct RunTests {
         _ = holder
     }
 
-    @Test func aReloadCheckRefusedByAnotherRunsStateLockExitsAsAHostProblem() throws {
+    @Test func aReloadCheckRefusedByAnotherRunsStateLockExitsAsAHostProblem() async throws {
         let s = try Setup()
         let holder = try OnDemandStateStore.open(directory: s.stateDirectory)
         let config = try s.config(Self.mixed)
         let detector = s.detector
 
-        let failure = #expect(throws: CommandFailure.self) {
-            try RunSetup.preflight(config: config, only: [], guest: { detector.guest(for: $0) }, stateDirectory: s.stateDirectory, holdsStateLock: false, logger: s.logger)
+        let failure = await #expect(throws: CommandFailure.self) {
+            try await RunSetup.preflight(config: config, only: [], guest: { detector.guest(for: $0) }, stateDirectory: s.stateDirectory, holdsStateLock: false, logger: s.logger)
         }
 
         #expect(failure?.problems == [RunStateError.locked(holder: "pid \(getpid())").description])
@@ -330,7 +332,7 @@ struct RunTests {
         let s = try Setup()
         let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)
             .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: try s.key("dotcom"))
-            .replacingOccurrences(of: "~/.config/sand/work.pem", with: try s.key("work"))
+            .replacing(#/privateKeyCommand: \[.*\]/#, with: "privateKeyCommand: [/bin/cat, \(try s.key("work"))]")
             .replacingOccurrences(of: "~/.config/sand/other.pem", with: try s.key("other"))
         let config = try load(yaml)
 

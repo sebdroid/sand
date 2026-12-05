@@ -50,7 +50,7 @@ struct Destroy: AsyncParsableCommand {
             stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
             registrations: {
                 GitHubRegistrations(
-                    apps: RecordCleanup.registrationApps(config: config, logger: logger),
+                    apps: await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), logger: logger),
                     session: GitHubTransport.makeDemandSession(),
                     credentials: GitHubCredentialCache(),
                     holds: GitHubHolds()
@@ -68,7 +68,7 @@ struct Destroy: AsyncParsableCommand {
         validationErrors: [String],
         tart: Tart,
         stateDirectory: URL,
-        registrations: () -> RunnerRegistrations,
+        registrations: () async -> RunnerRegistrations,
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
@@ -92,7 +92,7 @@ struct Destroy: AsyncParsableCommand {
                     config: config,
                     tart: tart,
                     directory: stateDirectory,
-                    registrations: registrations(),
+                    registrations: await registrations(),
                     deadline: deadline,
                     logger: logger
                 )

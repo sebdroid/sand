@@ -122,6 +122,8 @@ struct GitHubService: Sendable {
     let host: GitHubHost
     let credentials: GitHubCredentialCache
     let holds: GitHubHolds?
+    // Where a reload of the App's key is logged.
+    let log: (@Sendable (LogLevel, String) -> Void)?
     private let transport: GitHubTransport
 
     // With holds, every call checks and records the hold of its counter: the installation lookup and the
@@ -134,7 +136,8 @@ struct GitHubService: Sendable {
         host: GitHubHost,
         credentials: GitHubCredentialCache = GitHubCredentialCache(),
         holds: GitHubHolds? = nil,
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        log: (@Sendable (LogLevel, String) -> Void)? = nil
     ) {
         self.auth = auth
         self.session = session
@@ -143,6 +146,7 @@ struct GitHubService: Sendable {
         self.host = host
         self.credentials = credentials
         self.holds = holds
+        self.log = log
         transport = GitHubTransport(host: host, session: session, cachePolicy: cachePolicy)
     }
 
@@ -284,16 +288,31 @@ struct GitHubService: Sendable {
     }
 
     private func lookUpInstallationID() async throws -> Int {
-        let token = try auth.token(now: Date())
-        let response: InstallationResponse = try await request(path: installationPath(), method: "GET", token: token, key: key(.app, nil))
+        let response: InstallationResponse = try await appRequest(path: installationPath(), method: "GET")
         return response.id
     }
 
     private func mintAccessToken(installationId: Int) async throws -> GitHubCredentialCache.AccessToken {
-        let token = try auth.token(now: Date())
-        let response: AccessTokenResponse = try await request(path: "/app/installations/\(installationId)/access_tokens", method: "POST", token: token, key: key(.app, nil))
+        let response: AccessTokenResponse = try await appRequest(path: "/app/installations/\(installationId)/access_tokens", method: "POST")
         let expiresAt = response.expiresAt.flatMap { try? Date($0, strategy: .iso8601) }
         return GitHubCredentialCache.AccessToken(value: response.token, expiresAt: expiresAt)
+    }
+
+    // A 401 on a request signed with the App token can mean the key was deleted on GitHub, so the key is loaded again once.
+    private func appRequest<T: Decodable>(path: String, method: String) async throws -> T {
+        let generation = auth.keyGeneration
+        do {
+            return try await request(path: path, method: method, token: auth.token(now: Date()), key: key(.app, nil))
+        } catch GitHubServiceError.httpError(status: 401, let url, let body) {
+            let reload = await auth.reloadKey(rejectedGeneration: generation)
+            if let line = reload?.logLine {
+                log?(line.level, line.message)
+            }
+            guard reload?.outcome == .replaced else {
+                throw GitHubServiceError.httpError(status: 401, url: url, body: body)
+            }
+            return try await request(path: path, method: method, token: auth.token(now: Date()), key: key(.app, nil))
+        }
     }
 
     private func runnerGroupID(named name: String?, token: String, installation: Int) async throws -> Int {

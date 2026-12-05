@@ -371,12 +371,7 @@ final class ConfigValidator {
             if github.runnerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
             }
-            let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if keyPath.isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
-            } else if let problem = Self.privateKeyProblem(keyPath) {
-                issues.append(.init(severity: .error, message: problem))
-            }
+            validatePrivateKeySource(path: github.privateKeyPath, command: github.privateKeyCommand, prefix: "provisioner.config", issues: &issues)
             do {
                 let host = try GitHubHost(serverUrl: github.serverUrl)
                 if host.webURL.hasPrefix("http://") {
@@ -400,6 +395,39 @@ final class ConfigValidator {
                 issues.append(.init(severity: .warning, message: "provisioner.config.registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
             }
         }
+    }
+
+    // One entry's key source, whose settings sit under `prefix`, such as provisioner.config. Returns the key file when
+    // it is the source and can be read.
+    @discardableResult
+    func validatePrivateKeySource(path: String?, command: [String]?, prefix: String?, issues: inout [ConfigValidationIssue]) -> String? {
+        func error(_ message: String) {
+            issues.append(.init(severity: .error, message: message))
+        }
+        let entry = prefix.map { "\($0) " } ?? ""
+        let key = { (name: String) in prefix.map { "\($0).\(name)" } ?? name }
+        switch (path, command) {
+        case (.some, .some):
+            error("\(entry)sets both privateKeyPath and privateKeyCommand; set exactly one.")
+        case (nil, nil):
+            error("\(entry)needs one of privateKeyPath or privateKeyCommand.")
+        case let (path?, nil):
+            let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            if keyPath.isEmpty {
+                error("\(key("privateKeyPath")) must not be empty.")
+            } else if let problem = Self.privateKeyProblem(keyPath) {
+                error(problem)
+            } else {
+                return keyPath
+            }
+        case let (nil, command?):
+            if command.isEmpty {
+                error("\(key("privateKeyCommand")) must not be empty.")
+            } else if command[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                error("\(key("privateKeyCommand"))[0] (the program) must not be empty.")
+            }
+        }
+        return nil
     }
 
     func validateRunnerCache(_ vm: Config.VM, github: Bool, issues: inout [ConfigValidationIssue]) {
@@ -522,10 +550,10 @@ final class ConfigValidator {
     }
 
     private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        guard provisioner.type == .github, let github = provisioner.github else {
+        guard provisioner.type == .github, let github = provisioner.github, case let .file(path)? = github.privateKeySource else {
             return
         }
-        validatePrivateKeyPermissions(github.privateKeyPath, key: "provisioner.config.privateKeyPath", issues: &issues)
+        validatePrivateKeyPermissions(path, key: "provisioner.config.privateKeyPath", issues: &issues)
     }
 
     static func privateKeyProblem(_ keyPath: String) -> String? {

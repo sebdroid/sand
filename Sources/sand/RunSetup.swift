@@ -126,18 +126,14 @@ struct RunSetup: Sendable {
         store != nil
     }
 
-    // The parts of make that can throw, with no side effect but a lock taken and given back: what a reload checks
-    // before it gives up any runner. A process that holds the state file cannot take its lock a second time.
-    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) throws {
+    // The parts of make that can throw, with no side effect but a lock taken and given back and each key loaded and
+    // dropped: what a reload checks before it gives up any runner. A process that holds the state file cannot take
+    // its lock a second time. The keys come last, since loading one can run a command.
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws {
         let plan = RunPlan(config: config, only: only, guest: guest)
-        if plan.servesOnDemand {
-            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
-            for (_, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
-                _ = try DoctorJobs.appAuth(credential)
-            }
-        }
-        for warm in plan.warm {
-            _ = try githubService(for: warm.config.provisioner, credentials: GitHubCredentialCache())
+        let uses = try keyUses(config: config, only: only, guest: guest)
+        for warm in plan.warm where warm.config.provisioner.type == .github {
+            _ = try GitHubHost(serverUrl: warm.config.provisioner.github?.serverUrl)
         }
         if plan.servesOnDemand, !holdsStateLock {
             do {
@@ -145,6 +141,31 @@ struct RunSetup: Sendable {
             } catch let refusal as RunStateError {
                 throw CommandFailure(problems: [refusal.description])
             }
+        }
+        _ = try await loadKeys(uses)
+    }
+
+    // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
+    // every entry that uses it.
+    static func keyUses(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?) throws -> [GitHubAppKeys.Use] {
+        let plan = RunPlan(config: config, only: only, guest: guest)
+        var sources = Set(plan.warm.compactMap { warm in
+            warm.config.provisioner.type == .github ? warm.config.provisioner.github?.privateKeySource : nil
+        })
+        if plan.servesOnDemand {
+            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            sources.formUnion(try demandCredentials(config: config, routes: routes, guest: guest).compactMap { $0.1.keySource })
+        }
+        return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
+    }
+
+    // Each key is loaded once and only its SecKey kept. One that cannot be loaded stops the start, or refuses the
+    // reload, with the line sand doctor prints for it.
+    static func loadKeys(_ uses: [GitHubAppKeys.Use]) async throws -> GitHubAppKeys {
+        do {
+            return try await GitHubAppKeys.load(uses)
+        } catch {
+            throw CommandFailure(problems: [error.description])
         }
     }
 
@@ -168,6 +189,7 @@ struct RunSetup: Sendable {
         processRunner: ProcessRunning,
         guestDetector: GuestOSDetector,
         stateDirectory: URL,
+        keys: GitHubAppKeys,
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
         carriedRuns: [String: Int] = [:],
         logger: Logger
@@ -204,21 +226,24 @@ struct RunSetup: Sendable {
             let session = demandSession()
             let holds = GitHubHolds()
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            let schedulerLogger = makeLogger("sand.scheduler")
             var clients: [JobDemandSource] = []
             for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
+                let name = key.githubEntries.first.map(config.githubLabel) ?? key.runnerEntries.first.map { "runner \(config.runners[$0].name)" } ?? "?"
                 clients.append(try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
                     runnerEntries: key.runnerEntries,
                     session: session,
-                    auth: try DoctorJobs.appAuth(credential),
+                    auth: try DoctorJobs.appAuth(credential, keys: keys),
                     guest: guest,
                     credentials: credentials,
                     holds: holds,
-                    clock: .system
+                    clock: .system,
+                    log: { level, message in schedulerLogger.log(level, "\(name): \(message)") }
                 ))
             }
-            let schedulerLogger = makeLogger("sand.scheduler")
+            let registrationApps = await RecordCleanup.registrationApps(config: config, loaded: keys, logger: schedulerLogger)
             let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
             scheduler = OnDemandScheduler(
                 routes: routes,
@@ -232,7 +257,7 @@ struct RunSetup: Sendable {
                     return WarmRunnerInfo(vm: warm.config.name, routeIndex: routeIndex, apiURL: apiURL, scope: scope)
                 },
                 registrations: GitHubRegistrations(
-                    apps: RecordCleanup.registrationApps(config: config, logger: schedulerLogger),
+                    apps: registrationApps,
                     session: session,
                     credentials: credentials,
                     holds: holds
@@ -268,11 +293,12 @@ struct RunSetup: Sendable {
             let control = RunnerControl()
             coordinators.append(coordinator)
             controls.append(control)
-            let github = try githubService(for: runnerConfig.provisioner, credentials: credentials)
+            let log: @Sendable (LogLevel, String) -> Void = { level, message in logger.log(level, "runner \(logLabel): \(message)") }
+            let github = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, log: log)
             if let github {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
-            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, cachePolicy: .reloadIgnoringLocalCacheData).map(WarmRegistrations.init)
+            let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, cachePolicy: .reloadIgnoringLocalCacheData, log: log).map(WarmRegistrations.init)
             let carried = carriedRuns[logLabel] ?? 0
             let handle = WarmDrainHandle(
                 label: logLabel,
@@ -349,20 +375,22 @@ struct RunSetup: Sendable {
     private static func githubService(
         for provisioner: Config.Provisioner?,
         credentials: GitHubCredentialCache,
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+        keys: GitHubAppKeys,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        log: @escaping @Sendable (LogLevel, String) -> Void
     ) throws -> GitHubService? {
         guard let provisioner, provisioner.type == .github, let githubConfig = provisioner.github else {
             return nil
         }
-        let auth = try GitHubAuth(app: githubConfig.app ?? .appId(0), privateKeyPath: githubConfig.privateKeyPath)
         return GitHubService(
-            auth: auth,
+            auth: try keys.auth(app: githubConfig.app ?? .appId(0), source: githubConfig.privateKeySource),
             session: URLSession.shared,
             organization: githubConfig.organization,
             repository: githubConfig.repository,
             host: try GitHubHost(serverUrl: githubConfig.serverUrl),
             credentials: credentials,
-            cachePolicy: cachePolicy
+            cachePolicy: cachePolicy,
+            log: log
         )
     }
 }
