@@ -91,8 +91,8 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | --- | --- |
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
-| `sand run --dry-run` | Checks the config and pulls missing images without booting a VM. |
 | `sand run --only <name>` | Serves only the named runner type or `runners` entry. Repeat it to name more. |
+| `sand prepare` | Checks the config and pulls the missing images it names without booting a VM. It takes `--only` as `run` does. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
@@ -107,8 +107,8 @@ Every command takes `--config <path>`. Without it, sand looks for the config as 
 | 0 | Success, including a `run` that drained to a stop, or that was stopped by SIGTERM or SIGINT while no job was running, once the stop finished. |
 | 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
-| 78 | `run` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
-| 128 + N | Stopped by signal N while a job was running, while sand was still starting, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
+| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 128 + N | Stopped by signal N while a job was running, while sand was still starting, during `prepare`, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 
 On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub registrations before it exits. It gives up on the cleanup after 45 seconds, and one more signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
 

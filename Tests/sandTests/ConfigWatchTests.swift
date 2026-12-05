@@ -181,7 +181,7 @@ struct ConfigWatchTests {
         let run = try Run.parse(["--watch-config", "--dry-run"])
         #expect(run.watchConfig && run.dryRun)
         #expect(Run.helpMessage().contains("--watch-config"))
-        for help in [Validate.helpMessage(), Doctor.helpMessage(), Destroy.helpMessage()] {
+        for help in [Prepare.helpMessage(), Validate.helpMessage(), Doctor.helpMessage(), Destroy.helpMessage()] {
             #expect(!help.contains("--watch-config"))
         }
         #expect(throws: (any Error).self) { try Validate.parse(["--watch-config"]) }

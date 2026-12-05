@@ -38,7 +38,7 @@ expect_exit() {
 }
 
 sand_path=$PATH
-for command in run "run --dry-run" destroy; do
+for command in run prepare "run --dry-run" destroy; do
   if [ "$command" != destroy ]; then
     # destroy goes on to the real ~/.local/state/sand after a validation error; the unit tests cover its 78.
     expect_exit 78 "Error: $config: runner name must not be empty." $command --config "$config"
@@ -57,5 +57,6 @@ chmod +x "$workdir/bin/tart"
 sand_path="$workdir/bin"
 expect_exit 78 "Error: required commands not found in PATH: ssh, scp" run --config "$config"
 sand_path="$workdir/empty"
+expect_exit 78 "Error: required commands not found in PATH: tart" prepare --config "$config"
 expect_exit 78 "Error: required commands not found in PATH: tart" run --dry-run --config "$config"
 expect_exit 78 "Error: required commands not found in PATH: tart" destroy --config "$config"

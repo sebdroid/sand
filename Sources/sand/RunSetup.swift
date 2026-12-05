@@ -35,7 +35,7 @@ struct RunPlan {
     }
 
     // Every served runners entry as today, then each served type's image once.
-    static func dryRunSources(config: Config, only: [String]) -> [(label: String, source: Config.VMSource)] {
+    static func preparedSources(config: Config, only: [String]) -> [(label: String, source: Config.VMSource)] {
         var sources = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }.map { index, runner in
             (label: runner.name.isEmpty ? "runner\(index + 1)" : runner.name, source: runner.vm.source)
         }

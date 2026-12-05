@@ -373,7 +373,7 @@ struct RunTests {
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "not json")
     }
 
-    @Test func dryRunPreparesEachServedTypesImageOnce() async throws {
+    @Test func preparePullsEachServedTypesImageOnce() async throws {
         let s = try Setup()
         let config = try load("""
             runnerTypes:
@@ -390,13 +390,13 @@ struct RunTests {
                 provisioner: { type: script, config: { run: "true" } }
             """)
 
-        try await Run.dryRun(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger)
+        try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger)
 
         #expect(s.log.count("tart pull ghcr.io/acme/mac:latest") == 1)
         #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
         #expect(s.log.count("tart pull") == 2)
-        #expect(s.lines.count("dry-run: local source golden for box; skipping registry pull") == 1)
-        #expect(s.lines.count("dry-run: prepare source ghcr.io/acme/tool:latest for lint") == 1)
+        #expect(s.lines.count("prepare: local source golden for box; skipping registry pull") == 1)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/tool:latest for lint") == 1)
     }
 
     @Test func theImageCoordinatorCoversTheSourcesOfServedTypes() throws {

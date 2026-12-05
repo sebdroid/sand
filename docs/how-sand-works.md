@@ -6,7 +6,7 @@ This page covers behaviour that the [README](../README.md) leaves out because fe
 
 Without `--config`, every command uses `./sand.yml` when that file exists, and otherwise `config.yml` in sand's config folder. That folder is `$XDG_CONFIG_HOME/sand` when `XDG_CONFIG_HOME` is set to an absolute path, and `$HOME/.config/sand` otherwise. Only the config folder follows `XDG_CONFIG_HOME`. The record of on-demand runners is always in `~/.local/state/sand`, and the runner downloads are in `~/.cache/sand/actions-runner` unless `vm.cache.host` names another folder.
 
-When sand finds the file this way, `run` and `destroy` log its full path, `validate` names it in its first line, and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A reload keeps the file sand started with, because sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
+When sand finds the file this way, `run`, `prepare` and `destroy` log its full path, `validate` names it in its first line, and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A reload keeps the file sand started with, because sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
 
 ## Exit codes and error messages
 
@@ -19,8 +19,8 @@ The README's exit code table gives the meaning of each code. These cases need a 
 - Before sand serves, while it still checks its config at start, the first SIGINT stops it at once instead of draining.
 - A `run` whose routes all keep their VMs warm only logs a state file that another `sand run` holds or that cannot be read, and carries on.
 - A key that sand loads only to remove recorded runners is logged when it cannot be loaded, and never stops `run` or `destroy`, as [The state file](#the-state-file) explains.
-- `run` exits 64 when an `--only` name is not in the config. `validate` reports the same name as an error and exits 1.
-- Without `--config`, the config counts as missing when neither default file exists, so `run` and `destroy` exit 78.
+- `run` and `prepare` exit 64 when an `--only` name is not in the config. `validate` reports the same name as an error and exits 1.
+- Without `--config`, the config counts as missing when neither default file exists, so `run`, `prepare` and `destroy` exit 78.
 - SIGHUP never changes the exit code, because it starts a reload instead of stopping sand.
 
 When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
@@ -93,7 +93,7 @@ Every line about the drain starts with `drain to stop`: `drain to stop: started 
 
 ## Image pulls and macOS slots
 
-Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand run --dry-run` only pulls images that are missing.
+Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand prepare` only pulls images that are missing. `sand run --dry-run`, the upstream project's name for it, still works and logs that it is now `sand prepare`.
 
 `sand validate` and `sand doctor` warn when more than two warm VMs are macOS guests. In that check, a `runners` entry whose guest sand cannot tell is not counted, but a runner type whose guest it cannot tell counts as macOS.
 

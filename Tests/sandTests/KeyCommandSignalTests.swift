@@ -284,10 +284,8 @@ private final class PseudoTerminal {
 // A pull runs in its own process group, as every process Foundation starts does, so a terminal's Ctrl-C does not reach
 // it, and sand has to stop it.
 @Suite(.removesTemporaryFolders)
-struct DryRunSignalTests {
-    @Test func aSIGINTDuringADryRunPullStopsThePullAndExits130() async throws {
-        let directory = try TemporaryFolders.make("dry-run-signal")
-        let pidFile = directory.appendingPathComponent("pull.pid")
+struct PrepareProcessTests {
+    private func fakeTart(in directory: URL, pidFile: URL) throws -> URL {
         let bin = directory.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         let tart = bin.appendingPathComponent("tart")
@@ -298,22 +296,40 @@ struct DryRunSignalTests {
             exec /bin/sleep 600
             """.write(to: tart, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tart.path)
+        return bin
+    }
+
+    private func config(in directory: URL, source: String) throws -> URL {
         let config = directory.appendingPathComponent("sand.yml")
         try """
             runners:
               - name: mac-1
-                vm: { source: { type: oci, image: "ghcr.io/acme/macos:1" } }
+                vm: { source: \(source) }
                 provisioner: { type: script, config: { run: "true" } }
             """.write(to: config, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+        return config
+    }
 
+    private func sand(_ arguments: [String], home: URL, bin: URL) throws -> Process {
         let process = Process()
         process.executableURL = try sandExecutable()
-        process.arguments = ["run", "--dry-run", "--config", config.path]
-        process.environment = ["HOME": directory.path, "CFFIXED_USER_HOME": directory.path, "PATH": "\(bin.path):/usr/bin:/bin"]
+        process.arguments = arguments
+        process.environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "PATH": "\(bin.path):/usr/bin:/bin"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+        return process
+    }
+
+    @Test(arguments: [["prepare"], ["run", "--dry-run"]])
+    func aSIGINTDuringAPullStopsThePullAndExits130(_ command: [String]) async throws {
+        let directory = try TemporaryFolders.make("prepare-signal")
+        let pidFile = directory.appendingPathComponent("pull.pid")
+        let bin = try fakeTart(in: directory, pidFile: pidFile)
+        let config = try config(in: directory, source: #"{ type: oci, image: "ghcr.io/acme/macos:1" }"#)
+
+        let process = try sand(command + ["--config", config.path], home: directory, bin: bin)
         defer {
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
@@ -335,6 +351,31 @@ struct DryRunSignalTests {
         if !gone {
             kill(pull, SIGKILL)
         }
+    }
+
+    // Scripts written for the upstream project call sand run --dry-run, which still works and says what replaced it.
+    @Test(arguments: [(["prepare"], false), (["run", "--dry-run"], true)])
+    func theDryRunIsPrepareAndSaysSo(_ command: [String], noticed: Bool) async throws {
+        let directory = try TemporaryFolders.make("prepare-alias")
+        let bin = try fakeTart(in: directory, pidFile: directory.appendingPathComponent("pull.pid"))
+        let config = try config(in: directory, source: "{ type: local, name: golden }")
+        let log = directory.appendingPathComponent("sand.log")
+
+        let process = try sand(command + ["--config", config.path, "--log-file", log.path], home: directory, bin: bin)
+        defer {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
+
+        let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(process.terminationReason == .exit && process.terminationStatus == 0)
+        #expect(lines.filter { $0.contains(Prepare.dryRunNotice) }.count == (noticed ? 1 : 0), "\(lines)")
+        #expect(lines.contains { $0.contains("=== sand prepare start ===") })
+        #expect(lines.contains { $0.contains("prepare: local source golden for mac-1; skipping registry pull") })
+        #expect(lines.contains { $0.contains("prepare complete") })
+        #expect(!lines.contains { $0.contains("dry-run:") || $0.contains("sand run start") })
     }
 }
 
