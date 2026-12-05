@@ -186,7 +186,7 @@ extension Config {
                         provisioner: Provisioner(type: .github, script: nil, github: github),
                         preRun: type.preRun,
                         postRun: type.postRun,
-                        stopAfter: nil,
+                        stopAfter: type.stopAfter,
                         healthCheck: type.healthCheck
                     )
                 ))

@@ -23,10 +23,13 @@ final class ScriptLoop: Sendable {
         drainSleep: @escaping WarmDrainHandle.Sleep = { _ in try await Task.sleep(for: .milliseconds(5)) },
         secrets: [ScriptInput.Secret] = [],
         stopAfter: Int? = nil,
-        ends: ProcessResult? = nil
+        ends: ProcessResult? = nil,
+        budget: RunBudget? = nil,
+        slots: MacOSSlots? = nil,
+        vmName: String = "pool-1"
     ) throws {
         lines = try LogLines()
-        host = FakeVMHost(vmName: "pool-1", log: log)
+        host = FakeVMHost(vmName: vmName, log: log)
         sessions = Sessions(log: log)
         if let ends {
             host.onStart("agent start") { _ in
@@ -62,8 +65,11 @@ final class ScriptLoop: Sendable {
         let quiet = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: host, logger: quiet)
         let config = Config.RunnerConfig(
-            name: "pool-1",
-            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard),
+            name: vmName,
+            vm: Config.VM(
+                source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+                guest: slots == nil ? "linux" : "macos"
+            ),
             provisioner: .init(
                 type: .script,
                 script: .init(run: "agent start", secretNames: secrets.map(\.name), drain: drain, pipesInput: pipesInput),
@@ -91,15 +97,17 @@ final class ScriptLoop: Sendable {
             config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
             control: control,
-            vmName: "pool-1",
-            logLabel: "pool-1",
+            vmName: vmName,
+            logLabel: vmName,
             logLevel: .debug,
             logSink: lines.sink,
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
+            macOSSlots: slots,
             drain: handle,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
-            scriptInput: ScriptInput(secrets: secrets)
+            scriptInput: ScriptInput(secrets: secrets),
+            budget: budget
         )
     }
 

@@ -81,7 +81,7 @@ struct RunTests {
             try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: try key("app"))).path)
         }
 
-        func make(_ config: Config, only: [String] = []) async throws -> RunSetup {
+        func make(_ config: Config, only: [String] = [], carriedRuns: [String: Int] = [:]) async throws -> RunSetup {
             let detector = detector
             return try await RunSetup.make(
                 config: config,
@@ -93,6 +93,7 @@ struct RunTests {
                 stateDirectory: stateDirectory,
                 keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { detector.guest(for: $0) })),
                 demandSession: FakeGitHubSession(),
+                carriedRuns: carriedRuns,
                 logger: logger
             )
         }
@@ -414,6 +415,48 @@ struct RunTests {
 
         #expect(coordinator.refreshes(try #require(types[0].vm?.source)))
         #expect(!coordinator.refreshes(try #require(types[1].vm?.source)))
+    }
+
+    @Test func theWarmLoopsOfATypeWithStopAfterShareOneBudgetThatAReloadCarries() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 5 }
+              - { name: plain, vm: { source: { type: local, name: golden }, guest: linux } }
+            script:
+              - { name: pool, runnerType: agent, run: x, warm: 2 }
+              - { name: more, runnerType: agent, run: x }
+              - { name: free, runnerType: plain, run: x }
+            """)
+
+        let setup = try await s.make(config, carriedRuns: ["runnerType agent": 3, "pool-1": 7])
+
+        let budgets = setup.runners.map(\.budget)
+        #expect(setup.runners.map(\.vmName) == ["pool-1", "pool-2", "more-1", "free-1"])
+        #expect(budgets[0] != nil && budgets[0] === budgets[1] && budgets[1] === budgets[2])
+        #expect(budgets[3] == nil)
+        #expect(setup.runners.map(\.config.stopAfter) == [5, 5, 5, nil])
+        #expect(await budgets[0]?.finished == 3)
+        #expect(await setup.drain.completedRuns()["runnerType agent"] == 3)
+    }
+
+    @Test func aWarmRouteOfTheTypeCountsTowardTheSameBudgetAsItsScriptEntries() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 4 }
+            github:
+              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+            script:
+              - { name: pool, runnerType: agent, run: x }
+            """)
+        _ = try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector))
+
+        let setup = try await s.make(config)
+
+        #expect(setup.runners.map(\.vmName) == ["agent-warm1", "pool-1"])
+        #expect(setup.runners[0].budget != nil && setup.runners[0].budget === setup.runners[1].budget)
+        #expect(!setup.servesOnDemand)
     }
 
     @Test func theFullRunnerTypesFixtureStarts() async throws {

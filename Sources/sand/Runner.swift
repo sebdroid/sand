@@ -43,7 +43,7 @@ struct Runner: Sendable {
     let leftovers: WarmLeftovers?
     let stopRegistrations: WarmRegistrations?
     let scriptInput: ScriptInput
-    private let carriedRuns: Int
+    let budget: RunBudget?
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
     private let slotSettled = Flag()
@@ -119,10 +119,12 @@ struct Runner: Sendable {
         carriedRuns: Int = 0,
         restartBackoff: RestartBackoffPolicy = .standard,
         sshFiles: SSHFileStore? = nil,
-        scriptInput: ScriptInput = ScriptInput()
+        scriptInput: ScriptInput = ScriptInput(),
+        budget: RunBudget? = nil
     ) {
         self.tart = tart
         self.scriptInput = scriptInput
+        self.budget = budget ?? config.stopAfter.map { RunBudget(limit: $0, finished: carriedRuns) }
         self.restartBackoff = RestartBackoff(policy: restartBackoff)
         self.github = github
         self.provisioner = provisioner
@@ -138,7 +140,6 @@ struct Runner: Sendable {
         self.drain = drain
         self.leftovers = leftovers
         stopRegistrations = registrations ?? github.map(WarmRegistrations.init)
-        self.carriedRuns = carriedRuns
         self.guestDetector = guestDetector
         let logger = Logger(label: "host.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         let vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
@@ -192,36 +193,47 @@ struct Runner: Sendable {
     }
 
     // A drained iteration counts as no run, so stopAfter counts only runs that completed, here or before a reload.
+    // The budget is the loop's own for a runners entry, and shared by every warm loop of a runner type.
     private func runIterations() async throws {
-        if let stopAfter = config.stopAfter {
-            var completed = carriedRuns
-            while completed < stopAfter {
+        if let budget {
+            while await budget.hasRoom {
                 try await leftovers?.settle()
                 try await drain?.parkWhileDraining()
+                guard await budget.claim() else {
+                    return
+                }
                 let outcome: IterationOutcome
                 do {
                     outcome = try await runOnce()
                 } catch where error is CancellationError || Task.isCancelled {
+                    await budget.finish(counted: false)
                     await reportFinished()
                     throw CancellationError()
                 } catch let refusal as TartSizeRefusal {
+                    await budget.finish(counted: false)
                     try await waitForConfigChange(refusal)
                 } catch {
+                    await budget.finish(counted: false)
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
                     await reportFinished()
                     throw error
                 }
                 await reportFinished()
-                try Task.checkCancellation()
+                guard !Task.isCancelled else {
+                    await budget.finish(counted: false)
+                    throw CancellationError()
+                }
                 guard outcome == .ran else {
+                    await budget.finish(counted: false)
                     await drain?.iterationFinished(counted: false)
                     continue
                 }
                 if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
+                    await budget.finish(counted: false)
                     logger.error("run did not complete (vm=\(vmName)): \(reason); stopAfter is set, exiting")
                     throw RunnerError.iterationFailed(reason)
                 }
-                completed += 1
+                await budget.finish(counted: true)
                 await drain?.iterationFinished(counted: true)
             }
             return

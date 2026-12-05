@@ -125,7 +125,7 @@ extension Config {
                         provisioner: provisioner,
                         preRun: type.preRun,
                         postRun: type.postRun,
-                        stopAfter: nil,
+                        stopAfter: type.stopAfter,
                         healthCheck: type.healthCheck
                     )
                 ))
