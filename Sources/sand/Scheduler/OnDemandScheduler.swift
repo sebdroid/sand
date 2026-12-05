@@ -778,6 +778,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             runnerCache: environment.runnerCache,
             coordinator: VMShutdownCoordinator(destroyer: destroyer, logger: hostLogger),
             control: control,
+            toolCache: ToolCacheDisk(detector: environment.guestDetector),
             sshRetryDelays: environment.sshRetryDelays,
             sshWaitInterval: environment.sshWaitInterval,
             healthCheckProbeTimeout: environment.healthCheckProbeTimeout,

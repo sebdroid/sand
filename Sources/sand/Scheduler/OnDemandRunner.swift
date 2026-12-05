@@ -67,11 +67,11 @@ struct OnDemandRunner: Sendable {
         do {
             try await lifecycle.prepareSource()
             stage = "clone"
-            let mounts = try await lifecycle.cloneFresh(name: vm, deleteLeftover: false)
+            let attachments = try await lifecycle.cloneFresh(name: vm, deleteLeftover: false)
             await events.booting()
             stage = "boot"
             let ssh: SSHClient
-            switch try await lifecycle.boot(name: vm, mounts: mounts) {
+            switch try await lifecycle.boot(name: vm, attachments: attachments) {
             case let .ready(_, _, readySSH):
                 ssh = readySSH
             case .ipNotReady:

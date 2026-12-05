@@ -228,11 +228,17 @@ final class OnDemandFixture: Sendable {
     let job: QueuedJob
     private let healthy = HealthFlag()
 
-    init(healthCheckDelay: TimeInterval = 3_600, recheck: JobRecheck? = nil, stateCalls: StateFileCalls = .system) async throws {
+    init(
+        healthCheckDelay: TimeInterval = 3_600,
+        recheck: JobRecheck? = nil,
+        stateCalls: StateFileCalls = .system,
+        tartHome: URL? = nil,
+        toolCache: Config.ToolCache? = nil
+    ) async throws {
         let directory = TemporaryFolders.path("on-demand")
         let cache = try verifiedRunnerCache(in: directory)
 
-        host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
+        host = FakeVMHost(vmName: Self.vm, tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         demand = FakeDemandSource(answer: recheck)
         listener = FakeListener(log: log)
@@ -254,7 +260,8 @@ final class OnDemandFixture: Sendable {
                 cache: Config.Cache(hostPath: cache.path, name: nil),
                 run: .default,
                 diskSizeGb: nil,
-                ssh: .standard
+                ssh: .standard,
+                toolCache: toolCache
             ),
             provisioner: .init(type: .github, script: nil, github: provisioner),
             preRun: nil,
@@ -270,6 +277,7 @@ final class OnDemandFixture: Sendable {
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: control,
+            toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome ?? TemporaryFolders.path("tart"))),
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,

@@ -52,6 +52,7 @@ struct Tart: Sendable {
         var softnet: Bool = false
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
+        var disks: [String] = []
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -150,6 +151,11 @@ struct Tart: Sendable {
         for mount in options.directoryMounts {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
+        }
+        // sync=none: a clone dies with its VM, so nothing written to it needs to reach the host's disk.
+        for disk in options.disks {
+            arguments.append("--disk")
+            arguments.append("\(disk):sync=none")
         }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)

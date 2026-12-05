@@ -1,0 +1,148 @@
+import Darwin
+import Foundation
+
+// Each macOS VM gets its own copy-on-write clone of the tool cache image, inside the VM's Tart directory. Tart
+// deletes that whole directory with the VM, so every path that deletes a VM deletes its clone too, and the image
+// itself is never attached to a VM.
+struct ToolCacheDisk: Sendable {
+    typealias Clone = @Sendable (_ source: String, _ destination: String) -> Int32
+    typealias Volume = @Sendable (_ path: String) -> dev_t?
+
+    static let cloneName = "sand-tool-cache.img"
+
+    let detector: GuestOSDetector
+    let clone: Clone
+    let volume: Volume
+
+    init(detector: GuestOSDetector, clone: @escaping Clone = ToolCacheDisk.systemClone, volume: @escaping Volume = ToolCacheDisk.device) {
+        self.detector = detector
+        self.clone = clone
+        self.volume = volume
+    }
+
+    // The device of the path, or of its nearest existing folder: clonefile works only within one.
+    static func device(of path: String) -> dev_t? {
+        var url = URL(fileURLWithPath: path)
+        var info = stat()
+        while stat(url.path, &info) != 0 {
+            guard url.pathComponents.count > 1 else {
+                return nil
+            }
+            url.deleteLastPathComponent()
+        }
+        return info.st_dev
+    }
+
+    // clonefile never falls back to a copy: it fails across volumes and on file systems without clones.
+    static func systemClone(source: String, destination: String) -> Int32 {
+        clonefile(source, destination, 0) == 0 ? 0 : errno
+    }
+
+    var vmsDirectory: URL {
+        detector.tartHome.appendingPathComponent("vms", isDirectory: true).standardizedFileURL
+    }
+
+    func vmDirectory(_ vm: String) -> URL {
+        vmsDirectory.appendingPathComponent(vm, isDirectory: true)
+    }
+
+    // Absolute, because Tart tries a relative --disk path as a remote VM name first.
+    func clonePath(vm: String) -> String {
+        vmDirectory(vm).appendingPathComponent(Self.cloneName).path
+    }
+
+    // The clone to attach, or nil to boot without the cache. Every reason for nil but an opt-out or a Linux
+    // guest is one warning. A guest whose system cannot be told counts as macOS.
+    func prepare(vm: String, config: Config.VM, logger: Logger) -> String? {
+        guard let image = config.toolCache?.activeImage, guest(of: vm, config: config) != .linux else {
+            return nil
+        }
+        let destination = clonePath(vm: vm)
+        let skip = "VM \(vm) boots without the tool cache"
+        guard FileManager.default.fileExists(atPath: image) else {
+            logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
+            return nil
+        }
+        guard !destination.contains(":") else {
+            logger.warning("\(skip): the clone path \(destination) contains ':', which Tart reads as the start of disk options; move TART_HOME")
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: vmDirectory(vm).path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            logger.warning("\(skip): its Tart directory \(vmDirectory(vm).path) does not exist")
+            return nil
+        }
+        let code = clone(image, destination)
+        guard code == 0 else {
+            logger.warning("\(skip): cannot clone \(image) to \(destination): \(Self.reason(code, vmsDirectory: vmsDirectory.path))")
+            return nil
+        }
+        let writable = Self.makeOwnerWritable(destination)
+        guard writable == 0 else {
+            unlink(destination)
+            logger.warning("\(skip): cannot make the clone \(destination) writable: \(String(cString: strerror(writable)))")
+            return nil
+        }
+        logger.info("VM \(vm) tool cache: \(destination) cloned from \(image)")
+        return destination
+    }
+
+    // tart clone has just written the VM's own config, which says its system even when the source's cannot be read.
+    private func guest(of vm: String, config: Config.VM) -> GuestOS? {
+        config.guestOverride ?? detector.guest(vmNamed: vm) ?? detector.guest(for: config.source)
+    }
+
+    // clonefile keeps the image's mode, and Tart opens a disk without ro for writing, so a clone of a read-only
+    // image would stop the VM from booting.
+    static func makeOwnerWritable(_ path: String) -> Int32 {
+        var info = stat()
+        guard stat(path, &info) == 0, chmod(path, (info.st_mode & 0o7777) | S_IRUSR | S_IWUSR) == 0 else {
+            return errno
+        }
+        return 0
+    }
+
+    static func reason(_ code: Int32, vmsDirectory: String) -> String {
+        switch code {
+        case EXDEV:
+            return "the image is not on the same volume as Tart's VMs in \(vmsDirectory), and sand never makes a full copy"
+        case ENOTSUP:
+            return "the volume does not support copy-on-write clones, and sand never makes a full copy"
+        default:
+            return String(cString: strerror(code))
+        }
+    }
+
+    // What sand doctor says about one image: whether it exists and whether it can be cloned into Tart's VMs.
+    func doctorLine(image: String) -> (line: String, cloneable: Bool) {
+        let prefix = "tool cache image \(image):"
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return ("\(prefix) does not exist yet; macOS VMs boot without the tool cache until it does", false)
+        }
+        let values = try? URL(fileURLWithPath: image).resourceValues(forKeys: [.volumeSupportsFileCloningKey])
+        if values?.volumeSupportsFileCloning != true {
+            return ("\(prefix) exists, but its volume does not support copy-on-write clones", false)
+        }
+        guard let imageVolume = volume(image), imageVolume == volume(vmsDirectory.path) else {
+            return ("\(prefix) exists, but it is not on the same volume as Tart's VMs in \(vmsDirectory.path), so it cannot be cloned there", false)
+        }
+        return ("\(prefix) exists and can be cloned into \(vmsDirectory.path)", true)
+    }
+
+    // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
+    // cloned. A missing image is already a validation warning.
+    func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
+        var lines: [String] = []
+        var issues: [ConfigValidationIssue] = []
+        let images = ConfigValidator.toolCacheImages(runners: config.runners, types: config.resolvedRunnerTypes, where: { detector.guest(for: $0) != .linux })
+        for image in images {
+            let (line, cloneable) = doctorLine(image: image)
+            lines.append(line)
+            if !cloneable, FileManager.default.fileExists(atPath: image) {
+                issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
+            }
+        }
+        return (lines, issues)
+    }
+}

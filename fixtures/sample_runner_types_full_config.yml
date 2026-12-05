@@ -10,6 +10,9 @@ defaults:
     hardware: { ramGb: 8, cpuCores: 4 }
     cache: { host: ~/.cache/sand/actions-runner }
     ssh: { user: admin, password: admin }
+    # A disk image of tools and action archives. Every macOS VM gets its own copy-on-write clone of it, and a
+    # missing image only means VMs boot without it. enabled: false turns it off for a type.
+    toolCache: { image: ~/.cache/sand/tool-cache.img, enabled: true }
   preRun: echo "before every VM"
   postRun: echo "after every VM"
   healthCheck:
@@ -44,6 +47,7 @@ runnerTypes:
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
       guest: linux
+      toolCache: { enabled: false }   # Linux guests never get the clone; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
 
 # One entry per GitHub server and App. Every server offers every type unless offers lists some.

@@ -11,6 +11,7 @@ struct Config: Decodable, Sendable {
         let diskSizeGb: Int?
         let ssh: SSH
         let guest: String?
+        let toolCache: ToolCache?
 
         init(
             source: VMSource,
@@ -20,7 +21,8 @@ struct Config: Decodable, Sendable {
             run: RunOptions,
             diskSizeGb: Int?,
             ssh: SSH,
-            guest: String? = nil
+            guest: String? = nil,
+            toolCache: ToolCache? = nil
         ) {
             self.source = source
             self.hardware = hardware
@@ -30,6 +32,7 @@ struct Config: Decodable, Sendable {
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
             self.guest = guest
+            self.toolCache = toolCache
         }
 
         var guestOverride: GuestOS? {
@@ -46,6 +49,7 @@ struct Config: Decodable, Sendable {
             self.diskSizeGb = try container.decodeIfPresent(Int.self, forKey: .diskSizeGb)
             self.ssh = try container.decodeIfPresent(SSH.self, forKey: .ssh) ?? .standard
             self.guest = try container.decodeIfPresent(String.self, forKey: .guest)
+            self.toolCache = try container.decodeIfPresent(ToolCache.self, forKey: .toolCache)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -57,6 +61,7 @@ struct Config: Decodable, Sendable {
             case diskSizeGb
             case ssh
             case guest
+            case toolCache
         }
     }
 
@@ -71,6 +76,7 @@ struct Config: Decodable, Sendable {
         let diskSizeGb: Int?
         let ssh: SSH?
         let guest: String?
+        let toolCache: ToolCache?
 
         init(
             source: VMSource? = nil,
@@ -80,7 +86,8 @@ struct Config: Decodable, Sendable {
             run: RunOptions? = nil,
             diskSizeGb: Int? = nil,
             ssh: SSH? = nil,
-            guest: String? = nil
+            guest: String? = nil,
+            toolCache: ToolCache? = nil
         ) {
             self.source = source
             self.hardware = hardware
@@ -90,6 +97,7 @@ struct Config: Decodable, Sendable {
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
             self.guest = guest
+            self.toolCache = toolCache
         }
 
         func overlaid(on base: PartialVM?) -> PartialVM {
@@ -104,7 +112,8 @@ struct Config: Decodable, Sendable {
                 run: run ?? base.run,
                 diskSizeGb: diskSizeGb ?? base.diskSizeGb,
                 ssh: ssh ?? base.ssh,
-                guest: guest ?? base.guest
+                guest: guest ?? base.guest,
+                toolCache: toolCache ?? base.toolCache
             )
         }
 
@@ -120,7 +129,8 @@ struct Config: Decodable, Sendable {
                 run: run ?? .default,
                 diskSizeGb: diskSizeGb,
                 ssh: ssh ?? .standard,
-                guest: guest
+                guest: guest,
+                toolCache: toolCache
             )
         }
     }
@@ -287,6 +297,37 @@ struct Config: Decodable, Sendable {
         private enum CodingKeys: String, CodingKey {
             case host
             case name
+        }
+    }
+
+    // A disk image of tools and action archives. Each macOS VM gets its own copy-on-write clone of it.
+    struct ToolCache: Decodable, Sendable {
+        let image: String?
+        let enabled: Bool?
+
+        init(image: String?, enabled: Bool? = nil) {
+            self.image = image
+            self.enabled = enabled
+        }
+
+        var isEnabled: Bool {
+            enabled ?? (image != nil)
+        }
+
+        // The image a VM clones, or nil when the cache is off for it.
+        var activeImage: String? {
+            isEnabled ? image : nil
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.image = try container.decodeIfPresent(String.self, forKey: .image)
+            self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case image
+            case enabled
         }
     }
 
@@ -635,7 +676,8 @@ struct Config: Decodable, Sendable {
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
             ssh: vm.ssh,
-            guest: vm.guest
+            guest: vm.guest,
+            toolCache: vm.toolCache.map(expandToolCache)
         )
     }
 
@@ -647,6 +689,10 @@ struct Config: Decodable, Sendable {
         Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name)
     }
 
+    private func expandToolCache(_ toolCache: ToolCache) -> ToolCache {
+        ToolCache(image: toolCache.image.map(Config.expandPath), enabled: toolCache.enabled)
+    }
+
     private func expandVM(_ vm: VM) -> VM {
         VM(
             source: vm.source,
@@ -656,7 +702,8 @@ struct Config: Decodable, Sendable {
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
             ssh: vm.ssh,
-            guest: vm.guest
+            guest: vm.guest,
+            toolCache: vm.toolCache.map(expandToolCache)
         )
     }
 

@@ -470,6 +470,56 @@ runners:
 
 `preRun` and `postRun` are shell commands that sand runs over SSH in each VM before and after the provisioner. A `rw` mount avoids the copy, but see Directory mounts above.
 
+#### Tool cache disk
+
+A tool cache disk does the same job without a copy and without anything a job can share with the next one. It is a disk image that holds tools (Node, Python, Go and the like, as the setup actions install them) and the archives of actions. Every macOS VM gets its own copy-on-write clone of the image, which sand attaches to the VM, and the tools and archives on it are linked into the guest's own folders before the job starts. Linux guests are not covered and boot as before. sand reads the guest's system from the VM's own Tart config, and a VM whose system it cannot tell is treated as macOS.
+
+```
+defaults:
+  vm:
+    toolCache:
+      image: ~/.cache/sand/tool-cache.img   # a disk image holding one APFS volume named SandToolCache
+      enabled: true                         # on when image is set; false turns the cache off for a VM
+```
+
+`vm.toolCache` works in `defaults.vm`, in a runner type's `vm` and in a `runners` entry's `vm`. Like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it (Tart reads it as the start of disk options), a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning: VMs boot without the cache and the log says the cache is not ready. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go.
+
+How a VM uses it:
+
+- After Tart clones the VM and before it boots, sand clones the image into the VM's own Tart folder (`~/.tart/vms/<vm>/sand-tool-cache.img`, or under `TART_HOME`) with `clonefile` and passes it with `--disk <clone>:sync=none`. A clone takes no extra space until something writes to it, and it only works on the same volume as the image ([Apple](https://developer.apple.com/documentation/foundation/about-apple-file-system)), so the image must sit on the same volume as Tart's VMs. sand never falls back to a full copy: when the clone fails, the VM boots without the cache and the log says why. A clone keeps the image's permissions, and Tart opens a disk for writing unless it is given `ro` ([Tart](https://github.com/cirruslabs/tart/blob/2.42.0/Sources/tart/Commands/Run.swift)), so sand makes each clone writable for its owner. The image itself can therefore be read-only (`chmod 444`), which keeps anything on the host from changing it by mistake. `tart delete` removes a VM's whole folder ([Tart](https://github.com/cirruslabs/tart/blob/2.42.0/Sources/tart/VMDirectory.swift)), so the clone goes with the VM however it ends.
+- Once SSH answers and before `preRun`, sand runs one fixed script in the guest. It waits up to 30 seconds for the volume to appear at `/Volumes/SandToolCache`, and only if it has not appeared, tries `diskutil mount SandToolCache`, with `sudo -n` if needed. When a folder it needs is missing and the SSH user cannot make it, the script makes it with `sudo -n` and gives it to that user. A folder the image already has is never taken from its owner. It uses the tool cache folder and the action archive folder that the guest's bash login shell already names (`RUNNER_TOOL_CACHE`, then `AGENT_TOOLSDIRECTORY`, and `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`). When it names none, the script uses `/Users/runner/hostedtoolcache` and `/Users/runner/actionarchivecache` (the home folder when `/Users/runner` does not exist) and appends the exports once to the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` that exists, the order in which bash reads them ([bash manual](https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html)). sand starts the runner through a bash login shell, and the runner takes its tool folder from those variables ([runner](https://github.com/actions/runner/blob/main/src/Runner.Common/HostContext.cs)).
+- For every `<tool>/<version>` on the disk that the guest's folder does not have, the script adds a link to it, and it does the same for each action archive. What the image already has is left alone, so on a clash the image wins, and a second patch version of Node or Go sits next to the image's own. The setup actions accept a version when `<tool>/<version>/<arch>` and the `<arch>.complete` file next to it exist, and they follow links ([actions/toolkit](https://github.com/actions/toolkit/blob/main/packages/tool-cache/src/tool-cache.ts)). The runner copies an action's archive from `<folder>/<owner>_<repo>/<sha>.tar.gz` when it is there and downloads it otherwise ([runner](https://github.com/actions/runner/blob/main/src/Runner.Worker/ActionManager.cs)).
+- Nothing in the cache ever fails a job. A missing volume, a disk without the marker file, or a folder that cannot be made or written to is one warning that says the cache is not available for this job and why, and the setup actions download as they do without it.
+
+What a job can and cannot change: the links point into the VM's own clone, so `pip install` or `npm i -g` through a linked tool writes to that clone, and a version a job installs itself lands in the guest's own folder. Either way, the change goes when the VM is deleted. The image itself is never attached to a VM, so no job can change what the next job gets. Every job can read everything on the image, though, so put nothing on it that every repository using the runner may not see.
+
+What Python needs: GitHub's macOS builds of Python are installer packages. They put the interpreter into `/Library/Frameworks/Python.framework/Versions/<x.y>`, and the tool cache entry only links into it. Installing one also removes the entries of other patch versions of the same `x.y` ([actions/python-versions](https://github.com/actions/python-versions/blob/main/installers/macos-pkg-setup-template.sh)). On macOS, `setup-python` looks only in `/Users/runner/hostedtoolcache` ([actions/setup-python](https://github.com/actions/setup-python/blob/main/src/setup-python.ts)). So the disk carries the framework too, and the script links it into the guest's `/Library/Frameworks` with `sudo -n`. It links only `Python.framework` and `PythonT.framework`, the names GitHub's builds install for the regular and the free-threaded interpreter ([actions/python-versions](https://github.com/actions/python-versions/blob/main/builders/macos-python-builder.psm1)), so no other framework on a disk somebody prepared reaches the guest's system-wide framework path. That needs passwordless sudo for the SSH user and a `/Users/runner` folder, which the Cirrus Labs images provide as a link to the admin user's home ([macos-image-templates](https://github.com/cirruslabs/macos-image-templates/blob/main/templates/base.pkr.hcl)). Without either, the script leaves Python out with a warning and links everything else. When the image has its own framework version of the same `x.y`, the image wins, and the disk's entries for that version are left out.
+
+The layout of the image, for preparing one by hand:
+
+```
+SandToolCache                                   an APFS volume with exactly this name
+├── .sand-tool-cache                            a file holding the layout version: 1
+├── hostedtoolcache/<tool>/<version>/<arch>/    with <arch>.complete next to <arch>, e.g. node/24.23.0/arm64
+├── Library/Frameworks/Python.framework/        only with Python: the framework the Python entries link into
+│                                               (PythonT.framework for free-threaded builds; no other framework is read)
+└── actionarchivecache/<owner>_<repo>/<sha>.tar.gz
+```
+
+One way to make it is a throwaway VM:
+
+1. On the Mac, create an empty image file (`mkfile -n 20g ~/.cache/sand/tool-cache.img`), clone a macOS VM for the job (`tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest cache-builder`) and boot it with the image attached (`tart run cache-builder --disk ~/.cache/sand/tool-cache.img`).
+2. In the guest, find the new disk with `diskutil list` and format it with `diskutil eraseDisk APFS SandToolCache GPT /dev/diskN`.
+3. Install each tool the way GitHub's own image build does ([actions/runner-images](https://github.com/actions/runner-images/blob/main/images/macos/scripts/build/Install-Toolset.ps1)): extract the tarball from `actions/node-versions`, `actions/python-versions` or `actions/go-versions` and run its `setup.sh` there with `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY` both set to `/Volumes/SandToolCache/hostedtoolcache`. For Python, copy the framework onto the disk afterwards with `ditto /Library/Frameworks/Python.framework /Volumes/SandToolCache/Library/Frameworks/Python.framework`.
+4. Put each action archive at `actionarchivecache/<owner>_<repo>/<sha>.tar.gz`, for example from `https://api.github.com/repos/actions/checkout/tarball/<sha>`.
+5. Write the marker with `printf '1\n' > /Volumes/SandToolCache/.sand-tool-cache`, shut the guest down from inside (`sudo shutdown -h now`) so that everything reaches the image, and delete the VM. Then make the image read-only with `chmod 444`.
+
+To replace the image later, prepare the new one next to it and move it over the old one with `mv`. Running VMs keep their clones, and the next VM clones the new file.
+
+The log says what happened for each VM: `VM <vm> tool cache: <clone> cloned from <image>` for the clone, `VM <vm> tool cache linked: tools 1, python 1, frameworks 1, actions 1, kept 0, failed 0` for what the guest step linked, with `tool cache volume:` and `tool cache folders:` lines next to it, and a warning that starts with `VM <vm> boots without the tool cache` or `VM <vm> tool cache is not available for this job` for each reason to run without it.
+
+sand does not build the image yet. Building and refreshing it from GitHub's own list of cached tools is the next step.
+
 Full configurations keys can be found at [fixtures/sample_full_config.yml](fixtures/sample_full_config.yml) or [fixtures/sample_on_prod.yml](fixtures/sample_on_prod.yml)
 
 ## Acknowledgements
