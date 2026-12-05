@@ -192,6 +192,7 @@ struct RunSetup: Sendable {
         keys: GitHubAppKeys,
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
         carriedRuns: [String: Int] = [:],
+        sshFiles: SSHFileStore? = nil,
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -272,7 +273,8 @@ struct RunSetup: Sendable {
                     runnerCache: runnerCache,
                     provisioner: provisioner,
                     guestDetector: guestDetector,
-                    logger: makeLogger
+                    logger: makeLogger,
+                    sshFiles: sshFiles
                 ),
                 topLevelPollInterval: .seconds(topLevel),
                 logger: schedulerLogger
@@ -289,7 +291,7 @@ struct RunSetup: Sendable {
             let logLabel = runnerConfig.name.isEmpty ? "runner\(runnerIndex)" : runnerConfig.name
             let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"))
             let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
-            let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger), logger: shutdownLogger)
+            let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles), logger: shutdownLogger)
             let control = RunnerControl()
             coordinators.append(coordinator)
             controls.append(control)
@@ -327,7 +329,8 @@ struct RunSetup: Sendable {
                 guestDetector: guestDetector,
                 observer: scheduler,
                 drain: handle,
-                carriedRuns: carried
+                carriedRuns: carried,
+                sshFiles: sshFiles
             ))
         }
         return RunSetup(

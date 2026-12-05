@@ -106,7 +106,7 @@ struct VMLifecycleTests {
             run: softnet
         )
 
-        await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState()) { _ in }.value
+        await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState(), identity: nil) { _ in }.value
 
         #expect(lookups.withLock { $0 } == [["ip", "lifecycle", "--resolver", "agent", "--wait", "5"]])
     }
@@ -221,7 +221,7 @@ struct VMLifecycleTests {
         let state = HealthCheckState()
         let reported = Mutex<[String]>([])
 
-        let task = lifecycle.startHealthCheck(name: host.vmName, state: state) { message in
+        let task = lifecycle.startHealthCheck(name: host.vmName, state: state, identity: nil) { message in
             reported.withLock { $0.append(message) }
         }
         await task.value

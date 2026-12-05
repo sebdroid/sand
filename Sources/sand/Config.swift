@@ -367,23 +367,44 @@ struct Config: Decodable, Sendable {
     }
 
     struct SSH: Decodable, Sendable {
+        enum Verify: String, ConfigEnum, Sendable {
+            case auto
+            case required
+            case off
+        }
+
+        // The mode for every vm.ssh that does not set verify.
+        static let defaultVerify: Verify = .auto
+        static let defaultAgentTimeout = "2m"
+        static let defaultConnectMaxRetries = 120
+
         let user: String
         let password: String
         let port: Int
         let connectMaxRetries: Int?
+        let verify: Verify?
+        let agentTimeout: String?
         static let standard = SSH(user: "admin", password: "admin", port: 22)
 
-        init(user: String, password: String, port: Int, connectMaxRetries: Int? = nil) {
+        init(user: String, password: String, port: Int, connectMaxRetries: Int? = nil, verify: Verify? = nil, agentTimeout: String? = nil) {
             self.user = user
             self.password = password
             self.port = port
             self.connectMaxRetries = connectMaxRetries
+            self.verify = verify
+            self.agentTimeout = agentTimeout
         }
-
-        static let defaultConnectMaxRetries = 120
 
         var resolvedConnectMaxRetries: Int {
             connectMaxRetries ?? Self.defaultConnectMaxRetries
+        }
+
+        var resolvedVerify: Verify {
+            verify ?? Self.defaultVerify
+        }
+
+        var resolvedAgentTimeout: TimeInterval {
+            TimeInterval(ConfigDuration(agentTimeout ?? Self.defaultAgentTimeout)?.seconds ?? 120)
         }
 
         init(from decoder: Decoder) throws {
@@ -392,6 +413,13 @@ struct Config: Decodable, Sendable {
             self.password = try container.decodeIfPresent(String.self, forKey: .password) ?? "admin"
             self.port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 22
             self.connectMaxRetries = try container.decodeIfPresent(Int.self, forKey: .connectMaxRetries)
+            self.verify = try container.decodeIfPresent(Verify.self, forKey: .verify)
+            // A bare number reads as seconds, the unit the other SSH timings use.
+            if let seconds = try? container.decodeIfPresent(Int.self, forKey: .agentTimeout) {
+                self.agentTimeout = "\(seconds)s"
+            } else {
+                self.agentTimeout = try container.decodeIfPresent(String.self, forKey: .agentTimeout)
+            }
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -399,6 +427,8 @@ struct Config: Decodable, Sendable {
             case password
             case port
             case connectMaxRetries
+            case verify
+            case agentTimeout
         }
     }
 

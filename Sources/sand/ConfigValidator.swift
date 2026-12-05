@@ -233,6 +233,13 @@ final class ConfigValidator {
         }
     }
 
+    static func isPlainUserName(_ name: String) -> Bool {
+        guard let first = name.first, first.isASCII, first.isLetter || first == "_", name.count <= 64 else {
+            return false
+        }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+    }
+
     func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
         switch vm.source.type {
         case .oci:
@@ -283,14 +290,24 @@ final class ConfigValidator {
         if vm.ssh.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "vm.ssh.user must not be empty."))
         }
-        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty."))
+        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, vm.ssh.resolvedVerify != .required {
+            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty unless vm.ssh.verify is required."))
+        }
+        if vm.ssh.resolvedVerify != .off, !vm.ssh.user.isEmpty, !Self.isPlainUserName(vm.ssh.user) {
+            issues.append(.init(severity: .error, message: "vm.ssh.user '\(vm.ssh.user)' may hold only letters, digits, '.', '_' and '-', and must start with a letter or '_', because vm.ssh.verify \(vm.ssh.resolvedVerify.rawValue) passes it to the guest to install the login key. Set vm.ssh.verify: off to keep this user name."))
         }
         if vm.ssh.port <= 0 || vm.ssh.port > 65_535 {
             issues.append(.init(severity: .error, message: "vm.ssh.port must be between 1 and 65535."))
         }
         if let connectMaxRetries = vm.ssh.connectMaxRetries, connectMaxRetries <= 0 {
             issues.append(.init(severity: .error, message: "vm.ssh.connectMaxRetries must be greater than 0."))
+        }
+        if let agentTimeout = vm.ssh.agentTimeout {
+            if ConfigDuration(agentTimeout) == nil {
+                issues.append(.init(severity: .error, message: "vm.ssh.agentTimeout must be an interval, not '\(agentTimeout)'. An interval is \(ConfigDuration.acceptedForms)"))
+            } else if vm.ssh.resolvedVerify == .off {
+                issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
+            }
         }
 
         for mount in vm.mounts {
