@@ -14,7 +14,7 @@ sand still reads `runners` entries, the form from before runner types, and [docs
 
 The README's exit code table gives the meaning of each code. These cases need a little more detail:
 
-- `destroy` exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file, and when it keeps a warm VM whose runner is still running a job.
+- `destroy` exits 1 when a recorded on-demand runner stays, for example because another `sand run` holds the state file, when it keeps a warm VM whose runner is still running a job, and while another sand builds a tool cache image.
 - A `run` that drained to a stop from a terminal exits 0, whether SIGUSR1 or SIGINT started the drain, or 1 when its VMs did not stop within 45 seconds. Without a terminal it waits instead, and exits 0 when SIGINT or SIGTERM then ends it.
 - A stop now exits 128 + N whenever a job was running, even when its runner reported the job in time, and also while sand was still starting or when the stop did not finish.
 - SIGQUIT always exits 131. sand's last log line then names the VMs it leaves running, and the next start deals with them.
@@ -39,7 +39,7 @@ The README's [Reloading the config](../README.md#reloading-the-config) section s
 
 With `--watch-config`, touching the file does nothing, and a file that is missing or half written for a moment is not a change. When the content changes, sand checks the new file first. If it passes and sand would serve it exactly as it serves the running config, sand takes it as the running config without a drain or a restart, logs `no change to what sand serves; running it without a reload`, and then logs the `running config` line that a start logs, with the new file's SHA-256 and `without a reload:` in front, since taking it replaces no VM. That covers comments, layout, quoting, top-level `x-` keys, and a `defaults` setting that every runner type replaces with its own.
 
-Any other change reloads sand, even one that only moves an entry, changes a cap, an interval, `stopAfter`, a key's path, a `host` limit or where a secret is read from, or touches any key of a `script` entry. A `host` value counts as it is written, so `2048MB` in place of `2GB` reloads sand too. Entries that `--only` leaves out count too, `script` entries among them, because sand compares the whole file: it matches each job against every route in it. A newer sand installed at the path sand started from also reloads sand when the file changes, even if the config would serve the same. sand compares that program's content with the program it started from, not its path or date.
+Any other change reloads sand, even one that only moves an entry, changes a cap, an interval, `stopAfter`, a key's path, a `host` limit or where a secret is read from, or touches any key of a `script` entry or of `vm.toolCache`. A `host` value counts as it is written, so `2048MB` in place of `2GB` reloads sand too. Entries that `--only` leaves out count too, `script` entries among them, because sand compares the whole file: it matches each job against every route in it. A newer sand installed at the path sand started from also reloads sand when the file changes, even if the config would serve the same. sand compares that program's content with the program it started from, not its path or date.
 
 Adding a comment to the config therefore does not restart sand. To force a reload, send SIGHUP, which drains and restarts sand whatever the file holds. A key or a `script` entry's secret rotated at the same path needs no restart: change the config file, for example with a comment, and sand takes the new key or value in place. If the file changes again while a reload that a file change started waits for jobs, and the new content serves what runs, sand calls the reload off and runs the new file, and the idle runners that the drain removed boot again.
 
@@ -179,7 +179,7 @@ The README's [Agents of other CI systems](../README.md#agents-of-other-ci-system
 
 ### What a run is
 
-Each VM of an entry boots from its runner type and runs the type's `preRun`, then the entry's `run` with `/bin/bash -lc` over SSH, then the type's `postRun`. sand then deletes the VM and boots the next one at once. `SAND_VM_NAME` holds the VM's name, such as `buildkite-1`. The type's health check runs while the command runs and stops when it exits. The command's exit already ends the VM, so a check that looks for the agent's process adds nothing and can fail just as a clean run ends. When `defaults` has a check that looks for the Actions runner, give a type made for an agent `echo healthcheck` instead. The type's `extraLabels`, `maxRunners` and `idleTimeout` do not apply to script VMs, which never register with GitHub, and the two macOS slots and the `host` limits are the only caps that they share with GitHub VMs.
+Each VM of an entry boots from its runner type and runs the type's `preRun`, then the entry's `run` with `/bin/bash -lc` over SSH, then the type's `postRun`. sand then deletes the VM and boots the next one at once. `SAND_VM_NAME` holds the VM's name, such as `buildkite-1`. The type's health check runs while the command runs and stops when it exits. The command's exit already ends the VM, so a check that looks for the agent's process adds nothing and can fail just as a clean run ends. When `defaults` has a check that looks for the Actions runner, give a type made for an agent `echo healthcheck` instead. The type's `extraLabels`, `maxRunners` and `idleTimeout` do not apply to script VMs, which never register with GitHub, and the two macOS slots and the `host` limits are the only caps that they share with GitHub VMs. A type whose `vm` takes the tool cache gives its script VMs the clone and the guest step as well, and their loops build the image in their slots as warm runners do.
 
 Every Mac with the same config gives its VMs the same names, so an agent named only after `SAND_VM_NAME` has the same name on every host. Give each Mac's entry a name of its own, or on an EC2 Mac put `@RUNNER_PREFIX@` in it, which the setup replaces with the host's prefix.
 
@@ -200,7 +200,7 @@ sand writes the values to the standard input of `ssh`, one per line, and a few l
 
 ### Stopping after a number of runs
 
-`stopAfter` on a runner type counts the finished runs of all the type's warm VMs together, those of its script entries and of any warm route. A run is one VM whose command exited cleanly, not one job, so an agent that exits after its idle timeout counts too. Each VM claims a run before it boots, so with `warm: 2` and `stopAfter: 5` exactly five runs start, and a VM that finds none left ends at once and frees its slot and the memory and cores it held back.
+`stopAfter` on a runner type counts the finished runs of all the type's warm VMs together, those of its script entries and of any warm route. A run is one VM whose command exited cleanly, not one job, so an agent that exits after its idle timeout counts too. A tool cache build in a VM's slot between two runs is no run. Each VM claims a run before it boots, so with `warm: 2` and `stopAfter: 5` exactly five runs start, and a VM that finds none left ends at once and frees its slot and the memory and cores it held back.
 
 A run that ends early is not counted: when the VM gets no IP address, SSH never becomes ready, a health check fails or a stage exits non-zero, sand stops everything as a shutdown would and exits 1. Once every loop has ended and nothing else is served, sand exits 0, and with on-demand routes of other types it keeps serving them.
 
@@ -311,11 +311,15 @@ When `softnetBlockHost` is on, sand puts its built-in rules in front of your `so
 
 ## The tool cache disk
 
-The README's [Tool cache disk](../README.md#tool-cache-disk) section gives the setting. `vm.toolCache` works in `defaults.vm` and in a runner type's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `enabled: true` without an image. An image that does not exist yet is only a warning, and so is `vm.diskSizeGb` on a macOS VM that gets the disk, since its guest keeps its image's disk size. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go, and warns when the file cannot be a raw disk image with a partition map, from its size and the start of its GPT header. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
+The README's [Tool cache disk](../README.md#tool-cache-disk) section gives the setting. `vm.toolCache` works in `defaults.vm` and in a runner type's `vm`, and like every other `vm` key, a type that sets it replaces the defaults block as a whole. `enabled` is on when `image` is set, and `enabled: false` turns the cache off for the VMs of that block, as the `vm.diskSizeGb` warning suggests. With `enabled: true` and no `image`, sand builds `~/.cache/sand/tool-cache/macos-arm64.img` itself, as the section [Building the image](#building-the-image) says. An `image` you name is used as it is, unless `build: true` is set beside it.
+
+`sand validate` refuses an empty path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, and `build: false` without an image. A hand-made image that does not exist yet is only a warning, and so is `vm.diskSizeGb` on a macOS VM that gets the disk, since its guest keeps its image's disk size. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go, and warns when an image, or the template a build clones, cannot be a raw disk image with a partition map, from its size and the start of its GPT header. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
 
 ### How a VM uses it
 
-After Tart clones the VM and before it boots, sand clones the image into the VM's own Tart folder, as `~/.tart/vms/<vm>/sand-tool-cache.<ext>` or under `TART_HOME`, with `clonefile`, and passes the clone as `--disk <clone>:sync=none`. A clone takes no space until something writes to it, and it works only on the same volume as the image. sand never falls back to a full copy. When the clone fails, the VM boots without the cache, and when `tart run` ends at once with the disk attached, sand starts the VM again without it and, when that start gets an address, leaves that image off for an hour, or until the file changes or sand starts again. sand makes each clone writable for its owner, so the image itself can be read-only. `tart delete` removes the VM's whole folder, so the clone goes with the VM however it ends.
+After Tart clones the VM and before it boots, sand clones the image into the VM's own Tart folder, as `~/.tart/vms/<vm>/sand-tool-cache.<ext>` or under `TART_HOME`, with `clonefile`, and passes the clone as `--disk <clone>:sync=none`. A clone takes no space until something writes to it, and it works only on the same volume as the image. sand never falls back to a full copy. When the clone fails, the VM boots without the cache, and when `tart run` ends at once with the disk attached, sand starts the VM again without it and, when that start gets an address, leaves that image off for an hour, or until the file changes or sand starts again. A build that renames a new image into place is such a change, so the next VM tries the new image at once. sand makes each clone writable for its owner, so the image itself can be read-only. `tart delete` removes the VM's whole folder, so the clone goes with the VM however it ends.
+
+A VM whose image is attached on this Mac, for example opened in Finder, boots without the cache, since its clone would copy a file the Mac is still writing. sand tests for a lock on the file, and for an image it builds also asks `hdiutil info`, which counts as nothing attached when it does not answer within 10 seconds. While a built image does not exist yet, the log says whether it is being built.
 
 Once SSH answers and before `preRun`, sand runs one fixed script in the guest. It waits up to 30 seconds for the volume at `/Volumes/SandToolCache`, and only then tries `diskutil mount SandToolCache`. It uses the tool cache and action archive folders that the guest's bash login shell names (`RUNNER_TOOL_CACHE`, then `AGENT_TOOLSDIRECTORY`, and `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`). When the shell names none, the script uses `/Users/runner/hostedtoolcache` and `/Users/runner/actionarchivecache`, or the home folder when `/Users/runner` does not exist, and appends the exports once to the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` that exists. When a folder it needs is missing and the SSH user cannot make it, the script makes it with `sudo -n` and gives it to that user, and it never takes a folder that the image already has from its owner.
 
@@ -325,9 +329,97 @@ GitHub's macOS builds of Python install into `/Library/Frameworks/Python.framewo
 
 The log says what happened for each VM: `VM <vm> tool cache: <clone> cloned from <image>` for the clone, `VM <vm> tool cache linked: tools 1, python 1, frameworks 1, actions 1, kept 0, failed 0` with `tool cache volume:` and `tool cache folders:` lines next to it, and a warning that starts with `VM <vm> boots without the tool cache` or `VM <vm> tool cache is not available for this job` for each reason to go without it.
 
-### Making the image
+### Building the image
 
-The image holds one APFS volume with this layout:
+sand makes the image itself when `enabled: true` leaves `image` out, or when `build: true` is set beside an `image`. A build installs the tools GitHub caches on its own macOS runners, and the action archives it publishes, with the config's changes to that list. These keys go under `vm.toolCache`:
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `build` | Whether sand builds the image. `false` without an `image` is an error. | `true` when `image` is left out, otherwise `false` |
+| `defaults` | Where the list starts: `github` for GitHub's own, `github@<commit>` for GitHub's at a commit of `actions/runner-images`, or `none` for an empty one. | `github` |
+| `tools.add`, `tools.remove` | Version patterns, such as `3.12.*`, to add to the list or take out of it, for `python`, `node`, `go` and `ruby`. | None |
+| `actions.add` | Actions to add, as `owner/repo@ref` or `owner/repo/path@ref`. | None |
+| `actions.remove` | Repositories, as `owner/repo`, whose archives are left out. | None |
+| `actions.dotComTokenPath` | A file holding a github.com token, for an added action that the runners' own hosts cannot read. | None |
+| `script` | Shell commands that run last in the builder, for anything the lists cannot say. Every job can read what they put on the image. | None |
+| `refresh` | How often sand checks GitHub's list again, as an interval or `never`. | `7d` |
+
+`sand validate` also refuses Java, a free-threaded Python, `refresh: always`, an image name with a part that sand uses for the files beside it, such as `.lock.json` or `.empty.`, two VMs that name one image with different build settings, and two built images in one folder whose names differ only in their extension. It warns when builder keys sit beside an image that sand does not build, and when runners of several owners or hosts clone an image with `actions.add`.
+
+#### When a build runs
+
+sand decides from files alone, so a restart decides the same way and never rebuilds by itself. For each image it builds, it looks at the image and its lock file:
+
+- No image: a build is due. Deleting the image is the way to ask for a rebuild.
+- An image without a lock file was made by hand. sand uses it as it is and never builds over it.
+- An image whose inode is not the one its lock file records was replaced by hand. sand treats it the same way.
+- A lock file with another fingerprint means the config changed, and a build is due. The fingerprint covers `defaults`, the tool and action lists, the script and the builder's own revision, so a sand upgrade that changes the build steps rebuilds once.
+- Once `refresh` has passed since the last check, sand resolves GitHub's list on the host, with no slot and no VM. A build is due only when the result differs from the lock file. Otherwise only the check time moves. With `refresh: never`, only the first four rules apply.
+
+A failed build waits 10 minutes, then 30 minutes, 1 hour, 3 hours and at most 6 hours before the next try. A build that fails four times at the same step with the same list stops retrying until GitHub's list or the config changes. A failed refresh check keeps the image in use and backs off the same way, and waits for GitHub's rate limit to reset when it has run out.
+
+When another sand process wrote the lock file with other settings and still runs, this process uses the image and builds only once that one has stopped, so two configs never rebuild one image back and forth.
+
+#### Where a build takes its VM
+
+A Mac runs at most two macOS VMs, so the builder never runs as a third one. Everything that needs no VM happens first: resolving the list, checking free space, downloading and preparing the folder the builder reads. Only then does a build take a slot.
+
+- A warm runner, a `script` entry's VM among them, builds in its own slot, after it holds that slot's lock and between its last VM and its next one. A build is no run, so `stopAfter` and the restart backoff ignore it. While it builds, the scheduler does not count the runner as supply, so a job GitHub hands out meanwhile can boot an on-demand runner in the other slot.
+- The on-demand scheduler starts a build only in a pass that boots nothing while no job waits, and only in a slot that nobody holds, reserves or uses without sand knowing. The builder's base image is the first served on-demand macOS route, in config order, whose image is already on the Mac.
+- A process runs one build at a time, and a lock in sand's state folder allows one build of an image across processes.
+
+VMs that boot while no image exists run without the cache. VMs that boot during a rebuild get a clone of the old image, and running jobs keep the clones they have.
+
+#### The build
+
+1. sand resolves what to install, as the next section says, and checks that the image's volume has room for the downloads, four times their size for the volume, and 10 GB for the builder.
+2. It downloads every file into `<stem>.downloads`, checks it, and clones the files it needs into a private share folder with `plan.tsv` and `actions.tsv`. That folder is all the builder can read.
+3. It makes the empty image with `diskutil image create blank --format RAW --size 64000000000 --volumeName SandToolCache`. The size is an exact byte count, since diskutil reads sizes in base ten, and the image is sparse. In testing, this also worked when sand ran as a launchd job with nobody signed in. When `<stem>.empty.<ext>` exists, sand clones that template instead and never runs diskutil.
+4. It clones the builder from the runner's base image, with the runner's hardware, disk size, run options and SSH settings, but no mounts, no runner and no registration. It boots the builder with the share read-only and the new image attached without `sync=none`, so the builder's writes reach the Mac's disk.
+5. In the builder, a fixed script mounts the volume if it did not mount by itself, gives it to the SSH user, turns Spotlight off for it, and grows the builder's own disk when it has less than 4 GB free. Tart's guest agent skips that when a second APFS disk is attached, so the script repairs the disk's partition map and grows the container as the agent would.
+6. It installs each tool with its own `setup.sh`, as GitHub's image build does, and checks it. Python's installer puts its framework into the builder's `/Library/Frameworks`, so the builder's own framework is moved aside first, every installed version is copied onto the volume afterwards, and each one is run from the volume through a link the way a job guest sees it. Python's `setup.sh` fetches pip and certifi from PyPI, so the builder needs HTTPS to pypi.org and files.pythonhosted.org. Ruby is unpacked and run from `/Users/runner/hostedtoolcache`, since GitHub's builds load their library from there by absolute path. Without that folder, when the SSH user cannot write to it, or without Homebrew's `gmp`, Ruby is left out and the lock file says so.
+7. It unpacks the action archives, removes `actions.remove`, adds `actions.add`, then runs `script` through `bash -l` with a 30 minute limit.
+8. It writes the marker last, unmounts the volume and shuts the guest down from inside. The build counts only when `tart run` then ends cleanly.
+9. On the Mac, the image is synced and made read-only, its lock file is written, and then the image is renamed into place. A kill between those two steps is finished at the next start, and a rename that fails puts the old lock file back.
+
+Any failure, or a drain, a reload or a stop, removes the builder, the new image and the share at once, and the image in place stays as it was. A free space check runs every 15 seconds while the builder runs, and stops it below 2 GB, since a full disk on the Mac shows inside the guest only as write errors. Every guest step, the script, the shutdown and each download has a time limit, and the whole build in its slot has 90 minutes.
+
+#### What is resolved and verified
+
+- `defaults: github` reads the newest numbered macOS toolset in `actions/runner-images`, and `github@<commit>` the one at that commit. The action archive release is the latest one, or the one that was latest at the commit's date. A pinned commit older than the first release builds without archives. A pin fixes the version patterns and the archive release, but each pattern still takes the newest build GitHub publishes today, so `3.12.*` moves and a refresh check can still find something new.
+- Each pattern takes the highest version with a darwin/arm64 file, leaving out prereleases, as `Install-Toolset` does. A pattern from `tools.add` that matches nothing fails the build, and one from GitHub's list is left out and recorded. `tools.remove` is applied last. Python keeps one patch per minor version, the one `tools.add` names or else the highest, because its installer deletes the other patches of that minor and the framework has one folder per minor. The others are recorded as skipped.
+- ruby-builder's assets and the action archive release carry a SHA-256 digest, which is checked. The tool manifests carry none, so those files rest on TLS, and the lock file records the hash sand computed. A kept download is hashed again before use.
+- `actions.add` resolves each ref to a commit, first on the GitHub hosts of the runners that use the image with their App's installation token, then on github.com with `dotComTokenPath` or without a token. An archive must hold one folder with `action.yml`, `action.yaml` or a `Dockerfile`. An action no host can read is skipped and listed.
+- Every request goes to GitHub's own hosts. A token goes only to an API host, never along a redirect and never into the guest, and the log names a URL by host and file only.
+
+#### Files
+
+Next to the image, in its folder:
+
+- `<image>.lock.json`: the fingerprint and content key, the image's inode and size, when it was built and last checked, which sand and config wrote it, the builder's base image, macOS version and user, GitHub's commit and toolset, every tool with its URL, size, hash and whether a digest was checked, what was removed or skipped, the action archive release, the added and skipped actions, pip's and certifi's versions, the script's hash and the sizes on the volume.
+- `<stem>.downloads/`: checked downloads kept between builds.
+- `<stem>.empty.<ext>`: an optional template made once by hand.
+- `<stem>.new-*` and `<stem>.share-*`: a build in progress.
+
+In sand's state folder, `~/.local/state/sand/tool-cache/<id>/` holds the build lock, the image's path and the last attempt that did not finish, with its step, reason and next try. Keeping them there leaves the image's folder as its owner set it.
+
+#### Stops, reloads and destroy
+
+A build is optional work and a drain takes no new jobs, so a drain, a reload or a stop cancels a build rather than waiting for it. A change to a `vm.toolCache` key reloads sand like any change to what it serves, and a change that needs no reload leaves a running build alone. If sand is killed first, the next start removes the builder and the half-filled files, and counts the build as failed so a crash loop backs off. A reload that is called off builds again.
+
+`sand destroy` removes what a stopped build left, under the build lock. It refuses while another sand builds, and it never deletes the image, its lock file or the downloads.
+
+#### What sand doctor says
+
+For each image sand builds, `sand doctor` says whether it is built and from what, when the next refresh check is due, whether a build runs and in which process, and what the last failed build was. For a failure at the empty image it prints the command that makes the template. It warns when the image's folder is not on the same volume as Tart's VMs, when the token file can be read by others, when the volume has less room than the last build used plus 10 GB, and when the image or the template cannot be a raw disk image. It makes no network calls for this.
+
+#### What is not covered
+
+Java, versions GitHub publishes no macOS build for, free-threaded Python, and Linux guests are not built. Files on the image belong to the builder's user, so a job that runs as another user can read the tools but not install into them, and the guest step says so.
+
+### Making the image by hand
+
+If you would rather make the image yourself, set `image` to its path, and sand never builds over it. Every job can read everything on the image, so put nothing there that some repository using the runners may not see. It holds one APFS volume with this layout, which a build makes too:
 
 ```text
 SandToolCache                                   an APFS volume with exactly this name

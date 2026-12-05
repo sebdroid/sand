@@ -95,6 +95,9 @@ struct Doctor: AsyncParsableCommand {
             let toolCache = toolCacheDisk.doctorReport(config)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
+            let builds = ToolCacheDoctor(disk: toolCacheDisk, stateDirectory: jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)).report(config)
+            builds.lines.forEach { report("- \($0)") }
+            issues += builds.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues
             keys = checked.keys

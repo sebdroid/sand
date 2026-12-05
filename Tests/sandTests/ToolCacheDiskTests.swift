@@ -800,6 +800,25 @@ struct ToolCacheDiskTests {
         #expect(checked.issues == [Self.formatWarning(h.image, "it has no GPT header at byte 512")])
     }
 
+    // sand made a built image, so the way out is to have it made again, not a diskutil command.
+    @Test func doctorTellsTheOwnerOfABuiltImageThatIsNoDiskImageToDeleteIt() async throws {
+        let h = try ToolCacheHost(imageData: Data(count: 4_096))
+        let path = try writeTempFile(contents: """
+            runnerTypes:
+              - name: mac
+                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: \(h.image), build: true } }
+            github:
+              - appId: 1
+                privateKeyPath: /dev/null
+                organizations: [acme]
+            """).path
+        let issues = try await Doctor.parse(["--config", path]).checkConfig(.given(path), toolCacheDisk: h.disk) { _ in }
+        #expect(issues.filter { $0.message.contains("raw disk image") } == [.init(
+            severity: .warning,
+            message: "tool cache image \(h.image): it has no GPT header at byte 512, so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; delete it, and sand builds it again."
+        )])
+    }
+
     @Test func theFormatLookReadsOnlyAndAnUnreadableImageGivesNoFormatWarning() throws {
         let h = try ToolCacheHost(imageData: Data(count: 4_096))
         let before = try #require(ToolCacheDisk.stamp(of: h.image))
