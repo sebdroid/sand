@@ -29,6 +29,16 @@ private final class Returned: Sendable {
     }
 }
 
+// The handler a shutdown closure reaches, which it cannot capture while the handler is still being made.
+private final class HandlerBox: Sendable {
+    private let state = Mutex<SignalHandler?>(nil)
+
+    var handler: SignalHandler? {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
+}
+
 private let quiet = Logger(label: "signal.test", minimumLevel: .critical)
 
 private func output(_ result: ExitTest.Result?) -> String {
@@ -103,6 +113,67 @@ private func output(_ result: ExitTest.Result?) -> String {
             withExtendedLifetime(handler) {}
         }
         #expect(output(result) == "drain\nstop now\nat exit\n")
+    }
+
+    // The drain to stop has finished, so the drain no longer takes a SIGINT and the stop it starts cuts nothing off.
+    @Test(arguments: [SIGINT, SIGTERM])
+    func aStopSignalAfterAFinishedDrainExits0(_ signalValue: Int32) async {
+        let result = await #expect(processExitsWith: .success, observing: [\.standardOutputContent]) { [signalValue = signalValue as Int32] in
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60) {
+                print("stop now")
+            }
+            handler.attachDrain(on: SIGINT) { false }
+            handler.atExit { print("at exit") }
+            handler.drainFinished()
+            kill(getpid(), signalValue)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+        #expect(output(result) == "stop now\nat exit\n")
+    }
+
+    // One more signal during that stop exits at once, still with 0.
+    @Test func aSecondSignalAfterAFinishedDrainExits0() async {
+        await #expect(processExitsWith: .success) {
+            let (shutdownStarted, started) = AsyncStream.makeStream(of: Void.self)
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60) {
+                started.yield()
+                try? await Task.sleep(for: .seconds(60))
+            }
+            handler.drainFinished()
+            kill(getpid(), SIGTERM)
+            for await _ in shutdownStarted {
+                break
+            }
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
+    // On-demand only: the drain's work ends normally once the stop now has cut its jobs off, and the drain then
+    // reports itself finished. The stop still decides the exit.
+    @Test func aDrainThatFinishesDuringAStopNowLeavesItsExitCode() async {
+        await #expect(processExitsWith: .exitCode(143)) {
+            let box = HandlerBox()
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60) {
+                box.handler?.drainFinished()
+            }
+            box.handler = handler
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
+    @Test func aSIGQUITAfterAFinishedDrainStillExits131() async {
+        await #expect(processExitsWith: .exitCode(131)) {
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60) {}
+            handler.drainFinished()
+            kill(getpid(), SIGQUIT)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
     }
 
     @Test func aSIGQUITExitsAtOnceWithoutTheStopAndNamesTheVMsItLeaves() async throws {

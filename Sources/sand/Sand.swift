@@ -48,13 +48,12 @@ struct Run: AsyncParsableCommand {
 
               SIGUSR1          drain to a stop: no new jobs, running jobs finish, then
                                sand stops its VMs and exits 0. Without a terminal, for
-                               example under launchd, it waits to be stopped instead,
-                               and a sand started again without a terminal drains to
-                               a stop too, until ~/.local/state/sand/drain-to-stop is
-                               deleted.
-              SIGINT (Ctrl-C)  the first drains to a stop as SIGUSR1 does, and a
-                               second stops now as SIGTERM does. Either way, sand
-                               exits 130.
+                               example under launchd, it waits to be stopped instead
+                               and then exits 0, and a sand started again without a
+                               terminal drains to a stop too, until
+                               ~/.local/state/sand/drain-to-stop is deleted.
+              SIGINT (Ctrl-C)  once sand serves, the first drains to a stop as SIGUSR1
+                               does. A second stops now as SIGTERM does and exits 130.
               SIGTERM          stop now: sand stops its VMs and removes their runners
                                within 45s, then exits 143. The job is lost. One more
                                signal during that stop exits at once.
@@ -190,6 +189,7 @@ struct Run: AsyncParsableCommand {
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
             started: started,
+            drainFinished: { signalHandler.drainFinished() },
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)

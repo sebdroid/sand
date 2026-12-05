@@ -2,7 +2,8 @@ import Darwin
 import Foundation
 
 // A signal stops now: the shutdown runs within the timeout, and one more signal during it exits at once. The drain
-// signal goes to the drain first while one is attached, and the quit signal exits at once without the shutdown.
+// signal goes to the drain first while one is attached, and the quit signal exits at once without the shutdown. Once
+// a drain to a stop has finished, nothing is left to cut off, so a stop signal exits 0.
 final class SignalHandler: @unchecked Sendable {
     enum ReplaceOutcome: Equatable {
         case shutdownUnderway
@@ -12,6 +13,7 @@ final class SignalHandler: @unchecked Sendable {
     private let lock = NSLock()
     private var shutdownTask: Task<Void, Never>?
     private var replacing = false
+    private var finished = false
     private var pendingSignals: [Int32] = []
     private var drainSignal: Int32?
     private var drain: (@Sendable () -> Bool)?
@@ -65,6 +67,15 @@ final class SignalHandler: @unchecked Sendable {
         }
     }
 
+    // Ignored once a signal's stop has begun, which may still cut jobs off and so decides the exit itself.
+    func drainFinished() {
+        lock.withLock {
+            if shutdownTask == nil {
+                finished = true
+            }
+        }
+    }
+
     // Runs just before any exit this handler makes, the quit's included.
     func atExit(_ action: @escaping @Sendable () -> Void) {
         lock.withLock { beforeExit = action }
@@ -105,11 +116,11 @@ final class SignalHandler: @unchecked Sendable {
         if let quitSignal, early.contains(quitSignal) {
             logQuit(quitSignal)
             beforeExit?()
-            SignalExit.exitHoldingLock(quitSignal, keyCommandGrace: 0)
+            SignalExit.exitHoldingLock(128 + quitSignal, keyCommandGrace: 0)
         }
         if let first = early.first {
             beforeExit?()
-            SignalExit.exitHoldingLock(first)
+            SignalExit.exitHoldingLock(128 + first)
         }
         // A key command still running, such as a reload after a 401, would outlive the image as a child nobody waits for.
         keyCommands.stopAll()
@@ -172,7 +183,11 @@ final class SignalHandler: @unchecked Sendable {
             logger.warning("received signal \(signalValue) again, exiting without finishing cleanup")
             terminate(signalValue)
         }
-        logger.info("received signal \(signalValue), cleaning up")
+        if lock.withLock({ finished }) {
+            logger.info("received signal \(signalValue) after the drain to stop finished; exiting 0")
+        } else {
+            logger.info("received signal \(signalValue), cleaning up")
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in
             logger.warning("cleanup did not finish within \(timeout)s, exiting")
             terminate(signalValue)
@@ -187,8 +202,9 @@ final class SignalHandler: @unchecked Sendable {
     }
 
     private func terminate(_ signalValue: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace) -> Never {
-        let beforeExit = lock.withLock { self.beforeExit }
-        SignalExit.exit(signalValue, keyCommandGrace: keyCommandGrace, before: beforeExit ?? {})
+        let (beforeExit, finished) = lock.withLock { (self.beforeExit, self.finished) }
+        let code = finished && signalValue != quitSignal ? 0 : 128 + signalValue
+        SignalExit.exit(code, keyCommandGrace: keyCommandGrace, before: beforeExit ?? {})
     }
 }
 
@@ -197,17 +213,17 @@ enum SignalExit {
     // replacement while it runs.
     static let lock = NSLock()
 
-    static func exit(_ signalValue: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace, before: () -> Void = {}) -> Never {
+    static func exit(_ code: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace, before: () -> Void = {}) -> Never {
         lock.lock()
         before()
-        exitHoldingLock(signalValue, keyCommandGrace: keyCommandGrace)
+        exitHoldingLock(code, keyCommandGrace: keyCommandGrace)
     }
 
     // A key command runs in its own process group, which no signal to sand reaches, so it is stopped here, or it would
     // outlive sand.
-    static func exitHoldingLock(_ signalValue: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace) -> Never {
+    static func exitHoldingLock(_ code: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace) -> Never {
         KeyCommandGroups.shared.stopAllForExit(grace: keyCommandGrace)
-        Darwin.exit(128 + signalValue)
+        Darwin.exit(code)
     }
 }
 

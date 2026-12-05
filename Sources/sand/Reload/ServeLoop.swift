@@ -93,8 +93,8 @@ actor CurrentRun {
 // sand run's work: serve a setup until it ends, a reload restarts it or a drain to stop ends it. A restart stops the
 // runners as a signal shutdown does, gives the state file's lock back and replaces the process image; if that fails,
 // it starts again in this process on the checked config. A drain to stop stops the runners the same way and then
-// exits, 130 when a SIGINT asked for it, or, unless sand runs from a terminal, waits to be stopped, since a supervisor
-// such as launchd with KeepAlive would start it again.
+// exits 0, whichever signal asked for it, or, unless sand runs from a terminal, waits to be stopped, since a
+// supervisor such as launchd with KeepAlive would start it again. A stop signal after that also exits 0.
 struct ServeLoop: Sendable {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -114,6 +114,7 @@ struct ServeLoop: Sendable {
     var sleep: Sleep = { try await Task.sleep(for: $0) }
     let started: @Sendable (ConfigSnapshot) -> Void
     var exitsAfterStop: @Sendable () -> Bool = { isatty(STDIN_FILENO) == 1 && getppid() != 1 }
+    var drainFinished: @Sendable () -> Void = {}
     let logger: Logger
 
     private var stopRequest: StopRequest {
@@ -244,6 +245,10 @@ struct ServeLoop: Sendable {
                 stopped = true
             }
         }
+        // A work that failed keeps its exit status.
+        if stopped, result.map({ (try? $0.get()) != nil }) ?? true {
+            drainFinished()
+        }
         let left = stopped ? await setup.leftBehind() : LeftBehind()
         setup.close()
         await current.set {}
@@ -257,9 +262,6 @@ struct ServeLoop: Sendable {
             return
         }
         try result?.get()
-        if controller.interrupted {
-            throw ExitCode(128 + SIGINT)
-        }
     }
 
     static func describe(_ left: LeftBehind) -> String {

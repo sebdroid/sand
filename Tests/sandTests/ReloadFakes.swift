@@ -1,3 +1,4 @@
+import ArgumentParser
 import Foundation
 import Synchronization
 import Testing
@@ -166,6 +167,7 @@ final class FakeSetup: RunningSetup, Sendable {
     let finished = Latch()
     let stopGate = Latch()
     let left = Mutex(LeftBehind())
+    let fails = Mutex(false)
     private let log: EventLog
     private let stopHangs: Bool
     private let stopHeld: Bool
@@ -191,6 +193,9 @@ final class FakeSetup: RunningSetup, Sendable {
         log.append("run \(number)\(await fakeDrain.events.isEmpty ? "" : " while draining")")
         while !finished.isOpen {
             try await Task.sleep(for: .milliseconds(1))
+        }
+        if fails.withLock({ $0 }) {
+            throw ExitCode(EXIT_FAILURE)
         }
     }
 

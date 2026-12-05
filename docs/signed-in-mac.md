@@ -150,7 +150,7 @@ The plist is [`docs/signed-in-mac/dev.sand.agent.plist`](signed-in-mac/dev.sand.
 - `ProgramArguments` runs `sand run --config <SAND_CONFIG>`, with `--watch-config` when that setting is on and the installed sand lists it in `sand run --help`.
 - `LimitLoadToSessionType` is `Aqua`, the session of a user signed in at the screen. It is also what launchd assumes for an agent without the key ([TN2083](https://developer.apple.com/library/archive/technotes/tn2083/_index.html)), and the plist says it so that nobody has to know that.
 - `RunAtLoad` starts sand as soon as the agent is loaded, at `start` and at every sign-in.
-- `KeepAlive` with `SuccessfulExit` set to false starts sand again whenever it exits with a status other than 0. sand exits 0 only when it has finished, for example after every `stopAfter` run, so a config that is meant to end is not started over. A config it cannot load makes it exit 78, and launchd then tries again.
+- `KeepAlive` with `SuccessfulExit` set to false starts sand again whenever it exits with a status other than 0. sand exits 0 only when it has finished, for example after every `stopAfter` run, or when it is stopped after a drain to a stop, so a config that is meant to end, or a sand that drained to a stop, is not started over. A config it cannot load makes it exit 78, and launchd then tries again.
 - `ThrottleInterval` is 30, so launchd starts sand at most once every 30 seconds, as for the daemon.
 - `ProcessType` is `Interactive`. Without it, launchd applies light resource limits that throttle the job's CPU and I/O, and the VMs run under sand.
 - `ExitTimeOut` is 60, which leaves sand's 45 seconds of cleanup room before launchd sends SIGKILL.
