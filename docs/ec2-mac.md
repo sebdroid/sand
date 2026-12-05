@@ -41,7 +41,7 @@ In a `runners` entry, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the 
 
 ### An example config
 
-This config boots Linux and macOS runners on demand for one organization on GitHub Enterprise Cloud with data residency. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the server, the client ID, the organization and the runner group with your own. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
+This config boots Linux and macOS runners on demand for one organization on github.com. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the client ID, the organization and the runner group with your own, and for GitHub Enterprise Server or GHE.com add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
 
 ```yaml
 runnerTypes:
@@ -59,9 +59,7 @@ runnerTypes:
     maxRunners: 2
 
 github:
-  - name: work
-    serverUrl: https://example.ghe.com
-    clientId: Iv23liExampleClient0
+  - clientId: Iv23liExampleClient0
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     runnerGroup: sand
@@ -400,9 +398,7 @@ runnerTypes:
     maxRunners: 2
 
 github:
-  - name: work
-    serverUrl: https://example.ghe.com
-    clientId: Iv23liExampleClient0
+  - clientId: Iv23liExampleClient0
     privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
     organizations: [my-org]
     runnerGroup: sand
@@ -503,7 +499,33 @@ pf cannot report a change, so a root launchd job checks the rules every 10 secon
 
 With `--block-imds`, the wrapper will not start sand without a fresh marker. If the rules disappear and cannot be reloaded, the job sends sand SIGTERM so that sand stops its VMs and their jobs, and the wrapper keeps sand stopped until the rules are back.
 
-Keep `softnetBlockHost` on for every Softnet runner, because the metadata block alone leaves services on the Mac, such as Remote Login, open to jobs, as [Keeping jobs away from the Mac](guest-host-isolation.md) explains.
+Keep `softnetBlockHost` on for every Softnet runner, because the metadata block alone leaves services on the Mac, such as Remote Login, open to jobs, as [Hardening a sand host](guest-host-isolation.md) explains.
+
+#### Installing the block by hand
+
+To install the block without the setup script, do what its install and start phases do, in their order: check that pf parses the rules, install the three files where the script puts them, put the rules in force once, and load their job. Run this from a checkout of this repository:
+
+```sh
+sudo pfctl -n -a com.apple/050.sand-guest-imds -f docs/ec2-mac/sand-guest-imds.pf &&
+  sudo install -d -m 755 -o root -g wheel /usr/local/etc/sand /usr/local/libexec/sand &&
+  sudo install -m 644 -o root -g wheel docs/ec2-mac/sand-guest-imds.pf /usr/local/etc/sand/guest-imds.pf &&
+  sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-pf-load.sh /usr/local/libexec/sand/sand-pf-load.sh &&
+  sudo install -m 644 -o root -g wheel docs/ec2-mac/dev.sand.pf-guest-imds.plist /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist &&
+  sudo /usr/local/libexec/sand/sand-pf-load.sh &&
+  sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist
+```
+
+Then make the launchd job of sand wait for the block: write its plist again with `@REQUIRE_GUEST_IMDS_BLOCK@` set to `1`, and restart the job while the host is idle, because launchd reads a plist only when it loads the job. `SAND_USER` and `SAND_HOME` are the run user and its home, `ec2-user` and `/Users/ec2-user` on an EC2 Mac:
+
+```sh
+sed -e "s|@USER@|$SAND_USER|g" -e "s|@HOME@|$SAND_HOME|g" -e "s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g" docs/ec2-mac/dev.sand.runner.plist \
+  | sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null
+sudo launchctl bootout system/dev.sand.runner
+while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
+```
+
+If you install the block before the launchd job of sand exists, give `@REQUIRE_GUEST_IMDS_BLOCK@` the value `1` when you first install the job, and leave out this second block.
 
 ### Letting jobs use the instance role
 

@@ -654,6 +654,77 @@ struct HostSetupFilesTests {
         #expect(!install.contains { $0.contains("install_root_file 644 \"$files_dir/sand-guest-imds.pf\"") })
     }
 
+    static func readonlyValue(_ name: String, in script: Script) throws -> String {
+        let line = try #require(script.lines.first { $0.hasPrefix("readonly \(name)=") }, "no readonly \(name)")
+        return String(line.dropFirst("readonly \(name)=".count))
+    }
+
+    // The block by hand does what install_pf_rules and phase_start do, in their order: the rules parse before anything
+    // is installed, they are in force before their job loads, and only then does the runner job start to require them,
+    // which launchd applies only when it loads the job again.
+    @Test func theEC2GuideInstallsTheMetadataBlockByHandAsTheInstallAndStartPhasesDo() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let anchor = try Self.readonlyValue("pf_anchor", in: bootstrap)
+        let rules = try Self.readonlyValue("pf_rules", in: bootstrap)
+        let plist = try Self.readonlyValue("pf_plist", in: bootstrap)
+        let libexec = try Self.readonlyValue("libexec_dir", in: bootstrap)
+        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let install = try #require(blocks.first { $0.contains("pfctl -n -a ") }).components(separatedBy: "\n")
+        let runner = try #require(blocks.first { $0.contains("@REQUIRE_GUEST_IMDS_BLOCK@|1|g") }).components(separatedBy: "\n")
+        let first = try #require(install.firstIndex { $0.contains("pfctl -n ") })
+        let last = try #require(install.firstIndex { $0.contains("launchctl bootstrap system ") })
+
+        #expect(first < last && install[first..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(Self.inOrder(install, [
+            "sudo pfctl -n -a \(anchor) -f docs/ec2-mac/sand-guest-imds.pf &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/sand-guest-imds.pf \(rules) &&",
+            "sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-pf-load.sh \(libexec)/sand-pf-load.sh &&",
+            "sudo install -m 644 -o root -g wheel docs/ec2-mac/dev.sand.pf-guest-imds.plist \(plist) &&",
+            "sudo \(libexec)/sand-pf-load.sh &&",
+            "sudo launchctl bootstrap system \(plist)",
+        ]), "\(install)")
+        #expect(Self.inOrder(bootstrap.body(of: "install_pf_rules"), [
+            "pfctl -n -a \"$pf_anchor\"", "install_root_file 644 \"$work/guest-imds.pf\" \"$pf_rules\"",
+            "install_root_file 755 \"$files_dir/sand-pf-load.sh\" \"$libexec_dir/sand-pf-load.sh\"",
+            "install_root_file 644 \"$files_dir/dev.sand.pf-guest-imds.plist\" \"$pf_plist\"",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_start"), [
+            "\"$libexec_dir/sand-pf-load.sh\" ||", "launchctl bootstrap system \"$pf_plist\"", "launchctl bootstrap system \"$runner_plist\"",
+        ]))
+        #expect(Self.inOrder(runner, [
+            "-e \"s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g\" docs/ec2-mac/dev.sand.runner.plist",
+            "| sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null",
+            "sudo launchctl bootout system/dev.sand.runner",
+            "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+        ]), "\(runner)")
+    }
+
+    // The hardening page's stat line names every folder that prepare refuses to install under unless root alone can
+    // write it, which prepare checks on every run.
+    @Test func theHardeningPageChecksEveryFolderThatTheSetupScriptRequiresRootOnly() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let loop = try #require(bootstrap.body(of: "prepare").first { $0.contains("for dir in /usr/local/bin ") })
+        #expect(loop == "  for dir in /usr/local/bin \"$libexec_dir\" \"${pf_rules:h}\" \"${pf_marker:h}\" \"${runner_plist:h}\"; do")
+        let folders = try ["/usr/local/bin", Self.readonlyValue("libexec_dir", in: bootstrap),
+                           (Self.readonlyValue("pf_rules", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("pf_marker", in: bootstrap) as NSString).deletingLastPathComponent,
+                           (Self.readonlyValue("runner_plist", in: bootstrap) as NSString).deletingLastPathComponent]
+        let page = try Self.guide("guest-host-isolation.md")
+        let section = try #require(page.components(separatedBy: "\n## Who can read the config and key\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let command = try #require(Self.codeBlocks(section).first { $0.contains("stat -f ") })
+        let named = Set(command.split(whereSeparator: { " \\\n".contains($0) }).map(String.init).filter { $0.hasPrefix("/") })
+
+        for folder in folders {
+            var prefix = ""
+            for part in folder.split(separator: "/") {
+                prefix += "/\(part)"
+                #expect(named.contains(prefix), "\(prefix)")
+            }
+        }
+        #expect(section.contains("stat -f '%Su %Sp %N' "))
+    }
+
     // MARK: user-data.sh
 
     static let userDataSettingNames = [

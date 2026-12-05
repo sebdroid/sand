@@ -127,7 +127,7 @@ When a `sand run` has left a state file on this Mac, the check also prints its r
 
 ## Softnet rules
 
-When `softnetBlockHost` is on, sand puts its built-in rules in front of your `softnetAllow` and `softnetBlock` entries, and passes an entry that matches a built-in one only once. When none of your entries has a direction, sand puts `out` in front of each, so that they keep the meaning they had before the built-in rules switched Softnet to its stateful mode. sand logs the lists it passes for each Softnet VM. [Keeping jobs away from the Mac](guest-host-isolation.md) lists the built-in rules and explains how Softnet ranks them.
+When `softnetBlockHost` is on, sand puts its built-in rules in front of your `softnetAllow` and `softnetBlock` entries, and passes an entry that matches a built-in one only once. When none of your entries has a direction, sand puts `out` in front of each, so that they keep the meaning they had before the built-in rules switched Softnet to its stateful mode. sand logs the lists it passes for each Softnet VM. [Hardening a sand host](guest-host-isolation.md) lists the built-in rules and explains how Softnet ranks them.
 
 ## References
 

@@ -2,7 +2,7 @@
 
 This guide sets sand up to start at boot on a Mac that nobody signs in to. sand runs as a launchd job in the system domain, under a standard user of its own called the run user. Unlike a launch agent, the job needs nobody to approve local network access. For an EC2 Mac, also read [ec2-mac.md](ec2-mac.md).
 
-A CI job in a VM can reach services that listen on the Mac itself, such as a dev server or file sharing. [Keeping jobs away from the Mac](guest-host-isolation.md) explains how to prevent that.
+A CI job in a VM can reach services that listen on the Mac itself, such as a dev server or file sharing. [Hardening a sand host](guest-host-isolation.md) explains how to prevent that.
 
 ## Before you start
 

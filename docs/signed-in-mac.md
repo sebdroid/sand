@@ -4,7 +4,7 @@ This guide adds a launch agent to the README's [Install](../README.md#install) a
 
 If you only want sand to run while a Terminal window is open, you need none of this. Run `sand run` in Terminal, and sand finds `~/.config/sand/config.yml` by itself.
 
-A CI job in a VM can reach services that listen on your Mac, such as a dev server or file sharing. [Keeping jobs away from the Mac](guest-host-isolation.md) explains how to prevent that.
+A CI job in a VM can reach services that listen on your Mac, such as a dev server or file sharing. [Hardening a sand host](guest-host-isolation.md) explains how to prevent that.
 
 ## How it differs from running at boot
 

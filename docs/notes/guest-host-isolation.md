@@ -1,6 +1,6 @@
 # Notes on guest and host isolation
 
-These notes hold the evidence behind [Keeping jobs away from the Mac](../guest-host-isolation.md) and the metadata block of the EC2 guide: what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
+These notes hold the evidence behind [Hardening a sand host](../guest-host-isolation.md) and the metadata block of the EC2 guide: what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
 
 Where these notes say something was measured, it was measured in testing, with a listener on the Mac and jobs in Linux and macOS guests. For those tests the six rules were written into the config by hand, before `softnetBlockHost` existed, so what was measured is the rules and not the key that now writes them. Everything else was read from the source or documentation named here, and anything that only testing can settle is marked as not verified.
 
