@@ -5,7 +5,7 @@ import Foundation
 struct Validate: ParsableCommand {
     @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
-    @Option(name: .long, help: "Check this Mac as serving only this runner type or runners entry. Repeat it to name more.")
+    @Option(name: .long, help: "Check this Mac as serving only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
     @OptionGroup
     var logLevel: LogLevelOptions

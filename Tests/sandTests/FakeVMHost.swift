@@ -39,6 +39,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var earlyEndSeen: Set<String> = []
     private var runWaitsCancelled: Set<String> = []
     private var execRemotes: [String] = []
+    private var inputs: [(remote: String, data: Data)] = []
+    private var sshArgumentLists: [[String]] = []
 
     init(vmName: String, tracksClones: Bool = false, tartHome: URL? = nil, log: EventLog? = nil) {
         self.vmName = vmName
@@ -168,7 +170,27 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
     }
 
+    /// The standard input of every ssh command started with one, with its remote command.
+    var standardInputs: [(remote: String, data: Data)] {
+        lock.withLock { inputs }
+    }
+
+    /// The arguments of every ssh command started, in order.
+    var startedSSHArguments: [[String]] {
+        lock.withLock { sshArgumentLists }
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
+        if executable == "ssh", case .data(let data)? = standardInput {
+            lock.withLock { inputs.append((arguments.last ?? "", data)) }
+        }
+        return try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
+    }
+
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        if executable == "ssh" {
+            lock.withLock { sshArgumentLists.append(arguments) }
+        }
         if executable == "tart" {
             let name = arguments.dropFirst().first ?? vmName
             log?.append("tart run \(name)")

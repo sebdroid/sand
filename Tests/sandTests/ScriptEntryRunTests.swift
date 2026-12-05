@@ -1,0 +1,516 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import sand
+
+// One script entry's warm loop over fakes: a Tart host, script sessions the test ends, a drain command whose answers
+// the test picks, and a drain handle whose waits are short.
+private final class ScriptLoop: Sendable {
+    let log = EventLog()
+    let lines: LogLines
+    let host: FakeVMHost
+    let sessions: Sessions
+    let handle: WarmDrainHandle
+    let runner: Runner
+    let control = RunnerControl()
+    let drainCommand = DrainCommandFake()
+
+    init(
+        drain: String? = "stop-agent",
+        pipesInput: Bool = true,
+        postRun: String? = nil,
+        healthCheck: Config.HealthCheck = Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600),
+        drainSleep: @escaping WarmDrainHandle.Sleep = { _ in try await Task.sleep(for: .milliseconds(5)) },
+        secrets: [ScriptInput.Secret] = [],
+        stopAfter: Int? = nil
+    ) throws {
+        lines = try LogLines()
+        host = FakeVMHost(vmName: "pool-1", log: log)
+        sessions = Sessions(log: log)
+        host.onStart("agent start", withLines: { [sessions] _, lines in sessions.handle(lines) })
+        host.onExec("stop-agent") { [drainCommand, lines] _ in
+            if let text = drainCommand.heldUntil {
+                try await waitUntil("'\(text)' before the drain command answers") { lines.count(text) >= 1 }
+            }
+            if drainCommand.hangs {
+                do {
+                    try await Task.sleep(for: .seconds(3_600))
+                } catch {
+                    drainCommand.wasCancelled()
+                    throw error
+                }
+            }
+            if drainCommand.answer() {
+                return succeeded()
+            }
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "", command: ["ssh"])
+        }
+        let quiet = Logger(label: "test", minimumLevel: .critical)
+        let tart = Tart(processRunner: host, logger: quiet)
+        let config = Config.RunnerConfig(
+            name: "pool-1",
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard),
+            provisioner: .init(
+                type: .script,
+                script: .init(run: "agent start", secretNames: secrets.map(\.name), drain: drain, pipesInput: pipesInput),
+                github: nil
+            ),
+            preRun: nil,
+            postRun: postRun,
+            stopAfter: stopAfter,
+            healthCheck: healthCheck
+        )
+        handle = WarmDrainHandle(
+            label: "pool-1",
+            control: control,
+            registrations: nil,
+            registrationScope: nil,
+            sleep: drainSleep,
+            logger: Logger(label: "host.pool-1", minimumLevel: .debug, sink: lines.sink)
+        )
+        runner = Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: RunnerCache(),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
+            control: control,
+            vmName: "pool-1",
+            logLabel: "pool-1",
+            logLevel: .debug,
+            logSink: lines.sink,
+            sshRetryDelays: [0.01],
+            sshWaitInterval: 0.001,
+            drain: handle,
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
+            scriptInput: ScriptInput(secrets: secrets)
+        )
+    }
+
+    func start() -> Task<Void, Error> {
+        let runner = runner
+        return Task { try await runner.run() }
+    }
+
+    func session(_ number: Int) async throws -> FakeListener {
+        try await waitUntil("script session \(number)") { self.sessions.count >= number }
+        return sessions.session(number)
+    }
+
+    func phase(_ phase: WarmDrainHandle.Phase) async throws {
+        try await waitUntil("phase \(phase)") { await self.handle.phase == phase }
+    }
+
+    var failureLines: [String] {
+        lines.lines.filter { line in ["[error]", "restart scheduled", "reason: provisioner failed"].contains { line.contains($0) } }
+    }
+
+    var drainCount: Int {
+        drainCommand.calls
+    }
+
+    func warnings(_ text: String) -> Int {
+        lines.lines.filter { $0.contains("[warning]") && $0.contains(text) }.count
+    }
+}
+
+// The drain command's answers in order, each true when it found the agent; it fails once they run out.
+final class DrainCommandFake: Sendable {
+    private let state = Mutex<(answers: [Bool], calls: Int, hangs: Bool, cancelled: Bool, heldUntil: String?)>(([], 0, false, false, nil))
+
+    var calls: Int {
+        state.withLock { $0.calls }
+    }
+
+    var hangs: Bool {
+        state.withLock { $0.hangs }
+    }
+
+    var cancelled: Bool {
+        state.withLock { $0.cancelled }
+    }
+
+    // The drain command answers only once this text is in the log.
+    var heldUntil: String? {
+        state.withLock { $0.heldUntil }
+    }
+
+    func holdUntil(_ text: String) {
+        state.withLock { $0.heldUntil = text }
+    }
+
+    func hang() {
+        state.withLock { $0.hangs = true }
+    }
+
+    func wasCancelled() {
+        state.withLock { $0.cancelled = true }
+    }
+
+    func stops(_ answers: [Bool]) {
+        state.withLock { $0.answers = answers }
+    }
+
+    func answer() -> Bool {
+        state.withLock {
+            $0.calls += 1
+            return $0.answers.isEmpty ? false : $0.answers.removeFirst()
+        }
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct ScriptEntryRunTests {
+    // MARK: The command
+
+    @Test func theCommandGetsItsVMNameAndAnEmptyPipeWhenItHasNoSecrets() async throws {
+        let loop = try ScriptLoop()
+        let task = loop.start()
+        let script = try await loop.session(1)
+
+        let remote = try #require(loop.host.remoteCommands.first { $0.contains("agent start") })
+        #expect(remote.contains("export SAND_VM_NAME="))
+        #expect(remote.contains("pool-1"))
+        #expect(loop.host.standardInputs.map(\.data) == [Data()])
+        #expect(loop.lines.count("[executing]") >= 1 && loop.lines.count("SAND_VM_NAME") == 0)
+
+        script.end(exitCode: 0)
+        try await waitUntil("a second VM") { loop.sessions.count >= 2 }
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aRunnersEntryScriptKeepsSandsStandardInputAndItsCommandAsWritten() async throws {
+        let loop = try ScriptLoop(drain: nil, pipesInput: false)
+        let task = loop.start()
+        let script = try await loop.session(1)
+
+        #expect(loop.host.standardInputs.isEmpty)
+        #expect(loop.host.remoteCommands.contains { $0.hasSuffix("'agent start'") })
+        #expect(!loop.host.remoteCommands.contains { $0.contains("SAND_VM_NAME") })
+
+        script.end(exitCode: 0)
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aCommandThatExitsZeroIsReplacedAtOnceAndOneThatFailsAfterTheBackoff() async throws {
+        let loop = try ScriptLoop()
+        let task = loop.start()
+        try await loop.session(1).end(exitCode: 0)
+        try await loop.session(2).end(exitCode: 3)
+        _ = try await loop.session(3)
+
+        #expect(loop.lines.count("provisioner failed, restarting VM") == 1)
+        #expect(loop.lines.count("restart scheduled") == 1)
+        #expect(await loop.handle.completedRuns == 2)
+        task.cancel()
+        _ = await task.result
+    }
+
+    // MARK: Drains
+
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainRunsTheDrainCommandOnceAndWaitsForTheScriptWhoseExitIsNoRun(_ purpose: DrainPurpose) async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.stops([true])
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain(purpose: purpose)
+        try await waitUntil("the drain command") { await loop.handle.scriptDrained }
+        #expect(await loop.handle.advance() == .busy)
+
+        script.end(exitCode: 0)
+        try await loop.phase(.parked)
+        #expect(loop.drainCount == 1)
+        #expect(await loop.handle.completedRuns == 0)
+        #expect(loop.sessions.count == 1)
+        #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
+        task.cancel()
+        _ = await task.result
+    }
+
+    // The command can still be starting, so a drain command that finds no agent runs again until one exits 0.
+    @Test func aDrainThatBeginsBeforeTheAgentIsReadyRunsTheCommandAgainUntilItExitsZero() async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.stops([false, false, true])
+        let task = loop.start()
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        let script = try await loop.session(1)
+        try await waitUntil("three drain commands") { loop.drainCount >= 3 }
+        try await waitUntil("the drain command to stop the agent") { await loop.handle.scriptDrained }
+
+        script.end(exitCode: 0)
+        try await loop.phase(.parked)
+        #expect(loop.drainCount == 3)
+        #expect(loop.warnings("drain command failed") == 1)
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aDrainCommandThatKeepsFailingLeavesTheDrainWaitingForTheScript() async throws {
+        let loop = try ScriptLoop()
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("three drain commands") { loop.drainCount >= 3 }
+        #expect(await loop.handle.advance() == .busy)
+        #expect(await !loop.handle.scriptDrained)
+        #expect(loop.warnings("drain command failed") == 1)
+
+        script.end(exitCode: 0)
+        try await loop.phase(.parked)
+        #expect(await loop.handle.completedRuns == 1)
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func withoutADrainCommandADrainWaitsForTheScriptAsBefore() async throws {
+        let loop = try ScriptLoop(drain: nil)
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        #expect(await loop.handle.advance() == .busy)
+
+        script.end(exitCode: 0)
+        try await loop.phase(.parked)
+        #expect(loop.drainCount == 0)
+        #expect(await loop.handle.completedRuns == 1)
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aNonZeroExitAfterTheDrainCommandIsNoFailure() async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.stops([true])
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("the drain command") { await loop.handle.scriptDrained }
+        script.end(exitCode: 255)
+        try await loop.phase(.parked)
+        #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
+        #expect(await loop.handle.completedRuns == 0)
+        task.cancel()
+        _ = await task.result
+    }
+
+    // A reload that is called off must not tell the agent to stop after all, so a drain command still running goes.
+    @Test func aCalledOffDrainCutsShortADrainCommandThatStillRuns() async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.hang()
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("a drain command") { loop.host.execCommands.contains { $0.contains("stop-agent") } }
+        await loop.handle.callOff()
+        // Well inside the drain command's own 30-second limit, which would also end it.
+        try await waitUntil("the drain command to be cut short", within: .seconds(5)) { loop.drainCommand.cancelled }
+
+        script.end(exitCode: 0)
+        try await waitUntil("a second VM") { loop.sessions.count >= 2 }
+        task.cancel()
+        _ = await task.result
+    }
+
+    // The wait between two drain commands lasts until it is cancelled, so the count cannot move unless the loop goes on.
+    @Test func aCalledOffDrainStopsRunningTheDrainCommand() async throws {
+        let waits = Mutex((started: 0, cancelled: 0))
+        let loop = try ScriptLoop(drainSleep: { _ in
+            waits.withLock { $0.started += 1 }
+            do {
+                try await Task.sleep(for: .seconds(3_600))
+            } catch {
+                waits.withLock { $0.cancelled += 1 }
+                throw error
+            }
+        })
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("the wait after the first drain command") { waits.withLock { $0.started } == 1 }
+        await loop.handle.callOff()
+        try await waitUntil("the wait to be cut short") { waits.withLock { $0.cancelled } == 1 }
+        #expect(loop.drainCount == 1)
+        #expect(waits.withLock { $0.started } == 1)
+        #expect(await !loop.handle.scriptDrained)
+
+        script.end(exitCode: 0)
+        try await waitUntil("a second VM") { loop.sessions.count >= 2 }
+        task.cancel()
+        _ = await task.result
+    }
+
+    // An idle agent exits as soon as the drain command signals it, often before that command's own ssh returns.
+    @Test(arguments: [Int32(0), 143])
+    func aScriptThatExitsBeforeItsDrainCommandAnswersWaitsForTheAnswer(_ exitCode: Int32) async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.stops([true])
+        loop.drainCommand.holdUntil("waiting for the drain command")
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("a drain command") { loop.host.execCommands.contains { $0.contains("stop-agent") } }
+        script.end(exitCode: exitCode)
+        try await loop.phase(.parked)
+
+        #expect(await loop.handle.completedRuns == 0)
+        #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
+        task.cancel()
+        _ = await task.result
+    }
+
+    @Test func aDrainCommandThatHangsIsCutShortAtItsLimit() async throws {
+        let host = FakeVMHost(vmName: "lifecycle")
+        let cancelled = Mutex(false)
+        host.onExec("stop-agent") { _ in
+            do {
+                try await Task.sleep(for: .seconds(3_600))
+            } catch {
+                cancelled.withLock { $0 = true }
+                throw error
+            }
+            return succeeded()
+        }
+        let lifecycle = makeLifecycle(host: host, control: RunnerControl())
+        let client = SSHClient(processRunner: host, host: "10.0.0.2", config: .standard, askpassPath: "/usr/bin/true")
+
+        let stopped = await lifecycle.runDrainCommand("stop-agent", ssh: client, attempt: 1, limit: 0.05)
+
+        #expect(!stopped)
+        #expect(cancelled.withLock { $0 })
+    }
+
+    // The command's exit ends the VM, so a probe after it, which finds the agent gone, does not turn a clean run into a
+    // failure.
+    @Test func aHealthCheckThatFailsAfterTheCommandExitedLeavesTheRunClean() async throws {
+        let probe = Mutex((agentGone: false, failed: false))
+        let loop = try ScriptLoop(postRun: "post-cleanup", healthCheck: Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0))
+        loop.host.onExec("probe-health") { _ in
+            let gone = probe.withLock { state in
+                state.failed = state.failed || state.agentGone
+                return state.agentGone
+            }
+            return succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(gone ? 1 : 0)\n")
+        }
+        // The cleanup takes until the health check has stopped or a probe has found the agent gone.
+        loop.host.onExec("post-cleanup") { [lines = loop.lines] _ in
+            probe.withLock { $0.agentGone = true }
+            try await waitUntil("the health check to stop or fail") {
+                lines.count("healthCheck task cancel requested") >= 1 || probe.withLock { $0.failed }
+            }
+            return succeeded()
+        }
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await waitUntil("a passing probe") { loop.host.execCommands.filter { $0.contains("probe-health") }.count >= 2 }
+
+        script.end(exitCode: 0)
+        _ = try await loop.session(2)
+
+        #expect(await loop.handle.completedRuns == 1)
+        #expect(loop.lines.count("health check failed") == 0 && loop.lines.count("restart scheduled") == 0)
+        task.cancel()
+        _ = await task.result
+    }
+}
+
+@Suite(.removesTemporaryFolders)
+struct ScriptEntryPlanTests {
+    private func load(_ yaml: String) throws -> Config {
+        try Config.load(path: writeTempFile(contents: yaml).path)
+    }
+
+    private let mixed = """
+    runnerTypes:
+      - { name: mac, vm: { source: { type: oci, image: example/mac:1 }, guest: macos } }
+      - { name: agent, vm: { source: { type: oci, image: example/agent:1 }, guest: linux } }
+    github:
+      - { appId: 1, privateKeyPath: /dev/null, organizations: [acme], offers: [mac], overrides: [{ runnerType: mac, warm: 1, maxRunners: 1 }] }
+    runners:
+      - { name: slot, vm: { source: { type: oci, image: example/slot:1 } }, provisioner: { type: script, config: { run: x } } }
+    script:
+      - { name: pool, runnerType: agent, run: x, warm: 2 }
+      - { name: other, runnerType: agent, run: y }
+      - { name: idle, runnerType: mac, run: z, warm: 0 }
+    """
+
+    @Test func scriptVMsComeAfterRunnersEntriesAndWarmRoutes() throws {
+        let config = try load(mixed)
+        let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+
+        #expect(plan.warm.map(\.config.name) == ["slot", "mac-warm1", "pool-1", "pool-2", "other-1"])
+        #expect(plan.warm.map(\.routeIndex).suffix(3) == [nil, nil, nil])
+        #expect(plan.warm.map(\.scriptEntry) == [nil, nil, 0, 0, 1])
+        let script = try #require(plan.warm.last?.config.provisioner.script)
+        #expect(script.run == "y" && script.pipesInput)
+        #expect(!(plan.warm.first?.config.provisioner.script?.pipesInput ?? true))
+        #expect(!plan.servesOnDemand)
+    }
+
+    @Test func onlyServesAScriptEntryByItsName() throws {
+        let config = try load(mixed)
+        let plan = RunPlan(config: config, only: ["POOL"], guest: { $0.guestOverride })
+
+        #expect(plan.warm.map(\.config.name) == ["pool-1", "pool-2"])
+        #expect(RunPlan(config: config, only: ["agent"], guest: { $0.guestOverride }).warm.isEmpty)
+        #expect(ConfigValidator().validateOnly(["pool", "agent"], config: config).isEmpty)
+        #expect(ConfigValidator().validateOnly(["nope"], config: config).map(\.message) == [
+            "--only: unknown runner type, runners entry or script entry 'nope'; known: mac, agent, slot, pool, other, idle."
+        ])
+    }
+
+    @Test func theTypeImageIsPreparedOnce() throws {
+        let config = try load(mixed)
+
+        #expect(RunPlan.preparedSources(config: config, only: []).map(\.source.resolvedSource) == ["example/slot:1", "example/mac:1", "example/agent:1"])
+        #expect(RunPlan.preparedSources(config: config, only: ["pool", "other"]).map(\.label) == ["agent"])
+        #expect(RunPlan.preparedSources(config: config, only: ["idle"]).isEmpty)
+    }
+
+    @Test func aConfigWithOnlyTypesAndScriptEntriesHasSomethingToServeUnlessNoEntryKeepsAVM() throws {
+        let serving = try load("""
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden } } }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """)
+        #expect(Run.nothingToServe(serving) == nil)
+        #expect(Run.nothingToServe(serving, only: ["agent"]) == "Nothing to serve: no github entry offers agent, --only names no runners entry, and --only names no script entry that keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
+
+        let idle = try load("""
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden } } }
+        script:
+          - { name: pool, runnerType: agent, run: x, warm: 0 }
+        """)
+        #expect(Run.nothingToServe(idle) == "Nothing to serve: no github entry offers agent, this config has no runners entries, and no script entry keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
+    }
+
+    @Test func aReloadNamesTheScriptEntriesThatChanged() {
+        let old = Data("script:\n  - { name: pool, run: x }\n  - { name: gone, run: x }\n".utf8)
+        let new = Data("script:\n  - { name: pool, run: y }\n  - { name: fresh, run: x }\n".utf8)
+        let change = ConfigChange.between(old: old, new: new)
+        #expect(change.script == .init(added: ["fresh"], removed: ["gone"], changed: ["pool"]))
+        #expect(change.summary == "script entries added fresh; removed gone; changed pool.")
+        #expect(ConfigChange.between(old: old, new: old).isEmpty)
+    }
+}

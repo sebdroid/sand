@@ -27,6 +27,13 @@ enum HealthCheckWait: Sendable {
     case ignored
 }
 
+// What a script entry's command gets before it runs: a prelude that exports its environment, which the log leaves
+// out, and the standard input the prelude reads the secrets from.
+struct CommandInput: Sendable {
+    let prelude: String
+    let standardInput: StandardInput
+}
+
 enum ProvisionerOutcome: Sendable {
     case completed(ProcessResult)
     case failed(Error)
@@ -557,10 +564,11 @@ struct VMLifecycle: Sendable {
         healthCheckState: HealthCheckState,
         secrets: [String] = [],
         lines: OutputLines? = nil,
+        input: CommandInput? = nil,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerSequenceOutcome {
         for command in commands {
-            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, lines: lines, healthCheckWait: healthCheckWait)
+            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, lines: lines, input: input, healthCheckWait: healthCheckWait)
             switch outcome {
             case .completed:
                 continue
@@ -579,6 +587,7 @@ struct VMLifecycle: Sendable {
         healthCheckState: HealthCheckState,
         secrets: [String],
         lines: OutputLines?,
+        input: CommandInput?,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
         let displayCommand = Runner.redact(command, secrets: secrets)
@@ -589,7 +598,7 @@ struct VMLifecycle: Sendable {
         let session = isRunnerCommand(command) ? RunnerSession(ssh: ssh) : nil
         let handle: ProcessHandle
         do {
-            handle = try ssh.start(command: command, lines: session?.lines(forwardingTo: lines) ?? lines)
+            handle = try ssh.start(command: (input?.prelude ?? "") + command, lines: session?.lines(forwardingTo: lines) ?? lines, standardInput: input?.standardInput)
         } catch {
             return .failed(error)
         }
@@ -677,6 +686,30 @@ struct VMLifecycle: Sendable {
                 }
             }
             return .failed(ProcessRunnerError.invalidCommand)
+        }
+    }
+
+    static let drainCommandLimit: TimeInterval = 30
+
+    // A script entry's drain command, which a drain runs again until it exits 0. Only the first failure is a warning,
+    // since a command that finds nothing to stop yet is expected to fail.
+    func runDrainCommand(_ command: String, ssh: SSHClient, attempt: Int, limit: TimeInterval = drainCommandLimit) async -> Bool {
+        if attempt == 1 {
+            logger.info("run drain command")
+            logScript(command)
+        }
+        do {
+            _ = try await runWithTimeout(limit) { try await ssh.exec(command: command) }
+            logger.info("drain command exited 0; waiting for the script to exit")
+            return true
+        } catch {
+            let message = "drain command failed: \(String(describing: error)); it runs again every \(DoctorJobs.describe(WarmDrainHandle.scriptDrainInterval)) until it exits 0"
+            if attempt == 1 {
+                logger.warning(message)
+            } else {
+                logger.debug(message)
+            }
+            return false
         }
     }
 

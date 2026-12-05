@@ -27,12 +27,13 @@ struct ConfigChange: Equatable, Sendable {
     var runnerTypes = Group()
     var runners = Group()
     var servers = Group()
+    var script = Group()
     var defaults = false
     var pollInterval = false
     var unreadable = false
 
     var isEmpty: Bool {
-        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && !defaults && !pollInterval && !unreadable
+        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && !defaults && !pollInterval && !unreadable
     }
 
     var summary: String {
@@ -43,6 +44,7 @@ struct ConfigChange: Equatable, Sendable {
             runnerTypes.describe("runner types"),
             runners.describe("runners entries"),
             servers.describe("servers"),
+            script.describe("script entries"),
             defaults ? "defaults changed" : nil,
             pollInterval ? "pollInterval changed" : nil
         ].compactMap { $0 }
@@ -64,6 +66,10 @@ struct ConfigChange: Equatable, Sendable {
         }
         change.servers = compare(oldNode["github"], newNode["github"]) { node, _ in
             node["name"]?.string ?? node["serverUrl"]?.string ?? "github.com"
+        }
+        change.script = compare(oldNode["script"], newNode["script"]) { node, index in
+            let name = node["name"]?.string ?? ""
+            return name.isEmpty ? "script[\(index)]" : name
         }
         change.defaults = oldNode["defaults"] != newNode["defaults"]
         change.pollInterval = oldNode["pollInterval"] != newNode["pollInterval"]

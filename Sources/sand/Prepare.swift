@@ -19,7 +19,7 @@ struct Prepare: AsyncParsableCommand {
     var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .long, help: "Pull only the images of this runner type or runners entry. Repeat it to name more.")
+    @Option(name: .long, help: "Pull only the images of this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
 
     mutating func run() async throws {
