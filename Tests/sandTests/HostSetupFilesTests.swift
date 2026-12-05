@@ -308,6 +308,19 @@ struct HostSetupFilesTests {
         }
     }
 
+    @Test func verifyAndTheGuidesRunDoctorWithConfigSinceWithoutItAMissingSandYmlIsOnlyAWarning() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let docs = Self.directory.deletingLastPathComponent()
+
+        #expect(bootstrap.index(of: "  as_user sand doctor --config \"$config\"") != nil)
+        #expect(!bootstrap.matches(#"(as_user +|^\s*|[;&|(]\s*)(\S*/)?sand doctor(?! --config)"#))
+        for guide in ["headless-mac.md", "ec2-mac.md"] {
+            let lines = try String(contentsOf: docs.appendingPathComponent(guide), encoding: .utf8).components(separatedBy: "\n")
+            #expect(lines.contains { $0.contains("sand doctor --config") }, "\(guide)")
+            #expect(!lines.contains { $0.range(of: "sand doctor(`|\\)|$)", options: .regularExpression) != nil }, "\(guide)")
+        }
+    }
+
     // MARK: user-data.sh
 
     @Test func userDataQuotesItsArgumentsSoAnEmptyValueCannotShiftTheOnesAfterIt() throws {
