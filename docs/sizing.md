@@ -1,8 +1,8 @@
 # Sizing runners and hosts
 
-This page is for deciding how many cores, how much memory and how much disk to give each runner type, and how many runners to allow on one Mac. It goes through what limits a host, what a macOS and a Linux runner took from a real host, the smallest sizes the guests accept, what happened when several runners ran at once, how to add it up for a config, and how to take the same readings on your own host.
+This page is for deciding how many cores, how much memory and how much disk to give each runner type, and how many runners to allow on one Mac. It goes through what limits a host, what a macOS and a Linux runner took from the host in testing, the smallest sizes the guests accept, what happened when several runners ran at once, how to add it up for a config, and how to take the same readings on your own host.
 
-Every figure here comes from one host, measured on the night of 4 to 5 December 2026: an EC2 Mac of instance type `mac2-m2.metal` (Apple M2, 8 cores, 24 GB of memory, macOS 26.7.3) with Tart 2.42.0. Its guests ran the public images `ghcr.io/cirruslabs/macos-tahoe-base:latest`, which reported macOS 26.6.2 inside the guest, and `ghcr.io/cirruslabs/ubuntu:latest`. Most figures are of a guest that had booted and was running a short job: either a 180-second job that prints facts about the guest and then waits, or a 30-second job that prints a greeting. Two real Swift builds are the only heavy work that was measured, and only from inside the guests. Memory and processor use under sustained load, disk growth during a heavy job, sizes larger than an image's default, and more than two Linux guests at once were not measured (three Linux guests ran together only briefly, during network tests), so this page does not say what they cost. Treat the figures as what one host showed, not as limits.
+Every figure here comes from testing on one host: a Mac with an Apple M2, 8 cores, 24 GB of memory and macOS 26.7.3, with Tart 2.42.0. Its guests ran the public images `ghcr.io/cirruslabs/macos-tahoe-base:latest`, which reported macOS 26.6.2 inside the guest, and `ghcr.io/cirruslabs/ubuntu:latest`. Most figures are of a guest that had booted and was running a short job: either a 180-second job that prints facts about the guest and then waits, or a 30-second job that prints a greeting. Two real Swift builds are the only heavy work that was measured, and only from inside the guests. Memory and processor use under sustained load, disk growth during a heavy job, sizes larger than an image's default, and more than two Linux guests at once were not measured (three Linux guests ran together only briefly, during network tests), so this page does not say what they cost. Treat the figures as what one host showed, not as limits.
 
 ## What limits how many runners a host can run
 
@@ -61,9 +61,9 @@ Footprint of one guest alone during the 180-second facts job, read when the runn
 
 A macOS guest took within about 35 MiB of the memory it was given, at every size. An idle Linux guest took less than it was given, except at 1 GB, where it took all of it and 14 MiB more. A busy Linux guest may touch all the memory it was given, as the 1 GB guest did while it only waited, but no busy guest of either kind was measured.
 
-The host also needs memory of its own. With no VM running, the host's active and wired memory together read between 1,339 and 5,683 MiB over the night, 2,625 MiB on average, by `vm_stat` every 15 seconds. sand's own resident size stayed at or below 245 MiB.
+The host also needs memory of its own. With no VM running, the host's active and wired memory together read between 1,339 and 5,683 MiB over the whole of the testing, 2,625 MiB on average, by `vm_stat` every 15 seconds. sand's own resident size stayed at or below 245 MiB.
 
-The free percentage from `memory_pressure` stayed between 91 and 96 percent all night, even with two macOS guests that took about 8,160 MiB each. It did not follow what the guests took, so it is not a figure to size a host by.
+The free percentage from `memory_pressure` stayed between 91 and 96 percent throughout the testing, even with two macOS guests that took about 8,160 MiB each. It did not follow what the guests took, so it is not a figure to size a host by.
 
 ### Processor
 
@@ -79,7 +79,7 @@ Processor time of the VM process as a share of the cores the guest was given, du
 | Linux | 1 | 44% | 3.5% |
 | Linux | 1 (with 1024 MiB) | 29% | 3.3% |
 
-A guest that is starting up is what kept the host busy in these readings. With a single VM running, the highest reading of all VM processes together was 428% of one core (19:54:29 UTC), while a macOS guest was starting up and its runner was not listening yet. A guest busy with a job was not measured from the host, apart from the builds under [Several runners at once](#several-runners-at-once), which were measured only from inside the guests.
+A guest that is starting up is what kept the host busy in these readings. With a single VM running, the highest reading of all VM processes together was 428% of one core, while a macOS guest was starting up and its runner was not listening yet. A guest busy with a job was not measured from the host, apart from the builds under [Several runners at once](#several-runners-at-once), which were measured only from inside the guests.
 
 ### Disk
 
@@ -143,9 +143,9 @@ sand logs such a refusal once as an error, naming the key to change, and stops b
 
 ## Several runners at once
 
-The test host's largest mix was two macOS guests with 4 cores and 8 GB each and one Linux guest with 4 cores and 4 GB, so 12 cores and 20 GB given to guests on an 8-core host with 24 GB. The three ran together for about two minutes with short jobs, and two macOS guests of that size ran next to a Linux guest for another two minutes later in the evening. Readings every 15 seconds while three guests were running:
+The test host's largest mix was two macOS guests with 4 cores and 8 GB each and one Linux guest with 4 cores and 4 GB, so 12 cores and 20 GB given to guests on an 8-core host with 24 GB. The three ran together for about two minutes with short jobs, and two macOS guests of that size ran next to a Linux guest for another two minutes later on. Readings every 15 seconds while three guests were running:
 
-| Reading | 20:28:28 to 20:30:29 UTC | 20:59:11 to 21:01:12 UTC |
+| Reading | The first window | The second window |
 | --- | --- | --- |
 | Swap in use | 20.00 MiB throughout | 20.00 MiB throughout |
 | Compressed memory, highest | 757 MiB | 451 MiB |
@@ -153,13 +153,13 @@ The test host's largest mix was two macOS guests with 4 cores and 8 GB each and 
 
 The jobs in these mixes overlapped only briefly: the two macOS jobs of the first window ran together for 32 seconds, and the Linux job had finished before either of them started. So these readings show that the three guests fit in memory side by side while booted and nearly idle, and nothing about three busy guests. At one moment four VMs ran together, two macOS and two Linux, when an older build of sand booted one Linux VM more than it needed, and swap stayed at 20.06 MiB then too.
 
-Starting up is where guests got in each other's way. From the moment sand reached a macOS guest over SSH to the moment its runner was listening took 47 to 52 seconds in four starts on its own and 89 to 93 seconds in four starts where two macOS guests started together, all at 4 cores and 8 GB. In the size trials later that night, a macOS guest alone took 28.8 to 52.6 seconds, one start per size. A Linux guest took 6.3 to 7.3 seconds from boot to SSH and 9.3 to 12.3 seconds more until its runner was listening, at every size tried.
+Starting up is where guests got in each other's way. From the moment sand reached a macOS guest over SSH to the moment its runner was listening took 47 to 52 seconds in four starts on its own and 89 to 93 seconds in four starts where two macOS guests started together, all at 4 cores and 8 GB. In the size trials, a macOS guest alone took 28.8 to 52.6 seconds, one start per size. A Linux guest took 6.3 to 7.3 seconds from boot to SSH and 9.3 to 12.3 seconds more until its runner was listening, at every size tried.
 
 When three macOS jobs came in for two slots, the third one waited and was not refused. In two tries with one warm macOS runner and room for two macOS VMs, the three jobs waited 1, 113 and 136 seconds, and 1, 93 and 131 seconds, and all of them passed.
 
 ### Two Swift builds at the same time
 
-The closest the night came to a heavy job was `swift build -c release` of sand itself in a macOS guest with 4 cores and 8 GB, once alone and once in two such guests at the same time:
+The closest the testing came to a heavy job was `swift build -c release` of sand itself in a macOS guest with 4 cores and 8 GB, once alone and once in two such guests at the same time:
 
 | Build | Wall time | User time | Waited for a runner |
 | --- | ---: | ---: | ---: |
@@ -216,7 +216,7 @@ The sums for it on the test host:
 | The test host | 24576 MiB | 8 | 237 GiB, about 254 GB, free with both images cached |
 | Left for the host | 8192 MiB | none | about 74 GB if every guest filled its disk |
 
-The guests measured at these sizes took 6,110 MiB for each macOS guest and up to 1,649 MiB for each idle Linux guest, so 15,518 MiB between them while idle. The 8,192 MiB left is more than the host's own use with no VM running, which averaged 2,625 MiB and was 5,683 MiB at its highest. The night's largest mix gave its guests 20 GB, more than this config does, and ran without swapping, but only with short jobs. The cores add up to exactly what the host has, so four guests that each keep both of their cores busy leave none for the host itself. The test host ran with more guest cores than it has, but only with short jobs, and whether sharing cores slows your jobs depends on how many they keep busy.
+The guests measured at these sizes took 6,110 MiB for each macOS guest and up to 1,649 MiB for each idle Linux guest, so 15,518 MiB between them while idle. The 8,192 MiB left is more than the host's own use with no VM running, which averaged 2,625 MiB and was 5,683 MiB at its highest. The largest mix in testing gave its guests 20 GB, more than this config does, and ran without swapping, but only with short jobs. The cores add up to exactly what the host has, so four guests that each keep both of their cores busy leave none for the host itself. The test host ran with more guest cores than it has, but only with short jobs, and whether sharing cores slows your jobs depends on how many they keep busy.
 
 This config allows four VMs at once. The test host ran three for minutes at a time and four only for a single reading, so four guests side by side for the length of a job were never tried, and the Virtualization framework's limit on running VMs was neither reached nor measured.
 

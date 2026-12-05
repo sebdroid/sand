@@ -101,8 +101,8 @@ struct RunnerObserverTests {
         host.onStart("--jitconfig", withLines: { _, lines in
             ProcessHandle(
                 waitAsync: {
-                    lines?.onLine("2026-12-04 10:00:00Z: Listening for Jobs")
-                    lines?.onLine("2026-12-04 10:00:04Z: Running job: build")
+                    lines?.onLine("2026-01-01 10:00:00Z: Listening for Jobs")
+                    lines?.onLine("2026-01-01 10:00:04Z: Running job: build")
                     if exitCode != 0 {
                         throw sshFailure(exitCode: exitCode)
                     }

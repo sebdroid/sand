@@ -170,24 +170,24 @@ struct OnDemandSchedulerTests {
             maxRunners: 2
         """
 
-    // The first on-demand job on a real host: run.sh printed Running job: a second after Listening for Jobs, the
+    // In testing, the first on-demand job: run.sh printed Running job: a second after Listening for Jobs, the
     // pass that followed still had the poll from before the boot, and the recheck still answered queued.
     @Test func aPassRightAfterTheRunnerTakesItsJobBootsNoSecondVM() async throws {
         let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
-        f.demand.setJobs([f.job(2022015062, queuedFor: 29, labels: ["self-hosted", "linux"])])
+        f.demand.setJobs([f.job(700000001, queuedFor: 29, labels: ["self-hosted", "linux"])])
         await f.scheduler.step()
         try await f.listen(session: 1, vm: "linux-od1")
-        try await f.waitFor("the pass after listening") { f.lines.count("[info] sand.on-demand job 2022015062: served by linux-od1 (listening)") == 1 }
-        let decisions = f.decisionLines(job: 2022015062)
+        try await f.waitFor("the pass after listening") { f.lines.count("[info] sand.on-demand job 700000001: served by linux-od1 (listening)") == 1 }
+        let decisions = f.decisionLines(job: 700000001)
 
         f.sessions.session(1).print("Running job: hello")
         try await f.waitForPhase("linux-od1", "busy")
-        try await f.waitFor("the pass after the take") { f.decisionLines(job: 2022015062) > decisions }
+        try await f.waitFor("the pass after the take") { f.decisionLines(job: 700000001) > decisions }
 
         #expect(await f.phase("linux-od2") == nil)
         #expect(f.lines.count("VM linux-od2") == 0)
         #expect(f.demand.recheckCount == 1)
-        #expect(f.lines.count("[info] sand.on-demand job 2022015062: linux-od1 has just taken a job, likely this one; no boot until a poll shows which") == 1)
+        #expect(f.lines.count("[info] sand.on-demand job 700000001: linux-od1 has just taken a job, likely this one; no boot until a poll shows which") == 1)
 
         f.manual.advance(by: .seconds(5))
         await f.scheduler.step()
@@ -364,16 +364,16 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 2)
     }
 
-    // Three Linux jobs on a real host under a cap of two. Both runners took their jobs while nothing polled, so when
+    // In testing, three Linux jobs under a cap of two. Both runners took their jobs while nothing polled, so when
     // the first one ended the pass still read all three as queued and made four more boot decisions: two stopped only
     // by the recheck, one for the third job, and one more when that job's runner took it.
     @Test func threeLinuxJobsUnderACapOfTwoGetOneBootEachAndNoRecheckThatIsNotQueued() async throws {
         let f = try await SchedulerFixture(yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub)
         let labels = ["self-hosted", "linux"]
         let jobs = [
-            f.job(2022067987, queuedFor: 6, labels: labels),
-            f.job(2022068042, queuedFor: 5, labels: labels),
-            f.job(2022068107, queuedFor: 4, labels: labels),
+            f.job(700000002, queuedFor: 6, labels: labels),
+            f.job(700000003, queuedFor: 5, labels: labels),
+            f.job(700000004, queuedFor: 4, labels: labels),
         ]
         f.demand.setJobs(jobs)
         await f.scheduler.step()
@@ -446,11 +446,11 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 1)
     }
 
-    // Two macOS jobs on a real host with both slots free. The first job's runner took it and finished it within nine
+    // In testing, two macOS jobs with both slots free. The first job's runner took it and finished it within nine
     // seconds while the last poll still listed it as queued, and the second job got three boots in two minutes.
     @Test func aJobItsRunnerTookAndFinishedBeforeAPollShowedItBootsNoThirdVM() async throws {
         let f = try await SchedulerFixture()
-        let first = f.job(2022269652, queuedFor: 18)
+        let first = f.job(700000005, queuedFor: 18)
         let booted = Mutex(false)
         f.host.onIP(wait: 180) { call in
             while call > 1, !booted.withLock({ $0 }) {
@@ -462,7 +462,7 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.waitFor("run.sh on od1") { f.sessions.count == 1 }
         try await f.advance(.seconds(30))
-        let second = f.job(2022275072, queuedFor: 0)
+        let second = f.job(700000006, queuedFor: 0)
         f.demand.setJobs([first, second])
         try await f.advance(.seconds(30))
         try await f.waitForPhase(Self.od2, "booting")
@@ -507,7 +507,7 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 2)
     }
 
-    // The 19:53 stop on a real host: one queued job for two booting runners, where the tie on phase went to the lower
+    // A stop seen in testing: one queued job for two booting runners, where the tie on phase went to the lower
     // name and stopped od2, 28 s into its boot. Here od1 ends and its name comes back for a later boot, so the runner
     // booted last has the lower name, and the stop must take it.
     @Test func ofTwoBootingRunnersForOneJobTheStopTakesTheLaterBootWhateverTheirNames() async throws {
@@ -567,7 +567,7 @@ struct OnDemandSchedulerTests {
         """
     private static let warm1 = WarmRunnerInfo(vm: "macos-27-warm1", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))
 
-    // One macOS route on a real host with a warm runner and room for one on-demand runner. Two jobs started at once:
+    // In testing, one macOS route with a warm runner and room for one on-demand runner. Two jobs started at once:
     // the warm runner took the first, and od1 booted for the second. The warm runner's next VM registered before
     // unpacking the runner, so it read starting while od1, ready for SSH 18 s earlier and unpacking, read booting,
     // and od1 was stopped. Kept, od1 takes the job, and warm1 comes up idle for the next one.
@@ -576,7 +576,7 @@ struct OnDemandSchedulerTests {
         let extracts = Sessions(log: f.log)
         f.host.onStart("tar xzf", withLines: { _, lines in extracts.handle(lines) })
         let warm = Self.warm1.vm
-        let job = f.job(2022726727, queuedFor: 6)
+        let job = f.job(700000007, queuedFor: 6)
         let boots = "for job \(job.job.id) ("
         await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-a0001"))
         await f.scheduler.warmRunner(warm, didEnter: .listening)
@@ -630,13 +630,13 @@ struct OnDemandSchedulerTests {
         #expect(f.demand.recheckCount == 1)
     }
 
-    // The 20:52:32 boot on the real host, with the warm runner listening while the on-demand one still unpacks.
+    // A boot seen in testing, with the warm runner listening while the on-demand one still unpacks.
     @Test func aWarmRunnerThatListensFirstTakesTheJobAndItsTakeHoldsItFromABoot() async throws {
         let f = try await SchedulerFixture(yaml: Self.warmMix, warmReservations: [Self.warm1.vm], warmRunners: [Self.warm1])
         let extracts = Sessions(log: f.log)
         f.host.onStart("tar xzf", withLines: { _, lines in extracts.handle(lines) })
         let warm = Self.warm1.vm
-        let job = f.job(2022726727, queuedFor: 6)
+        let job = f.job(700000007, queuedFor: 6)
         let boots = "for job \(job.job.id) ("
         await f.scheduler.warmRunner(warm, didEnter: .started(runnerName: "macos-27-a0001"))
         await f.scheduler.warmRunner(warm, didEnter: .listening)
@@ -875,7 +875,7 @@ struct OnDemandSchedulerTests {
         #expect(await f.scheduler.bootDelays.isEmpty)
     }
 
-    // The real host warned of a lost session right after sand itself stopped and deleted an idle VM.
+    // In testing, sand warned of a lost session right after sand itself stopped and deleted an idle VM.
     @Test func anIdleStopEndsTheSessionWithoutAWarningWhileASessionThatDropsByItselfWarns() async throws {
         let f = try await SchedulerFixture()
         f.demand.setJobs([f.job(7001)])
@@ -933,7 +933,7 @@ struct OnDemandSchedulerTests {
             healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
         """
 
-    // Stage 3v on the real host: tart refused a disk smaller than the image's, and sand backed the type off and
+    // In testing, tart refused a disk smaller than the image's, and sand backed the type off and
     // cloned again after 10, 20 and 40 seconds.
     @Test func aSizeTartRefusesIsOneConfigErrorAndItsRouteBootsNothingMoreWhileOtherTypesGoOn() async throws {
         let f = try await SchedulerFixture(yaml: Self.refusedDiskTypes + "\n" + SchedulerFixture.defaultGitHub)
@@ -963,7 +963,7 @@ struct OnDemandSchedulerTests {
         #expect(f.log.count("tart clone macos-27") == 1)
     }
 
-    // Stage 3v on the real host: after the clone's config failed, the cleanup stopped a VM that never ran, and the
+    // In testing, after the clone's config failed, the cleanup stopped a VM that never ran, and the
     // runner's teardown then stopped and deleted it again although it was gone, with a warning for each.
     @Test func aVMWhoseCloneDidNotSucceedGetsNoStopAndNoSecondDelete() async throws {
         let yaml = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      diskSizeGb: 30")

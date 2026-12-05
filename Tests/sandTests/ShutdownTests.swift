@@ -382,7 +382,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
 }
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
-    // The real host logged `deregistered runner` twice at shutdown for one runner.
+    // In testing, sand logged `deregistered runner` twice at shutdown for one runner.
     @Test func aRegisteredWarmRunnerIsDeregisteredOnceAtShutdown() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
