@@ -885,8 +885,7 @@ struct OnDemandSchedulerTests {
         f.demand.setJobs([])
         try await f.advance(.seconds(300))
         try await f.waitFor("the idle stop") { f.log.count("DELETE 42") == 1 }
-        // The veto window starts from the clock when the delete's answer is handled, so it must not be advanced sooner.
-        try await f.waitFor("the delete's answer") { f.lines.count("deleted runner") == 1 }
+        try await f.waitForVetoWindow(Self.od1)
         try await f.advance(.seconds(10))
         try await f.waitForPhase(Self.od1, nil)
         #expect(f.sessions.session(1).terminated)

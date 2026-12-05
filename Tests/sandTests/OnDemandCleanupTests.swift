@@ -168,7 +168,8 @@ struct OnDemandCleanupTests {
             _ = try await group.next()
 
             #expect(warmHost.callCount("echo warm") == 1)
-            #expect(f.log.count("DELETE 42") == 1)
+            #expect(try f.recorded(Self.od1) != nil)
+            try await f.waitFor("the held delete") { f.log.count("DELETE 42") == 1 }
             #expect(try f.recorded(Self.od1) != nil)
 
             open.withLock { $0 = true }

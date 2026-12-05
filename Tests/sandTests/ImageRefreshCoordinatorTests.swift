@@ -133,13 +133,8 @@ private func coordinator(_ sources: [Config.VMSource], clock: TestClock = TestCl
     try #require(ImageRefreshCoordinator(sources: sources, now: clock.now))
 }
 
-private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: String) async throws {
-    var spins = 0
-    while await coordinator.queuedCount(for: image) == 0, spins < 100_000 {
-        spins += 1
-        await Task.yield()
-    }
-    try #require(await coordinator.queuedCount(for: image) > 0)
+private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    try await waitUntil("a waiter queued for \(image)", sourceLocation: sourceLocation) { await coordinator.queuedCount(for: image) > 0 }
 }
 
 @Test(.removesTemporaryFolders) func noCoordinatorWhenNoImageRefreshes() {

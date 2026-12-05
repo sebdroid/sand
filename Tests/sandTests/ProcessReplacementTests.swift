@@ -109,14 +109,22 @@ import Testing
 
     @Test func aSignalShutdownUnderWayIsNeverReplaced() async {
         await #expect(processExitsWith: .exitCode(143)) {
+            let (shutdownStarted, started) = AsyncStream.makeStream(of: Void.self)
+            let (replaceReturned, returned) = AsyncStream.makeStream(of: Void.self)
             let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60) {
-                try? await Task.sleep(for: .milliseconds(300))
+                started.yield()
+                for await _ in replaceReturned {
+                    break
+                }
             }
             kill(getpid(), SIGTERM)
-            try await Task.sleep(for: .milliseconds(100))
+            for await _ in shutdownStarted {
+                break
+            }
             guard handler.replaceProcess({ exit(30) }) == .shutdownUnderway else {
                 exit(31)
             }
+            returned.yield()
             try await Task.sleep(for: .seconds(30))
         }
     }
@@ -139,8 +147,10 @@ import Testing
             }
             let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60, keyCommands: groups) {}
             let outcome = handler.replaceProcess {
+                // The command's own thread can reap it as soon as stopAll lets go of the groups.
                 var info = siginfo_t()
-                guard waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid else {
+                let found = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+                guard found == 0 ? info.si_pid == pid : errno == ECHILD else {
                     exit(42)
                 }
                 return ENOENT

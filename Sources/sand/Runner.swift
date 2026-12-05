@@ -46,7 +46,7 @@ struct Runner: Sendable {
     private let slotSettled = Flag()
     private let logger: Logger
     private let vmLogger: Logger
-    private let restartBackoff = RestartBackoff()
+    private let restartBackoff: RestartBackoff
     private let lifecycle: VMLifecycle
     static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
     static let defaultSSHWaitInterval: TimeInterval = 1
@@ -104,9 +104,11 @@ struct Runner: Sendable {
         guestDetector: GuestOSDetector = GuestOSDetector(),
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
-        carriedRuns: Int = 0
+        carriedRuns: Int = 0,
+        restartBackoff: RestartBackoffPolicy = .standard
     ) {
         self.tart = tart
+        self.restartBackoff = RestartBackoff(policy: restartBackoff)
         self.github = github
         self.provisioner = provisioner
         self.runnerVersionResolver = runnerVersionResolver

@@ -288,9 +288,7 @@ struct ReloadControllerTests {
         controller.hangup()
         let work = Task<Void, Error> { try await Task.sleep(for: .seconds(3_600)) }
         let serving = Task { await controller.serve(drain: f.drain, holdsStateLock: false, work: work) }
-        for _ in 0..<2_000 where await f.drain.events.isEmpty {
-            try await Task.sleep(for: .milliseconds(1))
-        }
+        try await waitUntil("the drain") { await !f.drain.events.isEmpty }
         #expect(await f.drain.events == ["begin"])
 
         ticks.fire()

@@ -16,34 +16,13 @@ struct KeyCommandSignalTests {
         return url
     }
 
-    private func processIsGone(_ pid: pid_t) async -> Bool {
-        for _ in 0..<300 {
-            if kill(pid, 0) != 0 {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(10))
+    private func readPid(_ url: URL) async throws -> pid_t {
+        var pid: pid_t?
+        try await waitUntil("the key command's pid", every: .milliseconds(10)) {
+            pid = (try? String(contentsOf: url, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return pid != nil
         }
-        return false
-    }
-
-    private func readPid(_ url: URL) async -> pid_t? {
-        for _ in 0..<1000 {
-            if let text = try? String(contentsOf: url, encoding: .utf8), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                return pid
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return nil
-    }
-
-    private func waitForExit(_ process: Process) async -> Bool {
-        for _ in 0..<1500 {
-            if !process.isRunning {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return false
+        return try #require(pid)
     }
 
     // Foundation starts the binary with default signal dispositions, as launchd and a login shell do. `first` is sent
@@ -86,17 +65,17 @@ struct KeyCommandSignalTests {
                 kill(process.processIdentifier, SIGKILL)
             }
         }
-        let sleepPid = try #require(await readPid(pidFile))
+        let sleepPid = try await readPid(pidFile)
         if let first {
             kill(process.processIdentifier, first)
         }
         kill(process.processIdentifier, signalValue)
 
-        #expect(await waitForExit(process))
+        try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
         #expect(process.terminationReason == .exit)
         #expect(process.terminationStatus == 128 + signalValue)
-        let gone = await processIsGone(sleepPid)
-        #expect(gone)
+        let gone = try await eventually(every: .milliseconds(10)) { kill(sleepPid, 0) != 0 }
+        #expect(gone, "the key command's sleep is still running")
         if !gone {
             kill(sleepPid, SIGKILL)
         }

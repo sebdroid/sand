@@ -333,7 +333,9 @@ final class OnDemandFixture: Sendable {
         try await waitForPhase("listening")
     }
 
-    func failHealthCheck() {
+    /// A failure before any probe has passed counts only after the health check's startup grace, which is wall time.
+    func failHealthCheck() async throws {
+        try await waitFor("a health probe that passed") { [host] in host.callCount(Self.healthCommand) >= 2 }
         healthy.fail()
     }
 
@@ -342,11 +344,8 @@ final class OnDemandFixture: Sendable {
     }
 
     func waitFor(_ what: String, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool) async throws {
-        for _ in 0..<2_000 {
-            if await condition() {
-                return
-            }
-            try await Task.sleep(nanoseconds: 2_000_000)
+        if try await eventually(condition) {
+            return
         }
         let phase = await tracker.phase.name
         Issue.record("timed out waiting for \(what); phase is \(phase), events: \(log.entries.filter { $0 != "tart list" })", sourceLocation: sourceLocation)

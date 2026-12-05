@@ -69,12 +69,9 @@ struct VMShutdownCoordinatorTests {
             await coordinator.cleanup(reason: "signal")
             return await gate.deleted
         }
-        var log = ""
-        for _ in 0..<1000 where !log.contains("cleanup already started") {
-            try await Task.sleep(nanoseconds: 2_000_000)
-            log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        try await waitUntil("the second cleanup to start while the first is still destroying the VM", every: .milliseconds(10)) {
+            ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "").contains("cleanup already started")
         }
-        #expect(log.contains("cleanup already started"), "the second cleanup must start while the first is still destroying the VM")
         await gate.release()
         let deletedBeforeSecondReturned = await second.value
         await first.value

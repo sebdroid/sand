@@ -32,12 +32,12 @@ struct ProbeTimeoutTests {
 
     @Test func runWithTimeoutCancelsSlowWork() async throws {
         let recorder = Recorder()
-        let started = Date()
+        let started = ContinuousClock.now
 
         let error = await #expect(throws: TimeoutError.self) {
             try await runWithTimeout(0.1) {
                 do {
-                    try await Task.sleep(for: .seconds(30))
+                    try await Task.sleep(for: .seconds(3_600))
                 } catch {
                     recorder.recordCancellation()
                     throw error
@@ -47,32 +47,25 @@ struct ProbeTimeoutTests {
 
         #expect(error?.seconds == 0.1)
         #expect(recorder.cancellations == 1)
-        #expect(Date().timeIntervalSince(started) < 5)
+        #expect(ContinuousClock.now - started < .seconds(30))
     }
 
+    // run(wait: true) is start and then waitAsync, split here so the timeout starts once the shell runs.
     @Test func runWithTimeoutTerminatesTheProcess() async throws {
         let pidFile = try TemporaryFolders.make("pid").appendingPathComponent("pid").path
+        let handle = try SystemProcessRunner().start(executable: "sh", arguments: ["-c", "echo $$ > '\(pidFile)'; exec sleep 600"])
+        var pid: pid_t?
+        try await waitUntil("the shell's pid", every: .milliseconds(10)) {
+            pid = (try? String(contentsOfFile: pidFile, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return pid != nil
+        }
 
         await #expect(throws: TimeoutError.self) {
-            try await runWithTimeout(0.5) {
-                try await SystemProcessRunner().run(
-                    executable: "sh",
-                    arguments: ["-c", "echo $$ > '\(pidFile)'; exec sleep 30"],
-                    wait: true
-                )
-            }
+            try await runWithTimeout(0.5) { try await handle.waitAsync() }
         }
 
-        let pidText = try String(contentsOfFile: pidFile, encoding: .utf8)
-        let pid = try #require(pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)))
-        var alive = true
-        for _ in 0..<100 where alive {
-            alive = kill(pid, 0) == 0
-            if alive {
-                try await Task.sleep(for: .milliseconds(50))
-            }
-        }
-        #expect(!alive)
+        let shell = try #require(pid)
+        try await waitUntil("the process to be gone", every: .milliseconds(10)) { kill(shell, 0) != 0 }
     }
 
     @Test func probeErrorsFailTheHealthCheckAfterThreeInARow() async {

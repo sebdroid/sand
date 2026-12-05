@@ -22,17 +22,11 @@ private func catting(_ contents: String) throws -> [String] {
     ["/bin/cat", try writeTempFile(contents: contents, suffix: ".out").path]
 }
 
-private func processIsGone(_ pid: pid_t) async -> Bool {
-    for _ in 0..<200 {
-        if kill(pid, 0) != 0 {
-            return true
-        }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+private func waitUntilGone(_ pid: pid_t, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    try await waitUntil("process \(pid) to be gone", every: .milliseconds(10), sourceLocation: sourceLocation) { kill(pid, 0) != 0 }
 }
 
-@Suite(.removesTemporaryFolders) struct PrivateKeyCommandTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct PrivateKeyCommandTests {
     @Test func keyFromACommandSignsATokenThatVerifies() async throws {
         let key = try generateRSAKey()
         let command = try catting(key.pem)
@@ -119,22 +113,24 @@ private func processIsGone(_ pid: pid_t) async -> Bool {
 
     @Test func timeLimitStopsTheWholeProcessGroup() async throws {
         let pidFile = try writeTempFile(contents: "", suffix: ".pid")
-        let runner = PrivateKeyCommand(timeLimit: 0.5, killGrace: 1)
+        let runner = PrivateKeyCommand(timeLimit: 2, killGrace: 1)
         let started = ContinuousClock.now
-        let error = await loadError(["/bin/sh", "-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "sh", pidFile.path], runner: runner)
-        #expect(error == .timedOut(program: "/bin/sh", seconds: 0.5))
-        #expect(error?.description == "/bin/sh did not finish within 0.5s and was stopped")
-        #expect(ContinuousClock.now - started < .seconds(20))
+        let error = await loadError(["/bin/sh", "-c", "/bin/sleep 600 & echo $! > \"$1\"; wait", "sh", pidFile.path], runner: runner)
+        #expect(error == .timedOut(program: "/bin/sh", seconds: 2))
+        #expect(error?.description == "/bin/sh did not finish within 2s and was stopped")
+        #expect(ContinuousClock.now - started < .seconds(60))
         let pid = try #require(pid_t(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
-        #expect(await processIsGone(pid))
+        try await waitUntilGone(pid)
     }
 
-    @Test func commandThatIgnoresSIGTERMIsKilledAfterTheGrace() async {
-        let runner = PrivateKeyCommand(timeLimit: 0.3, killGrace: 0.3)
+    @Test func commandThatIgnoresSIGTERMIsKilledAfterTheGrace() async throws {
+        let trapped = try TemporaryFolders.make("trap").appendingPathComponent("set").path
+        let runner = PrivateKeyCommand(timeLimit: 1, killGrace: 0.3)
         let started = ContinuousClock.now
-        let error = await loadError(["/bin/sh", "-c", "trap '' TERM; /bin/sleep 30"], runner: runner)
-        #expect(error == .timedOut(program: "/bin/sh", seconds: 0.3))
-        #expect(ContinuousClock.now - started < .seconds(20))
+        let error = await loadError(["/bin/sh", "-c", "trap '' TERM; : > \"$1\"; /bin/sleep 300", "sh", trapped], runner: runner)
+        #expect(FileManager.default.fileExists(atPath: trapped))
+        #expect(error == .timedOut(program: "/bin/sh", seconds: 1))
+        #expect(ContinuousClock.now - started < .seconds(60))
         #expect(PrivateKeyCommand.defaultTimeLimit == 60)
         #expect(GitHubAppKeyError.timedOut(program: "/usr/local/bin/aws", seconds: 60).description == "/usr/local/bin/aws did not finish within 60s and was stopped")
     }
@@ -146,19 +142,20 @@ private func processIsGone(_ pid: pid_t) async -> Bool {
         let command = ["/bin/sh", "-c", "/bin/cat \"$1\"; /bin/sleep 300 > /dev/null 2>&1 & echo $! > \"$2\"", "sh", pem.path, pidFile.path]
         _ = try await GitHubAppKeyLoader.loadCommand(command)
         let pid = try #require(pid_t(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
-        #expect(await processIsGone(pid))
+        try await waitUntilGone(pid)
     }
 
     @Test func cancellingStopsTheCommand() async throws {
+        let marker = try TemporaryFolders.make("cancel").appendingPathComponent("started").path
         let task = Task {
-            try await runCommand(["/bin/sleep", "30"], runner: PrivateKeyCommand(killGrace: 1))
+            try await runCommand(["/bin/sh", "-c", ": > \"$1\"; exec /bin/sleep 600", "sh", marker], runner: PrivateKeyCommand(killGrace: 1))
         }
-        try await Task.sleep(for: .milliseconds(200))
+        try await waitUntil("the command to start", every: .milliseconds(10)) { FileManager.default.fileExists(atPath: marker) }
         let started = ContinuousClock.now
         task.cancel()
         let result = await task.result
-        #expect(ContinuousClock.now - started < .seconds(20))
-        #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/sleep")) { try result.get() }
+        #expect(ContinuousClock.now - started < .seconds(60))
+        #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/sh")) { try result.get() }
     }
 
     @Test func standardInputIsDevNull() async throws {

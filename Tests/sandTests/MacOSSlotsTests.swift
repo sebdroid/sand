@@ -24,10 +24,7 @@ private final class LogFile: Sendable {
     }
 
     func waitFor(_ text: String) async throws {
-        for _ in 0..<500 where count(text) == 0 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        try #require(count(text) > 0, "expected a log line containing \(text)")
+        try await waitUntil("a log line containing \(text)", every: .milliseconds(10)) { count(text) > 0 }
     }
 }
 
@@ -308,9 +305,7 @@ final class MacOSSlotsTests {
             runners.append(runner(host: host, slots: slots, stopAfter: 1, log: name == "c" ? log : nil))
         }
         var runs = runners.prefix(2).map { runner in Task { try await runner.run() } }
-        for _ in 0..<500 where await slots.holders().count < 2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitUntil("a and b to hold their slots") { await slots.holders().count >= 2 }
         runs.append(Task { [runner = runners[2]] in try await runner.run() })
         try await log.waitFor("waiting for a macOS slot")
         #expect(Set(await slots.holders()) == [.warm("a"), .warm("b")])

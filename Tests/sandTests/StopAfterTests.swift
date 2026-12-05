@@ -17,8 +17,10 @@ struct StopAfterTests {
         private var _clones = 0
         private var _deletes = 0
         private var _provisionerStarted = false
+        private var _sshCalls = 0
         var clones: Int { lock.withLock { _clones } }
         var deletes: Int { lock.withLock { _deletes } }
+        var sshCalls: Int { lock.withLock { _sshCalls } }
 
         init(_ scenario: Scenario) {
             self.scenario = scenario
@@ -26,10 +28,12 @@ struct StopAfterTests {
 
         func run(executable: String, arguments: [String], wait: Bool) async throws -> ProcessResult? {
             if executable == "ssh" || executable == "scp" {
+                lock.withLock { _sshCalls += 1 }
                 if case .sshNeverReady = scenario {
                     throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "ssh: connect to host 10.0.0.2 port 22: Connection refused\n", command: [executable] + arguments)
                 }
-                return ProcessResult(stdout: "", stderr: "", exitCode: 0)
+                let probe = arguments.last?.contains("__SAND_HEALTHCHECK_EXIT_CODE__") == true
+                return ProcessResult(stdout: probe ? "__SAND_HEALTHCHECK_EXIT_CODE__:0\n" : "", stderr: "", exitCode: 0)
             }
             switch arguments.first {
             case "list":
@@ -148,10 +152,7 @@ struct StopAfterTests {
     @Test func cancellingAnEarlyEndingRunnerReportsCancellationNotAFailedRun() async throws {
         let fake = VMFake(.sshNeverReady)
         let task = Task { try await makeRunner(fake, stopAfter: 3, connectMaxRetries: 1_000_000).run() }
-        for _ in 0..<200 where fake.clones < 1 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await waitUntil("an ssh attempt") { fake.sshCalls >= 1 }
         task.cancel()
         do {
             try await task.value
@@ -165,11 +166,8 @@ struct StopAfterTests {
     @Test func endlessRunnerKeepsRetryingAfterAnEarlyEnd() async throws {
         let fake = VMFake(.vmExitsBeforeIP)
         let task = Task { try await makeRunner(fake, stopAfter: nil).run() }
-        for _ in 0..<200 where fake.clones < 2 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
+        try await waitUntil("a second clone", every: .milliseconds(10)) { fake.clones >= 2 }
         task.cancel()
-        #expect(fake.clones >= 2)
         do {
             try await task.value
             Issue.record("expected CancellationError")

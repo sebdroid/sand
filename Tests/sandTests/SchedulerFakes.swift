@@ -271,8 +271,10 @@ final class SchedulerFixture: Sendable {
         return DemandJob(job: job, match: .matched(routeIndex: route, scope: scope), servingRoutes: [route], observedAt: manual.clock.instant())
     }
 
-    /// Advances the clock, ticks, and waits for any poll the tick started to be handled.
+    /// Lets a pass still under way read the clock first, then advances it, ticks, and waits for any poll the tick
+    /// started to be handled.
     func advance(_ duration: Duration) async throws {
+        try await settlePolls()
         manual.advance(by: duration)
         await scheduler.tick()
         try await settlePolls()
@@ -292,6 +294,11 @@ final class SchedulerFixture: Sendable {
         await scheduler.runnerPhases[vm]?.name
     }
 
+    /// The veto window starts from the clock when the delete's answer is handled, and the record is written after.
+    func waitForVetoWindow(_ vm: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await waitFor("the delete's answer for \(vm)", sourceLocation: sourceLocation) { (try? self.recorded(vm))?.registrationGone == true }
+    }
+
     func waitForPhase(_ vm: String, _ name: String?, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         try await waitFor("\(vm) in \(name ?? "no phase")", sourceLocation: sourceLocation) { await self.phase(vm) == name }
     }
@@ -304,11 +311,8 @@ final class SchedulerFixture: Sendable {
     }
 
     func waitFor(_ what: String, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool) async throws {
-        for _ in 0..<2_500 {
-            if await condition() {
-                return
-            }
-            try await Task.sleep(nanoseconds: 2_000_000)
+        if try await eventually(condition) {
+            return
         }
         Issue.record("timed out waiting for \(what); phases \(await scheduler.runnerPhases.mapValues(\.name)), events: \(events)", sourceLocation: sourceLocation)
         throw CancellationError()

@@ -107,20 +107,10 @@ func demandConfig(organizations: [String] = ["ios"], repositories: [String] = []
     """
 }
 
-// Yields a few times before each answer, so concurrent callers get the chance to interleave.
-final class YieldingSession: URLSessionProtocol, Sendable {
-    let inner: FakeGitHubSession
-
-    init(_ inner: FakeGitHubSession) {
-        self.inner = inner
-    }
-
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        for _ in 0..<20 {
-            await Task.yield()
-        }
-        return try await inner.data(for: request)
-    }
+// Runs on the client while its poll waits for an answer, so the poll cannot go on before the second one has started.
+private func pollWhileTheFirstWaits(_ client: isolated GitHubDemandClient, release: @Sendable () -> Void) async -> DemandSnapshot {
+    release()
+    return await client.poll()
 }
 
 @Suite(.removesTemporaryFolders)
@@ -706,11 +696,13 @@ struct GitHubDemandClientTests {
     @Test func twoConcurrentPollsSendEachRequestOnceAndShareTheResult() async throws {
         let fixture = try healthyOrganization()
         fixture.answerGroups("ios")
-        let client = try fixture.client(session: YieldingSession(fixture.session))
+        let session = HoldingSession(fixture.session, holding: "GET /orgs/ios/installation")
+        let client = try fixture.client(session: session)
 
-        async let first = client.poll()
-        async let second = client.poll()
-        let (a, b) = await (first, second)
+        let first = Task { await client.poll() }
+        await session.waitUntilHolding()
+        let b = await pollWhileTheFirstWaits(client) { session.release() }
+        let a = await first.value
 
         #expect(a == b)
         #expect(fixture.sent == [
