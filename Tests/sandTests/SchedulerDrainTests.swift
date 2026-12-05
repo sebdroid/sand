@@ -7,10 +7,11 @@ struct SchedulerDrainTests {
     private static let od1 = "macos-27-od1"
     private static let od2 = "macos-27-od2"
 
-    @Test func aDrainBootsNothingForAQueuedJobAndEndingItBootsAgain() async throws {
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainBootsNothingForAQueuedJobAndEndingItBootsAgain(_ purpose: DrainPurpose) async throws {
         let f = try await SchedulerFixture()
         f.demand.setJobs([f.job(7001)])
-        await f.scheduler.beginDrain()
+        await f.scheduler.beginDrain(purpose: purpose)
         await f.scheduler.step()
         try await f.settlePolls()
         try await f.advance(.seconds(30))
@@ -26,7 +27,8 @@ struct SchedulerDrainTests {
         try await f.listen(session: 1, vm: Self.od1)
     }
 
-    @Test func aDrainStopsAnIdleRunnerByTheRuleAndLeavesABusyOne() async throws {
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainStopsAnIdleRunnerByTheRuleAndLeavesABusyOne(_ purpose: DrainPurpose) async throws {
         let f = try await SchedulerFixture()
         f.demand.setJobs([f.job(7001)])
         await f.scheduler.step()
@@ -38,12 +40,12 @@ struct SchedulerDrainTests {
         try await f.listen(session: 2, vm: Self.od2)
         f.demand.setJobs([])
 
-        await f.scheduler.beginDrain()
+        await f.scheduler.beginDrain(purpose: purpose)
         await f.scheduler.step()
         try await f.waitFor("the DELETE") { f.log.count("DELETE 42") == 1 }
         try await f.waitForPhase(Self.od2, "removing")
         #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 1, waitingForGitHub: 1))
-        #expect(f.lines.count("reload: stopping 1 idle or booting on-demand runners") == 1)
+        #expect(f.lines.count("\(purpose.name): stopping 1 idle or booting on-demand runners") == 1)
 
         try await f.waitForVetoWindow(Self.od2)
         try await f.advance(.seconds(10))
@@ -59,7 +61,8 @@ struct SchedulerDrainTests {
         #expect(f.registrations.registeredNames.count == 2)
     }
 
-    @Test func aRemovalGitHubNeverConfirmsCountsAsQuietAfterTheLimit() async throws {
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aRemovalGitHubNeverConfirmsCountsAsQuietAfterTheLimit(_ purpose: DrainPurpose) async throws {
         let f = try await SchedulerFixture()
         f.registrations.onDelete(.failed("the delete of runner 42 answered 500"))
         f.demand.setJobs([f.job(7001)])
@@ -67,7 +70,7 @@ struct SchedulerDrainTests {
         try await f.listen(session: 1, vm: Self.od1)
         f.demand.setJobs([])
 
-        await f.scheduler.beginDrain()
+        await f.scheduler.beginDrain(purpose: purpose)
         await f.scheduler.step()
         try await f.waitForPhase(Self.od1, "removing")
         #expect(await f.scheduler.drainStatus() == DrainStatus(waitingForGitHub: 1))
@@ -75,12 +78,14 @@ struct SchedulerDrainTests {
         #expect(await f.scheduler.drainStatus() == DrainStatus(waitingForGitHub: 1))
         try await f.advance(.seconds(1))
         #expect(await f.scheduler.drainStatus().quiet)
-        #expect(await f.scheduler.drainStatus().quiet)
-        #expect(f.lines.count("GitHub has not confirmed the removal of \(Self.od1)") == 1)
+        #expect(await f.scheduler.drainStatus() == DrainStatus(leftBehind: purpose == .stop ? 1 : 0))
+        #expect(f.lines.count("\(purpose.name): GitHub has not confirmed the removal of \(Self.od1)") == 1)
+        #expect(f.lines.count("; \(purpose.shutdown) tries once more and keeps its record") == 1)
         #expect(!f.sessions.session(1).terminated)
     }
 
-    @Test func aDrainStopsARunnerThatIsStillBooting() async throws {
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainStopsARunnerThatIsStillBooting(_ purpose: DrainPurpose) async throws {
         let f = try await SchedulerFixture()
         let release = Latch()
         f.host.onTart("clone") { _ in await release.wait() }
@@ -88,7 +93,7 @@ struct SchedulerDrainTests {
         await f.scheduler.step()
         try await f.waitForPhase(Self.od1, "cloning")
 
-        await f.scheduler.beginDrain()
+        await f.scheduler.beginDrain(purpose: purpose)
         await f.scheduler.step()
         release.open()
         try await f.waitForPhase(Self.od1, nil)
@@ -219,5 +224,38 @@ struct SchedulerDrainTests {
         f.sessions.session(1).end(exitCode: 0)
         try await f.waitFor("the drain to be quiet") { await drain.status().quiet }
         await drain.callOff()
+    }
+
+    // A sand started again after a kill can get SIGUSR1 before its cleanup has listed the VMs, whose jobs may run.
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainToStopWaitsForRecordsTheStartCleanupHasNotTakenUp(_ purpose: DrainPurpose) async throws {
+        let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1)]))
+        try await f.runVM(Self.od1)
+        f.registrations.onDelete(.busy("Runner macos-27-0a1b2 is currently running a job and cannot be deleted."))
+        await f.scheduler.beginDrain(purpose: purpose)
+        #expect(await f.scheduler.drainStatus() == (purpose == .stop ? DrainStatus(stopping: 1) : DrainStatus()))
+
+        let work = Task { await f.scheduler.run() }
+        try await f.waitFor("the kept record") { (try? f.recorded(Self.od1))?.phase == "kept" }
+        #expect(await f.scheduler.drainStatus() == DrainStatus(onDemandJobs: 1))
+        work.cancel()
+        await work.value
+    }
+
+    @Test(arguments: [DrainPurpose.reload, .stop])
+    func aDrainToStopCountsARecordWhoseAppIsGoneAndWaitsForAHeldOne(_ purpose: DrainPurpose) async throws {
+        let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [
+            SchedulerFixture.record(Self.od1, app: .appId(99)),
+            SchedulerFixture.record(Self.od2, runnerName: nil, runnerId: nil, phase: "cloning"),
+        ]))
+        try await f.runVM(Self.od1)
+        let work = Task { await f.scheduler.run() }
+        try await f.waitFor("both records taken up") { await f.scheduler.runnerPhases.count == 2 }
+        await f.scheduler.beginDrain(purpose: purpose)
+
+        #expect(await f.scheduler.drainStatus() == (purpose == .stop ? DrainStatus(stopping: 1, leftBehind: 1) : DrainStatus()))
+        #expect(await f.scheduler.recordedVMs().sorted() == [Self.od1, Self.od2])
+        work.cancel()
+        await work.value
     }
 }
