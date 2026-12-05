@@ -311,17 +311,23 @@ struct AgentSetupFilesTests {
 
     // MARK: Guides
 
+    // In testing, the agent's sand reached its VMs whatever the local network alert said, so the headless page never says
+    // that a launch agent needs that access.
     @Test func theREADMEAndTheHeadlessGuidePointToTheAgentPage() throws {
         let readme = try String(contentsOf: Self.docs.deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
         let section = try #require(readme.components(separatedBy: "\n## Setup guides\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         let headless = try String(contentsOf: Self.docs.appendingPathComponent("headless-mac.md"), encoding: .utf8)
-        let body = try #require(headless.components(separatedBy: "\n## References\n").first)
-        let closing = try #require(body.components(separatedBy: "\n\n").last { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        let fallback = try #require(headless.components(separatedBy: "\n## If the launchd job does not work\n").dropFirst().first?.components(separatedBy: "\n## ").first)
 
         #expect(section.contains("(docs/headless-mac.md)") && section.contains("(docs/signed-in-mac.md)"))
-        #expect(closing.contains("(signed-in-mac.md)"))
-        #expect(closing.contains("(signed-in-mac.md#the-local-network-question)"))
+        #expect(fallback.contains("(signed-in-mac.md)"))
+        #expect(fallback.contains("(signed-in-mac.md#the-local-network-question)"))
+        #expect(fallback.contains("so treat it as a last resort") && fallback.contains("](https://github.com/openai/tart/blob/main/docs/faq.md#avoiding-the-local-network-permission-pop-up)"))
+        #expect(try #require(headless.range(of: "\n## If the launchd job does not work\n")).upperBound < (try #require(headless.range(of: "\n## When nobody signs in\n"))).lowerBound)
         #expect(try Self.guide().contains("\n## The local network question\n"))
         #expect(!headless.contains("/Library/LaunchAgents"))
+        #expect(headless.range(of: #"(launch agents?|the agent)[^.]*(need|approve)[^.]*local network"#, options: [.regularExpression, .caseInsensitive]) == nil)
+        #expect(headless.range(of: #"local network[^.]*(unlike|than) a launch agent"#, options: [.regularExpression, .caseInsensitive]) == nil)
+        #expect(headless.contains("macOS never asks a launchd daemon about local network access."))
     }
 }

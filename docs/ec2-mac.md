@@ -1,6 +1,6 @@
-# Running sand on an EC2 Mac
+# EC2 Mac user data reference
 
-This guide sets sand up on an EC2 Mac instance from its user data, with the config and the GitHub App key in Parameter Store or Secrets Manager. It installs the launchd job and the wrapper that the [headless Mac guide](headless-mac.md) explains.
+This page is the reference for [First boot on an EC2 Mac](headless-mac.md#first-boot-on-an-ec2-mac). It covers each step of setting up an EC2 Mac instance from its user data, with the config and the GitHub App key in Parameter Store or Secrets Manager. The host it sets up is the one that page describes, with `ec2-user` as the run user, and the table there says which section does each step by hand.
 
 > [!IMPORTANT]
 > A Mac instance runs on a Dedicated Host, which AWS bills for at least 24 hours, and the host can spend up to 4.5 hours scrubbing after you stop or terminate an instance. Fix a live instance by re-running the bootstrap phases rather than relaunching it.
@@ -8,24 +8,15 @@ This guide sets sand up on an EC2 Mac instance from its user data, with the conf
 ## Before you start
 
 - Pick an Apple silicon type from [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/), with enough memory for the host and its VMs. `mac1.metal` is Intel, and Tart needs Apple silicon.
-- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too.
-- Pick a release on the [releases page](https://github.com/sebdroid/sand/releases) and note its tag and the SHA-256 of `sand-macos-arm64.tar.gz`.
+- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too, installed as the key store guide describes.
 - Have your GitHub App's private key ready, as the README's [GitHub App](../README.md#github-app) section describes.
 
 ## Files
 
-sand runs as `ec2-user`.
+sand runs as `ec2-user`, and its files are where the headless page's [Files](headless-mac.md#files) table puts them, with `/Users/ec2-user` as the run user's home, so the config is `/Users/ec2-user/sand.yml`. The key file is left out when sand loads the key with a command. These files exist only on a host that the setup script set up:
 
 | File | Path |
 | --- | --- |
-| Config | `/Users/ec2-user/sand.yml` |
-| GitHub App key, unless sand loads it with a command | `/Users/ec2-user/.config/sand/github-app.pem` |
-| Environment file, if you make one | `/Users/ec2-user/.config/sand/env` |
-| sand's log | `/Users/ec2-user/Library/Logs/sand.log` |
-| Log of the wrapper and launchd | `/Users/ec2-user/Library/Logs/sand-launchd.log` |
-| launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
-| Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
-| sand | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand` |
 | Tart | `/Applications/tart.app`, started through `/usr/local/bin/tart` |
 | Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet` |
 | launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |

@@ -81,7 +81,7 @@ The test results, the source reading behind each answer in the table, and an unt
 
 ## Instance metadata on an EC2 Mac
 
-On an EC2 Mac that keeps an instance role, a guest can reach the role's credentials through the metadata service, unless the runner uses Softnet or the host has the metadata block. [Hardening](ec2-mac.md#hardening) in the EC2 guide says how to turn the service off or block guests from it.
+On an EC2 Mac that keeps an instance role, a guest can reach the role's credentials through the metadata service, unless the runner uses Softnet or the host has the metadata block. [Hardening](ec2-mac.md#hardening) on the EC2 user data page says how to turn the service off or block guests from it.
 
 ## Which repositories reach the runners
 
