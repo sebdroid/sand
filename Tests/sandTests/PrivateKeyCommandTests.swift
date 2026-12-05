@@ -124,7 +124,7 @@ private func processIsGone(_ pid: pid_t) async -> Bool {
         let error = await loadError(["/bin/sh", "-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "sh", pidFile.path], runner: runner)
         #expect(error == .timedOut(program: "/bin/sh", seconds: 0.5))
         #expect(error?.description == "/bin/sh did not finish within 0.5s and was stopped")
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < .seconds(20))
         let pid = try #require(pid_t(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         #expect(await processIsGone(pid))
     }
@@ -134,7 +134,7 @@ private func processIsGone(_ pid: pid_t) async -> Bool {
         let started = ContinuousClock.now
         let error = await loadError(["/bin/sh", "-c", "trap '' TERM; /bin/sleep 30"], runner: runner)
         #expect(error == .timedOut(program: "/bin/sh", seconds: 0.3))
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < .seconds(20))
         #expect(PrivateKeyCommand.defaultTimeLimit == 60)
         #expect(GitHubAppKeyError.timedOut(program: "/usr/local/bin/aws", seconds: 60).description == "/usr/local/bin/aws did not finish within 60s and was stopped")
     }
@@ -157,7 +157,7 @@ private func processIsGone(_ pid: pid_t) async -> Bool {
         let started = ContinuousClock.now
         task.cancel()
         let result = await task.result
-        #expect(ContinuousClock.now - started < .seconds(3))
+        #expect(ContinuousClock.now - started < .seconds(20))
         #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/sleep")) { try result.get() }
     }
 

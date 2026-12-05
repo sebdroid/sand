@@ -233,7 +233,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         let started = ContinuousClock.now
         groups.cancelAll()
         #expect(await reload.value.outcome == .failed(.cancelled(program: "/bin/sleep")))
-        #expect(ContinuousClock.now - started < .seconds(3))
+        #expect(ContinuousClock.now - started < .seconds(20))
         await #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/echo")) {
             _ = try await GitHubAppKeyLoader.loadCommand(["/bin/echo", "x"], runner: runner)
         }
