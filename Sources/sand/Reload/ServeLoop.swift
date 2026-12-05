@@ -3,6 +3,18 @@ import Darwin
 import Foundation
 import Synchronization
 
+// True for the first caller only. A class, because Swift 6.3 does not let a task's closure capture a local Mutex.
+private final class FirstResult: Sendable {
+    private let taken = Mutex(false)
+
+    func take() -> Bool {
+        taken.withLock { taken in
+            defer { taken = true }
+            return !taken
+        }
+    }
+}
+
 // What the run loop serves and restarts. RunSetup is the real one.
 protocol RunningSetup: Sendable {
     var reloadDrain: ReloadDrain { get }
@@ -98,17 +110,10 @@ struct ServeLoop: Sendable {
         let sleep = sleep
         let limit = cleanupLimit
         let sleeper = Task { try? await sleep(limit) }
-        let first = Mutex<Bool?>(nil)
+        let first = FirstResult()
         let stopped = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             @Sendable func finish(_ value: Bool) {
-                let resume = first.withLock { taken -> Bool in
-                    guard taken == nil else {
-                        return false
-                    }
-                    taken = value
-                    return true
-                }
-                if resume {
+                if first.take() {
                     continuation.resume(returning: value)
                 }
             }
