@@ -134,21 +134,43 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 
 ## 4. Fill in user data
 
-`docs/ec2-mac/user-data.sh` holds only pointers and checksums. At boot it downloads the files listed in `SHA256SUMS` from the commit you pin, checks them, and runs `sand-host-bootstrap.sh --phase all`. Set the variables at the top, and leave in or comment out the choices below them:
+`docs/ec2-mac/user-data.sh` holds only names and checksums. At boot it downloads the files listed in `SHA256SUMS` from the commit you pin, checks them, and runs `sand-host-bootstrap.sh --phase all`. Take the script from that same commit, and set it in either of two ways, which give the same result:
+
+- **Edit the script.** Replace each `REPLACE_ME` in the settings at the top. Where a setting offers several lines, comment out the line that is in, comment in the one you want, and change its value.
+- **Assign the settings above it.** Put plain assignments such as `FILES_REF=...` between a `#!/bin/zsh` line and the script, as a template does. An assignment there wins over the script's own line, and an empty one turns a setting off. Assigning any of the four store variables replaces the default store, and assigning `KEY_FILE` or `KEY_COMMAND` replaces the default key route. Put `set -e` right after the `#!/bin/zsh` line, because the shell skips an assignment it cannot run, such as a value with an unquoted space, and that setting would then keep the script's default.
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `FILES_REF` | A full commit SHA that contains `docs/ec2-mac/`. | **Required.** |
-| `FILES_SHA256` | The SHA-256 that `shasum -a 256 docs/ec2-mac/SHA256SUMS` prints at that commit. | **Required.** |
-| `SAND_TAG`, `SAND_SHA256` | The sand release and the SHA-256 of its tarball. | **Required.** |
+| `REPO` | The repository that holds the host files and the sand release. | `sebdroid/sand` |
+| `FILES_REF` | A full commit SHA of `REPO` that contains `docs/ec2-mac/`. | **Required.** |
+| `FILES_SHA256` | The SHA-256 of `docs/ec2-mac/SHA256SUMS` at that commit. | **Required.** |
+| `SAND_TAG` | The sand release to install. | **Required.** |
+| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64.tar.gz`. | **Required.** |
 | `REGION` | The region of the parameters or secrets. | **Required.** |
 | `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
-| `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET` | Where the config and the key are stored. Uncomment exactly one of the three, and change the names if yours differ. | Commented out |
-| `KEY_FILE`, `KEY_COMMAND` | `KEY_FILE=1` writes the key file. `KEY_COMMAND=1` writes none, for a config that uses `privateKeyCommand`, and then `KEY_SECRET` stays commented out. Leave exactly one in. | `KEY_FILE=1` |
-| `SOFTNET` | `SOFTNET=1` installs Softnet. | Commented out |
-| `BLOCK_IMDS` | `BLOCK_IMDS=1` installs the pf rules that keep guests away from instance metadata, and sand will not start without them. | `BLOCK_IMDS=1` |
+| `SSM_PREFIX` | Reads `PREFIX/sand.yml` and `PREFIX/github-app-private-key` from Parameter Store. | `/sand/prod` |
+| `SECRETS_PREFIX` | Reads the same two names from Secrets Manager. | Not set |
+| `KEY_SECRET` | Reads the key from this Secrets Manager secret, by name or ARN. It cannot be used with `KEY_COMMAND`. | Not set |
+| `CONFIG_SECRET` | Reads `sand.yml` from this Secrets Manager secret, by name or ARN. | Not set |
+| `KEY_FILE` | `1` writes the key to `~/.config/sand/github-app.pem` for the config's `privateKeyPath`. | `1` |
+| `KEY_COMMAND` | `1` writes no key file, for a config that names the key with `privateKeyCommand`. | Not set |
+| `SOFTNET` | `1` installs Softnet. | Not set |
+| `BLOCK_IMDS` | `1` installs the pf rules that keep guests away from instance metadata, and sand will not start without them. | `1` |
 
-If the choices conflict, the script stops before it downloads anything and names the lines to change.
+Give exactly one store, which is `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET`, and exactly one key route. `KEY_FILE`, `KEY_COMMAND`, `SOFTNET` and `BLOCK_IMDS` take `1` for on, and `0` or nothing for off. The script checks all of this before it downloads anything, and when something is wrong it stops with one line in `/var/log/sand-bootstrap.log` that names the setting to change.
+
+The four pinned values come from one release. Set its tag and run this block, which prints them as assignments:
+
+```sh
+SAND_TAG=<tag>
+set -o pipefail
+FILES_REF=$(git ls-remote --exit-code https://github.com/sebdroid/sand "refs/tags/$SAND_TAG" "refs/tags/$SAND_TAG^{}" | tail -n 1 | cut -f1) &&
+FILES_SHA256=$(curl -fsSL "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/SHA256SUMS" | shasum -a 256 | cut -c1-64) &&
+SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64.tar.gz" | shasum -a 256 | cut -c1-64) &&
+printf '%s\n' "SAND_TAG=$SAND_TAG" "FILES_REF=$FILES_REF" "FILES_SHA256=$FILES_SHA256" "SAND_SHA256=$SAND_SHA256"
+```
+
+It prints no assignments if the tag does not exist or a download fails.
 
 ## 5. Launch the instance
 
@@ -173,7 +195,130 @@ aws ec2 run-instances \
   --user-data file://docs/ec2-mac/user-data.sh
 ```
 
-User data logs to `/var/log/sand-bootstrap.log`, which ends with `verify done` once the host serves. It runs only once per instance. On your first instance, you can leave out `--user-data` and [run the phases by hand](#running-the-phases-by-hand), so that you can fix a mistake on the live instance. The settings under [Hardening](#hardening) are optional and can be applied later.
+User data runs only once per instance and logs to `/var/log/sand-bootstrap.log`, which only root can read. The log ends with `verify done` once the host serves, and otherwise with a line that says what stopped it:
+
+```sh
+sudo tail -n 20 /var/log/sand-bootstrap.log
+```
+
+On your first instance, you can leave out `--user-data` and [run the phases by hand](#running-the-phases-by-hand), so that you can fix a mistake on the live instance. The settings under [Hardening](#hardening) are optional and can be applied later.
+
+## Launching with Terraform
+
+If you would rather launch the instance with Terraform, put the settings in a heredoc above the script and read the script with `file()`. Terraform fills every `${...}` in a heredoc, but `file()` returns the file as it is, so the script's own `${...}` reach the instance unchanged. Do not read the script with `templatefile()`, which would try to fill them. Copy `user-data.sh` from `FILES_REF` next to your configuration.
+
+```hcl
+resource "aws_ec2_host" "sand" {
+  instance_type     = "mac-m4pro.metal"
+  availability_zone = var.availability_zone
+}
+
+resource "aws_iam_role" "sand" {
+  name = "sand-host"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
+  })
+}
+
+resource "aws_iam_role_policy" "sand" {
+  name = "read-sand-settings"
+  role = aws_iam_role.sand.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["ssm:GetParameter", "ssm:GetParameters"], Resource = "arn:aws:ssm:${var.region}:${var.account_id}:parameter/sand/prod/*" }]
+  })
+}
+
+resource "aws_iam_instance_profile" "sand" {
+  name = "sand-host"
+  role = aws_iam_role.sand.name
+}
+
+locals {
+  sand_settings = <<-EOT
+    #!/bin/zsh
+    set -e
+    FILES_REF=${var.sand_files_ref}
+    FILES_SHA256=${var.sand_files_sha256}
+    SAND_TAG=${var.sand_tag}
+    SAND_SHA256=${var.sand_sha256}
+    REGION=${var.region}
+    RUNNER_PREFIX=ec2-1
+    SSM_PREFIX=/sand/prod
+    KEY_FILE=1
+    BLOCK_IMDS=1
+  EOT
+}
+
+resource "aws_instance" "sand" {
+  ami                    = var.macos_ami
+  instance_type          = "mac-m4pro.metal"
+  tenancy                = "host"
+  host_id                = aws_ec2_host.sand.id
+  subnet_id              = var.subnet_id
+  vpc_security_group_ids = [var.security_group_id]
+  iam_instance_profile   = aws_iam_instance_profile.sand.name
+  user_data              = join("", [local.sand_settings, file("${path.module}/user-data.sh")])
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 500
+    iops        = 10000
+    throughput  = 400
+    encrypted   = true
+  }
+
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
+  depends_on = [aws_iam_role_policy.sand]
+
+  lifecycle {
+    ignore_changes = [user_data]
+  }
+}
+```
+
+The security group is the one from step 5, with no inbound rules and egress on 443. The subnet must be in the host's Availability Zone, because the instance runs on that host. AWS lets you release a Mac Dedicated Host only 24 hours after you allocate it, so a `terraform destroy` within that time fails on `aws_ec2_host`. For Secrets Manager, give the role the policy from step 3 instead. `depends_on` makes the instance wait for the role's policy, because Terraform cannot see that user data needs it. If the same configuration creates the parameters or secrets, add them to `depends_on` as well. `ignore_changes` keeps a later change to the settings from stopping and starting the instance, which would not run user data again and would leave the host scrubbing for hours. Change a live host as in [Changing a running host](#changing-a-running-host) instead.
+
+## What a first boot needs
+
+User data can set up the host with no one signed in only when all of this is in place before the instance launches:
+
+- The role from step 3 can read every name the settings give, with `kms:Decrypt` as well for a customer managed key. With `KEY_COMMAND`, the role must also read the key, because sand reads it while it runs.
+- The config and the key exist under the names in this table:
+
+  | Setting | What must exist |
+  | --- | --- |
+  | `SSM_PREFIX=P` | The parameters `P/sand.yml` and `P/github-app-private-key`, the key as a `SecureString` |
+  | `SECRETS_PREFIX=P` | The secrets `P/sand.yml` and `P/github-app-private-key`, stored as plain text |
+  | `CONFIG_SECRET=N` | The secret `N`, holding `sand.yml`. Without it, `~/sand.yml` must be on the AMI. |
+  | `KEY_SECRET=N` | The secret `N`, holding the key. Without it, and with `KEY_FILE`, the key file must be on the AMI. |
+  | `KEY_COMMAND=1` | The key, wherever the config's `privateKeyCommand` reads it |
+
+- The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`, and each `runners` entry puts `@RUNNER_PREFIX@` in its names, as step 1 says.
+- A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings and an AMI with macOS 26 or later.
+- The instance is on a Dedicated Host, with an Amazon macOS AMI on Apple silicon or another AMI that has the AWS CLI, as [Before you start](#before-you-start) says.
+- The four pinned values come from one release, as step 4 shows.
+- The user data stays under 16 KB. The script is about 6 KB, and every setting at its longest, with secrets named by ARN, adds about 3 KB.
+- The metadata service is on with tokens required, and the instance can reach GitHub and the AWS endpoints on port 443.
+
+The first boot takes a while, because a Mac instance is slow to start, and `configure` then pulls every image the config names. You can tell that it worked without signing in:
+
+- With a warm runner, the runner shows as idle in the organization's runner list on GitHub. With on-demand runners only, a job that asks for a runner type's label starts on the host.
+- The log ends with `verify done`, and `/var/db/sand-bootstrap/ready` exists only once `verify` has passed. If the role also has `AmazonSSMManagedInstanceCore`, Session Manager can open a shell to read them with no key pair and no inbound rule.
+
+These steps still need a person or another tool, because user data cannot do them:
+
+- Registering the GitHub App, installing it on the organization and making the runner group, as the README's GitHub App section describes.
+- Storing the key in Parameter Store or Secrets Manager. If Terraform stores it, the key is also in Terraform's state.
+- Checking once that the Mac itself still gets a metadata token with the metadata block in force, as the section on blocking guests from the metadata address shows. On the command route, `verify` proves this, because it loads the key through the role.
+- Turning the metadata service off after the first boot, if you choose that row under Instance metadata.
+- Every later change to a live host, such as a new `sand.yml`, a rotated key or a new release, because user data runs only once. Run the phase from a shell or Session Manager, as the next sections describe.
 
 ## Running the phases by hand
 
@@ -368,7 +513,7 @@ Keep `softnetBlockHost` on for every Softnet runner, because the metadata block 
 
 ### Letting jobs use the instance role
 
-To let jobs use the role on purpose, comment out `BLOCK_IMDS=1` (or leave out `--block-imds`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
+To let jobs use the role on purpose, turn `BLOCK_IMDS` off in user data (or leave out `--block-imds`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
 
 ```sh
 aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2
@@ -378,7 +523,7 @@ Every job can then act as the role, which here can read the config and the GitHu
 
 ## Logs
 
-When user data fails, read `/var/log/sand-bootstrap.log`, or `/var/log/amazon/ec2/ec2-macos-init.log` if that file is missing. When sand does not start, read `sand-launchd.log`, and `/var/log/sand-pf-guest-imds.log` if the wrapper waits for the metadata block.
+When user data fails, read `/var/log/sand-bootstrap.log` with `sudo tail`, or `/var/log/amazon/ec2/ec2-macos-init.log` if that file is missing. It is missing when the script stopped before it opened its log, for example on a line above it that the shell could not parse, such as one with an unmatched quote. When sand does not start, read `sand-launchd.log`, and `/var/log/sand-pf-guest-imds.log` if the wrapper waits for the metadata block.
 
 ## Changing the bootstrap files
 
@@ -401,3 +546,7 @@ shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds
 | What the token, hop limit and endpoint options do | [AWS, Configure instance metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html) |
 | User data and the key pair arrive through the metadata service | [AWS, Instance metadata options for new instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html) |
 | The metadata service's IPv6 address is `fd00:ec2::254` | [AWS, Access instance metadata](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html) |
+| User data is at most 16 KB before base64 encoding, and a script in it starts with `#!` | [AWS, Run commands when you launch an EC2 instance with user data input](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/user-data.html) |
+| `file()` returns a file's contents without filling `${...}`, and `templatefile()` fills them | [Terraform, templatefile function](https://developer.hashicorp.com/terraform/language/functions/templatefile) |
+| A Mac Dedicated Host can be released only 24 hours after it is allocated | [AWS, Amazon EC2 Mac instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-mac-instances.html) |
+| A change to `user_data` stops and starts the instance | [Terraform AWS provider, aws_instance](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/instance) |
