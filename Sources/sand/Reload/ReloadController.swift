@@ -723,8 +723,8 @@ actor ReloadController {
     // minted are used until they are due for renewal.
     private func runInPlace(_ candidate: ConfigSnapshot, keys loaded: GitHubAppKeys) {
         running = candidate
-        for setting in runningKeys.adopt(loaded) {
-            logger.info("loaded a new key from \(setting); sand signs App tokens with it from now on")
+        for key in runningKeys.adopt(loaded) {
+            logger.info("loaded a new key from \(key); sand signs App tokens with it from now on")
         }
         adopted(candidate)
     }
