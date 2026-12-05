@@ -87,6 +87,28 @@ struct VMLifecycleTests {
         #expect(try await addressLookups(run: .default).first == ["ip", "lifecycle", "--wait", "180"])
     }
 
+    // The lookup stops the VM, so the next tick finds it stopped and the health check ends.
+    @Test func theHealthCheckAsksTheGuestAgentForASoftnetVMsAddressToo() async throws {
+        let host = FakeVMHost(vmName: "lifecycle")
+        let lookups = Mutex<[[String]]>([])
+        host.onTart("ip") { arguments in
+            lookups.withLock { $0.append(arguments) }
+            _ = try? await host.run(executable: "tart", arguments: ["stop", host.vmName], wait: true)
+        }
+        _ = try host.start(executable: "tart", arguments: ["run", host.vmName])
+        let softnet = Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true)
+        let lifecycle = makeLifecycle(
+            host: host,
+            control: RunnerControl(),
+            healthCheck: Config.HealthCheck(command: "true", interval: 0.01, delay: 0),
+            run: softnet
+        )
+
+        await lifecycle.startHealthCheck(name: host.vmName, state: HealthCheckState()) { _ in }.value
+
+        #expect(lookups.withLock { $0 } == [["ip", "lifecycle", "--resolver", "agent", "--wait", "5"]])
+    }
+
     @Test func failedHealthCheckEndsTheCommandWhenItEndsCommands() async throws {
         let host = FakeVMHost(vmName: "lifecycle")
         let command = LongRunningCommand()
