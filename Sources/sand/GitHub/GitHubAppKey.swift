@@ -423,6 +423,19 @@ struct GitHubAppKeys: Sendable {
         return keys
     }
 
+    // For keys sand can do without: each one that fails is reported and left out.
+    func adding(_ uses: [Use], failed: (String) -> Void) async -> GitHubAppKeys {
+        var keys = self
+        for use in uses where keys.holders[use.source] == nil {
+            do {
+                keys.holders[use.source] = try await GitHubAppKeyHolder.load(use.source, setting: use.setting)
+            } catch {
+                failed(Self.failureLine(for: use, error))
+            }
+        }
+        return keys
+    }
+
     func holder(for source: GitHubAppKeySource?) -> GitHubAppKeyHolder? {
         source.flatMap { holders[$0] }
     }

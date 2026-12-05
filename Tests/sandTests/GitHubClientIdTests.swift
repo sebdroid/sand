@@ -85,7 +85,7 @@ struct GitHubClientIdTests {
         #expect(keys == [DemandClientKey(apiURL: "https://api.example.ghe.com", app: .clientId(Self.clientId), githubEntries: [0], runnerEntries: [0])])
     }
 
-    @Test func theTokenIsSignedForTheClientIdTheConfigGives() throws {
+    @Test func theTokenIsSignedForTheClientIdTheConfigGives() async throws {
         let config = try load(Self.types + """
         github:
           - { clientId: \(Self.clientId), privateKeyPath: KEY, organizations: [ios] }
@@ -93,9 +93,10 @@ struct GitHubClientIdTests {
         \(Self.runner("mac", "clientId: \(Self.clientId)"))
         """)
         let github = try #require(config.runners[0].provisioner.github)
+        let keys = try await GitHubAppKeys.load(GitHubAppKeys.uses(in: config))
 
-        #expect(try DoctorJobs.appAuth(.server(config.github[0])).app == .clientId(Self.clientId))
-        #expect(try DoctorJobs.appAuth(.runner(github)).app == .clientId(Self.clientId))
+        #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: keys).app == .clientId(Self.clientId))
+        #expect(try DoctorJobs.appAuth(.runner(github), keys: keys).app == .clientId(Self.clientId))
     }
 
     @Test func anEntryThatNamesNoAppGivesNoAppToCleanUpWith() throws {

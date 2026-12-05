@@ -4,7 +4,7 @@ If the App's private key lives in a secrets manager or the macOS Keychain rather
 
 ## How sand runs the command
 
-The command runs once when `sand run` starts, before any VM boots. It runs again only when GitHub rejects the App token, which is what happens once the key has been deleted on GitHub, and then at most once every five minutes.
+The command runs once when `sand run` starts, before any VM boots, however many entries name it. It runs again only when GitHub rejects the App token, which is what happens once the key has been deleted on GitHub, and then at most once every five minutes. When sand serves on-demand runners or finds runners that an earlier run recorded, it also loads the keys of the config's other Apps, so that it can remove such runners, and it only logs a key that it cannot load. `sand destroy` does the same.
 
 It gets sand's own environment, an empty standard input, the home directory as its working directory and 60 seconds to finish. When it ends, sand also stops anything it left running in its process group. The output can be a PEM key, or the same PEM written as one hex or base64 string.
 

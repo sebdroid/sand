@@ -130,12 +130,7 @@ struct RunSetup: Sendable {
     // before it gives up any runner. A process that holds the state file cannot take its lock a second time.
     static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) throws {
         let plan = RunPlan(config: config, only: only, guest: guest)
-        if plan.servesOnDemand {
-            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
-            for (_, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
-                _ = try DoctorJobs.appAuth(credential)
-            }
-        }
+        _ = try keyUses(config: config, only: only, guest: guest)
         for warm in plan.warm where warm.config.provisioner.type == .github {
             _ = try GitHubHost(serverUrl: warm.config.provisioner.github?.serverUrl)
         }
@@ -148,11 +143,17 @@ struct RunSetup: Sendable {
         }
     }
 
-    // The keys of the warm runners, each named once with every entry that uses it.
-    static func keyUses(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?) -> [GitHubAppKeys.Use] {
-        let sources = Set(RunPlan(config: config, only: only, guest: guest).warm.compactMap { warm in
+    // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
+    // every entry that uses it.
+    static func keyUses(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?) throws -> [GitHubAppKeys.Use] {
+        let plan = RunPlan(config: config, only: only, guest: guest)
+        var sources = Set(plan.warm.compactMap { warm in
             warm.config.provisioner.type == .github ? warm.config.provisioner.github?.privateKeySource : nil
         })
+        if plan.servesOnDemand {
+            let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            sources.formUnion(try demandCredentials(config: config, routes: routes, guest: guest).compactMap { $0.1.keySource })
+        }
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
 
@@ -223,21 +224,24 @@ struct RunSetup: Sendable {
             let session = demandSession()
             let holds = GitHubHolds()
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
+            let schedulerLogger = makeLogger("sand.scheduler")
             var clients: [JobDemandSource] = []
             for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
+                let name = key.githubEntries.first.map(config.githubLabel) ?? key.runnerEntries.first.map { "runner \(config.runners[$0].name)" } ?? "?"
                 clients.append(try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
                     runnerEntries: key.runnerEntries,
                     session: session,
-                    auth: try DoctorJobs.appAuth(credential),
+                    auth: try DoctorJobs.appAuth(credential, keys: keys),
                     guest: guest,
                     credentials: credentials,
                     holds: holds,
-                    clock: .system
+                    clock: .system,
+                    log: { level, message in schedulerLogger.log(level, "\(name): \(message)") }
                 ))
             }
-            let schedulerLogger = makeLogger("sand.scheduler")
+            let registrationApps = await RecordCleanup.registrationApps(config: config, loaded: keys, logger: schedulerLogger)
             let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
             scheduler = OnDemandScheduler(
                 routes: routes,
@@ -251,7 +255,7 @@ struct RunSetup: Sendable {
                     return WarmRunnerInfo(vm: warm.config.name, routeIndex: routeIndex, apiURL: apiURL, scope: scope)
                 },
                 registrations: GitHubRegistrations(
-                    apps: RecordCleanup.registrationApps(config: config, logger: schedulerLogger),
+                    apps: registrationApps,
                     session: session,
                     credentials: credentials,
                     holds: holds

@@ -98,13 +98,8 @@ enum DoctorJobs {
         }
     }
 
-    static func appAuth(_ credential: DemandCredential) throws -> GitHubAuthenticating {
-        switch credential {
-        case .server(let server):
-            return try GitHubAuth(app: server.app ?? .appId(0), privateKeyPath: server.privateKeyPath ?? "")
-        case .runner(let github):
-            return try GitHubAuth(app: github.app ?? .appId(0), privateKeyPath: github.privateKeyPath ?? "")
-        }
+    static func appAuth(_ credential: DemandCredential, keys: GitHubAppKeys) throws -> GitHubAuthenticating {
+        try keys.auth(app: credential.app ?? .appId(0), source: credential.keySource)
     }
 
     private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, report: inout Report) async {

@@ -9,8 +9,8 @@ import Testing
 
     private func check(_ runners: [Config.RunnerConfig], validationIssues: [ConfigValidationIssue] = []) async throws -> (issues: [ConfigValidationIssue], progress: [String]) {
         let lines = Lines()
-        let issues = try await Doctor.parse([]).checkAppKeys(Config(runners: runners), validationIssues: validationIssues) { lines.all.append($0) }
-        return (issues, lines.all)
+        let checked = try await Doctor.parse([]).checkAppKeys(Config(runners: runners), validationIssues: validationIssues) { lines.all.append($0) }
+        return (checked.issues, lines.all)
     }
 
     @Test func keyThatLoadsAddsNoIssueAndShowsTheResolvedProgram() async throws {
@@ -49,6 +49,18 @@ import Testing
         #expect(result.issues.isEmpty)
         #expect(result.progress.isEmpty)
         #expect(try String(contentsOf: counter, encoding: .utf8).isEmpty)
+    }
+
+    @Test func theKeysThatLoadAreKeptForTheJobCheck() async throws {
+        let pem = try writeTempFile(contents: testKeyPEM, suffix: ".pem")
+        let good = githubRunner(name: "mac-1", privateKeyCommand: ["/bin/cat", pem.path])
+        let bad = githubRunner(name: "mac-2", privateKeyCommand: ["/usr/bin/false"])
+        let checked = try await Doctor.parse([]).checkAppKeys(Config(runners: [good, bad]), validationIssues: []) { _ in }
+        let github = try #require(good.provisioner.github)
+        #expect(checked.issues.map(\.message) == ["runner mac-2: provisioner.config.privateKeyCommand: /usr/bin/false exited with status 1 (it wrote nothing to standard error)"])
+        #expect(checked.keys.holder(for: github) != nil)
+        #expect(checked.keys.holder(for: try #require(bad.provisioner.github)) == nil)
+        #expect(try DoctorJobs.appAuth(.runner(github), keys: checked.keys).app == .appId(1))
     }
 
     @Test func checkConfigRunsTheKeyCheck() async throws {
