@@ -1,0 +1,202 @@
+import ArgumentParser
+import Darwin
+import Foundation
+import Testing
+@testable import sand
+
+@Suite(.removesTemporaryFolders)
+struct ConfigLocationTests {
+    private struct Places {
+        let lookup: ConfigLookup
+        let current: String
+        let folder: String
+
+        init(environment: [String: String] = [:]) throws {
+            let current = try TemporaryFolders.make("cwd").path
+            let home = try TemporaryFolders.make("home").path
+            lookup = ConfigLookup(currentDirectory: current, accountHome: home, environment: environment)
+            self.current = "\(current)/sand.yml"
+            folder = "\(home)/.config/sand/config.yml"
+        }
+
+        func write(_ path: String, _ contents: String = "runners: []\n") throws {
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: URL(fileURLWithPath: path))
+        }
+    }
+
+    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")))
+    private let logger = Logger(label: "sand", minimumLevel: .critical)
+
+    private func start(_ config: String?, in lookup: ConfigLookup, arguments: [String] = ["sand", "run"]) throws -> (start: Run.StartConfig, location: ConfigLocation, restartArguments: [String]) {
+        try Run.startConfig(config: config, lookup: lookup, arguments: arguments, only: [], validator: validator, carry: nil, logger: logger)
+    }
+
+    @Test func onlyTheCurrentDirectorysFileIsFound() throws {
+        let places = try Places()
+        try places.write(places.current)
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.current))
+    }
+
+    @Test func onlyTheConfigFoldersFileIsFound() throws {
+        let places = try Places()
+        try places.write(places.folder)
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.folder))
+    }
+
+    @Test func theCurrentDirectoryWinsOverTheConfigFolder() throws {
+        let places = try Places()
+        try places.write(places.current)
+        try places.write(places.folder)
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.current))
+    }
+
+    @Test func aFolderNamedLikeTheConfigIsPassedOver() throws {
+        let places = try Places()
+        try FileManager.default.createDirectory(atPath: places.current, withIntermediateDirectories: true)
+        try places.write(places.folder)
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.folder))
+    }
+
+    @Test func neitherFileNamesBothPlaces() throws {
+        let places = try Places()
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .notFound([places.current, places.folder]))
+    }
+
+    @Test func anAbsoluteXDGConfigHomeIsTheConfigFoldersParent() throws {
+        let base = try TemporaryFolders.make("xdg").path
+        let places = try Places(environment: ["XDG_CONFIG_HOME": base])
+        try places.write(places.folder)
+        try places.write("\(base)/sand/config.yml")
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found("\(base)/sand/config.yml"))
+    }
+
+    // The XDG Base Directory Specification treats an empty value as unset and a relative one as invalid.
+    @Test func anEmptyOrRelativeXDGConfigHomeFallsBackToTheHomeFolder() throws {
+        for value in ["", "relative/config"] {
+            let places = try Places(environment: ["XDG_CONFIG_HOME": value])
+            try places.write(places.folder)
+
+            #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.folder), "XDG_CONFIG_HOME=\(value)")
+        }
+    }
+
+    @Test func anAbsoluteHOMEWinsOverTheAccountsHomeFolder() throws {
+        let home = try TemporaryFolders.make("env-home").path
+        let places = try Places(environment: ["HOME": home])
+        try places.write(places.folder)
+        try places.write("\(home)/.config/sand/config.yml")
+
+        #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found("\(home)/.config/sand/config.yml"))
+    }
+
+    @Test func anEmptyOrRelativeHOMEFallsBackToTheAccountsHomeFolder() throws {
+        for value in ["", "relative/home"] {
+            let places = try Places(environment: ["HOME": value])
+            try places.write(places.folder)
+
+            #expect(ConfigLocation.lookup(nil, in: places.lookup) == .found(places.folder), "HOME=\(value)")
+        }
+    }
+
+    @Test func anExplicitPathIsUsedAsGivenAndNeverFallsBack() throws {
+        let places = try Places()
+        try places.write(places.current)
+        try places.write(places.folder)
+        let location = ConfigLocation.lookup("/nonexistent/sand.yml", in: places.lookup)
+
+        #expect(location == .given("/nonexistent/sand.yml"))
+        #expect(throws: CommandFailure(problems: ["config file not found: /nonexistent/sand.yml"], exitCode: 1)) {
+            try Validate.parse(["--config", "/nonexistent/sand.yml"]).run(lookup: places.lookup)
+        }
+    }
+
+    // MARK: Each command when nothing is found
+
+    @Test func validateNamesBothPlacesAndExitsOne() throws {
+        let places = try Places()
+
+        #expect(throws: CommandFailure(problems: ["config file not found: looked for \(places.current) or \(places.folder)"], exitCode: 1)) {
+            try Validate.parse([]).run(lookup: places.lookup)
+        }
+    }
+
+    @Test func runAndDestroyNameBothPlacesAndExitWithTheConfigCode() throws {
+        let places = try Places()
+        let failure = CommandFailure(problems: ["config file not found: looked for \(places.current) or \(places.folder)"], exitCode: EX_CONFIG)
+
+        #expect(throws: failure) { try start(try Run.parse([]).config, in: places.lookup) }
+        #expect(throws: failure) { try Destroy.configPath(try Destroy.parse([]).config, lookup: places.lookup, logger: logger) }
+    }
+
+    @Test func doctorWarnsWithBothPlacesSoItDoesNotFail() async throws {
+        let places = try Places()
+        let doctor = try Doctor.parse([])
+
+        let issues = await doctor.checkConfig(ConfigLocation.lookup(doctor.config, in: places.lookup))
+
+        #expect(issues == [ConfigValidationIssue(severity: .warning, message: "No config file at \(places.current) or \(places.folder); pass --config to check one.")])
+    }
+
+    @Test func everyCommandLooksUpTheConfigWhenNoneIsGiven() throws {
+        #expect(try Run.parse([]).config == nil)
+        #expect(try Destroy.parse([]).config == nil)
+        #expect(try Validate.parse([]).config == nil)
+        #expect(try Doctor.parse([]).config == nil)
+    }
+
+    // MARK: Which file was used
+
+    @Test func validateNamesAConfigTheLookupFoundAndOnlyThatOne() {
+        let issue = [ConfigValidationIssue(severity: .warning, message: "w")]
+
+        #expect(Validate.heading(issues: [], location: .found("/h/.config/sand/config.yml")) == "Config /h/.config/sand/config.yml is valid.")
+        #expect(Validate.heading(issues: issue, location: .found("/h/.config/sand/config.yml")) == "sand validate found issues in /h/.config/sand/config.yml:")
+        #expect(Validate.heading(issues: [], location: .given("/etc/sand.yml")) == "Config is valid.")
+        #expect(Validate.heading(issues: issue, location: .given("/etc/sand.yml")) == "sand validate found issues:")
+    }
+
+    @Test func destroyLogsAConfigTheLookupFoundAndOnlyThatOne() throws {
+        let places = try Places()
+        try places.write(places.folder)
+        let lines = try LogLines()
+        let logger = Logger(label: "sand.destroy", minimumLevel: .info, sink: lines.sink)
+
+        #expect(try Destroy.configPath(nil, lookup: places.lookup, logger: logger) == places.folder)
+        #expect(try Destroy.configPath(places.current, lookup: places.lookup, logger: logger) == places.current)
+        #expect(lines.count(" sand.destroy config ") == 1)
+        #expect(lines.count("config \(places.folder)") == 1)
+    }
+
+    // MARK: Reload
+
+    // The controller watches the file sand started with, and a restart runs it even when ./sand.yml has appeared since.
+    @Test func aReloadCarriesTheFoundPathSoTheNewProcessDoesNotLookAgain() throws {
+        let places = try Places()
+        try places.write(places.folder, ReloadSamples.first)
+        let first = try start(nil, in: places.lookup, arguments: ["/usr/local/bin/sand", "run", "--watch-config"])
+
+        #expect(first.location == .found(places.folder))
+        #expect(first.start.snapshot.path == places.folder)
+        #expect(first.restartArguments == ["/usr/local/bin/sand", "run", "--watch-config", "--config", places.folder])
+        try places.write(places.current, ReloadSamples.third)
+        let restarted = try Run.parse(Array(first.restartArguments.dropFirst(2)))
+        let second = try start(restarted.config, in: places.lookup, arguments: first.restartArguments)
+        #expect(restarted.watchConfig)
+        #expect(second.location == .given(places.folder))
+        #expect(second.start.snapshot.path == places.folder)
+        #expect(second.restartArguments == first.restartArguments)
+    }
+
+    @Test func aReloadKeepsAGivenPathAsItWasWritten() {
+        let arguments = ["/usr/local/bin/sand", "run", "-c", "~/sand.yml"]
+
+        #expect(ConfigLocation.given("~/sand.yml").restartArguments(arguments) == arguments)
+    }
+}
