@@ -26,7 +26,8 @@ struct TrackedRunnerView: Sendable {
     let record: OnDemandRecord
 }
 
-// One on-demand runner's state from the scheduler's side: its phase, its record, its slot and every way it stops.
+// One on-demand runner's state from the scheduler's side: its phase, its record, its slot and memory, and every way it
+// stops.
 // The registration is always deleted before the VM is stopped, and a VM is gone only when Tart no longer lists it.
 actor TrackedRunner: OnDemandRunnerEvents {
     static let vetoWindow: Duration = .seconds(10)
@@ -42,6 +43,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var recordWritten: Bool
     private var slot: MacOSSlots.Holder?
     private let slots: MacOSSlots?
+    private var memoryHolder: MemoryBudget.Holder?
+    private let memory: MemoryBudget?
     private let records: any RunnerRecordStore
     private let registrations: RunnerRegistrations
     private let teardown: VMTeardown
@@ -89,6 +92,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
         clock: DemandClock,
         retryInterval: Duration,
         waits: Bool = true,
+        memoryHolder: MemoryBudget.Holder? = nil,
+        memory: MemoryBudget? = nil,
         logger: Logger
     ) {
         vm = record.vm
@@ -105,6 +110,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
         self.clock = clock
         self.retryInterval = retryInterval
         self.waits = waits
+        self.memoryHolder = memoryHolder
+        self.memory = memory
         self.logger = logger
     }
 
@@ -124,7 +131,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         }
         guard case .queued = answer else {
             // Reported before gone, since the scheduler forgets a runner once it is gone.
-            await releaseSlot()
+            await releaseHolds()
             await report(.rechecked(answer))
             await setPhase(.gone)
             return false
@@ -132,7 +139,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         stamp("cloning")
         guard await records.put(record) else {
             await records.discard(vm: vm)
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
             return false
         }
@@ -336,7 +343,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         case .chosen:
             stopWanted = true
             task?.cancel()
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
         case .cloning, .booting:
             await stopBooting()
@@ -580,7 +587,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             logger.warning("VM \(vm) is still listed after its teardown; retrying")
             return
         }
-        await releaseSlot()
+        await releaseHolds()
         // ssh to a stopped guest would otherwise wait out its keepalive.
         await control.terminateProvisioning()
         if pendingRegistration != nil {
@@ -660,7 +667,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             return
         case .chosen:
             task?.cancel()
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
             return
         case .cloning, .booting:
@@ -690,7 +697,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             }
             return
         }
-        await releaseSlot()
+        await releaseHolds()
         await control.terminateProvisioning()
         if let registration = pendingRegistration {
             stamp("vmGone")
@@ -761,12 +768,16 @@ actor TrackedRunner: OnDemandRunnerEvents {
         record.phaseSince = clock.date()
     }
 
-    private func releaseSlot() async {
-        guard let slot else {
-            return
+    // Once the VM is gone, or was never made.
+    private func releaseHolds() async {
+        if let slot {
+            self.slot = nil
+            await slots?.release(slot)
         }
-        self.slot = nil
-        await slots?.release(slot)
+        if let memoryHolder {
+            self.memoryHolder = nil
+            await memory?.release(memoryHolder)
+        }
     }
 
     private func setPhase(_ next: RunnerPhase) async {

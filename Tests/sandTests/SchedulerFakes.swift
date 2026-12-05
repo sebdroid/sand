@@ -177,7 +177,9 @@ final class SchedulerFixture: Sendable {
     let registrations: FakeRegistrations
     let sessions: Sessions
     let slots: MacOSSlots
+    let memory: MemoryBudget?
     let directory: URL
+    let tartHome: URL
     let store: OnDemandStateStore
     let records: OnDemandRecords
     let config: Config
@@ -199,11 +201,14 @@ final class SchedulerFixture: Sendable {
         sleep: OnDemandScheduler.Sleep? = nil,
         listLimit: Duration = OnDemandScheduler.listLimit,
         reportLimit: Duration = RunnerControl.reportLimit,
-        sshFiles: SSHFileStore? = nil
+        sshFiles: SSHFileStore? = nil,
+        memory: MemoryBudget? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
         let tartHome = directory.appendingPathComponent("tart")
+        self.tartHome = tartHome
+        self.memory = memory
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)
         lines = try LogLines()
 
@@ -255,6 +260,7 @@ final class SchedulerFixture: Sendable {
             registrations: registrations,
             records: records,
             slots: slots,
+            memory: memory,
             environment: environment,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,
@@ -344,6 +350,13 @@ final class SchedulerFixture: Sendable {
             scope: .organization("ios"), runnerName: runnerName, runnerId: runnerId, phase: phase,
             registrationGone: registrationGone, createdAt: date, phaseSince: date
         )
+    }
+
+    /// The config.json Tart keeps beside a local VM, giving the VM `mb` of memory.
+    func writeMemorySize(vm: String, mb: Int, os: String = "darwin") throws {
+        let url = tartHome.appendingPathComponent("vms/\(vm)/config.json")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"version":1,"os":"\#(os)","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
     }
 
     func recorded(_ vm: String) throws -> OnDemandRecord? {
