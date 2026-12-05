@@ -26,6 +26,25 @@ struct DecisionPagesTests {
         })
     }
 
+    private static func section(_ heading: String, of path: String) throws -> String {
+        let text = try read(path)
+        let level = String(heading.prefix { $0 == "#" })
+        let body = try #require(text.components(separatedBy: "\n\(heading)\n").dropFirst().first, "no \(heading) in \(path)")
+        return body.components(separatedBy: "\n\(level) ").first ?? body
+    }
+
+    // A guest that presents another host key keeps its job, and launchd starts a killed sand again, both of which a
+    // reader would not predict, so each page says it where the reader acts.
+    @Test func thePagesSayWhenAHostKeyMismatchRemovesAVMAndWhatALaunchctlKillDoes() throws {
+        let removed = "A VM that presents another host key during a job gets no new connection from sand, and is removed once GitHub lets its runner go, not at once."
+        #expect(try Self.section("### SSH host keys and logins", of: "README.md").contains(removed))
+        #expect(try Self.section("### What it does not close", of: "docs/how-sand-works.md").contains("When that happens during a job, sand opens no new connection to the VM, but removes it only once GitHub lets its runner go."))
+        #expect(try Self.section("## Stop and restart", of: "docs/headless-mac.md").contains("A SIGTERM sent with `launchctl kill` instead restarts sand, because under the job's `KeepAlive` launchd starts it again whatever its exit status."))
+        let plist = try HostSetupFilesTests.Script("dev.sand.runner.plist").lines.map { $0.trimmingCharacters(in: .whitespaces) }
+        let keepAlive = try #require(plist.firstIndex(of: "<key>KeepAlive</key>"))
+        #expect(plist[keepAlive + 1] == "<true/>")
+    }
+
     @Test func theIsolationGuideShowsTheBuiltInRulesAsSandPassesThem() throws {
         let guide = try Self.read(Self.isolation)
         let block = "```yaml\nsoftnetBlock: \(Self.quoted(SoftnetHostBlock.block))\nsoftnetAllow: \(Self.quoted(SoftnetHostBlock.allow))\n```\n"

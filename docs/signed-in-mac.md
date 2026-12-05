@@ -235,7 +235,7 @@ To upgrade or roll back, run the README's Install block with the other release, 
 
 ## Sign out and fast user switching
 
-- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job fails. If macOS ends sand before it has finished, VMs and runners can be left behind. After you sign in again, stop sand, run `"$SAND" destroy --config "$CONFIG"` to remove them, and start sand again. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. sand has to be stopped first, because while it runs it holds the record of on-demand runners.
+- **Sign out.** launchd sends sand SIGTERM when you sign out, so sand stops its VMs as it does at a stop, and a running job fails. If macOS ends sand before it has finished, VMs and runners can be left behind. After you sign in again, stop sand, run `"$SAND" destroy --config "$CONFIG"` to remove them, and start sand again. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. sand has to be stopped first, because while it runs it holds the record of on-demand runners and its warm VMs.
 - **Fast user switching.** When someone else switches in, your session keeps running in the background, and so do sand and its VMs.
 
 A job that is running when the Mac sleeps is interrupted too, and the README's [Caveats](../README.md#caveats) say how to keep the Mac awake.

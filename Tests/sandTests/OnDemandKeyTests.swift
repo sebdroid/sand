@@ -146,6 +146,25 @@ struct OnDemandKeyTests {
         #expect(try runs(counter) == 1)
     }
 
+    @Test func onlyTheKeysOfTheAppsAskedForAreLoaded() async throws {
+        let (command, _, counter) = try countingCommand()
+        let config = try Config.load(path: writeTempFile(contents: """
+            runners:
+              - name: mac
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(root.appendingPathComponent("app.pem").path), runnerName: mac } }
+              - name: burst
+                vm: { source: { type: local, name: golden } }
+                warm: 0
+                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: \(command), runnerName: burst } }
+            """).path)
+
+        let apps = await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), only: [AppIdentity(apiURL: "https://api.github.com", app: .appId(1))], logger: Logger(label: "test", minimumLevel: .critical))
+
+        #expect(apps.map(\.auth.app) == [.appId(1)])
+        #expect(try runs(counter) == 0)
+    }
+
     @Test func theJobCheckSignsWithTheKeysTheKeyCheckLoaded() async throws {
         let (command, _, counter) = try countingCommand()
         let path = root.appendingPathComponent("sand.yml")

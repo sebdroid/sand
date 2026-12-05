@@ -153,7 +153,7 @@ struct VMLifecycle: Sendable {
                 attachments.toolCache = nil
                 started = try await start(name: name, attachments: attachments)
                 if case .resolved = started, toolCache.refusals.record(disk) {
-                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again")
+                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again")
                 }
             } else {
                 await logTartRunExit(refused, name: name)

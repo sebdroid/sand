@@ -5,6 +5,7 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
     case runLocked(pid: Int32?)
     case stateUnreadable(String)
     case recordsLeft([String])
+    case locksUnchecked([String])
 
     var description: String {
         switch self {
@@ -14,6 +15,8 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
             return "\(reason); recorded on-demand runners were left alone"
         case .recordsLeft(let vms):
             return "these runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
+        case .locksUnchecked(let vms):
+            return "cannot tell whether a running sand holds these VMs: \(vms.joined(separator: ", ")); they were left alone"
         }
     }
 
@@ -44,17 +47,20 @@ struct Destroy: AsyncParsableCommand {
             logger.warning("\(warning.message)")
         }
         let tart = Tart(processRunner: SystemProcessRunner(), logger: Logger(label: "tart.destroy", minimumLevel: level, sink: logSink))
+        let session = GitHubTransport.makeDemandSession()
+        let credentials = GitHubCredentialCache()
+        let holds = GitHubHolds()
         try await Self.destroy(
             config: config,
             validationErrors: errors,
             tart: tart,
             stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
-            registrations: {
+            registrations: { app in
                 GitHubRegistrations(
-                    apps: await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), logger: logger),
-                    session: GitHubTransport.makeDemandSession(),
-                    credentials: GitHubCredentialCache(),
-                    holds: GitHubHolds()
+                    apps: await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), only: [app], logger: logger),
+                    session: session,
+                    credentials: credentials,
+                    holds: holds
                 )
             },
             logger: logger
@@ -70,16 +76,16 @@ struct Destroy: AsyncParsableCommand {
         return path
     }
 
-    // Warm VMs go unless the config has validation errors. A warm VM with a record goes only once its registration
-    // is gone, and recorded on-demand runners are handled even with validation errors, each through the stop rule,
-    // so a registration is deleted before its VM. A state file that does not exist is never created, and no lock
-    // is taken for it.
+    // Warm VMs go unless the config has validation errors or a running sand holds their lock. A warm VM with a record
+    // goes only once its registration is gone, and recorded on-demand runners are handled even with validation errors,
+    // each through the stop rule, so a registration is deleted before its VM. A state file or lock file that does not
+    // exist is never created.
     static func destroy(
         config: Config,
         validationErrors: [String],
         tart: Tart,
         stateDirectory: URL,
-        registrations: () async -> RunnerRegistrations,
+        registrations: @escaping @Sendable (AppIdentity) async -> RunnerRegistrations,
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
@@ -87,12 +93,12 @@ struct Destroy: AsyncParsableCommand {
         let warmDirectory = WarmRecords.directory(stateDirectory: stateDirectory)
         let warmScan = WarmRecords.scan(directory: warmDirectory, vms: Set(warmNames))
         let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)
-        let shared: RunnerRegistrations? = stateExists || !warmScan.vms.isEmpty ? await registrations() : nil
+        let shared = AppRegistrations(make: registrations)
         let apps = RecordCleanup.apps(config: config)
-        async let warmOutcome = destroyWarmRecords(scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
+        async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
         var recordsError: DestroyError?
         var left: [String] = []
-        if stateExists, let shared {
+        if stateExists {
             do {
                 left = try await destroyRecords(
                     config: config,
@@ -109,6 +115,11 @@ struct Destroy: AsyncParsableCommand {
             }
         }
         let warm = await warmOutcome
+        defer {
+            for lock in warm.locks {
+                lock.release()
+            }
+        }
         var firstError: Error?
         let destroyer = VMDestroyer(tart: tart, logger: logger)
         for name in warmNames where !warm.keep.contains(name) {
@@ -127,6 +138,9 @@ struct Destroy: AsyncParsableCommand {
         if recordsError == nil, !left.isEmpty {
             recordsError = .recordsLeft(left.sorted())
         }
+        if recordsError == nil, !warm.unchecked.isEmpty {
+            recordsError = .locksUnchecked(warm.unchecked)
+        }
         if !validationErrors.isEmpty {
             throw CommandFailure(problems: validationErrors)
         }
@@ -141,49 +155,58 @@ struct Destroy: AsyncParsableCommand {
     struct WarmOutcome: Sendable {
         var keep: Set<String> = []
         var left: [String] = []
+        var unchecked: [String] = []
         var locked = false
         var lockedBy: Int32?
+        var locks: [WarmVMLock] = []
     }
 
-    // The newest record of a VM decides whether the VM may go, as at the start of sand run. A VM whose records a
-    // running sand holds is left with them.
+    // The newest record of a VM decides whether the VM may go, as at the start of sand run. A warm slot holds its
+    // VM's lock from before its first clone, so a VM whose lock a running sand holds is left, with its records if it
+    // has any. A holder makes the lock file first, so a VM without one has no holder. The locks taken here are kept
+    // until the VMs are gone, so a sand that starts meanwhile clones only after that.
     private static func destroyWarmRecords(
+        names: [String],
         scan: WarmRecords.Scan,
         directory: URL,
         tart: Tart,
-        registrations: RunnerRegistrations?,
+        registrations: RunnerRegistrations,
         apps: Set<AppIdentity>,
         deadline: Duration,
         logger: Logger
     ) async -> WarmOutcome {
         var outcome = WarmOutcome()
-        guard let registrations, !scan.vms.isEmpty else {
+        let recorded = scan.vms
+        let candidates = Set(names).filter { vm in
+            recorded.contains(vm) || FileManager.default.fileExists(atPath: WarmVMLock(directory: directory, vm: vm).path)
+        }
+        guard !candidates.isEmpty else {
             return outcome
         }
         for unreadable in scan.unreadable {
             logger.error(WarmRecords.cannotRead(unreadable))
         }
-        var locks: [WarmVMLock] = []
-        defer {
-            for lock in locks {
-                lock.release()
-            }
-        }
         var trackers: [(vm: String, acting: Bool, tracker: TrackedRunner)] = []
-        for vm in scan.vms.sorted() {
+        for vm in candidates.sorted() {
             let lock = WarmVMLock(directory: directory, vm: vm)
             switch lock.acquire() {
             case .acquired:
-                locks.append(lock)
+                outcome.locks.append(lock)
             case .held(let pid):
+                logger.warning("leaving VM \(vm) alone: sand run (\(pid.map { "pid \($0)" } ?? "another process")) holds it")
                 outcome.locked = true
                 outcome.lockedBy = pid
                 outcome.keep.insert(vm)
                 continue
-            case .failed(let message):
+            case .failed(let message) where recorded.contains(vm):
                 logger.error("\(message); leaving VM \(vm) and its records alone")
                 outcome.keep.insert(vm)
                 outcome.left.append(vm)
+                continue
+            case .failed(let message):
+                logger.error("\(message); leaving VM \(vm) alone")
+                outcome.keep.insert(vm)
+                outcome.unchecked.append(vm)
                 continue
             }
             let found = scan.found.filter { $0.record.vm == vm }
@@ -307,5 +330,48 @@ struct Destroy: AsyncParsableCommand {
         }
         await records.flush()
         return left.sorted()
+    }
+}
+
+// Each App's registrations are made at its first request, so no key is loaded for an App that nothing is asked about,
+// and every request of one App waits for the same one.
+actor AppRegistrations: RunnerRegistrations {
+    private let make: @Sendable (AppIdentity) async -> RunnerRegistrations
+    private var made: [AppIdentity: Task<RunnerRegistrations, Never>] = [:]
+
+    init(make: @escaping @Sendable (AppIdentity) async -> RunnerRegistrations) {
+        self.make = make
+    }
+
+    func register(apiURL: String, app: GitHubApp, scope: RunnerScope, name: String, labels: [String], runnerGroup: String?) async -> RegistrationAnswer {
+        await registrations(AppIdentity(apiURL: apiURL, app: app)).register(apiURL: apiURL, app: app, scope: scope, name: name, labels: labels, runnerGroup: runnerGroup)
+    }
+
+    func delete(_ registration: RecordedRegistration) async -> DeleteAnswer {
+        await registrations(registration.identity).delete(registration)
+    }
+
+    func check(_ registration: RecordedRegistration) async -> RunnerCheck {
+        await registrations(registration.identity).check(registration)
+    }
+
+    func find(_ registration: RecordedRegistration) async -> NameLookup {
+        await registrations(registration.identity).find(registration)
+    }
+
+    private func registrations(_ app: AppIdentity) async -> RunnerRegistrations {
+        if let task = made[app] {
+            return await task.value
+        }
+        let make = self.make
+        let task = Task { await make(app) }
+        made[app] = task
+        return await task.value
+    }
+}
+
+private extension RecordedRegistration {
+    var identity: AppIdentity {
+        AppIdentity(apiURL: apiURL, app: app)
     }
 }

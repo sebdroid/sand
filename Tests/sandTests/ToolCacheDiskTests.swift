@@ -11,11 +11,22 @@ private struct ToolCacheHost {
     let lines: LogLines
 
     init(imageContents: String = "tool cache image", imageName: String = "tool-cache.img") throws {
+        try self.init(imageData: Data(imageContents.utf8), imageName: imageName)
+    }
+
+    init(imageData: Data, imageName: String = "tool-cache.img") throws {
         tartHome = try TemporaryFolders.make("tart")
         let images = try TemporaryFolders.make("images")
         image = images.appendingPathComponent(imageName).path
-        try Data(imageContents.utf8).write(to: URL(fileURLWithPath: image))
+        try imageData.write(to: URL(fileURLWithPath: image))
         lines = try LogLines()
+    }
+
+    /// The first sectors of a raw disk image with a GPT partition map: a protective MBR, then the GPT header.
+    static var partitioned: Data {
+        var data = Data(count: 4_096)
+        data.replaceSubrange(512..<520, with: Data("EFI PART".utf8))
+        return data
     }
 
     var logger: Logger {
@@ -58,6 +69,18 @@ private func coordinator(_ host: FakeVMHost) -> VMShutdownCoordinator {
 }
 
 private let refusal = "Error: The operation couldn't be completed. Operation not supported"
+
+private final class Now: Sendable {
+    private let instant = Mutex(ContinuousClock.now)
+
+    var value: ContinuousClock.Instant {
+        instant.withLock { $0 }
+    }
+
+    func advance(_ duration: Duration) {
+        instant.withLock { $0 += duration }
+    }
+}
 
 private final class Calls: Sendable {
     private let count = Mutex(0)
@@ -311,7 +334,7 @@ struct ToolCacheDiskTests {
         #expect(cloned.withLock { $0 } == false)
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
         #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache: tart run ended before the VM had an address with \(h.clone("slot")) attached (tart exited with code 1: \(refusal)); starting slot again without it") == 1)
-        #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again") == 1)
+        #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again") == 1)
         #expect(h.lines.count(refusal) == 1)
     }
 
@@ -327,6 +350,61 @@ struct ToolCacheDiskTests {
         #expect(!refusals.contains(first.image, stamp: rebuilt.stamp))
         #expect(refusals.record(rebuilt))
         #expect(!refusals.contains(first.image, stamp: first.stamp))
+    }
+
+    @Test func aRefusalLastsAnHourAndOneAfterThatIsRecordedAgain() {
+        let now = Now()
+        let refusals = ToolCacheRefusals(now: { now.value })
+        let disk = ToolCacheDisk.Attached(path: "/t/vms/a/sand-tool-cache.img", image: "/i/tools.img", stamp: .init(size: 1, modifiedSeconds: 1, modifiedNanoseconds: 0))
+
+        #expect(ToolCacheRefusals.lifetime == .seconds(3_600))
+        #expect(refusals.record(disk))
+        now.advance(.seconds(3_599))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+        #expect(!refusals.record(disk))
+        now.advance(.seconds(3_599))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+        now.advance(.seconds(1))
+        #expect(!refusals.contains(disk.image, stamp: disk.stamp))
+        #expect(refusals.record(disk))
+        #expect(refusals.contains(disk.image, stamp: disk.stamp))
+    }
+
+    @Test func aRefusedImageIsClonedAgainAnHourLater() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let now = Now()
+        let refusals = ToolCacheRefusals(now: { now.value })
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), refusals: refusals)
+        let first = try #require(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger))
+        try FileManager.default.removeItem(atPath: first.path)
+        #expect(refusals.record(first))
+
+        #expect(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger) == nil)
+        #expect(h.lines.count("[debug] host.slot VM slot boots without the tool cache: Tart refused \(h.image) as a disk, and the file has not changed since; sand tries it again an hour after the refusal") == 1)
+        now.advance(.seconds(3_600))
+
+        #expect(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger)?.path == h.clone("slot"))
+        #expect(h.lines.count("cloned from \(h.image)") == 2)
+    }
+
+    @Test func anImageReplacedByAnotherFileWithTheSameSizeAndTimeIsNotTheOneLeftOff() throws {
+        let h = try ToolCacheHost()
+        let refusals = ToolCacheRefusals()
+        let before = try #require(ToolCacheDisk.stamp(of: h.image))
+        _ = refusals.record(.init(path: "/t/vms/a/sand-tool-cache.img", image: h.image, stamp: before))
+        let replacement = h.image + ".new"
+        try Data("tool cache image".utf8).write(to: URL(fileURLWithPath: replacement))
+        var times = [
+            timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
+            timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
+        ]
+        #expect(utimensat(AT_FDCWD, replacement, &times, 0) == 0)
+        #expect(rename(replacement, h.image) == 0)
+
+        let after = try #require(ToolCacheDisk.stamp(of: h.image))
+        #expect(after.size == before.size && after.modifiedSeconds == before.modifiedSeconds && after.modifiedNanoseconds == before.modifiedNanoseconds)
+        #expect(!refusals.contains(h.image, stamp: after))
     }
 
     @Test func anImageReplacedWhileItsCloneIsMadeIsNotTheOneLeftOff() throws {
@@ -530,7 +608,7 @@ struct ToolCacheDiskTests {
             validationErrors: [],
             tart: Tart(processRunner: host, logger: logger),
             stateDirectory: TemporaryFolders.path("state"),
-            registrations: { FakeRegistrations(log: EventLog()) },
+            registrations: { _ in FakeRegistrations(log: EventLog()) },
             logger: logger
         )
 
@@ -629,7 +707,7 @@ struct ToolCacheDiskTests {
     }
 
     @Test func doctorSaysAnImageOnTartsVolumeCanBeCloned() async throws {
-        let h = try ToolCacheHost()
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned)
         let checked = try await doctorLines(image: h.image, disk: h.disk)
         #expect(checked.lines == ["- tool cache image \(h.image): exists and can be cloned into \(h.tartHome.path)/vms"])
         #expect(checked.issues.isEmpty)
@@ -658,7 +736,7 @@ struct ToolCacheDiskTests {
     }
 
     @Test func doctorSaysAnImageOnAnotherVolumeCannotBeClonedAndWarns() async throws {
-        let h = try ToolCacheHost()
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), volume: { path in
             path.hasPrefix(h.tartHome.path) ? 2 : 1
         })
@@ -666,5 +744,35 @@ struct ToolCacheDiskTests {
         let line = "tool cache image \(h.image): exists, but it is not on the same volume as Tart's VMs in \(h.tartHome.path)/vms, so it cannot be cloned there"
         #expect(checked.lines == ["- \(line)"])
         #expect(checked.issues == [.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache.")])
+    }
+
+    private static func formatWarning(_ image: String, _ problem: String) -> ConfigValidationIssue {
+        .init(severity: .warning, message: "tool cache image \(image): \(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; make it with diskutil image create blank --format RAW as How sand works describes.")
+    }
+
+    @Test func doctorWarnsAboutAnImageWhoseSizeIsNotWholeSectors() async throws {
+        let h = try ToolCacheHost(imageData: ToolCacheHost.partitioned + Data(count: 100))
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.lines == ["- tool cache image \(h.image): exists and can be cloned into \(h.tartHome.path)/vms"])
+        #expect(checked.issues == [Self.formatWarning(h.image, "its size, 4196 bytes, is not a whole number of 512-byte sectors")])
+    }
+
+    @Test(arguments: [0, 512, 4_096])
+    func doctorWarnsAboutAnImageWithNoGPTHeader(size: Int) async throws {
+        let h = try ToolCacheHost(imageData: Data(count: size))
+        let checked = try await doctorLines(image: h.image, disk: h.disk)
+        #expect(checked.issues == [Self.formatWarning(h.image, "it has no GPT header at byte 512")])
+    }
+
+    @Test func theFormatLookReadsOnlyAndAnUnreadableImageGivesNoFormatWarning() throws {
+        let h = try ToolCacheHost(imageData: Data(count: 4_096))
+        let before = try #require(ToolCacheDisk.stamp(of: h.image))
+        #expect(ToolCacheDisk.formatProblem(image: h.image) == "it has no GPT header at byte 512")
+        #expect(ToolCacheDisk.stamp(of: h.image) == before)
+        chmod(h.image, 0)
+        defer { chmod(h.image, 0o644) }
+        #expect(ToolCacheDisk.formatProblem(image: h.image) == nil)
+        #expect(ToolCacheDisk.formatProblem(image: h.image + ".missing") == nil)
+        #expect(ToolCacheDisk.formatProblem(image: h.tartHome.path) == nil)
     }
 }

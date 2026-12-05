@@ -766,6 +766,42 @@ struct WarmLeftoverTests {
         #expect(f.count("DELETE 42") == 1 && !f.exists(url))
     }
 
+    @Test func aSlotWithNoRecordsHoldsItsLockFromBeforeItsFirstClone() async throws {
+        let f = try Fixture(registration: .script)
+        let directory = f.directory
+        let atClone = Mutex<WarmVMLock.Outcome?>(nil)
+        f.host.onTart("clone") { _ in
+            let probe = WarmVMLock(directory: directory, vm: Fixture.vm)
+            atClone.withLock { $0 = probe.acquire() }
+            probe.release()
+        }
+        let task = f.start()
+        let session = try await f.waitForSession(1)
+
+        #expect(atClone.withLock { $0 } == .held(pid: getpid()))
+        #expect(f.records.isEmpty)
+        session.end(exitCode: 0)
+        try await task.value
+        #expect(!f.lock.isHeld)
+    }
+
+    @Test func aSlotWithNoRecordsWaitsForALockHeldElsewhereBeforeItClones() async throws {
+        let f = try Fixture(registration: .script)
+        let other = WarmVMLock(directory: f.directory, vm: Fixture.vm)
+        #expect(other.acquire() == .acquired)
+        let task = f.start()
+        try await f.waitForWait()
+
+        #expect(f.count("tart clone") == 0)
+        #expect(f.lines.count("the records of VM slot are held by another sand process (pid \(getpid())); waiting for it") == 1)
+
+        other.release()
+        f.sleeps.release()
+        let session = try await f.waitForSession(1)
+        session.end(exitCode: 0)
+        try await task.value
+    }
+
     // MARK: The live iteration
 
     @Test func theJITIterationRecordsTheNameBeforeTheRequestAndTheIDBeforeRunShAndRemovesItOnceGone() async throws {

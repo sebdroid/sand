@@ -56,6 +56,8 @@ struct Runner: Sendable {
     static let defaultHealthCheckProbeTimeout: TimeInterval = 60
     static let healthCheckMaxProbeErrors = 3
     static let sleep: WarmLeftovers.Sleep = { duration in try await Task.sleep(for: duration) }
+    // How long run.sh may take to exit once its runner has said the job ended and GitHub has let the runner go.
+    static let jobEndGrace: Duration = .seconds(30)
 
     var sshFiles: SSHFileStore? {
         lifecycle.sshFiles
@@ -313,6 +315,11 @@ struct Runner: Sendable {
         while !Task.isCancelled {
             let outcome = await live.ask()
             guard outcome != .gone else {
+                // GitHub lets a runner go a few seconds before run.sh exits after its job, and that exit, which
+                // cancels this wait, makes it a finished run.
+                if await control.sessionJobEnded, await teardown.isRunning(vmName) {
+                    try? await live.sleep(Self.jobEndGrace)
+                }
                 return
             }
             wait.answered(outcome, at: live.clock.instant(), logger: logger)

@@ -106,6 +106,62 @@ struct WarmBusyHealthCheckTests {
         #expect(f.records.map(\.phase) == ["registered"])
     }
 
+    @Test func aJobThatEndedBeforeGitHubLetTheRunnerGoEndsAsAFinishedRun() async throws {
+        let f = try Fixture(healthCheckDelay: 0)
+        f.api.base.answer("DELETE", Self.deletePath, status: 204)
+        let (task, session) = try await startJob(f)
+        session.print("Job build completed with result: Succeeded")
+
+        f.failHealthProbes()
+        try await f.waitForWait()
+
+        #expect(f.count(Self.delete) == 1)
+        #expect(f.sleeps.durations == [Runner.jobEndGrace])
+        #expect(!session.ended && f.host.isRunning(Fixture.vm))
+        session.end(exitCode: 0)
+        try await task.value
+
+        #expect(f.count("run.sh terminated") == 0)
+        #expect(f.lines.count("healthCheck failed; terminating provisioner command wait") == 0)
+        #expect(f.lines.count("restart scheduled (provisioner exited)") == 1)
+        #expect(f.lines.count("healthcheck failed") == 0)
+        #expect(f.records.isEmpty)
+    }
+
+    @Test func aRunShThatDoesNotExitAfterTheGraceEndsWithTheHealthCheck() async throws {
+        let f = try Fixture(healthCheckDelay: 0)
+        f.api.base.answer("DELETE", Self.deletePath, status: 204)
+        let (task, session) = try await startJob(f)
+        session.print("Job build completed with result: Succeeded")
+
+        f.failHealthProbes()
+        try await f.waitForWait()
+        f.sleeps.release()
+        try await expectHealthCheckEnd(f, task)
+
+        #expect(f.sleeps.durations == [Runner.jobEndGrace])
+        #expect(try f.index("run.sh terminated") < f.index("tart stop slot"))
+    }
+
+    @Test func aJobThatEndedInAVMThatStoppedBeforeGitHubLetItGoEndsWithTheHealthCheckAtOnce() async throws {
+        let f = try Fixture(healthCheckDelay: 0)
+        f.api.base.answer("DELETE", Self.deletePath, status: 204)
+        let stopped = OnceFlag()
+        f.api.before { [f] key in
+            if key == Self.delete, !stopped.isSet {
+                stopped.set()
+                f.stopLeftover()
+            }
+        }
+        let (task, session) = try await startJob(f)
+        session.print("Job build completed with result: Succeeded")
+
+        f.failHealthProbes()
+        try await expectHealthCheckEnd(f, task)
+
+        #expect(f.sleeps.durations.isEmpty)
+    }
+
     @Test func withoutAJobTheVMGoesAtOnceAndIsDeregisteredAfter() async throws {
         let f = try Fixture(healthCheckDelay: 0)
         f.api.base.answer("DELETE", Self.deletePath, status: 204)

@@ -16,10 +16,13 @@ struct ToolCacheDisk: Sendable {
         let stamp: Stamp
     }
 
+    // The file's identity is in it too, so an image replaced by another file with the same size and time is new.
     struct Stamp: Sendable, Equatable {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
+        var device: UInt64 = 0
+        var inode: UInt64 = 0
     }
 
     let detector: GuestOSDetector
@@ -44,7 +47,13 @@ struct ToolCacheDisk: Sendable {
         guard stat(path, &info) == 0 else {
             return nil
         }
-        return Stamp(size: Int64(info.st_size), modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec)
+        return Stamp(
+            size: Int64(info.st_size),
+            modifiedSeconds: info.st_mtimespec.tv_sec,
+            modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+            device: UInt64(UInt32(bitPattern: info.st_dev)),
+            inode: UInt64(info.st_ino)
+        )
     }
 
     // The clone keeps the image's extension, in case the Virtualization framework tells a format by its name.
@@ -97,7 +106,7 @@ struct ToolCacheDisk: Sendable {
             return nil
         }
         guard !refusals.contains(image, stamp: stamp) else {
-            logger.debug("\(skip): Tart refused \(image) as a disk, and the file has not changed since")
+            logger.debug("\(skip): Tart refused \(image) as a disk, and the file has not changed since; sand tries it again an hour after the refusal")
             return nil
         }
         guard !destination.contains(":") else {
@@ -167,8 +176,32 @@ struct ToolCacheDisk: Sendable {
         return ("\(prefix) exists and can be cloned into \(vmsDirectory.path)", true)
     }
 
+    // Why the image cannot be a raw disk image with a GPT partition map, as `diskutil image create blank --format RAW`
+    // makes it, from its size and the 8 bytes at 512, or nil when it can be, is no file, or cannot be read.
+    static func formatProblem(image: String) -> String? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), !isDirectory.boolValue, let size = stamp(of: image)?.size else {
+            return nil
+        }
+        guard size % 512 == 0 else {
+            return "its size, \(size) bytes, is not a whole number of 512-byte sectors"
+        }
+        let noHeader = "it has no GPT header at byte 512"
+        guard size > 512 else {
+            return noHeader
+        }
+        guard let handle = FileHandle(forReadingAtPath: image) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: 512)) != nil, let header = try? handle.read(upToCount: 8) else {
+            return nil
+        }
+        return header == Data("EFI PART".utf8) ? nil : noHeader
+    }
+
     // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
-    // cloned. A missing image is already a validation warning.
+    // cloned or does not look like a disk image. A missing image is already a validation warning.
     func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
@@ -179,24 +212,52 @@ struct ToolCacheDisk: Sendable {
             if !cloneable, FileManager.default.fileExists(atPath: image) {
                 issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
             }
+            if let problem = Self.formatProblem(image: image) {
+                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; make it with diskutil image create blank --format RAW as How sand works describes."))
+            }
         }
         return (lines, issues)
     }
 }
 
-// Images Tart refused as a disk, each with the size and modification time it had then. Kept in memory only, so a
-// changed image or a new start of sand tries the disk again.
+// Images Tart refused as a disk, each with the file as it was then and the time. Kept in memory only, so a changed
+// image or a new start of sand tries the disk again at once. An early end of `tart run` can have another cause, and a
+// wrong try costs one more start of one VM while a refusal that stays costs every macOS job its cache, so a refusal
+// lasts an hour.
 final class ToolCacheRefusals: Sendable {
     static let shared = ToolCacheRefusals()
+    static let lifetime: Duration = .seconds(3_600)
 
-    private let refused = Mutex<[String: ToolCacheDisk.Stamp]>([:])
-
-    func contains(_ image: String, stamp: ToolCacheDisk.Stamp) -> Bool {
-        refused.withLock { $0[image] == stamp }
+    private struct Refusal {
+        let stamp: ToolCacheDisk.Stamp
+        let at: ContinuousClock.Instant
     }
 
-    // False when the image was already refused as it is now.
+    private let refused = Mutex<[String: Refusal]>([:])
+    private let lifetime: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
+
+    init(lifetime: Duration = ToolCacheRefusals.lifetime, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.lifetime = lifetime
+        self.now = now
+    }
+
+    func contains(_ image: String, stamp: ToolCacheDisk.Stamp) -> Bool {
+        let now = now()
+        return refused.withLock { $0[image].map { holds($0, stamp: stamp, now: now) } ?? false }
+    }
+
+    // False when the image was already refused as it is now, within the hour.
     func record(_ disk: ToolCacheDisk.Attached) -> Bool {
-        refused.withLock { $0.updateValue(disk.stamp, forKey: disk.image) != disk.stamp }
+        let now = now()
+        return refused.withLock { refused in
+            let known = refused[disk.image].map { holds($0, stamp: disk.stamp, now: now) } ?? false
+            refused[disk.image] = Refusal(stamp: disk.stamp, at: now)
+            return !known
+        }
+    }
+
+    private func holds(_ refusal: Refusal, stamp: ToolCacheDisk.Stamp, now: ContinuousClock.Instant) -> Bool {
+        refusal.stamp == stamp && now - refusal.at < lifetime
     }
 }
