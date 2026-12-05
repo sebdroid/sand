@@ -18,7 +18,7 @@ enum ToolCacheGuest {
     }
 
     // GitHub's Ruby builds load Homebrew libraries by absolute path, and which ones differs from build to build. Base
-    // macOS may lack otool, so grep reads the paths out of the files.
+    // macOS may lack otool, so grep reads the paths out of the files. The builder and the job guest share this text.
     static let rubyFormulas = #"""
 RUBY_LIBS='/opt/homebrew/opt/[A-Za-z0-9@._+-]*/[A-Za-z0-9@._+/-]*\.dylib'
 # The Homebrew formulas the Ruby build in $1 loads, or with a second argument those missing under $R. A path that
@@ -55,6 +55,7 @@ SENTINEL='# sand: tool cache disk'
 say() { printf 'SAND_TC %s\n' "$*"; }
 stop() { code=$1; shift; printf '%s\n' "$*" >&2; exit "$code"; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
+\#(rubyFormulas)
 # An empty folder at the mount point is not the volume.
 arrived() { [ -f "$MARKER" ] || [ -d "$V/hostedtoolcache" ] || [ -d "$V/actionarchivecache" ]; }
 # diskutil can wait on a dialog nobody sees, so it gets an alarm.
@@ -110,12 +111,13 @@ if [ -z "$ac" ]; then
 fi
 
 # sudo only makes a folder that is not there: one the image already has stays its owner's.
-mk() {
+made() {
   if [ ! -e "$1" ] && ! mkdir -p "$1" 2> /dev/null; then
     "$SUDO" -n mkdir -p "$1" > /dev/null 2>&1 && "$SUDO" -n chown "$(id -un)" "$1" > /dev/null 2>&1
   fi
-  [ -d "$1" ] && [ -w "$1" ] || stop 6 "the folder $1 cannot be made or written to"
+  [ -d "$1" ] && [ -w "$1" ]
 }
+mk() { made "$1" || stop 6 "the folder $1 cannot be made or written to"; }
 mk "$tc"
 mk "$ac"
 
@@ -159,7 +161,7 @@ link() {
 for tooldir in "$V"/hostedtoolcache/*; do
   [ -d "$tooldir" ] || continue
   tool=${tooldir##*/}
-  [ "$tool" = Python ] && continue
+  case $tool in Python | Ruby) continue ;; esac
   for verdir in "$tooldir"/*; do
     [ -d "$verdir" ] || continue
     version=${verdir##*/}
@@ -261,6 +263,29 @@ if [ "$has_python" = 1 ]; then
     link_python
   fi
 fi
+
+# GitHub's Ruby builds have /Users/runner/hostedtoolcache/Ruby/<version>/arm64 compiled in, and ruby/setup-ruby on
+# macOS looks only there, whatever folder the login shell names.
+link_ruby() {
+  rtc=$R/Users/runner/hostedtoolcache/Ruby
+  if ! made "$rtc"; then
+    say "note ruby skipped: /Users/runner/hostedtoolcache/Ruby cannot be made or written to, and ruby/setup-ruby looks only there"
+    return 0
+  fi
+  for verdir in "$V"/hostedtoolcache/Ruby/*; do
+    [ -d "$verdir" ] || continue
+    version=${verdir##*/}
+    if present "$rtc/$version"; then
+      kept=$((kept + 1))
+      continue
+    fi
+    # Linked all the same: a download by setup-ruby would need the same libraries.
+    missing=$(ruby_formulas "$verdir/arm64" missing)
+    [ -z "$missing" ] || say "note ruby $version needs Homebrew $(listed "$missing"), which this guest does not have"
+    link "$verdir" "$rtc/$version" && tools=$((tools + 1))
+  done
+}
+[ -d "$V/hostedtoolcache/Ruby" ] && link_ruby
 
 for repodir in "$V"/actionarchivecache/*; do
   [ -d "$repodir" ] || continue

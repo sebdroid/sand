@@ -69,8 +69,17 @@ private final class GuestTree {
         try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
     }
 
+    /// What GitHub's current Ruby builds load from Homebrew.
+    static let rubyLibraries = ["gmp": "/opt/homebrew/opt/gmp/lib/libgmp.10.dylib", "libyaml": "/opt/homebrew/opt/libyaml/lib/libyaml-0.2.dylib", "openssl@4": "/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib"]
+
+    func homebrew(_ formulas: [String]) throws {
+        for formula in formulas {
+            try file(root.appendingPathComponent(String(Self.rubyLibraries[formula]!.dropFirst())))
+        }
+    }
+
     /// The probe's image: node and Python from GitHub's builds, Python's framework, one action archive and the marker.
-    func makeVolume(at volume: URL? = nil, marker: String? = "1\n", node: [String] = ["24.23.0"], python: Bool = true) throws {
+    func makeVolume(at volume: URL? = nil, marker: String? = "1\n", node: [String] = ["24.23.0"], python: Bool = true, ruby: [String] = []) throws {
         let volume = volume ?? self.volume
         if let marker {
             try file(volume.appendingPathComponent(".sand-tool-cache"), marker)
@@ -88,6 +97,14 @@ private final class GuestTree {
             let framework = volume.appendingPathComponent("Library/Frameworks/Python.framework")
             try file(framework.appendingPathComponent("Versions/3.14/bin/python3.14"), "python 3.14.10")
             try link(framework.appendingPathComponent("Versions/Current"), to: "3.14")
+        }
+        for version in ruby {
+            let build = volume.appendingPathComponent("hostedtoolcache/Ruby/\(version)/arm64")
+            let libraries = Self.rubyLibraries
+            try file(build.appendingPathComponent("bin/ruby"), "\0\(libraries["gmp"]!)\0")
+            try file(build.appendingPathComponent("lib/ruby/3.4.0/arm64-darwin24/psych.bundle"), "\0\(libraries["libyaml"]!)\0")
+            try file(build.appendingPathComponent("lib/ruby/3.4.0/arm64-darwin24/openssl.bundle"), "\0\(libraries["openssl@4"]!)\0")
+            try file(volume.appendingPathComponent("hostedtoolcache/Ruby/\(version)/arm64.complete"))
         }
         try file(volume.appendingPathComponent("actionarchivecache/actions_checkout/\(Self.checkoutSHA).tar.gz"), "archive")
     }
@@ -131,8 +148,9 @@ private final class GuestTree {
         case .asRoot:
             return #"""
                 [ "$1" = -n ] && shift
-                if [ "$1" = mkdir ] && p=$(dirname "$3") && [ -d "$p" ] && [ ! -w "$p" ]; then
-                  chmod u+w "$p"; "$@"; rc=$?; chmod u-w "$p"; exit $rc
+                if [ "$1" = mkdir ]; then
+                  p=$3; while [ ! -e "$p" ]; do p=$(dirname "$p"); done
+                  if [ -d "$p" ] && [ ! -w "$p" ]; then chmod u+w "$p"; "$@"; rc=$?; chmod u-w "$p"; exit $rc; fi
                 fi
                 exec "$@"
                 """#
@@ -521,6 +539,103 @@ struct ToolCacheGuestScriptTests {
         #expect(g.target(g.frameworks.appendingPathComponent("PythonT.framework")) != nil)
     }
 
+    // MARK: Ruby
+
+    @Test func rubyIsLinkedUnderUsersRunnerWhenTheRunnersToolCacheIsAnotherFolder() throws {
+        let g = try GuestTree()
+        try g.makeVolume(ruby: ["3.4.7"])
+        try g.homebrew(["gmp", "libyaml", "openssl@4"])
+        let tools = g.root.appendingPathComponent("opt/toolcache")
+        try g.file(g.home.appendingPathComponent(".bash_profile"), "export RUNNER_TOOL_CACHE=\(tools.path)\n")
+
+        let result = try g.run()
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) == g.volume.appendingPathComponent("hostedtoolcache/Ruby/3.4.7").path)
+        #expect(g.exists(g.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
+        #expect(!g.exists(tools.appendingPathComponent("Ruby")))
+        #expect(g.target(tools.appendingPathComponent("node/24.23.0")) != nil)
+        #expect(!result.stdout.contains("note ruby"))
+        #expect(result.has("SAND_TC linked tools=2 python=1 frameworks=1 actions=1 kept=0 failed=0"))
+    }
+
+    @Test func aFormulaTheGuestLacksGetsOneNoteAndTheVersionIsLinkedAnyway() throws {
+        let g = try GuestTree()
+        try g.makeVolume(ruby: ["3.4.7"])
+        try g.homebrew(["gmp"])
+
+        let result = try g.run()
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) != nil)
+        #expect(result.stdout.split(separator: "\n").filter { $0.contains("note ruby") } == ["SAND_TC note ruby 3.4.7 needs Homebrew libyaml and openssl@4, which this guest does not have"])
+    }
+
+    @Test func theImagesOwnRubyEntryWins() throws {
+        let g = try GuestTree()
+        try g.makeVolume(ruby: ["3.4.7"])
+        try g.file(g.toolCache.appendingPathComponent("Ruby/3.4.7/arm64/bin/ruby"), "the image's ruby")
+
+        let result = try g.run()
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.isRealDirectory(g.toolCache.appendingPathComponent("Ruby/3.4.7")))
+        #expect(g.read(g.toolCache.appendingPathComponent("Ruby/3.4.7/arm64/bin/ruby")) == "the image's ruby")
+        #expect(!result.stdout.contains("note ruby"))
+        #expect(result.has("SAND_TC linked tools=1 python=1 frameworks=1 actions=1 kept=1 failed=0"))
+    }
+
+    @Test func withoutUsersRunnerTheRubyFolderIsMadeWithSudoAndGivenToTheUser() throws {
+        let g = try GuestTree(runnerLink: false)
+        try g.makeVolume(python: false, ruby: ["3.4.7"])
+        let users = g.root.appendingPathComponent("Users")
+        chmod(users.path, 0o555)
+        defer { chmod(users.path, 0o755) }
+
+        let result = try g.run(sudo: .asRoot)
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.recordedCalls.contains("sudo -n mkdir -p \(g.toolCache.path)/Ruby"))
+        #expect(g.recordedCalls.contains("sudo -n chown \(NSUserName()) \(g.toolCache.path)/Ruby"))
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) == g.volume.appendingPathComponent("hostedtoolcache/Ruby/3.4.7").path)
+        #expect(g.target(g.home.appendingPathComponent("hostedtoolcache/node/24.23.0")) != nil)
+    }
+
+    @Test func aHostedtoolcacheTheUserCannotWriteGetsItsRubyFolderWithSudo() throws {
+        let g = try GuestTree()
+        try g.makeVolume(python: false, ruby: ["3.4.7"])
+        let tools = g.root.appendingPathComponent("opt/toolcache")
+        try g.file(g.home.appendingPathComponent(".bash_profile"), "export RUNNER_TOOL_CACHE=\(tools.path)\n")
+        try FileManager.default.createDirectory(at: g.toolCache, withIntermediateDirectories: true)
+        chmod(g.toolCache.path, 0o555)
+        defer { chmod(g.toolCache.path, 0o755) }
+
+        let result = try g.run(sudo: .asRoot)
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.recordedCalls.contains("sudo -n mkdir -p \(g.toolCache.path)/Ruby"))
+        #expect(g.recordedCalls.contains("sudo -n chown \(NSUserName()) \(g.toolCache.path)/Ruby"))
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) == g.volume.appendingPathComponent("hostedtoolcache/Ruby/3.4.7").path)
+        #expect(!result.stdout.contains("note ruby skipped"))
+    }
+
+    @Test func withoutUsersRunnerOrSudoRubyIsLeftOutWithOneNoteAndTheOtherToolsAreLinked() throws {
+        let g = try GuestTree(runnerLink: false)
+        try g.makeVolume(python: false, ruby: ["3.4.7"])
+        let users = g.root.appendingPathComponent("Users")
+        chmod(users.path, 0o555)
+        defer { chmod(users.path, 0o755) }
+
+        let result = try g.run(sudo: .refused)
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!g.exists(g.runner))
+        #expect(g.target(g.home.appendingPathComponent("hostedtoolcache/node/24.23.0")) != nil)
+        #expect(g.target(g.home.appendingPathComponent("actionarchivecache/actions_checkout")) != nil)
+        #expect(result.stdout.split(separator: "\n").filter { $0.contains("note ruby") } == ["SAND_TC note ruby skipped: /Users/runner/hostedtoolcache/Ruby cannot be made or written to, and ruby/setup-ruby looks only there"])
+        #expect(result.has("SAND_TC linked tools=1 python=0 frameworks=0 actions=1 kept=0 failed=0"))
+    }
+
     /// The absolute paths written out in a line of the script, leaving out those that start at a variable, such as
     /// `$R/Users`, and slashes inside a word, such as `s/^x//` or `${v#*/}`.
     static func literalPaths(in line: Substring) -> [String] {
@@ -555,8 +670,9 @@ struct ToolCacheGuestScriptTests {
         let script = ToolCacheGuest.script
         let allowed: Set<String> = ["/usr/bin/perl", "/usr/bin/id", "/dev/null", "/bin/bash"]
         for line in script.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
-            // Words, not paths: PATH's value, the notes sand logs, and the pattern a readlink answer is matched with.
-            let prose = line.hasPrefix("PATH=") || line.contains("say \"note ") || line.contains("/Library/Frameworks/*.framework/Versions/*)")
+            // Words, not paths: PATH's value, the pattern Ruby's libraries are read with, the notes sand logs, and the
+            // pattern a readlink answer is matched with.
+            let prose = line.hasPrefix("PATH=") || line.hasPrefix("RUBY_LIBS=") || line.contains("say \"note ") || line.contains("/Library/Frameworks/*.framework/Versions/*)")
             if !prose {
                 let outside = Self.literalPaths(in: line).filter { !allowed.contains($0) }
                 #expect(outside.isEmpty, "a path that does not start at a variable: \(line)")
@@ -569,7 +685,7 @@ struct ToolCacheGuestScriptTests {
         #expect(script.contains("R=${SAND_TC_ROOT:-}") && script.contains(": \"${HOME:?}\""))
 
         let g = try GuestTree()
-        try g.makeVolume()
+        try g.makeVolume(ruby: ["3.4.7"])
         let result = try g.run()
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(Set(g.lastEnvironment.keys) == ["HOME", "SAND_TC_ROOT", "SAND_TC_SUDO", "SAND_TC_DISKUTIL", "SAND_TC_WAIT", "SAND_TC_LOGIN_SHELL"])
