@@ -452,7 +452,7 @@ struct OnDemandSchedulerTests {
         let f = try await SchedulerFixture()
         let first = f.job(700000005, queuedFor: 18)
         let booted = Mutex(false)
-        f.host.onIP(wait: 180) { call in
+        f.host.onIP(wait: 90) { call in
             while call > 1, !booted.withLock({ $0 }) {
                 try await Task.sleep(nanoseconds: 2_000_000)
             }
@@ -513,7 +513,7 @@ struct OnDemandSchedulerTests {
     @Test func ofTwoBootingRunnersForOneJobTheStopTakesTheLaterBootWhateverTheirNames() async throws {
         let f = try await SchedulerFixture()
         let released = Mutex(false)
-        f.host.onIP(wait: 180) { call in
+        f.host.onIP(wait: 90) { call in
             while call > 1, !released.withLock({ $0 }) {
                 try await Task.sleep(nanoseconds: 2_000_000)
             }
