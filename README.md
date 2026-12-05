@@ -353,10 +353,10 @@ vm:
   cache:
     host: ~/.cache/sand/actions-runner
     share: true
-    shareLayout: links   # mixed (the default), copy or links
+    shareLayout: links   # links (the default), mixed or copy
 ```
 
-The runner then starts listening sooner, most of all with the `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. The three layouts are provisional while they are compared, and the ones that do not stay may go. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
+The runner then starts listening sooner, most of all with the default `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
 
 ### Runners entries
 

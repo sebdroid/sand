@@ -731,7 +731,7 @@ struct JoinedBootTests {
             "--disk", "\(clone):sync=none",
         ]])
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
-        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
     }
 
     @Test func anOnDemandVMGetsTheShareAfterItsMountsAndTheCloneInOneTartRun() async throws {
@@ -759,7 +759,7 @@ struct JoinedBootTests {
             "--disk", "\(clone):sync=none",
         ]])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
-        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
     }
 
     @Test func aWarmVMWhoseDiskTartRefusesGetsItsMountsAndTheShareAgainWithoutTheClone() async throws {
@@ -775,7 +775,7 @@ struct JoinedBootTests {
         let shares = ["run", "slot", "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
         #expect(host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
-        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
     }
 
     // MARK: a leftover warm VM
@@ -844,7 +844,7 @@ struct JoinedBootTests {
         let shares = ["run", vm, "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
         #expect(f.host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
-        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
     }
 
     private func warmRunner(host: FakeVMHost, cache: URL, data: URL, image: String, leftovers: WarmLeftovers? = nil, sshFiles: SSHFileStore? = nil) -> Runner {
