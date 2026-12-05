@@ -99,12 +99,16 @@ config_source=
 store_read=0
 last_note=
 explained=0
-# A command that fails without a message of its own would otherwise end the script in silence.
+# A command that fails without a message of its own would otherwise end the script in silence. zsh runs the EXIT trap
+# for such a failure only at the top level, not inside a function, so the ZERR trap does the same work first. A
+# subshell leaves both alone: its failure may be one the script handles, and the work directory is still in use.
 finish() {
+  (( ZSH_SUBSHELL == 0 )) || return 0
   [[ -z $work ]] || rm -rf "$work"
   (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
+  explained=1
 }
-trap 'finish $?' EXIT
+trap 'finish $?' EXIT ZERR
 # zsh skips the EXIT trap when a signal kills it, and the work directory can hold the key.
 trap 'exit 129' HUP
 trap 'exit 130' INT
