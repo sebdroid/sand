@@ -10,10 +10,10 @@ private struct ToolCacheHost {
     let image: String
     let lines: LogLines
 
-    init(imageContents: String = "tool cache image") throws {
+    init(imageContents: String = "tool cache image", imageName: String = "tool-cache.img") throws {
         tartHome = try TemporaryFolders.make("tart")
         let images = try TemporaryFolders.make("images")
-        image = images.appendingPathComponent("tool-cache.img").path
+        image = images.appendingPathComponent(imageName).path
         try Data(imageContents.utf8).write(to: URL(fileURLWithPath: image))
         lines = try LogLines()
     }
@@ -27,7 +27,7 @@ private struct ToolCacheHost {
     }
 
     func clone(_ vm: String) -> String {
-        tartHome.appendingPathComponent("vms/\(vm)/\(ToolCacheDisk.cloneName)").path
+        tartHome.appendingPathComponent("vms/\(vm)/\(ToolCacheDisk.cloneName(image: image))").path
     }
 
     func makeVMDirectory(_ vm: String, withClone: Bool = false) throws {
@@ -57,6 +57,8 @@ private func coordinator(_ host: FakeVMHost) -> VMShutdownCoordinator {
     return VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger)
 }
 
+private let refusal = "Error: The operation couldn't be completed. Operation not supported"
+
 private final class Calls: Sendable {
     private let count = Mutex(0)
 
@@ -75,15 +77,28 @@ struct ToolCacheDiskTests {
 
     @Test func theCloneLivesInTheVMsTartDirectoryWithAndWithoutTartHome() {
         let set = ToolCacheDisk(detector: GuestOSDetector(environment: ["TART_HOME": "/Volumes/vms/tart"]))
-        #expect(set.clonePath(vm: "macos-od1") == "/Volumes/vms/tart/vms/macos-od1/sand-tool-cache.img")
+        #expect(set.clonePath(vm: "macos-od1", image: "/i/tool-cache.img") == "/Volumes/vms/tart/vms/macos-od1/sand-tool-cache.img")
         let unset = ToolCacheDisk(detector: GuestOSDetector(environment: [:]))
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        #expect(unset.clonePath(vm: "slot") == "\(home)/.tart/vms/slot/sand-tool-cache.img")
+        #expect(unset.clonePath(vm: "slot", image: "/i/tool-cache.img") == "\(home)/.tart/vms/slot/sand-tool-cache.img")
     }
 
     @Test func aRelativeTartHomeGivesAnAbsoluteClonePath() {
         let disk = ToolCacheDisk(detector: GuestOSDetector(environment: ["TART_HOME": "tart"]))
-        #expect(disk.clonePath(vm: "slot").hasPrefix("/"))
+        #expect(disk.clonePath(vm: "slot", image: "/i/tool-cache.img").hasPrefix("/"))
+    }
+
+    @Test func theCloneKeepsTheImagesExtension() throws {
+        #expect(ToolCacheDisk.cloneName(image: "/i/tools.asif") == "sand-tool-cache.asif")
+        #expect(ToolCacheDisk.cloneName(image: "/i/tools.dmg") == "sand-tool-cache.dmg")
+        #expect(ToolCacheDisk.cloneName(image: "/i/tools") == "sand-tool-cache")
+        let h = try ToolCacheHost(imageName: "tool-cache.asif")
+        try h.makeVMDirectory("slot")
+
+        let clone = h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger)
+
+        #expect(clone?.path == h.tartHome.appendingPathComponent("vms/slot/sand-tool-cache.asif").path)
+        #expect(h.exists(h.tartHome.appendingPathComponent("vms/slot/sand-tool-cache.asif").path))
     }
 
     @Test func prepareClonesTheImageIntoTheVMDirectoryAndLogsTheSource() throws {
@@ -92,7 +107,7 @@ struct ToolCacheDiskTests {
 
         let clone = h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger)
 
-        #expect(clone == h.clone("slot"))
+        #expect(clone?.path == h.clone("slot"))
         #expect(try String(contentsOfFile: h.clone("slot"), encoding: .utf8) == "tool cache image")
         try Data("written by a job".utf8).write(to: URL(fileURLWithPath: h.clone("slot")))
         #expect(try String(contentsOfFile: h.image, encoding: .utf8) == "tool cache image")
@@ -178,7 +193,7 @@ struct ToolCacheDiskTests {
         chmod(h.image, 0o444)
         try h.makeVMDirectory("slot")
 
-        let clone = try #require(h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger))
+        let clone = try #require(h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger)?.path)
 
         #expect(access(clone, W_OK) == 0)
         #expect(access(h.image, W_OK) != 0)
@@ -274,6 +289,147 @@ struct ToolCacheDiskTests {
         try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: Config.ToolCache(image: h.image)).run()
 
         #expect(seen.withLock { $0 } == "tool cache image")
+    }
+
+    // MARK: A disk Tart refuses
+
+    @Test func aWarmVMWhoseDiskTartRefusesStartsAgainWithoutItAndRunsTheJob() async throws {
+        let h = try ToolCacheHost()
+        let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
+        host.endTartRun(stderr: refusal) { $0.contains("--disk") }
+        let cloned = Mutex<Bool?>(nil)
+        host.onStart("job.sh") { _ in
+            cloned.withLock { $0 = h.exists(h.clone("slot")) }
+            return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
+        }
+
+        // With stopAfter 1, a run that charged a restart backoff ends run() with an error instead.
+        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+
+        #expect(host.runCount("slot") == 2)
+        #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics"])
+        #expect(cloned.withLock { $0 } == false)
+        #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
+        #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache: tart run ended before the VM had an address with \(h.clone("slot")) attached (tart exited with code 1: \(refusal)); starting slot again without it") == 1)
+        #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache until the file changes or sand starts again") == 1)
+        #expect(h.lines.count(refusal) == 1)
+    }
+
+    @Test func aRefusalIsRecordedOncePerVersionOfTheImage() {
+        let refusals = ToolCacheRefusals()
+        let first = ToolCacheDisk.Attached(path: "/t/vms/a/sand-tool-cache.img", image: "/i/tools.img", stamp: .init(size: 1, modifiedSeconds: 1, modifiedNanoseconds: 0))
+        let sameVersion = ToolCacheDisk.Attached(path: "/t/vms/b/sand-tool-cache.img", image: first.image, stamp: first.stamp)
+        let rebuilt = ToolCacheDisk.Attached(path: first.path, image: first.image, stamp: .init(size: 1, modifiedSeconds: 1, modifiedNanoseconds: 1))
+
+        #expect(refusals.record(first))
+        #expect(!refusals.record(sameVersion))
+        #expect(refusals.contains(first.image, stamp: first.stamp))
+        #expect(!refusals.contains(first.image, stamp: rebuilt.stamp))
+        #expect(refusals.record(rebuilt))
+        #expect(!refusals.contains(first.image, stamp: first.stamp))
+    }
+
+    @Test func anImageReplacedWhileItsCloneIsMadeIsNotTheOneLeftOff() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let refusals = ToolCacheRefusals()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), clone: { source, destination in
+            let result = ToolCacheDisk.systemClone(source: source, destination: destination)
+            try? Data("a rebuilt tool cache image".utf8).write(to: URL(fileURLWithPath: source))
+            return result
+        }, refusals: refusals)
+
+        let attached = try #require(disk.prepare(vm: "slot", config: h.vm(), logger: h.logger))
+        #expect(refusals.record(attached))
+
+        #expect(!refusals.contains(h.image, stamp: try #require(ToolCacheDisk.stamp(of: h.image))))
+    }
+
+    @Test func aRefusedImageStaysOffUntilTheFileChanges() async throws {
+        let h = try ToolCacheHost()
+        let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
+        host.endTartRun(stderr: refusal) { $0.contains("--disk") }
+        host.onStart("job.sh") { call in
+            if call == 2 {
+                try? Data("a rebuilt tool cache image".utf8).write(to: URL(fileURLWithPath: h.image))
+            }
+            return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
+        }
+
+        try await makeRunner(host: host, provisionerRun: "./job.sh", stopAfter: 3, logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+
+        // Refused and started again, then started once without the disk, then the changed image refused and started again.
+        #expect(host.runCount("slot") == 5)
+        #expect(h.lines.count("cloned from \(h.image)") == 2)
+        #expect(h.lines.count("[debug] host.slot VM slot boots without the tool cache: Tart refused \(h.image) as a disk, and the file has not changed since") == 1)
+        #expect(h.lines.count("tart run ended before the VM had an address") == 2)
+        #expect(h.lines.count("Tart refused it as a disk") == 2)
+    }
+
+    @Test func aVMThatAlsoEndsEarlyWithoutTheDiskIsStartedOnceMoreAndTheImageIsNotLeftOff() async throws {
+        let h = try ToolCacheHost()
+        let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
+        host.endTartRun(stderr: "Error: something else") { _ in true }
+        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image))
+
+        #expect(await earlyEndReason(runner) == .ipNotReady)
+        #expect(host.runCount("slot") == 2)
+        #expect(!h.exists(h.clone("slot")))
+        #expect(!ToolCacheRefusals.shared.contains(h.image, stamp: try #require(ToolCacheDisk.stamp(of: h.image))))
+        #expect(h.lines.count("Tart refused it as a disk") == 0)
+    }
+
+    @Test func aVMWithoutTheDiskThatEndsEarlyIsNotStartedTwice() async throws {
+        let host = FakeVMHost(vmName: "slot")
+        host.endTartRun(stderr: "Error: something else") { _ in true }
+
+        #expect(await earlyEndReason(makeRunner(host: host, provisionerRun: "./job.sh")) == .ipNotReady)
+        #expect(host.runCount("slot") == 1)
+    }
+
+    @Test func aBootCancelledWhileTartRefusesTheDiskIsNotStartedAgain() async throws {
+        let h = try ToolCacheHost()
+        let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
+        host.endTartRun(stderr: refusal) { arguments in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return arguments.contains("--disk")
+        }
+        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image))
+
+        await #expect(throws: CancellationError.self) {
+            try await runner.run()
+        }
+
+        #expect(host.runCount("slot") == 1)
+        #expect(h.lines.count("[warning] host.slot tart run for slot exited: ") == 1)
+        #expect(h.lines.count("again without it") == 0)
+        #expect(!ToolCacheRefusals.shared.contains(h.image, stamp: try #require(ToolCacheDisk.stamp(of: h.image))))
+        #expect(!h.exists(h.clone("slot")))
+    }
+
+    @Test func anOnDemandVMWhoseDiskTartRefusesStartsAgainWithoutItAndTheNextVMLeavesItOff() async throws {
+        let h = try ToolCacheHost()
+        let vm = OnDemandFixture.vm
+        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: Config.ToolCache(image: h.image), logSink: h.lines.sink)
+        f.host.endTartRun(stderr: refusal) { $0.contains("--disk") }
+
+        try await f.startListening()
+
+        #expect(f.host.runCount(vm) == 2)
+        #expect(f.host.runArguments(vm)?.contains("--disk") == false)
+        #expect(!h.exists(h.clone(vm)))
+        #expect(h.lines.count("[warning] host.\(vm) VM \(vm) boots without the tool cache: tart run ended before the VM had an address with \(h.clone(vm)) attached (tart exited with code 1: \(refusal)); starting \(vm) again without it") == 1)
+        #expect(h.lines.count("Tart refused it as a disk") == 1)
+        #expect(h.lines.count(refusal) == 1)
+
+        let next = try await OnDemandFixture(tartHome: try TemporaryFolders.make("tart"), toolCache: Config.ToolCache(image: h.image))
+        next.host.endTartRun(stderr: refusal) { $0.contains("--disk") }
+        try await next.startListening()
+
+        #expect(next.host.runCount(vm) == 1)
+        #expect(next.host.runArguments(vm)?.contains("--disk") == false)
+        await next.tracker.shutdownTeardown()
+        await f.tracker.shutdownTeardown()
     }
 
     // MARK: Every teardown path removes the clone
@@ -417,7 +573,7 @@ struct ToolCacheDiskTests {
         let types = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      toolCache: { image: \(image) }")
         let f = try await SchedulerFixture(yaml: types + "\n" + SchedulerFixture.defaultGitHub)
         let vm = "macos-27-od1"
-        let clone = try #require(f.host.vmDirectory(vm)).appendingPathComponent(ToolCacheDisk.cloneName).standardizedFileURL.path
+        let clone = try #require(f.host.vmDirectory(vm)).appendingPathComponent(ToolCacheDisk.cloneName(image: image)).standardizedFileURL.path
         f.host.onExec("SAND_TC_ROOT") { [log = f.log] _ in
             log.append("tool cache step")
             return succeeded("SAND_TC linked tools=1 python=0 frameworks=0 actions=0 kept=0 failed=0\n")
@@ -444,7 +600,7 @@ struct ToolCacheDiskTests {
         let od1 = "macos-27-od1"
         let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [SchedulerFixture.record(od1)]))
         try await f.runVM(od1)
-        let clone = try #require(f.host.vmDirectory(od1)).appendingPathComponent(ToolCacheDisk.cloneName)
+        let clone = try #require(f.host.vmDirectory(od1)).appendingPathComponent(ToolCacheDisk.cloneName(image: "tool-cache.img"))
         try Data("clone left by a killed sand".utf8).write(to: clone)
         await f.slots.addKept(od1)
 

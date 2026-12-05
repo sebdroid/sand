@@ -7,6 +7,8 @@ private let toolCacheSummary = "SAND_TC linked tools=1 python=0 frameworks=0 act
 /// FakeGuest with a Tart home on disk: `tart clone` makes `<tartHome>/vms/<name>` and `tart delete` removes it with
 /// everything in it, as Tart does, so a tool cache clone goes with its VM. It keeps one short label per step of the
 /// boot in order, and the tool cache step's ssh call, which it answers with a summary once the guest let it in.
+/// With `refuseDisk`, a `tart run` with a `--disk` ends at once and `tart ip` waits until it is cancelled, as Tart
+/// does when it refuses an attached disk.
 private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     let guest: FakeGuest
     let tartHome: URL
@@ -15,6 +17,8 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     private var stepCalls: [FakeGuest.Call] = []
     private var runs: [[String]] = []
     private var probeRefused = false
+    private var diskRefused = false
+    private var lastRunRefused = false
 
     init(guest: FakeGuest, tartHome: URL) {
         self.guest = guest
@@ -36,6 +40,10 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     /// From now on every SSH probe fails as a guest whose sshd is not up yet does.
     func refuseProbes() {
         lock.withLock { probeRefused = true }
+    }
+
+    func refuseDisk() {
+        lock.withLock { diskRefused = true }
     }
 
     func index(_ label: String) -> Int? {
@@ -68,6 +76,10 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
         }
         if executable == "tart" {
             switch arguments.first {
+            case "ip" where lock.withLock({ lastRunRefused }):
+                while true {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
             case "exec" where arguments.contains(GuestScripts.hostKey):
                 record("host key")
             case "exec" where arguments.contains(GuestScripts.loginKey):
@@ -123,7 +135,17 @@ private final class GuestWithTartHome: ProcessRunning, @unchecked Sendable {
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
         if executable == "tart" {
             record("tart run")
-            lock.withLock { runs.append(arguments) }
+            let refused = lock.withLock { () -> Bool in
+                runs.append(arguments)
+                lastRunRefused = diskRefused && arguments.contains("--disk")
+                return lastRunRefused
+            }
+            if refused {
+                return ProcessHandle(
+                    waitAsync: { throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "Error: Operation not supported", command: ["tart"] + arguments) },
+                    terminate: {}
+                )
+            }
         }
         return try guest.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
     }
@@ -160,7 +182,7 @@ private struct JoinedHarness {
     }
 
     var clonePath: String {
-        ToolCacheDisk(detector: detector).clonePath(vm: vm)
+        ToolCacheDisk(detector: detector).clonePath(vm: vm, image: image)
     }
 
     var tart: Tart {
@@ -354,7 +376,7 @@ struct JoinedBootTests {
         j.guest.presentImpostor(fromConnection: 1)
         let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
         let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
-        #expect(attachments.disks == [j.clonePath])
+        #expect(attachments.toolCache?.path == j.clonePath)
 
         let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
 
@@ -373,7 +395,7 @@ struct JoinedBootTests {
         j.host.refuseProbes()
         let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
         let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
-        #expect(attachments.disks == [j.clonePath])
+        #expect(attachments.toolCache?.path == j.clonePath)
 
         let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
 
@@ -385,6 +407,55 @@ struct JoinedBootTests {
         #expect(j.host.index("ssh probe") != nil)
         #expect(j.host.toolCacheCalls.isEmpty)
         try await j.tart.delete(name: j.vm)
+    }
+
+    // MARK: a disk Tart refuses
+
+    @Test(arguments: [Config.SSH.Verify.auto, .required])
+    func aRefusedDiskStartsTheSameCloneAgainAndTheKeysAreSetUpOnceAfterIt(verify: Config.SSH.Verify) async throws {
+        let j = try JoinedHarness()
+        j.host.refuseDisk()
+        try await j.runner(j.harness.scriptConfig(vm: j.vmConfig(verify))).run()
+
+        let runs = j.host.tartRunArguments
+        #expect(runs.count == 2)
+        #expect(runs.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
+        #expect(runs.last == runs.first.map { Array($0.dropLast(2)) })
+        #expect(j.guest.events.filter { $0 == "tart clone" }.count == 1)
+        let secondRun = try #require(j.host.steps.lastIndex(of: "tart run"))
+        #expect(j.host.steps.filter { $0 == "host key" }.count == 1)
+        #expect(j.host.steps.filter { $0 == "login key" }.count == 1)
+        #expect(secondRun < (j.host.index("host key") ?? -1))
+        j.expectInOrder(["host key", "login key", "ssh probe", "preRun"])
+        #expect(j.host.toolCacheCalls.isEmpty)
+        #expect(!j.guest.sshCalls.isEmpty)
+        #expect(j.guest.sshCalls.allSatisfy { VerifyHarness.optionsOf($0) == j.pinnedOptions() })
+        #expect(j.guest.passwordLoginIsOff)
+        #expect(j.host.steps.last == "tart delete")
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+    }
+
+    @Test(arguments: [false, true])
+    func underRequiredAVMStartedAgainWithoutItsDiskThatCannotBeVerifiedIsGivenUp(impostor: Bool) async throws {
+        let j = try JoinedHarness()
+        j.host.refuseDisk()
+        if impostor {
+            j.guest.presentImpostor(fromConnection: 1)
+        } else {
+            j.guest.loginKeyStep = .authorizedKeysFails
+        }
+        let reason = await earlyEndReason(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
+
+        #expect(reason == .stageFailed("ssh verify"))
+        let runs = j.host.tartRunArguments
+        #expect(runs.count == 2)
+        #expect(runs.last == runs.first.map { Array($0.dropLast(2)) })
+        #expect(j.guest.events.filter { $0 == "tart clone" }.count == 1)
+        #expect(j.host.index("preRun") == nil)
+        #expect(j.host.toolCacheCalls.isEmpty)
+        #expect(j.host.steps.last == "tart delete")
+        #expect(!FileManager.default.fileExists(atPath: j.clonePath))
+        #expect(!FileManager.default.fileExists(atPath: j.store.directory(vm: j.vm).path))
     }
 
     // MARK: runner share and tool cache disk in one tart run
@@ -408,7 +479,7 @@ struct JoinedBootTests {
 
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot")
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
         #expect(host.tartRunArguments == [[
             "run", "slot", "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
@@ -436,7 +507,7 @@ struct JoinedBootTests {
         f.listener.end(exitCode: 0)
         await task.value
 
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: OnDemandFixture.vm)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: OnDemandFixture.vm, image: s.image)
         #expect(f.host.tartRunArguments == [[
             "run", OnDemandFixture.vm, "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
@@ -444,6 +515,48 @@ struct JoinedBootTests {
             "--disk", "\(clone):sync=none",
         ]])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+    }
+
+    @Test func aWarmVMWhoseDiskTartRefusesGetsItsMountsAndTheShareAgainWithoutTheClone() async throws {
+        let s = try await shareAndImage()
+        let host = FakeVMHost(vmName: "slot", tartHome: s.tartHome)
+        host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
+        host.onExec("uname -s") { _ in succeeded(Self.macOS) }
+        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+
+        try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
+
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
+        let shares = ["run", "slot", "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
+        #expect(host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
+        #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
+    }
+
+    @Test func anOnDemandVMWhoseDiskTartRefusesGetsItsMountsAndTheShareAgainWithoutTheClone() async throws {
+        let s = try await shareAndImage()
+        let f = try await OnDemandFixture(
+            cache: s.cache,
+            share: true,
+            guest: "macos",
+            mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
+            uname: Self.macOS,
+            tartHome: s.tartHome,
+            toolCache: Config.ToolCache(image: s.image)
+        )
+        f.host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
+
+        let task = await f.start()
+        try await f.waitFor("run.sh") { [log = f.log] in log.count("run.sh started") == 1 }
+        f.listener.end(exitCode: 0)
+        await task.value
+
+        let vm = OnDemandFixture.vm
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: vm, image: s.image)
+        let shares = ["run", vm, "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
+        #expect(f.host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
+        #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
         #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .mixed))'"))
     }
 

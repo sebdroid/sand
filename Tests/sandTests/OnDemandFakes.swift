@@ -282,9 +282,9 @@ final class OnDemandFixture: Sendable {
         guest: String? = nil,
         mounts: [Config.DirectoryMount] = [],
         uname: String = "Darwin\narm64\n",
-        logSink: LogFileSink? = nil,
         tartHome: URL? = nil,
-        toolCache: Config.ToolCache? = nil
+        toolCache: Config.ToolCache? = nil,
+        logSink: LogFileSink? = nil
     ) async throws {
         let directory = TemporaryFolders.path("on-demand")
         let cache = try cache ?? verifiedRunnerCache(in: directory)
@@ -334,7 +334,7 @@ final class OnDemandFixture: Sendable {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,
-            logger: logger,
+            logger: logSink.map { Logger(label: "host.\(Self.vm)", minimumLevel: .debug, sink: $0) } ?? logger,
             vmLogger: logger
         )
 

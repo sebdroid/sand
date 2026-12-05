@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 // Each macOS VM gets its own copy-on-write clone of the tool cache image, inside the VM's Tart directory. Tart
 // deletes that whole directory with the VM, so every path that deletes a VM deletes its clone too, and the image
@@ -8,16 +9,48 @@ struct ToolCacheDisk: Sendable {
     typealias Clone = @Sendable (_ source: String, _ destination: String) -> Int32
     typealias Volume = @Sendable (_ path: String) -> dev_t?
 
-    static let cloneName = "sand-tool-cache.img"
+    // The clone attached to one VM, and the image it came from as the image was when it was cloned.
+    struct Attached: Sendable, Equatable {
+        let path: String
+        let image: String
+        let stamp: Stamp
+    }
+
+    struct Stamp: Sendable, Equatable {
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+    }
 
     let detector: GuestOSDetector
     let clone: Clone
     let volume: Volume
+    let refusals: ToolCacheRefusals
 
-    init(detector: GuestOSDetector, clone: @escaping Clone = ToolCacheDisk.systemClone, volume: @escaping Volume = ToolCacheDisk.device) {
+    init(
+        detector: GuestOSDetector,
+        clone: @escaping Clone = ToolCacheDisk.systemClone,
+        volume: @escaping Volume = ToolCacheDisk.device,
+        refusals: ToolCacheRefusals = .shared
+    ) {
         self.detector = detector
         self.clone = clone
         self.volume = volume
+        self.refusals = refusals
+    }
+
+    static func stamp(of path: String) -> Stamp? {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            return nil
+        }
+        return Stamp(size: Int64(info.st_size), modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec)
+    }
+
+    // The clone keeps the image's extension, in case the Virtualization framework tells a format by its name.
+    static func cloneName(image: String) -> String {
+        let pathExtension = URL(fileURLWithPath: image).pathExtension
+        return pathExtension.isEmpty ? "sand-tool-cache" : "sand-tool-cache.\(pathExtension)"
     }
 
     // The device of the path, or of its nearest existing folder: clonefile works only within one.
@@ -47,20 +80,24 @@ struct ToolCacheDisk: Sendable {
     }
 
     // Absolute, because Tart tries a relative --disk path as a remote VM name first.
-    func clonePath(vm: String) -> String {
-        vmDirectory(vm).appendingPathComponent(Self.cloneName).path
+    func clonePath(vm: String, image: String) -> String {
+        vmDirectory(vm).appendingPathComponent(Self.cloneName(image: image)).path
     }
 
     // The clone to attach, or nil to boot without the cache. Every reason for nil but an opt-out or a Linux
     // guest is one warning. A guest whose system cannot be told counts as macOS.
-    func prepare(vm: String, config: Config.VM, logger: Logger) -> String? {
+    func prepare(vm: String, config: Config.VM, logger: Logger) -> Attached? {
         guard let image = config.toolCache?.activeImage, guest(of: vm, config: config) != .linux else {
             return nil
         }
-        let destination = clonePath(vm: vm)
+        let destination = clonePath(vm: vm, image: image)
         let skip = "VM \(vm) boots without the tool cache"
-        guard FileManager.default.fileExists(atPath: image) else {
+        guard let stamp = Self.stamp(of: image) else {
             logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
+            return nil
+        }
+        guard !refusals.contains(image, stamp: stamp) else {
+            logger.debug("\(skip): Tart refused \(image) as a disk, and the file has not changed since")
             return nil
         }
         guard !destination.contains(":") else {
@@ -84,7 +121,7 @@ struct ToolCacheDisk: Sendable {
             return nil
         }
         logger.info("VM \(vm) tool cache: \(destination) cloned from \(image)")
-        return destination
+        return Attached(path: destination, image: image, stamp: stamp)
     }
 
     // tart clone has just written the VM's own config, which says its system even when the source's cannot be read.
@@ -144,5 +181,22 @@ struct ToolCacheDisk: Sendable {
             }
         }
         return (lines, issues)
+    }
+}
+
+// Images Tart refused as a disk, each with the size and modification time it had then. Kept in memory only, so a
+// changed image or a new start of sand tries the disk again.
+final class ToolCacheRefusals: Sendable {
+    static let shared = ToolCacheRefusals()
+
+    private let refused = Mutex<[String: ToolCacheDisk.Stamp]>([:])
+
+    func contains(_ image: String, stamp: ToolCacheDisk.Stamp) -> Bool {
+        refused.withLock { $0[image] == stamp }
+    }
+
+    // False when the image was already refused as it is now.
+    func record(_ disk: ToolCacheDisk.Attached) -> Bool {
+        refused.withLock { $0.updateValue(disk.stamp, forKey: disk.image) != disk.stamp }
     }
 }
