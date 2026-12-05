@@ -47,6 +47,24 @@ struct DecisionPagesTests {
         #expect(SoftnetHostBlock.ineffectiveAllows(run(portless)) == portless)
     }
 
+    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
+    // The release and checksum are the setup script's, so both routes install the same Softnet.
+    @Test func theHardeningPageInstallsTheSetupScriptsSoftnetOnlyAfterItsChecksum() throws {
+        let block = try #require(HostSetupFilesTests.codeBlocks(try Self.read(Self.isolation)).first { $0.contains("softnet.tar.gz") }).components(separatedBy: "\n")
+        let bootstrap = try HostSetupFilesTests.Script("sand-host-bootstrap.sh")
+        let version = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_version=") }?.dropFirst("softnet_version=".count))
+        let sha = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_sha256=") }?.dropFirst("softnet_sha256=".count))
+        let start = try #require(block.firstIndex { $0.contains("cd \"$(mktemp -d)\"") })
+        let end = try #require(block.firstIndex { $0.contains("sudo install -m 4755 ") })
+
+        #expect(start < end && block[start..<end].allSatisfy { $0.hasSuffix(" &&") }, "\(block)")
+        #expect(HostSetupFilesTests.inOrder(block, [
+            "https://github.com/openai/softnet/releases/download/\(version)/softnet.tar.gz &&",
+            "echo \"\(sha)  softnet.tar.gz\" | shasum -a 256 -c - &&", "tar -xzf ",
+            "sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet",
+        ]))
+    }
+
     @Test func theSizingGuideShowsTartsRefusalsWithTheKeySandNamesForEach() throws {
         let guide = try Self.read("docs/sizing.md")
         let refusals = [

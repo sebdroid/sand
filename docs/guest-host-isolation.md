@@ -20,6 +20,23 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 > [!NOTE]
 > Directory mounts (`vm.mounts`, especially with `mode: rw`) and the clipboard reach the Mac without going through the network, so nothing on this page limits them. Mount only what jobs need, and set `vm.run.noClipboard: true` to turn the clipboard off.
 
+## Installing Softnet
+
+If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
+
+```sh
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
+  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf softnet.tar.gz softnet &&
+  sudo install -d -m 755 /usr/local/bin &&
+  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
+)
+```
+
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. The setup script installs the same release with `--softnet`.
+
 ## Softnet runners
 
 The README's [VM run options](../README.md#vm-run-options) say what Softnet needs on the host. With `softnet: true` under `vm.run`, `softnetBlockHost` is on unless you set it to `false`, and sand then puts these rules in front of your own `softnetAllow` and `softnetBlock` entries:
