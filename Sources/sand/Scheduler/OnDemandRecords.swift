@@ -1,8 +1,17 @@
 import Foundation
 
+// Where a TrackedRunner keeps its record: the on-demand state file, or one file per warm registration.
+protocol RunnerRecordStore: Sendable {
+    @discardableResult
+    func put(_ record: OnDemandRecord) async -> Bool
+    @discardableResult
+    func remove(vm: String) async -> Bool
+    func discard(vm: String) async
+}
+
 // The state file's contents in memory. Every change writes the whole file; a change whose write failed stays in
 // memory, so the next write or `flush` carries it.
-actor OnDemandRecords {
+actor OnDemandRecords: RunnerRecordStore {
     private let store: OnDemandStateStore
     private let logger: Logger
     private(set) var state: OnDemandState

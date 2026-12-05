@@ -42,7 +42,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var recordWritten: Bool
     private var slot: MacOSSlots.Holder?
     private let slots: MacOSSlots?
-    private let records: OnDemandRecords
+    private let records: any RunnerRecordStore
     private let registrations: RunnerRegistrations
     private let teardown: VMTeardown
     private let control: RunnerControl
@@ -73,7 +73,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         recordWritten: Bool,
         slot: MacOSSlots.Holder?,
         slots: MacOSSlots?,
-        records: OnDemandRecords,
+        records: any RunnerRecordStore,
         registrations: RunnerRegistrations,
         teardown: VMTeardown,
         control: RunnerControl,
