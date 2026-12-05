@@ -813,9 +813,9 @@ struct OnDemandSchedulerTests {
 
             try await f.advance(.seconds(10))
             try await f.waitForPhase(Self.od1, nil)
-            try await f.advance(.seconds(minutes * 60 - 10))
+            try await f.advance(.seconds(minutes * 60 - 20))
             #expect(f.sessions.count == round + 1)
-            try await f.advance(.seconds(10))
+            try await f.advance(.seconds(20))
         }
         #expect(try f.store.read().bootDelays.first?.wasted == 6)
     }
