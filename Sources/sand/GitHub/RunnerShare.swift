@@ -15,7 +15,7 @@ struct RunnerShare: Sendable, Equatable {
     static let linuxPath = "/mnt/sand-actions-runner"
     static let defaultWaitSeconds = 30
 
-    // Provisional, while the three are compared on real hosts. Each copies the top-level files, because run.sh
+    // Provisional, while the three are compared in testing. Each copies the top-level files, because run.sh
     // resolves its own path and writes run-helper.sh next to it, and each keeps bin a real folder, because the apphosts
     // resolve their own path and the runner takes its root from there: with bin linked, the root lands on the
     // read-only share and the runner cannot start. links copies only the apphosts and their entry files into bin.
@@ -40,7 +40,7 @@ struct RunnerShare: Sendable, Equatable {
         }
     }
 
-    // Each layout follows the probe's script for it. Exit 3: the share is not readable. 4: putting the runner together
+    // Each layout follows the script that was tested for it. Exit 3: the share is not readable. 4: putting the runner together
     // failed. 5: no passwordless sudo. 6: the mount failed.
     static func assembleCommand(guest: GuestOS, layout: Layout, sharePath: String? = nil, waitSeconds: Int = defaultWaitSeconds) -> String {
         let start: String
@@ -57,7 +57,7 @@ struct RunnerShare: Sendable, Equatable {
         return [environment, start, assembly(layout, guest: guest), end].joined(separator: "; ")
     }
 
-    // The probe ran its layouts with the system's tools first on PATH and this umask. A login shell keeps the image's
+    // The layouts were tested with the system's tools first on PATH and this umask. A login shell keeps the image's
     // PATH, where a GNU cp or ln from Homebrew could otherwise come first.
     static let environment = "PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022"
 
@@ -67,7 +67,7 @@ struct RunnerShare: Sendable, Equatable {
         case .mixed:
             body = [topLevel, "cp -pR \"$S/bin\" \"$R/bin\" && ln -s \"$S/externals\" \"$R/externals\" || exit 4"]
         case .copy:
-            // The probe's plain cp -pR failed on macOS, because it could not copy the extended attributes of files
+            // In testing, a plain cp -pR failed on macOS, because it could not copy the extended attributes of files
             // under externals from the share; -X leaves them behind. GNU cp -p copies none.
             body = [guest == .macos ? "cp -pRX \"$S/.\" \"$R\" || exit 4" : "cp -pR \"$S/.\" \"$R\" || exit 4"]
         case .links:

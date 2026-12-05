@@ -76,7 +76,7 @@ struct RunnerShareTests {
         #expect(!entries.contains { $0.hasSuffix(".tar.gz") || $0.hasSuffix(".sha256") })
     }
 
-    @Test func guestCommandsAreThoseThatWorkedInTheProbe() {
+    @Test func guestCommandsAreThoseThatWorkedInTesting() {
         let macOS = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/Volumes/My Shared Files/sand-actions-runner"; R=~/actions-runner; i=0; while [ ! -d "$S" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done; "#
         let linux = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/mnt/sand-actions-runner"; R=~/actions-runner; if ! mount | grep -qF " on $S "; then sudo -n true || exit 5; sudo -n mkdir -p "$S" && sudo -n mount -t virtiofs -o ro sand-actions-runner "$S" || exit 6; fi; "#
         let check = #"head -c 1 "$S/bin/Runner.Listener" > /dev/null || exit 3; rm -rf "$R" && mkdir "$R" || exit 4; "#
@@ -130,7 +130,7 @@ struct RunnerShareTests {
     // copy layout's cp has no -X there. The second run puts tools that always fail first on PATH, as a Homebrew folder
     // in a login shell's PATH would be.
     @Test(arguments: RunnerShare.Layout.allCases, [false, true])
-    func theMacOSAssemblyBuildsTheProbesLayout(layout: RunnerShare.Layout, shadowedTools: Bool) async throws {
+    func theMacOSAssemblyBuildsTheTestedLayout(layout: RunnerShare.Layout, shadowedTools: Bool) async throws {
         let share = try makeShareTree()
         let home = try TemporaryFolders.make("home")
         try #require(home.lastPathComponent.hasPrefix(TemporaryFolders.namePrefix))
