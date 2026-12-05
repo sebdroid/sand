@@ -229,7 +229,7 @@ final class OnDemandFixture: Sendable {
     private let healthy = HealthFlag()
 
     init(healthCheckDelay: TimeInterval = 3_600, recheck: JobRecheck? = nil, stateCalls: StateFileCalls = .system) async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("on-demand-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("on-demand")
         let cache = try verifiedRunnerCache(in: directory)
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)

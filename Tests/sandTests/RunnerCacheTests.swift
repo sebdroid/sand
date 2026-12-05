@@ -23,12 +23,13 @@ private final class FakeDownloader: @unchecked Sendable {
         if delayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: delayNanoseconds)
         }
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = TemporaryFolders.path("download")
         try payload.write(to: file)
         return file
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct RunnerCacheTests {
     private let payload = Data("runner tarball".utf8)
     private var digest: String {
@@ -36,9 +37,7 @@ struct RunnerCacheTests {
     }
 
     private func makeDirectory() throws -> String {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url.path
+        try TemporaryFolders.make("cache").path
     }
 
     private func write(_ contents: String, to directory: String, _ name: String) throws {

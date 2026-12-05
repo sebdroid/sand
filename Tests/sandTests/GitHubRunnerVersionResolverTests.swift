@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubRunnerVersionResolverTests {
     @Test func parseTagName() {
         #expect(GitHubRunnerVersionResolver.parseTagName("v2.331.0") == "2.331.0")

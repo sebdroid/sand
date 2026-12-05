@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RunnerGroupAccessTests {
     private static let macLabels = ["self-hosted", "macOS", "ARM64", "sand", "macos-27"]
 

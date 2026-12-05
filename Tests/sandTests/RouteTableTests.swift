@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RouteTableTests {
     private static let fixtures = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -177,7 +178,7 @@ struct RouteTableTests {
           - { name: c, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
-        let detector = GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         #expect(ConfigValidator().validateMacOSGuests(config, detector: detector).count == 1)
         #expect(ConfigValidator().validateMacOSGuests(config, detector: detector, only: ["a", "b"]).isEmpty)
     }

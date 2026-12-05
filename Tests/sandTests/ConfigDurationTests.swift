@@ -1,7 +1,7 @@
 import Testing
 @testable import sand
 
-@Test(arguments: [
+@Test(.removesTemporaryFolders, arguments: [
     ("30s", 30), ("1sec", 1), ("1second", 1), ("2seconds", 2),
     ("15m", 900), ("1min", 60), ("1minute", 60), ("5minutes", 300),
     ("2h", 7_200), ("1hr", 3_600), ("1hour", 3_600), ("3hours", 10_800),
@@ -13,12 +13,12 @@ func parsesEveryUnit(text: String, seconds: Int) {
     #expect(ConfigDuration(text)?.seconds == seconds)
 }
 
-@Test(arguments: ["1d", "1 d", "1  d", "1\td", " 1d ", "1 day", "1day", "\n1 day\n"])
+@Test(.removesTemporaryFolders, arguments: ["1d", "1 d", "1  d", "1\td", " 1d ", "1 day", "1day", "\n1 day\n"])
 func acceptsOptionalSpaceBetweenNumberAndUnit(text: String) {
     #expect(ConfigDuration(text)?.seconds == 86_400)
 }
 
-@Test func mAlwaysMeansMinutes() {
+@Test(.removesTemporaryFolders) func mAlwaysMeansMinutes() {
     #expect(ConfigDuration("1m")?.seconds == 60)
     #expect(ConfigDuration("1month")?.seconds == 30 * 86_400)
     #expect(ConfigDuration("1M") == nil)
@@ -26,7 +26,7 @@ func acceptsOptionalSpaceBetweenNumberAndUnit(text: String) {
     #expect(ConfigDuration("1mon") == nil)
 }
 
-@Test(arguments: [
+@Test(.removesTemporaryFolders, arguments: [
     "", " ", "d", "1", "30", "never", "always", "one day", "1x", "1y", "1year", "1ms",
     "1secs", "1mins", "1hrs", "1 d 2 h", "1d2h", "1 0s", "1d ago",
     "0s", "0 d", "00m", "-1d", "+1d", "1.5h", "1,5h", ".5h",
@@ -37,14 +37,14 @@ func rejectsOtherForms(text: String) {
     #expect(ConfigDuration(text) == nil)
 }
 
-@Test func rejectsOverflow() {
+@Test(.removesTemporaryFolders) func rejectsOverflow() {
     #expect(ConfigDuration("\(Int.max)s")?.seconds == Int.max)
     #expect(ConfigDuration("9223372036854775808s") == nil)
     #expect(ConfigDuration("\(Int.max)m") == nil)
     #expect(ConfigDuration("\(Int.max / 604_800 + 1)w") == nil)
 }
 
-@Test func comparesBySeconds() throws {
+@Test(.removesTemporaryFolders) func comparesBySeconds() throws {
     let quarter = try #require(ConfigDuration("15m"))
     let hour = try #require(ConfigDuration("1h"))
     #expect(quarter < hour)
@@ -52,7 +52,7 @@ func rejectsOtherForms(text: String) {
     #expect(min(hour, quarter) == quarter)
 }
 
-@Test func acceptedFormsNameEveryUnit() {
+@Test(.removesTemporaryFolders) func acceptedFormsNameEveryUnit() {
     for unit in ["s,", "sec,", "second(s)", "m,", "min,", "minute(s)", "h,", "hr,", "hour(s)", "d,", "day(s)", "w,", "week(s)", "month(s)", "30 days"] {
         #expect(ConfigDuration.acceptedForms.contains(unit))
     }

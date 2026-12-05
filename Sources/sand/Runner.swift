@@ -43,7 +43,7 @@ struct Runner: Sendable {
     private let carriedRuns: Int
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
-    private let slotSettled = SlotSettled()
+    private let slotSettled = Flag()
     private let logger: Logger
     private let vmLogger: Logger
     private let restartBackoff = RestartBackoff()
@@ -165,6 +165,8 @@ struct Runner: Sendable {
                 } catch where error is CancellationError || Task.isCancelled {
                     await reportFinished()
                     throw CancellationError()
+                } catch let refusal as TartSizeRefusal {
+                    try await waitForConfigChange(refusal)
                 } catch {
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
                     await reportFinished()
@@ -196,6 +198,8 @@ struct Runner: Sendable {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
                 await reportFinished()
                 throw CancellationError()
+            } catch let refusal as TartSizeRefusal {
+                try await waitForConfigChange(refusal)
             } catch {
                 // A transient failure (e.g. two slots cloning the same image at once) must not
                 // retire this slot for good: sand keeps running the other slots, so launchd never restarts it.
@@ -255,11 +259,11 @@ struct Runner: Sendable {
 
     // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
     private func takeMacOSSlot() async throws {
-        guard let macOSSlots, !slotSettled.value else {
+        guard let macOSSlots, !slotSettled.isSet else {
             return
         }
         _ = try await macOSSlots.acquireWarm(vmName, guest: guestDetector.guest(for: config.vm), logger: logger)
-        slotSettled.settle()
+        slotSettled.set()
     }
 
     private func runOnce() async throws -> IterationOutcome {
@@ -356,9 +360,15 @@ struct Runner: Sendable {
                 }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
+                let deregistered = Flag()
+                // The coordinator tries again once the VM is gone, and GitHub's list can still show a runner just deleted.
                 await shutdownCoordinator.setDeregistration { [github, logger] in
+                    guard !deregistered.isSet else {
+                        return
+                    }
                     do {
                         if try await github.deleteRunner(named: runnerName) {
+                            deregistered.set()
                             logger.info("deregistered runner \(runnerName)")
                         }
                     } catch {
@@ -505,6 +515,18 @@ struct Runner: Sendable {
         }
     }
 
+    // A reload starts sand again, so the slot waits for that or for the end without a VM or a macOS slot, and a
+    // drain counts it as quiet.
+    private func waitForConfigChange(_ refusal: TartSizeRefusal) async throws -> Never {
+        logger.error("\(refusal.localizedDescription); \(vmName) boots no VM until the config is reloaded or sand restarts")
+        await reportFinished()
+        await drain?.iterationFinished(counted: false)
+        await macOSSlots?.release(.warm(vmName))
+        while true {
+            try await Task.sleep(for: .seconds(3_600))
+        }
+    }
+
     private func stopForDrain(_ healthCheckTask: Task<Void, Never>, reason: String) async -> IterationOutcome {
         healthCheckTask.cancel()
         await control.clearHealthCheckTask()
@@ -568,15 +590,15 @@ struct Runner: Sendable {
     }
 }
 
-private final class SlotSettled: Sendable {
-    private let settled = Mutex(false)
+private final class Flag: Sendable {
+    private let state = Mutex(false)
 
-    var value: Bool {
-        settled.withLock { $0 }
+    var isSet: Bool {
+        state.withLock { $0 }
     }
 
-    func settle() {
-        settled.withLock { $0 = true }
+    func set() {
+        state.withLock { $0 = true }
     }
 }
 

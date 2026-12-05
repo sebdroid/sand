@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct CLIExitCodeTests {
     private func runnerYAML(name: String = "slot") -> String {
         """
@@ -126,8 +127,7 @@ struct CLIExitCodeTests {
     }
 
     @Test func aGithubEntryKeyThatIsADirectoryOrUnreadableIsAConfigError() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try TemporaryFolders.make("key")
         let unreadable = directory.appendingPathComponent("key.pem").path
         #expect(FileManager.default.createFile(atPath: unreadable, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
         for (key, problem) in [(directory.path, "Private key at \(directory.path) is a directory."), (unreadable, "Private key at \(unreadable) cannot be read.")] {
@@ -327,10 +327,11 @@ struct CLIExitCodeTests {
     }
 }
 
-@Suite struct SandExitCodeTests {
+@Suite(.removesTemporaryFolders) struct SandExitCodeTests {
     // Runs in the exit test's child process, so it can change PATH and the environment freely.
-    static func prepareHost(config yaml: String?, tools: [String] = ["tart", "ssh", "scp"]) throws -> String {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    // The parent makes the folder's path, so its test removes it after the child has exited.
+    static func prepareHost(in folder: String, config yaml: String?, tools: [String] = ["tart", "ssh", "scp"]) throws -> String {
+        let dir = URL(fileURLWithPath: folder)
         let bin = dir.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         for tool in tools {
@@ -366,8 +367,9 @@ struct CLIExitCodeTests {
     // destroy is left out: past validation it reads the real ~/.local/state/sand. DestroyTests covers its 78.
     @Test(arguments: [["run"], ["run", "--dry-run"]])
     func configThatFailsValidationExitsConfig(_ command: [String]) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig)
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.invalidConfig)
             await Sand.main(command + ["--config", path])
         }
         let output = Self.stderr(result)
@@ -378,8 +380,9 @@ struct CLIExitCodeTests {
 
     @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
     func missingConfigExitsConfig(_ command: [String]) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: nil)
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: nil)
             await Sand.main(command + ["--config", path])
         }
         let output = Self.stderr(result)
@@ -393,8 +396,9 @@ struct CLIExitCodeTests {
         (["destroy"], [], "tart"),
     ])
     func missingToolsExitConfig(_ command: [String], tools: [String], missing: String) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], tools = tools as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig, tools: tools)
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], tools = tools as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.invalidConfig, tools: tools)
             await Sand.main(command + ["--config", path])
         }
         #expect(Self.stderr(result) == "Error: required commands not found in PATH: \(missing)\n")
@@ -402,8 +406,9 @@ struct CLIExitCodeTests {
 
     @Test(arguments: [["run"], ["run", "--dry-run"], ["destroy"]])
     func logFileThatCannotBeOpenedExitsConfig(_ command: [String]) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: nil, tools: [])
             let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
             await Sand.main(command + ["--config", path, "--log-file", directory])
         }
@@ -413,8 +418,9 @@ struct CLIExitCodeTests {
 
     @Test(arguments: [["run"], ["run", "--dry-run"]])
     func anUnknownOnlyNameExitsUsage(_ command: [String]) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_USAGE), observing: [\.standardErrorContent]) { [command = command as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: SandExitCodeTests.invalidConfig.replacingOccurrences(of: #"name: """#, with: "name: slot"))
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_USAGE), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.invalidConfig.replacingOccurrences(of: #"name: """#, with: "name: slot"))
             await Sand.main(command + ["--config", path, "--only", "nope"])
         }
         let output = Self.stderr(result)
@@ -424,8 +430,9 @@ struct CLIExitCodeTests {
 
     @Test(arguments: [["run"], ["run", "--dry-run"]])
     func aConfigThatServesNothingExitsConfig(_ command: [String]) async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String]] in
-            let path = try SandExitCodeTests.prepareHost(config: """
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: """
             runnerTypes:
               - { name: box, vm: { source: { type: local, name: golden } } }
             github:
@@ -442,16 +449,18 @@ struct CLIExitCodeTests {
     }
 
     @Test func logFileFromTheEnvironmentThatCannotBeOpenedExitsConfig() async {
-        await #expect(processExitsWith: .exitCode(EX_CONFIG)) {
-            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+        let host = TemporaryFolders.path("host").path
+        await #expect(processExitsWith: .exitCode(EX_CONFIG)) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: nil, tools: [])
             setenv("SAND_LOG_FILE", URL(fileURLWithPath: path).deletingLastPathComponent().path, 1)
             await Sand.main(["run", "--config", path])
         }
     }
 
     @Test func validateExitsOneWithOneErrorLineWhenConfigIsMissing() async {
-        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardOutputContent, \.standardErrorContent]) {
-            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardOutputContent, \.standardErrorContent]) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: nil, tools: [])
             await Sand.main(["validate", "--config", path])
         }
         #expect(result?.standardOutputContent.isEmpty == true)
@@ -461,8 +470,9 @@ struct CLIExitCodeTests {
     }
 
     @Test func doctorExitsOneWhenConfigIsMissing() async {
-        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardErrorContent]) {
-            let path = try SandExitCodeTests.prepareHost(config: nil, tools: [])
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardErrorContent]) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: nil, tools: [])
             await Sand.main(["doctor", "--config", path])
         }
         #expect(Self.stderr(result).contains("- [error] required commands not found in PATH: tart, ssh, scp\n"))
@@ -470,8 +480,9 @@ struct CLIExitCodeTests {
     }
 
     @Test func unreadableGitHubKeyExitsConfigBeforeItIsRead() async {
-        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) {
-            let path = try SandExitCodeTests.prepareHost(config: """
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: """
             runners:
               - name: slot
                 vm:

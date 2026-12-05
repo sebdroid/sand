@@ -4,7 +4,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct RunTests {
     private static let fixtures = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -46,7 +46,7 @@ struct RunTests {
 
     // A temporary state folder, Tart home and log for one sand run, with Tart answered by a fake host.
     private final class Setup: Sendable {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("run-\(UUID().uuidString)")
+        let root = TemporaryFolders.path("run")
         let log = EventLog()
         let lines: LogLines
         let host: FakeVMHost

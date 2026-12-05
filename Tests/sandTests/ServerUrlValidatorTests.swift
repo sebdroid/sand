@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ServerUrlValidatorTests {
     struct IssueCase: CustomTestStringConvertible, Sendable {
         let testDescription: String

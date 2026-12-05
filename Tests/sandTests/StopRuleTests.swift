@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct StopRuleTests {
     private static let vm = OnDemandFixture.vm
     private static let busyMessage = "Runner macos-27-0a1b2 is currently running a job and cannot be deleted."
@@ -482,6 +482,7 @@ struct StopRuleTests {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct StopRuleAnswerTests {
     private static let runners = "/orgs/ios/actions/runners"
     private static let name = "macos-27-0a1b2"
@@ -594,12 +595,13 @@ struct StopRuleAnswerTests {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct OnDemandRecordsTests {
     @Test func aChangeWhoseWriteFailedIsWrittenByTheNextFlush() async throws {
         let failing = Mutex(true)
         var calls = StateFileCalls.system
         calls.rename = { from, to in failing.withLock { $0 } ? -1 : Darwin.rename(from, to) }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("records-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("records")
         let store = try OnDemandStateStore.open(directory: directory, calls: calls)
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let record = OnDemandRecord(

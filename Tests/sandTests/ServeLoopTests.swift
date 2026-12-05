@@ -14,7 +14,7 @@ private final class LoopFixture: Sendable {
     let setups = Mutex<[FakeSetup]>([])
     let starts = Mutex<[ConfigSnapshot]>([])
     let shutdownWaits = Mutex(0)
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("loop-\(UUID().uuidString)/state/sand")
+    let directory = TemporaryFolders.path("loop").appendingPathComponent("state/sand")
     let controller: ReloadController
 
     init() throws {
@@ -89,7 +89,7 @@ private final class LoopFixture: Sendable {
     }
 }
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ServeLoopTests {
     @Test func aRestartStopsThenClosesThenReplacesAndAFailedReplaceStartsAgainHere() async throws {
         let f = try LoopFixture()
@@ -171,13 +171,13 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct StartConfigTests {
-    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent("tart-\(UUID().uuidString)")))
+@Suite(.removesTemporaryFolders) struct StartConfigTests {
+    private let validator = ConfigValidator(detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")))
     private let logger = Logger(label: "sand", minimumLevel: .critical)
 
     private func carry(_ yaml: String) throws -> ReloadCarry {
         let snapshot = ConfigSnapshot(path: "/x", data: Data(yaml.utf8))
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("start-\(UUID().uuidString)")
+        let directory = TemporaryFolders.path("start")
         let file = try ReloadCarry.write(snapshot, directory: directory)
         return ReloadCarry(file: file.path, sha256: snapshot.sha256, runs: [:])
     }
@@ -215,7 +215,7 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct ChildValidateTests {
+@Suite(.removesTemporaryFolders) struct ChildValidateTests {
     private final class FakeValidate: ProcessRunning, @unchecked Sendable {
         let answer: @Sendable (_ arguments: [String]) async throws -> ProcessResult
         private let lock = NSLock()
@@ -239,10 +239,92 @@ struct ServeLoopTests {
         }
     }
 
-    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("child-\(UUID().uuidString)")
+    private let directory = TemporaryFolders.path("child")
 
-    private func child(_ runner: FakeValidate, only: [String] = [], limit: TimeInterval = ChildValidate.limit) -> ChildValidate {
-        ChildValidate(launchPath: "/usr/local/bin/sand", only: only, directory: directory, processRunner: runner, limit: limit)
+    private func child(_ runner: FakeValidate, only: [String] = [], limit: TimeInterval = ChildValidate.limit, restartArguments: [String] = []) -> ChildValidate {
+        ChildValidate(launchPath: "/usr/local/bin/sand", only: only, directory: directory, processRunner: runner, limit: limit, restartArguments: restartArguments)
+    }
+
+    private struct ChildOnly: ReloadChecking {
+        let child: ChildValidate
+
+        func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
+            await child.check(snapshot) ?? .valid(ReloadSamples.config(String(decoding: snapshot.data, as: UTF8.self)))
+        }
+    }
+
+    private static let restartArguments = ["/usr/local/bin/sand", "run", "--watch-config", "--config", "/Users/runner/sand.yml", "--log-level=debug", "-v"]
+    private static let olderHelp = """
+        USAGE: sand run [--config <config>] [--log-level <level>] [--verbose ...] [--log-file <path>] [--dry-run] [--only <only> ...]
+
+        OPTIONS:
+          -c, --config <config>   (default: sand.yml)
+          --log-level <level>     Log level.
+          -v, --verbose           Increase verbosity (-v, -vv, -vvv, -vvvv).
+          --log-file <path>       Write logs to a file.
+          --dry-run               Validate configuration and prepare VM images without booting.
+          --only <only>           Serve only this runner type or runners entry.
+          -h, --help              Show help information.
+        """
+    private static let currentHelp = olderHelp.replacingOccurrences(of: "[--only <only> ...]", with: "[--only <only> ...] [--watch-config]")
+
+    // A reload back to a sand from before --watch-config would exec it with an option it exits on, and launchd
+    // would start it again only 30 seconds later.
+    @Test func aReloadToAProgramThatDoesNotKnowARestartOptionIsCalledOffBeforeItDrains() async throws {
+        let runner = FakeValidate { arguments in
+            arguments == ["run", "--help"] ? succeeded(Self.olderHelp) : succeeded("Config is valid.\n")
+        }
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let file = FakeConfigFile(ReloadSamples.first)
+        let drain = FakeDrain()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            watch: true,
+            read: file.read,
+            checker: ChildOnly(child: child(runner, restartArguments: Self.restartArguments)),
+            launchPath: "/usr/local/bin/sand",
+            clock: ManualDemandClock().clock,
+            sleep: { _ in },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
+        )
+        await controller.attach(drain: drain, holdsStateLock: false)
+
+        file.set(ReloadSamples.second)
+        for _ in 0..<3 {
+            #expect(await controller.handle(.tick) == nil)
+        }
+
+        #expect(await drain.events.isEmpty)
+        #expect(await !controller.isDraining)
+        #expect(runner.calls.map { Array($0.prefix(2)) } == [["/usr/local/bin/sand", "validate"], ["/usr/local/bin/sand", "run"]])
+        #expect(runner.calls.last == ["/usr/local/bin/sand", "run", "--help"])
+        #expect(lines.count("[error]") == 1)
+        #expect(lines.count("[error] sand.reload config \(ReloadSamples.path) (sha256 \(ReloadSamples.snapshot(ReloadSamples.second).sha256)) not applied: /usr/local/bin/sand does not know --watch-config, which the restart passes (its run --help does not list it), so sand does not restart with it") == 1)
+    }
+
+    @Test func aProgramWhoseRunHelpListsEveryRestartOptionIsNoProblem() async {
+        let runner = FakeValidate { arguments in
+            arguments == ["run", "--help"] ? succeeded(Self.currentHelp) : succeeded("Config is valid.\n")
+        }
+        #expect(await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+        #expect(ChildValidate.longOptions(in: Self.restartArguments) == ["--watch-config", "--config", "--log-level"])
+        #expect(ChildValidate.longOptions(in: ["sand", "run", "--only", "a", "--", "--not-an-option"]) == ["--only"])
+    }
+
+    @Test func aRunHelpThatFailsIsAnEnvironmentProblem() async {
+        let runner = FakeValidate { arguments in
+            guard arguments == ["run", "--help"] else {
+                return succeeded("Config is valid.\n")
+            }
+            throw ProcessRunnerError.failed(exitCode: 64, stdout: "", stderr: "Error: Unknown option '--help'\n", command: ["sand"])
+        }
+        let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected an environment problem, got \(String(describing: verdict))")
+            return
+        }
+        #expect(problems == ["/usr/local/bin/sand run --help exited 64: Error: Unknown option '--help'"])
     }
 
     @Test func aPassingValidateIsNoProblemAndItsFileIsGone() async {
@@ -294,7 +376,7 @@ struct ServeLoopTests {
     }
 }
 
-@Suite struct HangupSignalExitTests {
+@Suite(.removesTemporaryFolders) struct HangupSignalExitTests {
     @Test func aSIGHUPBeforeTheHandlerIsAttachedIsKeptForIt() async {
         await #expect(processExitsWith: .success) {
             let hangups = HangupSignal()

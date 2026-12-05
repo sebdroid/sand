@@ -34,6 +34,7 @@ private func collectMarkers(_ stream: RunnerMarkerStream) async -> [RunnerMarker
     return markers
 }
 
+@Suite(.removesTemporaryFolders)
 struct OutputLinesTests {
     @Test func lineSplitAcrossThreeChunksArrivesOnceWhole() throws {
         let result = try drainLines([Data("Listen".utf8), Data("ing for ".utf8), Data("Jobs\n".utf8)])

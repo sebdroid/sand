@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubServiceHostTests {
     struct HostCase: CustomTestStringConvertible, Sendable {
         let testDescription: String

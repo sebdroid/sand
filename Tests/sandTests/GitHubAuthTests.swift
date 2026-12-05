@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubAuthTests {
     @Test func jwtClaims() throws {
         let key = """

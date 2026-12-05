@@ -8,8 +8,7 @@ enum TestHelperError: Error {
 }
 
 func writeTempFile(contents: String, suffix: String = "") throws -> URL {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let directory = try TemporaryFolders.make("file")
     let url = directory.appendingPathComponent("temp\(suffix)")
     try contents.write(to: url, atomically: true, encoding: .utf8)
     return url

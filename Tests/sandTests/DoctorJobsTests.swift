@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct DoctorJobsTests {
     private func run(_ fixture: DemandFixture, auth: (DemandCredential) throws -> GitHubAuthenticating = { _ in MockAuth() }) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         await DoctorJobs.run(config: fixture.config, session: fixture.session, auth: auth, guest: { $0.guestOverride }, clock: fixture.manual.clock)
@@ -272,8 +273,7 @@ struct DoctorJobsTests {
     }
 
     @Test func aConfigWithAValidationErrorSkipsTheJobCheckWithOneLine() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try TemporaryFolders.make("doctor")
         let path = directory.appendingPathComponent("sand.yml").path
         let yaml = demandConfig().replacingOccurrences(of: "/tmp/work.pem", with: directory.appendingPathComponent("missing.pem").path)
         try yaml.write(toFile: path, atomically: true, encoding: .utf8)
@@ -304,9 +304,7 @@ struct DoctorJobsTests {
 
     // The state file of a sand run, written under a temporary folder. The manual clock reads 08:00Z.
     private func stateDirectory(_ state: OnDemandState) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sand-doctor-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("sand", isDirectory: true)
+        let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
         try OnDemandStateStore.open(directory: directory).write(state)
         return directory
     }
@@ -412,7 +410,7 @@ struct DoctorJobsTests {
     }
 
     @Test func noStateFileAddsNothing() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+        let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
 
         let (lines, issues) = await run(try organization(), state: directory, running: true)
         let (plain, _) = await run(try organization())
@@ -423,9 +421,8 @@ struct DoctorJobsTests {
     }
 
     @Test func anUnreadableStateFileIsAWarning() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sand-doctor-\(UUID().uuidString)/sand", isDirectory: true)
+        let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
         try Data("not json".utf8).write(to: OnDemandStateStore.fileURL(directory: directory))
 
         let (lines, issues) = await run(try organization(), state: directory, running: true)

@@ -131,8 +131,7 @@ final class LogLines: Sendable {
     let sink: LogFileSink
 
     init() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scheduler-log-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try TemporaryFolders.make("log")
         path = directory.appendingPathComponent("sand.log").path
         sink = try LogFileSink(path: path)
     }
@@ -200,7 +199,7 @@ final class SchedulerFixture: Sendable {
         sleep: OnDemandScheduler.Sleep? = nil,
         listLimit: Duration = OnDemandScheduler.listLimit
     ) async throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("scheduler-\(UUID().uuidString)")
+        directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
         let tartHome = directory.appendingPathComponent("tart")
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)

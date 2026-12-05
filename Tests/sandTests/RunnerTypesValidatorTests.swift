@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RunnerTypesValidatorTests {
     private let key: String
 
@@ -316,7 +317,7 @@ struct RunnerTypesValidatorTests {
     }
 
     @Test func warmMacOSRoutesCountTowardTheSlots() throws {
-        let detector = GuestOSDetector(tartHome: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let yaml = types.replacingOccurrences(of: "name: m15 } }", with: "name: m15 }, guest: linux }") + """
         github:
           - name: work

@@ -66,6 +66,7 @@ func repositoryInfo(_ fullName: String, id: Int, isPrivate: Bool = true) -> Repo
     return RepositoryInfo(id: id, name: parts[1], fullName: fullName, owner: parts[0], isPrivate: isPrivate, archived: false)
 }
 
+@Suite(.removesTemporaryFolders)
 struct JobRoutingTests {
     private static let openDefaultGroup = OrganizationGroups(
         groups: [runnerGroup(1, "Default", isDefault: true)],

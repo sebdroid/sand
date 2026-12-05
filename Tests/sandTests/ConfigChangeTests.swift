@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite struct ConfigChangeTests {
+@Suite(.removesTemporaryFolders) struct ConfigChangeTests {
     private func change(_ old: String, _ new: String) -> ConfigChange {
         ConfigChange.between(old: Data(old.utf8), new: Data(new.utf8))
     }

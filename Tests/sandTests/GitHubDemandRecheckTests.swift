@@ -114,6 +114,7 @@ func recheckPath(_ repository: String, job: Int) -> String {
     "/repos/\(repository)/actions/jobs/\(job)"
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubDemandRecheckTests {
     private func organizationWithQueuedJob(job: Int = 100, run: Int = 1) throws -> DemandFixture {
         let fixture = try DemandFixture(demandConfig())

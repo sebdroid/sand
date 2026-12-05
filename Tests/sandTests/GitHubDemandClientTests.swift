@@ -123,6 +123,7 @@ final class YieldingSession: URLSessionProtocol, Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubDemandClientTests {
     private func healthyOrganization(runnerGroup: String? = nil) throws -> DemandFixture {
         let fixture = try organizationWithoutRuns(runnerGroup: runnerGroup)

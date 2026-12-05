@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite struct ConfigFileTests {
+@Suite(.removesTemporaryFolders) struct ConfigFileTests {
     private func snapshot(_ path: String) throws -> ConfigSnapshot {
         guard case .present(let snapshot) = ConfigFile.read(path: path) else {
             Issue.record("expected \(path) to be read")

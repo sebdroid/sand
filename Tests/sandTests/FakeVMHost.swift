@@ -23,7 +23,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var calls: [String: Int] = [:]
     private var vmRunning = false
     private var vms: [String: Bool] = [:]
-    private var tartFailures: [String: Int] = [:]
+    private var tartFailures: [String: (times: Int, stderr: String)] = [:]
     private var ociImages: Set<String>?
 
     init(vmName: String, tracksClones: Bool = false, log: EventLog? = nil) {
@@ -32,9 +32,10 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         self.log = log
     }
 
-    /// The next `times` calls of a tart subcommand, such as "delete", fail without doing anything.
-    func failTart(_ subcommand: String, times: Int) {
-        lock.withLock { tartFailures[subcommand] = times }
+    /// The next `times` calls of a tart subcommand, such as "delete", fail without doing anything, with tart's
+    /// words on stderr when given.
+    func failTart(_ subcommand: String, times: Int, stderr: String? = nil) {
+        lock.withLock { tartFailures[subcommand] = (times, stderr ?? "tart \(subcommand) failed") }
     }
 
     /// From now on `tart list --source oci` shows these images and every image pulled since.
@@ -148,15 +149,15 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { calls["tart \(subcommand)", default: 0] += 1 }
         let name = subcommand == "clone" ? arguments.dropFirst(2).first : arguments.dropFirst().first
         log?.append((["tart", subcommand] + (subcommand == "list" ? [] : [name].compactMap { $0 })).joined(separator: " "))
-        let fails = lock.withLock { () -> Bool in
-            guard let remaining = tartFailures[subcommand], remaining > 0 else {
-                return false
+        let failure = lock.withLock { () -> String? in
+            guard let failure = tartFailures[subcommand], failure.times > 0 else {
+                return nil
             }
-            tartFailures[subcommand] = remaining - 1
-            return true
+            tartFailures[subcommand] = (failure.times - 1, failure.stderr)
+            return failure.stderr
         }
-        if fails {
-            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "tart \(subcommand) failed", command: ["tart"] + arguments)
+        if let failure {
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: failure, command: ["tart"] + arguments)
         }
         switch subcommand {
         case "pull":
@@ -264,7 +265,8 @@ func makeRunner(
     shutdownCoordinator: VMShutdownCoordinator? = nil,
     control: RunnerControl = RunnerControl(),
     logLevel: LogLevel = .critical,
-    logSink: LogFileSink? = nil
+    logSink: LogFileSink? = nil,
+    diskSizeGb: Int? = nil
 ) -> Runner {
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: host, logger: logger)
@@ -274,7 +276,7 @@ func makeRunner(
         mounts: [],
         cache: nil,
         run: .default,
-        diskSizeGb: nil,
+        diskSizeGb: diskSizeGb,
         ssh: ssh
     )
     let config = Config.RunnerConfig(

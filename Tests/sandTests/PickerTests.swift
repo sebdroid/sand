@@ -166,6 +166,7 @@ private func clock(_ seconds: Int) -> String {
     DoctorJobs.clockTime(date.addingTimeInterval(TimeInterval(seconds)))
 }
 
+@Suite(.removesTemporaryFolders)
 struct PickerTests {
     @Test func oneUnmetJobAndAFreeSlotBootsWithTheOldestJobReason() {
         let decision = pick(routes: [route(0, title: "macos-27 on work (ios)")], jobs: [job(1, route: 0, age: 120)])

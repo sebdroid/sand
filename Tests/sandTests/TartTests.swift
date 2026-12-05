@@ -37,6 +37,7 @@ func makeTart(_ runner: ProcessRunning) -> Tart {
     Tart(processRunner: runner, logger: Logger(label: "tart.test", minimumLevel: .info))
 }
 
+@Suite(.removesTemporaryFolders)
 struct TartTests {
     @Test func cloneArgs() async throws {
         let runner = MockProcessRunner()

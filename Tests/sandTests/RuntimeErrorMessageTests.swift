@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RuntimeErrorMessageTests {
     private struct FailingSession: URLSessionProtocol {
         func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -56,8 +57,7 @@ struct RuntimeErrorMessageTests {
     }
 
     @Test func aStateFileSandCannotUseNamesTheReasonInWords() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("state-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = TemporaryFolders.path("state")
         let directory = root.appendingPathComponent("sand")
         try FileManager.default.createDirectory(at: OnDemandStateStore.fileURL(directory: directory), withIntermediateDirectories: true)
         let path = OnDemandStateStore.fileURL(directory: directory).path
@@ -75,13 +75,9 @@ struct RuntimeErrorMessageTests {
     }
 
     @Test func aStateFileWriteThatCannotMakeItsFolderNamesTheReasonInWords() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("state-\(UUID().uuidString)")
+        let root = TemporaryFolders.path("state")
         let directory = root.appendingPathComponent("sand")
         let store = try OnDemandStateStore.open(directory: directory)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-            try? FileManager.default.removeItem(at: root)
-        }
         try FileManager.default.removeItem(at: directory)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
 
@@ -91,9 +87,7 @@ struct RuntimeErrorMessageTests {
     }
 
     @Test func invalidGitHubKeyNamesTheFile() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pem").path
-        try "not a pem\n".write(toFile: path, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        let path = try writeTempFile(contents: "not a pem\n", suffix: ".pem").path
         let auth = try GitHubAuth(app: .appId(1), privateKeyPath: path)
         #expect(throws: GitHubAuthError.invalidPrivateKeyFile(path: path, reason: "no PEM BEGIN line found")) { try auth.token() }
     }

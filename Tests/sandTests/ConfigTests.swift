@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ConfigTests {
     @Test func parsesConfigAndExpandsPaths() throws {
         let yaml = """

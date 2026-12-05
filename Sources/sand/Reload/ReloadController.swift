@@ -16,6 +16,8 @@ struct ChildValidate: Sendable {
     let directory: URL
     let processRunner: ProcessRunning
     var limit: TimeInterval = ChildValidate.limit
+    // What the restart passes, its program name first. An older sand exits on an option it does not know.
+    let restartArguments: [String]
 
     func check(_ snapshot: ConfigSnapshot) async -> ReloadVerdict? {
         let file: URL
@@ -32,7 +34,7 @@ struct ChildValidate: Sendable {
             _ = try await runWithTimeout(limit) {
                 try await runner.run(executable: program, arguments: arguments, wait: true)
             }
-            return nil
+            return await unknownRestartOptions()
         } catch ProcessRunnerError.failed(let exitCode, let stdout, let stderr, _) where exitCode == 1 {
             func problems(in output: String, prefix: String, keep: Int) -> [String] {
                 output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }.map {
@@ -50,6 +52,51 @@ struct ChildValidate: Sendable {
         } catch {
             return .invalid(.environment, ["\(launchPath) validate failed: \(ReloadCheck.describe(error).joined(separator: "; "))"])
         }
+    }
+}
+
+extension ChildValidate {
+    // The test the launch wrapper makes before it passes --watch-config: the option is in the program's `run --help`.
+    func unknownRestartOptions() async -> ReloadVerdict? {
+        let options = Self.longOptions(in: restartArguments)
+        guard !options.isEmpty else {
+            return nil
+        }
+        let runner = processRunner
+        let program = launchPath
+        let help: String
+        do {
+            help = try await runWithTimeout(limit) {
+                try await runner.run(executable: program, arguments: ["run", "--help"], wait: true)
+            }?.stdout ?? ""
+        } catch ProcessRunnerError.failed(let exitCode, _, let stderr, _) {
+            let detail = stderr.split(whereSeparator: \.isNewline).first.map { ": \($0)" } ?? ""
+            return .invalid(.environment, ["\(launchPath) run --help exited \(exitCode)\(detail)"])
+        } catch {
+            return .invalid(.environment, ["\(launchPath) run --help failed: \(ReloadCheck.describe(error).joined(separator: "; "))"])
+        }
+        let unknown = options.filter { !help.contains($0) }
+        guard unknown.isEmpty else {
+            return .invalid(.environment, ["\(launchPath) does not know \(unknown.joined(separator: ", ")), which the restart passes (its run --help does not list it), so sand does not restart with it"])
+        }
+        return nil
+    }
+
+    static func longOptions(in arguments: [String]) -> [String] {
+        var options: [String] = []
+        for argument in arguments.dropFirst() {
+            if argument == "--" {
+                break
+            }
+            guard argument.hasPrefix("--"), argument.count > 2 else {
+                continue
+            }
+            let option = String(argument.prefix { $0 != "=" })
+            if !options.contains(option) {
+                options.append(option)
+            }
+        }
+        return options
     }
 }
 

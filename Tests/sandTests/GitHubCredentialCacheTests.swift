@@ -59,6 +59,7 @@ private final class FakeClock: @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubCredentialCacheTests {
     private static let api = "https://api.github.com"
     private static let lookup = "GET \(api)/orgs/org/installation"

@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite struct ReloadCheckTests {
+@Suite(.removesTemporaryFolders) struct ReloadCheckTests {
     private static func newRoot() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("reload-check-\(UUID().uuidString)")
+        TemporaryFolders.path("reload-check")
     }
 
     private static let script = """
@@ -123,8 +123,7 @@ import Testing
     }
 
     @Test func aMissingKeyFileIsAnEnvironmentProblemThatComesRightOnceTheKeyLands() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-key-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = try TemporaryFolders.make("reload-key")
         let key = root.appendingPathComponent("app.pem")
         guard case .invalid(.environment, let problems) = Self.keyCheck(root, key: "app.pem") else {
             Issue.record("expected an environment problem")
@@ -140,7 +139,7 @@ import Testing
     }
 
     @Test func aMissingKeyFileNextToAnotherErrorIsAContentProblem() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reload-key-\(UUID().uuidString)")
+        let root = TemporaryFolders.path("reload-key")
         guard case .invalid(.content, _) = Self.keyCheck(root, key: "gone.pem", extra: "\n    runnerGroup: \" \"") else {
             Issue.record("expected a content problem")
             return

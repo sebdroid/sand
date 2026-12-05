@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct OnDemandSchedulerTests {
     private static let od1 = "macos-27-od1"
     private static let od2 = "macos-27-od2"
@@ -875,6 +875,33 @@ struct OnDemandSchedulerTests {
         #expect(await f.scheduler.bootDelays.isEmpty)
     }
 
+    // The real host warned of a lost session right after sand itself stopped and deleted an idle VM.
+    @Test func anIdleStopEndsTheSessionWithoutAWarningWhileASessionThatDropsByItselfWarns() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+
+        f.demand.setJobs([])
+        try await f.advance(.seconds(300))
+        try await f.waitFor("the idle stop") { f.log.count("DELETE 42") == 1 }
+        // The veto window starts from the clock when the delete's answer is handled, so it must not be advanced sooner.
+        try await f.waitFor("the delete's answer") { f.lines.count("deleted runner") == 1 }
+        try await f.advance(.seconds(10))
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.sessions.session(1).terminated)
+        #expect(f.lines.count("lost; runner state unknown") == 0)
+        #expect(f.lines.count("github runner exited") == 0)
+
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(60))
+        try await f.listen(session: 2, vm: Self.od1)
+        f.sessions.session(2).end(exitCode: 255)
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.lines.count("[warning] host.\(Self.od1) session to \(Self.od1) lost; runner state unknown") == 1)
+    }
+
     @Test func typeFailuresBackOffTenSecondsDoublingToFiveMinutes() async throws {
         let f = try await SchedulerFixture()
         f.host.failTart("clone", times: 7)
@@ -890,6 +917,85 @@ struct OnDemandSchedulerTests {
         }
         try await f.listen(session: 1, vm: Self.od1)
         #expect(await f.scheduler.typeBackoffs.isEmpty)
+    }
+
+    private static let refusedDiskTypes = """
+        runnerTypes:
+          - name: macos-27
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+              diskSizeGb: 10
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+          - name: macos-28
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: CACHE }
+            healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+        """
+
+    // Stage 3v on the real host: tart refused a disk smaller than the image's, and sand backed the type off and
+    // cloned again after 10, 20 and 40 seconds.
+    @Test func aSizeTartRefusesIsOneConfigErrorAndItsRouteBootsNothingMoreWhileOtherTypesGoOn() async throws {
+        let f = try await SchedulerFixture(yaml: Self.refusedDiskTypes + "\n" + SchedulerFixture.defaultGitHub)
+        let sentence = "new disk size of 10 GB should be larger than the current disk size of 20 GB"
+        f.host.failTart("set", times: 100, stderr: sentence)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the refusal") { await f.scheduler.refusedRoutes[0] != nil }
+        try await f.waitForPhase(Self.od1, nil)
+        for _ in 0..<10 {
+            try await f.advance(.seconds(60))
+        }
+
+        #expect(f.log.count("tart clone") == 1)
+        #expect(f.log.count("tart set") == 1)
+        #expect(await f.scheduler.typeBackoffs.isEmpty)
+        #expect(f.lines.count("backs off") == 0)
+        #expect(f.lines.count("[error]") == 1)
+        #expect(f.lines.count("[error] sand.on-demand tart refuses vm.diskSizeGb: \"\(sentence)\"") == 1)
+        #expect(f.lines.count("[info] sand.on-demand job 7001: route \(f.routes[0].title) boots nothing until the config is reloaded or sand restarts") == 1)
+        #expect(await !f.holdsSlot(Self.od1))
+
+        f.demand.setJobs([f.job(7001), f.job(7002, labels: ["self-hosted", "macos-28"], route: 1)])
+        try await f.advance(.seconds(30))
+        try await f.listen(session: 1, vm: "macos-28-od1")
+        #expect(f.log.count("tart clone macos-27") == 1)
+    }
+
+    // Stage 3v on the real host: after the clone's config failed, the cleanup stopped a VM that never ran, and the
+    // runner's teardown then stopped and deleted it again although it was gone, with a warning for each.
+    @Test func aVMWhoseCloneDidNotSucceedGetsNoStopAndNoSecondDelete() async throws {
+        let yaml = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      diskSizeGb: 30")
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub)
+        f.host.failTart("clone", times: 1)
+        f.host.failTart("set", times: 1)
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the failed clone") { await f.scheduler.typeBackoffs[Self.type]?.failures == 1 }
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.events == ["tart clone \(Self.od1)"])
+
+        try await f.advance(.seconds(10))
+        try await f.waitFor("the failed config") { await f.scheduler.typeBackoffs[Self.type]?.failures == 2 }
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.events == ["tart clone \(Self.od1)", "tart clone \(Self.od1)", "tart set \(Self.od1)", "tart delete \(Self.od1)"])
+        #expect(f.lines.count("failed to stop") == 0)
+        #expect(f.lines.count("failed to delete") == 0)
+        #expect(f.lines.count("stop VM") == 0)
+    }
+
+    @Test func tartsMinimumCoresAndMemoryAreRefusalsOfTheirKeys() {
+        func refusal(_ stderr: String, command: [String] = ["tart", "set", "vm", "--cpu", "1"]) -> TartSizeRefusal? {
+            TartSizeRefusal(ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: stderr, command: command))
+        }
+        #expect(refusal("Error: VM should have 4 CPU cores at minimum (requested 1)\n") == TartSizeRefusal(key: "vm.hardware.cpuCores", sentence: "Error: VM should have 4 CPU cores at minimum (requested 1)"))
+        #expect(refusal("LessThanMinimalResourcesError: VM should have 4294967296 bytes of memory at minimum (requested 2147483648)")?.key == "vm.hardware.ramGb")
+        #expect(refusal("New disk size of 10 GB should be larger than the current disk size of 20 GB")?.key == "vm.diskSizeGb")
+        #expect(refusal("VM should have 4 CPU cores at minimum (requested 1)", command: ["tart", "clone", "a", "b"]) == nil)
+        #expect(refusal("the specified VM \"vm\" does not exist") == nil)
     }
 
     @Test func aBackoffsJitterOnlyLengthensItByLessThanTenPercent() async throws {

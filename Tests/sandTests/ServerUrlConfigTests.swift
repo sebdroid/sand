@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct ServerUrlConfigTests {
     private func load(githubConfig: String) throws -> GitHubProvisionerConfig? {
         let yaml = """

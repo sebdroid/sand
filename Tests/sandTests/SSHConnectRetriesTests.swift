@@ -4,7 +4,7 @@ import Testing
 
 private let sshCheck = "-lc 'true'"
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct SSHConnectRetriesTests {
     private func loadSSH(_ sshBlock: String) throws -> Config.SSH {
         let yaml = """
@@ -72,8 +72,7 @@ struct SSHConnectRetriesTests {
     }
 
     @Test func rejectedLoginWarnsOnceAndStopsAtTheLimit() async throws {
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("sand-ssh-\(UUID().uuidString).log").path
-        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
         let host = FakeVMHost(vmName: "slot")
         host.onExec(sshCheck) { _ in
             throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "admin@10.0.0.2: Permission denied (password).\n", command: ["ssh"])

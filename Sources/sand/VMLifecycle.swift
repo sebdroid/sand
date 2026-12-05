@@ -93,12 +93,12 @@ struct VMLifecycle: Sendable {
             logger.error("clone VM \(name) from \(source) failed: \(String(describing: error))")
             throw error
         }
-        await coordinator.activate(name: name)
+        await coordinator.activate(name: name, started: false)
         do {
             try await applyVMConfigIfNeeded(name: name, vm: vm)
         } catch {
             await coordinator.cleanup(reason: "apply VM config failed")
-            throw error
+            throw TartSizeRefusal(error) ?? error
         }
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
@@ -123,6 +123,7 @@ struct VMLifecycle: Sendable {
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
+        await coordinator.starting()
         let tartRun: ProcessHandle
         do {
             tartRun = try tart.run(name: name, options: runOptions)
@@ -366,7 +367,11 @@ struct VMLifecycle: Sendable {
             logIfNonEmpty(label: stderrLabel, text: result.stderr)
             logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
             if isRunnerCommand(command) {
-                logger.warning("github runner exited with code \(result.exitCode)")
+                if result.exitCode == 0 {
+                    logger.info("github runner exited with code 0")
+                } else {
+                    logger.warning("github runner exited with code \(result.exitCode)")
+                }
             }
             await control.clearProvisioningHandle(handle)
             return .completed(result)

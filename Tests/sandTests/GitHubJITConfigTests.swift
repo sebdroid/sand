@@ -76,7 +76,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
     return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 }
 
-@Suite struct GitHubJITConfigServiceTests {
+@Suite(.removesTemporaryFolders) struct GitHubJITConfigServiceTests {
     @Test(arguments: jitHostCases)
     func organizationRunnerRequestsUseTheHost(_ host: JITHostCase) async throws {
         let api = RecordingGitHubAPI()
@@ -245,7 +245,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
     }
 }
 
-@Suite struct GitHubJITConfigProvisionerTests {
+@Suite(.removesTemporaryFolders) struct GitHubJITConfigProvisionerTests {
     @Test func labelsStartWithWhatConfigShAddedForMacOS() {
         #expect(GitHubProvisioner.labels(platform: "osx-arm64", extraLabels: nil) == ["self-hosted", "macOS", "ARM64", "sand"])
         #expect(GitHubProvisioner.labels(platform: "osx-x64", extraLabels: nil) == ["self-hosted", "macOS", "X64", "sand"])
@@ -292,7 +292,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
     }
 }
 
-@Suite struct GitHubJITConfigRegistrationKeyTests {
+@Suite(.removesTemporaryFolders) struct GitHubJITConfigRegistrationKeyTests {
     private func load(registration: String?) throws -> GitHubProvisionerConfig? {
         let yaml = """
         runners:
@@ -437,8 +437,7 @@ private func makeGitHubRunner(
     api: RecordingGitHubAPI,
     registration: GitHubProvisionerConfig.Registration?
 ) throws -> RunnerFixture {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let directory = try TemporaryFolders.make("runner")
     let tarball = directory.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
     try Data("runner".utf8).write(to: tarball)
     try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).write(to: URL(fileURLWithPath: tarball.path + ".sha256"))
@@ -509,7 +508,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
     api.on("DELETE", "https://api.github.com/orgs/org/actions/runners/42", status: 204, body: "")
 }
 
-@Suite(.timeLimit(.minutes(1))) struct GitHubJITConfigRunnerTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct GitHubJITConfigRunnerTests {
     private let encodedJITConfig = "eyJjcmVkZW50aWFscyI6InNlY3JldCJ9"
 
     @Test func jitRegistrationRunsTheRunnerWithItsOwnConfig() async throws {

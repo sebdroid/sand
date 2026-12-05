@@ -3,6 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct GitHubTransportTests {
     static let api = "https://api.github.com"
 

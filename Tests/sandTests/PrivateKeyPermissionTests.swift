@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct PrivateKeyPermissionTests {
     private func makeKey(mode: Int) throws -> URL {
         let url = try writeTempFile(contents: "key", suffix: ".pem")
