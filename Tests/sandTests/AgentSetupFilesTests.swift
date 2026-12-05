@@ -2,71 +2,53 @@ import Foundation
 import Testing
 @testable import sand
 
-extension HostSetupFilesTests.Script {
-    // The code lines outside here-documents, which the script prints and never runs.
-    var codeOutsideHeredocs: [String] {
-        var kept: [String] = []
-        var terminator: String?
-        for line in lines {
-            if let end = terminator {
-                if line.trimmingCharacters(in: .whitespaces) == end {
-                    terminator = nil
-                }
-                continue
-            }
-            if Self.isComment(line) {
-                continue
-            }
-            kept.append(line)
-            if let match = line.firstMatch(of: /<<-?'?([A-Z]+)'?/) {
-                terminator = String(match.1)
-            }
-        }
-        return kept
-    }
-}
-
-// The signed-in setup changes a real Mac's launchd state, so these checks only read its files, as HostSetupFilesTests
-// does for the EC2 ones, and pin the statements each behaviour depends on.
+// The signed-in setup changes a real Mac's launchd state, so these checks only read the guide and the plist, run the
+// guide's sed line on a copy, and pin the commands each behaviour depends on.
 @Suite(.removesTemporaryFolders)
 struct AgentSetupFilesTests {
-    typealias Script = HostSetupFilesTests.Script
-
-    static let directory = HostSetupFilesTests.directory.deletingLastPathComponent().appendingPathComponent("signed-in-mac")
-    static let scriptName = "sand-agent-setup.sh"
+    static let docs = HostSetupFilesTests.directory.deletingLastPathComponent()
+    static let directory = docs.appendingPathComponent("signed-in-mac")
     static let plistName = "dev.sand.agent.plist"
-
-    static func script() throws -> Script {
-        try Script(scriptName, in: directory)
-    }
 
     static func plist() throws -> [String: Any] {
         let data = try Data(contentsOf: directory.appendingPathComponent(plistName))
         return try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
     }
 
+    static func guide() throws -> String {
+        try HostSetupFilesTests.guide("signed-in-mac.md")
+    }
+
+    static func lines(ofBlocksIn text: String) -> [[String]] {
+        HostSetupFilesTests.codeBlocks(text).map { Array($0.components(separatedBy: "\n").dropFirst()) }
+    }
+
+    static func block(containing text: String) throws -> [String] {
+        try #require(lines(ofBlocksIn: try guide()).first { $0.contains { $0.contains(text) } }, "no block with \(text)")
+    }
+
+    // From the heading to the next heading of the same level.
+    static func section(_ heading: String) throws -> String {
+        try #require(try guide().components(separatedBy: "\n## \(heading)\n").dropFirst().first?.components(separatedBy: "\n## ").first, "no section \(heading)")
+    }
+
     static func inOrder(_ lines: [String], _ fragments: [String]) -> Bool {
         HostSetupFilesTests.inOrder(lines, fragments)
     }
 
-    @Test func theScriptAndThePlistParse() throws {
-        let zsh = try HostSetupFilesTests.run("/bin/zsh", ["-n", Self.scriptName], in: Self.directory)
-        let plist = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", Self.plistName], in: Self.directory)
-
-        #expect(zsh.status == 0, "\(zsh.output)")
-        #expect(plist.status == 0, "\(plist.output)")
-    }
-
-    // The guide runs the script by its path from a checkout.
-    @Test func theScriptCanBeRunByItsPath() throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: Self.directory.appendingPathComponent(Self.scriptName).path)
-        let mode = try #require(attributes[.posixPermissions] as? Int)
-
-        #expect(mode & 0o111 == 0o111)
-        #expect(try Self.script().lines.first == "#!/bin/zsh")
+    static func chained(_ lines: [String], from first: String, to last: String) throws -> Bool {
+        let start = try #require(lines.firstIndex { $0.contains(first) })
+        let end = try #require(lines.firstIndex { $0.contains(last) })
+        return start < end && lines[start..<end].allSatisfy { $0.hasSuffix(" &&") || $0.hasSuffix(" \\") }
     }
 
     // MARK: The agent's definition
+
+    @Test func thePlistParses() throws {
+        let lint = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", Self.plistName], in: Self.directory)
+
+        #expect(lint.status == 0, "\(lint.output)")
+    }
 
     @Test func thePlistStartsSandAtLoginAndKeepsItRunningUnlessItFinished() throws {
         let plist = try Self.plist()
@@ -86,17 +68,14 @@ struct AgentSetupFilesTests {
         #expect(plist["UserName"] == nil && plist["GroupName"] == nil)
     }
 
-    // launchd waits ExitTimeOut between SIGTERM and SIGKILL, sand gives up on cleanup after 45 seconds, and the script's
-    // stop waits for launchd.
-    @Test func sandHasTimeToStopItsVMsBeforeLaunchdOrTheScriptGivesUp() throws {
+    // launchd waits ExitTimeOut between SIGTERM and SIGKILL, and sand gives up on its cleanup after 45 seconds.
+    @Test func sandHasTimeToStopItsVMsBeforeLaunchdKillsIt() throws {
         let exitTimeOut = try #require(try Self.plist()["ExitTimeOut"] as? Int)
-        let line = try #require(try Self.script().code.first { $0.hasPrefix("readonly unload_timeout=") })
-        let unloadTimeout = try #require(Int(line.dropFirst("readonly unload_timeout=".count)))
 
         #expect(exitTimeOut > 45)
-        #expect(unloadTimeout > exitTimeOut)
     }
 
+    // The PATH is how the agent finds a Tart from Homebrew, as the guide says.
     @Test func thePlistRunsSandItselfAndLogsWhereTheREADMESays() throws {
         let plist = try Self.plist()
         let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
@@ -109,432 +88,229 @@ struct AgentSetupFilesTests {
         #expect(plist["StandardErrorPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
     }
 
-    @Test func theScriptFindsToolsOnTheSamePathAsTheAgent() throws {
-        let path = try #require((try Self.plist()["EnvironmentVariables"] as? [String: String])?["PATH"])
+    @Test func theGuideShowsThePlistAsItIs() throws {
+        let plist = try String(contentsOf: Self.directory.appendingPathComponent(Self.plistName), encoding: .utf8)
 
-        #expect(try Self.script().index(of: "export PATH=" + path.replacingOccurrences(of: "@HOME@", with: "$HOME")) != nil)
+        #expect(try Self.guide().contains("```xml\n\(plist)```\n"))
     }
 
-    // render_plist as Swift, after checking that the script still does exactly this.
-    static func rendered(watch: Bool, sand: String, config: String, home: String) throws -> String {
-        let text = try String(contentsOf: directory.appendingPathComponent(plistName), encoding: .utf8)
-        var lines = text.components(separatedBy: "\n")
-        if lines.last == "" {
-            lines.removeLast()
-        }
-        if !watch {
-            lines.removeAll { $0.contains("@WATCH_CONFIG@") }
-        }
-        return lines.joined(separator: "\n")
-            .replacingOccurrences(of: "@WATCH_CONFIG@", with: "--watch-config")
-            .replacingOccurrences(of: "@SAND@", with: sand)
-            .replacingOccurrences(of: "@CONFIG@", with: config)
-            .replacingOccurrences(of: "@HOME@", with: home) + "\n"
-    }
-
-    @Test func bothRenderedPlistsAreValidAndPassWatchConfigOnlyWhenAsked() throws {
-        let render = try Self.script().body(of: "render_plist")
-        #expect(Self.inOrder(render, [
-            "(( watch_config )) || lines=(\"${(@)lines:#*@WATCH_CONFIG@*}\")",
-            "content=${content//@WATCH_CONFIG@/--watch-config}",
-            "content=${content//@SAND@/$sand_path}",
-            "content=${content//@CONFIG@/$config}",
-            "content=${content//@HOME@/$HOME}",
+    // A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
+    @Test func theGuidesSedLineFillsThePlistAndPassesWatchConfigOnlyWhenSandHasIt() throws {
+        let block = try Self.block(containing: "docs/signed-in-mac/dev.sand.agent.plist >")
+        #expect(Self.inOrder(block, [
+            "if ~/.local/bin/sand run --help | grep -q -- --watch-config; then",
+            "WATCH='s|@WATCH_CONFIG@|--watch-config|'",
+            "else",
+            "WATCH='/@WATCH_CONFIG@/d'",
+            "fi",
+            "sed -e \"$WATCH\" ",
         ]))
-        #expect(Self.inOrder(try Self.script().body(of: "install_plist"), [
-            "render_plist >\"$work/agent.plist\"",
-            "plutil -lint \"$work/agent.plist\"",
-            "install -m 644 \"$work/agent.plist\" \"$agent_plist\"",
-        ]))
+        let watches = block.compactMap { line in line.firstMatch(of: /^\s*WATCH='([^']+)'$/).map { String($0.1) } }
+        let start = try #require(block.firstIndex { $0.contains("sed -e ") })
+        let end = try #require(block.firstIndex { $0.contains(" > ~/Library/LaunchAgents/dev.sand.agent.plist") })
+        let sed = block[start...end].map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ").replacingOccurrences(of: "\\ ", with: "")
+        let command = try #require(sed.components(separatedBy: " > ").first)
 
+        #expect(watches.count == 2)
         let folder = try TemporaryFolders.make("agent-plist")
         let home = "/Users/some one"
-        for watch in [true, false] {
-            let file = folder.appendingPathComponent("watch-\(watch).plist")
-            try Self.rendered(watch: watch, sand: "\(home)/.local/bin/sand", config: "\(home)/.config/sand/config.yml", home: home)
-                .write(to: file, atomically: true, encoding: .utf8)
+        for (index, watch) in watches.enumerated() {
+            let file = folder.appendingPathComponent("agent-\(index).plist")
+            let script = "HOME='\(home)'\nCONFIG=\"$HOME/.config/sand/config.yml\"\nWATCH='\(watch)'\n\(command) > '\(file.path)'\n"
+            let render = try HostSetupFilesTests.run("/bin/zsh", ["-f", "-c", script], in: Self.docs.deletingLastPathComponent())
+            #expect(render.status == 0, "\(render.output)")
             let lint = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", file.path], in: folder)
+            let text = try String(contentsOf: file, encoding: .utf8)
             let plist = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
-            let expected = ["\(home)/.local/bin/sand", "run"] + (watch ? ["--watch-config"] : []) + ["--config", "\(home)/.config/sand/config.yml"]
+            let flag = watch.hasPrefix("s|") ? ["--watch-config"] : []
 
             #expect(lint.status == 0, "\(lint.output)")
-            #expect(plist["ProgramArguments"] as? [String] == expected)
+            #expect(plist["ProgramArguments"] as? [String] == ["\(home)/.local/bin/sand", "run"] + flag + ["--config", "\(home)/.config/sand/config.yml"])
             #expect((plist["EnvironmentVariables"] as? [String: String])?["SAND_LOG_FILE"] == "\(home)/Library/Logs/sand.log")
+            #expect(text.firstMatch(of: /@[A-Z_]+@/) == nil)
         }
     }
 
-    @Test func pathsThatWouldChangeThePlistsXMLAreRefused() throws {
-        let script = try Self.script()
+    // MARK: What the guide does to the Mac
 
-        #expect(script.body(of: "require_plain_path").contains { $0.contains("[[ $2 != *[\\&\\<\\>]* ]] || die") })
-        #expect(Self.inOrder(script.body(of: "check_settings"), [
-            "require_plain_path HOME \"$HOME\"",
-            "require_plain_path SAND_CONFIG \"$config\"",
-            "require_plain_path SAND_BIN \"$sand_bin\"",
-        ]))
+    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
+    @Test func theGuideInstallsAndLoadsNothingAfterAFailedChecksumOrValidation() throws {
+        let sand = try Self.block(containing: "install -m 755 sand ~/.local/bin/sand")
+        let softnet = try Self.block(containing: "softnet.tar.gz")
+        let agent = try Self.block(containing: "launchctl bootstrap gui/$(id -u)")
+
+        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand ~/.local/bin/sand"), "\(sand)")
+        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "shasum -a 256 -c -", "tar -xzf ", "install -d ~/.local/bin", "install -m 755 sand "]))
+        #expect(try Self.chained(softnet, from: "cd \"$(mktemp -d)\"", to: "sudo install -m 4755 "), "\(softnet)")
+        #expect(Self.inOrder(softnet, ["shasum -a 256 -c -", "tar -xzf ", "sudo install -m 4755 "]))
+        #expect(try Self.chained(agent, from: "sand validate --config \"$CONFIG\"", to: "launchctl bootstrap "), "\(agent)")
+        #expect(Self.inOrder(agent, ["mkdir -p ~/Library/LaunchAgents\n", "sand validate --config \"$CONFIG\" &&", "sed -e ", "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist"]))
     }
 
-    // MARK: What the script does to the Mac
+    // enable and disable leave a record in launchd's own list that no command removes, and it lasts across restarts.
+    @Test func theGuideLoadsTheAgentIntoTheLoginSessionWithTodaysLaunchctlSubcommands() throws {
+        let guide = try Self.guide()
+        let launchctl = Self.lines(ofBlocksIn: guide).flatMap { $0 }.filter { $0.contains("launchctl ") }
 
-    @Test func theAgentLoadsIntoTheLoginSessionWithTodaysLaunchctlSubcommands() throws {
-        let script = try Self.script()
-        let launchctl = script.codeOutsideHeredocs.filter { $0.range(of: #"launchctl [a-z-]+ "#, options: .regularExpression) != nil }
-
-        #expect(launchctl.count >= 9)
-        #expect(launchctl.allSatisfy { $0.contains("\"gui/$uid") }, "\(launchctl)")
-        #expect(!script.matches(#"launchctl +(load|unload|start|stop|remove|submit)\b"#))
-        #expect(!script.matches(#"launchctl +[a-z]+ +"?system"#))
-        #expect(Self.inOrder(script.body(of: "phase_start"), [
-            "require_gui_session",
-            "launchctl enable \"gui/$uid/$label\"",
-            "launchctl bootstrap \"gui/$uid\" \"$agent_plist\"",
-        ]))
+        #expect(launchctl.count >= 8)
+        #expect(launchctl.allSatisfy { $0.contains("gui/$(id -u)") }, "\(launchctl)")
+        #expect(!launchctl.contains { $0.contains("sudo") || $0.contains("system") || $0.contains("kickstart -k") })
+        #expect(guide.range(of: #"launchctl +(load|unload|start|stop|remove|submit|enable|disable)\b"#, options: .regularExpression) == nil)
     }
 
-    // An agent whose sand exited 0 stays loaded and is not started again by KeepAlive, so start has to ask for a run.
-    @Test func startRunsALoadedAgentWhoseSandHasExitedWithoutKillingARunningOne() throws {
-        let start = try Self.script().body(of: "phase_start")
-
-        #expect(Self.inOrder(start, ["if job_loaded; then", "launchctl kickstart \"gui/$uid/$label\"", "return 0"]))
-        #expect(!start.contains { $0.contains("kickstart -k") })
-    }
-
-    @Test func stopWaitsForSandToStopItsVMsAndKeepsItStoppedAtTheNextLogin() throws {
-        let script = try Self.script()
-
-        #expect(Self.inOrder(script.body(of: "stop_job"), [
-            "launchctl bootout \"gui/$uid/$label\" || true",
-            "while job_loaded; do",
-            "die \"$label is still loaded ${unload_timeout}s after launchctl bootout\"",
-        ]))
-        #expect(Self.inOrder(script.body(of: "phase_stop"), ["stop_job", "launchctl disable \"gui/$uid/$label\""]))
-        #expect(script.body(of: "phase_reload").contains { $0.contains("launchctl kill SIGHUP \"gui/$uid/$label\"") })
-    }
-
-    @Test func theLoginSessionPhasesStopWhenThereIsNoLoginSession() throws {
-        let script = try Self.script()
-
-        #expect(script.body(of: "require_gui_session").contains { $0.contains("launchctl print \"gui/$uid\" >/dev/null 2>&1 || die") })
-        for phase in ["phase_start", "phase_stop", "phase_reload"] {
-            #expect(script.body(of: phase).dropFirst().first?.trimmingCharacters(in: .whitespaces) == "require_gui_session", "\(phase)")
+    @Test func theGuideHasAHeadingForEachThingYouDoWithTheAgent() throws {
+        let guide = try Self.guide()
+        for heading in ["1. Install Tart", "2. Install sand", "3. Put the key in place", "4. Install and start the launch agent", "Status", "Logs", "Stop", "Start", "Reload", "Upgrade", "Uninstall"] {
+            #expect(guide.contains("\n## \(heading)\n"), "\(heading)")
         }
-    }
 
-    @Test func theScriptRunsNoSudoAndTouchesNoKeychain() throws {
-        let script = try Self.script()
-        let code = script.codeOutsideHeredocs
-        let softnetSteps = script.body(of: "print_softnet_steps")
+        let stop = try Self.section("Stop")
+        #expect(Self.inOrder(stop.components(separatedBy: "\n"), [
+            "launchctl bootout gui/$(id -u)/dev.sand.agent",
+            "while launchctl print gui/$(id -u)/dev.sand.agent >/dev/null 2>&1; do sleep 2; done",
+            "move the plist out of that folder",
+        ]))
 
-        #expect(!code.contains { $0.range(of: #"(^|[;&|(]|\bthen|\bdo|\|\|)\s*sudo\b"#, options: .regularExpression) != nil })
-        #expect(script.lines.filter { $0.contains("sudo install") }.allSatisfy(softnetSteps.contains))
-        #expect(softnetSteps.contains { $0.contains("sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet") })
-        #expect(!script.matches(#"(^|[\s;&|(!])security +[a-z]"#))
-        #expect(!script.code.contains { $0.localizedCaseInsensitiveContains("keychain") })
-        #expect(Self.inOrder(script.body(of: "check_settings"), ["(( EUID != 0 )) || die"]))
-    }
+        // An agent whose sand exited 0 stays loaded and is not started again by KeepAlive, so start has to ask for a run.
+        let start = try Self.section("Start")
+        #expect(start.contains("launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist"))
+        #expect(start.contains("launchctl kickstart gui/$(id -u)/dev.sand.agent\n"))
 
-    @Test func everythingTheScriptWritesIsInTheHomeFolder() throws {
-        let script = try Self.script()
-        let paths = script.code.filter { $0.range(of: #"^readonly [a-z_]+=(/|\$HOME|\$\{)"#, options: .regularExpression) != nil }
-        let outside = paths.filter { !$0.contains("=$HOME/") && !$0.contains("=${0:A:h}") }
+        let reload = try Self.section("Reload")
+        #expect(Self.inOrder(reload.components(separatedBy: "\n"), [
+            "> [!WARNING]",
+            "check that sand was started with `--watch-config`",
+            "SIGHUP stops it at once and the jobs it was running are lost",
+            "launchctl kill SIGHUP gui/$(id -u)/dev.sand.agent",
+            "a change to the plist needs a stop and then step 4 again",
+        ]))
 
-        #expect(paths.count >= 8)
-        #expect(outside == [
-            "readonly daemon_plist=/Library/LaunchDaemons/dev.sand.runner.plist",
-            "readonly shared_agent_plist=/Library/LaunchAgents/dev.sand.runner.plist",
+        let status = try Self.section("Status")
+        #expect(status.contains("launchctl print gui/$(id -u)/dev.sand.agent\n"))
+        #expect(status.contains("~/.local/bin/sand doctor --config \"$CONFIG\"\n"))
+
+        let upgrade = try Self.section("Upgrade")
+        #expect(Self.inOrder([upgrade], ["run step 2 again", "Then reload", "If the warning under Reload applies", "run step 4 again"]))
+
+        let uninstall = try #require(Self.lines(ofBlocksIn: try Self.section("Uninstall")).first)
+        #expect(uninstall.filter { !$0.isEmpty } == [
+            "launchctl bootout gui/$(id -u)/dev.sand.agent",
+            "rm ~/Library/LaunchAgents/dev.sand.agent.plist ~/.local/bin/sand",
         ])
-        #expect(script.codeOutsideHeredocs.filter { $0.contains("$daemon_plist") || $0.contains("$shared_agent_plist") } == [
-            "  for other in \"$daemon_plist\" \"$shared_agent_plist\"; do",
+    }
+
+    @Test func theGuideRunsSudoOnlyForSoftnetAndAnOlderSetupAndTouchesNoKeychain() throws {
+        let guide = try Self.guide()
+        let blocks = Self.lines(ofBlocksIn: guide)
+        let softnet = try Self.block(containing: "softnet.tar.gz")
+        let olderAgent = try Self.block(containing: "gui/$(id -u)/dev.sand.runner")
+        let code = blocks.flatMap { $0 }
+        let sudo = code.filter { $0.range(of: #"(^|[\s;&|(])sudo\b"#, options: .regularExpression) != nil }
+        let writes = blocks.filter { $0 != softnet && $0 != olderAgent }.flatMap { $0 }
+            .filter { $0.range(of: #"\b(install|mkdir|chmod|rm|mv|cp|ln|tee|sed)\b"#, options: .regularExpression) != nil }
+
+        #expect(sudo.count == 3 && sudo.allSatisfy { softnet.contains($0) || olderAgent.contains($0) }, "\(sudo)")
+        #expect(softnet.contains { $0.contains("sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet") })
+        #expect(!code.contains { $0.range(of: #"(^|[\s;&|(!])security +[a-z]"#, options: .regularExpression) != nil })
+        #expect(writes.count >= 6)
+        #expect(!writes.contains { $0.range(of: #"(^|[\s"'=>])/(usr|opt|Library|Applications)/"#, options: .regularExpression) != nil }, "\(writes)")
+        #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
+    }
+
+    // Two copies of sand would each count on the Mac's two macOS VMs.
+    @Test func theGuideChecksForAnotherSandBeforeItInstallsAnything() throws {
+        let guide = try Self.guide()
+        let check = try #require(guide.range(of: "  ls /Library/LaunchDaemons/dev.sand.runner.plist /Library/LaunchAgents/dev.sand.runner.plist\n"))
+        let install = try #require(guide.range(of: "\n## 1. Install Tart\n"))
+
+        let olderAgent = try Self.block(containing: "gui/$(id -u)/dev.sand.runner")
+
+        #expect(check.upperBound < install.lowerBound)
+        #expect(guide.contains("If either file exists, remove that setup first."))
+        #expect(guide.contains("so remove it with the commands under Uninstall there"))
+        #expect(olderAgent.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == [
+            "launchctl bootout gui/$(id -u)/dev.sand.runner",
+            "sudo rm /Library/LaunchAgents/dev.sand.runner.plist",
         ])
-        #expect(!script.codeOutsideHeredocs.contains { $0.range(of: #"(install|mkdir|ln|mv|cp|rm)\b.*(/usr/local|/opt|/Library)"#, options: .regularExpression) != nil })
-        #expect(script.body(of: "prepare_work").contains { $0.contains("mktemp -d \"$state_dir/work.XXXXXX\"") })
+        #expect(try #require(guide.range(of: "sudo rm /Library/LaunchAgents/dev.sand.runner.plist")).upperBound < install.lowerBound)
     }
 
-    // The old fallback in headless-mac.md put the daemon's plist in /Library/LaunchAgents, which every login session loads.
-    @Test func theScriptRefusesToInstallNextToTheDaemonOrTheOldSharedAgent() throws {
-        let install = try Self.script().body(of: "phase_install")
+    @Test func theGuideInstallsTartFromHomebrewAndReadsTheTemplateFromAClone() throws {
+        let tart = try Self.section("1. Install Tart")
+        let clone = try Self.block(containing: "git clone")
 
-        #expect(Self.inOrder(install, [
-            "for other in \"$daemon_plist\" \"$shared_agent_plist\"; do",
-            "[[ ! -e $other ]] || die",
-            "done",
-            "prepare_work",
-        ]))
+        #expect(Self.lines(ofBlocksIn: tart).first?.filter { !$0.isEmpty } == ["brew install openai/tools/tart"])
+        #expect(!(try Self.guide()).contains("brew trust"))
+        #expect(clone.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == ["git clone https://github.com/sebdroid/sand.git && cd sand"])
     }
 
-    // MARK: install
-
-    @Test func installChecksEverythingBeforeItWritesThePlist() throws {
-        let script = try Self.script()
-
-        #expect(Self.inOrder(script.body(of: "phase_install"), [
-            "[[ -f $config ]] || die",
-            "prepare_work",
-            "require_tart",
-            "install_sand",
-            "if (( watch_config )) && [[ $(\"$sand_path\" run --help 2>/dev/null) != *--watch-config* ]]; then",
-            "watch_config=0",
-            "fi",
-            "(( softnet == 0 )) || check_softnet",
-            "install_key",
-            "\"$sand_path\" validate --config \"$config\" || die",
-            "install_plist",
-        ]))
+    // sed reads & and | in a replacement as its own syntax, and < and > would break the plist's XML.
+    @Test func theGuideNamesThePathCharactersTheSedLineCannotTake() throws {
+        #expect(try Self.section("4. Install and start the launch agent")
+            .contains("they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`"))
     }
 
-    @Test func installRefusesPathsAndFilesItCannotUse() throws {
-        let script = try Self.script()
+    @Test func theGuideTailsTheLogsThePlistWrites() throws {
+        let plist = try Self.plist()
+        let log = try #require((plist["EnvironmentVariables"] as? [String: String])?["SAND_LOG_FILE"])
+        let output = try #require(plist["StandardOutPath"] as? String)
+        let tails = Self.lines(ofBlocksIn: try Self.section("Logs")).first?.filter { !$0.isEmpty }
 
-        #expect(Self.inOrder(script.body(of: "require_plain_path"), ["[[ $2 == /* ]] || die", "[[ $2 != *[\\&\\<\\>]* ]] || die"]))
-        #expect(Self.inOrder(script.body(of: "install_sand"), [
-            "[[ -x $sand_bin ]] || die",
-            "\"$sand_bin\" --help >/dev/null || die",
-            "sand_path=$sand_bin",
-            "return 0",
-        ]))
-        #expect(Self.inOrder(script.body(of: "install_sand"), [
-            "[[ ! -e $bin_dir/sand || -L $bin_dir/sand ]] || die",
-            "ln -s \"$dir/sand\" \"$work/sand-link\"",
-        ]))
-        #expect(Self.inOrder(script.body(of: "install_key"), ["[[ -f $key_file ]] || die", "install -m 400 \"$key_file\" \"$key_dest\""]))
+        #expect(tails == [log, output].map { "tail -f " + $0.replacingOccurrences(of: "@HOME@", with: "~") })
     }
 
-    // The work folder holds downloads and the key's folder holds the key, so only the user may read either.
-    @Test func whatInstallWritesIsPrivateUnlessItIsMeantToBeRead() throws {
-        let script = try Self.script()
-        let start = try #require(script.index(of: "set -euo pipefail"))
+    // destroy refuses while sand runs, because the running sand holds the record of on-demand runners.
+    @Test func theGuideStopsSandBeforeItDestroysWhatASignOutLeftBehind() throws {
+        let signOut = try #require(try Self.section("Sign out, sleep and fast user switching").components(separatedBy: "\n").first { $0.hasPrefix("- **Sign out.**") })
 
-        #expect(script.lines[start + 1] == "umask 077")
-        #expect(Self.inOrder(script.body(of: "install_key"), [
-            "mkdir -p \"${key_dest:h}\"",
-            "chmod 700 \"${key_dest:h}\"",
-            "install -m 400 \"$key_file\" \"$key_dest\"",
-        ]))
-        #expect(script.body(of: "install_plist").contains { $0.contains("install -m 644 \"$work/agent.plist\" \"$agent_plist\"") })
+        #expect(Self.inOrder([signOut], ["stop sand, run `~/.local/bin/sand destroy --config \"$CONFIG\"`", "start sand again", "sand has to be stopped first"]))
     }
 
     // sand looks there itself without --config, and the folder also holds the key, so only the user may read it.
-    @Test func theConfigDefaultsToSandsConfigFolderWhichInstallMakesPrivate() throws {
-        let script = try Self.script()
-        let guide = try String(contentsOf: Self.directory.deletingLastPathComponent().appendingPathComponent("signed-in-mac.md"), encoding: .utf8)
+    @Test func theConfigAndKeyAreInSandsConfigFolderWhichOnlyYouCanRead() throws {
+        let guide = try Self.guide()
 
-        #expect(try Self.settings().contains("SAND_CONFIG=$HOME/.config/sand/config.yml"))
-        #expect(guide.contains("| `SAND_CONFIG` | the config sand runs with, `~/.config/sand/config.yml` unless you change it;"))
+        #expect(try Self.block(containing: "SAND_TAG=").contains("CONFIG=~/.config/sand/config.yml"))
+        #expect(guide.contains("sand finds `~/.config/sand/config.yml` by itself"))
         #expect(!guide.contains("~/sand.yml"))
-        #expect(Self.inOrder(script.body(of: "phase_install"), [
-            "[[ -d ${config:h} ]] || mkdir -m 700 -p \"${config:h}\"",
-            "[[ -f $config ]] || die",
+        #expect(Self.inOrder(try Self.block(containing: "github-app.pem"), [
+            "mkdir -p ~/.config/sand &&",
+            "chmod 700 ~/.config/sand &&",
+            "install -m 400 \"$KEY_FILE\" ~/.config/sand/github-app.pem",
         ]))
+        #expect(guide.contains("by its full path, because the agent does not read your shell's profile"))
     }
 
-    // MARK: uninstall
+    // MARK: Local network access
 
-    @Test func uninstallRemovesExactlyWhatInstallMade() throws {
-        let script = try Self.script()
-        let uninstall = script.body(of: "phase_uninstall")
-        let removals = uninstall.filter { $0.range(of: #"^\s*rm "#, options: .regularExpression) != nil }.map { $0.trimmingCharacters(in: .whitespaces) }
-
-        #expect(removals == [
-            "rm -f \"$agent_plist\"",
-            "rm -f \"$bin_dir/sand\"",
-            "rm -rf \"$tart_app\"",
-            "rm -f \"$bin_dir/tart\"",
-            "rm -rf \"$libexec_dir\" \"$state_dir\"",
-        ])
-        #expect(Self.inOrder(uninstall, [
-            "if launchctl print \"gui/$uid\" >/dev/null 2>&1; then",
-            "stop_job",
-            "fi",
-            "rm -f \"$agent_plist\"",
-            "if [[ $(readlink \"$bin_dir/sand\") == \"$libexec_dir\"/* ]]; then\n    rm -f \"$bin_dir/sand\"\n  fi",
-            "if [[ -f $libexec_dir/tart-version ]]; then\n    rm -rf \"$tart_app\"\n    rm -f \"$bin_dir/tart\"\n  fi",
-            "rm -rf \"$libexec_dir\" \"$state_dir\"",
-        ]))
-        #expect(!uninstall.contains { $0.contains("launchctl enable") })
-        #expect(script.body(of: "stop_job").dropFirst(2).first == "  job_loaded || return 0")
-
-        let homePaths = Set(script.code.compactMap { line -> String? in
-            guard let match = line.firstMatch(of: /^readonly ([a-z_]+)=\$HOME\/[^$]+$/) else {
-                return nil
-            }
-            return String(match.1)
-        })
-        let removed = removals.flatMap { $0.matches(of: /\$\{?([a-z_]+)/).map { String($0.1) } }
-        #expect(Set(removed).isSubset(of: homePaths), "\(Set(removed).subtracting(homePaths))")
-    }
-
-    // MARK: Settings and sources
-
-    static func settings() throws -> [String] {
-        let script = try script()
-        let end = try #require(script.index(of: "# End of settings."))
-        return Array(script.lines[1..<end])
-    }
-
-    @Test func eachSettingIsALineToCommentInOrOutWithASentenceAboveIt() throws {
-        let settings = try Self.settings()
-        let assignment = #"^(# )?[A-Z][A-Z0-9_]*="#
-        let names = settings.compactMap { line -> String? in
-            guard line.range(of: assignment, options: .regularExpression) != nil else {
-                return nil
-            }
-            return String(line.drop { $0 == "#" || $0 == " " }.prefix { $0 != "=" })
-        }
-
-        #expect(Set(names) == ["SAND_CONFIG", "SAND_TAG", "SAND_SHA256", "SAND_BIN", "WATCH_CONFIG", "INSTALL_TART", "SOFTNET", "KEY_FILE", "KEY_COMMAND"])
-        for (index, line) in settings.enumerated() where line.range(of: assignment, options: .regularExpression) != nil {
-            var above = index - 1
-            while above >= 0, settings[above].range(of: assignment, options: .regularExpression) != nil {
-                above -= 1
-            }
-            let sentence = above >= 0 ? settings[above] : ""
-            #expect(sentence.hasPrefix("# ") && sentence.hasSuffix("."), "\(line) has no sentence above it")
-        }
-        #expect(try Self.script().index(of: "set -euo pipefail")! > Self.settings().count)
-    }
-
-    @Test func aKeyFromPrivateKeyCommandMeansNoKeyFileIsWritten() throws {
-        let script = try Self.script()
-
-        let install = script.body(of: "install_key")
-        let branch = try #require(install.firstIndex(of: "  if (( key_command )); then"))
-        let end = try #require(install[branch...].firstIndex(of: "  fi"))
-        let write = try #require(install.firstIndex { $0.contains("install -m 400 \"$key_file\" \"$key_dest\"") })
-
-        #expect(install[end - 1] == "    return 0")
-        #expect(end < write)
-        #expect(script.body(of: "check_settings").contains { $0.contains("(( key_command == 0 )) || [[ -z $key_file ]] || die \"set either KEY_FILE or KEY_COMMAND") })
-    }
-
-    @Test func theDownloadedSandIsCheckedBeforeItRunsOrIsInstalled() throws {
-        let script = try Self.script()
-
-        #expect(Self.inOrder(script.body(of: "fetch"), ["curl -fsSL", "shasum -a 256 -c - >/dev/null || die"]))
-        #expect(Self.inOrder(script.body(of: "install_sand"), [
-            "fetch \"https://github.com/$repo/releases/download/$sand_tag/sand-macos-arm64.tar.gz\" \"$sand_sha256\"",
-            "tar -xzf",
-            "\"$work/sand/sand\" --help >/dev/null || die",
-            "install -m 755 \"$work/sand/sand\" \"$dir/sand\"",
-            "mv -fh \"$work/sand-link\" \"$bin_dir/sand\"",
-        ]))
-        #expect(script.body(of: "check_settings").contains { $0.contains("require_match SAND_SHA256 \"$sand_sha256\" '^[0-9a-f]{64}$'") })
-    }
-
-    @Test func withoutTartTheScriptSaysHowToInstallItAndInstallsItOnlyWhenAsked() throws {
-        let script = try Self.script()
-
-        #expect(Self.inOrder(script.body(of: "require_tart"), [
-            "if found=$(command -v tart); then",
-            "return 0",
-            "(( install_tart )) || die \"tart is not installed",
-            "install_tart_app",
-        ]))
-        #expect(Self.inOrder(script.body(of: "install_tart_app"), ["fetch \"https://github.com/openai/tart/releases/download/$tart_version/tart.tar.gz\" \"$tart_sha256\"", "mv \"$work/tart/tart.app\" \"$tart_app\""]))
-    }
-
-    // Replacing a tart.app means moving the old one into the work folder, which is deleted at the end.
-    @Test func installReplacesOnlyATartItInstalledItself() throws {
-        let install = try Self.script().body(of: "install_tart_app")
-
-        #expect(Self.inOrder(install, [
-            "local marker=$libexec_dir/tart-version",
-            "[[ ! -e $tart_app || -f $marker ]] || die",
-            "mv \"$tart_app\" \"$work/tart-old.app\"",
-        ]))
-    }
-
-    @Test func theScriptReportsAndCleansUpWhenAStepFailsInsideAFunction() throws {
-        let script = try Self.script()
-
-        #expect(script.code.filter { $0.range(of: #"^\s*trap .*\b(EXIT|ZERR)\b"#, options: .regularExpression) != nil } == ["trap 'finish $?' EXIT ZERR"])
-        #expect(Self.inOrder(script.body(of: "finish"), [
-            "(( ZSH_SUBSHELL == 0 )) || return 0",
-            "rm -rf \"$work\"",
-            "stopped with status $1 during:",
-            "explained=1",
-        ]))
-    }
-
-    // MARK: status
-
-    @Test func statusCountsOnlyWhatSandLoggedSinceItsLastStart() throws {
-        let counts = try Self.script().body(of: "ssh_counts")
-
-        #expect(Self.inOrder(counts, [
-            "/ === sand run start ===$/ { started = 1; ready = 0; tries = 0; route = 0; next }",
-            "/ SSH ready after [0-9]/ { ready++ }",
-            "/ SSH not ready, retrying/ { tries++ }",
-        ]))
-    }
-
-    // The lines status looks for, as sand writes them.
-    @Test func theLogLinesStatusLooksForAreStillTheOnesSandWrites() throws {
-        let sources = HostSetupFilesTests.directory.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/sand")
+    // In testing, the agent's sand reached its VMs whatever the Local Network setting said, so the guide only says
+    // what to look for, by the warning sand logs.
+    @Test func theGuideNamesTheWarningSandLogsWhenItCannotReachAVM() throws {
+        let sources = Self.docs.deletingLastPathComponent().appendingPathComponent("Sources/sand")
         let lifecycle = try String(contentsOf: sources.appendingPathComponent("VMLifecycle.swift"), encoding: .utf8)
-        let start = try String(contentsOf: sources.appendingPathComponent("Sand.swift"), encoding: .utf8)
+        let section = try Self.section("The local network question")
 
-        #expect(lifecycle.contains("logger.info(\"SSH ready after \\(attempt) attempt(s)\")"))
-        #expect(lifecycle.contains("logger.info(\"SSH not ready, retrying in 1s"))
-        #expect(start.contains("logger.info(\"=== sand run start ===\")"))
-    }
-
-    @Test func statusSaysInPlainWordsWhenSandCannotReachItsVMs() throws {
-        let status = try Self.script().body(of: "phase_status")
-
-        #expect(Self.inOrder(status, [
-            "if (( seen[1] > 0 )); then",
-            "elif (( seen[2] > 0 )); then",
-            "problems=1",
-            "has not reached one.",
-            "choose Allow.",
-            "open System Settings > Privacy & Security > Local Network and turn sand on.",
-            "On macOS 15.5 or later",
-        ]))
-        #expect(Self.inOrder(status, ["explained=1", "return $problems"]))
-    }
-
-    // launchctl print gives "state = not running" for an agent whose sand has exited, so the value can have spaces.
-    @Test func statusShowsTheWholeStateOfTheJob() throws {
-        let status = try Self.script().body(of: "phase_status")
-
-        #expect(Self.inOrder(status, [
-            "state=$(print -r -- \"$job\" | awk '$1 == \"state\" && $2 == \"=\" { sub(/^[^=]*= /, \"\"); print; exit }')",
-            "print -r -- \"agent: loaded in gui/$uid, ${state:-in an unknown state}",
-            "if [[ $state != running ]]; then",
-        ]))
+        #expect(lifecycle.contains("logger.warning(\"SSH not ready after \\(maxRetries) attempts ("))
+        #expect(lifecycle.contains("sshError=\\(sshErrorLabel)"))
+        #expect(section.contains("`SSH not ready after`") && section.contains("`sshError`") && section.contains("`No route to host`"))
+        #expect(section.contains("`vm.ssh.connectMaxRetries` tries (\(Config.SSH.defaultConnectMaxRetries) by default)"))
+        #expect(section.contains("System Settings > Privacy & Security > Local Network"))
+        #expect(!section.localizedCaseInsensitiveContains("allow"))
     }
 
     // MARK: Guides
 
-    @Test func theGuideDescribesEveryPhaseTheScriptHas() throws {
-        let script = try Self.script()
-        let usage = script.body(of: "usage")
-        let phases = usage.compactMap { line -> String? in
-            guard let match = line.firstMatch(of: #/^  ([a-z]+)  /#) else {
-                return nil
-            }
-            return String(match.1)
-        }
-        let guide = try String(contentsOf: Self.directory.deletingLastPathComponent().appendingPathComponent("signed-in-mac.md"), encoding: .utf8)
-
-        #expect(phases == ["install", "start", "stop", "reload", "status", "uninstall", "all"])
-        for phase in phases.dropLast() {
-            #expect(guide.contains("| `\(phase)` |"), "\(phase)")
-            #expect(script.index(of: "  \(phase)) phase_\(phase) ;;") != nil, "\(phase)")
-        }
-    }
-
     @Test func theREADMEAndTheHeadlessGuidePointToTheAgentPage() throws {
-        let docs = Self.directory.deletingLastPathComponent()
-        let readme = try String(contentsOf: docs.deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
+        let readme = try String(contentsOf: Self.docs.deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
         let section = try #require(readme.components(separatedBy: "## Start up on boot").dropFirst().first?.components(separatedBy: "\n## ").first)
-        let headless = try String(contentsOf: docs.appendingPathComponent("headless-mac.md"), encoding: .utf8)
+        let headless = try String(contentsOf: Self.docs.appendingPathComponent("headless-mac.md"), encoding: .utf8)
         let body = try #require(headless.components(separatedBy: "\n## References\n").first)
         let closing = try #require(body.components(separatedBy: "\n\n").last { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
 
         #expect(section.contains("(docs/headless-mac.md)") && section.contains("(docs/signed-in-mac.md)"))
         #expect(closing.contains("(signed-in-mac.md)"))
         #expect(closing.contains("(signed-in-mac.md#the-local-network-question)"))
+        #expect(try Self.guide().contains("\n## The local network question\n"))
         #expect(!headless.contains("/Library/LaunchAgents"))
     }
 }
