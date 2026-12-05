@@ -139,6 +139,36 @@ struct VMLifecycleTests {
         #expect(lines.count("tart run lifecycle --no-graphics --net-softnet --net-softnet-allow=\(allow) --net-softnet-block=\(block)") == 1)
     }
 
+    // The real host logged a warning after every normal job.
+    // A session that sand's own stop of the VM ends exits 255 and gets no line, so an idle stop does not warn.
+    @Test(arguments: [(Int32(0), "[info] host.lifecycle github runner exited with code 0"), (1, "[warning] host.lifecycle github runner exited with code 1"), (255, nil)])
+    func aRunnerThatExitsZeroIsAnInfoLineAndAnyOtherExitAWarning(exitCode: Int32, line: String?) async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let host = FakeVMHost(vmName: "lifecycle")
+        host.onStart("actions-runner/run.sh") { _ in
+            ProcessHandle(
+                waitAsync: {
+                    if exitCode == 255 {
+                        throw sshFailure(exitCode: exitCode)
+                    }
+                    return ProcessResult(stdout: "", stderr: "", exitCode: exitCode)
+                },
+                terminate: {}
+            )
+        }
+        let logger = Logger(label: "host.lifecycle", minimumLevel: .info, sink: lines.sink)
+        let lifecycle = makeLifecycle(host: host, control: RunnerControl(), logger: logger)
+        let client = SSHClient(processRunner: host, host: "10.0.0.2", config: .standard, askpassPath: "/usr/bin/true")
+
+        _ = await lifecycle.runCommands(["~/actions-runner/run.sh --jitconfig secret"], ssh: client, healthCheckState: HealthCheckState(), healthCheckWait: .ignored)
+
+        if let line {
+            #expect(lines.count(line) == 1)
+        }
+        #expect(lines.count("github runner exited") == (line == nil ? 0 : 1))
+    }
+
     @Test func failedHealthCheckEndsTheCommandWhenItEndsCommands() async throws {
         let host = FakeVMHost(vmName: "lifecycle")
         let command = LongRunningCommand()

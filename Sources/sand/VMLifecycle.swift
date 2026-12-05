@@ -367,7 +367,11 @@ struct VMLifecycle: Sendable {
             logIfNonEmpty(label: stderrLabel, text: result.stderr)
             logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
             if isRunnerCommand(command) {
-                logger.warning("github runner exited with code \(result.exitCode)")
+                if result.exitCode == 0 {
+                    logger.info("github runner exited with code 0")
+                } else {
+                    logger.warning("github runner exited with code \(result.exitCode)")
+                }
             }
             await control.clearProvisioningHandle(handle)
             return .completed(result)
