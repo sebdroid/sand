@@ -151,6 +151,25 @@ private func output(_ result: ExitTest.Result?) -> String {
         }
     }
 
+    @Test(arguments: [SIGINT, SIGTERM])
+    func aStopNowThatCutNoJobOffExits0(_ signalValue: Int32) async {
+        await #expect(processExitsWith: .success) { [signalValue = signalValue as Int32] in
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60, cutOffJobs: { false }) {}
+            kill(getpid(), signalValue)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
+    @Test func aStopNowThatCutAJobOffExits143() async {
+        await #expect(processExitsWith: .exitCode(143)) {
+            let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60, cutOffJobs: { true }) {}
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            withExtendedLifetime(handler) {}
+        }
+    }
+
     // On-demand only: the drain's work ends normally once the stop now has cut its jobs off, and the drain then
     // reports itself finished. The stop still decides the exit.
     @Test func aDrainThatFinishesDuringAStopNowLeavesItsExitCode() async {

@@ -197,7 +197,8 @@ final class SchedulerFixture: Sendable {
         warmRunners: [WarmRunnerInfo] = [],
         jitter: (@Sendable () -> Double)? = nil,
         sleep: OnDemandScheduler.Sleep? = nil,
-        listLimit: Duration = OnDemandScheduler.listLimit
+        listLimit: Duration = OnDemandScheduler.listLimit,
+        reportLimit: Duration = RunnerControl.reportLimit
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -258,6 +259,7 @@ final class SchedulerFixture: Sendable {
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },
             jitter: jitter ?? { 0 },
             listLimit: listLimit,
+            reportLimit: reportLimit,
             logger: logger
         )
     }

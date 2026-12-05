@@ -1128,6 +1128,147 @@ struct OnDemandSchedulerTests {
         #expect(await f.slots.holders().isEmpty)
     }
 
+    // The busy runner reports its job, its VM goes, and its one DELETE then finds it free; the idle one is not told.
+    @Test func shutdownTellsABusyRunnerBeforeItsTeardownAndDeletesItOnceItReported() async throws {
+        let f = try await SchedulerFixture()
+        f.registrations.onRegister(
+            { name in .registered(JITRunner(id: 41, name: name, encodedConfig: "jit-1")) },
+            { name in .registered(JITRunner(id: 42, name: name, encodedConfig: "jit-2")) }
+        )
+        f.host.onExec(RunnerControl.tellCommand) { [f] _ in
+            f.log.append("pkill")
+            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            f.sessions.session(1).end(exitCode: 0)
+            return succeeded()
+        }
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+        f.demand.setJobs([f.job(7002)])
+        try await f.advance(.seconds(30))
+        try await f.listen(session: 2, vm: Self.od2)
+
+        work.cancel()
+        await work.value
+
+        #expect(f.log.count("pkill") == 1)
+        #expect(try f.index("pkill") < f.index("tart stop \(Self.od1)"))
+        #expect(!f.sessions.session(1).terminated)
+        #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.od2)"))
+        #expect(f.log.count("DELETE 41") == 1)
+        #expect(try f.index("pkill") < f.index("DELETE 41"))
+        #expect(try f.recorded(Self.od1) == nil && f.recorded(Self.od2) == nil)
+        #expect(f.lines.count("stop now: telling the runners of \(Self.od1) to stop their jobs first") == 1)
+        #expect(await f.scheduler.cutJobsAtShutdown)
+    }
+
+    @Test func aShutdownWithoutABusyRunnerCutsNoJobOff() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+
+        work.cancel()
+        await work.value
+
+        #expect(!f.host.isListed(Self.od1))
+        #expect(await !f.scheduler.cutJobsAtShutdown)
+    }
+
+    // GitHub called the runner busy when its idle removal went out, before run.sh printed Running job.
+    @Test func aRunnerGitHubCalledBusyBeforeRunningJobIsToldAtAStop() async throws {
+        let f = try await SchedulerFixture()
+        f.host.onExec(RunnerControl.tellCommand) { [f] _ in
+            f.log.append("pkill")
+            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            f.sessions.session(1).end(exitCode: 0)
+            return succeeded()
+        }
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+        f.registrations.onDelete(.busy("Runner is currently running a job and cannot be deleted."))
+        try await f.advance(.seconds(300))
+        try await f.waitForPhase(Self.od1, "busy")
+
+        work.cancel()
+        await work.value
+
+        #expect(f.log.count("pkill") == 1)
+        #expect(try f.index("pkill") < f.index("tart stop \(Self.od1)"))
+    }
+
+    @Test func aShutdownWaitsForReportsOnlyUntilTheDeadlineItIsGiven() async throws {
+        let f = try await SchedulerFixture()
+        f.host.onExec(RunnerControl.tellCommand) { _ in succeeded() }
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+
+        let started = ContinuousClock.now
+        await f.scheduler.shutdown(reportBy: started + .milliseconds(300))
+        let took = ContinuousClock.now - started
+        work.cancel()
+        await work.value
+
+        #expect(took < RunnerControl.reportLimit / 2, "\(took)")
+        #expect(f.sessions.session(1).terminated)
+        #expect(f.lines.count("the runner on \(Self.od1) did not exit within ") == 1)
+    }
+
+    @Test func aBusyRunnerThatDoesNotReportInTimeKeepsItsRecord() async throws {
+        let f = try await SchedulerFixture(reportLimit: .milliseconds(300))
+        f.host.onExec(RunnerControl.tellCommand) { _ in succeeded() }
+        f.host.onTart("stop") { [f] arguments in
+            f.log.append("stop timeout \(arguments.firstIndex(of: "--timeout").map { arguments[$0 + 1] } ?? "none")")
+        }
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase(Self.od1, "busy")
+
+        work.cancel()
+        await work.value
+
+        #expect(f.sessions.session(1).terminated)
+        #expect(f.log.count("DELETE") == 0)
+        #expect(!f.host.isListed(Self.od1))
+        #expect(try f.recorded(Self.od1)?.phase == "vmGone")
+        #expect(await f.scheduler.cutJobsAtShutdown)
+        // The VM gets what is left of the window after the report deadline.
+        let timeouts = f.log.entries.filter { $0.hasPrefix("stop timeout ") }.compactMap { Int($0.dropFirst("stop timeout ".count)) }
+        #expect(!timeouts.isEmpty && timeouts.allSatisfy { (VMDestroyer.shortestStopLimit...10).contains($0) }, "\(f.log.entries)")
+    }
+
+    // GitHub handed the idle runner a job before its Running job line: the busy answer to its DELETE tells it too.
+    @Test func aBusyAnswerAtShutdownTellsTheRunnerAsWell() async throws {
+        let f = try await SchedulerFixture()
+        f.registrations.onDelete(.busy("Runner is still running a job"), .deleted)
+        f.host.onExec(RunnerControl.tellCommand) { [f] _ in
+            f.log.append("pkill")
+            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            f.sessions.session(1).end(exitCode: 0)
+            return succeeded()
+        }
+        f.demand.setJobs([f.job(7001)])
+        let work = Task { await f.scheduler.run() }
+        try await f.listen(session: 1, vm: Self.od1)
+
+        work.cancel()
+        await work.value
+
+        #expect(f.log.count("pkill") == 1)
+        #expect(try f.index("DELETE 42") < f.index("pkill"))
+        #expect(try f.index("pkill") < f.index("tart stop \(Self.od1)"))
+        #expect(f.log.count("DELETE 42") == 2)
+        #expect(try f.recorded(Self.od1) == nil)
+    }
+
     @Test func aFailingStopAfterEntryShutsTheSchedulerDownThroughTheRule() async throws {
         struct WarmEntryFailed: Error {}
         let f = try await SchedulerFixture()

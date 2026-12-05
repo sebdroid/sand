@@ -126,6 +126,10 @@ final class FakeListener: @unchecked Sendable {
         lock.withLock { terminatedStorage }
     }
 
+    var ended: Bool {
+        lock.withLock { terminatedStorage || exitCode != nil }
+    }
+
     func handle(_ lines: OutputLines?) -> ProcessHandle {
         lock.withLock { self.lines = lines }
         log.append("run.sh started")

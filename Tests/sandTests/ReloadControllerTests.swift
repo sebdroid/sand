@@ -542,7 +542,7 @@ struct ReloadControllerTests {
         #expect(await f.controller.isDrainingToStop)
         #expect(f.controller.interrupted)
         #expect(f.controller.stopSignal == .sigint)
-        #expect(f.lines.count("drain to stop: started by SIGINT; no new jobs, 2 running jobs finish first; a second Ctrl-C stops now and loses them") == 1)
+        #expect(f.lines.count("drain to stop: started by SIGINT; no new jobs, 2 running jobs finish first; a second Ctrl-C stops now and fails them") == 1)
         #expect(f.lines.count("drain to stop: ") == 1)
         #expect(!f.controller.takeInterrupt())
     }
@@ -555,7 +555,7 @@ struct ReloadControllerTests {
         #expect(await f.interrupt() == nil)
 
         #expect(f.lines.count("drain to stop: started by SIGUSR1; no new jobs, 1 running jobs finish first") == 1)
-        #expect(f.lines.count("drain to stop: SIGINT; 1 running jobs left; a second Ctrl-C stops now and loses them") == 1)
+        #expect(f.lines.count("drain to stop: SIGINT; 1 running jobs left; a second Ctrl-C stops now and fails them") == 1)
         #expect(f.lines.count("SIGINT again") == 0)
         #expect(f.controller.stopSignal == .sigusr1)
         #expect(f.controller.interrupted)
@@ -572,7 +572,7 @@ struct ReloadControllerTests {
         #expect(await f.interrupt() == nil)
 
         #expect(await f.drainEvents == ["begin", "begin stop"])
-        #expect(f.lines.count("drain to stop: started by SIGINT during a reload, which is dropped; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and loses them") == 1)
+        #expect(f.lines.count("drain to stop: started by SIGINT during a reload, which is dropped; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and fails them") == 1)
     }
 
     @Test(arguments: [StopSignal.sigusr1, .sigint])

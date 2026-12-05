@@ -353,15 +353,20 @@ struct VMLifecycle: Sendable {
         let commandLabel = commandSummary(displayCommand)
         let labeledCommand = commandLabel.isEmpty ? "provisioner command" : "provisioner command (\(commandLabel))"
         logger.debug("\(labeledCommand) starting")
+        let session = isRunnerCommand(command) ? RunnerSession(ssh: ssh) : nil
         let handle: ProcessHandle
         do {
-            handle = try ssh.start(command: command, lines: lines)
+            handle = try ssh.start(command: command, lines: session?.lines(forwardingTo: lines) ?? lines)
         } catch {
             return .failed(error)
         }
-        await control.setProvisioningHandle(handle)
+        if let session {
+            await control.startSession(session, handle: handle)
+        } else {
+            await control.setProvisioningHandle(handle)
+        }
         logger.debug("\(labeledCommand) started; awaiting completion or healthCheck failure")
-        let outcome = await awaitCommand(handle: handle, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait)
+        let outcome = await awaitCommand(handle: handle, holdable: session != nil, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait)
         switch outcome {
         case let .completed(result):
             let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
@@ -392,8 +397,10 @@ struct VMLifecycle: Sendable {
         }
     }
 
+    // A runner's session can be held for a stop, so its wait goes through the control.
     private func awaitCommand(
         handle: ProcessHandle,
+        holdable: Bool,
         healthCheckState: HealthCheckState,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
@@ -404,10 +411,10 @@ struct VMLifecycle: Sendable {
                 return .failed(error)
             }
         }
-        return await withTaskGroup(of: ProvisionerOutcome?.self) { group in
+        return await withTaskGroup(of: ProvisionerOutcome?.self) { [control] group in
             group.addTask {
                 do {
-                    let result = try await handle.waitAsync()
+                    let result = holdable ? try await control.waitForSession(handle) : try await handle.waitAsync()
                     return .completed(result)
                 } catch {
                     return .failed(error)

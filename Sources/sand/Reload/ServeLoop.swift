@@ -31,7 +31,8 @@ protocol RunningSetup: Sendable {
     var reloadDrain: ReloadDrain { get }
     var holdsStateLock: Bool { get }
     func run() async throws
-    func stop(_ work: Task<Void, Error>) async
+    // True when the stop cut off a job, or work that may have been one.
+    func stop(_ work: Task<Void, Error>) async -> Bool
     func leftBehind() async -> LeftBehind
     func close()
 }
@@ -42,8 +43,8 @@ extension RunSetup: RunningSetup {
         drain
     }
 
-    func stop(_ work: Task<Void, Error>) async {
-        await Run.stopRunners(work, controls: controls, coordinators: coordinators, scheduler: scheduler)
+    func stop(_ work: Task<Void, Error>) async -> Bool {
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger)
     }
 
     // After the stop. A warm VM a killed sand left running is not this process's, so only a list finds it.
@@ -61,17 +62,19 @@ extension RunSetup: RunningSetup {
     }
 }
 
-// Whatever setup is served now, for the signal handler to stop.
+// Whatever setup is served now, for the signal handler to stop. Each stop action returns whether it cut a job off,
+// and a stop before anything is served cuts off the start.
 actor CurrentRun {
-    private var stopAction: (@Sendable () async -> Void)?
+    private var stopAction: (@Sendable () async -> Bool)?
     private var stopped = false
+    private(set) var cutOffJobs = false
 
-    func set(_ action: @escaping @Sendable () async -> Void) {
+    func set(_ action: @escaping @Sendable () async -> Bool) {
         stopAction = action
     }
 
-    // Starts work that a stop cancels and waits for. Nil once a stop has come, which then ends the process, so that
-    // nothing starts that would outlive it.
+    // Starts work that a stop cancels and waits for, which counts as cut off. Nil once a stop has come, which then
+    // ends the process, so that nothing starts that would outlive it.
     func start(_ body: @escaping @Sendable () async throws -> Void) -> Task<Void, Error>? {
         guard !stopped else {
             return nil
@@ -80,13 +83,14 @@ actor CurrentRun {
         stopAction = {
             work.cancel()
             _ = await work.result
+            return true
         }
         return work
     }
 
     func stop() async {
         stopped = true
-        await stopAction?()
+        cutOffJobs = await stopAction?() ?? true
     }
 }
 
@@ -230,7 +234,7 @@ struct ServeLoop: Sendable {
     // Logs what the stop left and exits; or, unless sand runs from a terminal, waits to be stopped and keeps the request
     // for the next start. The lock goes back only once the runners have stopped, or in the foreground when sand gives up
     // on them and exits.
-    private func endStopped(_ setup: any RunningSetup, stopping: Task<Void, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
+    private func endStopped(_ setup: any RunningSetup, stopping: Task<Bool, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
         controller.drainEnded()
         let exits = exitsAfterStop()
         if exits {
@@ -241,7 +245,7 @@ struct ServeLoop: Sendable {
             let then = exits ? "sand exits without them, and the next start cleans up what is left" : "sand keeps waiting for them"
             logger.error("drain to stop: incomplete; the runners did not stop within \(DoctorJobs.describe(cleanupLimit)); \(then)")
             if !exits {
-                await stopping.value
+                _ = await stopping.value
                 stopped = true
             }
         }
@@ -251,7 +255,7 @@ struct ServeLoop: Sendable {
         }
         let left = stopped ? await setup.leftBehind() : LeftBehind()
         setup.close()
-        await current.set {}
+        await current.set { false }
         await waitForShutdown()
         guard stopped else {
             throw ExitCode(EXIT_FAILURE)
@@ -280,7 +284,7 @@ struct ServeLoop: Sendable {
 
     // False when the runners had not stopped within the limit, as the shutdown watchdog counts it. A signal shutdown
     // during the stop waits for this same stop.
-    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> (stopping: Task<Void, Never>, stopped: Bool) {
+    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> (stopping: Task<Bool, Never>, stopped: Bool) {
         let stopping = Task { await setup.stop(work) }
         await current.set { await stopping.value }
         let sleep = sleep
@@ -294,7 +298,7 @@ struct ServeLoop: Sendable {
                 }
             }
             Task {
-                await stopping.value
+                _ = await stopping.value
                 finish(true)
             }
             Task {

@@ -38,6 +38,7 @@ private final class WarmDrainFixture: Sendable {
     let manual = ManualDemandClock()
     let handle: WarmDrainHandle
     let runner: Runner
+    let control = RunnerControl()
 
     init(stopAfter: Int?, registration: Registration = .jit, cloneGate: Latch? = nil, carriedRuns: Int = 0) throws {
         lines = try LogLines()
@@ -84,7 +85,7 @@ private final class WarmDrainFixture: Sendable {
             stopAfter: stopAfter,
             healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
         )
-        let control = RunnerControl()
+        let control = control
         handle = WarmDrainHandle(
             label: "slot",
             control: control,
@@ -269,6 +270,8 @@ struct WarmDrainTests {
         f.manual.advance(by: .seconds(60))
         await f.handle.advance()
         #expect(!first.terminated)
+        // A stop now during that job tells the runner, though run.sh never printed Running job.
+        try await f.waitFor("the busy answer at the control") { await f.control.sessionHoldsJob }
 
         first.end(exitCode: 0)
         try await task.value

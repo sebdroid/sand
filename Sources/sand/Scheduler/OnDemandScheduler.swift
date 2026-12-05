@@ -104,7 +104,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let sleep: Sleep
     private let jitter: @Sendable () -> Double
     private let listLimit: Duration
+    private let reportLimit: Duration
     private let logger: Logger
+    // Set by the shutdown: true when it cut off a runner's job.
+    private(set) var cutJobsAtShutdown = false
 
     private var clients: [Client]
     private var runners: [String: Tracked] = [:]
@@ -151,6 +154,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
         jitter: @escaping @Sendable () -> Double = { Double.random(in: 0..<BootPacing.jitterLimit) },
         listLimit: Duration = OnDemandScheduler.listLimit,
+        reportLimit: Duration = RunnerControl.reportLimit,
         logger: Logger
     ) {
         self.routes = routes
@@ -171,6 +175,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.sleep = sleep
         self.jitter = jitter
         self.listLimit = listLimit
+        self.reportLimit = reportLimit
         self.logger = logger
     }
 
@@ -211,13 +216,15 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await shutdown.value
     }
 
-    // A second call waits for the first.
-    func shutdown() async {
+    // A second call waits for the first. A stop of sand run passes its own deadline, so that warm and on-demand
+    // runners report their jobs in the same window.
+    func shutdown(reportBy deadline: ContinuousClock.Instant? = nil) async {
         if let shutdownTask {
             await shutdownTask.value
             return
         }
-        let task = Task { await self.performShutdown() }
+        let deadline = deadline ?? .now + reportLimit
+        let task = Task { await self.performShutdown(reportBy: deadline) }
         shutdownTask = task
         await task.value
     }
@@ -759,7 +766,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let date = clock.date()
         let hostLogger = environment.logger("host.\(vm)")
         let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"))
-        let control = RunnerControl()
+        let control = RunnerControl(vm: vm, logger: hostLogger)
         let record = OnDemandRecord(
             vm: vm,
             route: route.label,
@@ -1309,9 +1316,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // MARK: Shutdown
 
+    // Runners that hold a job are told to stop first, and each VM waits for its runner's report until the deadline.
     // Deletes go before stops: one DELETE for each runner with an ID that holds no job, at most 10 seconds,
     // then every VM goes, and the state file keeps whatever is not confirmed gone.
-    private func performShutdown() async {
+    private func performShutdown(reportBy deadline: ContinuousClock.Instant) async {
         shuttingDown = true
         for task in pollTasks.values {
             task.cancel()
@@ -1326,6 +1334,21 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             return
         }
         logger.info("stopping \(trackers.count) on-demand runners")
+        let told = await withTaskGroup(of: String?.self) { group in
+            for tracker in trackers {
+                group.addTask { await tracker.shutdownTell(by: deadline) ? tracker.vm : nil }
+            }
+            var told: [String] = []
+            for await vm in group {
+                if let vm {
+                    told.append(vm)
+                }
+            }
+            return told.sorted()
+        }
+        if !told.isEmpty {
+            logger.info(RunnerControl.stopNowLine(told))
+        }
         let deletes = Task {
             await withTaskGroup(of: Void.self) { group in
                 for tracker in trackers {
@@ -1337,6 +1360,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await withTaskGroup(of: Void.self) { group in
             for tracker in trackers {
                 group.addTask { await tracker.shutdownTeardown() }
+            }
+        }
+        for tracker in trackers {
+            if await tracker.cutJobAtShutdown {
+                cutJobsAtShutdown = true
             }
         }
         await records.flush()

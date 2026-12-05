@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 
 // A signal stops now: the shutdown runs within the timeout, and one more signal during it exits at once. The drain
-// signal goes to the drain first while one is attached, and the quit signal exits at once without the shutdown. Once
-// a drain to a stop has finished, nothing is left to cut off, so a stop signal exits 0.
+// signal goes to the drain first while one is attached, and the quit signal exits at once without the shutdown. A stop
+// that cut nothing off exits 0: one whose shutdown finished and found no job, or one after a finished drain to a stop.
 final class SignalHandler: @unchecked Sendable {
     enum ReplaceOutcome: Equatable {
         case shutdownUnderway
@@ -21,6 +21,7 @@ final class SignalHandler: @unchecked Sendable {
     private let signals: [Int32]
     private let quitSignal: Int32?
     private let shutdown: @Sendable () async -> Void
+    private let cutOffJobs: @Sendable () async -> Bool
     private let logger: Logger
     private let timeout: TimeInterval
     private let keyCommands: KeyCommandGroups
@@ -34,6 +35,7 @@ final class SignalHandler: @unchecked Sendable {
         timeout: TimeInterval,
         keyCommands: KeyCommandGroups = .shared,
         runningVMs: @escaping @Sendable () -> [String] = { [] },
+        cutOffJobs: @escaping @Sendable () async -> Bool = { true },
         shutdown: @escaping @Sendable () async -> Void
     ) {
         self.signals = signals + [quitSignal].compactMap { $0 }
@@ -41,6 +43,7 @@ final class SignalHandler: @unchecked Sendable {
         self.keyCommands = keyCommands
         self.runningVMs = runningVMs
         self.shutdown = shutdown
+        self.cutOffJobs = cutOffJobs
         self.logger = logger
         self.timeout = timeout
         for signalValue in self.signals {
@@ -168,14 +171,18 @@ final class SignalHandler: @unchecked Sendable {
         if let drain, drain() {
             return
         }
-        let shutdown = shutdown
+        let (shutdown, cutOffJobs, logger) = (shutdown, cutOffJobs, logger)
         let isFirst = lock.withLock {
             guard shutdownTask == nil else {
                 return false
             }
             shutdownTask = Task {
                 await shutdown()
-                terminate(signalValue)
+                let clean = await !cutOffJobs()
+                if clean, !lock.withLock({ finished }) {
+                    logger.info("the stop cut off no job; exiting 0")
+                }
+                terminate(signalValue, clean: clean)
             }
             return true
         }
@@ -201,9 +208,9 @@ final class SignalHandler: @unchecked Sendable {
         logger.warning("received signal \(signalValue), exiting at once without cleanup; \(left)")
     }
 
-    private func terminate(_ signalValue: Int32, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace) -> Never {
+    private func terminate(_ signalValue: Int32, clean: Bool = false, keyCommandGrace: TimeInterval = PrivateKeyCommand.defaultKillGrace) -> Never {
         let (beforeExit, finished) = lock.withLock { (self.beforeExit, self.finished) }
-        let code = finished && signalValue != quitSignal ? 0 : 128 + signalValue
+        let code = (clean || finished) && signalValue != quitSignal ? 0 : 128 + signalValue
         SignalExit.exit(code, keyCommandGrace: keyCommandGrace, before: beforeExit ?? {})
     }
 }

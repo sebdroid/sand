@@ -227,6 +227,7 @@ struct ServeLoopTests {
         f.controller.drainToStop()
         try await f.waitFor("the answer to a second SIGUSR1") { f.lines.count("drain to stop: SIGUSR1 again; sand is already stopped") == 1 }
         await f.current.stop()
+        #expect(await !f.current.cutOffJobs)
         #expect(f.log.count("stop 1") == 1)
         #expect(f.log.count("close 1") == 1)
 
@@ -265,16 +266,19 @@ struct ServeLoopTests {
         #expect(f.lines.count("drain to stop: done; the VMs are stopped; exiting") == 1)
     }
 
-    @Test func aSIGTERMDuringADrainToStopStopsAtOnceWithoutWaitingForTheJob() async throws {
+    @Test(arguments: [true, false])
+    func aSIGTERMDuringADrainToStopStopsAtOnceWithoutWaitingForTheJob(cutsOff: Bool) async throws {
         let f = try LoopFixture()
         let loop = f.loop()
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+        f.setup(1)?.cutsOff.withLock { $0 = cutsOff }
         await f.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
         f.controller.drainToStop()
         try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
 
         await f.current.stop()
+        #expect(await f.current.cutOffJobs == cutsOff)
         #expect(f.log.count("stop 1") >= 1)
         #expect(f.lines.count("drain to stop: no job is running") == 0)
         // The signal shutdown ends the process; here the loop goes on to wait for it.
@@ -290,11 +294,13 @@ struct ServeLoopTests {
         try await f.drainToStop()
         try await f.waitFor("the last stop") { f.log.count("stop 1") == 1 }
 
+        f.setup(1)?.cutsOff.withLock { $0 = true }
         let signal = Task { await f.current.stop() }
         f.setup(1)?.stopGate.open()
         await signal.value
         try await running.value
         #expect(f.log.count("stop 1") == 1)
+        #expect(await f.current.cutOffJobs)
     }
 
     // With no job running, the drain ends once the setup is served, without waiting for a tick.
@@ -452,7 +458,7 @@ struct ServeLoopTests {
         #expect(loop.interrupt())
 
         #expect(request.signal == .sigint)
-        try await f.waitFor("the start line") { f.lines.count("drain to stop: started by SIGINT; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and loses them") == 1 }
+        try await f.waitFor("the start line") { f.lines.count("drain to stop: started by SIGINT; no new jobs, 1 running jobs finish first; a second Ctrl-C stops now and fails them") == 1 }
         #expect(f.log.count("stop 1") == 0)
         await f.setup(1)?.fakeDrain.set(DrainStatus())
         f.ticks.fire()
@@ -556,7 +562,14 @@ struct ServeLoopTests {
         let work = try #require(await current.start { try await Task.sleep(for: .seconds(3_600)) })
         await current.stop()
         #expect(work.isCancelled)
+        #expect(await current.cutOffJobs)
         #expect(await current.start {} == nil)
+    }
+
+    @Test func aStopBeforeAnythingIsServedCutsOffTheStart() async {
+        let current = CurrentRun()
+        await current.stop()
+        #expect(await current.cutOffJobs)
     }
 
     // With stopAfter, the last run can end the runners before the drain does, which cuts nothing off either.

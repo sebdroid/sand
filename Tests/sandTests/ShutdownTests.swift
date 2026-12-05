@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import sand
 
@@ -196,7 +197,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         let fake = BootRaceTart()
         let coordinator = makeCoordinator(fake)
         await coordinator.activate(name: "vm")
-        await Run.stopRunners(Task {}, controls: [], coordinators: [coordinator])
+        await Run.stopRunners(Task {}, slots: [WarmSlot(control: RunnerControl(), coordinator: coordinator)])
         #expect(fake.deleted == ["vm"])
     }
 
@@ -219,7 +220,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
             await coordinator.activate(name: "late")
             throw CancellationError()
         }
-        await Run.stopRunners(work, controls: [RunnerControl()], coordinators: [coordinator])
+        await Run.stopRunners(work, slots: [WarmSlot(control: RunnerControl(), coordinator: coordinator)])
         #expect(work.isCancelled)
         #expect(fake.deleted == ["late"])
     }
@@ -358,7 +359,7 @@ private actor DeregistrationProbe {
             await probe.end(deleted: fake.deleted.contains("vm"))
         }
         let work = Task<Void, Error> {}
-        let shutdown = Task { await Run.stopRunners(work, controls: [], coordinators: [coordinator]) }
+        let shutdown = Task { await Run.stopRunners(work, slots: [WarmSlot(control: RunnerControl(), coordinator: coordinator)]) }
         await gate.waitUntilEntered()
         try await waitUntil("the first deregistration") { await !probe.deletedAtAttempt.isEmpty }
         await gate.release()
@@ -370,8 +371,12 @@ private actor DeregistrationProbe {
 /// GitHub's runner list by name keeps showing the runner after its DELETE, as a lookup soon after can.
 private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
     let base = FakeGitHubSession()
+    var onDelete: @Sendable () -> Void = {}
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        if request.httpMethod == "DELETE" {
+            onDelete()
+        }
         guard let url = request.url, request.httpMethod == "GET", url.path == "/orgs/org/actions/runners",
               let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "name" })?.value else {
             return try await base.data(for: request)
@@ -430,9 +435,242 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         try await waitUntil("run.sh") { host.callCount("--jitconfig") > 0 }
         #expect(host.callCount("--jitconfig") == 1)
 
-        await Run.stopRunners(work, controls: [control], coordinators: [coordinator])
+        await Run.stopRunners(work, slots: [WarmSlot(control: control, coordinator: coordinator)])
 
         #expect(lines.count("deregistered runner slot-") == 1)
         #expect(!host.isListed("slot"))
+    }
+}
+
+private let jobEndedLine = "2026-01-01 10:00:00Z: Job build completed with result: Canceled"
+
+/// One warm GitHub slot over fakes: its run.sh is a FakeListener the test drives, and every Tart and listener event
+/// goes to one log.
+private struct BusySlot {
+    let host: FakeVMHost
+    let listener: FakeListener
+    let control: RunnerControl
+    let coordinator: VMShutdownCoordinator
+    let runner: Runner
+
+    var slot: WarmSlot {
+        WarmSlot(control: control, coordinator: coordinator)
+    }
+
+    /// With `stopWaitsForDeregistration`, tart stop logs whether the runner was deregistered before it, giving the
+    /// deregistration a few seconds to arrive.
+    init(_ name: String, log: EventLog, lines: LogLines, stopWaitsForDeregistration: Bool = false) throws {
+        let directory = TemporaryFolders.path("stop-\(name)")
+        let cache = try verifiedRunnerCache(in: directory)
+        let session = StaleRunnerList()
+        session.base.answer("GET", "/orgs/org/installation", status: 200, body: #"{"id":1}"#)
+        session.base.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"ghs_access"}"#)
+        session.base.answer("GET", "/orgs/org/actions/runner-groups?per_page=100&page=1", status: 200, body: #"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","default":true}]}"#)
+        session.base.answer("POST", "/orgs/org/actions/runners/generate-jitconfig", status: 201, body: #"{"runner":{"id":42},"encoded_jit_config":"jit-config-secret"}"#)
+        session.base.answer("DELETE", "/orgs/org/actions/runners/42", status: 204)
+        host = FakeVMHost(vmName: name, tracksClones: true, log: log)
+        host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        let listener = FakeListener(log: log)
+        self.listener = listener
+        session.onDelete = { log.append("DELETE \(name) while the session \(listener.ended ? "ended" : "ran")") }
+        host.onStart("--jitconfig", withLines: { _, lines in listener.handle(lines) })
+        host.onTart("stop") { [listener] arguments in
+            let timeout = arguments.firstIndex(of: "--timeout").map { arguments[$0 + 1] } ?? "none"
+            if stopWaitsForDeregistration {
+                let deregistered = (try? await eventually(within: .seconds(5)) { log.count("DELETE \(name)") > 0 }) ?? false
+                log.append("tart stop \(name) deregistered first: \(deregistered)")
+            }
+            log.append("tart stop \(arguments.dropFirst().first ?? "") after the session \(listener.ended ? "ended" : "still ran") with timeout \(timeout)")
+        }
+        let tart = Tart(processRunner: host, logger: quietLogger)
+        let hostLogger = Logger(label: "host.\(name)", minimumLevel: .info, sink: lines.sink)
+        coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quietLogger), logger: quietLogger)
+        control = RunnerControl(vm: name, logger: hostLogger)
+        let config = Config.RunnerConfig(
+            name: name,
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: name, extraLabels: nil)),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: nil,
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+        )
+        runner = Runner(
+            tart: tart,
+            github: GitHubService(auth: MockAuth(), session: session, organization: "org", repository: nil, host: .dotCom),
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
+            config: config,
+            shutdownCoordinator: coordinator,
+            control: control,
+            vmName: name,
+            logLabel: name,
+            logLevel: .info,
+            logSink: lines.sink,
+            sshRetryDelays: [0.01],
+            sshWaitInterval: 0.001
+        )
+    }
+
+    /// Starts the slot and waits until its run.sh has printed Running job.
+    func startBusy(job: Bool = true) async throws -> Task<Void, Error> {
+        let runner = runner
+        let work = Task<Void, Error> { try await runner.run() }
+        try await waitForRunSh(job: job)
+        return work
+    }
+
+    func waitForRunSh(job: Bool = true) async throws {
+        try await waitUntil("run.sh on \(host.vmName)") { host.callCount("--jitconfig") == 1 }
+        if job {
+            listener.print("2026-01-01 09:59:00Z: Running job: build")
+            try await waitUntil("the job on \(host.vmName)") { await control.sessionHoldsJob }
+        }
+    }
+
+    /// The runner answers the tell as GitHub's does: it ends the job, prints its line and exits 0.
+    func reportsWhenTold(_ log: EventLog, before: @escaping @Sendable () async -> Void = {}) {
+        let (listener, name) = (listener, host.vmName)
+        host.onExec(RunnerControl.tellCommand) { _ in
+            log.append("pkill \(name)")
+            await before()
+            listener.print(jobEndedLine)
+            listener.end(exitCode: 0)
+            return succeeded()
+        }
+    }
+}
+
+/// How many tells have come; each waits until all have.
+private final class TellBarrier: Sendable {
+    private let state = Mutex((arrived: 0, expected: 0))
+
+    init(expecting expected: Int) {
+        state.withLock { $0.expected = expected }
+    }
+
+    var arrived: Int {
+        state.withLock { $0.arrived }
+    }
+
+    func arrive() async {
+        let expected = state.withLock { state -> Int in
+            state.arrived += 1
+            return state.expected
+        }
+        while arrived < expected, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct StopTellsTheRunnerTests {
+    @Test func aStopNowTellsABusyWarmRunnerAndStopsItsVMOnlyOnceTheRunnerReported() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let busy = try BusySlot("slot", log: log, lines: lines, stopWaitsForDeregistration: true)
+        // An early deregistration would reach GitHub while the runner still holds the job.
+        busy.reportsWhenTold(log) {
+            _ = try? await eventually(within: .milliseconds(500)) { log.count("DELETE slot") > 0 }
+        }
+        let work = try await busy.startBusy()
+
+        let cutOff = await Run.stopRunners(work, slots: [busy.slot], logger: Logger(label: "sand.shutdown", minimumLevel: .info, sink: lines.sink))
+
+        let tell = try #require(log.first("pkill slot"), "\(log.entries)")
+        let stop = try #require(log.first("tart stop slot after"), "\(log.entries)")
+        #expect(tell < stop)
+        #expect(log.entries.filter { $0.hasPrefix("tart stop slot after") }.allSatisfy { $0.contains("the session ended") }, "\(log.entries)")
+        #expect(log.count("DELETE slot while the session ran") == 0, "\(log.entries)")
+        #expect(log.count("tart stop slot deregistered first: true") >= 1, "\(log.entries)")
+        #expect(log.count("tart stop slot deregistered first: false") == 0, "\(log.entries)")
+        #expect(!busy.host.isListed("slot"))
+        #expect(cutOff)
+        #expect(lines.count("stop now: telling the runners of slot to stop their jobs first; one more signal exits at once and leaves the VMs running") == 1)
+        #expect(lines.count("the runner on slot finished cancelling its job and exited after") == 1)
+        #expect(lines.count("runner session ended after the work was cancelled") == 1)
+        #expect(lines.count("restarting VM") == 0)
+        #expect(lines.count("deregistered runner slot-") >= 1)
+    }
+
+    @Test func anIdleWarmRunnerIsNotToldAndItsSessionIsCut() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let idle = try BusySlot("slot", log: log, lines: lines)
+        idle.reportsWhenTold(log)
+        let work = try await idle.startBusy(job: false)
+
+        let cutOff = await Run.stopRunners(work, slots: [idle.slot], logger: Logger(label: "sand.shutdown", minimumLevel: .info, sink: lines.sink))
+
+        #expect(idle.host.callCount(RunnerControl.tellCommand) == 0)
+        #expect(log.count("run.sh terminated") >= 1)
+        #expect(!idle.host.isListed("slot"))
+        #expect(lines.count("stop now:") == 0)
+        #expect(!cutOff)
+        #expect(log.entries.contains { $0.hasPrefix("tart stop slot after") && $0.hasSuffix("with timeout 30") }, "\(log.entries)")
+    }
+
+    @Test func twoBusySlotsAreToldAtTheSameMoment() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let barrier = TellBarrier(expecting: 2)
+        let first = try BusySlot("first", log: log, lines: lines)
+        let second = try BusySlot("second", log: log, lines: lines)
+        first.reportsWhenTold(log) { await barrier.arrive() }
+        second.reportsWhenTold(log) { await barrier.arrive() }
+        let runners = [first.runner, second.runner]
+        let work = Task<Void, Error> {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for runner in runners {
+                    group.addTask { try await runner.run() }
+                }
+                try await group.waitForAll()
+            }
+        }
+        try await first.waitForRunSh()
+        try await second.waitForRunSh()
+
+        await Run.stopRunners(work, slots: [first.slot, second.slot], reportLimit: .seconds(5))
+
+        #expect(barrier.arrived == 2)
+        #expect(lines.count("finished cancelling its job") == 2)
+    }
+
+    @Test func aWarmRunnerThatNeverReportsIsCutAtTheLimitAndItsVMStops() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let busy = try BusySlot("slot", log: log, lines: lines)
+        busy.host.onExec(RunnerControl.tellCommand) { _ in succeeded() }
+        let work = try await busy.startBusy()
+
+        await Run.stopRunners(work, slots: [busy.slot], reportLimit: .milliseconds(300))
+
+        #expect(busy.listener.terminated)
+        #expect(!busy.host.isListed("slot"))
+        #expect(lines.count("the runner on slot did not exit within ") == 1)
+        // The VM gets what is left of the window after the report deadline, so delete and deregistration still fit.
+        let timeouts = log.entries.filter { $0.hasPrefix("tart stop slot after") }.compactMap { $0.split(separator: " ").last.flatMap { Int($0) } }
+        #expect(!timeouts.isEmpty && timeouts.allSatisfy { (VMDestroyer.shortestStopLimit...10).contains($0) }, "\(log.entries)")
+        #expect(lines.count("deregistered runner slot-") >= 1)
+        #expect(try #require(log.first("tart stop slot after")) < #require(log.first("DELETE slot")), "\(log.entries)")
+    }
+
+    @Test func aStopWithoutJobsOrOtherCommandsCutsNothingOff() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let log = EventLog()
+        let idle = try BusySlot("slot", log: log, lines: lines)
+        let work = try await idle.startBusy(job: false)
+        let other = RunnerControl()
+        await other.setProvisioningHandle(LongRunningCommand().handle())
+        let script = WarmSlot(control: other, coordinator: idle.coordinator)
+
+        #expect(await !Run.stopRunners(work, slots: [idle.slot]))
+        #expect(await Run.stopRunners(Task {}, slots: [script]))
     }
 }

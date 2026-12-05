@@ -168,6 +168,7 @@ final class FakeSetup: RunningSetup, Sendable {
     let stopGate = Latch()
     let left = Mutex(LeftBehind())
     let fails = Mutex(false)
+    let cutsOff = Mutex(false)
     private let log: EventLog
     private let stopHangs: Bool
     private let stopHeld: Bool
@@ -199,7 +200,7 @@ final class FakeSetup: RunningSetup, Sendable {
         }
     }
 
-    func stop(_ work: Task<Void, Error>) async {
+    func stop(_ work: Task<Void, Error>) async -> Bool {
         log.append("stop \(number)")
         if stopHangs {
             try? await Task.sleep(for: .seconds(3_600))
@@ -209,6 +210,7 @@ final class FakeSetup: RunningSetup, Sendable {
         }
         work.cancel()
         _ = await work.result
+        return cutsOff.withLock { $0 }
     }
 
     func leftBehind() async -> LeftBehind {

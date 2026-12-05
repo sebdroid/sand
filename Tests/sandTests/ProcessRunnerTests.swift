@@ -66,6 +66,21 @@ struct ProcessRunnerTests {
         #expect(FileManager.default.fileExists(atPath: marker))
     }
 
+    // A fake handle ends on a cancelled wait as a process does, so tests of a session's cancel mean what they say.
+    @Test(arguments: [true, false])
+    func aFakeHandleEndsOnACancelledWaitOnlyWhenAskedTo(terminateOnCancel: Bool) async throws {
+        let listener = FakeListener(log: EventLog())
+        let handle = listener.handle(nil)
+        let waiter = Task { try await handle.waitAsync(terminateOnCancel: terminateOnCancel) }
+        waiter.cancel()
+        _ = try? await waiter.value
+        if terminateOnCancel {
+            try await waitUntil("the fake to end") { listener.terminated }
+        } else {
+            #expect(!listener.terminated)
+        }
+    }
+
     private func withTimeout<T: Sendable>(
         seconds: UInt64,
         _ operation: @escaping @Sendable () async throws -> T
