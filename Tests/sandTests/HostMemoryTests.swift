@@ -19,5 +19,7 @@ struct HostMemoryTests {
         #expect(MemoryText.describe(6113) == "6113 MiB")
         #expect(MemoryText.part(16384, of: 24576) == "16 of the 24 GB")
         #expect(MemoryText.part(6113, of: 24576) == "6113 MiB of the 24 GB")
+        #expect(MemoryText.free(4096, of: 24576) == "4 GB of the 24 GB")
+        #expect(MemoryText.free(-2048, of: 24576) == "0 GB of the 24 GB")
     }
 }
