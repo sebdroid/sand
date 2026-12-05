@@ -221,4 +221,61 @@ struct HostSetupFilesTests {
         #expect(onDemandTable.filter(Self.warmRow).isEmpty)
         #expect(warmTable.filter(Self.warmRow).count == 1)
     }
+
+    @Test func aSignalStillRemovesTheWorkDirectoryThatCanHoldTheKey() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.index(of: "trap 'exit 129' HUP") != nil)
+        #expect(bootstrap.index(of: "trap 'exit 130' INT") != nil)
+        #expect(bootstrap.index(of: "trap 'exit 143' TERM") != nil)
+        #expect(Self.inOrder(bootstrap.body(of: "prepare"), ["remove_stale_work_dirs", "mktemp -d \"$state_dir/work.$$.XXXXXX\""]))
+    }
+
+    @Test func aNewTartReplacesTheOldOneByRenamesSoARunningSandIsNeverWithoutTart() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(!bootstrap.matches(#"rm +-[a-zA-Z]*r[a-zA-Z]* +"?/Applications/tart\.app"#))
+        #expect(Self.inOrder(bootstrap.body(of: "install_tart"), [
+            "chown -R root:wheel \"$work/tart/tart.app\"",
+            "mv /Applications/tart.app \"$work/tart-old.app\"",
+            "mv \"$work/tart/tart.app\" /Applications/tart.app",
+        ]))
+    }
+
+    @Test func installOrConfigureAloneSaysTheRunningSandStillUsesTheOldFiles() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(bootstrap.index(of: "  install) phase_install; note_pending_restart ;;") != nil)
+        #expect(bootstrap.index(of: "  configure) phase_configure; note_pending_restart ;;") != nil)
+        #expect(bootstrap.body(of: "note_pending_restart").contains { $0.contains("still runs from the old") })
+    }
+
+    @Test func whatTheRunUserHashesOrWritesSkipsItsZshenvSoItsOutputCannotLookLikeAChange() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(!bootstrap.matches(#"\bzsh +-c"#))
+        for function in ["user_file_sha", "place_file", "phase_configure"] {
+            #expect(bootstrap.body(of: function).contains { $0.contains("zsh -f -c") }, "\(function)")
+        }
+    }
+
+    @Test func verifyTimesItsQuietWindowFromSandsOwnStartNotFromTheWrapperWaitingBeforeIt() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let polls = bootstrap.body(of: "wait_for_polls")
+
+        #expect(Self.inOrder(polls, ["ran=$(run_started_since \"$since\" \"$log_file\")", "\"$ran\" +%s) < quiet"]))
+        #expect(!polls.contains { $0.contains("- started < quiet") })
+        #expect(bootstrap.body(of: "run_started_since").contains { $0.contains("/ === sand run start ===$/") })
+    }
+
+    @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyIsMissing() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.inOrder(bootstrap.body(of: "read_store"), [
+            "[[ -n $config_source && -z $key_source ]] && ! as_user test -f \"$run_home/.config/sand/github-app.pem\"; then",
+            "die",
+            "find_aws_cli",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), ["read_store", "place_file"]))
+    }
 }
