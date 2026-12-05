@@ -6,6 +6,12 @@ enum BootOutcome: Sendable {
     case sshNotReady
 }
 
+// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
+struct BootAttachments: Sendable, Equatable {
+    var mounts: [Tart.DirectoryMount] = []
+    var disks: [String] = []
+}
+
 enum HealthCheckWait: Sendable {
     case endsCommand
     case ignored
@@ -31,6 +37,7 @@ struct VMLifecycle: Sendable {
     let runnerCache: RunnerCache
     let coordinator: VMShutdownCoordinator
     let control: RunnerControl
+    let toolCache: ToolCacheDisk
     let sshRetryDelays: [TimeInterval]
     let sshWaitInterval: TimeInterval
     let healthCheckProbeTimeout: TimeInterval
@@ -58,7 +65,7 @@ struct VMLifecycle: Sendable {
         }
     }
 
-    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> [Tart.DirectoryMount] {
+    func cloneFresh(name: String, deleteLeftover: Bool) async throws -> BootAttachments {
         let vm = config.vm
         let source = vm.source.resolvedSource
         do {
@@ -100,18 +107,19 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
+        let disks = toolCache.prepare(vm: name, config: vm, logger: logger).map { [$0] } ?? []
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return directoryMounts
+        return BootAttachments(mounts: directoryMounts, disks: disks)
     }
 
-    func boot(name: String, mounts: [Tart.DirectoryMount]) async throws -> BootOutcome {
+    func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
         let vm = config.vm
         let softnetLists = SoftnetHostBlock.lists(for: vm.run)
         let runOptions = Tart.RunOptions(
-            directoryMounts: mounts,
+            directoryMounts: attachments.mounts,
             noAudio: vm.hardware?.audio == false,
             noGraphics: vm.run.noGraphics,
             noClipboard: vm.run.noClipboard,
@@ -119,7 +127,8 @@ struct VMLifecycle: Sendable {
             rootDiskOpts: vm.run.rootDiskOpts,
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
-            softnetBlock: softnetLists.block
+            softnetBlock: softnetLists.block,
+            disks: attachments.disks
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")

@@ -205,7 +205,7 @@ final class SchedulerFixture: Sendable {
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)
         lines = try LogLines()
 
-        host = FakeVMHost(vmName: "unused", tracksClones: true, log: log)
+        host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         sessions = Sessions(log: log)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }

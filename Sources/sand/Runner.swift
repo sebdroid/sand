@@ -135,6 +135,7 @@ struct Runner: Sendable {
             runnerCache: runnerCache,
             coordinator: shutdownCoordinator,
             control: control,
+            toolCache: ToolCacheDisk(detector: guestDetector),
             sshRetryDelays: sshRetryDelays,
             sshWaitInterval: sshWaitInterval,
             healthCheckProbeTimeout: healthCheckProbeTimeout,
@@ -283,9 +284,9 @@ struct Runner: Sendable {
             return .drained
         }
         await report(.booting)
-        let directoryMounts = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
+        let attachments = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         let ssh: SSHClient
-        switch try await lifecycle.boot(name: name, mounts: directoryMounts) {
+        switch try await lifecycle.boot(name: name, attachments: attachments) {
         case let .ready(_, _, readySSH):
             ssh = readySSH
         case .ipNotReady:
