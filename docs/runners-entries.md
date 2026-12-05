@@ -119,7 +119,7 @@ A warm entry's VM is named after the entry, and an on-demand one `<name>-od<n>`.
 
 - `sand run --only <name>` and `sand prepare --only <name>` take an entry's `name` as they take a runner type's.
 - A start and `sand validate` only warn about a key that sand does not know anywhere in an entry, so that files that load today keep loading. A reload refuses a config with such a key, so while the running config has one, every reload is refused until you fix it.
-- In the check of more than two warm macOS VMs, an entry whose guest sand cannot tell is not counted. When more than two warm VMs boot macOS, the warm entries take the slots first, in config order, before the warm VMs of runner types.
+- In the check of more than two warm macOS VMs, an entry whose guest sand cannot tell counts as macOS, as a runner type's does, but only toward the warning that asks for `vm.guest`, never toward the error. When more than two warm VMs turn out to boot macOS, the warm entries take the slots first, in config order, before the warm VMs of runner types.
 - A config with only warm entries takes the lock on `~/.local/state/sand/on-demand.json` only when the file exists, and then only to clean up what an earlier run left.
 - `sand doctor --jobs` reads the queue of every server and App that an entry with a GitHub provisioner names, with the `github` entry of the same server and App when there is one.
 - On an EC2 Mac, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the setup replaces it with the host's `RUNNER_PREFIX`, so that names are unique across hosts.

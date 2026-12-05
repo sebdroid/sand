@@ -349,10 +349,19 @@ struct RunnerTypesValidatorTests {
             provisioner: { type: script, config: { run: "true" } }
         """
         let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
-        let warnings = ConfigValidator(detector: detector).validateMacOSGuests(config, detector: detector).map(\.message)
-        #expect(warnings == [
-            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time; sand run boots 2 of them and the others wait for a free slot.",
-            "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) hold every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never get one.",
+        let issues = ConfigValidator(detector: detector).validateMacOSGuests(config)
+        #expect(issues == [
+            .init(severity: .warning, message: "warm VMs that may boot macOS (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time. sand cannot tell the guest of macos-27 on work (ios), macos-26 on work (ios) yet. If they boot macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."),
+            .init(severity: .warning, message: "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) take every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
         ])
+        #expect(ConfigValidator(detector: detector).validateMacOSGuests(config, only: ["mac", "macos-27"]) == [
+            .init(severity: .warning, message: "warm macOS VMs (runner mac, macos-27 on work (ios)) take every macOS slot, so the on-demand macOS runners of macos-27 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
+        ])
+
+        let stated = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key).replacingOccurrences(of: "name: m27 } }", with: "name: m27 }, guest: macos }").replacingOccurrences(of: "name: m26 } }", with: "name: m26 }, guest: macos }")).path)
+        #expect(ConfigValidator(detector: detector).validateMacOSGuests(stated).first == .init(
+            severity: .error,
+            message: "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time. Lower warm, or make some of them on demand, so that at most 2 are warm."
+        ))
     }
 }

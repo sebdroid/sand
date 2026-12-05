@@ -203,28 +203,43 @@ final class ConfigValidator {
         }
     }
 
-    // runners entries whose guest is unknown are left out, so this can miss an overcommit but never invents one.
-    // A runner type whose guest is unknown counts as macOS, as the scheduler will count it.
-    func validateMacOSGuests(_ config: Config, detector: GuestOSDetector, only: [String] = []) -> [ConfigValidationIssue] {
-        let routes = config.routes(guest: detector.guest(for:)).filter { Config.serves($0.name, only: only) }
-        let runners = config.runners.filter { Config.serves($0.name, only: only) }
-        let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
-        let warmRunners = runners.filter { $0.resolvedWarm > 0 && detector.guest(for: $0.vm) == .macos }
-        let warmRoutes = typeRoutes.filter { $0.warm > 0 && $0.guest != .linux }
-        let total = warmRunners.reduce(0) { $0 + $1.resolvedWarm } + warmRoutes.reduce(0) { $0 + $1.warm }
-        let names = (warmRoutes.isEmpty ? warmRunners.map(\.name) : warmRunners.map { "runner \($0.name)" } + warmRoutes.map(\.title)).joined(separator: ", ")
-        var issues: [ConfigValidationIssue] = []
-        if total > Self.macOSGuestsPerHost {
-            let message = warmRoutes.isEmpty
-                ? "runners \(names) boot macOS guests, but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; sand run boots \(Self.macOSGuestsPerHost) of them and the others wait for a free slot."
-                : "warm macOS VMs (\(names)) add up to \(total), but a Mac runs at most \(Self.macOSGuestsPerHost) macOS VMs at a time; sand run boots \(Self.macOSGuestsPerHost) of them and the others wait for a free slot."
-            issues.append(.init(severity: .warning, message: message))
+    // A warm VM whose guest is not known yet counts as macOS, as MacOSSlots counts it, but only a known macOS guest
+    // makes an error, since an image pulled later may still turn out to be Linux.
+    func validateMacOSGuests(_ config: Config, only: [String] = []) -> [ConfigValidationIssue] {
+        struct Warm {
+            let name: String
+            let count: Int
+            let guest: GuestOS?
         }
-        let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
-        if total >= Self.macOSGuestsPerHost, !onDemand.isEmpty {
+        let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
+        let runners = config.runners.filter { Config.serves($0.name, only: only) && $0.resolvedWarm > 0 }
+        let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
+        let warm = (runners.map { Warm(name: "runner \($0.name)", count: $0.resolvedWarm, guest: guest(for: $0.vm)) }
+            + typeRoutes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) })
+        let known = warm.filter { $0.guest == .macos }
+        let unknown = warm.filter { $0.guest == nil }
+        let knownTotal = known.reduce(0) { $0 + $1.count }
+        let total = knownTotal + unknown.reduce(0) { $0 + $1.count }
+        let limit = Self.macOSGuestsPerHost
+        let names = Self.list(warm.filter { $0.guest != .linux }.map(\.name))
+        var issues: [ConfigValidationIssue] = []
+        if knownTotal > limit {
+            issues.append(.init(
+                severity: .error,
+                message: "warm macOS VMs (\(Self.list(known.map(\.name)))) add up to \(knownTotal), but a Mac runs at most \(limit) macOS VMs at a time. Lower warm, or make some of them on demand, so that at most \(limit) are warm."
+            ))
+        } else if total > limit {
+            let they = unknown.count == 1 ? "it boots" : "they boot"
             issues.append(.init(
                 severity: .warning,
-                message: "warm macOS VMs (\(names)) hold every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never get one."
+                message: "warm VMs that may boot macOS (\(names)) add up to \(total), but a Mac runs at most \(limit) macOS VMs at a time. sand cannot tell the guest of \(Self.list(unknown.map(\.name))) yet. If \(they) macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."
+            ))
+        }
+        let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
+        if total >= limit, !onDemand.isEmpty {
+            issues.append(.init(
+                severity: .warning,
+                message: "warm macOS VMs (\(names)) take every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."
             ))
         }
         return issues

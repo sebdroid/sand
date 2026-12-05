@@ -192,8 +192,10 @@ struct RouteTableTests {
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
-        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector).count == 1)
-        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector, only: ["a", "b"]).isEmpty)
+        let validator = ConfigValidator(detector: detector)
+        #expect(validator.validateMacOSGuests(config).map(\.severity) == [.error])
+        #expect(validator.validateMacOSGuests(config, only: ["a", "b"]).isEmpty)
+        #expect(StartCheck(config, only: ["a", "b"], validator: validator).errors.isEmpty)
     }
 
     @Test func aWarmTypeRouteRunsAsTypeWarmOneWithTheRoutesExactLabels() throws {
