@@ -78,7 +78,7 @@ private final class InPlaceFixture: Sendable {
         lines = try LogLines()
         programFile.set(programAtStart)
         let adopted = adopted
-        let sand = Logger(label: "sand", minimumLevel: .debug, sink: lines.sink)
+        let logged = Run.runningLines(Logger(label: "sand", minimumLevel: .debug, sink: lines.sink), program: Self.program)
         controller = ReloadController(
             running: ReloadSamples.snapshot(running),
             watch: true,
@@ -88,7 +88,7 @@ private final class InPlaceFixture: Sendable {
             program: RunningProgram(path: "/usr/local/bin/sand", read: programFile.read),
             adopted: { snapshot in
                 adopted.append(snapshot)
-                sand.info("\(Run.runningConfigLine(snapshot, program: Self.program))")
+                logged.adopted(snapshot)
             },
             clock: ManualDemandClock().clock,
             sleep: { _ in },
@@ -169,22 +169,32 @@ struct ReloadInPlaceTests {
         #expect(restartTarget(await f.tick()) == ReloadSamples.snapshot(ReloadSamples.second))
     }
 
-    // sand-host-bootstrap.sh reads what runs from the last such line, by these fields and this pattern.
-    @Test func theLineTheSetupScriptReadsComesWithTheNewChecksum() async throws {
+    // sand-host-bootstrap.sh reads what runs and when the keys were loaded from the last such line, by these fields
+    // and this pattern, and counts as a start, which replaces every VM, only a line whose fourth field is "running".
+    @Test func theLineTheSetupScriptReadsComesWithTheNewChecksumAndIsNoStart() async throws {
         let script = try HostSetupFilesTests.Script("sand-host-bootstrap.sh")
         let pattern = " running config .* sha256 [0-9a-f]+; program "
+        let regex = try Regex(pattern)
         let reader = script.body(of: "running_sand").joined(separator: "\n")
         #expect(reader.contains("$2 == \"[info]\" && $3 == \"sand\" && /\(pattern)/"))
+        #expect(script.body(of: "loaded_since").joined().contains("$3 == \"sand\" && (/ === sand run start ===$/ || /\(pattern)/)"))
+        for start in ["served_since", "started_without_drain"] {
+            #expect(script.body(of: start).joined().contains("$4 == \"running\" && /\(pattern)/"), "\(start)")
+        }
+        let starts = try LogLines()
+        Run.runningLines(Logger(label: "sand", minimumLevel: .debug, sink: starts.sink), program: InPlaceFixture.program).started(ReloadSamples.snapshot(ReloadSamples.first))
+        let start = starts.lines.first { $0.contains(regex) }?.split(separator: " ") ?? []
+        #expect(start.count > 3 && start[1] == "[info]" && start[2] == "sand" && start[3] == "running", "\(starts.lines)")
 
         let f = try await InPlaceFixture()
         f.file.set(Self.commented)
         _ = await f.tick()
 
-        let regex = try Regex(pattern)
         let found = f.lines.lines.filter { $0.contains(regex) }
         #expect(found.count == 1)
         let fields = found.last?.split(separator: " ").map(String.init) ?? []
-        #expect(fields.count > 3 && fields[1] == "[info]" && fields[2] == "sand")
+        #expect(fields.count > 3 && fields[1] == "[info]" && fields[2] == "sand" && fields[3] != "running")
+        #expect(found.last?.contains(" sand without a reload: running config ") == true)
         let sha = found.last?.replacing(#/.* sha256 /#, with: "").replacing(#/;.*/#, with: "")
         #expect(sha == ReloadSamples.snapshot(Self.commented).sha256)
         #expect(found.last?.hasSuffix("; program \(InPlaceFixture.program)") == true)
@@ -215,6 +225,11 @@ struct ReloadInPlaceTests {
         #expect(f.adopted.list == [ReloadSamples.snapshot(Self.commented)])
         #expect(await f.controller.running == ReloadSamples.snapshot(Self.commented))
         #expect(await !f.controller.isDraining)
+        // The drain removed idle runners before the call-off, so sand-host-bootstrap.sh waits for an "SSH ready" line
+        // newer than the call-off, which it finds by these fields.
+        #expect(f.lines.lines.contains { $0.contains(" [info] sand.reload reload called off: ") })
+        let served = try HostSetupFilesTests.Script("sand-host-bootstrap.sh").body(of: "served_since").joined()
+        #expect(served.contains("$3 == \"sand.reload\" && / reload called off: /"))
     }
 
     @Test func aChangeBackToWhatRunsFoundByTheLastCheckCallsTheRestartOff() async throws {
