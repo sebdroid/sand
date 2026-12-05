@@ -427,7 +427,7 @@ struct RunTests {
         _ = try Run.check(config, path: "sand.yml", only: [], validator: ConfigValidator(detector: s.detector))
         let setup = try await s.make(config)
 
-        #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1"])
+        #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1", "buildkite-1"])
         #expect(setup.scheduler != nil && setup.servesOnDemand)
         #expect(setup.runners.allSatisfy { $0.observer != nil })
     }

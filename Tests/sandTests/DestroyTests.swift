@@ -291,6 +291,29 @@ struct DestroyTests {
         #expect(s.made.withLock { $0 }.isEmpty)
     }
 
+    @Test func itDestroysTheVMsOfScriptEntriesAndLeavesOneARunningSandHolds() async throws {
+        let s = try await Setup()
+        for name in ["pool-1", "pool-2", "pool-3"] {
+            try await s.runVM(name)
+        }
+        let holder = WarmVMLock(directory: WarmRecords.directory(stateDirectory: s.directory), vm: "pool-2")
+        #expect(holder.acquire() == .acquired)
+
+        let error = await #expect(throws: DestroyError.self) {
+            try await s.destroy("""
+                runnerTypes:
+                  - { name: agent, vm: { source: { type: local, name: golden } } }
+                script:
+                  - { name: pool, runnerType: agent, run: x, warm: 2 }
+                """)
+        }
+
+        #expect(error == .runLocked(pid: getpid()))
+        #expect(!s.host.isListed("pool-1"))
+        #expect(s.host.isRunning("pool-2") && s.host.isRunning("pool-3"))
+        holder.release()
+    }
+
     @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {
         let s = try await Setup()
         for name in ["mac-warm1", "mac-warm2", "mac-warm3", "mac-od1"] {

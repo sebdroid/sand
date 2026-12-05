@@ -77,7 +77,7 @@ struct Run: AsyncParsableCommand {
     // Kept for scripts written for the upstream project, which has no sand prepare.
     @Flag(name: .long, help: ArgumentHelp(visibility: .hidden))
     var dryRun: Bool = false
-    @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
+    @Option(name: .long, help: "Serve only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
     @Flag(name: .long, help: "Check the config file every few seconds and reload when its content changes. Running jobs finish first.")
     var watchConfig: Bool = false
@@ -287,15 +287,23 @@ struct Run: AsyncParsableCommand {
         return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 
-    // Runner types left here are ones no github entry offers, or ones --only leaves out.
+    // Runner types left here are ones no github entry offers, or ones --only leaves out. A script entry is served
+    // by its own name, and only while it keeps a VM running.
     static func nothingToServe(_ config: Config, only: [String] = []) -> String? {
         let servesRoute = config.routes().contains { Config.serves($0.name, only: only) }
-        guard !servesRoute, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
+        let servesScript = config.script.contains { $0.resolvedWarm > 0 && Config.serves($0.name, only: only) }
+        guard !servesRoute, !servesScript, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
             return nil
         }
         let types = config.runnerTypes.map(\.name).filter { Config.serves($0, only: only) }
         let entries = only.isEmpty ? "this config has no runners entries" : "--only names no runners entry"
-        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
+        guard !config.script.isEmpty else {
+            return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
+        }
+        let scripts = only.isEmpty ? "no script entry keeps a VM running" : "--only names no script entry that keeps a VM running"
+        let users = config.script.filter { entry in types.contains { $0.lowercased() == entry.runnerType.lowercased() } }.map(\.name)
+        let byName = users.isEmpty ? "" : " Script entries are served by their own names: \(ConfigValidator.list(users))."
+        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), \(entries), and \(scripts).\(byName) sand validate shows how the config resolves."
     }
 
     // Every runner that holds a job is told to stop at the same moment, before anything is cut, and gets until the

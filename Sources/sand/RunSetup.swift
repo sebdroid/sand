@@ -5,13 +5,15 @@ struct RunPlan {
     struct Warm {
         let config: Config.RunnerConfig
         let routeIndex: Int?
+        var scriptEntry: Int? = nil
     }
 
     let warm: [Warm]
     let servesOnDemand: Bool
     let sources: [Config.VMSource]
 
-    // Warm runners entries keep their order and come first, so a config that works today reserves the same slots.
+    // Warm runners entries keep their order and come first, and script entries come last, so a config that works
+    // today reserves the same slots.
     init(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) {
         let routes = config.routes(guest: guest)
         let served = routes.enumerated().filter { Config.serves($0.element.name, only: only) }
@@ -20,6 +22,8 @@ struct RunPlan {
             Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) })
         } + config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
             Warm(config: $0.config, routeIndex: $0.routeIndex)
+        } + config.scriptRunners().filter { Config.serves(config.script[$0.entryIndex].name, only: only) }.map {
+            Warm(config: $0.config, routeIndex: nil, scriptEntry: $0.entryIndex)
         }
         let onDemand = served.filter(\.element.isOnDemand)
         servesOnDemand = !onDemand.isEmpty
@@ -44,6 +48,12 @@ struct RunPlan {
         for route in config.routes() where Config.serves(route.name, only: only) {
             guard case let .runnerType(type, _, _) = route.source, let source = types[type].vm?.source,
                   seen.insert(source.resolvedSource).inserted else {
+                continue
+            }
+            sources.append((label: types[type].name, source: source))
+        }
+        for entry in config.script where entry.resolvedWarm > 0 && Config.serves(entry.name, only: only) {
+            guard let type = config.scriptRunnerType(entry), let source = types[type].vm?.source, seen.insert(source.resolvedSource).inserted else {
                 continue
             }
             sources.append((label: types[type].name, source: source))

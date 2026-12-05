@@ -100,4 +100,47 @@ extension Config {
     func scriptRunnerType(_ entry: ScriptEntry) -> Int? {
         runnerTypeIndex(named: entry.runnerType.trimmingCharacters(in: .whitespacesAndNewlines))
     }
+
+    // Each VM of each script entry, in config order, run by the warm loop with the type's VM and stages.
+    func scriptRunners() -> [ScriptRunner] {
+        let types = resolvedRunnerTypes
+        var runners: [ScriptRunner] = []
+        for (index, entry) in script.enumerated() {
+            guard entry.resolvedWarm > 0, let typeIndex = scriptRunnerType(entry), let vm = types[typeIndex].vm else {
+                continue
+            }
+            let type = types[typeIndex]
+            let provisioner = Provisioner(
+                type: .script,
+                script: .init(run: entry.run, secretNames: entry.secretNames, drain: entry.drain, pipesInput: true),
+                github: nil
+            )
+            for number in 1...entry.resolvedWarm {
+                runners.append(ScriptRunner(
+                    entryIndex: index,
+                    typeName: type.name,
+                    config: RunnerConfig(
+                        name: entry.vmName(number),
+                        vm: vm,
+                        provisioner: provisioner,
+                        preRun: type.preRun,
+                        postRun: type.postRun,
+                        stopAfter: nil,
+                        healthCheck: type.healthCheck
+                    )
+                ))
+            }
+        }
+        return runners
+    }
+}
+
+struct ScriptRunner: Sendable {
+    let entryIndex: Int
+    let typeName: String
+    let config: Config.RunnerConfig
+
+    var vmName: String {
+        config.name
+    }
 }

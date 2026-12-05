@@ -42,6 +42,7 @@ struct Runner: Sendable {
     let drain: WarmDrainHandle?
     let leftovers: WarmLeftovers?
     let stopRegistrations: WarmRegistrations?
+    let scriptInput: ScriptInput
     private let carriedRuns: Int
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
@@ -117,9 +118,11 @@ struct Runner: Sendable {
         registrations: WarmRegistrations? = nil,
         carriedRuns: Int = 0,
         restartBackoff: RestartBackoffPolicy = .standard,
-        sshFiles: SSHFileStore? = nil
+        sshFiles: SSHFileStore? = nil,
+        scriptInput: ScriptInput = ScriptInput()
     ) {
         self.tart = tart
+        self.scriptInput = scriptInput
         self.restartBackoff = RestartBackoff(policy: restartBackoff)
         self.github = github
         self.provisioner = provisioner
@@ -405,16 +408,27 @@ struct Runner: Sendable {
         do {
             switch provisionerConfig.type {
             case .script:
-                guard let run = provisionerConfig.script?.run else {
+                guard let script = provisionerConfig.script else {
                     throw RunnerError.missingScript
                 }
-                if let drain, !(await drain.beginRegistering(.script)) {
+                var scriptDrain: WarmDrainHandle.ScriptDrain?
+                if let command = script.drain {
+                    scriptDrain = { [lifecycle] attempt in await lifecycle.runDrainCommand(command, ssh: ssh, attempt: attempt) }
+                }
+                if let drain, !(await drain.beginRegistering(.script, scriptDrain: scriptDrain)) {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not starting the script")
                 }
                 logger.info("run script provisioner")
-                let outcome = await lifecycle.runCommands([run], ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .endsCommand)
+                let input = script.pipesInput ? scriptInput.commandInput(vm: name, names: script.secretNames) : nil
+                let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: scriptInput.values, input: input, healthCheckWait: .endsCommand)
+                if let drain, await drain.settleScriptDrain() {
+                    return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): the script exited after its drain command")
+                }
                 switch outcome {
                 case .completed:
+                    // The command's exit ends the VM, so no probe after it counts, such as one that looks for an agent
+                    // that has just exited.
+                    await stopHealthCheck(healthCheckTask)
                     logger.info("script provisioner finished")
                 case let .failed(error):
                     if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
@@ -560,23 +574,14 @@ struct Runner: Sendable {
         do {
             try await lifecycle.runPostRun(ssh: ssh)
         } catch {
-            if await handleStageFailure(error, stage: "postRun", healthCheckState: healthCheckState) {
-                await stopHealthCheck(healthCheckTask)
+            if await handleStageFailure(error, stage: "postRun", healthCheckState: nil) {
                 await shutdownCoordinator.cleanup(reason: "postRun failed")
                 return .ran
             }
-            await stopHealthCheck(healthCheckTask)
             await shutdownCoordinator.cleanup(reason: "postRun failed")
             throw error
         }
-        if let message = await healthCheckState.failureMessage() {
-            await scheduleRestart(reason: .healthCheckFailed(message))
-            await stopHealthCheck(healthCheckTask)
-            await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
-            return .ran
-        }
         await restartBackoff.reset()
-        await stopHealthCheck(healthCheckTask)
         await shutdownCoordinator.cleanup(reason: "runOnce complete")
         logger.debug("runOnce complete (vm=\(vmName))")
         return .ran

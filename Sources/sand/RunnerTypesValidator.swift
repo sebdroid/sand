@@ -25,10 +25,11 @@ extension ConfigValidator {
     }
 
     func validateOnly(_ only: [String], config: Config) -> [ConfigValidationIssue] {
-        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name)
+        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name) + config.script.map(\.name)
         let lowered = Set(known.map { $0.lowercased() })
+        let kinds = config.script.isEmpty ? "runner type or runners entry" : "runner type, runners entry or script entry"
         return only.filter { !lowered.contains($0.lowercased()) }.map { name in
-            .init(severity: .error, message: "--only: unknown runner type or runners entry '\(name)'; known: \(Self.list(known)).")
+            .init(severity: .error, message: "--only: unknown \(kinds) '\(name)'; known: \(Self.list(known)).")
         }
     }
 

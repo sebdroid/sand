@@ -513,8 +513,29 @@ struct Config: Decodable, Sendable {
             case github
         }
 
+        // A runners entry sets only run. A script entry also sets the rest, and its command reads its secrets from
+        // standard input, which is a pipe of its own rather than sand's.
         struct Script: Decodable, Sendable {
             let run: String
+            let secretNames: [String]
+            let drain: String?
+            let pipesInput: Bool
+
+            init(run: String, secretNames: [String] = [], drain: String? = nil, pipesInput: Bool = false) {
+                self.run = run
+                self.secretNames = secretNames
+                self.drain = drain
+                self.pipesInput = pipesInput
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.init(run: try container.decode(String.self, forKey: .run))
+            }
+
+            private enum CodingKeys: String, CodingKey {
+                case run
+            }
         }
 
         typealias GitHub = GitHubProvisionerConfig
