@@ -642,12 +642,13 @@ struct HostSetupFilesTests {
         ]))
     }
 
-    @Test func phaseStartEnablesTheJobBeforeItLoadsItAndStartsAgainASandStoppedByADrain() throws {
+    // A sand that launchd starts while the request is there drains at once, so the request goes before the job is
+    // enabled, and a refused start leaves a job that a stop disabled as it was.
+    @Test func phaseStartDeletesTheRequestBeforeItEnablesTheJobAndStartsAgainASandStoppedByADrain() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let start = bootstrap.body(of: "phase_start")
 
         #expect(Self.inOrder(start, [
-            "launchctl enable \"system/$runner_label\"",
             "if job_loaded \"$runner_label\" && state=$(runner_drain_state); then",
             "if [[ $state != draining ]]; then",
             "stopped after a drain; starting it again",
@@ -657,16 +658,59 @@ struct HostSetupFilesTests {
             "unload_job \"$runner_label\"",
             "else",
             "die \"$(draining_refusal)\"",
-            "if as_user test -e \"$(stop_request)\"; then",
-            "note \"removing $(stop_request), which kept sand from serving after a drain to stop\"",
+            "if as_user test -e \"$(stop_request)\"; then\n    note \"removing $(stop_request), which kept sand from serving after a drain to stop\"",
             "as_user rm -f \"$(stop_request)\"",
             "changed_parts \"$(running_state \"$was\")\" \"$(runner_state)\"",
+            "die \"$(restart_refusal \"its $runner_changes changed since it was started\" \"$runner_changes\")\"\n    fi\n  fi\n  launchctl enable \"system/$runner_label\"\n  if [[ -f $pf_plist ]]; then",
+            "reload_runner",
             "launchctl bootstrap system \"$runner_plist\"",
         ]))
+        #expect(start.filter { $0.contains("launchctl enable") && !Script.isComment($0) }.count == 1)
         #expect(Self.inOrder(bootstrap.body(of: "refuse_unasked_restart"), ["if state=$(runner_drain_state); then", "die \"$(draining_refusal)\"", "return 0", "changed_parts"]))
         #expect(Self.inOrder(bootstrap.body(of: "reload_runner"), ["! state=$(runner_drain_state) || die", "launchctl kill SIGHUP"]))
         #expect(bootstrap.body(of: "reload_outcome").contains { $0.contains("/ drain to stop: SIGHUP ignored; /") })
         #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["state = running", "if state=$(runner_drain_state); then", "has drained to a stop and serves nothing", "is draining to a stop"]))
+    }
+
+    // With no sand process the log cannot say whether sand drained, and enabling the job need not start it. With the
+    // request there and no drain logged, the process has not taken it yet and will drain. Either way start loads the job
+    // again, and when a drain asked for the stop, a serving sand would stop VMs that may still run its jobs.
+    @Test func phaseStartLoadsAgainAJobWhereNoSandServesAndRefusesWhileVMsFromItsDrainRun() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let start = bootstrap.body(of: "phase_start")
+
+        #expect(bootstrap.body(of: "runner_has_no_sand") == [
+            "runner_has_no_sand() {",
+            "  as_user test -e \"$(stop_request)\" || ! job_pid \"$runner_label\" >/dev/null",
+            "}",
+        ])
+        #expect(bootstrap.body(of: "refuse_vms_after_drain").filter { !Script.isComment($0) } == [
+            "refuse_vms_after_drain() {",
+            "  (( ! restart )) && as_user test -e \"$(stop_request)\" || return 0",
+            "  local vms",
+            "  vms=$(running_vms) || die \"$1, and tart list failed as $run_user; check tart list for VMs that may hold a job, and run --phase start --restart once their jobs have ended\"",
+            "  [[ -z $vms ]] || die \"$1, and these VMs still run: $vms; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\"",
+            "}",
+        ])
+        #expect(Self.inOrder(start, [
+            "die \"$(draining_refusal)\"",
+            "    fi\n  elif job_loaded \"$runner_label\" && runner_has_no_sand; then",
+            "    refuse_vms_after_drain \"$runner_label is loaded with no sand serving after a drain\"\n    note \"$runner_label is loaded but no sand serves in it; loading it again\"\n    unload_job \"$runner_label\"",
+            "  elif ! job_loaded \"$runner_label\"; then\n    refuse_vms_after_drain \"$runner_label is not loaded after a drain\"\n  fi\n  if as_user test -e \"$(stop_request)\"; then",
+            "launchctl enable \"system/$runner_label\"",
+            "    if job_loaded \"$runner_label\"; then\n      note \"$runner_label is already loaded and up to date\"",
+        ]))
+        // Phase all refuses before install for the same VMs, and not for changes to a job that start loads again anyway.
+        #expect(Self.inOrder(bootstrap.body(of: "refuse_unasked_restart"), [
+            "(( restart == 0 )) || return 0",
+            "  if ! job_loaded \"$runner_label\"; then\n    refuse_vms_after_drain \"$runner_label is not loaded after a drain\"\n    return 0\n  fi",
+            "die \"$(draining_refusal)\"",
+            "return 0",
+            "  if runner_has_no_sand; then\n    refuse_vms_after_drain \"$runner_label is loaded with no sand serving after a drain\"\n    return 0\n  fi\n  was=$(loaded_state \"$runner_label\") || return 0",
+        ]))
+        // The stop names the command that start then accepts for VMs left after a drain.
+        #expect(bootstrap.body(of: "stop_unloaded").contains { $0.contains("once their jobs have ended, run --phase start --restart, which cleans them up, and then --phase stop\"") })
+        #expect(bootstrap.body(of: "phase_stop").contains { $0.contains("so do not reboot before their jobs have ended. Then run --phase start --restart to serve again, which cleans them up\"") })
     }
 
     @Test func usageAndOptionsNameTheStopPhaseAndItsTimeout() throws {

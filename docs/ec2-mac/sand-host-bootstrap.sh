@@ -574,6 +574,22 @@ sand_pid() {
   print -r -- "$pid"
 }
 
+# For a loaded job whose process logged no drain since it started: true when it has no process, which launchd may not
+# start again while the job is disabled, or when the request is there, which sand-launch.sh or a sand that has not
+# reached it yet would take and drain at once. Loading the job again starts it, since KeepAlive implies RunAtLoad.
+runner_has_no_sand() {
+  as_user test -e "$(stop_request)" || ! job_pid "$runner_label" >/dev/null
+}
+
+# After a drain no sand may be left to take up VMs that still run a job, and the sand that start brings up would stop
+# them. $1 says how the job stands.
+refuse_vms_after_drain() {
+  (( ! restart )) && as_user test -e "$(stop_request)" || return 0
+  local vms
+  vms=$(running_vms) || die "$1, and tart list failed as $run_user; check tart list for VMs that may hold a job, and run --phase start --restart once their jobs have ended"
+  [[ -z $vms ]] || die "$1, and these VMs still run: $vms; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them"
+}
+
 # SIGUSR1's default action ends a process, so an older sand would end at once without cleaning up, and launchd would
 # start it again into serving. This asks the image that runs now, as its own start line names it, whether its
 # run --help knows the signal.
@@ -629,7 +645,7 @@ stop_unloaded() {
   local vms
   launchctl disable "system/$runner_label"
   vms=$(running_vms) || die "$runner_label is not loaded and is disabled now, but tart list failed as $run_user, so check for running VMs before a reboot"
-  [[ -z $vms ]] || die "$runner_label is not loaded, but these VMs still run: $vms; they may hold a job. It is disabled now; once their jobs have ended, run --phase start, which cleans them up, and then --phase stop"
+  [[ -z $vms ]] || die "$runner_label is not loaded, but these VMs still run: $vms; they may hold a job. It is disabled now; once their jobs have ended, run --phase start --restart, which cleans them up, and then --phase stop"
   note "$runner_label is not loaded and no VM runs; it is disabled now, so a reboot does not start it; run --phase start to serve again"
 }
 
@@ -691,7 +707,7 @@ phase_stop() {
   note "sand: $line"
   unload_job "$runner_label"
   vms=$(running_vms) || die "$runner_label is stopped and disabled, but tart list failed as $run_user, so check for running VMs before a reboot"
-  [[ -z $vms ]] || die "$runner_label is stopped and disabled, but these VMs still run: $vms; they may hold a job, so do not reboot before their jobs have ended. Run --phase start to serve again, which cleans them up"
+  [[ -z $vms ]] || die "$runner_label is stopped and disabled, but these VMs still run: $vms; they may hold a job, so do not reboot before their jobs have ended. Then run --phase start --restart to serve again, which cleans them up"
   note "$runner_label is stopped and disabled, so a reboot does not start it; run --phase start to serve again"
 }
 
@@ -1002,11 +1018,19 @@ pf_marker_fresh() {
 # A sand that watches its config reloads a changed sand.yml by itself, so that is no reason to refuse.
 refuse_unasked_restart() {
   (( restart == 0 )) || return 0
-  job_loaded "$runner_label" || return 0
+  if ! job_loaded "$runner_label"; then
+    refuse_vms_after_drain "$runner_label is not loaded after a drain"
+    return 0
+  fi
   require_runner_files
   local was changes blocked state
   if state=$(runner_drain_state); then
     [[ $state != draining ]] || die "$(draining_refusal)"
+    return 0
+  fi
+  # start loads such a job again, which applies every change.
+  if runner_has_no_sand; then
+    refuse_vms_after_drain "$runner_label is loaded with no sand serving after a drain"
     return 0
   fi
   was=$(loaded_state "$runner_label") || return 0
@@ -1050,8 +1074,6 @@ phase_start() {
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
   local runner_changes= pf_changes= was blocked config_changed= state
-  # A stop leaves the job disabled, and one that ended early may have left it so while sand still serves.
-  launchctl enable "system/$runner_label"
   if job_loaded "$runner_label" && state=$(runner_drain_state); then
     if [[ $state != draining ]]; then
       note "$runner_label stopped after a drain; starting it again"
@@ -1062,6 +1084,12 @@ phase_start() {
     else
       die "$(draining_refusal)"
     fi
+  elif job_loaded "$runner_label" && runner_has_no_sand; then
+    refuse_vms_after_drain "$runner_label is loaded with no sand serving after a drain"
+    note "$runner_label is loaded but no sand serves in it; loading it again"
+    unload_job "$runner_label"
+  elif ! job_loaded "$runner_label"; then
+    refuse_vms_after_drain "$runner_label is not loaded after a drain"
   fi
   if as_user test -e "$(stop_request)"; then
     note "removing $(stop_request), which kept sand from serving after a drain to stop"
@@ -1082,6 +1110,9 @@ phase_start() {
       die "$(restart_refusal "its $runner_changes changed since it was started" "$runner_changes")"
     fi
   fi
+  # A stop leaves the job disabled, and one that ended early may have left it so while sand still serves. The request
+  # is gone first, so a sand that launchd starts once the job is enabled serves.
+  launchctl enable "system/$runner_label"
   if [[ -f $pf_plist ]]; then
     if job_loaded "$pf_label"; then
       was=$(loaded_state "$pf_label") || was=$(pf_state)
