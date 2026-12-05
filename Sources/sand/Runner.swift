@@ -262,9 +262,16 @@ struct Runner: Sendable {
 
     // Only with an observer, a drain handle or a listening hook: the markers are read from run.sh's output and
     // passed on in order.
-    private func runListener(_ commands: [String], ssh: SSHClient, healthCheckState: HealthCheckState, secret: String, listening: (@Sendable () async -> Void)? = nil) async -> ProvisionerSequenceOutcome {
+    private func runListener(
+        _ commands: [String],
+        ssh: SSHClient,
+        healthCheckState: HealthCheckState,
+        healthCheckWait: HealthCheckWait,
+        secret: String,
+        listening: (@Sendable () async -> Void)? = nil
+    ) async -> ProvisionerSequenceOutcome {
         guard observer != nil || drain != nil || listening != nil else {
-            return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: .endsCommand)
+            return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: healthCheckWait)
         }
         let stream = RunnerMarkerStream()
         let forwarding = Task { [vmName, iteration, observer, drain] in
@@ -280,7 +287,7 @@ struct Runner: Sendable {
                 }
             }
         }
-        let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, healthCheckWait: .endsCommand)
+        let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, healthCheckWait: healthCheckWait)
         stream.finish()
         await forwarding.value
         switch outcome {
@@ -292,6 +299,33 @@ struct Runner: Sendable {
             break
         }
         return outcome
+    }
+
+    // A guest too busy to answer the health check may still finish its job, so while the VM runs and GitHub calls its
+    // runner busy, neither the session nor the VM ends, and GitHub is asked again every round. Returns once the VM may go.
+    private func waitWhileBusy(after message: String, live: LiveRegistration) async {
+        let teardown = VMTeardown(tart: tart, logger: logger)
+        guard await control.sessionHoldsJob, await teardown.isRunning(vmName) else {
+            return
+        }
+        logger.info("health check of \(vmName) failed during a job (\(message)); asking GitHub before the VM goes")
+        var wait = BusyWait(runner: live.name, vm: vmName)
+        while !Task.isCancelled {
+            let outcome = await live.ask()
+            guard outcome != .gone else {
+                return
+            }
+            wait.answered(outcome, at: live.clock.instant(), logger: logger)
+            do {
+                try await live.sleep(WarmRecords.retryInterval)
+            } catch {
+                return
+            }
+            wait.remind(at: live.clock.instant(), logger: logger)
+            guard await teardown.isRunning(vmName) else {
+                return
+            }
+        }
     }
 
     // After the prepare, so a pulled image's guest is known. The slot is kept until run() ends.
@@ -354,9 +388,7 @@ struct Runner: Sendable {
         }
         let healthCheckState = HealthCheckState()
         logger.debug("healthCheck task preparing (vm=\(name))")
-        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity) { [control] _ in
-            await control.terminateProvisioning()
-        }
+        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity)
         await control.setHealthCheckTask(healthCheckTask)
         func stopHealthCheck(_ task: Task<Void, Never>) async {
             logger.debug("healthCheck task cancel requested")
@@ -403,11 +435,11 @@ struct Runner: Sendable {
                 }
                 let runnerName = GitHubProvisioner.uniqueRunnerName(base: githubConfig.runnerName)
                 logger.info("register runner as \(runnerName) on \(github.host.webURL)")
-                let liveSleep: WarmLeftovers.Sleep = leftovers?.sleep ?? Runner.sleep
                 let live = LiveRegistration(
                     name: runnerName,
                     registrations: stopRegistrations ?? WarmRegistrations(service: github),
-                    sleep: liveSleep,
+                    sleep: leftovers?.sleep ?? Runner.sleep,
+                    clock: leftovers?.clock ?? .system,
                     logger: logger
                 )
                 // The coordinator tries again once the VM is gone.
@@ -468,7 +500,10 @@ struct Runner: Sendable {
                 if idLookup != nil {
                     listening = { await live.lookUpID() }
                 }
-                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret, listening: listening)
+                let healthCheckWait = HealthCheckWait.endsCommandAfter { message in
+                    await waitWhileBusy(after: message, live: live)
+                }
+                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait, secret: secret, listening: listening)
                 idLookup?.cancel()
                 // Cancelled work, such as a stop's, does not restart; a stop may have told the runner to report its job first.
                 if Task.isCancelled {
@@ -713,16 +748,18 @@ private actor LiveRegistration {
     let name: String
     let registrations: WarmRegistrations
     nonisolated let sleep: @Sendable (Duration) async throws -> Void
+    nonisolated let clock: DemandClock
     private let logger: Logger
     private var store: WarmRecordStore?
     private var id: Int?
     private var gone = false
     private var lookedUp = false
 
-    init(name: String, registrations: WarmRegistrations, sleep: @escaping @Sendable (Duration) async throws -> Void, logger: Logger) {
+    init(name: String, registrations: WarmRegistrations, sleep: @escaping @Sendable (Duration) async throws -> Void, clock: DemandClock, logger: Logger) {
         self.name = name
         self.registrations = registrations
         self.sleep = sleep
+        self.clock = clock
         self.logger = logger
     }
 
@@ -766,20 +803,28 @@ private actor LiveRegistration {
         }
     }
 
+    // GitHub refuses to delete a runner for a few seconds after its job ends. Such a runner keeps its record, which
+    // the slot's next round asks about again once the VM is gone.
     func deregister() async {
-        guard !gone else {
-            return
-        }
-        // GitHub refuses to delete a runner for a few seconds after its job ends. Such a runner keeps its record,
-        // which the slot's next round asks about again once the VM is gone.
-        switch await StopRule.apply(registration, registrations: registrations) {
+        switch await ask() {
         case .gone:
-            gone = true
-            logger.info("deregistered runner \(name)")
-            await store?.remove(vm: "")
+            break
         case .busy(let message), .retry(let message):
             logger.warning("failed to deregister runner \(name): \(message)")
         }
+    }
+
+    func ask() async -> StopOutcome {
+        guard !gone else {
+            return .gone
+        }
+        let outcome = await StopRule.apply(registration, registrations: registrations)
+        if outcome == .gone {
+            gone = true
+            logger.info("deregistered runner \(name)")
+            await store?.remove(vm: "")
+        }
+        return outcome
     }
 
     private var registration: RecordedRegistration {

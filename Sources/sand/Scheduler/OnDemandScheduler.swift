@@ -946,7 +946,6 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         guard !shuttingDown else {
             return
         }
-        let now = clock.instant()
         clients[index].snapshot = snapshot
         for (id, mark) in marks where mark.client == index && mark.recheckedAt <= startedAt {
             marks[id]?.pollSeen = true
@@ -962,7 +961,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         for (vm, tracked) in runners where isBusy(tracked.view.record.runnerName) {
             runners[vm]?.take = nil
             let tracker = tracked.tracker
-            Task { await tracker.seenBusy(takenAt: now) }
+            Task { await tracker.seenBusy(takenAt: startedAt) }
         }
         for (vm, warm) in warmRunners where isBusy(warm.runnerName) {
             warmRunners[vm]?.take = nil

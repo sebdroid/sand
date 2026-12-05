@@ -835,6 +835,48 @@ struct OnDemandSchedulerTests {
         #expect(f.log.count("tart stop") == 0)
     }
 
+    // The jobs endpoint lags, so a poll sent before the delete may still list the runner busy when it is answered
+    // after it, and that is no job taken after the delete.
+    @Test func aBusyNameInAPollSentBeforeTheDeleteDoesNotKeepTheVM() async throws {
+        let f = try await SchedulerFixture()
+        f.demand.setJobs([f.job(7001)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: Self.od1)
+        f.demand.setJobs([])
+        try await f.advance(.seconds(30))
+        try await f.advance(.seconds(210))
+
+        let open = Mutex(false)
+        let held = Mutex(0)
+        let demand = f.demand
+        f.demand.holdPolls {
+            // Only the held poll lists the runner busy; the polls after it no longer do.
+            guard held.withLock({ $0 += 1; return $0 }) == 1 else {
+                demand.setBusy([])
+                return
+            }
+            while !open.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+        f.manual.advance(by: .seconds(30))
+        await f.scheduler.tick()
+        try await f.waitFor("the poll before the delete") { held.withLock { $0 } == 1 }
+        f.manual.advance(by: .seconds(30))
+        await f.scheduler.tick()
+        try await f.waitFor("the idle stop") { f.log.count("DELETE 42") == 1 }
+        try await f.waitForVetoWindow(Self.od1)
+
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        open.withLock { $0 = true }
+        try await f.settlePolls()
+        try await f.advance(.seconds(10))
+
+        try await f.waitForPhase(Self.od1, nil)
+        #expect(f.lines.count("took a job after its runner was deleted") == 0)
+        #expect(f.sessions.session(1).terminated)
+    }
+
     @Test func aRunnerStoppedWhileItRegistersServesNoNewJob() async throws {
         let f = try await SchedulerFixture()
         let open = Mutex(false)

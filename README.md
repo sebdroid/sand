@@ -333,6 +333,8 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 
 sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a second `sand run` with on-demand routes on the same Mac exits 78. It records its warm runners in `~/.local/state/sand/warm/`. After a kill or a crash, the next start waits for the job of a recorded runner that is still busy before it removes that VM, and logs which runner it waits for. [How sand works](docs/how-sand-works.md#on-demand-runners) covers the cleanup after a stop.
 
+While sand keeps a VM, warm or on demand, because GitHub calls its runner busy or cannot be reached, it logs how long it has waited every 10 minutes, and from 6 hours on, GitHub's default job timeout, it also warns once an hour and names `tart delete <vm>`.
+
 ### Checking the job queue
 
 `sand doctor --jobs` reads each server's queue once, the way `sand run` does, and changes nothing on GitHub. It prints each App installation's permissions next to the ones sand needs, and each queued job with the route it would get or the reason it gets none. It exits 1 when a server cannot be reached or an installation is missing, suspended or short of a permission, but not for a job that no route matches, because other runners' jobs share the queue. It also warns when one round through the watched repositories takes longer than five minutes, because a queued job can wait that long before sand sees it.
@@ -433,7 +435,7 @@ runners:
       command: "true"
 ```
 
-Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay.
+Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
 
 ### Stopping after a number of runs
 

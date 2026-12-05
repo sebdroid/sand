@@ -150,6 +150,7 @@ final class WarmLeftoverFixture: Sendable {
     let leftovers: WarmLeftovers
     let drain: WarmDrainHandle
     let runner: Runner
+    private let probeFails = OnceFlag()
 
     init(
         registration: Registration = .jit,
@@ -158,7 +159,8 @@ final class WarmLeftoverFixture: Sendable {
         calls: StateFileCalls = .system,
         slots: MacOSSlots? = nil,
         adopted: MacOSSlots.Holder? = nil,
-        askSleeps: SleepGate? = nil
+        askSleeps: SleepGate? = nil,
+        healthCheckDelay: TimeInterval = 3_600
     ) throws {
         lines = try LogLines()
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, log: log)
@@ -172,6 +174,12 @@ final class WarmLeftoverFixture: Sendable {
         directory = WarmRecords.directory(stateDirectory: state)
         let cache = try verifiedRunnerCache(in: root)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+        host.onExec("probe-health") { [probeFails] _ in
+            if probeFails.isSet {
+                throw sshFailure(exitCode: 255)
+            }
+            return succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n")
+        }
         host.onStart("echo \"Runner configured") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         host.onStart(registration == .script ? "run-job" : "run.sh", withLines: { [sessions] _, lines in sessions.handle(lines) })
         let quiet = Logger(label: "test", minimumLevel: .critical)
@@ -197,7 +205,7 @@ final class WarmLeftoverFixture: Sendable {
             preRun: nil,
             postRun: nil,
             stopAfter: stopAfter,
-            healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+            healthCheck: Config.HealthCheck(command: "probe-health", interval: 0.01, delay: healthCheckDelay)
         )
         coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: hostLogger)
         lock = WarmVMLock(directory: directory, vm: Self.vm)
@@ -258,6 +266,11 @@ final class WarmLeftoverFixture: Sendable {
 
     func stopLeftover() {
         host.place(Self.vm, running: false)
+    }
+
+    /// From now on every health probe fails as a guest that does not answer, so the check fails after three.
+    func failHealthProbes() {
+        probeFails.set()
     }
 
     @discardableResult
@@ -344,7 +357,7 @@ struct WarmLeftoverTests {
 
         #expect(f.count("tart stop") == 0 && f.count("tart delete") == 0 && f.count("tart clone") == 0)
         #expect(f.host.isRunning(Fixture.vm))
-        #expect(f.lines.count("waiting for runner slot-0a1b2 in leftover VM slot to finish its job before booting a new VM") == 1)
+        #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: Runner slot-0a1b2 is currently running a job") == 1)
         #expect(f.records.first?.phase == "kept")
 
         f.sleeps.release()
@@ -360,6 +373,25 @@ struct WarmLeftoverTests {
         #expect(!f.exists(url))
         session.end(exitCode: 0)
         try await task.value
+    }
+
+    @Test func theWaitForALeftoverSaysEveryTenMinutesHowLongItHasWaited() async throws {
+        let f = try Fixture()
+        f.registrations.onDelete(.busy("running a job"))
+        try await f.leftover()
+        try f.write(warmRecord())
+        let task = f.start()
+        for _ in 0..<20 {
+            try await f.waitForWait()
+            f.sleeps.release()
+        }
+        try await f.waitForWait()
+
+        #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: running a job") == 1)
+        #expect(f.lines.count("[debug] host.slot keeping VM slot while GitHub says runner slot-0a1b2 is busy: running a job") == 20)
+        #expect(f.lines.count("[info] host.slot still waiting for runner slot-0a1b2 in VM slot (10m); GitHub last said it is busy: running a job") == 1)
+        task.cancel()
+        _ = await task.result
     }
 
     @Test func aBusyRunnerWhoseVMStopsLetsTheSlotBootAndIsDeletedLater() async throws {
