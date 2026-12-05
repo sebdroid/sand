@@ -230,6 +230,13 @@ struct RunSetup: Sendable {
         // Only a guest known to be macOS reserves at start. One known only after its pull, such as a Linux image not
         // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
+        if config.resolvedMemoryCheck {
+            for line in MemoryPlan(config: config, detector: guestDetector, host: hostMemory, only: only).startLines {
+                logger.log(line.level, line.text)
+            }
+        } else {
+            logger.info(MemoryPlan.checkOffLine)
+        }
         // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
         let memory = config.resolvedMemoryCheck ? MemoryBudget(
             budgetMb: hostMemory.budgetMb(reserveGb: config.hostMemoryReserveGb),

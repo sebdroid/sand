@@ -7,8 +7,16 @@ struct Validate: ParsableCommand {
     var config: String?
     @Option(name: .long, help: "Check this Mac as serving only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
+    @Option(name: .long, help: "Check memory as for a Mac with this many GB, instead of this Mac.")
+    var hostMemoryGb: Int?
     @OptionGroup
     var logLevel: LogLevelOptions
+
+    func validate() throws {
+        if let hostMemoryGb, hostMemoryGb < 1 {
+            throw ValidationError("--host-memory-gb must be 1 or more.")
+        }
+    }
 
     func run() throws {
         try run(lookup: ConfigLookup())
@@ -26,18 +34,14 @@ struct Validate: ParsableCommand {
             throw failure
         }
         let detector = GuestOSDetector()
-        let validator = ConfigValidator(detector: detector)
-        let issues = validator.validate(config)
-            + validator.validateOnly(only, config: config)
-            + validator.validateMacOSGuests(config, only: only)
-            + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
+        let issues = issues(config, path: path, detector: detector)
         let failed = issues.contains { $0.severity == .error }
         print(Self.heading(issues: issues, location: location))
         for issue in issues {
             print("- [\(issue.severity.rawValue)] \(issue.message)")
         }
         if !failed, RouteTable.shown(for: config) {
-            let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only)
+            let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only, memory: RouteTable.memory(config, detector: detector))
             if !table.isEmpty {
                 print("")
                 table.forEach { print($0) }
@@ -46,6 +50,16 @@ struct Validate: ParsableCommand {
         if failed {
             throw ExitCode(1)
         }
+    }
+
+    func issues(_ config: Config, path: String, detector: GuestOSDetector) -> [ConfigValidationIssue] {
+        let validator = ConfigValidator(detector: detector)
+        let host = hostMemoryGb.map { HostMemory(physicalMb: HostMemory.mb(gb: $0)) } ?? .thisMac
+        return validator.validate(config)
+            + validator.validateOnly(only, config: config)
+            + validator.validateMacOSGuests(config, only: only)
+            + validator.validateMemory(config, detector: detector, host: host, only: only)
+            + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.

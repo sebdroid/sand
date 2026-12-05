@@ -296,7 +296,8 @@ struct RunTests {
 
         let off = try await s.make(try s.config(Self.mixed + "\nmemoryCheck: false\n"))
         #expect(off.runners.allSatisfy { $0.memory == nil })
-        #expect(s.lines.count("memory") == 0)
+        #expect(s.lines.count("memory for guests") == 2)
+        #expect(s.lines.count("memoryCheck is off, so sand does not add up the memory of its VMs") == 1)
         off.close()
     }
 

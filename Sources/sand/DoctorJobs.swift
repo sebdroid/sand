@@ -19,12 +19,13 @@ enum DoctorJobs {
         auth: (DemandCredential) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
-        stateDirectory: URL? = nil
+        stateDirectory: URL? = nil,
+        memory: (host: HostMemory, detector: GuestOSDetector)? = nil
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         guard let config, !configIssues.contains(where: { $0.severity == .error }) else {
             return ([skippedLine], [])
         }
-        return await run(config: config, session: session, auth: auth, guest: guest, clock: clock, stateDirectory: stateDirectory)
+        return await run(config: config, session: session, auth: auth, guest: guest, clock: clock, stateDirectory: stateDirectory, memory: memory)
     }
 
     static func run(
@@ -34,13 +35,18 @@ enum DoctorJobs {
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         stateDirectory: URL? = nil,
-        isRunning: (Int32) -> Bool = DoctorJobs.isRunning
+        isRunning: (Int32) -> Bool = DoctorJobs.isRunning,
+        memory: (host: HostMemory, detector: GuestOSDetector)? = nil
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         let saved = stateDirectory.map { SavedState.read(directory: $0, isRunning: isRunning) }
+        var held: SavedMemory?
+        if let memory, config.resolvedMemoryCheck, case let .found(state, writerRunning: true) = saved {
+            held = SavedMemory(config: config, state: state, host: memory.host, detector: memory.detector, guest: guest)
+        }
         var report = Report()
-        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, report: &report)
+        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, report: &report)
         if let saved, let stateDirectory {
-            describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), report: &report)
+            describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), memory: held, report: &report)
         }
         return (report.lines, report.issues)
     }
@@ -52,6 +58,7 @@ enum DoctorJobs {
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         saved: SavedState?,
+        memory: SavedMemory?,
         report: inout Report
     ) async {
         let keys: [DemandClientKey]
@@ -67,7 +74,7 @@ enum DoctorJobs {
         }
         var pacing: Pacing?
         if case let .found(state, writerRunning: true) = saved {
-            pacing = Pacing(state: state, routes: config.routes(guest: guest))
+            pacing = Pacing(state: state, routes: config.routes(guest: guest), memory: memory)
         }
         report.line("- github jobs:")
         for key in keys {
@@ -290,7 +297,7 @@ enum DoctorJobs {
     }
 
     // Delays and backoffs hold boots back only while their sand run lives, so a dead writer's are left out.
-    private static func describe(_ saved: SavedState, path: String, now: Date, report: inout Report) {
+    private static func describe(_ saved: SavedState, path: String, now: Date, memory: SavedMemory?, report: inout Report) {
         let state: OnDemandState
         let writerRunning: Bool
         switch saved {
@@ -325,6 +332,9 @@ enum DoctorJobs {
         }
         guard writerRunning else {
             return
+        }
+        if let memory {
+            report.line("    \(memory.line)")
         }
         func until(_ date: Date) -> String {
             date > now ? "until \(clockTime(date))" : "ended \(clockTime(date))"
@@ -489,10 +499,49 @@ private enum SavedState {
     }
 }
 
+// The memory a running sand run holds, worked out from the config's warm entries and each recorded VM's own
+// config.json, without running Tart.
+private struct SavedMemory {
+    let budgetMb: Int
+    let warmMb: Int
+    let recorded: [(vm: String, mb: Int)]
+    let routeSizes: [Int?]
+
+    init(config: Config, state: OnDemandState, host: HostMemory, detector: GuestOSDetector, guest: (Config.VM) -> GuestOS?) {
+        let plan = MemoryPlan(config: config, detector: detector, host: host)
+        budgetMb = plan.budgetMb
+        warmMb = plan.warmMb
+        recorded = state.runners.filter { $0.phase != "vmGone" }.sorted { $0.vm < $1.vm }.compactMap { record in
+            detector.memoryMb(vmNamed: record.vm).map { (record.vm, $0) }
+        }
+        routeSizes = config.routes(guest: guest).map { route in
+            MemoryPlan.vm(of: route, config: config).flatMap { detector.memoryMb(for: $0).mb }
+        }
+    }
+
+    var heldMb: Int {
+        warmMb + recorded.map(\.mb).reduce(0, +)
+    }
+
+    var line: String {
+        let runners = recorded.map { "\($0.vm) \(MemoryText.describe($0.mb))" }
+        let parts = ["warm \(MemoryText.describe(warmMb))"] + (runners.isEmpty ? [] : [runners.joined(separator: ", ")])
+        return "memory: sand run holds \(MemoryText.part(heldMb, of: budgetMb)) for guests (\(parts.joined(separator: "; ")))"
+    }
+
+    func note(route index: Int) -> String? {
+        guard routeSizes.indices.contains(index), let need = routeSizes[index], need > budgetMb - heldMb else {
+            return nil
+        }
+        return "needs \(MemoryText.describe(need)), \(MemoryText.describe(max(0, budgetMb - heldMb))) of \(MemoryText.describe(budgetMb)) for guests free now"
+    }
+}
+
 // The boot delays and backoffs a running sand run holds, to show next to the jobs they hold back.
 private struct Pacing {
     let state: OnDemandState
     let routes: [RunnerRoute]
+    let memory: SavedMemory?
 
     func notes(for job: DemandJob, apiURL: String, now: Date) -> String {
         guard case let .matched(index, scope) = job.match, routes.indices.contains(index) else {
@@ -510,6 +559,9 @@ private struct Pacing {
         let registration = PacingKey.registration(route.name, scope: ScopeKey(apiURL: apiURL, scope: scope.lowercased))
         if let backoff = active(registration, now: now) {
             notes.append("registration at \(DoctorJobs.describe(scope)) backs off until \(DoctorJobs.clockTime(backoff.until)): \(backoff.lastError)")
+        }
+        if let note = memory?.note(route: index) {
+            notes.append(note)
         }
         return notes.map { "; " + $0 }.joined()
     }

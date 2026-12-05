@@ -1,13 +1,30 @@
 import Foundation
 
-// What sand validate prints after the issues: every route grouped by server, two lines each,
-// so a row stays readable in an 80-column terminal.
+// What sand validate prints after the issues: every route grouped by server, two lines each, the second with its
+// labels and memory, so a row stays readable in an 80-column terminal.
 enum RouteTable {
     static func shown(for config: Config) -> Bool {
         !config.runnerTypes.isEmpty || !config.script.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
     }
 
-    static func lines(_ config: Config, routes: [RunnerRoute], only: [String] = []) -> [String] {
+    // Each route's memory as the table shows it, or nil while memoryCheck is off.
+    static func memory(_ config: Config, detector: GuestOSDetector) -> ((RunnerRoute) -> String)? {
+        guard config.resolvedMemoryCheck else {
+            return nil
+        }
+        return { route in
+            switch MemoryPlan.vm(of: route, config: config).map(detector.memoryMb(for:)) {
+            case .known(let mb, _)?:
+                return MemoryText.describe(mb)
+            case .notPulled?:
+                return "known once pulled"
+            case .unreadable?, nil:
+                return "unknown"
+            }
+        }
+    }
+
+    static func lines(_ config: Config, routes: [RunnerRoute], only: [String] = [], memory: ((RunnerRoute) -> String)? = nil) -> [String] {
         let served = routes.filter { Config.serves($0.name, only: only) }
         var lines: [String] = []
         for (index, server) in config.github.enumerated() {
@@ -23,7 +40,7 @@ enum RouteTable {
                 header += ", app \(app)"
             }
             header += ", polls every \(config.pollInterval(for: server))"
-            lines += ["", header] + block(rows.map { ($0, $0.targetsText) })
+            lines += ["", header] + block(rows.map { ($0, $0.targetsText) }, memory: memory)
         }
         let runners = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }
         if !runners.isEmpty {
@@ -33,7 +50,7 @@ enum RouteTable {
                 }
                 return (scriptRoute(runner, index: index), "script")
             }
-            lines += ["", "runners"] + block(rows)
+            lines += ["", "runners"] + block(rows, memory: memory)
         }
         let scripts = config.script.filter { Config.serves($0.name, only: only) }
         if !scripts.isEmpty {
@@ -52,7 +69,7 @@ enum RouteTable {
         return lines.isEmpty ? [] : ["Routes:"] + lines
     }
 
-    private static func block(_ rows: [(route: RunnerRoute, targets: String)]) -> [String] {
+    private static func block(_ rows: [(route: RunnerRoute, targets: String)], memory: ((RunnerRoute) -> String)?) -> [String] {
         let nameWidth = rows.map(\.route.name.count).max() ?? 0
         let targetWidth = rows.map(\.targets.count).max() ?? 0
         let capWidth = rows.map { caps($0.route).count }.max() ?? 0
@@ -62,7 +79,11 @@ enum RouteTable {
             if route.isOnDemand {
                 first += String(repeating: " ", count: capWidth - caps(route).count) + "  idle \(route.idleTimeout)"
             }
-            return route.labels.isEmpty ? [first] : [first, "\(indent)labels \(route.labels.joined(separator: ", "))"]
+            var second = route.labels.isEmpty ? [] : ["labels \(route.labels.joined(separator: ", "))"]
+            if let memory {
+                second.append("memory \(memory(route))")
+            }
+            return [first] + (second.isEmpty ? [] : ["\(indent)\(second.joined(separator: "; "))"])
         }
     }
 

@@ -266,6 +266,15 @@ final class ConfigValidator {
         return issues
     }
 
+    // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked with the check off or
+    // a reserve that is an error.
+    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostMemory = .thisMac, only: [String] = []) -> [ConfigValidationIssue] {
+        guard config.resolvedMemoryCheck, !Self.memoryKeyIssues(config).contains(where: { $0.severity == .error }) else {
+            return []
+        }
+        return MemoryPlan(config: config, detector: detector, host: host, only: only).issues
+    }
+
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
         if !run.softnet, !run.softnetAllow.isEmpty || !run.softnetBlock.isEmpty {
             issues.append(.init(severity: .error, message: "vm.run.softnetAllow/softnetBlock require vm.run.softnet: true."))
