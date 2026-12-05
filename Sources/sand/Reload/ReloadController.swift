@@ -117,10 +117,10 @@ actor ReloadController {
         private let state = Mutex<(continuation: AsyncStream<Event>.Continuation?, pendingHangups: Int)>((nil, 0))
 
         func attach(_ continuation: AsyncStream<Event>.Continuation) -> Int {
-            state.withLock {
-                $0.continuation = continuation
-                defer { $0.pendingHangups = 0 }
-                return $0.pendingHangups
+            state.withLock { current in
+                current.continuation = continuation
+                defer { current.pendingHangups = 0 }
+                return current.pendingHangups
             }
         }
 
