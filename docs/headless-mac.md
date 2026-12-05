@@ -172,13 +172,18 @@ security unlock-keychain -p '' "$keychain"
 security set-keychain-settings "$keychain" || print -u2 "sand-launch: could not turn off the lock timeout of $keychain (status $?); VMs may fail to start once it locks"
 trap - EXIT
 
+if [[ ${1:-} == prepare ]]; then
+  shift
+  exec /usr/local/bin/sand prepare --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+fi
+
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
 [[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
 exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
 ```
 
-The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself. Given `prepare` as its first argument, it runs `sand prepare` on the same config instead.
 
 Install the wrapper:
 
@@ -186,10 +191,10 @@ Install the wrapper:
 sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-launch.sh /usr/local/libexec/sand/sand-launch.sh
 ```
 
-If you would rather pull every image the config names now than while the first job waits, run the wrapper once as the run user with `--dry-run`, which checks the config and pulls missing images without booting a VM. It also creates the run user's login keychain, as the job would. The pull takes a while, because each image is tens of gigabytes:
+If you would rather pull every image the config names now than while the first job waits, run the wrapper once as the run user with `prepare`, which checks the config and pulls missing images without booting a VM. It also creates the run user's login keychain, as the job would. The pull takes a while, because each image is tens of gigabytes:
 
 ```sh
-sudo -u "$SAND_USER" -H env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/local/libexec/sand/sand-launch.sh --dry-run
+sudo -u "$SAND_USER" -H env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/local/libexec/sand/sand-launch.sh prepare
 ```
 
 ## 4. Install and start the launchd job
@@ -416,7 +421,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `configure`: `fill_runner_prefix` | Replaces `@RUNNER_PREFIX@` in the config | The `sed` line in that block |
 | `configure`: `check_key_route` | Stops when the config names its key in another way than `--key-route` says | Check that the config names the key with `privateKeyPath` when step 2 installs a key file, and with `privateKeyCommand` when it does not |
 | `configure`: `place_file` | Writes `sand.yml` with mode 600 and the key with mode 400 as the run user, in folders it makes | [Step 2](#2-put-the-config-and-key-in-the-run-users-home) |
-| `configure`: `sand validate` and `sand-launch.sh --dry-run` | Checks the config as the run user, then pulls missing images | Step 2, then the optional pull in step 3 |
+| `configure`: `sand validate` and `sand-launch.sh prepare` | Checks the config as the run user, then pulls missing images | Step 2, then the optional pull in step 3 |
 | `start`: `sand-pf-load.sh` and the metadata block's job | Puts the rules in force and loads their job before the runner job | Installing the block by hand |
 | `start`: the runner job, `reload_runner`, `unload_job` | Loads the job, or applies changed files with a SIGHUP for `--reload` or a restart for `--restart` | Step 4, [Reload](#reload) and [Stop and restart](#stop-and-restart) |
 | `start`: `runner_drain_state`, `runner_has_no_sand`, `refuse_vms_after_drain` | After a drain to a stop, refuses while sand still drains or while VMs from the drain still run, then deletes the request and enables the job before it loads it | The commands that serve again under Drain to a stop |

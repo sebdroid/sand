@@ -1007,8 +1007,8 @@ phase_configure() {
   [[ -z $config_source ]] || place_file "$work/sand.yml" "$config" 600
   note "validating $config"
   as_user sand validate --config "$config"
-  note "pulling missing images (sand run --dry-run)"
-  as_user "$libexec_dir/sand-launch.sh" --dry-run
+  note "pulling missing images (sand prepare)"
+  as_user "$libexec_dir/sand-launch.sh" prepare
   note "configure done"
 }
 

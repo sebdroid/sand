@@ -138,6 +138,49 @@ struct HostSetupFilesTests {
         #expect(launch.contains("stopped with status $st while $step"))
     }
 
+    // The setup script pulls images through the wrapper, so that sand prepare reads the env file and finds the login
+    // keychain unlocked as the job's sand run does. The copy runs sand and security as fakes; PATH leaves out /usr/bin.
+    @Test(arguments: [
+        (["prepare", "--log-level", "debug"], ["prepare", "--config", "@HOME@/sand.yml", "--log-level", "debug"]),
+        ([], ["run", "--watch-config", "--config", "@HOME@/sand.yml"]),
+    ])
+    func theWrapperRunsSandPrepareOnTheJobsConfigWhenAskedAndSandRunOtherwise(_ arguments: [String], expected: [String]) throws {
+        let folder = try TemporaryFolders.make("wrapper")
+        let bin = folder.appendingPathComponent("bin")
+        let home = folder.appendingPathComponent("home")
+        let called = folder.appendingPathComponent("called")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let fakes = [
+            "security": "#!/bin/sh\nexit 0\n",
+            "sand": "#!/bin/sh\n[ \"$1 $2\" = \"run --help\" ] && { echo '--watch-config'; exit 0; }\nfor a in \"$@\"; do echo \"$a\"; done > '\(called.path)'\n",
+        ]
+        for (name, text) in fakes {
+            let url = bin.appendingPathComponent(name)
+            try Data(text.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
+        #expect(wrapper.components(separatedBy: "/usr/local/bin/sand ").count == 4)
+        let copy = folder.appendingPathComponent("sand-launch.sh")
+        try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").write(to: copy, atomically: true, encoding: .utf8)
+
+        let result = try Self.run("/bin/zsh", [copy.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
+
+        #expect(result.status == 0, "\(result.output)")
+        let recorded = try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(recorded == expected.map { $0.replacingOccurrences(of: "@HOME@", with: home.path) })
+    }
+
+    @Test func theConfigurePhasePullsImagesWithSandPrepareThroughTheWrapper() throws {
+        let configure = try Script("sand-host-bootstrap.sh").body(of: "phase_configure")
+        let wrapper = try Script("sand-launch.sh")
+
+        #expect(Self.inOrder(configure, ["as_user sand validate --config \"$config\"", "note \"pulling missing images (sand prepare)\"", "as_user \"$libexec_dir/sand-launch.sh\" prepare"]))
+        #expect(!configure.contains { $0.contains("--dry-run") })
+        #expect(Self.inOrder(wrapper.lines, ["trap - EXIT", "if [[ ${1:-} == prepare ]]; then", "exec /usr/local/bin/sand prepare --config \"${SAND_CONFIG:-$HOME/sand.yml}\" \"$@\"", "exec /usr/local/bin/sand run $watch "]))
+    }
+
     @Test func theWrapperNoLongerSetsTheLoginKeychainWhichExitsSilentlyForAUserWithNoSession() throws {
         let launch = try Script("sand-launch.sh")
 
