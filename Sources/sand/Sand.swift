@@ -86,14 +86,15 @@ struct Run: AsyncParsableCommand {
         started(snapshot)
         let only = only
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let restartArguments = CommandLine.arguments
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
             checker: FullReloadCheck(
                 base: ReloadCheck(only: only, guestDetector: guestDetector, stateDirectory: stateDirectory, logger: reloadLogger),
-                child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner) }
+                child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner, restartArguments: restartArguments) }
             ),
-            launchPath: launchPath ?? CommandLine.arguments.first ?? "sand",
+            launchPath: launchPath ?? restartArguments.first ?? "sand",
             rejected: start.rejected,
             logger: reloadLogger
         )
@@ -123,7 +124,7 @@ struct Run: AsyncParsableCommand {
             guardReplacement: { signalHandler.replaceProcess($0) },
             waitForShutdown: { await signalHandler.waitForShutdown() },
             launchPath: launchPath,
-            arguments: CommandLine.arguments,
+            arguments: restartArguments,
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
             started: started,
