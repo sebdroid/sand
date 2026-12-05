@@ -209,6 +209,7 @@ struct ConfigValidatorTests {
 
     private func shareIssues(
         share: Bool? = true,
+        shareLayout: RunnerShare.Layout? = nil,
         github: Bool = true,
         host: String = "/tmp/sand-cache",
         guest: String? = "macos",
@@ -225,7 +226,7 @@ struct ConfigValidatorTests {
                 source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
                 hardware: nil,
                 mounts: mounts,
-                cache: Config.Cache(hostPath: host, name: nil, share: share),
+                cache: Config.Cache(hostPath: host, name: nil, share: share, shareLayout: shareLayout),
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,
@@ -285,6 +286,43 @@ struct ConfigValidatorTests {
         #expect(try shareIssues(share: false, mounts: writable) == [])
     }
 
+    @Test func shareLayoutNeedsTheShare() throws {
+        let refused = ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together.")
+        for layout in RunnerShare.Layout.allCases {
+            #expect(try shareIssues(shareLayout: layout) == [])
+            #expect(try shareIssues(shareLayout: layout, guest: "linux") == [])
+            #expect(try shareIssues(share: false, shareLayout: layout) == [refused])
+            #expect(try shareIssues(share: nil, shareLayout: layout) == [refused])
+        }
+        #expect(try shareIssues(share: nil) == [])
+        #expect(try shareIssues(share: false, shareLayout: .copy, github: false) == [
+            .init(severity: .warning, message: "runner runner-1: vm.cache is set but provisioner is not github; cache will be ignored."),
+            refused,
+        ])
+    }
+
+    @Test func shareLayoutLoadsEachValueAndRefusesOthers() throws {
+        func yaml(_ value: String) -> String {
+            """
+            runners:
+              - name: slot
+                vm:
+                  source: { type: local, name: golden }
+                  guest: macos
+                  cache: { host: /tmp/sand-cache, share: true, shareLayout: \(value) }
+                provisioner: { type: script, config: { run: "true" } }
+            """
+        }
+        for layout in RunnerShare.Layout.allCases {
+            let config = try Config.load(path: writeTempFile(contents: yaml(layout.rawValue), suffix: ".yml").path)
+            #expect(config.runners.first?.vm.cache?.shareLayout == layout)
+            #expect(config.runners.first?.vm.cache?.runnerShareLayout == layout)
+        }
+        let path = try writeTempFile(contents: yaml("full"), suffix: ".yml").path
+        let failure = #expect(throws: CommandFailure.self) { try Config.loadForCommand(path: path) }
+        #expect(failure?.problems == ["\(path): runners[0].vm.cache.shareLayout: expected mixed, copy or links, found full"])
+    }
+
     @Test func theFullFixtureSetsShareToNoEffect() throws {
         let fixture = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -292,10 +330,13 @@ struct ConfigValidatorTests {
             .deletingLastPathComponent()
             .appendingPathComponent("fixtures/sample_full_config.yml")
         let text = try String(contentsOf: fixture, encoding: .utf8)
-        #expect(text.contains("        share: false\n"))
-        let without = try writeTempFile(contents: text.replacingOccurrences(of: "        share: false\n", with: ""), suffix: ".yml")
+        let keys = "        share: false\n        shareLayout: null\n"
+        #expect(text.contains(keys))
+        let without = try writeTempFile(contents: text.replacingOccurrences(of: keys, with: ""), suffix: ".yml")
         let withKey = try Config.load(path: fixture.path)
+        #expect(withKey.keyIssues == [])
         #expect(withKey.runners.compactMap { $0.vm.cache?.share } == [false])
+        #expect(withKey.runners.allSatisfy { $0.vm.cache?.shareLayout == nil })
         #expect(ConfigValidator().validate(withKey).map(\.message) == ConfigValidator().validate(try Config.load(path: without.path)).map(\.message))
     }
 }

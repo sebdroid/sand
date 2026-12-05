@@ -442,6 +442,9 @@ final class ConfigValidator {
                 message: "vm.cache is set but provisioner is not github; cache will be ignored."
             ))
         }
+        if cache.shareLayout != nil, !cache.sharesRunner {
+            issues.append(.init(severity: .error, message: "vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together."))
+        }
         let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if hostPath.isEmpty {
             issues.append(.init(severity: .error, message: "vm.cache.host must not be empty."))

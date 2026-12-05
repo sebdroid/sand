@@ -185,6 +185,34 @@ struct ConfigKeysTests {
             .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.shared'; did you mean 'vm.cache.share'?")
         ])
     }
+
+    @Test func cacheShareLayoutIsKnownWhereverShareIs() throws {
+        let yaml = """
+        defaults:
+          vm: { cache: { host: /tmp/sand-cache, share: true, %@: copy } }
+        runnerTypes:
+          - name: ubuntu
+            vm:
+              source: { type: local, name: ubuntu }
+              cache: { host: /tmp/sand-cache, share: true, %@: links }
+        runners:
+          - name: slot
+            vm:
+              source: { type: local, name: golden }
+              cache: { host: /tmp/sand-cache, share: true, %@: mixed }
+            provisioner: { type: script, config: { run: "true" } }
+        """
+        let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "%@", with: "shareLayout")).path)
+        #expect(config.keyIssues == [])
+        #expect(config.defaults?.vm?.cache?.shareLayout == .copy)
+        #expect(config.runnerTypes.first?.vm?.cache?.shareLayout == .links)
+        #expect(config.runners.first?.vm.cache?.shareLayout == .mixed)
+        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "sharelayout")) == [
+            .init(severity: .error, message: "defaults: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
+            .init(severity: .error, message: "runnerType ubuntu: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
+        ])
+    }
 }
 
 @Suite(.removesTemporaryFolders)

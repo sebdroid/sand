@@ -185,7 +185,7 @@ struct VMLifecycle: Sendable {
     // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
     // failure here means no share and today's copy, never a VM without a runner.
     func prepareRunnerShare(name: String) async throws -> RunnerShare? {
-        guard config.provisioner.type == .github, config.vm.cache?.sharesRunner == true else {
+        guard config.provisioner.type == .github, let cache = config.vm.cache, cache.sharesRunner else {
             return nil
         }
         guard let guest = guestDetector.guest(for: config.vm) else {
@@ -202,8 +202,9 @@ struct VMLifecycle: Sendable {
             let tarball = try await resolveVerifiedTarball(platform: platform)
             let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
             try Task.checkCancellation()
-            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath)")
-            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath)
+            let layout = cache.runnerShareLayout
+            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
+            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
         } catch where error is CancellationError || Task.isCancelled {
             throw CancellationError()
         } catch {
@@ -260,7 +261,7 @@ struct VMLifecycle: Sendable {
     // An ssh exit of 255 that outlasts the retries means SSH itself is down, and the copy would fail the same way.
     private func assembleFromShare(_ share: RunnerShare, ssh: SSHClient) async throws -> Bool {
         do {
-            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest), ssh: ssh, stage: "runner share")
+            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, layout: share.layout), ssh: ssh, stage: "runner share")
             logIfNonEmpty(label: "stdout (runner share)", text: result?.stdout ?? "")
             logger.info("runner \(share.version) put together from the read-only share")
             return true

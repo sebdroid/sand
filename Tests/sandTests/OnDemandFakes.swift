@@ -270,14 +270,15 @@ final class OnDemandFixture: Sendable {
     let job: QueuedJob
     private let healthy = HealthFlag()
 
-    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `share`, `guest` and
-    /// `mounts` go into the VM's config, and `uname` is what the guest answers.
+    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `share`, `shareLayout`,
+    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers.
     init(
         healthCheckDelay: TimeInterval = 3_600,
         recheck: JobRecheck? = nil,
         stateCalls: StateFileCalls = .system,
         cache: URL? = nil,
         share: Bool? = nil,
+        shareLayout: RunnerShare.Layout? = nil,
         guest: String? = nil,
         mounts: [Config.DirectoryMount] = [],
         uname: String = "Darwin\narm64\n",
@@ -305,7 +306,7 @@ final class OnDemandFixture: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: mounts,
-                cache: Config.Cache(hostPath: cache.path, name: nil, share: share),
+                cache: Config.Cache(hostPath: cache.path, name: nil, share: share, shareLayout: shareLayout),
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,
