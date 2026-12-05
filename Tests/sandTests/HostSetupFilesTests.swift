@@ -2,10 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-// The EC2 Mac setup files set up a real host, so these checks only read them, apart from a copy of user-data.sh that
-// runs against stubs as the test's user. Each one pins the statements a fix added and their order, and some pin message
-// text, so a comment can change freely but a renamed function, a reworded message or a reshaped statement means
-// updating the check.
+// The EC2 Mac setup files set up a real host, so these checks only read them, apart from a copy of user-data.sh and a
+// few functions of the setup script that run against stubs as the test's user. Each one pins the statements a fix
+// added and their order, and some pin message text, so a comment can change freely but a renamed function, a
+// reworded message or a reshaped statement means updating the check.
 @Suite(.removesTemporaryFolders)
 struct HostSetupFilesTests {
     static let directory = URL(fileURLWithPath: #filePath)
@@ -916,6 +916,79 @@ struct HostSetupFilesTests {
             "[[ $(print -r -- \"$list\" | plutil -extract \"$i.Running\" raw -o - - 2>/dev/null) != true ]] || names+=(\"$name\")",
             "print -r -- ${(j:, :)names}",
         ]))
+    }
+
+    // Runs the named functions of the setup script under zsh with the given stubs in their place, then `call`.
+    static func runFunctions(_ names: [String], stubs: String, call: String) throws -> (status: Int32, output: String) {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let bodies = try names.map { name in
+            let body = bootstrap.body(of: name)
+            try #require(body.count > 1, "no function \(name)")
+            return body.joined(separator: "\n")
+        }
+        let folder = try TemporaryFolders.make("bootstrap-functions")
+        let script = folder.appendingPathComponent("run.zsh")
+        let text = ["set -euo pipefail", "runner_label=dev.sand.runner", "run_user=runner", stubs] + bodies + [call]
+        try Data(text.joined(separator: "\n").utf8).write(to: script)
+        return try run("/bin/zsh", ["-f", script.path], in: folder)
+    }
+
+    static let stopStubs = """
+        note() { print -r -- "note: $*"; }
+        die() { print -r -- "die: $*"; exit 1; }
+        job_loaded() { return 0; }
+        job_pid() { return 1; }
+        launchctl() { print -r -- "launchctl $*"; }
+        unload_job() { print -r -- "unload_job $1"; }
+        """
+
+    // launchd may not start a disabled job again, as after a kill while a stop had disabled it, so a stop that waited
+    // for its process would never end. There is nothing to drain, so it takes the job out and looks for VMs as a stop
+    // of a job that is not loaded does.
+    @Test func stopWithTheJobLoadedButNoProcessTakesItOutAndEnds() throws {
+        let idle = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- ''; }", call: "phase_stop")
+
+        #expect(idle.status == 0, "\(idle.output)")
+        #expect(idle.output == """
+            launchctl disable system/dev.sand.runner
+            note: dev.sand.runner is loaded with no process, so no sand is left to drain; taking it out
+            unload_job dev.sand.runner
+            launchctl disable system/dev.sand.runner
+            note: dev.sand.runner is not loaded and no VM runs; it is disabled now, so a reboot does not start it; run --phase start to serve again
+
+            """)
+
+        let busy = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- 'macos-od1'; }", call: "phase_stop")
+
+        #expect(busy.status == 1)
+        #expect(Self.inOrder(busy.output.components(separatedBy: "\n"), [
+            "unload_job dev.sand.runner",
+            "die: dev.sand.runner is not loaded, but these VMs still run: macos-od1; they may hold a job. It is disabled now; once their jobs have ended, run --phase start --restart, which cleans them up, and then --phase stop",
+        ]), "\(busy.output)")
+        #expect(!busy.output.contains("run stop again in a moment"))
+
+        let row = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n").first { $0.hasPrefix("| `stop`: `stop_unloaded` |") })
+        #expect(row.contains("With the job not loaded, or loaded with no process, which it takes out first,"))
+        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process, as after a stop that was cut short, has no sand to drain, so it takes the job out and fails when a VM still runs."))
+    }
+
+    // launchd can start the sand of an enabled job between the look for its process and the disable, and that sand
+    // is drained rather than taken out with a SIGTERM that would stop the VMs it waits on.
+    @Test func stopDrainsASandThatLaunchdStartedJustBeforeTheDisable() throws {
+        let stubs = """
+            note() { print -r -- "note: $*"; }
+            die() { print -r -- "die: $*"; exit 1; }
+            job_loaded() { return 0; }
+            job_pid() { [[ -e started ]] || return 1; print -r -- 7; }
+            launchctl() { print -r -- "launchctl $*"; [[ $1 != disable ]] || : > started; }
+            unload_job() { print -r -- "unload_job $1"; }
+            running_vms() { print -r -- ''; }
+            sand_pid() { exit 3; }
+            """
+        let raced = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: stubs, call: "phase_stop")
+
+        #expect(raced.status == 3, "\(raced.output)")
+        #expect(raced.output == "launchctl disable system/dev.sand.runner\n")
     }
 
     // A sand that launchd starts while the request is there drains at once, so the request goes before the job is

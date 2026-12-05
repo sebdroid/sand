@@ -672,7 +672,18 @@ phase_stop() {
     stop_unloaded
     return 0
   fi
-  pid=$(job_pid "$runner_label") || die "$runner_label has no running process; run stop again in a moment"
+  # launchd may not start a disabled job again, so waiting for a process could last forever. No sand is left to
+  # drain, also when an enabled job waits out its throttle, and the start phase cleans up what one that ended left
+  # behind. A sand that launchd started just before the disable is drained as usual.
+  if ! pid=$(job_pid "$runner_label"); then
+    launchctl disable "system/$runner_label"
+    if ! pid=$(job_pid "$runner_label"); then
+      note "$runner_label is loaded with no process, so no sand is left to drain; taking it out"
+      unload_job "$runner_label"
+      stop_unloaded
+      return 0
+    fi
+  fi
   sand_pid >/dev/null || die "$runner_label is still in sand-launch.sh (pid $pid); run stop again once sand runs"
   since=$(job_started_at "$runner_label") || die "cannot tell when $runner_label started; run stop again in a moment"
   sent=$(date -u +%Y-%m-%dT%H:%M:%S)
