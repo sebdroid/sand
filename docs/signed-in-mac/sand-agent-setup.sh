@@ -65,6 +65,7 @@ readonly log_dir=$HOME/Library/Logs
 readonly sand_log=$HOME/Library/Logs/sand.log
 readonly launchd_log=$HOME/Library/Logs/sand-launchd.log
 readonly key_dest=$HOME/.config/sand/github-app.pem
+readonly stop_request=$HOME/.local/state/sand/drain-to-stop
 readonly tart_app=$HOME/Applications/tart.app
 readonly daemon_plist=/Library/LaunchDaemons/dev.sand.runner.plist
 readonly shared_agent_plist=/Library/LaunchAgents/dev.sand.runner.plist
@@ -323,10 +324,15 @@ phase_start() {
   require_gui_session
   [[ -f $agent_plist ]] || die "$agent_plist does not exist; run --phase install first"
   if job_loaded; then
+    [[ ! -e $stop_request ]] || die "sand drains to a stop or has drained to one, and serves nothing; once $sand_log says drain to stop: done, run --phase stop and then --phase start"
     # Without -k this leaves a running sand alone and starts one that has exited, such as after its stopAfter runs.
     launchctl kickstart "gui/$uid/$label"
     note "$label is already loaded, and sand runs"
     return 0
+  fi
+  if [[ -e $stop_request ]]; then
+    note "removing $stop_request, which kept sand from serving after a drain to stop"
+    rm -f "$stop_request"
   fi
   # stop disables the agent so that it stays stopped at the next login, and a disabled agent does not load.
   launchctl enable "gui/$uid/$label"
@@ -388,6 +394,10 @@ phase_status() {
       problems=1
       print -r -- "agent: sand is not running; the last lines of $launchd_log:"
       tail -n 5 "$launchd_log" 2>/dev/null || true
+    fi
+    if [[ -e $stop_request ]]; then
+      problems=1
+      print -r -- "agent: sand drains to a stop or has drained to one, so it takes no new jobs; $sand_log says which, and --phase stop and then --phase start serve again"
     fi
   else
     print -r -- "agent: not loaded; run --phase start"

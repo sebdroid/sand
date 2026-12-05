@@ -137,17 +137,18 @@ enum SignalExit {
     }
 }
 
-// SIGHUP asks sand run to reload. It is ignored from the start, so one that comes before the handler is attached is
-// kept for it instead of ending sand.
-final class HangupSignal: @unchecked Sendable {
+// SIGHUP asks sand run to reload and SIGUSR1 to drain to a stop. Each is ignored from the start, so one that comes
+// before its handler is attached is kept for it instead of ending sand: kqueue records a signal even while it is
+// ignored, and Foundation's Process gives every child the default actions back.
+final class PendingSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var handler: (@Sendable () -> Void)?
     private var pending = 0
     private let source: DispatchSourceSignal
 
-    init() {
-        signal(SIGHUP, SIG_IGN)
-        source = DispatchSource.makeSignalSource(signal: SIGHUP, queue: DispatchQueue.global())
+    init(_ signalValue: Int32) {
+        signal(signalValue, SIG_IGN)
+        source = DispatchSource.makeSignalSource(signal: signalValue, queue: DispatchQueue.global())
         source.setEventHandler { [weak self] in
             self?.received()
         }

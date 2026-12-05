@@ -10,19 +10,27 @@ private final class ControllerFixture: Sendable {
     let lines: LogLines
     let controller: ReloadController
 
-    init(running: String = ReloadSamples.first) async throws {
+    init(running: String = ReloadSamples.first, watch: Bool = false, checker: ReloadChecking? = nil, rejected: ReloadRejection? = nil) async throws {
         file = FakeConfigFile(running)
         lines = try LogLines()
         controller = ReloadController(
             running: ReloadSamples.snapshot(running),
+            watch: watch,
             read: file.read,
-            checker: checker,
+            checker: checker ?? self.checker,
             launchPath: "/usr/local/bin/sand",
             clock: manual.clock,
             sleep: { _ in },
+            rejected: rejected,
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
         await controller.attach(drain: drain, holdsStateLock: false)
+    }
+
+    // What the SIGUSR1 handler does, and the controller handling the event it sends.
+    func drainToStop() async -> ReloadController.Outcome? {
+        controller.drainToStop()
+        return await controller.handle(.drainToStop)
     }
 
     func hangup() async -> ReloadController.Outcome? {
@@ -35,6 +43,25 @@ private final class ControllerFixture: Sendable {
 
     var drainEvents: [String] {
         get async { await drain.events }
+    }
+}
+
+private func isStop(_ outcome: ReloadController.Outcome?, workEnded: Bool = false) -> Bool {
+    if case .stop(let ended) = outcome {
+        return ended == workEnded
+    }
+    return false
+}
+
+/// Valid, but each check waits until the test lets it go.
+private final class HeldChecker: ReloadChecking, Sendable {
+    let entered = Latch()
+    let release = Latch()
+
+    func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
+        entered.open()
+        await release.wait()
+        return .valid(ReloadSamples.config(String(decoding: snapshot.data, as: UTF8.self)))
     }
 }
 
@@ -296,6 +323,204 @@ struct ReloadControllerTests {
             Issue.record("expected a restart")
             return
         }
+        work.cancel()
+    }
+
+    // MARK: Draining to stop
+
+    @Test func aSIGUSR1DrainsForAStopAndLogsItsStartLine() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1, onDemandJobs: 1))
+        #expect(await f.drainToStop() == nil)
+        #expect(await f.drainToStop() == nil)
+
+        #expect(await f.drainEvents == ["begin stop"])
+        #expect(await f.controller.isDrainingToStop)
+        #expect(f.controller.stopRequested)
+        #expect(f.lines.count("drain to stop: started by SIGUSR1; no new jobs, 2 running jobs finish first") == 1)
+        #expect(f.lines.count("drain to stop: SIGUSR1 again; 2 running jobs left") == 1)
+    }
+
+    @Test func aDrainToStopWaitsForTheRunningJobThenEndsInAStopNotARestart() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        _ = await f.drainToStop()
+        #expect(await f.tick() == nil)
+
+        await f.drain.set(DrainStatus())
+        #expect(isStop(await f.tick()))
+        #expect(f.checker.checks.isEmpty)
+        #expect(f.lines.count("drain to stop: no job is running; stopping the VMs") == 1)
+        #expect(f.lines.count("restarting") == 0)
+    }
+
+    @Test func theDrainToStopWaitingLineComesAtMostOnceAMinuteWithTheCounts() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1, onDemandJobs: 1, waitingForGitHub: 1, stopping: 2, leftBehind: 1))
+        _ = await f.drainToStop()
+        _ = await f.tick()
+        #expect(f.lines.count("drain to stop waiting") == 0)
+
+        f.manual.advance(by: .seconds(60))
+        _ = await f.tick()
+        _ = await f.tick()
+        #expect(f.lines.count("drain to stop waiting for 2 running jobs (1 warm, 1 on-demand); 1 runners wait for GitHub to confirm their removal; 2 runners still stopping; 1 recorded runners stay for the next start") == 1)
+        #expect(f.lines.count("reload waiting") == 0)
+    }
+
+    @Test func aSIGHUPDuringADrainToStopStartsNoReload() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        f.file.set(ReloadSamples.second)
+        _ = await f.drainToStop()
+        #expect(await f.hangup() == nil)
+
+        #expect(f.checker.checks.isEmpty)
+        #expect(await f.controller.isDrainingToStop)
+        #expect(await f.drainEvents == ["begin stop"])
+        #expect(f.lines.count("drain to stop: SIGHUP ignored; sand does not reload while it drains to stop or after it") == 1)
+        #expect(f.lines.count("config change in") == 0)
+    }
+
+    @Test func aConfigChangeDuringADrainToStopIsNotAppliedButSaidOnce() async throws {
+        let f = try await ControllerFixture(watch: true)
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        _ = await f.drainToStop()
+        f.file.set(ReloadSamples.second)
+        _ = await f.tick()
+        _ = await f.tick()
+
+        #expect(f.checker.checks.isEmpty)
+        #expect(await f.drainEvents == ["begin stop"])
+        #expect(f.lines.count("drain to stop: config change in \(ReloadSamples.path) ignored; the next start reads it") == 1)
+        #expect(f.lines.count("config change in \(ReloadSamples.path) (sha256") == 0)
+    }
+
+    @Test func aSIGUSR1DuringAReloadDrainTurnsItIntoADrainToStop() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        f.file.set(ReloadSamples.second)
+        _ = await f.hangup()
+        _ = await f.drainToStop()
+
+        #expect(await f.drainEvents == ["begin", "begin stop"])
+        #expect(f.lines.count("drain to stop: started by SIGUSR1 during a reload, which is dropped; no new jobs, 1 running jobs finish first") == 1)
+        await f.drain.set(DrainStatus())
+        #expect(isStop(await f.tick()))
+        #expect(f.checker.checks.count == 1)
+        #expect(f.lines.count("restarting on") == 0)
+    }
+
+    @Test func theWorkEndingDuringADrainToStopEndsInAStop() async throws {
+        let f = try await ControllerFixture()
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        _ = await f.drainToStop()
+
+        #expect(isStop(await f.controller.handle(.workEnded), workEnded: true))
+        #expect(f.lines.count("drain to stop: the runners finished on their own") == 1)
+    }
+
+    // A check already running when SIGUSR1 comes must neither hold the drain to stop back nor start a reload's drain.
+    @Test func aSIGUSR1DuringACheckBeginsTheDrainToStopAtOnceAndNoReloadDrain() async throws {
+        let checker = HeldChecker()
+        let f = try await ControllerFixture(checker: checker)
+        f.file.set(ReloadSamples.second)
+        let hangup = Task { await f.controller.handle(.hangup) }
+        await checker.entered.wait()
+        f.controller.drainToStop()
+        try await waitUntil("the drain to stop, while the check still runs") { await f.drainEvents == ["begin stop"] }
+        checker.release.open()
+        _ = await hangup.value
+
+        #expect(f.lines.count("draining for reload") == 0)
+        _ = await f.controller.handle(.drainToStop)
+        #expect(await f.drainEvents == ["begin stop"])
+        #expect(f.lines.count("drain to stop: started by SIGUSR1; no new jobs") == 1)
+    }
+
+    // The content a start found rejected was logged then, so a drain to stop right after the start does not call it a
+    // change.
+    @Test func aDrainToStopRightAfterAStartDoesNotCallTheRejectedFileAChange() async throws {
+        let rejected = ReloadRejection(snapshot: ReloadSamples.snapshot(ReloadSamples.second), kind: .content, problems: ["runners[0].vm: bad"])
+        let f = try await ControllerFixture(watch: true, rejected: rejected)
+        f.file.set(ReloadSamples.second)
+        await f.drain.set(DrainStatus(warmJobs: 1))
+        _ = await f.drainToStop()
+        _ = await f.tick()
+
+        #expect(f.lines.count("config change in") == 0)
+        f.file.set(ReloadSamples.third)
+        _ = await f.tick()
+        #expect(f.lines.count("drain to stop: config change in \(ReloadSamples.path) ignored") == 1)
+    }
+
+    @Test func theStoppedSandSaysOnceAnHourThatItWaitsToBeStopped() async throws {
+        let f = try await ControllerFixture()
+        let ticks = TickGate()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            read: f.file.read,
+            checker: f.checker,
+            launchPath: "/usr/local/bin/sand",
+            clock: f.manual.clock,
+            sleep: { duration in
+                if duration == ReloadController.tickInterval {
+                    try await ticks.wait()
+                }
+            },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: f.lines.sink)
+        )
+        let reminder = "drain to stop: done; sand serves nothing and waits to be stopped"
+        let stopped = Task { await controller.stayStopped() }
+        // A tick is handled once the ticker sleeps again; the hangup after it is answered after it.
+        func tick(after seconds: Int64, answers: Int) async throws {
+            try await waitUntil("the ticker") { ticks.waiting > 0 }
+            f.manual.advance(by: .seconds(seconds))
+            ticks.fire()
+            try await waitUntil("the tick") { ticks.waiting > 0 }
+            controller.hangup()
+            try await waitUntil("the hangup's answer") { f.lines.count("SIGHUP ignored") == answers }
+        }
+        try await tick(after: 3_599, answers: 1)
+        #expect(f.lines.count(reminder) == 0)
+        try await tick(after: 1, answers: 2)
+        #expect(f.lines.count(reminder) == 1)
+        try await tick(after: 3_599, answers: 3)
+        #expect(f.lines.count(reminder) == 1)
+        try await tick(after: 1, answers: 4)
+        #expect(f.lines.count(reminder) == 2)
+        stopped.cancel()
+        await stopped.value
+    }
+
+    @Test func aSIGUSR1BeforeServingIsHandledOnceServingStarts() async throws {
+        let f = try await ControllerFixture()
+        let ticks = TickGate()
+        let controller = ReloadController(
+            running: ReloadSamples.snapshot(ReloadSamples.first),
+            read: f.file.read,
+            checker: f.checker,
+            launchPath: "/usr/local/bin/sand",
+            clock: f.manual.clock,
+            sleep: { duration in
+                if duration == ReloadController.tickInterval {
+                    try await ticks.wait()
+                }
+            },
+            logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: f.lines.sink)
+        )
+        controller.drainToStop()
+        controller.hangup()
+        #expect(controller.stopRequested)
+        let work = Task<Void, Error> { try await Task.sleep(for: .seconds(3_600)) }
+        let serving = Task { await controller.serve(drain: f.drain, holdsStateLock: false, work: work) }
+        try await waitUntil("the drain") { await !f.drain.events.isEmpty }
+        #expect(await f.drain.events == ["begin stop"])
+
+        ticks.fire()
+        #expect(isStop(await serving.value))
+        #expect(f.lines.count("drain to stop: SIGHUP ignored") == 1)
+        #expect(f.checker.checks.isEmpty)
         work.cancel()
     }
 }

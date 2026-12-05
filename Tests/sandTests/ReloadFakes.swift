@@ -38,12 +38,22 @@ actor FakeDrain: ReloadDrain {
         self.runs = runs
     }
 
-    func begin() {
-        events.append("begin")
+    private var begun: DrainPurpose?
+
+    // As the real Drain: a second begin for the same purpose is nothing, and a drain to stop is never turned back.
+    func begin(_ purpose: DrainPurpose) {
+        guard begun == nil || (purpose == .stop && begun == .reload) else {
+            return
+        }
+        begun = purpose
+        events.append(purpose == .stop ? "begin stop" : "begin")
     }
 
     func callOff() {
         events.append("callOff")
+        if begun == .reload {
+            begun = nil
+        }
     }
 
     func status() -> DrainStatus {
@@ -154,15 +164,19 @@ final class FakeSetup: RunningSetup, Sendable {
     let carriedRuns: [String: Int]
     let fakeDrain = FakeDrain()
     let finished = Latch()
+    let stopGate = Latch()
+    let left = Mutex(LeftBehind())
     private let log: EventLog
     private let stopHangs: Bool
+    private let stopHeld: Bool
 
-    init(number: Int, config: Config, carriedRuns: [String: Int], log: EventLog, stopHangs: Bool = false) {
+    init(number: Int, config: Config, carriedRuns: [String: Int], log: EventLog, stopHangs: Bool = false, stopHeld: Bool = false) {
         self.number = number
         self.config = config
         self.carriedRuns = carriedRuns
         self.log = log
         self.stopHangs = stopHangs
+        self.stopHeld = stopHeld
     }
 
     var reloadDrain: ReloadDrain {
@@ -174,7 +188,7 @@ final class FakeSetup: RunningSetup, Sendable {
     }
 
     func run() async throws {
-        log.append("run \(number)")
+        log.append("run \(number)\(await fakeDrain.events.isEmpty ? "" : " while draining")")
         while !finished.isOpen {
             try await Task.sleep(for: .milliseconds(1))
         }
@@ -185,8 +199,15 @@ final class FakeSetup: RunningSetup, Sendable {
         if stopHangs {
             try? await Task.sleep(for: .seconds(3_600))
         }
+        if stopHeld {
+            await stopGate.wait()
+        }
         work.cancel()
         _ = await work.result
+    }
+
+    func leftBehind() async -> LeftBehind {
+        left.withLock { $0 }
     }
 
     func close() {

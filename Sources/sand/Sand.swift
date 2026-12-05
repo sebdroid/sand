@@ -40,6 +40,27 @@ struct Sand: AsyncParsableCommand {
 
 @available(macOS 15.0, *)
 struct Run: AsyncParsableCommand {
+    // The EC2 setup script looks for SIGUSR1 here before it sends one, since an older sand would die of it.
+    static let configuration = CommandConfiguration(
+        discussion: """
+            Four ways to end or change a running sand run, and what each does to a
+            running job:
+
+              SIGINT, SIGTERM  stop now: sand stops its VMs and removes their runners
+                               within 45s, then exits 130 or 143. The job is lost.
+              SIGKILL          kill: no cleanup. The VMs go on; the next start waits
+                               for an on-demand runner's job but replaces a warm VM.
+              SIGHUP           reload: no new jobs, running jobs finish, then sand
+                               stops its VMs and restarts on the config file.
+              SIGUSR1          drain to a stop: no new jobs, running jobs finish, then
+                               sand stops its VMs and exits 0. Without a terminal, for
+                               example under launchd, it waits to be stopped instead,
+                               and a sand started again without a terminal drains to
+                               a stop too, until ~/.local/state/sand/drain-to-stop is
+                               deleted.
+            """
+    )
+
     @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
     @OptionGroup
@@ -52,8 +73,9 @@ struct Run: AsyncParsableCommand {
     var watchConfig: Bool = false
 
     mutating func run() async throws {
-        // First, so a SIGHUP during start is kept for the reload instead of ending sand.
-        let hangups = dryRun ? nil : HangupSignal()
+        // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
+        let stopRequests = dryRun ? nil : PendingSignal(SIGUSR1)
+        let hangups = dryRun ? nil : PendingSignal(SIGHUP)
         let carry = dryRun ? nil : ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
@@ -153,8 +175,10 @@ struct Run: AsyncParsableCommand {
             started: started,
             logger: reloadLogger
         )
+        loop.takeLeftRequest(startedByReload: carry != nil)
+        stopRequests?.attach { loop.requestStop() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
-        withExtendedLifetime(hangups) {}
+        withExtendedLifetime((hangups, stopRequests)) {}
     }
 
     struct StartConfig {

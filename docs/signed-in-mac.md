@@ -101,6 +101,14 @@ docs/signed-in-mac/sand-agent-setup.sh --phase start
 
 `stop` sends sand SIGTERM through `launchctl bootout`, and sand stops its VMs and removes their GitHub registrations, which takes up to 45 seconds. The plist gives it 60 (`ExitTimeOut`) before launchd sends SIGKILL ([launchd.plist(5)](https://keith.github.io/xcode-man-pages/launchd.plist.5.html)). A stop kills any running jobs, so do it while sand is idle. `stop` also runs `launchctl disable`, which lasts across restarts until `start` runs `launchctl enable` ([launchctl(1)](https://keith.github.io/xcode-man-pages/launchctl.1.html)).
 
+To let the running jobs finish before sand stops, ask it to drain to a stop:
+
+```
+launchctl kill SIGUSR1 gui/$(id -u)/dev.sand.agent
+```
+
+sand takes no new jobs, lets the running ones finish and stops its VMs, and then logs a line in `sand.log` that starts with `drain to stop: done`. It does not exit after that, but waits, serving nothing, until you run `--phase stop`. A sand that starts again before then, for example at your next sign-in, serves nothing either. After that, `--phase start` deletes the request sand kept and serves again. [Draining to a stop](../README.md#draining-to-a-stop) has the rest.
+
 To upgrade, set the new `SAND_TAG` and `SAND_SHA256`, run `--phase install`, which moves the link in `~/.local/bin`, and then `--phase reload`. sand lets its running jobs finish and restarts itself on the new binary, as [Reloading the config](../README.md#reloading-the-config) describes. A changed `SAND_CONFIG`, `WATCH_CONFIG` or `SAND_BIN` changes the plist and needs `stop` and `start` instead.
 
 If sand was killed hard, `sand destroy --config ~/.config/sand/config.yml` removes leftover VMs and the on-demand runners recorded in `~/.local/state/sand`.

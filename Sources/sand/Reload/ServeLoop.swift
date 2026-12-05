@@ -15,12 +15,24 @@ private final class FirstResult: Sendable {
     }
 }
 
+// What a stop left: VMs that still run, such as one a killed sand left behind, and runners the state file still
+// records, which the next start cleans up.
+struct LeftBehind: Sendable, Equatable {
+    var runningVMs: [String] = []
+    var records: [String] = []
+
+    var isEmpty: Bool {
+        runningVMs.isEmpty && records.isEmpty
+    }
+}
+
 // What the run loop serves and restarts. RunSetup is the real one.
 protocol RunningSetup: Sendable {
     var reloadDrain: ReloadDrain { get }
     var holdsStateLock: Bool { get }
     func run() async throws
     func stop(_ work: Task<Void, Error>) async
+    func leftBehind() async -> LeftBehind
     func close()
 }
 
@@ -32,6 +44,20 @@ extension RunSetup: RunningSetup {
 
     func stop(_ work: Task<Void, Error>) async {
         await Run.stopRunners(work, controls: controls, coordinators: coordinators, scheduler: scheduler)
+    }
+
+    // After the stop. A warm VM a killed sand left running is not this process's, so only a list finds it.
+    func leftBehind() async -> LeftBehind {
+        let records = await scheduler?.recordedVMs() ?? []
+        let names = Set(runners.map(\.vmName) + records)
+        let listed: [Tart.ListedVM]
+        if let tart = runners.first?.tart {
+            listed = (try? await tart.list()) ?? []
+        } else {
+            listed = await scheduler?.listedVMs() ?? []
+        }
+        let running = listed.filter { $0.running && names.contains($0.name) }.map(\.name)
+        return LeftBehind(runningVMs: running.sorted(), records: records.sorted())
     }
 }
 
@@ -48,9 +74,11 @@ actor CurrentRun {
     }
 }
 
-// sand run's work: serve a setup until it ends or a reload restarts it. A restart stops the runners as a signal
-// shutdown does, gives the state file's lock back and replaces the process image; if that fails, it starts again
-// in this process on the checked config.
+// sand run's work: serve a setup until it ends, a reload restarts it or a drain to stop ends it. A restart stops the
+// runners as a signal shutdown does, gives the state file's lock back and replaces the process image; if that fails,
+// it starts again in this process on the checked config. A drain to stop stops the runners the same way and then
+// exits, or, unless sand runs from a terminal, waits to be stopped, since a supervisor such as launchd with KeepAlive
+// would start it again.
 struct ServeLoop: Sendable {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -69,7 +97,40 @@ struct ServeLoop: Sendable {
     var cleanupLimit: Duration = ServeLoop.cleanupLimit
     var sleep: Sleep = { try await Task.sleep(for: $0) }
     let started: @Sendable (ConfigSnapshot) -> Void
+    var exitsAfterStop: @Sendable () -> Bool = { isatty(STDIN_FILENO) == 1 && getppid() != 1 }
     let logger: Logger
+
+    private var stopRequest: StopRequest {
+        StopRequest(directory: stateDirectory)
+    }
+
+    // From the SIGUSR1 handler. The file goes first, so a sand that a reload's restart starts in the next instant
+    // finds it.
+    func requestStop() {
+        do {
+            try stopRequest.record()
+        } catch {
+            logger.warning("drain to stop: cannot keep the request in \(stopRequest.url.path): \(fileErrorReason(error)); a sand started again before the drain ends would serve")
+        }
+        controller.drainToStop()
+    }
+
+    // Before the SIGUSR1 handler is attached. A request an earlier sand kept stands for a sand that a supervisor or a
+    // reload started, so a crash, a reboot or a restart of the job cannot put the host back into service. A sand
+    // started from a terminal was started by hand, and serves.
+    func takeLeftRequest(startedByReload: Bool) {
+        let request = stopRequest
+        guard request.exists else {
+            return
+        }
+        guard startedByReload || !exitsAfterStop() else {
+            request.remove()
+            logger.info("drain to stop: removed the request an earlier sand left in \(request.url.path), since this sand was started from a terminal")
+            return
+        }
+        logger.info("drain to stop: started by the request an earlier sand left in \(request.url.path); no new jobs, and sand serves again only once that file is deleted")
+        controller.drainToStop(announced: true)
+    }
 
     func run(config: Config, carriedRuns: [String: Int]) async throws {
         var config = config
@@ -83,6 +144,10 @@ struct ServeLoop: Sendable {
                 await waitForShutdown()
                 throw error
             }
+            // A drain to stop asked for before this setup began must keep its runners from booting at all.
+            if controller.stopRequested {
+                await setup.reloadDrain.begin(.stop)
+            }
             let work = Task { try await setup.run() }
             await current.set { await setup.stop(work) }
             switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, work: work) {
@@ -91,9 +156,18 @@ struct ServeLoop: Sendable {
                 await waitForShutdown()
                 try result.get()
                 return
+            case .stop(let workEnded):
+                let result = workEnded ? await work.result : nil
+                try await endDrainToStop(setup, work: work, result: result)
+                return
             case .restart(let target):
                 carriedRuns = await setup.reloadDrain.completedRuns()
-                let stopped = await stop(setup, work: work)
+                let (stopping, stopped) = await stop(setup, work: work)
+                if controller.stopRequested {
+                    logger.info("drain to stop: SIGUSR1 during the reload's restart; sand stops once its VMs have stopped, without restarting")
+                    try await endStopped(setup, stopping: stopping, stopped: stopped, result: nil)
+                    return
+                }
                 setup.close()
                 if let launchPath, replace(target, runs: carriedRuns, launchPath: launchPath) == .shutdownUnderway {
                     await waitForShutdown()
@@ -111,9 +185,62 @@ struct ServeLoop: Sendable {
         }
     }
 
-    // False when the runners had not stopped within the limit, as the shutdown watchdog counts it.
-    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> Bool {
+    private func endDrainToStop(_ setup: any RunningSetup, work: Task<Void, Error>, result: Result<Void, Error>?) async throws {
+        let (stopping, stopped) = await stop(setup, work: work)
+        try await endStopped(setup, stopping: stopping, stopped: stopped, result: result)
+    }
+
+    // Logs what the stop left and exits; or, unless sand runs from a terminal, waits to be stopped and keeps the request
+    // for the next start. The lock goes back only once the runners have stopped, or in the foreground when sand gives up
+    // on them and exits.
+    private func endStopped(_ setup: any RunningSetup, stopping: Task<Void, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
+        let exits = exitsAfterStop()
+        if exits {
+            stopRequest.remove()
+        }
+        var stopped = stopped
+        if !stopped {
+            let then = exits ? "sand exits without them, and the next start cleans up what is left" : "sand keeps waiting for them"
+            logger.error("drain to stop: incomplete; the runners did not stop within \(DoctorJobs.describe(cleanupLimit)); \(then)")
+            if !exits {
+                await stopping.value
+                stopped = true
+            }
+        }
+        let left = stopped ? await setup.leftBehind() : LeftBehind()
+        setup.close()
+        await current.set {}
+        await waitForShutdown()
+        guard stopped else {
+            throw ExitCode(EXIT_FAILURE)
+        }
+        logger.info("drain to stop: done; \(Self.describe(left)); \(exits ? "exiting" : "waiting to be stopped, since a supervisor would start sand again")")
+        guard exits else {
+            await controller.stayStopped()
+            return
+        }
+        try result?.get()
+    }
+
+    static func describe(_ left: LeftBehind) -> String {
+        guard !left.isEmpty else {
+            return "the VMs are stopped"
+        }
+        var parts: [String] = []
+        if !left.runningVMs.isEmpty {
+            parts.append("VMs still run: \(left.runningVMs.joined(separator: ", ")), and may hold a job")
+        }
+        if !left.records.isEmpty {
+            parts.append("the state file still records \(left.records.joined(separator: ", ")) for the next start")
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    // False when the runners had not stopped within the limit, as the shutdown watchdog counts it. A signal shutdown
+    // during the stop waits for this same stop.
+    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>) async -> (stopping: Task<Void, Never>, stopped: Bool) {
         let stopping = Task { await setup.stop(work) }
+        await current.set { await stopping.value }
         let sleep = sleep
         let limit = cleanupLimit
         let sleeper = Task { try? await sleep(limit) }
@@ -134,7 +261,7 @@ struct ServeLoop: Sendable {
             }
         }
         sleeper.cancel()
-        return stopped
+        return (stopping, stopped)
     }
 
     // Returns only when the image was not replaced.

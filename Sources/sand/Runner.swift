@@ -15,7 +15,7 @@ protocol RunnerObserver: Sendable {
 
 enum IterationOutcome: Sendable, Equatable {
     case ran
-    // Stopped for a reload before it took a job; it is no run and no failure.
+    // Stopped for a drain before it took a job; it is no run and no failure.
     case drained
 }
 
@@ -286,7 +286,7 @@ struct Runner: Sendable {
         try await lifecycle.prepareSource()
         try await takeMacOSSlot()
         if let drain, !(await drain.enterBooting()) {
-            logger.info("not booting \(name): sand is draining for a reload")
+            logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
             return .drained
         }
         await report(.booting)
@@ -310,7 +310,7 @@ struct Runner: Sendable {
             return .ran
         }
         if let drain, await drain.draining {
-            await shutdownCoordinator.cleanup(reason: "reload drain: not running preRun")
+            await shutdownCoordinator.cleanup(reason: "\(await drain.purpose.name): not running preRun")
             return .drained
         }
         do {
@@ -341,7 +341,7 @@ struct Runner: Sendable {
                     throw RunnerError.missingScript
                 }
                 if let drain, !(await drain.beginRegistering(.script)) {
-                    return await stopForDrain(healthCheckTask, reason: "reload drain: not starting the script")
+                    return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not starting the script")
                 }
                 logger.info("run script provisioner")
                 let outcome = await lifecycle.runCommands([run], ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .endsCommand)
@@ -390,11 +390,11 @@ struct Runner: Sendable {
                     }
                 }
                 if let drain, await drain.draining {
-                    return await stopForDrain(healthCheckTask, reason: "reload drain: not installing the runner")
+                    return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not installing the runner")
                 }
                 let install = try await lifecycle.installRunner(ssh: ssh, share: share)
                 if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
-                    return await stopForDrain(healthCheckTask, reason: "reload drain: not registering")
+                    return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not registering")
                 }
                 let commands: [String]
                 let secret: String
@@ -421,7 +421,7 @@ struct Runner: Sendable {
                 await report(.started(runnerName: runnerName))
                 let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, secret: secret)
                 if let drain, await drain.endedByDrain() {
-                    return await stopForDrain(healthCheckTask, reason: "reload drain: idle runner removed")
+                    return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): idle runner removed")
                 }
                 switch outcome {
                 case .completed:
