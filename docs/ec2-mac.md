@@ -116,6 +116,8 @@ github:
     runnerGroup: sand
 ```
 
+The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) has what those and smaller sizes took on a `mac2-m2.metal` instance, and how to pick sizes and `maxRunners` for the instance you choose.
+
 ## The bootstrap script
 
 `docs/ec2-mac/sand-host-bootstrap.sh` runs as root and every phase can be re-run. `--help` lists every option.
