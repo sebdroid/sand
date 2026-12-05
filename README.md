@@ -121,13 +121,7 @@ sand keeps only the last 1 MiB of stdout and of stderr from each command it runs
 
 ## Start up on boot
 
-If you want sand to start on boot on a headless Mac, [docs/headless-mac.md](docs/headless-mac.md) describes two ways to do it. The usual one is a launchd daemon with no GUI session. The fallback is a launch agent in the run user's GUI session, with automatic login turned on.
-
-| | launchd daemon (no GUI) | launch agent (GUI session) |
-| --- | --- | --- |
-| Starts | at boot, with nobody logged in | when automatic login signs in the run user |
-| Local network access | usually allowed, since daemons are exempt ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)) | needs the local network setting from the guide, since launch agents are not exempt |
-| Password | the daemon never uses it | automatic login needs the run user's password |
+To start sand at boot on a Mac that nobody signs in to, run it as a launchd daemon as [docs/headless-mac.md](docs/headless-mac.md) describes. To start it whenever you sign in to your own Mac, without `sudo`, run it as a launch agent with the script in [docs/signed-in-mac.md](docs/signed-in-mac.md), which also lists how the two differ.
 
 For EC2 Mac hosts, see [docs/ec2-mac.md](docs/ec2-mac.md).
 
