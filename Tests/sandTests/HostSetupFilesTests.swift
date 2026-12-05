@@ -1,0 +1,103 @@
+import Foundation
+import Testing
+
+// The EC2 Mac setup files set up a real host, so these checks only read them. Each one pins the statements a fix added
+// and their order, and some pin message text, so a comment can change freely but a renamed function, a reworded
+// message or a reshaped statement means updating the check.
+struct HostSetupFilesTests {
+    static let directory = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("docs/ec2-mac")
+
+    struct Script {
+        let lines: [String]
+
+        init(_ name: String) throws {
+            let text = try String(contentsOf: HostSetupFilesTests.directory.appendingPathComponent(name), encoding: .utf8)
+            lines = text.components(separatedBy: "\n")
+        }
+
+        static func isComment(_ line: String) -> Bool {
+            line.trimmingCharacters(in: .whitespaces).hasPrefix("#")
+        }
+
+        var code: [String] {
+            lines.filter { !Self.isComment($0) }
+        }
+
+        func index(of line: String, after start: Int = -1) -> Int? {
+            lines.indices.first { $0 > start && lines[$0] == line }
+        }
+
+        func count(of line: String) -> Int {
+            lines.filter { $0 == line }.count
+        }
+
+        func firstCodeIndex(containing text: String) -> Int? {
+            lines.indices.first { !Self.isComment(lines[$0]) && lines[$0].contains(text) }
+        }
+
+        func contains(_ text: String) -> Bool {
+            code.contains { $0.contains(text) }
+        }
+
+        func matches(_ pattern: String) -> Bool {
+            code.contains { $0.range(of: pattern, options: .regularExpression) != nil }
+        }
+
+        // From the line that opens `name() {` to the first line that is only `}`.
+        func body(of name: String) -> [String] {
+            guard let start = lines.firstIndex(where: { $0.hasPrefix("\(name)() {") }) else {
+                return []
+            }
+            guard let end = lines.indices.first(where: { $0 > start && lines[$0] == "}" }) else {
+                return [lines[start]]
+            }
+            return Array(lines[start...end])
+        }
+    }
+
+    // Whether each fragment appears in the lines after the one before it.
+    static func inOrder(_ lines: [String], _ fragments: [String]) -> Bool {
+        var next = lines.startIndex
+        for fragment in fragments {
+            guard let found = lines[next...].firstIndex(where: { !Script.isComment($0) && $0.contains(fragment) }) else {
+                return false
+            }
+            next = found + 1
+        }
+        return true
+    }
+
+    // MARK: sand-launch.sh
+
+    @Test func theWrapperNamesTheLoginKeychainByPathSinceALaunchDaemonFindsNoKeychainByName() throws {
+        let launch = try Script("sand-launch.sh")
+        let assignment = "keychain=$HOME/Library/Keychains/login.keychain-db"
+        let security = launch.code.filter { $0.range(of: #"(^|[\s;&|(!])security +[a-z]"#, options: .regularExpression) != nil }
+
+        #expect(launch.index(of: assignment) != nil)
+        #expect(security.count >= 2)
+        #expect(security.allSatisfy { $0.contains("\"$keychain\"") }, "\(security)")
+        #expect(launch.code.filter { $0.contains("login.keychain") } == [assignment])
+    }
+
+    @Test func theWrapperTurnsOffTheLockTimeoutOnEveryStartAndGoesOnWhenThatFails() throws {
+        let launch = try Script("sand-launch.sh")
+        let create = try #require(launch.index(of: "if [[ ! -e $keychain ]]; then"))
+        let close = try #require(launch.index(of: "fi", after: create))
+        let settings = try #require(launch.lines.firstIndex { $0.hasPrefix("security set-keychain-settings \"$keychain\" || ") })
+        let trapOff = try #require(launch.index(of: "trap - EXIT"))
+
+        #expect(close < settings && settings < trapOff)
+        #expect(launch.contains("stopped with status $st while $step"))
+    }
+
+    @Test func theWrapperNoLongerSetsTheLoginKeychainWhichExitsSilentlyForAUserWithNoSession() throws {
+        let launch = try Script("sand-launch.sh")
+
+        #expect(!launch.lines.contains { $0.contains("login-keychain") })
+    }
+}
