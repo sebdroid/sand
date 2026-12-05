@@ -116,7 +116,7 @@ struct FullReloadCheck: ReloadChecking {
     let child: ChildValidate?
 
     func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
-        let verdict = base.check(snapshot, holdsStateLock: holdsStateLock)
+        let verdict = await base.check(snapshot, holdsStateLock: holdsStateLock)
         guard case .valid = verdict, let child else {
             return verdict
         }

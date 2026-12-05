@@ -251,14 +251,14 @@ struct RunTests {
         _ = holder
     }
 
-    @Test func aReloadCheckRefusedByAnotherRunsStateLockExitsAsAHostProblem() throws {
+    @Test func aReloadCheckRefusedByAnotherRunsStateLockExitsAsAHostProblem() async throws {
         let s = try Setup()
         let holder = try OnDemandStateStore.open(directory: s.stateDirectory)
         let config = try s.config(Self.mixed)
         let detector = s.detector
 
-        let failure = #expect(throws: CommandFailure.self) {
-            try RunSetup.preflight(config: config, only: [], guest: { detector.guest(for: $0) }, stateDirectory: s.stateDirectory, holdsStateLock: false, logger: s.logger)
+        let failure = await #expect(throws: CommandFailure.self) {
+            try await RunSetup.preflight(config: config, only: [], guest: { detector.guest(for: $0) }, stateDirectory: s.stateDirectory, holdsStateLock: false, logger: s.logger)
         }
 
         #expect(failure?.problems == [RunStateError.locked(holder: "pid \(getpid())").description])

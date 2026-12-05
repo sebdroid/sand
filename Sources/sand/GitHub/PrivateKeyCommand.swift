@@ -297,6 +297,11 @@ final class KeyCommandGroups: @unchecked Sendable {
         }
     }
 
+    // After a process replacement that failed, so this process can load keys again.
+    func reopen() {
+        lock.withLock { closed = false }
+    }
+
     private func installGuards() {
         guard guardsSignals else {
             return

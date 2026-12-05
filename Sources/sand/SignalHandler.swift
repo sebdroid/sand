@@ -15,10 +15,12 @@ final class SignalHandler: @unchecked Sendable {
     private let shutdown: @Sendable () async -> Void
     private let logger: Logger
     private let timeout: TimeInterval
+    private let keyCommands: KeyCommandGroups
     private var sources: [DispatchSourceSignal] = []
 
-    init(signals: [Int32], logger: Logger, timeout: TimeInterval, shutdown: @escaping @Sendable () async -> Void) {
+    init(signals: [Int32], logger: Logger, timeout: TimeInterval, keyCommands: KeyCommandGroups = .shared, shutdown: @escaping @Sendable () async -> Void) {
         self.signals = signals
+        self.keyCommands = keyCommands
         self.shutdown = shutdown
         self.logger = logger
         self.timeout = timeout
@@ -54,9 +56,12 @@ final class SignalHandler: @unchecked Sendable {
         if let pending = lock.withLock({ pendingSignal }) {
             SignalExit.exitHoldingLock(pending)
         }
+        // A key command still running, such as a reload after a 401, would outlive the image as a child nobody waits for.
+        keyCommands.stopAll()
         fflush(stdout)
         fflush(stderr)
         let error = replace()
+        keyCommands.reopen()
         for signalValue in signals {
             signal(signalValue, SIG_IGN)
         }

@@ -126,11 +126,12 @@ struct RunSetup: Sendable {
         store != nil
     }
 
-    // The parts of make that can throw, with no side effect but a lock taken and given back: what a reload checks
-    // before it gives up any runner. A process that holds the state file cannot take its lock a second time.
-    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) throws {
+    // The parts of make that can throw, with no side effect but a lock taken and given back and each key loaded and
+    // dropped: what a reload checks before it gives up any runner. A process that holds the state file cannot take
+    // its lock a second time. The keys come last, since loading one can run a command.
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws {
         let plan = RunPlan(config: config, only: only, guest: guest)
-        _ = try keyUses(config: config, only: only, guest: guest)
+        let uses = try keyUses(config: config, only: only, guest: guest)
         for warm in plan.warm where warm.config.provisioner.type == .github {
             _ = try GitHubHost(serverUrl: warm.config.provisioner.github?.serverUrl)
         }
@@ -141,6 +142,7 @@ struct RunSetup: Sendable {
                 throw CommandFailure(problems: [refusal.description])
             }
         }
+        _ = try await loadKeys(uses)
     }
 
     // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
@@ -157,8 +159,8 @@ struct RunSetup: Sendable {
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
 
-    // Each key is loaded once and only its SecKey kept. One that cannot be loaded stops the start with the line sand
-    // doctor prints for it.
+    // Each key is loaded once and only its SecKey kept. One that cannot be loaded stops the start, or refuses the
+    // reload, with the line sand doctor prints for it.
     static func loadKeys(_ uses: [GitHubAppKeys.Use]) async throws -> GitHubAppKeys {
         do {
             return try await GitHubAppKeys.load(uses)
