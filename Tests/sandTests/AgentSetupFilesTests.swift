@@ -302,7 +302,7 @@ struct AgentSetupFilesTests {
 
     @Test func theREADMEAndTheHeadlessGuidePointToTheAgentPage() throws {
         let readme = try String(contentsOf: Self.docs.deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
-        let section = try #require(readme.components(separatedBy: "## Start up on boot").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let section = try #require(readme.components(separatedBy: "\n## Setup guides\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         let headless = try String(contentsOf: Self.docs.appendingPathComponent("headless-mac.md"), encoding: .utf8)
         let body = try #require(headless.components(separatedBy: "\n## References\n").first)
         let closing = try #require(body.components(separatedBy: "\n\n").last { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
