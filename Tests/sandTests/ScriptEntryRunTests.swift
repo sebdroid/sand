@@ -393,6 +393,28 @@ struct ScriptEntryRunTests {
         _ = await task.result
     }
 
+    // A drain command that exited 0 has told the agent to finish, which a call-off, such as one for a change that needs
+    // no reload, cannot take back: the script's exit ends the VM uncounted, and the next VM boots.
+    @Test func aCalledOffDrainWhoseCommandAlreadyExitedZeroStillEndsThatVMAsDrained() async throws {
+        let loop = try ScriptLoop()
+        loop.drainCommand.stops([true])
+        let task = loop.start()
+        let script = try await loop.session(1)
+        try await loop.phase(.busy)
+
+        await loop.handle.drain()
+        try await waitUntil("the drain command to exit 0") { await loop.handle.scriptDrained }
+        await loop.handle.callOff()
+        script.end(exitCode: 0)
+        try await waitUntil("a second VM") { loop.sessions.count >= 2 }
+
+        #expect(await loop.handle.completedRuns == 0)
+        #expect(loop.drainCount == 1)
+        #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
+        task.cancel()
+        _ = await task.result
+    }
+
     // The wait between two drain commands lasts until it is cancelled, so the count cannot move unless the loop goes on.
     @Test func aCalledOffDrainStopsRunningTheDrainCommand() async throws {
         let waits = Mutex((started: 0, cancelled: 0))

@@ -495,7 +495,8 @@ struct RunTests {
             runners: [makeRunner(host: warmHost, provisionerRun: "true")],
             warmSlots: [],
             scheduler: f.scheduler,
-            servesOnDemand: true
+            servesOnDemand: true,
+            keys: GitHubAppKeys()
         )
 
         let work = Task { try await setup.run() }

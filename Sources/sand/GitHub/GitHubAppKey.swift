@@ -304,6 +304,19 @@ final class GitHubAppKeyHolder: @unchecked Sendable {
         }
     }
 
+    // A key loaded elsewhere, by a reload's check. A request signed with the old key that GitHub then rejects sees
+    // the new generation and is sent again with this key.
+    func adopt(_ new: SecKey) -> Bool {
+        lock.withLock {
+            guard !Self.samePublicKey(key, new) else {
+                return false
+            }
+            key = new
+            generation += 1
+            return true
+        }
+    }
+
     private func loadAgain() async -> GitHubAppKeyReload {
         let old = current
         let outcome: GitHubAppKeyReload
@@ -434,6 +447,16 @@ struct GitHubAppKeys: Sendable {
             }
         }
         return keys
+    }
+
+    // Takes each key `loaded` holds for a source these keys hold too, and returns the settings whose key changed.
+    func adopt(_ loaded: GitHubAppKeys) -> [String] {
+        holders.sorted { $0.value.setting < $1.value.setting }.compactMap { source, holder in
+            guard let new = loaded.holders[source], holder.adopt(new.current) else {
+                return nil
+            }
+            return holder.setting
+        }
     }
 
     func holder(for source: GitHubAppKeySource?) -> GitHubAppKeyHolder? {

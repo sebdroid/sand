@@ -19,6 +19,8 @@ private final class ControllerFixture: Sendable {
             read: file.read,
             checker: checker ?? self.checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: manual.clock,
             sleep: { _ in },
             rejected: rejected,
@@ -89,7 +91,7 @@ struct ReloadControllerTests {
         #expect(await f.controller.isDraining)
         #expect(f.lines.count("SIGHUP: reloading \(ReloadSamples.path) (sha256 \(ReloadSamples.snapshot(ReloadSamples.first).shortSHA))") == 1)
         #expect(f.lines.count("config change in \(ReloadSamples.path)") == 1)
-        #expect(f.lines.count("no change to runner types, runners entries, servers or defaults") == 1)
+        #expect(f.lines.count("(sha256 \(ReloadSamples.snapshot(ReloadSamples.first).shortSHA)): no change to what sand serves") == 1)
         #expect(f.lines.count("draining for reload: no new jobs; 0 running jobs finish first") == 1)
     }
 
@@ -140,6 +142,8 @@ struct ReloadControllerTests {
                 child: nil
             ),
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: ManualDemandClock().clock,
             sleep: { _ in },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
@@ -311,6 +315,8 @@ struct ReloadControllerTests {
             read: f.file.read,
             checker: f.checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: f.manual.clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {
@@ -479,6 +485,8 @@ struct ReloadControllerTests {
             read: f.file.read,
             checker: f.checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: f.manual.clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {
@@ -518,6 +526,8 @@ struct ReloadControllerTests {
             read: f.file.read,
             checker: f.checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: f.manual.clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {
@@ -621,6 +631,8 @@ struct ReloadControllerTests {
             read: FakeConfigFile(ReloadSamples.first).read,
             checker: FakeChecker(),
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: ManualDemandClock().clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {

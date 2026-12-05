@@ -2,7 +2,7 @@ import Foundation
 import Yams
 
 struct Config: Decodable, Sendable {
-    struct VM: Decodable, Sendable {
+    struct VM: Decodable, Equatable, Sendable {
         let source: VMSource
         let hardware: Hardware?
         let mounts: [DirectoryMount]
@@ -67,7 +67,7 @@ struct Config: Decodable, Sendable {
 
     // A vm map whose keys may all be left out. Each key is replaced as a whole when overlaid,
     // so the merge is one level deep.
-    struct PartialVM: Decodable, Sendable {
+    struct PartialVM: Decodable, Equatable, Sendable {
         let source: VMSource?
         let hardware: Hardware?
         let mounts: [DirectoryMount]?
@@ -135,7 +135,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct VMSource: Decodable, Sendable {
+    struct VMSource: Decodable, Equatable, Sendable {
         enum SourceType: String, ConfigEnum, Sendable {
             case oci
             case local
@@ -228,14 +228,14 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Hardware: Decodable, Sendable {
+    struct Hardware: Decodable, Equatable, Sendable {
         let ramGb: Int?
         let cpuCores: Int?
         let display: Display?
         let audio: Bool?
     }
 
-    struct Display: Decodable, Sendable {
+    struct Display: Decodable, Equatable, Sendable {
         enum Unit: String, ConfigEnum, Sendable {
             case pt
             case px
@@ -247,7 +247,7 @@ struct Config: Decodable, Sendable {
         let refit: Bool?
     }
 
-    struct DirectoryMount: Decodable, Sendable {
+    struct DirectoryMount: Decodable, Equatable, Sendable {
         enum Mode: String, ConfigEnum, Sendable {
             case ro
             case rw
@@ -277,7 +277,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Cache: Decodable, Sendable {
+    struct Cache: Decodable, Equatable, Sendable {
         static let defaultHostPath = "~/.cache/sand/actions-runner"
 
         let hostPath: String
@@ -317,7 +317,7 @@ struct Config: Decodable, Sendable {
     }
 
     // A disk image of tools and action archives. Each macOS VM gets its own copy-on-write clone of it.
-    struct ToolCache: Decodable, Sendable {
+    struct ToolCache: Decodable, Equatable, Sendable {
         let image: String?
         let enabled: Bool?
 
@@ -347,7 +347,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct RunOptions: Decodable, Sendable {
+    struct RunOptions: Decodable, Equatable, Sendable {
         let noGraphics: Bool
         let noClipboard: Bool
         let nested: Bool
@@ -407,7 +407,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct SSH: Decodable, Sendable {
+    struct SSH: Decodable, Equatable, Sendable {
         enum Verify: String, ConfigEnum, Sendable {
             case auto
             case required
@@ -473,7 +473,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct HealthCheck: Decodable, Sendable {
+    struct HealthCheck: Decodable, Equatable, Sendable {
         static let defaultCommand = "echo healthcheck"
         static let standard = HealthCheck(command: defaultCommand)
         private static let defaultInterval: TimeInterval = 30
@@ -507,7 +507,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Provisioner: Decodable, Sendable {
+    struct Provisioner: Decodable, Equatable, Sendable {
         enum ProvisionerType: String, ConfigEnum, Sendable {
             case script
             case github
@@ -515,7 +515,7 @@ struct Config: Decodable, Sendable {
 
         // A runners entry sets only run. A script entry also sets the rest, and its command reads its secrets from
         // standard input, which is a pipe of its own rather than sand's.
-        struct Script: Decodable, Sendable {
+        struct Script: Decodable, Equatable, Sendable {
             let run: String
             let secretNames: [String]
             let drain: String?
@@ -569,7 +569,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct RunnerConfig: Decodable, Sendable {
+    struct RunnerConfig: Decodable, Equatable, Sendable {
         let name: String
         let vm: VM
         let provisioner: Provisioner

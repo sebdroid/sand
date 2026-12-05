@@ -66,8 +66,8 @@ extension Config {
         }
     }
 
-    struct GitHubServer: Decodable, Sendable {
-        struct Override: Decodable, Sendable {
+    struct GitHubServer: Decodable, Equatable, Sendable {
+        struct Override: Decodable, Equatable, Sendable {
             let runnerType: String
             let organizations: [String]?
             let repositories: [String]?
@@ -159,7 +159,7 @@ extension Config {
         }
     }
 
-    struct ResolvedRunnerType: Sendable {
+    struct ResolvedRunnerType: Equatable, Sendable {
         let name: String
         let vm: VM?
         let preRun: String?

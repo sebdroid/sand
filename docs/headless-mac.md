@@ -298,7 +298,7 @@ To apply a new sand version or a rotated key without losing a job, send sand SIG
 sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. A sand started with `--watch-config` also reloads a changed config without a signal.
+sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. A sand started with `--watch-config` also applies a changed config without a signal, and restarts only when the change affects what it serves or a newer sand is installed.
 
 ## Drain to a stop
 

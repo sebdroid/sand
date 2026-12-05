@@ -79,7 +79,7 @@ struct Run: AsyncParsableCommand {
     var dryRun: Bool = false
     @Option(name: .long, help: "Serve only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
-    @Flag(name: .long, help: "Check the config file every few seconds and reload when its content changes. Running jobs finish first.")
+    @Flag(name: .long, help: "Check the config file every few seconds and reload when a change to it changes what sand serves or finds a newer sand at the same path. Running jobs finish first.")
     var watchConfig: Bool = false
 
     mutating func run() async throws {
@@ -93,6 +93,7 @@ struct Run: AsyncParsableCommand {
         let carry = ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
+        let runningProgram = launchPath.map { RunningProgram(path: $0) }
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
@@ -133,9 +134,8 @@ struct Run: AsyncParsableCommand {
         }
         let processRunner = SystemProcessRunner()
 
-        // The bootstrap script reads what runs from this line.
         let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
-            logger.info("running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)")
+            logger.info("\(Self.runningConfigLine(snapshot, program: program))")
         }
         started(snapshot)
         let only = only
@@ -150,6 +150,11 @@ struct Run: AsyncParsableCommand {
                 child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner, restartArguments: restartArguments) }
             ),
             launchPath: launchPath ?? restartArguments.first ?? "sand",
+            program: runningProgram,
+            // Logged again for a change that needs no restart, since docs/ec2-mac/sand-host-bootstrap.sh reads the
+            // running config's checksum and the time keys were last loaded from this line. Its verify also reads it as
+            // a start and then waits for a newer "SSH ready", which an idle host does not log until a VM cycles.
+            adopted: started,
             rejected: start.rejected,
             logger: reloadLogger
         )
@@ -198,6 +203,12 @@ struct Run: AsyncParsableCommand {
         withExtendedLifetime((hangups, stopRequests)) {}
     }
 
+    // The bootstrap script reads what runs from this line, which comes at every start and when a config change needs no
+    // reload.
+    static func runningConfigLine(_ snapshot: ConfigSnapshot, program: String) -> String {
+        "running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)"
+    }
+
     struct StartConfig {
         let snapshot: ConfigSnapshot
         let config: Config
@@ -221,10 +232,6 @@ struct Run: AsyncParsableCommand {
         return (start, location, location.restartArguments(arguments))
     }
 
-    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
-    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
-    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
-    // them, and handed to the controller so it does not log them a second time.
     /// Removes the per-VM SSH files of this process's predecessor in a reload and of every sand that was killed.
     static func sweepSSHFiles(_ store: SSHFileStore, logger: Logger) {
         for folder in store.sweep() {
@@ -232,6 +239,10 @@ struct Run: AsyncParsableCommand {
         }
     }
 
+    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
+    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
+    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
+    // them, and handed to the controller so it does not log them a second time.
     static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
         var file: ConfigSnapshot?
         do {
