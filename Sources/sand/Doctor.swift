@@ -51,6 +51,9 @@ struct Doctor: AsyncParsableCommand {
         }
         let configPath = Config.expandPath(config ?? Config.defaultPath)
         report("- config at \(configPath)")
+        if missing.isEmpty {
+            issues += await SSHVerifyCheck.doctor(configPath: configPath, runner: SystemProcessRunner(), report: report)
+        }
         if jobs {
             let session = GitHubTransport.makeDemandSession()
             let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
