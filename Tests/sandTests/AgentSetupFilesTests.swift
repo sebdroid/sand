@@ -151,11 +151,11 @@ struct AgentSetupFilesTests {
         let home = "/Users/some one"
         for watch in [true, false] {
             let file = folder.appendingPathComponent("watch-\(watch).plist")
-            try Self.rendered(watch: watch, sand: "\(home)/.local/bin/sand", config: "\(home)/sand.yml", home: home)
+            try Self.rendered(watch: watch, sand: "\(home)/.local/bin/sand", config: "\(home)/.config/sand/config.yml", home: home)
                 .write(to: file, atomically: true, encoding: .utf8)
             let lint = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", file.path], in: folder)
             let plist = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
-            let expected = ["\(home)/.local/bin/sand", "run"] + (watch ? ["--watch-config"] : []) + ["--config", "\(home)/sand.yml"]
+            let expected = ["\(home)/.local/bin/sand", "run"] + (watch ? ["--watch-config"] : []) + ["--config", "\(home)/.config/sand/config.yml"]
 
             #expect(lint.status == 0, "\(lint.output)")
             #expect(plist["ProgramArguments"] as? [String] == expected)
@@ -311,6 +311,20 @@ struct AgentSetupFilesTests {
             "install -m 400 \"$key_file\" \"$key_dest\"",
         ]))
         #expect(script.body(of: "install_plist").contains { $0.contains("install -m 644 \"$work/agent.plist\" \"$agent_plist\"") })
+    }
+
+    // sand looks there itself without --config, and the folder also holds the key, so only the user may read it.
+    @Test func theConfigDefaultsToSandsConfigFolderWhichInstallMakesPrivate() throws {
+        let script = try Self.script()
+        let guide = try String(contentsOf: Self.directory.deletingLastPathComponent().appendingPathComponent("signed-in-mac.md"), encoding: .utf8)
+
+        #expect(try Self.settings().contains("SAND_CONFIG=$HOME/.config/sand/config.yml"))
+        #expect(guide.contains("| `SAND_CONFIG` | the config sand runs with, `~/.config/sand/config.yml` unless you change it;"))
+        #expect(!guide.contains("~/sand.yml"))
+        #expect(Self.inOrder(script.body(of: "phase_install"), [
+            "[[ -d ${config:h} ]] || mkdir -m 700 -p \"${config:h}\"",
+            "[[ -f $config ]] || die",
+        ]))
     }
 
     // MARK: uninstall

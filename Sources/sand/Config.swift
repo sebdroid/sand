@@ -2,8 +2,6 @@ import Foundation
 import Yams
 
 struct Config: Decodable, Sendable {
-    static let defaultPath = "sand.yml"
-
     struct VM: Decodable, Sendable {
         let source: VMSource
         let hardware: Hardware?

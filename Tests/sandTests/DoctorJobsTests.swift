@@ -279,7 +279,7 @@ struct DoctorJobsTests {
         try yaml.write(toFile: path, atomically: true, encoding: .utf8)
         let session = FakeGitHubSession()
         let doctor = try Doctor.parse(["--config", path, "--jobs"])
-        let loaded = doctor.loadConfig(at: path, explicit: true)
+        let loaded = doctor.loadConfig(.given(path))
         #expect(doctor.jobs)
         #expect(loaded.config != nil)
         #expect(loaded.issues.contains { $0.severity == .error })
