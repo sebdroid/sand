@@ -529,7 +529,8 @@ struct AgentSetupFilesTests {
         let readme = try String(contentsOf: docs.deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
         let section = try #require(readme.components(separatedBy: "## Start up on boot").dropFirst().first?.components(separatedBy: "\n## ").first)
         let headless = try String(contentsOf: docs.appendingPathComponent("headless-mac.md"), encoding: .utf8)
-        let closing = try #require(headless.components(separatedBy: "\n\n").last { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        let body = try #require(headless.components(separatedBy: "\n## References\n").first)
+        let closing = try #require(body.components(separatedBy: "\n\n").last { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
 
         #expect(section.contains("(docs/headless-mac.md)") && section.contains("(docs/signed-in-mac.md)"))
         #expect(closing.contains("(signed-in-mac.md)"))
