@@ -45,6 +45,8 @@ struct RuntimeErrorMessageTests {
             (OnDemandRunnerError.sshNotReady, "Error: SSH to the VM did not become ready"),
             (ListTimeout(limit: .seconds(30)), "Error: tart list did not answer within 30s"),
             (GitHubHostError.unsupportedScheme("ftp://example.com"), "Error: serverUrl \(GitHubHostError.unsupportedScheme("ftp://example.com").description)"),
+            (TimeoutError(seconds: 30), "Error: timed out after 30.0s"),
+            (SSHClientError.askpassHelperUnavailable, "Error: could not find the path of the sand executable to use as the ssh askpass helper"),
         ]
         for (error, message) in cases {
             #expect(Sand.fullMessage(for: error) == message)
@@ -70,6 +72,22 @@ struct RuntimeErrorMessageTests {
         #expect(error?.localizedDescription.hasPrefix("cannot lock \(lock): ") == true)
         #expect(error?.localizedDescription.contains("Domain=") == false)
         #expect(error?.localizedDescription.contains("\n") == false)
+    }
+
+    @Test func aStateFileWriteThatCannotMakeItsFolderNamesTheReasonInWords() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("state-\(UUID().uuidString)")
+        let directory = root.appendingPathComponent("sand")
+        let store = try OnDemandStateStore.open(directory: directory)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.removeItem(at: directory)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+
+        #expect(throws: OnDemandStateError.writeFailed(path: OnDemandStateStore.fileURL(directory: directory).path, reason: "permission denied")) {
+            try store.write(OnDemandState(pid: getpid()))
+        }
     }
 
     @Test func invalidGitHubKeyNamesTheFile() throws {
