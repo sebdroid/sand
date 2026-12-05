@@ -137,7 +137,7 @@ Each page adds one thing to what comes before it in its row. Read these pages in
 | Run while a Terminal window is open | Install and Quick start |
 | Start when you sign in and stop when you sign out | Install, Quick start, then [docs/signed-in-mac.md](docs/signed-in-mac.md) |
 | Start at boot as a user of its own, whether or not anyone signs in | Install, the Quick start without its last two commands, then [docs/headless-mac.md](docs/headless-mac.md) |
-| Set up an EC2 Mac from its user data | [GitHub App](#github-app), then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
+| Set up an EC2 Mac from its user data | The GitHub App section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
 
 Two pages add to any of these: a key store for the GitHub App key, as [Loading the key from a key store](#loading-the-key-from-a-key-store) says, and _Hardening a sand host_, which the warning at the top links.
 

@@ -41,7 +41,7 @@ Then set this line in place of `privateKeyPath`, with your region and the secret
 privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
 ```
 
-Give `aws` by the path that `command -v aws` prints as the user sand runs as, which can be `/opt/homebrew/bin/aws` instead, so that the command does not depend on `PATH`. Keep `--region` in the command, because neither the launchd job nor the setup script's `verify` phase sets a region. The command needs `secretsmanager:GetSecretValue` on the secret. On an EC2 Mac the instance role gives it, as [step 3 of ec2-mac.md](ec2-mac.md#3-create-the-instance-role) shows with the `-??????` that Secrets Manager adds to each name. Elsewhere, put the credentials in the launchd job's env file, as [Under launchd](#under-launchd) describes, or let the AWS CLI find yours in Terminal and under the launch agent.
+Give `aws` by the path that `command -v aws` prints as the user sand runs as, which can be `/opt/homebrew/bin/aws` instead, so that the command does not depend on `PATH`. Keep `--region` in the command, because neither the launchd job nor the setup script's `verify` phase sets a region. The command needs `secretsmanager:GetSecretValue` on the secret. On an EC2 Mac the instance role gives it, as [step 3 of ec2-mac.md](ec2-mac.md#3-create-the-instance-role) shows with the `-??????` that Secrets Manager adds to each name. Elsewhere, put the credentials in the launchd job's env file, as Under launchd describes, or let the AWS CLI find yours in Terminal and under the launch agent.
 
 ## Using Parameter Store
 
