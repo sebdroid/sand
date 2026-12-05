@@ -61,6 +61,17 @@ import Testing
         #expect(ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil }) == nil)
     }
 
+    // A runner type's count travels beside the entries' labels. A sand that knows no such key looks up only its labels,
+    // so the extra key is passed over, and a type that is renamed starts counting again.
+    @Test func aRunnerTypesCountIsCarriedUnderItsOwnKey() {
+        let carry = ReloadCarry(file: "/x/reload-carry.yml", sha256: "abc", runs: [RunBudget.key(runnerType: "agent"): 3, "slot": 1])
+        var environment = [ReloadCarry.variable: carry.encoded()]
+        #expect(carry.encoded().contains(#""runnerType agent":3"#))
+        let taken = ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil })
+        #expect(taken?.runs["runnerType agent"] == 3)
+        #expect(taken?.runs["slot"] == 1 && taken?.runs["runnerType other"] == nil)
+    }
+
     @Test func aVariableThatDoesNotDecodeIsStillUnset() {
         var environment = [ReloadCarry.variable: "not json"]
         #expect(ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil }) == nil)

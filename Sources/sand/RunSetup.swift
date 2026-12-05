@@ -6,6 +6,8 @@ struct RunPlan {
         let config: Config.RunnerConfig
         let routeIndex: Int?
         var scriptEntry: Int? = nil
+        // The runner type whose stopAfter this loop counts toward, shared with the type's other warm loops.
+        var budgetType: String? = nil
     }
 
     let warm: [Warm]
@@ -21,9 +23,9 @@ struct RunPlan {
         warm = entries.map { index, runner in
             Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) })
         } + config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
-            Warm(config: $0.config, routeIndex: $0.routeIndex)
+            Warm(config: $0.config, routeIndex: $0.routeIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.route.name)
         } + config.scriptRunners().filter { Config.serves(config.script[$0.entryIndex].name, only: only) }.map {
-            Warm(config: $0.config, routeIndex: nil, scriptEntry: $0.entryIndex)
+            Warm(config: $0.config, routeIndex: nil, scriptEntry: $0.entryIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.typeName)
         }
         let onDemand = served.filter(\.element.isOnDemand)
         servesOnDemand = !onDemand.isEmpty
@@ -307,6 +309,13 @@ struct RunSetup: Sendable {
             )
         }
 
+        var budgets: [String: RunBudget] = [:]
+        for type in config.resolvedRunnerTypes {
+            if let stopAfter = type.stopAfter {
+                let key = RunBudget.key(runnerType: type.name)
+                budgets[key] = RunBudget(limit: stopAfter, finished: carriedRuns[key] ?? 0)
+            }
+        }
         var runners: [Runner] = []
         var warmSlots: [WarmSlot] = []
         var handles: [WarmDrainHandle] = []
@@ -369,7 +378,8 @@ struct RunSetup: Sendable {
                 registrations: registrations,
                 carriedRuns: carried,
                 sshFiles: sshFiles,
-                scriptInput: warm.scriptEntry.flatMap { scriptInputs[config.script[$0].name] } ?? ScriptInput()
+                scriptInput: warm.scriptEntry.flatMap { scriptInputs[config.script[$0].name] } ?? ScriptInput(),
+                budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] }
             ))
         }
         let orphans = warmStart.orphanLocks.map { vm, lock in
@@ -392,7 +402,7 @@ struct RunSetup: Sendable {
             scheduler: scheduler,
             servesOnDemand: plan.servesOnDemand,
             store: records?.store,
-            drain: Drain(handles: handles, scheduler: scheduler),
+            drain: Drain(handles: handles, scheduler: scheduler, budgets: budgets),
             stopLogger: makeLogger("sand.shutdown"),
             orphans: orphans,
             warmLocks: Array(warmStart.locks.values) + Array(warmStart.orphanLocks.values),
