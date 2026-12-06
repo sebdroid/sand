@@ -177,7 +177,7 @@ struct OnDemandParkTests {
         #expect(f.lines.count("[info] sand.on-demand job 8001: type macos-27 is parked until the config is reloaded or sand restarts") == 1)
     }
 
-    // Decision 12.5: a runner that never listens can be its server's doing, so it parks the type on that server only.
+    // A runner that never listens can be its server's doing, so it parks the type on that server only.
     @Test func aRunnerThatNeverListensParksItsTypeOnThatServerOnly() async throws {
         let f = try await SchedulerFixture(yaml: Self.twoServers, clientEntries: [[0], [1]], parking: true)
         let parks = try #require(f.parks)
@@ -234,7 +234,7 @@ struct OnDemandParkTests {
         #expect(await parks.failed(Self.type, vm: "y", error: "e") == nil)
     }
 
-    // Decision 12.5: a runner removed idle without the marker keeps today's backoff and stays out of the park.
+    // A runner removed idle without the marker keeps today's backoff and stays out of the park.
     @Test func idleStopWithoutTheMarkerDoesNotCount() async throws {
         let f = try await SchedulerFixture(parking: true)
         let parks = try #require(f.parks)

@@ -173,7 +173,18 @@ enum ParkText {
             return "\(unit.label) is parked \(cause); it boots nothing until \(reload)"
         }
         let parked = again ? "parked again" : "parked"
-        return "\(unit.label) is \(parked) for \(DoctorJobs.describe(duration)), until \(DoctorJobs.clockTime(untilDate)), \(cause); it boots nothing until then, or until \(reload)"
+        return "\(unit.label) is \(parked) for \(DoctorJobs.describe(duration)), until \(moment(untilDate, now: park.since)), \(cause); it boots nothing until then, or until \(reload)"
+    }
+
+    // A park can last days, so a time on another day than now (in UTC) carries its date.
+    static func moment(_ date: Date, now: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let day = formatter.string(from: date)
+        let time = DoctorJobs.clockTime(date)
+        return day == formatter.string(from: now) ? time : "\(day) \(time)"
     }
 
     static func ended(_ unit: ParkUnit, duration: Duration, failures: Int) -> String {

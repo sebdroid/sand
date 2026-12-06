@@ -386,11 +386,17 @@ struct PickerTests {
         let timed = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
         #expect(timed.boots.isEmpty)
         #expect(reason(timed, job: 1) == "type type0 on server0 is parked until \(clock(1_800)), after 4 failed VMs in a row: run.sh ended (exit 1) without a job")
+        #expect(timed.waiting.map(\.parked) == [true])
+
+        parked.parked = PickerPark(subject: "type type0", failures: 3, lastError: "boot: the VM got no IP address", until: now + .seconds(86_400))
+        let daylong = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
+        #expect(reason(daylong, job: 1) == "type type0 is parked until 2026-12-01 00:53Z, after 3 failed VMs in a row: boot: the VM got no IP address")
 
         let served = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)], runners: [runner("type0-od1", route: 0, idle(for: 10))])
         #expect(served.boots.isEmpty)
         #expect(served.stops.isEmpty)
         #expect(reason(served, job: 1) == "served by type0-od1 (listening)")
+        #expect(served.waiting.map(\.parked) == [false])
     }
 
     @Test func aParkedWarmOnlyRouteSaysSo() {
@@ -400,6 +406,7 @@ struct PickerTests {
 
         #expect(decision.boots.isEmpty)
         #expect(reason(decision, job: 1) == "route type0 on work (route 0) has no on-demand VMs, and type type0 is parked until the config is reloaded or sand restarts: boot: the VM got no IP address")
+        #expect(decision.waiting.map(\.parked) == [true])
     }
 
     @Test func aRegistrationBackoffOnOneScopeLeavesAnotherScopeOfTheTypeBootable() {

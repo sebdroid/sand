@@ -186,7 +186,7 @@ Only a failure from the clone on counts, such as no IP address, SSH that never b
 | `parkAfter` | How many failed VMs in a row park the type, or `never`. | `3` |
 | `parkFor` | How long a park lasts: `reload`, or an interval such as `30m`, after which the type boots again and its next failure parks it again. | `reload` |
 
-Both go in `defaults` or on a runner type. A server or an `overrides` line takes neither, since a type counts once on this Mac. A `runners` entry is parked on its own and takes both keys, and a `script` entry is parked on its own by its runner type's. `sand validate` warns that they do nothing next to `stopAfter`, whose first failed run already ends sand.
+Both go in `defaults` or on a runner type. A server or an `overrides` line takes neither, since the keys belong to the type and apply on every server that offers it. A `runners` entry is parked on its own and takes both keys, and a `script` entry is parked on its own by its runner type's. `sand validate` warns that they do nothing next to `stopAfter`, whose first failed run already ends sand.
 
 ## Script entries
 
@@ -386,7 +386,7 @@ When another sand process wrote the lock file with other settings and still runs
 A Mac runs at most two macOS VMs, so the builder never runs as a third one. Everything that needs no VM happens first: resolving the list, checking free space, downloading and preparing the folder the builder reads. Only then does a build take a slot.
 
 - A warm runner, a `script` entry's VM among them, builds in its own slot, after it holds that slot's lock and between its last VM and its next one. The builder boots from the runner's VM, so it uses the memory, cores and disk allowance the runner holds for that VM, and the VM asks for its disk and memory again once the build ends. A build is no run, so `stopAfter` and the restart backoff ignore it. While it builds, the scheduler does not count the runner as supply, so a job GitHub hands out meanwhile can boot an on-demand runner in the other slot.
-- The on-demand scheduler starts a build only in a pass that boots nothing while no job waits, and only in a slot that nobody holds, reserves or uses without sand knowing. The builder's base image is the first served on-demand macOS route, in config order, whose image is already on the Mac, and the build also needs what an on-demand VM of that route would: its memory and cores beside the VMs already running and what is in use outside them, and 1 GiB of disk above `host.disk.reserve`. It holds them until it ends.
+- The on-demand scheduler starts a build only in a pass that boots nothing while no job waits, other than a job of a [parked](#parked-runner-types) type, and only in a slot that nobody holds, reserves or uses without sand knowing. The builder's base image is the first served on-demand macOS route, in config order, whose image is already on the Mac, and the build also needs what an on-demand VM of that route would: its memory and cores beside the VMs already running and what is in use outside them, and 1 GiB of disk above `host.disk.reserve`. It holds them until it ends.
 - A process runs one build at a time, and a lock in sand's state folder allows one build of an image across processes.
 
 VMs that boot while no image exists run without the cache. VMs that boot during a rebuild get a clone of the old image, and running jobs keep the clones they have.

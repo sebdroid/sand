@@ -43,7 +43,7 @@ enum DoctorJobs {
         if let memory, let limit = config.memoryLimit(on: memory.host), case let .found(state, writerRunning: true) = saved {
             held = SavedMemory(config: config, state: state, limit: limit, detector: memory.detector, guest: guest)
         }
-        let parks = stateDirectory.map { DoctorParks(stateDirectory: $0, isRunning: isRunning) }
+        let parks = stateDirectory.map { DoctorParks(stateDirectory: $0, isRunning: isRunning, now: clock.date()) }
         var report = Report()
         await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, parks: parks, report: &report)
         if let saved, let stateDirectory {
