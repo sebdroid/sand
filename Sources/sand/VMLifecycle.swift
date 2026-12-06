@@ -530,8 +530,12 @@ struct VMLifecycle: Sendable {
         }
     }
 
-    func installRunner(ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
+    func installRunner(name: String, ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
+        if config.vm.runnerCache == .off {
+            try await downloadInGuest(name: name, platform: platform, ssh: ssh)
+            return RunnerInstall(platform: platform, assembled: true)
+        }
         if let share {
             if share.platform != platform {
                 logger.warning("runner cache: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
@@ -553,6 +557,30 @@ struct VMLifecycle: Sendable {
 
     private var runnerCacheDirectory: String {
         config.vm.runnerCacheFolder
+    }
+
+    // The resolver keeps the last release it resolved, so the guest still gets a version and digest while the API is down.
+    private func downloadInGuest(name: String, platform: String, ssh: SSHClient) async throws {
+        let release: RunnerRelease
+        do {
+            release = try await runnerVersionResolver.latestRelease()
+        } catch {
+            logger.error("runnerCache false: cannot resolve the runner release for VM \(name): \(error.localizedDescription)")
+            throw error
+        }
+        let asset = RunnerAsset(platform: platform, version: release.version)
+        guard let digest = release.digests[asset.name] else {
+            throw RunnerCacheError.missingDigest(asset.name)
+        }
+        let started = ContinuousClock.now
+        do {
+            _ = try await execWithRetry(command: RunnerDownload.command(asset: asset, digest: digest), ssh: ssh, stage: "install runner")
+        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
+            let failure = RunnerDownload.failure(vm: name, version: release.version, digest: digest, exitCode: exitCode, stderr: stderr)
+            logger.error("\(failure.line)")
+            throw failure
+        }
+        logger.info("VM \(name) downloaded runner \(release.version) from github.com in \(String(format: "%.1f", (ContinuousClock.now - started).seconds))s")
     }
 
     private func resolveVerifiedTarball(platform: String) async throws -> VerifiedTarball {

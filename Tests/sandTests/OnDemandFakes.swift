@@ -303,6 +303,7 @@ final class OnDemandFixture: Sendable {
         toolCache: Config.ToolCache? = nil,
         facts: ImageFactsStore? = nil,
         trees: RunnerTreeFiles? = nil,
+        runnerVersionResolver: GitHubRunnerVersionResolver? = nil,
         logSink: LogFileSink? = nil
     ) async throws {
         let directory = TemporaryFolders.path("on-demand")
@@ -346,7 +347,7 @@ final class OnDemandFixture: Sendable {
             tart: tart,
             config: config,
             imageRefresh: nil,
-            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerVersionResolver: runnerVersionResolver ?? offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }, trees: trees, facts: facts),
             guestDetector: GuestOSDetector(tartHome: detectorHome),
             coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger, runnerTrees: trees), logger: logger),

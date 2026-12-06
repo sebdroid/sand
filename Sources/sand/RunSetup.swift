@@ -304,7 +304,7 @@ struct RunSetup: Sendable {
         }
         let imageRefresh = ImageRefreshCoordinator(sources: plan.sources)
         let provisioner = GitHubProvisioner()
-        let runnerVersionResolver = GitHubRunnerVersionResolver()
+        let runnerVersionResolver = GitHubRunnerVersionResolver.standard(stateDirectory: stateDirectory)
         let runnerCache = RunnerCache(
             trees: .standard(stateDirectory: stateDirectory, tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"))),
             facts: .standard(stateDirectory: stateDirectory)

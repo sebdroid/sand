@@ -24,6 +24,40 @@ extension ConfigValidator {
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
         issues.append(contentsOf: validateScriptEntries(config, types: types))
         issues.append(contentsOf: validateTypeStopAfter(config, routes: routes))
+        issues.append(contentsOf: Self.runnerDownloadIssues(config, types: types))
+        return issues
+    }
+
+    // With runnerCache false each guest downloads the runner from github.com and release-assets.githubusercontent.com,
+    // whatever server it registers with. Softnet lets guests reach public addresses unless a softnetBlock rule closes
+    // them, so only those rules can keep the download out.
+    static func runnerDownloadIssues(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        var entries: [(label: String, vm: Config.VM, servers: [String?])] = []
+        let installing = config.runnerTypeIndicesInstallingRunner
+        for (index, type) in types.enumerated() {
+            guard installing.contains(index), let vm = type.vm, vm.runnerCache == .off else {
+                continue
+            }
+            let servers = config.github.filter { config.offeredTypeIndices($0).contains(index) }.map(\.serverUrl)
+            entries.append(("runner type \(type.name)", vm, servers))
+        }
+        for runner in config.runners where runner.provisioner.type == .github && runner.vm.runnerCache == .off {
+            entries.append(("runner \(runner.name)", runner.vm, [runner.provisioner.github?.serverUrl]))
+        }
+        var issues: [ConfigValidationIssue] = []
+        for entry in entries {
+            if entry.vm.run.softnet, !entry.vm.run.softnetBlock.isEmpty {
+                issues.append(.init(severity: .warning, message: "\(entry.label): runnerCache false needs github.com and release-assets.githubusercontent.com reachable; check that the vm.run.softnetBlock rules leave them open"))
+            }
+            var seen = Set<String>()
+            for serverUrl in entry.servers {
+                guard let host = try? GitHubHost(serverUrl: serverUrl), host != .dotCom,
+                      let name = URLComponents(string: host.webURL)?.host, seen.insert(name).inserted else {
+                    continue
+                }
+                issues.append(.init(severity: .warning, message: "\(entry.label): runnerCache false downloads the runner from github.com, not from \(name); guests that cannot reach github.com never get a runner"))
+            }
+        }
         return issues
     }
 
