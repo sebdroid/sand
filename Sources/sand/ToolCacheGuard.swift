@@ -129,8 +129,9 @@ final class ToolCacheGuard: @unchecked Sendable {
     }
 }
 
-// What a stopped build leaves: its builder VM, the image it was filling and the folder it shared. Cleaned only by a
-// process that holds the image's guard, at start and before every build, so a running build is never touched.
+// What a stopped build leaves: its builder VM, the image it was filling, its build record and the folder it shared.
+// Cleaned only by a process that holds the image's guard, at start and before every build, so a running build is never
+// touched.
 struct ToolCacheLeftovers: Sendable {
     let root: URL
     let tart: Tart
@@ -138,9 +139,21 @@ struct ToolCacheLeftovers: Sendable {
     let logger: Logger
     var now: @Sendable () -> Date = { Date() }
 
-    // Under a held guard. Returns what was removed, for the log.
+    // What a build record keeps from the cleanup.
+    enum Keep: Sendable, Equatable {
+        // Nothing: the config builds no such image.
+        case nothing
+        // A record of this fingerprint keeps its half-built image and a suspended builder, for the next build to pick
+        // up or resume.
+        case matching(String)
+        // Only a claim: a record whose builder is suspended, which no other writer touches.
+        case claims
+    }
+
+    // Under a held guard. Returns what was removed, for the log. A builder that runs while this process holds the guard
+    // was left by a process that died, and goes like any leftover.
     @discardableResult
-    func clean(image: String, listed: [Tart.ListedVM]?) async -> [String] {
+    func clean(image: String, listed: [Tart.ListedVM]?, keep: Keep = .nothing) async -> [String] {
         let files = ToolCacheFiles(image: image)
         let directory = ToolCacheGuard.directory(root: root, image: image)
         settleAttempt(files: files, directory: directory)
@@ -150,7 +163,15 @@ struct ToolCacheLeftovers: Sendable {
         if listed == nil {
             listed = try? await tart.list()
         }
-        if let builder = listed?.first(where: { $0.name == vm }) {
+        let builder = listed?.first { $0.name == vm }
+        let record = ToolCacheBuildRecord.read(files.buildRecord)
+        let claimed: ToolCacheBuildRecord? = switch keep {
+        case .nothing: nil
+        case .matching(let fingerprint): record?.fingerprint == fingerprint ? record : nil
+        case .claims: builder?.suspended == true ? record : nil
+        }
+        let kept = claimed.flatMap { FileManager.default.fileExists(atPath: $0.newImage) ? $0 : nil }
+        if let builder, !(builder.suspended && kept != nil) {
             if builder.running {
                 try? await tart.stop(name: vm, timeout: 0)
             }
@@ -165,6 +186,9 @@ struct ToolCacheLeftovers: Sendable {
         for name in names.sorted() {
             let path = files.folder.appendingPathComponent(name).path
             if files.isNewImage(name) {
+                if path == kept?.newImage {
+                    continue
+                }
                 if attachment.isAttached(path) {
                     logger.warning("tool cache build: \(path) is attached on this Mac; eject its volume in Finder or with diskutil eject")
                 }
@@ -176,6 +200,10 @@ struct ToolCacheLeftovers: Sendable {
                     removed.append("folder \(path)")
                 }
             }
+        }
+        if record != nil, kept == nil {
+            ToolCacheBuildRecord.remove(files.buildRecord)
+            removed.append("file \(files.buildRecord)")
         }
         if !removed.isEmpty {
             logger.info("tool cache build: removed what a stopped build left: \(removed.joined(separator: ", "))")
@@ -215,7 +243,7 @@ struct ToolCacheLeftovers: Sendable {
     // not. A guard another process holds means that process is building, and its leftovers are its own.
     // Returns the builds another process runs.
     @discardableResult
-    func cleanAll(listed: [Tart.ListedVM]?) async -> [ToolCacheGuard.Record] {
+    func cleanAll(listed: [Tart.ListedVM]?, keep: (String) -> Keep = { _ in .nothing }) async -> [ToolCacheGuard.Record] {
         var listed = listed
         if listed == nil {
             listed = try? await tart.list()
@@ -230,7 +258,7 @@ struct ToolCacheLeftovers: Sendable {
                 }
                 continue
             }
-            await clean(image: image, listed: listed)
+            await clean(image: image, listed: listed, keep: keep(image))
             cleaned.insert(ToolCacheBuildSpec.builderVM(image: image))
             held.release()
         }

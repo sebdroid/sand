@@ -135,6 +135,26 @@ struct ToolCacheDoctorTests {
         #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left \(rig.files.stem).new-x.img; the next start removes them")
     }
 
+    @Test func aBuildStoppedPartWayIsNamedAsOneTheNextBuildPicksUp() throws {
+        let rig = try CycleRig()
+        let newImage = rig.files.newImage("x")
+        try Data().write(to: URL(fileURLWithPath: newImage))
+        try Data().write(to: URL(fileURLWithPath: rig.files.newImage("y")))
+        let record = ToolCacheBuildRecord(
+            fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
+            newImage: newImage, stepsDone: ["prepare", "tool 1", "tool 2"], stepRunning: "tool 3", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
+        )
+        try record.write(to: rig.files.buildRecord)
+        #expect(try report(rig).lines.suffix(2) == [
+            "tool cache image \(rig.image): a build stopped part way at tool 3 left \(rig.files.stem).new-x.img with 2 steps done; the next build picks it up from its build record",
+            "tool cache image \(rig.image): a stopped build left \(rig.files.stem).new-y.img; the next start removes them",
+        ])
+        var other = record
+        other.fingerprint = "another config"
+        try other.write(to: rig.files.buildRecord)
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left \(rig.files.stem).build.json, \(rig.files.stem).new-x.img, \(rig.files.stem).new-y.img; the next start removes them")
+    }
+
     @Test func aTokenFileOthersCanReadIsAWarning() throws {
         let rig = try CycleRig()
         let token = try writeTempFile(contents: "ghp_x")

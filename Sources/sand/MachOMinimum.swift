@@ -1,16 +1,9 @@
-import Compression
 import Foundation
 
 // The oldest macOS a tool build runs on, as its main binary declares it (LC_BUILD_VERSION, which dyld enforces), read
 // from the .tar.gz while it is streamed: no tool runs and nothing is unpacked.
 enum MachOMinimum {
-    struct Failure: Error, Equatable, LocalizedError {
-        let reason: String
-
-        var errorDescription: String? {
-            reason
-        }
-    }
+    typealias Failure = ArchiveFailure
 
     // Python's builds are installer packages, whose payload is not opened: python.org states their minimum.
     static func binary(of tool: ToolCacheBuildSpec.Tool) -> String? {
@@ -30,94 +23,15 @@ enum MachOMinimum {
 
     static func read(archive: URL, binary: String) throws -> String {
         var reader = TarReader(binary: binary)
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: archive)
-        } catch {
-            throw Failure(reason: "cannot open the archive (\(fileErrorReason(error)))")
+        var found: String?
+        try GzipStream.read(archive) { bytes in
+            found = try reader.feed(bytes)
+            return found != nil
         }
-        defer { try? handle.close() }
-        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-        defer { stream.deallocate() }
-        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-            throw Failure(reason: "cannot start a decompressor")
+        guard let found else {
+            throw Failure(reason: reader.missing)
         }
-        defer { compression_stream_destroy(stream) }
-        let capacity = 1 << 16
-        let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-        defer { output.deallocate() }
-        var first = true
-        while true {
-            var chunk: Data
-            do {
-                chunk = try handle.read(upToCount: capacity) ?? Data()
-            } catch {
-                throw Failure(reason: "cannot read the archive (\(fileErrorReason(error)))")
-            }
-            let atEnd = chunk.isEmpty
-            if first {
-                first = false
-                chunk = chunk.dropFirst(try gzipHeaderLength(chunk))
-            }
-            var ended = false
-            let found: String? = try chunk.withUnsafeBytes { raw in
-                stream.pointee.src_ptr = raw.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer(output)
-                stream.pointee.src_size = raw.count
-                while true {
-                    stream.pointee.dst_ptr = output
-                    stream.pointee.dst_size = capacity
-                    let status = compression_stream_process(stream, atEnd ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
-                    guard status != COMPRESSION_STATUS_ERROR else {
-                        throw Failure(reason: "the archive is not a valid gzip stream")
-                    }
-                    let produced = capacity - stream.pointee.dst_size
-                    if produced > 0, let minimum = try reader.feed(UnsafeBufferPointer(start: output, count: produced)) {
-                        return minimum
-                    }
-                    if status == COMPRESSION_STATUS_END {
-                        ended = true
-                        return nil
-                    }
-                    if stream.pointee.src_size == 0, stream.pointee.dst_size > 0 {
-                        return nil
-                    }
-                }
-            }
-            if let found {
-                return found
-            }
-            if ended || atEnd {
-                throw Failure(reason: reader.missing)
-            }
-        }
-    }
-
-    static func gzipHeaderLength(_ data: Data) throws -> Int {
-        let bytes = [UInt8](data.prefix(1 << 16))
-        guard bytes.count >= 10, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 8 else {
-            throw Failure(reason: "the archive is not gzip-compressed")
-        }
-        let flags = bytes[3]
-        var index = 10
-        if flags & 0x04 != 0 {
-            guard index + 2 <= bytes.count else {
-                throw Failure(reason: "the archive's gzip header is cut short")
-            }
-            index += 2 + Int(bytes[index]) + Int(bytes[index + 1]) << 8
-        }
-        for flag: UInt8 in [0x08, 0x10] where flags & flag != 0 {
-            while index < bytes.count, bytes[index] != 0 {
-                index += 1
-            }
-            index += 1
-        }
-        if flags & 0x02 != 0 {
-            index += 2
-        }
-        guard index <= bytes.count else {
-            throw Failure(reason: "the archive's gzip header is cut short")
-        }
-        return index
+        return found
     }
 
     enum Parse: Equatable {
@@ -302,7 +216,7 @@ private struct TarReader {
     }
 
     private mutating func start(_ header: [UInt8]) throws {
-        let size = Self.size(header)
+        let size = TarHeader.size(header)
         padding = (512 - size % 512) % 512
         skip = size
         let type = header[156]
@@ -314,9 +228,9 @@ private struct TarReader {
             nextNameData = []
             nextNameIsPax = true
         default:
-            let path = nextName ?? Self.path(header)
+            let path = nextName ?? TarHeader.path(header)
             nextName = nil
-            if type == 0 || type == UInt8(ascii: "0"), wanted(path) {
+            if TarHeader.isRegularFile(header), wanted(path) {
                 collected = []
                 needed = 32
             }
@@ -329,7 +243,7 @@ private struct TarReader {
     private mutating func settle(entryEnded: Bool) throws -> String? {
         if let data = nextNameData, entryEnded {
             nextNameData = nil
-            nextName = nextNameIsPax ? Self.paxPath(data) : String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
+            nextName = TarHeader.longName(data, pax: nextNameIsPax)
             return nil
         }
         guard let bytes = collected else {
@@ -348,37 +262,6 @@ private struct TarReader {
             case .failed(let reason):
                 lastProblem = reason
                 collected = nil
-            }
-        }
-        return nil
-    }
-
-    private static func size(_ header: [UInt8]) -> Int {
-        let field = header[124..<136]
-        if let first = field.first, first & 0x80 != 0 {
-            return field.dropFirst().reduce(0) { $0 << 8 | Int($1) }
-        }
-        let digits = field.prefix { $0 != 0 && $0 != 0x20 }.drop { $0 == 0x20 }
-        return Int(String(decoding: digits, as: UTF8.self), radix: 8) ?? 0
-    }
-
-    private static func path(_ header: [UInt8]) -> String {
-        let name = String(decoding: header[0..<100].prefix { $0 != 0 }, as: UTF8.self)
-        guard header[257..<262].elementsEqual(Array("ustar".utf8)) else {
-            return name
-        }
-        let prefix = String(decoding: header[345..<500].prefix { $0 != 0 }, as: UTF8.self)
-        return prefix.isEmpty ? name : prefix + "/" + name
-    }
-
-    private static func paxPath(_ data: [UInt8]) -> String? {
-        for record in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            guard let space = record.firstIndex(of: " ") else {
-                continue
-            }
-            let pair = record[record.index(after: space)...]
-            if pair.hasPrefix("path=") {
-                return String(pair.dropFirst("path=".count))
             }
         }
         return nil

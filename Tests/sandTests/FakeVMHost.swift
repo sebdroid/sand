@@ -12,6 +12,7 @@ import Testing
 /// waits until it is cancelled, as Tart does when it refuses an attached disk.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
+    typealias CommandHandler = @Sendable (_ remote: String, _ call: Int) async throws -> ProcessResult
     typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
     typealias LinesStartHandler = @Sendable (_ call: Int, _ lines: OutputLines?) -> ProcessHandle
     typealias TartHook = @Sendable (_ arguments: [String]) async -> Void
@@ -21,13 +22,14 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     let tartHome: URL?
     let log: EventLog?
     private let lock = NSLock()
-    private var execHandlers: [(match: String, handler: ExecHandler)] = []
+    private var execHandlers: [(match: String, handler: CommandHandler)] = []
     private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
     private var ipHandlers: [Int: ExecHandler] = [:]
     private var tartHooks: [String: TartHook] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
     private var vms: [String: Bool] = [:]
+    private var suspendedVMs: Set<String> = []
     private var tartFailures: [String: (times: Int, stderr: String)] = [:]
     private var ociImages: Set<String>?
     private var tartRuns: [[String]] = []
@@ -97,7 +99,20 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { vms[name] = running }
     }
 
+    /// Lists a VM that `tart suspend` saved and that does not run.
+    func placeSuspended(_ name: String) {
+        lock.withLock {
+            vms[name] = false
+            suspendedVMs.insert(name)
+        }
+    }
+
     func onExec(_ match: String, _ handler: @escaping ExecHandler) {
+        onExecCommand(match) { _, call in try await handler(call) }
+    }
+
+    /// The handler also gets the remote command, as ssh got it.
+    func onExecCommand(_ match: String, _ handler: @escaping CommandHandler) {
         lock.withLock { execHandlers.append((match, handler)) }
     }
 
@@ -147,7 +162,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             return try await tart(arguments)
         }
         let remote = arguments.last ?? ""
-        let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+        let (handler, call) = lock.withLock { () -> (CommandHandler?, Int) in
             remotes.append(remote)
             execRemotes.append(remote)
             guard let entry = execHandlers.first(where: { remote.contains($0.match) }) else {
@@ -163,7 +178,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             }
             return succeeded()
         }
-        return try await handler(call)
+        return try await handler(remote, call)
     }
 
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
@@ -285,8 +300,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             fallthrough
         case "list":
             if tracksClones {
-                let listed = lock.withLock { vms.sorted { $0.key < $1.key } }
-                return succeeded("[" + listed.map { #"{"Name":"\#($0.key)","Running":\#($0.value)}"# }.joined(separator: ",") + "]")
+                let (listed, suspended) = lock.withLock { (vms.sorted { $0.key < $1.key }, suspendedVMs) }
+                return succeeded("[" + listed.map { vm in
+                    let state = vm.value ? "running" : suspended.contains(vm.key) ? "suspended" : "stopped"
+                    return #"{"Name":"\#(vm.key)","Running":\#(vm.value),"State":"\#(state)"}"#
+                }.joined(separator: ",") + "]")
             }
             let running = lock.withLock { vmRunning }
             return succeeded(#"[{"Name":"\#(vmName)","Running":\#(running)}]"#)
@@ -300,7 +318,10 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             return succeeded()
         case "delete":
             if tracksClones, let name {
-                lock.withLock { vms[name] = nil }
+                lock.withLock {
+                    vms[name] = nil
+                    suspendedVMs.remove(name)
+                }
             }
             if let name, let directory = vmDirectory(name), FileManager.default.fileExists(atPath: directory.path) {
                 try FileManager.default.removeItem(at: directory)

@@ -139,11 +139,12 @@ struct Destroy: AsyncParsableCommand {
         if recordsError == nil, warm.locked {
             recordsError = .runLocked(pid: warm.lockedBy)
         }
-        // The image, its lock file and its downloads stay: deleting the image is how an operator asks for a rebuild.
+        // The image, its lock file and its downloads stay: deleting the image is how an operator asks for a rebuild. So
+        // does a half-built image whose builder is suspended, which its build record claims.
         let toolCacheRoot = ToolCacheGuard.root(stateDirectory: stateDirectory)
         var building: [ToolCacheGuard.Record] = []
         if FileManager.default.fileExists(atPath: toolCacheRoot.path) {
-            building = await ToolCacheLeftovers(root: toolCacheRoot, tart: tart, attachment: .flockOnly, logger: logger).cleanAll(listed: nil)
+            building = await ToolCacheLeftovers(root: toolCacheRoot, tart: tart, attachment: .flockOnly, logger: logger).cleanAll(listed: nil) { _ in .claims }
         }
         if recordsError == nil, let build = building.first {
             recordsError = .toolCacheBuilding(pid: build.pid)

@@ -4,7 +4,7 @@ import Foundation
 // What one tool cache asks sand to build, normalized so that two definitions that ask for the same thing compare equal.
 struct ToolCacheBuildSpec: Sendable, Equatable {
     // Bumped whenever the build steps change what lands on the image, which rebuilds every image once.
-    static let builderRevision = 3
+    static let builderRevision = 4
     static let layoutVersion = 1
     static let architecture = "arm64"
     static let platform = "macos-arm64"
@@ -300,6 +300,10 @@ struct ToolCacheFiles: Sendable, Equatable {
         image + ".lock.json"
     }
 
+    var buildRecord: String {
+        folder.appendingPathComponent("\(stem).build.json").path
+    }
+
     var template: String {
         folder.appendingPathComponent("\(stem).empty\(dotExtension)").path
     }
@@ -333,8 +337,8 @@ struct ToolCacheFiles: Sendable, Equatable {
     // A name that one of sand's own files next to an image could take.
     static func reservedSuffix(of image: String) -> String? {
         let name = URL(fileURLWithPath: image).lastPathComponent
-        if name.hasSuffix(".lock.json") {
-            return ".lock.json"
+        for suffix in [".lock.json", ".build.json"] where name.hasSuffix(suffix) {
+            return suffix
         }
         for part in [".empty.", ".new-", ".share-", ".downloads"] where name.contains(part) {
             return part

@@ -172,7 +172,8 @@ actor ToolCacheBuilds {
             return
         }
         started = true
-        await leftovers.cleanAll(listed: nil)
+        let fingerprints = targets.mapValues(\.target.spec.fingerprint)
+        await leftovers.cleanAll(listed: nil) { fingerprints[$0].map { .matching($0) } ?? .nothing }
         await decideAll()
     }
 
@@ -393,7 +394,7 @@ actor ToolCacheBuilds {
                 return
             }
         }
-        await leftovers.clean(image: image, listed: nil)
+        await leftovers.clean(image: image, listed: nil, keep: .matching(state.target.spec.fingerprint))
         log(.info, "\(image) is due: \(reason)")
         targets[image]?.phase = .preparing
         targets[image]?.held = held
@@ -465,8 +466,15 @@ actor ToolCacheBuilds {
             }
         }
         lock.checkedAt = environment.now()
-        try? lock.write(to: ToolCacheFiles(image: image).lockFile)
+        let files = ToolCacheFiles(image: image)
+        try? lock.write(to: files.lockFile)
         try? ToolCacheAttempt.remove(directory(image))
+        if let stopped = ToolCacheBuildRecord.read(files.buildRecord) {
+            if files.isNewImage(URL(fileURLWithPath: stopped.newImage).lastPathComponent) {
+                unlink(stopped.newImage)
+            }
+            ToolCacheBuildRecord.remove(files.buildRecord)
+        }
         releaseGuard(image)
         let next = targets[image]?.target.spec.refresh.seconds.map { lock.checkedAt.addingTimeInterval(TimeInterval($0)) }
         targets[image]?.phase = .idle(nextCheck: next)
