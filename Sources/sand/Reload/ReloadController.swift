@@ -304,6 +304,8 @@ actor ReloadController {
         let name: String
         var suspending = false
         var refused: (reason: String, at: ContinuousClock.Instant)?
+        // The last answer refused for a reason that comes and goes, so the suspend is asked again without a line.
+        var notNow = false
         var announced = false
     }
 
@@ -821,9 +823,13 @@ actor ReloadController {
 
     private func callOff(_ reason: String) async {
         let waited = isWaitingForBuild
+        let refusedForNow = buildWait?.notNow == true
         state = .serving
         buildWait = nil
         if waited {
+            if refusedForNow {
+                await builds?.noRequestWaits()
+            }
             await builds?.releaseHold()
         } else {
             await drain?.callOff()
@@ -841,7 +847,7 @@ actor ReloadController {
         guard let build = await builds.inSlot() else {
             if needsEverySlot(target) {
                 for name in await builds.stopSuspended() {
-                    logStopForWarm(name)
+                    await logStopForWarm(name)
                 }
             }
             await startDrain(target, reason: reason)
@@ -890,7 +896,7 @@ actor ReloadController {
         }
         if build.suspended {
             if needsEverySlot(target) {
-                logStopForWarm(build.name)
+                await logStopForWarm(build.name)
                 await builds.stop(discard: false)
             } else if !wait.suspending {
                 logger.info("reload: the tool cache build of \(build.name) is suspended, and the new config still wants it as it is; the new process resumes it")
@@ -902,7 +908,7 @@ actor ReloadController {
             return
         }
         if needsEverySlot(target) {
-            logStopForWarm(build.name)
+            await logStopForWarm(build.name)
             await builds.stop(discard: false)
             await startDrain(target, reason: reason)
             return
@@ -910,7 +916,9 @@ actor ReloadController {
         let now = clock.instant()
         let refused = wait.refused.flatMap { now - $0.at < Self.suspendRetry ? $0.reason : nil }
         if build.blocker == nil, refused == nil {
-            logger.info("reload: suspending the tool cache build of \(build.name), which the new config still wants as it is; the new process resumes it")
+            if !wait.notNow {
+                logger.info("reload: suspending the tool cache build of \(build.name), which the new config still wants as it is; the new process resumes it")
+            }
             buildWait?.suspending = true
             Task {
                 let answer = await builds.suspend()
@@ -934,8 +942,9 @@ actor ReloadController {
         (builds?.warmMacOSVMs(target.config) ?? 0) >= MacOSSlots.capacity
     }
 
-    private func logStopForWarm(_ name: String) {
-        logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners need its macOS slot; its new image and build record stay, so sand prepare or a later idle moment picks it up")
+    private func logStopForWarm(_ name: String) async {
+        let next = await builds?.startsAgain(name).map { "the next build starts again from an empty image, because \($0)" } ?? "its new image and build record stay, so sand prepare or a later idle moment picks it up"
+        logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners need its macOS slot; \(next)")
     }
 
     private func suspendAnswered(_ answer: ToolCacheSuspendControl.Answer, image: String) async {
@@ -950,9 +959,18 @@ actor ReloadController {
             guard !needsEverySlot(target) else {
                 return
             }
+            if buildWait?.notNow == true {
+                logger.info("reload: suspended the tool cache build of \(buildWait?.name ?? image) at a moment it could be suspended; the new process resumes it")
+            }
             await startDrain(target, reason: reason)
         case .refused(let why):
             buildWait?.refused = (why, clock.instant())
+            await settleBuild(target, reason: reason)
+        case .notNow(let why):
+            if buildWait?.notNow == false {
+                logger.info("reload: the tool cache build of \(buildWait?.name ?? image) cannot be suspended at this moment (\(why)); sand asks again at its next polls")
+            }
+            buildWait?.notNow = true
             await settleBuild(target, reason: reason)
         case .stopped:
             logger.info("reload: the tool cache build of \(buildWait?.name ?? image) ended (stopped part way); draining for reload")

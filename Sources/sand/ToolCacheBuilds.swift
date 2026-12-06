@@ -483,6 +483,7 @@ actor ToolCacheBuilds {
         attempt.pid = getpid()
         attempt.step = "resolve"
         attempt.reason = nil
+        attempt.hint = nil
         attempt.newImage = nil
         attempt.newInode = nil
         attempt.writer = environment.writer
@@ -782,8 +783,8 @@ actor ToolCacheBuilds {
                 await self?.succeeded(claim.image, lock: lock)
             } catch is CancellationError {
                 await self?.cancelled(claim.image, reason: nil)
-            } catch is ToolCacheBuildStopped {
-                await self?.stoppedPartWay(claim.image)
+            } catch let stopped as ToolCacheBuildStopped {
+                await self?.stoppedPartWay(claim.image, stopped)
             } catch let failure as ToolCacheBuildFailure {
                 await self?.recordFailure(claim.image, step: failure.step, reason: failure.reason, retryAfter: failure.retryAfter, contentKey: claim.prepared.contentKey, hint: failure.hint)
             } catch {
@@ -805,18 +806,20 @@ actor ToolCacheBuilds {
     }
 
     // After a suspend or a resume that failed: no failure and no backoff, and the next build picks it up from its record.
-    private func stoppedPartWay(_ image: String) {
-        cancelAttempt(image)
+    private func stoppedPartWay(_ image: String, _ stopped: ToolCacheBuildStopped) {
+        cancelAttempt(image, stopped: stopped)
         releaseGuard(image)
         targets[image]?.phase = .due("stopped part way")
     }
 
-    private func cancelAttempt(_ image: String) {
+    private func cancelAttempt(_ image: String, stopped: ToolCacheBuildStopped? = nil) {
         if var attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .running {
             attempt.state = .cancelled
             attempt.retryAt = nil
             attempt.newImage = nil
             attempt.newInode = nil
+            attempt.reason = stopped?.reason
+            attempt.hint = stopped?.hint
             try? attempt.write(directory(image))
         }
     }
@@ -1039,10 +1042,11 @@ actor ToolCacheBuilds {
         let limit = environment.limits.drainSuspend
         let logger = logger
         settling = Task { [weak self] in
-            // A suspend another request began, for a job or for a reload, is waited for.
+            // A suspend another request began, for a job or for a reload, is waited for, and a refusal that comes and
+            // goes is asked again.
             let answer = try? await runWithTimeout(limit) {
                 var answer = await control.requestSuspend()
-                while answer == .refused(ToolCacheSuspendControl.underWay), !control.isSuspended {
+                while answer == .refused(ToolCacheSuspendControl.underWay) || answer.isNotNow, !control.isSuspended {
                     try await Task.sleep(for: .milliseconds(100))
                     answer = await control.requestSuspend()
                 }
@@ -1050,7 +1054,7 @@ actor ToolCacheBuilds {
             }
             let refusal: String? = switch answer {
             case .suspended: nil
-            case .refused(let why), .stopped(let why): why
+            case .refused(let why), .notNow(let why), .stopped(let why): why
             case nil: "no answer within \(DoctorJobs.describe(.seconds(Int(limit))))"
             }
             // A build that ended meanwhile, or that a stop now ended, was not stopped for want of a suspend.
@@ -1120,6 +1124,19 @@ actor ToolCacheBuilds {
 
     func hold() {
         held = true
+    }
+
+    // What asked the build in a place to suspend no longer waits for it.
+    func noRequestWaits() {
+        guard let image = inSlot()?.image else {
+            return
+        }
+        targets[image]?.control?.noRequestWaits()
+    }
+
+    // Why a build of this cache stopped part way starts again from an empty image, or nil when it is picked up.
+    func startsAgain(_ name: String) -> String? {
+        targets.values.first { $0.target.spec.name == name }?.target.spec.halfWritten
     }
 
     func releaseHold() {

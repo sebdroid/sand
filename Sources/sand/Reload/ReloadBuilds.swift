@@ -14,6 +14,11 @@ protocol ReloadBuilds: Sendable {
     func stopSuspended() async -> [String]
     func hold() async
     func releaseHold() async
+    // The reload that asked the build to suspend no longer waits for it.
+    func noRequestWaits() async
+    // Why a build of the cache of this name stopped part way starts again from an empty image, or nil when it is
+    // picked up.
+    func startsAgain(_ name: String) async -> String?
     func ended(_ image: String) async -> String
 }
 
@@ -63,6 +68,14 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
 
     func releaseHold() async {
         await builds.releaseHold()
+    }
+
+    func noRequestWaits() async {
+        await builds.noRequestWaits()
+    }
+
+    func startsAgain(_ name: String) async -> String? {
+        await builds.startsAgain(name)
     }
 
     func ended(_ image: String) async -> String {

@@ -13,6 +13,7 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         var ended = "done in 9m 12s"
         // Builders an earlier sand left suspended.
         var leftSuspended: [String] = []
+        var startsAgain: String?
         var events: [String] = []
     }
 
@@ -89,6 +90,14 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
 
     func releaseHold() {
         state.withLock { $0.events.append("releaseHold") }
+    }
+
+    func noRequestWaits() {
+        state.withLock { $0.events.append("noRequestWaits") }
+    }
+
+    func startsAgain(_ name: String) -> String? {
+        state.withLock { $0.startsAgain }
     }
 
     func ended(_ image: String) -> String {
@@ -392,6 +401,57 @@ struct ReloadBuildTests {
         try await waitUntil("the drain") { await f.controller.isDraining }
         #expect(f.builds.events == ["hold", "suspend", "suspend"])
         #expect(f.lines.count(suspending) == 2)
+    }
+
+    @Test func aSuspendRefusedForNowIsAskedAgainAtOnceWithoutAnotherLine() async throws {
+        let f = try await BuildReload(watch: true)
+        f.builds.set {
+            $0.build = FakeReloadBuilds.build()
+            $0.answer = .notNow("the script step holds a network connection")
+            $0.warm = 1
+        }
+        await f.change()
+        try await waitUntil("the suspend asked again") { f.builds.events.filter { $0 == "suspend" }.count >= 3 }
+        #expect(await f.drainEvents.isEmpty)
+
+        f.builds.set { $0.answer = .suspended(running: 400) }
+
+        try await waitUntil("the drain") { await f.controller.isDraining }
+        #expect(f.lines.count(suspending) == 1)
+        #expect(f.lines.count("[info] sand.reload reload: the tool cache build of github cannot be suspended at this moment (the script step holds a network connection); sand asks again at its next polls") == 1)
+        #expect(f.lines.count("[info] sand.reload reload: suspended the tool cache build of github at a moment it could be suspended; the new process resumes it") == 1)
+        #expect(f.lines.count("reload: waiting for") == 0)
+    }
+
+    // The quiet window counts from the reload's first refusal, so a reload called off takes it along.
+    @Test func aReloadCalledOffAfterARefusalForNowTakesItsQuietWindowAlong() async throws {
+        let f = try await BuildReload(watch: true)
+        f.builds.set {
+            $0.build = FakeReloadBuilds.build()
+            $0.answer = .notNow("the script step holds a network connection")
+            $0.warm = 1
+        }
+        await f.change()
+        try await waitUntil("the suspend asked again") { f.builds.events.filter { $0 == "suspend" }.count >= 2 }
+
+        await f.change(to: ReloadSamples.first)
+
+        try await waitUntil("the hold released") { f.builds.events.contains("releaseHold") }
+        let events = f.builds.events.filter { $0 != "suspend" }
+        #expect(events == ["hold", "noRequestWaits", "releaseHold"])
+        #expect(f.lines.count("reload called off: \(ReloadSamples.path) is back to the running config") == 1)
+    }
+
+    @Test func aBuildThatStartsAgainFromAnEmptyImageIsSaidToWhenStoppedForWarmRunners() async throws {
+        let f = try await BuildReload(watch: true)
+        f.builds.set {
+            $0.build = FakeReloadBuilds.build()
+            $0.warm = 2
+            $0.startsAgain = "github has a script, and sand cannot know what it had half written"
+        }
+        await f.change()
+
+        #expect(f.lines.count("[info] sand.reload reload: stopping the tool cache build of github part way, because the new config's warm runners need its macOS slot; the next build starts again from an empty image, because github has a script, and sand cannot know what it had half written") == 1)
     }
 
     @Test func aBuildThatBecomesSuspendableDuringTheWaitIsSuspendedThen() async throws {

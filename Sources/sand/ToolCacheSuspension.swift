@@ -222,6 +222,17 @@ enum ToolCacheSuspension {
             "sudo -n kill -CONT -- -\(pgid)"
         }
 
+        // How many established TCP connections the group's processes hold, as one number on the last line. The state
+        // is filtered from the output, since lsof's -s TCP:<state> form is missing from some builds; and lsof exits 1
+        // also when it finds nothing, which only its silence tells apart from a failure. The group was just confirmed
+        // stopped, so a group with no process listed means the listing failed.
+        static func connections(_ pgid: Int32, platform: GuestOS) -> String {
+            if platform == .linux {
+                return #"l=$(ps -A -o pid=,pgid=) || { echo 'ps failed' >&2; exit 1; }; p=$(printf '%s\n' "$l" | awk -v g=\#(pgid) '$2 == g { printf "%s ", $1 }'); [ -n "$p" ] || { echo 'ps listed no process in group \#(pgid)' >&2; exit 1; }; o=$(sudo -n ss -tnp state established 2>&1) || { printf '%s\n' "$o" >&2; exit 1; }; printf '%s\n' "$o" | awk -v p="$p" 'BEGIN { n = split(p, a, " "); for (i = 1; i <= n; i++) w["pid=" a[i] ","] = 1 } { for (k in w) if (index($0, k)) { c++; break } } END { print c + 0 }'"#
+            }
+            return #"o=$(sudo -n lsof -nP -a -g \#(pgid) -iTCP 2>&1); s=$?; [ $s -eq 0 ] || { [ $s -eq 1 ] && [ -z "$o" ]; } || { printf '%s\n' "${o:-lsof exited with $s}" >&2; exit 1; }; printf '%s\n' "$o" | awk '/\(ESTABLISHED\)/ { c++ } END { print c + 0 }'"#
+        }
+
         // The builder's own copy of the share's check value, and its clock, which a resume sets forward.
         static let check = #"cat "$HOME/.sand-tcb/in/share-check" && date -u +%s"#
 
@@ -352,6 +363,13 @@ enum ToolCacheSuspension {
         case notStopped(String)
     }
 
+    enum Connections: Sendable, Equatable {
+        case none
+        case held(Int)
+        // The check failed, did not answer, or printed no count: as good as a connection held.
+        case unknown(String)
+    }
+
     struct SuspendFailure: Error, Sendable {
         let reason: String
     }
@@ -458,6 +476,28 @@ enum ToolCacheSuspension {
         }
 
         static let noGroup = "its step has no process group sand can stop"
+
+        // Read while the group is stopped, so that none of its processes can open a connection meanwhile.
+        func connections(_ builder: Builder, pgid: Int32) async -> Connections {
+            guard Scripts.stoppable(pgid) else {
+                return .unknown(Self.noGroup)
+            }
+            let answer: String
+            do {
+                answer = ToolCacheBuildCycle.lastLine(try await output(Scripts.connections(pgid, platform: builder.platform), builder.client(processRunner)))
+            } catch {
+                return .unknown(Self.lastLine(error))
+            }
+            guard let count = Int(answer), count >= 0 else {
+                return .unknown("it printed \(answer.isEmpty ? "nothing" : StepText.quoted(answer))")
+            }
+            return count == 0 ? .none : .held(count)
+        }
+
+        // A group stopped for a suspend that does not go ahead goes on. nil when the command ran, else why it did not.
+        func proceed(_ builder: Builder, pgid: Int32) async -> String? {
+            await send(Scripts.resume(pgid), builder.client(processRunner))
+        }
 
         // tart suspend, then tart run's end and tart list showing the VM suspended. Returns the seconds it took.
         func suspend(_ builder: Builder, tartRun: ProcessHandle) async throws -> Double {
@@ -865,8 +905,17 @@ final class ToolCacheSuspendControl: Sendable {
     enum Answer: Sendable, Equatable {
         case suspended(running: Double)
         case refused(String)
-        // The suspend failed, and the build stopped part way.
+        // Refused for a reason that comes and goes, so the request is asked again at the next polls.
+        case notNow(String)
+        // The build stopped part way instead.
         case stopped(String)
+
+        var isNotNow: Bool {
+            if case .notNow = self {
+                return true
+            }
+            return false
+        }
     }
 
     private struct State {
@@ -877,6 +926,7 @@ final class ToolCacheSuspendControl: Sendable {
         var suspended = false
         var ended = false
         var running: (@Sendable () -> Double)?
+        var notNowSince: ContinuousClock.Instant?
     }
 
     private let state = Mutex(State())
@@ -945,11 +995,27 @@ final class ToolCacheSuspendControl: Sendable {
             if case .suspended = answer {
                 current.suspended = true
                 current.granted = false
+                current.notNowSince = nil
             }
             defer { current.request = nil }
             return current.request
         }
         waiting?.resume(returning: answer)
+    }
+
+    // How long requests have been refused for a reason that comes and goes, counted from the first such refusal at or
+    // before now, until a suspend or until no request waits any more.
+    func refusedForNow(at now: ContinuousClock.Instant) -> Duration {
+        state.withLock { current in
+            let since = current.notNowSince ?? now
+            current.notNowSince = since
+            return now - since
+        }
+    }
+
+    // What asked to suspend the build no longer waits for it, so a later request has its own quiet moment to wait for.
+    func noRequestWaits() {
+        state.withLock { $0.notNowSince = nil }
     }
 
     // The build is no longer suspended for anyone from the grant on, though it takes the grant only at its next look:
@@ -1009,6 +1075,7 @@ final class ToolCacheSuspendControl: Sendable {
             current.ended = true
             current.suspended = false
             current.granted = false
+            current.notNowSince = nil
             defer { current.request = nil }
             return current.request
         }

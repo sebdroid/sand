@@ -56,10 +56,14 @@ struct ToolCacheBuildTarget: Sendable {
     }
 }
 
-// A build sand stopped part way itself, after a suspend or a resume that failed: its record and half-built image stay
-// for the pick-up, and it counts as no failure.
+// A build sand stopped part way itself, after a suspend or a resume that failed, or for a step that could not be paused
+// safely: its record and half-built image stay for the pick-up, and it counts as no failure. line, when set, is the one
+// line that says why.
 struct ToolCacheBuildStopped: Error, Equatable {
     let reason: String
+    var line: String? = nil
+    // What the operator can do about a stop that may come again at every build, which sand doctor repeats.
+    var hint: String? = nil
 }
 
 struct ToolCacheBuildFailure: Error, Equatable, LocalizedError {
@@ -628,9 +632,10 @@ struct ToolCacheBuildCycle: Sendable {
         var checks = ToolCacheChecks()
     }
 
-    // A fresh builder found the half-built image damaged.
-    private struct PickupRefused: Error {
-        let reason: String
+    // The build cannot go on from what it has, such as a half-built image a fresh builder found damaged, and starts again
+    // from an empty image, keeping the downloads.
+    private struct StartAgain: Error {
+        let line: String
     }
 
     private struct StepRun: Sendable {
@@ -639,7 +644,14 @@ struct ToolCacheBuildCycle: Sendable {
         let status: Int32
         let pid: Int32?
         let ownGroup: Bool
+        // The builder was suspended and resumed while the step ran.
+        let paused: Bool
     }
+
+    // The steps that run what the operator named, which may be downloading: a download does not survive a pause.
+    static let networkSteps: Set<String> = ["steps", "script"]
+    // How long a request waits for a moment when such a step holds no connection before the build is stopped part way.
+    static let quietWindow: Duration = .seconds(60)
 
     // H6 to H13. A failure leaves no builder VM, no new image, no build record and no share, and the image in place
     // stays as it was. A stop leaves the new image and its record, from which the next build picks it up, and a
@@ -669,10 +681,14 @@ struct ToolCacheBuildCycle: Sendable {
                 let pickup = cycle.pickable(prepared)
                 do {
                     return try await cycle.run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: pickup)
-                } catch let refused as PickupRefused {
-                    cycle.log(.warning, "the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(refused.reason)); the build starts again from an empty image")
+                } catch let again as StartAgain {
+                    logger.warning("\(again.line)")
                     await coordinator.cleanup(reason: "tool cache build starts again from an empty image")
+                    let share = writer.record?.share
                     cycle.discard(writer)
+                    if let share, share != prepared.share.path, cycle.ownShare(share) {
+                        try? FileManager.default.removeItem(atPath: share)
+                    }
                     return try await cycle.run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: nil)
                 }
             }
@@ -688,9 +704,11 @@ struct ToolCacheBuildCycle: Sendable {
             let suspended = record?.suspended == true
             await coordinator.cleanup(reason: "tool cache build stopped")
             removeShares(prepared, record: record, keep: suspended ? record?.share : nil)
-            if error is ToolCacheBuildStopped {
+            if let stopped = error as? ToolCacheBuildStopped {
                 try? writer.update { _ in }
-                if !suspended {
+                if let line = stopped.line {
+                    logger.warning("\(line)")
+                } else if !suspended {
                     log(.info, "stopped part way at \(record?.stepRunning ?? "a step boundary"); \(record?.newImage ?? "its image") and its build record stay, so the next build picks it up")
                 }
                 throw error
@@ -873,6 +891,7 @@ struct ToolCacheBuildCycle: Sendable {
             record.shareCheck = prepared.shareCheck
             record.sharePath = nil
             record.guestInterface = nil
+            record.stepsTokenSHA256 = nil
         }
         record.buildTimeout = Int(target.spec.buildTimeout)
         record.hostOSBuild = ToolCacheDisk.systemOSBuild
@@ -1074,36 +1093,56 @@ struct ToolCacheBuildCycle: Sendable {
     }
 
     // At a poll, with no SSH command open: stop the step's group, suspend, free the place, wait for it to be given back,
-    // and resume. Returns how long the builder was suspended, which no limit counts.
-    private func serveSuspend(_ session: BuilderSession, writer: ToolCacheBuildRecordWriter, pid: Int32?, control: ToolCacheSuspendControl) async throws -> Duration {
+    // and resume. Returns how long the builder was suspended, which no limit counts, or nil when it was not.
+    private func serveSuspend(_ session: BuilderSession, writer: ToolCacheBuildRecordWriter, pid: Int32?, step: String, control: ToolCacheSuspendControl) async throws -> Duration? {
         let name = target.spec.name
         guard let suspension = environment.suspension, let key = session.key else {
             control.answer(.refused("sand prepare never suspends a builder"))
-            return .zero
+            return nil
         }
         if let blocker = control.blocker {
             control.answer(.refused(blocker))
-            return .zero
+            return nil
         }
         if let blocker = verdictBlocker(session) {
             control.setBlocker(blocker)
             control.answer(.refused(blocker))
-            return .zero
+            return nil
         }
         guard let pid, ToolCacheSuspension.Scripts.stoppable(pid), let record = writer.record, record.suspendable,
               let builder = suspendTarget(record, session: session, key: key) else {
             control.answer(.refused(ToolCacheSuspension.Order.noGroup))
-            return .zero
+            return nil
         }
         let memory = Int64(builderMb(session.base)) * 1_048_576
         if let free = environment.capacity(suspension.tartHome), free < memory {
             control.answer(.refused("the free disk (\(Self.gigabytes(free))) does not hold the builder's memory (\(Self.gigabytes(memory))), which a suspend writes to disk"))
-            return .zero
+            return nil
         }
         let order = ToolCacheSuspension.Order(tart: environment.tart, setup: suspension, logger: logger)
         if case .notStopped(let reason) = await order.stop(builder, pgid: pid) {
             control.answer(.refused(reason))
-            return .zero
+            return nil
+        }
+        if Self.networkSteps.contains(step), let held = await connectionHeld(order, builder: builder, pid: pid, step: step, session: session) {
+            if let failure = await continued(order, builder: builder, pid: pid) {
+                control.answer(.stopped(held.reason))
+                throw ToolCacheBuildStopped(
+                    reason: "the \(step) step's process group could not be continued",
+                    line: "tool cache build of \(name): the \(step) step's process group could not be continued after sand read its network connections (\(failure)), so sand stops the build part way rather than leave the step stopped; the next build starts again from an empty image"
+                )
+            }
+            guard control.refusedForNow(at: environment.clock()) >= Self.quietWindow else {
+                control.answer(.notNow(held.reason))
+                return nil
+            }
+            let window = DoctorJobs.describe(Self.quietWindow)
+            control.answer(.stopped(held.reason))
+            throw ToolCacheBuildStopped(
+                reason: "\(held.lasting) \(window) after sand first had to refuse to suspend it",
+                line: "tool cache build of \(name): \(held.lasting) \(window) after sand first had to refuse to suspend it, and a download does not survive a pause, so sand stops the build part way to free its place; the next build starts again from an empty image (\(Self.prepareHint))",
+                hint: Self.prepareHint
+            )
         }
         writer.pause()
         let pausedAt = environment.clock()
@@ -1148,6 +1187,42 @@ struct ToolCacheBuildCycle: Sendable {
         refreshBlocker(session, writer: writer)
         return pause
     }
+
+    static let prepareHint = "to build it with no job in the way, run sand prepare while sand is stopped"
+
+    // Why the step may not be suspended now, for a refusal and for the stop after the quiet window: its stopped group
+    // holds a network connection, or sand could not tell, which a broken check would make so at every request.
+    private func connectionHeld(
+        _ order: ToolCacheSuspension.Order, builder: ToolCacheSuspension.Builder, pid: Int32, step: String, session: BuilderSession
+    ) async -> (reason: String, lasting: String)? {
+        switch await order.connections(builder, pgid: pid) {
+        case .none:
+            return nil
+        case .held:
+            return ("the \(step) step holds a network connection", "the \(step) step still held a network connection")
+        case .unknown(let why):
+            let why = StepText.escaped(why)
+            if session.firstUnreadConnections() {
+                logger.warning("tool cache build of \(target.spec.name): the network connections of the \(step) step could not be read (\(why)), so it counts as holding one and is not suspended for a job")
+            }
+            return ("the \(step) step's network connections could not be read (\(why))", "the \(step) step's network connections still could not be read (\(why))")
+        }
+    }
+
+    // A group left stopped would hold the place to the build's limit with nothing running, so the continue is sent
+    // again before the build gives up. nil once it went through, else why it did not.
+    private func continued(_ order: ToolCacheSuspension.Order, builder: ToolCacheSuspension.Builder, pid: Int32) async -> String? {
+        var failure: String?
+        for _ in 0..<Self.continueTries {
+            failure = await order.proceed(builder, pgid: pid)
+            if failure == nil {
+                return nil
+            }
+        }
+        return failure
+    }
+
+    static let continueTries = 3
 
     // Every pause of the build while sand serves counts toward the 24 hours. A stop of sand adds the pause so far, and
     // leaves the builder suspended for the next start.
@@ -1267,7 +1342,7 @@ struct ToolCacheBuildCycle: Sendable {
         try noteResumed(resumed, writer: writer, suspended: suspended)
         return BuilderSession(
             vm: vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: key, blocker: suspendBlocker(base: base, key: key),
-            tartRun: resumed.tartRun, ssh: resumed.builder.client(environment.processRunner)
+            tartRun: resumed.tartRun, ssh: resumed.builder.client(environment.processRunner), pausedStep: record.stepRunning
         )
     }
 
@@ -1373,6 +1448,7 @@ struct ToolCacheBuildCycle: Sendable {
         let name = target.spec.name
         let limits = environment.limits
         let kept = mode == .fresh ? [:] : (writer.record?.stepReports ?? [:])
+        let resumedIn = mode == .resumed ? writer.record?.stepRunning : nil
         let pickup = mode == .pickup
         var facts = GuestFacts()
         var stdout: String
@@ -1387,7 +1463,7 @@ struct ToolCacheBuildCycle: Sendable {
                 ToolCacheBuildRecord.prepare, as: "prepare", ToolCacheBuilderGuest.command(.prepare, name: name, pickup: pickup), session: session, limit: prepareLimit, writer: writer
             )
             if pickup, prepareRun.status == ToolCacheBuilderGuest.Exit.unverified.rawValue {
-                throw PickupRefused(reason: Self.lastLine(prepareRun.stderr))
+                throw StartAgain(line: "tool cache build: the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(Self.lastLine(prepareRun.stderr))); the build starts again from an empty image")
             }
             let prepareOutput = try checked(prepareRun, step: "prepare")
             facts.report = ToolCacheBuilderGuest.Report(stdout: prepareOutput)
@@ -1444,24 +1520,27 @@ struct ToolCacheBuildCycle: Sendable {
                 }
             }
         }
-        // The token the steps got is the one the scan looks for, even if the file changes meanwhile. A builder resumed
-        // after its steps ended had them from an earlier sand, so the file is read again.
+        // The token the steps got is the one the scan looks for, even if the file changes meanwhile. On a builder an
+        // earlier sand suspended during or after its steps, the steps have it already.
         var delivered: String?
         if let steps = prepared.steps {
+            if kept["steps"] != nil || resumedIn == "steps" {
+                delivered = try givenToken(writer)
+            } else {
+                delivered = try await deliverToken(steps.takesToken, session: session, writer: writer)
+            }
             if let report = kept["steps"] {
                 facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: report).first(ToolCacheStepReport.reportKey))
-                delivered = steps.takesToken ? dotComToken() : nil
             } else {
-                if steps.takesToken, let token = dotComToken() {
-                    try await secret(ToolCacheBuilderGuest.tokenFile, token, ssh: session.ssh, step: "steps")
-                    delivered = token
-                }
                 // The steps have no limit of their own beyond what is left of buildTimeout.
                 let run = try await detached("steps", as: "steps", ToolCacheBuilderGuest.command(.steps, name: name), session: session, limit: target.spec.buildTimeout, writer: writer)
                 facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: run.stdout).first(ToolCacheStepReport.reportKey))
                 logSteps(facts.steps, prepared: steps)
                 guard run.status == 0 else {
                     let last = Self.lastLine(run.stderr)
+                    if run.paused {
+                        throw pauseNotSurvived("steps", run: run)
+                    }
                     // The driver's own failure line names the step; any other is the builder script's.
                     throw ToolCacheBuildFailure(step: "steps", reason: run.status == ToolCacheBuilderGuest.Exit.steps.rawValue && last.hasPrefix("step ")
                         ? "toolCaches.\(name) \(StepText.escaped(last))" : ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr))
@@ -1480,6 +1559,9 @@ struct ToolCacheBuildCycle: Sendable {
             // The script has no limit of its own beyond what is left of buildTimeout.
             let run = try await detached("script", as: "script", text, session: session, limit: target.spec.buildTimeout, writer: writer)
             guard run.status == 0 else {
+                if run.paused {
+                    throw pauseNotSurvived("script", run: run)
+                }
                 let last = StepText.escaped(Self.lastLine(run.stderr))
                 throw ToolCacheBuildFailure(step: "script", reason: "the script exited with \(run.status)" + (last.isEmpty ? "" : " (\(last))"))
             }
@@ -1543,6 +1625,53 @@ struct ToolCacheBuildCycle: Sendable {
         return String(text.dropFirst([0, 2, 3][offset]))
     }
 
+    // The build record keeps the token's SHA-256, never the token, and keeps it before the token goes in, also when the
+    // steps get none.
+    private func deliverToken(_ takes: Bool, session: BuilderSession, writer: ToolCacheBuildRecordWriter) async throws -> String? {
+        let token = takes ? dotComToken() : nil
+        try note { try writer.update { $0.stepsTokenSHA256 = Self.tokenDigest(token) } }
+        if let token {
+            try await secret(ToolCacheBuilderGuest.tokenFile, token, ssh: session.ssh, step: "steps")
+        }
+        return token
+    }
+
+    // No token is kept as the digest of the empty text, so a record of steps that ran with no digest is from a sand
+    // that kept none.
+    static func tokenDigest(_ token: String?) -> String {
+        ToolCacheBuildSpec.sha256Hex(Data((token ?? "").utf8))
+    }
+
+    // The token an earlier sand gave the steps, which the scan must look for: the file must still hold it.
+    private func givenToken(_ writer: ToolCacheBuildRecordWriter) throws -> String? {
+        let given = writer.record?.stepsTokenSHA256
+        if given == Self.tokenDigest(nil) {
+            return nil
+        }
+        let token = dotComToken()
+        guard let given, Self.tokenDigest(token) == given else {
+            let held = if given == nil {
+                "the build record does not say which token from host.caches.dotComTokenPath its steps were given"
+            } else if token == nil {
+                "host.caches.dotComTokenPath no longer holds the token its steps were given"
+            } else {
+                "host.caches.dotComTokenPath has held another token since its steps ran"
+            }
+            throw StartAgain(line: "tool cache build of \(target.spec.name): \(held), so the token scan could not look for the right one; the build starts again from an empty image")
+        }
+        return token
+    }
+
+    // A process the step moved out of its group runs on through a pause, which the connection check does not see, so a
+    // failure after one says nothing sure of the cache.
+    private func pauseNotSurvived(_ step: String, run: StepRun) -> ToolCacheBuildStopped {
+        let last = StepText.escaped(Self.lastLine(run.stderr))
+        return ToolCacheBuildStopped(
+            reason: "the \(step) step did not survive its pause",
+            line: "tool cache build of \(target.spec.name): the \(step) step exited with \(run.status)\(last.isEmpty ? "" : " (\(last))") after the builder was suspended and resumed during it, so the step did not survive its pause; sand stops the build part way rather than count a failure, and the next build starts again from an empty image"
+        )
+    }
+
     private func secret(_ file: String, _ text: String, ssh: SSHClient, step: String) async throws {
         do {
             _ = try await runWithTimeout(environment.limits.command) {
@@ -1591,6 +1720,7 @@ struct ToolCacheBuildCycle: Sendable {
         let id = key.replacingOccurrences(of: " ", with: "-")
         let started = environment.clock()
         var suspended = Duration.zero
+        var paused = session.takePaused(key)
         try note { try writer.update { $0.stepRunning = key } }
         var ownGroup = true
         let pid: Int32?
@@ -1611,8 +1741,9 @@ struct ToolCacheBuildCycle: Sendable {
         var unanswered = 0
         let status: Int32
         while true {
-            if let control, control.hasRequest {
-                suspended += try await serveSuspend(session, writer: writer, pid: pid, control: control)
+            if let control, control.hasRequest, let pause = try await serveSuspend(session, writer: writer, pid: pid, step: key, control: control) {
+                suspended += pause
+                paused = true
             }
             guard environment.clock() - started - suspended < .seconds(limit) else {
                 throw ToolCacheBuildFailure(step: name, reason: "did not finish within \(DoctorJobs.describe(.seconds(limit)))")
@@ -1665,7 +1796,7 @@ struct ToolCacheBuildCycle: Sendable {
             }
         }
         refreshBlocker(session, writer: writer)
-        return StepRun(stdout: stdout, stderr: stderr, status: status, pid: pid, ownGroup: ownGroup)
+        return StepRun(stdout: stdout, stderr: stderr, status: status, pid: pid, ownGroup: ownGroup, paused: paused)
     }
 
     private func command(_ script: String, ssh: SSHClient) async throws -> String {
@@ -1874,10 +2005,13 @@ private final class BuilderSession: Sendable {
     // Why this builder may never be suspended, or nil.
     let blocker: String?
     private let state: Mutex<(tartRun: ProcessHandle, ssh: SSHClient)>
+    // The step an earlier sand suspended this builder in, until the build attaches to its first step.
+    private let pausedStep: Mutex<String?>
+    private let unreadConnections = Mutex(false)
 
     init(
         vm: String, base: Config.RunnerConfig, lifecycle: VMLifecycle, coordinator: VMShutdownCoordinator, attachments: BootAttachments,
-        key: ToolCacheSuspension.Key?, blocker: String?, tartRun: ProcessHandle, ssh: SSHClient
+        key: ToolCacheSuspension.Key?, blocker: String?, tartRun: ProcessHandle, ssh: SSHClient, pausedStep: String? = nil
     ) {
         self.vm = vm
         self.base = base
@@ -1887,6 +2021,23 @@ private final class BuilderSession: Sendable {
         self.key = key
         self.blocker = blocker
         state = Mutex((tartRun, ssh))
+        self.pausedStep = Mutex(pausedStep)
+    }
+
+    // Whether this step is the one the builder was suspended in before sand restarted. True once.
+    func takePaused(_ step: String) -> Bool {
+        pausedStep.withLock { paused in
+            defer { paused = nil }
+            return paused == step
+        }
+    }
+
+    // True the first time a step's network connections could not be read on this builder.
+    func firstUnreadConnections() -> Bool {
+        unreadConnections.withLock { seen in
+            defer { seen = true }
+            return !seen
+        }
     }
 
     var tartRun: ProcessHandle {
