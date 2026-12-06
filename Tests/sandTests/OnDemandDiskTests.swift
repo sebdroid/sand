@@ -67,3 +67,72 @@ struct OnDemandDiskTests {
         try await f.waitFor("the pull") { f.log.count("tart pull") == 1 }
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct OnDemandCoresTests {
+    @Test func withOnlyCoresLimitedASecondBootWaitsForCoresAndMemoryIsNotChecked() async throws {
+        let yaml = """
+            runnerTypes:
+              - name: linux
+                vm:
+                  source: { type: local, name: golden }
+                  cache: { host: CACHE }
+                  guest: linux
+                  hardware: { cpuCores: 4 }
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+                maxRunners: 2
+            """
+        let memory = MemoryBudget(budgetMb: nil, coreBudget: 6, warmReservations: [])
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, memory: memory, coreSource: "(host.cores.use 6)")
+        f.demand.setJobs([f.job(7001, queuedFor: 60, labels: ["self-hosted", "linux"]), f.job(7002, queuedFor: 30, labels: ["self-hosted", "linux"])])
+
+        await f.scheduler.step()
+        try await f.waitFor("the first clone") { f.log.count("tart clone") == 1 }
+        try await f.settlePolls()
+        await f.scheduler.step()
+
+        #expect(f.lines.count("job 7002: needs 4 cores for linux on work (ios), but 2 of the 6 cores for guests are free (linux-od1 4)") >= 1)
+        #expect(f.lines.count("for guests left") == 0)
+        #expect(await memory.view().holders.map(\.cores) == [4])
+    }
+}
+
+extension OnDemandCoresTests {
+    @Test func idleRunnersOfAnotherRouteStopToFreeCoresForAnOlderJob() async throws {
+        let yaml = """
+            runnerTypes:
+              - name: small
+                vm:
+                  source: { type: local, name: golden }
+                  cache: { host: CACHE }
+                  guest: linux
+                  hardware: { cpuCores: 2 }
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+                maxRunners: 2
+              - name: big
+                vm:
+                  source: { type: local, name: golden }
+                  cache: { host: CACHE }
+                  guest: linux
+                  hardware: { cpuCores: 4 }
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+                maxRunners: 1
+            """
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, memory: MemoryBudget(budgetMb: nil, coreBudget: 4, warmReservations: []))
+        f.demand.setJobs([f.job(7001, queuedFor: 90, labels: ["self-hosted", "small"]), f.job(7002, queuedFor: 80, labels: ["self-hosted", "small"])])
+
+        await f.scheduler.step()
+        try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
+        f.sessions.session(1).print("√ Listening for Jobs")
+        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.waitForPhase("small-od1", "listening")
+        try await f.waitForPhase("small-od2", "listening")
+        f.demand.setJobs([f.job(7003, queuedFor: 60, labels: ["self-hosted", "big"], route: 1)])
+        try await f.advance(.seconds(30))
+        #expect(f.lines.count("stop small-od") == 0)
+
+        try await f.advance(.seconds(31))
+        try await f.waitFor("both stops") { f.lines.count("stop small-od") == 2 }
+        #expect(f.lines.lines.filter { $0.contains("while big on work (ios) waits (oldest job 7003") }.count == 2)
+    }
+}

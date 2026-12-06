@@ -497,3 +497,44 @@ struct WarmDiskTests {
         #expect(lines.count("not pulling") == 1)
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct WarmCoresTests {
+    private let lines: LogLines
+
+    init() throws {
+        lines = try LogLines()
+    }
+
+    @Test func aWarmEntryOverTheCoreBudgetIsParkedAndClonesNothing() async throws {
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "a", log: log)
+        let tart = Tart(processRunner: host, logger: quiet)
+        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: Config.Hardware(ramGb: 4, cpuCores: 8, display: nil, audio: nil), mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        let config = Config.RunnerConfig(name: "a", vm: vm, provisioner: .init(type: .script, script: .init(run: "run-a"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
+        let runner = Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: RunnerCache(),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
+            control: RunnerControl(),
+            vmName: "a",
+            logLabel: "a",
+            logLevel: .info,
+            logSink: lines.sink,
+            sshRetryDelays: [],
+            sshWaitInterval: 0.001,
+            memory: MemoryBudget(budgetMb: nil, coreBudget: 6, warmReservations: [("a", 0)]),
+            guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        )
+        let work = Task { try await runner.run() }
+
+        try await waitUntil("the parking line") { lines.count("a needs 8 cores, more than the 6 cores for guests on this Mac; it boots nothing until the config is reloaded or sand restarts") == 1 }
+        #expect(log.count("tart clone") == 0)
+        work.cancel()
+        _ = await work.result
+    }
+}

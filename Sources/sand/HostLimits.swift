@@ -3,9 +3,11 @@ import Foundation
 // What sand reads of the Mac it runs on, in whole MiB.
 struct HostFacts: Sendable, Equatable {
     let physicalMb: Int
+    // Performance and efficiency cores together, since a guest's cores run on both.
+    var cores = 8
 
     static var thisMac: HostFacts {
-        HostFacts(physicalMb: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576))
+        HostFacts(physicalMb: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576), cores: ProcessInfo.processInfo.activeProcessorCount)
     }
 
     // Clamped far beyond any Mac, so a mistyped size in a config cannot overflow a sum.
@@ -87,7 +89,52 @@ struct MemoryLimit: Sendable, Equatable {
     }
 }
 
+// host.cores resolved for one Mac: the most cores sand's VMs are given together, counted only when a key is set,
+// since cores shared with other work slow a job down but never make it fail.
+struct CoreLimit: Sendable, Equatable {
+    let cores: Int
+    let use: Int?
+    let reserve: Int?
+
+    var budget: Int {
+        max(0, min(use ?? Int.max, cores - (reserve ?? 0)))
+    }
+
+    // nil when neither key is set or a value is one the validator refuses.
+    init?(_ config: HostConfig.Cores?, on mac: HostFacts) {
+        let amount = { (text: String?) in text.flatMap { try? HostAmount.parse($0, as: .cores).get().resolved(of: mac.cores) } }
+        let use = amount(config?.use)
+        let reserve = amount(config?.reserve)
+        guard use != nil || reserve != nil else {
+            return nil
+        }
+        self.init(cores: mac.cores, use: use, reserve: reserve)
+    }
+
+    init(cores: Int, use: Int? = nil, reserve: Int? = nil) {
+        self.cores = cores
+        self.use = use
+        self.reserve = reserve
+    }
+
+    // 6 cores for guests (8 on this Mac less host.cores.reserve 2), or (host.cores.use 6).
+    var source: String {
+        if let use, use <= cores - (reserve ?? 0) {
+            return "(host.cores.use \(use))"
+        }
+        return "(\(cores) on this Mac less host.cores.reserve \(reserve ?? 0))"
+    }
+}
+
 extension Config {
+    // nil while host.cores is unlimited or sets no limit.
+    func coreLimit(on mac: HostFacts) -> CoreLimit? {
+        guard case let .limited(cores) = host?.cores else {
+            return nil
+        }
+        return CoreLimit(cores, on: mac)
+    }
+
     // nil while host.memory is unlimited.
     func memoryLimit(on mac: HostFacts) -> MemoryLimit? {
         if case .unlimited = host?.memory {

@@ -87,6 +87,7 @@ import Yams
         #expect(reserve.summary == "host changed.")
         #expect(change("host: { memory: { reserve: 4GB } }\n", "host: { memory: unlimited }\n").summary == "host changed.")
         #expect(change("host: { memory: unlimited }\n", "host: { memory: unlimited }\n").isEmpty)
+        #expect(change("host: { disk: { reserve: 10GB } }\n", "host: { disk: { reserve: 10GB }, cores: { use: 6 } }\n").summary == "host changed.")
     }
 
     // The section holds each value as written, so a reload sees what the operator wrote, not the figure it gives.
@@ -235,6 +236,7 @@ import Yams
         pollInterval: 1m
         host:
           memory: { use: 20GB, reserve: 2GB, liveCheck: onDemand }
+          cores: { use: 6, reserve: 2 }
           disk: { use: 40%, reserve: 5GB }
         defaults:
           vm:
@@ -364,7 +366,7 @@ import Yams
     ]
 
     // Each can be the word unlimited in place of its map.
-    static let hostResources = ["memory", "disk"]
+    static let hostResources = ["memory", "cores", "disk"]
 
     static func node(at path: ArraySlice<Step>, in node: Node?) -> Node? {
         guard let step = path.first else {
@@ -512,9 +514,10 @@ import Yams
         let host = try #require(try Config.load(data: Data(Self.base.utf8)).host)
         #expect(host == HostConfig(
             memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand")),
+            cores: .limited(.init(use: "6", reserve: "2")),
             disk: .limited(.init(use: "40%", reserve: "5GB"))
         ))
-        #expect(Self.sections["host"]?.count == 7)
+        #expect(Self.sections["host"]?.count == 10)
     }
 
     @Test(arguments: ConfigChangeCompletenessTests.hostResources)

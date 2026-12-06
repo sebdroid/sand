@@ -373,7 +373,8 @@ struct Runner: Sendable {
     // After the prepare, so a pulled image's guest and size are known. The slot and the memory are kept until run()
     // ends, and the memory is asked for again before every boot, since an image refresh can change the image's size.
     private func takeHolds() async throws {
-        let size = try memory == nil ? nil : memorySize()
+        let size = try memory.map { $0.limitsMemory ? try memorySize() : 0 }
+        let cores = memory?.coreBudget == nil ? 0 : guestDetector.cpuCount(for: config.vm) ?? 0
         do {
             if let macOSSlots, !slotSettled.isSet {
                 let guest = guestDetector.guest(for: config.vm)
@@ -381,7 +382,7 @@ struct Runner: Sendable {
                     // On-demand boots stop waiting for the size now. An entry past the macOS slots waits for another
                     // warm entry to end, so it reserves nothing until it has its slot.
                     if await macOSSlots.isInLine(vmName) {
-                        try await memory.setWarmSize(vmName, mb: size)
+                        try await memory.setWarmSize(vmName, mb: size, cores: cores)
                     } else {
                         await memory.release(.warm(vmName))
                     }
@@ -390,11 +391,13 @@ struct Runner: Sendable {
                 slotSettled.set()
             }
             if let memory, let size {
-                try await memory.acquireWarm(vmName, mb: size, logger: logger)
+                try await memory.acquireWarm(vmName, mb: size, cores: cores, logger: logger)
                 try await hostLive?.waitForRoom(vmName, mb: size, budget: memory, logger: logger)
             }
         } catch let never as MemoryNeverFits {
             throw WarmParked(line: "\(vmName) needs \(MemoryText.describe(never.needMb)), more than the \(MemoryText.describe(never.budgetMb)) for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")
+        } catch let never as CoresNeverFit {
+            throw WarmParked(line: "\(vmName) needs \(never.need) cores, more than the \(never.budget) cores for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")
         }
         try await hostDisk?.waitForBoot(vmName, runnerCache: config.vm.cache?.hostPath, logger: logger)
     }

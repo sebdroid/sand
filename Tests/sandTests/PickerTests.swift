@@ -1446,3 +1446,89 @@ struct PickerDiskTests {
         #expect(pickWithDisk(routes: [linux(0)], jobs: jobs, disk: diskView(free: 100 * gib)).boots.map(\.job.id) == [1, 2])
     }
 }
+
+private func cores(budget: Int, free: Int, warm: Int = 0, holders: [MemoryView.Holding] = []) -> PickerCores {
+    PickerCores(budget: budget, free: free, warm: warm, holders: holders, source: "(host.cores.use \(budget))")
+}
+
+private func pickWithCores(routes: [PickerRoute], jobs: [PickerJob], runners: [PickerRunner] = [], memory: PickerMemory? = nil, cores: PickerCores?) -> PickerDecision {
+    Picker.pick(PickerInput(
+        now: now,
+        date: date,
+        routes: routes,
+        jobs: jobs,
+        runners: runners,
+        macOSHolders: [],
+        freeMacOSSlots: 2,
+        bootDelays: [:],
+        typeBackoffs: [:],
+        registrationBackoffs: [:],
+        blockedScopes: [:],
+        notBefore: [:],
+        busyRunnerNames: [],
+        canRecord: true,
+        memory: memory,
+        cores: cores
+    ))
+}
+
+private func linuxCores(_ index: Int, type: Int = 1, cores: Int = 4, memoryMb: Int = 4301) -> PickerRoute {
+    var route = linux(index, type: type, memoryMb: memoryMb)
+    route.cores = cores
+    return route
+}
+
+private func coreRunner(_ id: String, route: Int, _ phase: RunnerPhase, cores: Int = 4) -> PickerRunner {
+    var runner = runner(id, route: route, phase)
+    runner.cores = cores
+    return runner
+}
+
+struct PickerCoresTests {
+    @Test func aCoreBudgetThatIsFullKeepsALinuxJobWaitingAndWithoutOneItBoots() {
+        let held = [MemoryView.Holding(name: "macos-warm1", mb: 8602, kind: .warm, cores: 4), MemoryView.Holding(name: "macos-warm2", mb: 8602, kind: .warm, cores: 4)]
+        let decision = pickWithCores(routes: [linuxCores(0)], jobs: [linuxJob(1, route: 0, age: 60)], cores: cores(budget: 12, free: 0, warm: 8, holders: held))
+
+        #expect(decision.boots.isEmpty)
+        #expect(reason(decision, job: 1) == "needs 4 cores for ubuntu on work (route 0), but 0 of the 12 cores for guests are free (macos-warm1 4, macos-warm2 4)")
+        #expect(pickWithCores(routes: [linuxCores(0)], jobs: [linuxJob(1, route: 0, age: 60)], cores: nil).boots.map(\.job.id) == [1])
+    }
+
+    @Test func twoBootsInOnePassNeverShareCoresAndTheBootCarriesItsCores() {
+        let decision = pickWithCores(routes: [linuxCores(0)], jobs: [linuxJob(1, route: 0, age: 60), linuxJob(2, route: 0, age: 30)], cores: cores(budget: 6, free: 6))
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(decision.boots.map(\.cores) == [4])
+        #expect(reason(decision, job: 2) == "needs 4 cores for ubuntu on work (route 0), but 2 of the 6 cores for guests are free")
+    }
+
+    @Test func aTypeWithMoreCoresThanTheBudgetBootsNothingMakesNoHeadAndStopsNothing() {
+        let decision = pickWithCores(
+            routes: [linuxCores(0, cores: 8), linuxCores(1, type: 2, cores: 2)],
+            jobs: [linuxJob(1, route: 0, age: 120), linuxJob(2, route: 1, age: 30)],
+            runners: [coreRunner("ubuntu-od1", route: 1, idle(for: 120), cores: 2)],
+            cores: cores(budget: 6, free: 4)
+        )
+
+        #expect(reason(decision, job: 1) == "ubuntu on work (route 0) needs 8 cores, more than the 6 cores for guests on this Mac (host.cores.use 6); it boots nothing until the config changes")
+        #expect(decision.waiting.first { $0.jobID == 2 }?.reason.hasPrefix("served by ubuntu-od1") == true)
+        #expect(decision.stops.isEmpty)
+    }
+
+    @Test func idleRunnersStopForACoresShortfallOnlyWhenTogetherTheyCoverIt() {
+        let route = [linuxCores(0, cores: 4), linuxCores(1, type: 2, cores: 2)]
+        let job = [linuxJob(1, route: 0, age: 120)]
+        let one = pickWithCores(routes: route, jobs: job, runners: [coreRunner("ubuntu-od1", route: 1, idle(for: 120), cores: 2)], cores: cores(budget: 4, free: 1))
+        #expect(one.stops.isEmpty)
+
+        let two = pickWithCores(routes: route, jobs: job, runners: [coreRunner("ubuntu-od1", route: 1, idle(for: 120), cores: 2), coreRunner("ubuntu-od2", route: 1, idle(for: 90), cores: 2)], cores: cores(budget: 5, free: 1))
+        #expect(two.stops.map(\.runnerID) == ["ubuntu-od1"])
+        #expect(two.stops.first?.kind == .idleWhileRouteWaits)
+    }
+
+    @Test func oneLineNamesBothAMemoryAndACoresShortfall() {
+        let decision = pickWithCores(routes: [linuxCores(0)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(budget: 22528, free: 2048), cores: cores(budget: 6, free: 2))
+
+        #expect(reason(decision, job: 1) == "needs 4.2 GB for ubuntu on work (route 0), but 2 GB of the 22 GB for guests is free; it also needs 4 cores, and 2 of the 6 cores for guests are free")
+    }
+}

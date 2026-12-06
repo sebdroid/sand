@@ -11,6 +11,9 @@ host:
     use: 20GB      # the most memory sand's VMs are given together (default: no limit beyond the reserve)
     reserve: 4GB   # memory sand never gives its VMs, on top of what is in use outside them (default 2GB)
     liveCheck: all # which boots also leave what is in use outside sand's guests: all, onDemand or off (default all)
+  cores:
+    use: 6         # the most cores sand's VMs are given together, or a share such as 75% (default: no limit)
+    reserve: 2     # cores never given to VMs (default: no limit)
   disk:
     use: 40%       # the most disk sand takes: cached images, its VMs and caches, as measured (default: no limit)
     reserve: 10GB  # sand boots and pulls nothing that would leave less free than this (default 5GB)

@@ -185,6 +185,25 @@ final class GuestOSDetectorTests {
         #expect(GuestOSDetector.memoryMb(bytes: NSNumber(value: UInt64.max)) == 17_592_186_044_416)
     }
 
+    @Test func theCoreCountComesFromCpuCoresOrTheCpuCountOfTheImageOrLocalVM() throws {
+        try write(#"{"os":"linux","cpuCount":4,"memorySize":4294967296}"#, at: "cache/OCIs/ghcr.io/cirruslabs/ubuntu/latest/config.json")
+        try write(#"{"cpuCount":8}"#, at: "vms/golden/config.json")
+
+        #expect(detector.cpuCount(for: vm(oci("ghcr.io/cirruslabs/ubuntu:latest"))) == 4)
+        #expect(detector.cpuCount(for: vm(local("golden"))) == 8)
+        #expect(detector.cpuCount(vmNamed: "golden") == 8)
+        var withCores = vm(local("golden"))
+        withCores = Config.VM(source: withCores.source, hardware: Config.Hardware(ramGb: nil, cpuCores: 2, display: nil, audio: nil), mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+        #expect(detector.cpuCount(for: withCores) == 2)
+        #expect(detector.cpuCount(for: vm(oci("ghcr.io/acme/missing:latest"))) == nil)
+
+        let cases = ["none": #"{"os":"linux"}"#, "text": #"{"cpuCount":"4"}"#, "fraction": #"{"cpuCount":1.5}"#, "zero": #"{"cpuCount":0}"#, "flag": #"{"cpuCount":true}"#, "broken": #"{"cpuCount":"#, "absurd": #"{"cpuCount":100000}"#]
+        for (name, contents) in cases {
+            try write(contents, at: "vms/\(name)/config.json")
+            #expect(detector.cpuCount(vmNamed: name) == nil, "\(name)")
+        }
+    }
+
     @Test func aHugeRamGbIsClampedInsteadOfOverflowing() {
         #expect(detector.memoryMb(for: vm(oci("ghcr.io/cirruslabs/ubuntu:latest"), ramGb: Int.max)).mb == HostFacts.mb(gb: 1 << 40))
     }

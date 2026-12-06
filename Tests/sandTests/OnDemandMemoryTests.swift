@@ -249,6 +249,22 @@ struct OnDemandMemoryTests {
         await work.value
     }
 
+    @Test func aKeptRecordCountedAtStartKeepsItsCoresForTheStopRules() async throws {
+        let memory = MemoryBudget(budgetMb: 65536, coreBudget: 8, warmReservations: [])
+        await memory.addKept("macos-27-od1", mb: 8602, cores: 6)
+        let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [SchedulerFixture.record("macos-27-od1")]), memory: memory)
+        try await f.runVM("macos-27-od1")
+        f.registrations.onDelete(.busy("Runner macos-27-0a1b2 is currently running a job and cannot be deleted."))
+
+        let work = Task { await f.scheduler.run() }
+        try await f.waitFor("the kept record") { (try? f.recorded("macos-27-od1"))?.phase == "kept" }
+
+        #expect(await f.scheduler.runnerCores["macos-27-od1"] == 6)
+        #expect(await memory.view().holders.map(\.cores) == [6])
+        work.cancel()
+        await work.value
+    }
+
     @Test func aKeptRecordCountsAtItsOwnSizeAfterARestartWhateverItsRouteGivesNow() async throws {
         let f = try await SchedulerFixture(
             state: OnDemandState(pid: 1, runners: [SchedulerFixture.record("macos-27-od1")]),

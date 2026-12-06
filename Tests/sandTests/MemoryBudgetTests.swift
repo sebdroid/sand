@@ -248,3 +248,67 @@ struct MemoryBudgetTests {
         #expect(sizes(await crowded.view()) == ["macos-od1 8192 kept", "a 8192 reserved", "b 8192 reserved"])
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct CoreBudgetTests {
+    @Test func warmEntriesReserveCoresInConfigOrderBesideMemory() async throws {
+        let log = try LogFile()
+        let budget = MemoryBudget(budgetMb: 65536, coreBudget: 6, warmReservations: [("a", 8602), ("b", 8602)], warmCores: ["a": 4, "b": 4])
+        try await budget.acquireWarm("a", mb: 8602, cores: 4, logger: quiet)
+
+        let view = await budget.view()
+        #expect(view.coreBudget == 6)
+        #expect(view.warmCores == 8)
+        #expect(view.freeCores == -2)
+        #expect(await !budget.takeOnDemand("ubuntu-od1", mb: 4301, cores: 1))
+
+        let b = Task { try await budget.acquireWarm("b", mb: 8602, cores: 4, logger: log.logger) }
+        try await log.waitFor("waiting for cores")
+        #expect(log.count("waiting for cores: b needs 4 cores; 2 of the 6 cores for guests are free (held by a 4)") == 1)
+        await budget.release(.warm("a"))
+        try await b.value
+        #expect(await budget.view().holders.map(\.cores) == [4])
+    }
+
+    @Test func aLeftoverKeptBesideItsEntryHoldsItsOwnCores() async throws {
+        let budget = MemoryBudget(budgetMb: 20000, coreBudget: 8, warmReservations: [("a", 10000), ("b", 10000)], warmCores: ["a": 4, "b": 4])
+        try await budget.acquireWarm("b", mb: 10000, cores: 4, logger: quiet)
+
+        #expect(await budget.adoptLeftover("a", mb: 15000, cores: 6) == .kept("a"))
+        #expect(await budget.view().holders.first { $0.kind == .kept }?.cores == 6)
+        #expect(await budget.view().freeCores == -2)
+    }
+
+    @Test func aLeftoverWithoutAReservationIsKeptWhenItsCoresDoNotFit() async {
+        let budget = MemoryBudget(budgetMb: 65536, coreBudget: 8, warmReservations: [])
+        #expect(await budget.takeOnDemand("ubuntu-od1", mb: 4301, cores: 6))
+
+        #expect(await budget.adoptLeftover("d", mb: 4301, cores: 2) == .warm("d"))
+        #expect(await budget.adoptLeftover("c", mb: 4301, cores: 1) == .kept("c"))
+    }
+
+    @Test func aWarmEntryWithMoreCoresThanTheBudgetNeverFits() async throws {
+        let budget = MemoryBudget(budgetMb: 65536, coreBudget: 6, warmReservations: [("a", 8602)])
+
+        await #expect(throws: CoresNeverFit(need: 8, budget: 6)) { try await budget.acquireWarm("a", mb: 8602, cores: 8, logger: quiet) }
+    }
+
+    @Test func onDemandBootsTakeOnlyFreeCoresAndForeignVMsHoldThemBack() async {
+        let budget = MemoryBudget(budgetMb: 65536, coreBudget: 8, warmReservations: [])
+
+        #expect(await budget.takeOnDemand("ubuntu-od1", mb: 4301, cores: 4))
+        await budget.setForeign(["dev-vm": 4301], cores: ["dev-vm": 2])
+        #expect(await !budget.takeOnDemand("ubuntu-od2", mb: 4301, cores: 4))
+        #expect(await budget.takeOnDemand("ubuntu-od2", mb: 4301, cores: 2))
+        await budget.release(.onDemand("ubuntu-od1"))
+        #expect(await budget.view().freeCores == 4)
+    }
+
+    @Test func withMemoryUnlimitedOnlyCoresAreLimited() async throws {
+        let budget = MemoryBudget(budgetMb: nil, coreBudget: 4, warmReservations: [])
+
+        #expect(!budget.limitsMemory)
+        #expect(await budget.takeOnDemand("ubuntu-od1", mb: 1 << 30, cores: 4))
+        #expect(await !budget.takeOnDemand("ubuntu-od2", mb: 0, cores: 1))
+    }
+}
