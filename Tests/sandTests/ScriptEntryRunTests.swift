@@ -104,6 +104,7 @@ final class ScriptLoop: Sendable {
             sleep: drainSleep,
             logger: Logger(label: "host.pool-1", minimumLevel: .debug, sink: lines.sink)
         )
+        let ending = firstFailureParking(vmName, stopAfter: stopAfter)
         runner = Runner(
             tart: tart,
             github: nil,
@@ -125,7 +126,9 @@ final class ScriptLoop: Sendable {
             drain: handle,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
             scriptInput: self.secrets,
-            budget: budget
+            budget: budget,
+            parking: ending.parking,
+            parkEndsRun: ending.parkEndsRun
         )
     }
 
@@ -362,14 +365,11 @@ struct ScriptEntryRunTests {
         #expect(!loop.lines.lines.contains { $0.contains("old-secret") || $0.contains("new-secret") })
     }
 
-    // With stopAfter, the failure ends sand, and its error, which holds the command's standard error, is logged and printed.
+    // The failure's error, which holds the command's standard error, is logged and kept as the park's reason.
     @Test func aSecretInTheErrorOfAFailedCommandIsRedactedWhereverTheErrorGoes() async throws {
         let loop = try ScriptLoop(secrets: [.init(name: "TOKEN", value: "alpha-secret")], stopAfter: 1, ends: ProcessResult(stdout: "", stderr: "rejected alpha-secret\n", exitCode: 1))
 
-        let error = await #expect(throws: ProcessRunnerError.self) { try await loop.runner.run() }
-
-        #expect(String(describing: error).contains("rejected [REDACTED]"))
-        #expect(!String(describing: error).contains("alpha-secret"))
+        #expect(await firstFailure(loop.runner) == "script: exit 1: rejected [REDACTED]")
         #expect(loop.lines.count("rejected [REDACTED]") >= 1)
         #expect(!loop.lines.lines.contains { $0.contains("alpha-secret") })
     }

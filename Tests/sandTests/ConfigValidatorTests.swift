@@ -254,7 +254,8 @@ struct ConfigValidatorTests {
             runnerTypes:
               - { name: a, vm: { source: { type: local, name: golden } }, parkFor: 30m }
               - { name: b, vm: { source: { type: local, name: golden } }, parkAfter: 3, parkFor: 30m }
-              - { name: c, vm: { source: { type: local, name: golden } }, stopAfter: 10, parkAfter: 4 }
+              - { name: c, vm: { source: { type: local, name: golden } }, stopAfter: 10, parkAfter: 4, parkFor: 30m }
+              - { name: d, vm: { source: { type: local, name: golden } }, stopAfter: 10 }
               - { name: e, vm: { source: { type: local, name: golden } }, parkAfter: never }
             github:
               - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
@@ -262,14 +263,16 @@ struct ConfigValidatorTests {
               - { name: mac, \(Self.scriptRunner), stopAfter: 2, parkFor: 10m }
               - { name: lin, \(Self.scriptRunner), parkAfter: never, parkFor: 10m }
               - { name: box, \(Self.scriptRunner), stopAfter: 2 }
+              - { name: run, \(Self.scriptRunner), stopAfter: 2, parkAfter: never }
             """)
 
+        let retried = "parkAfter is never, so a failed run under stopAfter is tried again for as long as it fails, and sand runs until its stopAfter runs have finished."
         #expect(found == [
-            .init(severity: .warning, message: "runner mac: parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."),
             .init(severity: .warning, message: "runner lin: parkFor has no effect, since parkAfter is never."),
+            .init(severity: .warning, message: "runner run: \(retried)"),
             .init(severity: .warning, message: "defaults: parkFor has no effect, since parkAfter is never."),
             .init(severity: .warning, message: "runnerType a: parkFor has no effect, since parkAfter is never."),
-            .init(severity: .warning, message: "runnerType c: parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."),
+            .init(severity: .warning, message: "runnerType d: \(retried)"),
         ])
     }
 }

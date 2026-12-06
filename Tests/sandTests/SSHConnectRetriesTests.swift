@@ -54,7 +54,7 @@ struct SSHConnectRetriesTests {
         host.onStart("run-job") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         let runner = makeRunner(host: host, provisionerRun: "run-job")
 
-        #expect(await earlyEndReason(runner) == .sshNotReady)
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.sshNotReady)")
         #expect(host.callCount(sshCheck) == 120)
         #expect(host.callCount("run-job") == 0)
     }
@@ -66,7 +66,7 @@ struct SSHConnectRetriesTests {
         let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
         let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh)
 
-        #expect(await earlyEndReason(runner) == .sshNotReady)
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.sshNotReady)")
         #expect(host.callCount(sshCheck) == 3)
         #expect(host.callCount("run-job") == 0)
     }
@@ -80,7 +80,7 @@ struct SSHConnectRetriesTests {
         let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 3)
         let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh, logLevel: .warning, logSink: try LogFileSink(path: logPath))
 
-        #expect(await earlyEndReason(runner) == .sshNotReady)
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.sshNotReady)")
         #expect(host.callCount(sshCheck) == 3)
         let log = try String(contentsOfFile: logPath, encoding: .utf8)
         #expect(log.components(separatedBy: "SSH login rejected for admin@10.0.0.2").count - 1 == 1)

@@ -445,11 +445,12 @@ extension ConfigValidator {
         if let duration, ParkRule(after: nil, for: duration) == nil {
             issues.append(.init(severity: .error, message: "parkFor must be reload or an interval, not '\(duration)'. An interval is \(ConfigDuration.acceptedForms)"))
         }
-        if duration != nil, let rule = ParkRule(after: resolvedAfter, for: nil), rule.after == nil {
+        let never = ParkRule(after: resolvedAfter, for: nil).map { $0.after == nil } ?? false
+        if duration != nil, never {
             issues.append(.init(severity: .warning, message: "parkFor has no effect, since parkAfter is never."))
         }
-        if stopAfter, after != nil || duration != nil {
-            issues.append(.init(severity: .warning, message: "parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."))
+        if stopAfter, never {
+            issues.append(.init(severity: .warning, message: "parkAfter is never, so a failed run under stopAfter is tried again for as long as it fails, and sand runs until its stopAfter runs have finished."))
         }
         return issues
     }

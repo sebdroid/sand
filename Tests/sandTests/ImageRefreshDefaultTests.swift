@@ -71,16 +71,16 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     let fake = RecordingTart(cached: [image])
     let tart = Tart(processRunner: fake, logger: quiet)
     let imageRefresh = ImageRefreshCoordinator(sources: [source])
+    let ending = firstFailureParking("slot", stopAfter: 1)
     let slot = Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(), config: runner("slot", source),
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-        imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil
+        imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil,
+        parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
-    await #expect(throws: RecordingTart.Failure.clone) {
-        try await slot.run()
-    }
+    #expect(await firstFailure(slot)?.hasPrefix("clone: ") == true)
     return await fake.calls
 }
 

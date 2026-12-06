@@ -19,16 +19,13 @@ struct WarmBusyHealthCheckTests {
         return (task, session)
     }
 
+    // The run is not counted and the loop goes on to its next VM, which the test does not need.
     private func expectHealthCheckEnd(_ f: Fixture, _ task: Task<Void, Error>, _ message: String = Self.probeFailure, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await f.waitFor("the VM to stop", sourceLocation: sourceLocation) { f.count("tart stop slot") > 0 }
-        do {
-            try await task.value
-            Issue.record("expected the run to end with the health check", sourceLocation: sourceLocation)
-        } catch Runner.RunnerError.iterationFailed(let reason) {
-            #expect(reason == .healthCheckFailed(message), sourceLocation: sourceLocation)
-        } catch {
-            Issue.record("expected iterationFailed, got \(error)", sourceLocation: sourceLocation)
+        try await f.waitFor("the run to end on its health check", sourceLocation: sourceLocation) {
+            f.lines.count("run did not complete (vm=slot): healthcheck failed: \(message); it does not count toward stopAfter") == 1
         }
+        task.cancel()
+        _ = await task.result
     }
 
     @Test func a204LetsTheVMGoAfterGitHubWasAskedWithTheSessionAlive() async throws {
@@ -223,12 +220,14 @@ struct WarmBusyHealthCheckTests {
 
         f.stopLeftover()
         f.sleeps.release()
+        // The loop settles the record before it waits out its backoff for the next VM.
+        try await f.waitFor("the next VM's backoff") { f.lines.count("restart backoff 1.0s (healthcheck failed: \(Self.probeFailure))") == 1 }
         try await expectHealthCheckEnd(f, task)
 
         #expect(f.count(Self.delete) == 2)
         #expect(try f.index("tart delete slot") < #require(f.log.last(Self.delete)))
         #expect(f.sleeps.durations == [.seconds(30)])
-        #expect(f.records.map(\.phase) == ["registered"])
+        #expect(f.records.isEmpty)
     }
 
     @Test func aStopNowDuringTheWaitTellsTheRunnerOverTheHeldSession() async throws {

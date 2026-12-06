@@ -103,9 +103,9 @@ struct SetupCutTests {
     func aWarmVMWhoseSetupHangsIsRemovedWithOneErrorAndNoSSH(cut: SetupCut, verify: Config.SSH.Verify) async throws {
         let harness = try cut.harness()
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(verify, agentTimeout: "1s"), guest: .macos))
-        let reason = await earlyEndReason(harness.runner(config))
+        let failure = await firstFailure(harness.runner(config))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         let errors = harness.log.lines(.error).filter { $0.contains(Self.gaveUp) }
         #expect(errors.count == 1)
         #expect(errors.first?.contains("VM \(harness.vm): \(Self.gaveUp) (\(cut.reason)); not using this VM") == true)

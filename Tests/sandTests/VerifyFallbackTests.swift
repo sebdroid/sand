@@ -112,9 +112,9 @@ struct VerifyFallbackTests {
     func requiredFailsTheWarmVMWithOneErrorAndNoSSH(fault: SetupFault) async throws {
         let harness = try fault.harness()
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.required, agentTimeout: "1s"), guest: .linux))
-        let reason = await earlyEndReason(harness.runner(config))
+        let failure = await firstFailure(harness.runner(config))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         let errors = harness.log.lines(.error).filter { $0.contains("vm.ssh.verify is required") }
         #expect(errors.count == 1)
         #expect(errors.first?.contains("VM \(harness.vm): vm.ssh.verify is required, but \(fault.reason)") == true)

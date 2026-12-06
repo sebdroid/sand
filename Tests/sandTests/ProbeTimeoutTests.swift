@@ -20,7 +20,7 @@ private final class Recorder: @unchecked Sendable {
 }
 
 private let healthCheckMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
-private let threeProbeErrors = RestartReason.healthCheckFailed("probe failed 3 times in a row")
+private let threeProbeErrors = "health check: probe failed 3 times in a row"
 private let fastHealthCheck = Config.HealthCheck(command: "true", interval: 0.05, delay: 0)
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
@@ -75,7 +75,7 @@ struct ProbeTimeoutTests {
         host.onExec(healthCheckMarker) { _ in throw sshFailure(exitCode: 255) }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
     }
@@ -101,7 +101,7 @@ struct ProbeTimeoutTests {
             healthCheckProbeTimeout: 0.1
         )
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
         #expect(recorder.cancellations == 3)
@@ -123,7 +123,7 @@ struct ProbeTimeoutTests {
             healthCheck: Config.HealthCheck(command: "true", interval: interval, delay: 0)
         )
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 0)
         let times = recorder.times
@@ -132,7 +132,7 @@ struct ProbeTimeoutTests {
         #expect(times[2].timeIntervalSince(times[1]) >= interval)
     }
 
-    @Test func aSuccessfulProbeResetsTheErrorCount() async {
+    @Test func aSuccessfulProbeResetsTheErrorCount() async throws {
         let host = FakeVMHost(vmName: "slot")
         let job = LongRunningCommand()
         host.onStart("run-job") { _ in job.handle() }
@@ -144,8 +144,12 @@ struct ProbeTimeoutTests {
         }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
-        #expect(job.terminated)
+        // The VM passed a probe, so its failure parks nothing, and the loop waits out its backoff of a second before
+        // the next VM, which the test does not need.
+        let task = Task { try await runner.run() }
+        try await waitUntil("the VM to end on its health check") { job.terminated }
+        task.cancel()
+        _ = await task.result
         #expect(host.callCount(healthCheckMarker) == 6)
     }
 }

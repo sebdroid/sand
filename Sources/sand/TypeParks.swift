@@ -167,8 +167,12 @@ enum ParkText {
         count == 1 ? "1 failed VM in a row" : "\(count) failed VMs in a row"
     }
 
+    static func cause(_ park: Park) -> String {
+        "after \(failedVMs(park.failures)) (last \(park.lastVM), \(park.lastError))"
+    }
+
     static func parked(_ unit: ParkUnit, park: Park, duration: Duration?, again: Bool) -> String {
-        let cause = "after \(failedVMs(park.failures)) (last \(park.lastVM), \(park.lastError))"
+        let cause = Self.cause(park)
         guard let duration, let untilDate = park.untilDate else {
             return "\(unit.label) is parked \(cause); it boots nothing until \(reload)"
         }

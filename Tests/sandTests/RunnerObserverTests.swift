@@ -66,6 +66,7 @@ struct RunnerObserverTests {
             stopAfter: stopAfter,
             healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
         )
+        let ending = firstFailureParking(host.vmName, stopAfter: stopAfter)
         return Runner(
             tart: tart,
             github: github ? GitHubService(auth: MockAuth(), session: githubSession(), organization: "org", repository: nil, host: .dotCom) : nil,
@@ -82,7 +83,9 @@ struct RunnerObserverTests {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             macOSSlots: slots,
-            observer: observer
+            observer: observer,
+            parking: ending.parking,
+            parkEndsRun: ending.parkEndsRun
         )
     }
 
@@ -124,12 +127,12 @@ struct RunnerObserverTests {
         host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { throw sshFailure(exitCode: 3) }, terminate: {}) }
         let observer = PhaseLog()
 
-        await #expect(throws: (any Error).self) {
-            try await runner(host: host, observer: observer, stopAfter: 1).run()
-        }
+        #expect(await firstFailure(try runner(host: host, observer: observer, stopAfter: 1)) == "run.sh: exit 3 before Listening for Jobs")
 
         #expect(observer.all.first == .booting)
-        #expect(observer.all.last == .finished(jobSeen: false, exitCode: 3))
+        // The park reports the loop finished once more, as it gives back what the slot held.
+        let finishes = observer.all.filter { if case .finished = $0 { true } else { false } }
+        #expect(finishes.first == .finished(jobSeen: false, exitCode: 3))
         #expect(!observer.all.contains(.listening) && !observer.all.contains(.busy))
     }
 

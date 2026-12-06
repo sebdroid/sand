@@ -79,7 +79,8 @@ struct RunnerRetryTests {
         #expect(host.callCount("tart set") == 1)
         #expect(!host.isListed("slot"))
         task.cancel()
-        await #expect(throws: CancellationError.self) { try await task.value }
+        let error = await #expect(throws: (any Error).self) { try await task.value }
+        #expect(stopAfter == nil ? error is CancellationError : error is BoundedRunParked)
         #expect(host.callCount("tart clone") == 1)
     }
 
@@ -89,8 +90,7 @@ struct RunnerRetryTests {
         host.failTart("set", times: 1)
         let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: 1, diskSizeGb: 30)
 
-        await #expect(throws: ProcessRunnerError.self) { try await runner.run() }
-
+        #expect(await firstFailure(runner) == "clone: exit 1: tart set failed")
         #expect(log.entries.filter { $0 != "tart list" } == ["tart delete slot", "tart clone slot", "tart set slot", "tart delete slot"])
     }
 
