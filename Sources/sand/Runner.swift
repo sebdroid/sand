@@ -394,7 +394,7 @@ struct Runner: Sendable {
         let unreadable: String
         switch guestDetector.memoryMb(for: config.vm) {
         case .known(let mb, _):
-            return mb
+            return MemoryLimit.counted(mb)
         case .notPulled:
             unreadable = guestDetector.configURL(for: config.vm.source)?.path ?? config.vm.source.resolvedSource
         case .unreadable(let path):

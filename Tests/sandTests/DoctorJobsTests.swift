@@ -404,8 +404,8 @@ struct DoctorJobsTests {
 
         let found = await lines(memory: (HostFacts(physicalMb: 16384 + 2048), GuestOSDetector(tartHome: tartHome)))
 
-        #expect(found.contains("    memory: sand run holds 12 of the 16 GB for guests (warm 0 GB; macos-27-od1 12 GB)"))
-        #expect(found.contains { $0.contains("-> macos-27 on work (ios), organization ios") && $0.hasSuffix("; needs 8 GB, 4 GB of 16 GB for guests free now") })
+        #expect(found.contains("    memory: sand run holds 12.6 of the 16 GB for guests (warm 0 GB; macos-27-od1 12.6 GB)"))
+        #expect(found.contains { $0.contains("-> macos-27 on work (ios), organization ios") && $0.hasSuffix("; needs 8.4 GB, 3.4 GB of 16 GB for guests free now") })
 
         let roomy = await lines(memory: (HostFacts(physicalMb: 32768 + 2048), GuestOSDetector(tartHome: tartHome)))
         #expect(!roomy.contains { $0.contains("for guests free now") })

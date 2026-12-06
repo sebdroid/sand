@@ -34,8 +34,8 @@ struct OnDemandMemoryTests {
         await f.scheduler.step()
         try await f.waitFor("the boot") { await f.phase("macos-27-od1") != nil }
 
-        #expect(f.lines.count("2 of 2 macOS slots free; 8 GB of 16 GB for guests left; VM macos-27-od1") == 1)
-        #expect(try #require(await f.memory?.view()).holders == [.init(name: "macos-27-od1", mb: 8192, kind: .onDemand)])
+        #expect(f.lines.count("2 of 2 macOS slots free; 7.6 GB of 16 GB for guests left; VM macos-27-od1") == 1)
+        #expect(try #require(await f.memory?.view()).holders == [.init(name: "macos-27-od1", mb: 8602, kind: .onDemand)])
     }
 
     @Test func aJobWaitingForMemoryLogsOnceAtInfoAndBootsWhenAVMEnds() async throws {
@@ -50,7 +50,7 @@ struct OnDemandMemoryTests {
         await f.scheduler.step()
         await f.scheduler.step()
 
-        let waiting = "job 7002: needs 4 GB for linux on work (ios), but 2 GB of the 6 GB for guests is free (linux-od1 4 GB)"
+        let waiting = "job 7002: needs 4.2 GB for linux on work (ios), but 1.8 GB of the 6 GB for guests is free (linux-od1 4.2 GB)"
         #expect(f.lines.lines.filter { $0.contains("[info]") && $0.contains(waiting) }.count == 1)
         #expect(f.lines.lines.filter { $0.contains("[debug]") && $0.contains(waiting) }.count >= 1)
 
@@ -79,7 +79,7 @@ struct OnDemandMemoryTests {
         await f.scheduler.step()
 
         #expect(f.log.count("tart clone") == 0)
-        #expect(f.lines.count("job 7001: needs 4 GB for linux on work (ios), but 2 GB of the 8 GB for guests is free (dev-vm 6 GB, not started by sand)") == 1)
+        #expect(f.lines.count("job 7001: needs 4.2 GB for linux on work (ios), but 1.7 GB of the 8 GB for guests is free (dev-vm 6.3 GB, not started by sand)") == 1)
 
         f.host.place("dev-vm", running: false)
         try await f.advance(.seconds(5))
@@ -112,7 +112,7 @@ struct OnDemandMemoryTests {
 
         #expect(f.log.count("tart clone") == 0)
         #expect(await f.slots.holders() == [.foreign("by-hand")])
-        #expect(await f.memory?.view().holders == [.init(name: "by-hand", mb: 6144, kind: .foreign)])
+        #expect(await f.memory?.view().holders == [.init(name: "by-hand", mb: 6452, kind: .foreign)])
     }
 
     @Test func idleLinuxRunnersOfAnotherRouteStopToFreeMemoryForAnOlderMacOSJob() async throws {
@@ -132,7 +132,7 @@ struct OnDemandMemoryTests {
                   cache: { host: CACHE }
                 healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
             """
-        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, memory: MemoryBudget(budgetMb: 8192, warmReservations: []))
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, memory: MemoryBudget(budgetMb: 8602, warmReservations: []))
         try f.writeMemorySize(vm: "golden", mb: 8192)
         f.demand.setJobs([f.job(7001, queuedFor: 90, labels: Self.linuxLabels), f.job(7002, queuedFor: 80, labels: Self.linuxLabels)])
 
@@ -234,8 +234,9 @@ struct OnDemandMemoryTests {
         await f.scheduler.step()
         try await f.settlePolls()
 
-        #expect(await f.memory?.view().holders == [.init(name: "macos-27-od1", mb: 12288, kind: .kept)])
-        let waiting = "job 7001: needs 8 GB for macos-27 on work (ios), but 4 GB of the 16 GB for guests is free (macos-27-od1 12 GB, from before the restart)"
+        let keptHolders = await f.memory?.view().holders
+        #expect(keptHolders == [.init(name: "macos-27-od1", mb: 12903, kind: .kept)])
+        let waiting = "job 7001: needs 8.4 GB for macos-27 on work (ios), but 3.4 GB of the 16 GB for guests is free (macos-27-od1 12.6 GB, from before the restart)"
         #expect(f.lines.lines.filter { $0.contains("[info]") && $0.contains(waiting) }.count == 1)
         work.cancel()
         await work.value

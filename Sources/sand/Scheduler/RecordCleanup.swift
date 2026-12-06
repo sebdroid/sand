@@ -95,7 +95,7 @@ enum RecordCleanup {
 
     static func keptMemory(of vm: String, detector: GuestOSDetector, logger: Logger) -> Int {
         if let mb = detector.memoryMb(vmNamed: vm) {
-            return mb
+            return MemoryLimit.counted(mb)
         }
         logger.warning("cannot read the memory size of \(vm), which sand kept from before the restart; it is counted as 0")
         return 0
