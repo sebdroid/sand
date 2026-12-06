@@ -53,6 +53,7 @@ runners:
       delay: 60
   - name: runner-2
     stopAfter: null
+    parkFor: 30m           # or reload (the default): how long a parked entry boots nothing before it tries again
     vm:
       source:
         type: oci
