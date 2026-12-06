@@ -28,6 +28,17 @@ struct WarmRunnerInfo: Sendable {
     let scope: RunnerScope
 }
 
+// The park book a warm loop reports to, with its unit and the unit its runner feeds when run.sh never listened.
+struct WarmParking: Sendable {
+    let parks: TypeParks
+    let unit: ParkUnit
+    var listenUnit: ParkUnit? = nil
+
+    var units: [ParkUnit] {
+        [unit] + (listenUnit.map { $0 == unit ? [] : [$0] } ?? [])
+    }
+}
+
 struct Runner: Sendable {
     let tart: Tart
     let github: GitHubService?
@@ -50,8 +61,10 @@ struct Runner: Sendable {
     let scriptInput: ScriptInputHolder
     let budget: RunBudget?
     let toolCacheBuilds: ToolCacheBuilds?
+    let parking: WarmParking?
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
+    private let attempt = WarmAttempt()
     private let slotSettled = Flag()
     private let logger: Logger
     private let vmLogger: Logger
@@ -131,9 +144,11 @@ struct Runner: Sendable {
         scriptInput: ScriptInputHolder = ScriptInputHolder(),
         budget: RunBudget? = nil,
         toolCacheBuilds: ToolCacheBuilds? = nil,
-        toolCacheAttachment: ToolCacheAttachment = .flockOnly
+        toolCacheAttachment: ToolCacheAttachment = .flockOnly,
+        parking: WarmParking? = nil
     ) {
         self.toolCacheBuilds = toolCacheBuilds
+        self.parking = parking
         self.tart = tart
         self.scriptInput = scriptInput
         self.budget = budget ?? config.stopAfter.map { RunBudget(limit: $0, finished: carriedRuns) }
@@ -267,6 +282,10 @@ struct Runner: Sendable {
             try Task.checkCancellation()
             try await leftovers?.settle()
             try await drain?.parkWhileDraining()
+            if let unit = await parkedUnit() {
+                try await sitOutPark(unit)
+                continue
+            }
             do {
                 let outcome = try await runOnce()
                 await drain?.iterationFinished(counted: outcome == .ran)
@@ -274,6 +293,9 @@ struct Runner: Sendable {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
                 await reportFinished()
                 throw CancellationError()
+            } catch let parked as UnitParked {
+                try await sitOutPark(parked.unit)
+                continue
             } catch let refusal as TartSizeRefusal {
                 try await waitForConfigChange(Self.parkLine(refusal, vm: vmName))
             } catch let parked as WarmParked {
@@ -316,7 +338,8 @@ struct Runner: Sendable {
         secret: String,
         listening: (@Sendable () async -> Void)? = nil
     ) async -> ProvisionerSequenceOutcome {
-        guard observer != nil || drain != nil || listening != nil else {
+        let ticket = attempt.ticket
+        guard observer != nil || drain != nil || listening != nil || ticket != nil else {
             return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: healthCheckWait)
         }
         let stream = RunnerMarkerStream()
@@ -325,10 +348,12 @@ struct Runner: Sendable {
                 await drain?.marker(marker)
                 switch marker {
                 case .listening:
+                    await ticket?.succeeded("printed Listening for Jobs")
                     await listening?()
                     await observer?.warmRunner(vmName, didEnter: .listening)
                 case .runningJob:
                     iteration.sawJob()
+                    await ticket?.succeeded("took a job")
                     await observer?.warmRunner(vmName, didEnter: .busy)
                 }
             }
@@ -471,6 +496,8 @@ struct Runner: Sendable {
     private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
+        // stopAfter ends sand at the first failed run, so a loop with a budget never counts toward a park.
+        attempt.begin(budget == nil ? parking.map { ParkTicket(parks: $0.parks, unit: $0.unit, listenUnit: $0.listenUnit, vm: vmName) } : nil)
         guard try await applyRestartBackoffIfNeeded() else {
             return .drained
         }
@@ -478,9 +505,12 @@ struct Runner: Sendable {
         let provisionerConfig = config.provisioner
         try await prepareSource()
         try await takeHolds()
+        // Another loop or the scheduler can park the unit while this one waits out its backoff, a pull or a hold.
+        try await throwIfParked()
         // A build takes disk and can take long, so the VM after it asks for its room again.
         if try await buildToolCacheIfDue() {
             try await takeHolds()
+            try await throwIfParked()
         }
         if let drain, !(await drain.enterBooting()) {
             logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
@@ -488,21 +518,26 @@ struct Runner: Sendable {
         }
         await report(.booting)
         let share = try await lifecycle.prepareRunnerShare(name: name)
+        attempt.enter(.clone)
         var attachments = try await lifecycle.cloneFresh(name: name, deleteLeftover: true)
         attachments.mounts += share.map { [$0.mount] } ?? []
+        attempt.enter(.boot)
         let ssh: SSHClient
         switch try await lifecycle.boot(name: name, attachments: attachments) {
         case let .ready(_, _, readySSH):
             ssh = readySSH
         case .ipNotReady:
+            await recordFailure("boot: \(OnDemandRunnerError.ipNotReady)")
             await scheduleRestart(reason: .ipNotReady)
             await shutdownCoordinator.cleanup(reason: "resolve VM IP failed")
             return .ran
         case .sshNotReady:
+            await recordFailure("boot: \(OnDemandRunnerError.sshNotReady)")
             await scheduleRestart(reason: .sshNotReady)
             await shutdownCoordinator.cleanup(reason: "ssh not ready")
             return .ran
-        case .untrusted:
+        case .untrusted(let reason):
+            await recordFailure("boot: \(OnDemandRunnerError.untrusted(reason))")
             await scheduleRestart(reason: .stageFailed("ssh verify"))
             await shutdownCoordinator.cleanup(reason: "ssh verify failed")
             return .ran
@@ -511,6 +546,7 @@ struct Runner: Sendable {
             await shutdownCoordinator.cleanup(reason: "\(await drain.purpose.name): not running preRun")
             return .drained
         }
+        attempt.enter(.preRun)
         do {
             try await lifecycle.runPreRun(ssh: ssh)
         } catch {
@@ -523,7 +559,11 @@ struct Runner: Sendable {
         }
         let healthCheckState = HealthCheckState()
         logger.debug("healthCheck task preparing (vm=\(name))")
-        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity)
+        // A script's agent that runs long enough for its first probe to pass has shown that its VM works.
+        let passTicket = provisionerConfig.type == .script ? attempt.ticket : nil
+        let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity, onPass: {
+            await passTicket?.succeeded("passed its health check")
+        })
         await control.setHealthCheckTask(healthCheckTask)
         func stopHealthCheck(_ task: Task<Void, Never>) async {
             logger.debug("healthCheck task cancel requested")
@@ -545,6 +585,7 @@ struct Runner: Sendable {
                 }
                 logger.info("run script provisioner")
                 await hostDisk?.settle(vmName)
+                attempt.enter(.script)
                 let values = scriptInput.current
                 let input = script.pipesInput ? values.commandInput(vm: name, names: script.secretNames) : nil
                 let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: values.values, input: input, healthCheckWait: .endsCommand)
@@ -556,6 +597,7 @@ struct Runner: Sendable {
                     // The command's exit ends the VM, so no probe after it counts, such as one that looks for an agent
                     // that has just exited.
                     await stopHealthCheck(healthCheckTask)
+                    await attempt.ticket?.succeeded("'s command exited 0")
                     logger.info("script provisioner finished")
                 case let .failed(error):
                     if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
@@ -567,6 +609,7 @@ struct Runner: Sendable {
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
                     throw error
                 case let .healthCheckFailed(message):
+                    await recordFailure("health check: \(message)", counts: .vm)
                     await scheduleRestart(reason: .healthCheckFailed(message))
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
@@ -577,6 +620,7 @@ struct Runner: Sendable {
                     throw RunnerError.missingGitHub
                 }
                 logger.info("run github provisioner")
+                attempt.enter(.github)
                 var registrationToken: String?
                 if githubConfig.resolvedRegistration == .token {
                     registrationToken = try await github.runnerRegistrationToken()
@@ -597,22 +641,20 @@ struct Runner: Sendable {
                 if let drain, await drain.draining {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not installing the runner")
                 }
+                attempt.enter(.installRunner)
                 let install = try await lifecycle.installRunner(ssh: ssh, share: share)
                 if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not registering")
                 }
                 await live.setStore(await leftovers?.record(live.record(vm: name, base: githubConfig.runnerName, guest: guestDetector.guest(for: config.vm), at: Date())))
-                let commands: [String]
+                // Three calls, so that each failure counts by its stage: unpacking the runner, the token path's
+                // registration in config.sh, and run.sh.
+                var steps: [(stage: WarmAttempt.Stage, commands: [String])] = install.assembled ? [] : [(.installRunner, provisioner.extractCommands)]
                 let secret: String
                 var idLookup: Task<Void, Never>?
                 if let registrationToken {
-                    commands = provisioner.script(
-                        config: githubConfig,
-                        host: github.host,
-                        runnerName: runnerName,
-                        runnerToken: registrationToken,
-                        assembled: install.assembled
-                    )
+                    steps.append((.github, provisioner.configureCommands(config: githubConfig, host: github.host, runnerName: runnerName, runnerToken: registrationToken)))
+                    steps.append((.listen, [GitHubProvisioner.tokenRunCommand]))
                     secret = registrationToken
                     await drain?.registered(name: runnerName, id: nil)
                     if await live.recorded {
@@ -627,6 +669,7 @@ struct Runner: Sendable {
                     }
                 } else {
                     let runner: JITRunner
+                    attempt.enter(.github)
                     do {
                         runner = try await github.jitRunner(
                             name: runnerName,
@@ -640,7 +683,7 @@ struct Runner: Sendable {
                     }
                     await live.registered(id: runner.id)
                     secret = runner.encodedConfig
-                    commands = provisioner.jitScript(encodedJITConfig: secret, assembled: install.assembled)
+                    steps.append((.listen, [provisioner.runCommand(encodedJITConfig: secret)]))
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await hostDisk?.settle(vmName)
@@ -652,7 +695,14 @@ struct Runner: Sendable {
                 let healthCheckWait = HealthCheckWait.endsCommandAfter { message in
                     await waitWhileBusy(after: message, live: live)
                 }
-                let outcome = await runListener(commands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait, secret: secret, listening: listening)
+                var outcome = ProvisionerSequenceOutcome.completed
+                for step in steps {
+                    attempt.enter(step.stage)
+                    outcome = await runListener(step.commands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait, secret: secret, listening: listening)
+                    guard case .completed = outcome else {
+                        break
+                    }
+                }
                 idLookup?.cancel()
                 // Cancelled work, such as a stop's, does not restart; a stop may have told the runner to report its job first.
                 if Task.isCancelled {
@@ -667,6 +717,7 @@ struct Runner: Sendable {
                 switch outcome {
                 case .completed:
                     logger.warning("github provisioner completed; runner exited, restarting VM")
+                    await recordFailure("run.sh: exited 0 without printing Listening for Jobs")
                     await scheduleRestart(reason: .provisionerExited)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner exited")
@@ -681,6 +732,7 @@ struct Runner: Sendable {
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
                     throw error
                 case let .healthCheckFailed(message):
+                    await recordFailure("health check: \(message)", counts: .vm)
                     await scheduleRestart(reason: .healthCheckFailed(message))
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
@@ -699,6 +751,7 @@ struct Runner: Sendable {
             await shutdownCoordinator.cleanup(reason: "provisioner failed")
             throw error
         }
+        attempt.enter(.postRun)
         do {
             try await lifecycle.runPostRun(ssh: ssh)
         } catch {
@@ -822,6 +875,7 @@ struct Runner: Sendable {
     private func handleStageFailure(_ error: Error, stage: String, healthCheckState: HealthCheckState?) async -> Bool {
         if let healthCheckState, let message = await healthCheckState.failureMessage() {
             logger.debug("\(stage) failed while healthCheck already failed: \(message)")
+            await recordFailure("health check: \(message)", counts: .vm)
             await scheduleRestart(reason: .healthCheckFailed(message))
             return true
         }
@@ -831,8 +885,72 @@ struct Runner: Sendable {
             return false
         }
         logger.warning("\(stage) failed, restarting VM")
+        await recordFailure(failureText(error))
         await scheduleRestart(reason: .stageFailed(stage))
         return true
+    }
+
+    // In the on-demand runner's words, so that a park line reads alike whichever kind of VM failed last.
+    private func failureText(_ error: Error) -> String {
+        let stage = attempt.stage
+        let processFailure = error as? ProcessRunnerError
+        if stage == .listen, case let .failed(exitCode, _, _, _)? = processFailure {
+            return "run.sh: exit \(exitCode) before Listening for Jobs"
+        }
+        guard case let .failed(exitCode, _, stderr, _)? = processFailure else {
+            return "\(stage.name): \(error.localizedDescription)"
+        }
+        let last = stderr.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
+        return "\(stage.name): exit \(exitCode)" + (last.map { ": \($0)" } ?? "")
+    }
+
+    // A failure counts from the clone on, unless it is GitHub's answer or the VM had already worked. counts is given
+    // only for a health check, whose failure is the VM's own at any stage.
+    private func recordFailure(_ text: String, counts: ParkCount? = nil) async {
+        guard let ticket = attempt.ticket, !Task.isCancelled else {
+            return
+        }
+        let stage = attempt.stage
+        if counts == nil, stage == .beforeVM || stage == .github {
+            return
+        }
+        _ = await ticket.failed(text, counts: counts ?? (stage == .listen ? .listen : .vm))
+    }
+
+    private func parkedUnit() async -> ParkUnit? {
+        guard let parking, budget == nil else {
+            return nil
+        }
+        for unit in parking.units {
+            if await parking.parks.park(of: unit) != nil {
+                return unit
+            }
+        }
+        return nil
+    }
+
+    private func throwIfParked() async throws {
+        if let unit = await parkedUnit() {
+            throw UnitParked(unit: unit)
+        }
+    }
+
+    // Like waitForConfigChange, until the park ends: the slot, the memory and the disk allowance go back first, so the
+    // scheduler pass that the report starts can boot an on-demand VM in them, and a drain counts the loop as quiet.
+    private func sitOutPark(_ unit: ParkUnit) async throws {
+        guard let parks = parking?.parks else {
+            return
+        }
+        logger.info("not booting \(vmName): \(unit.label) is parked")
+        await releaseHolds()
+        await reportFinished()
+        await drain?.iterationFinished(counted: false)
+        slotSettled.clear()
+        var parked: ParkUnit? = unit
+        while let unit = parked {
+            try await parks.waitUntilClear(unit)
+            parked = await parkedUnit()
+        }
     }
 
     private func logStageFailure(_ error: Error, stage: String) {
@@ -853,6 +971,10 @@ struct Runner: Sendable {
 
 private struct StoppedDuringRun: Error {}
 
+private struct UnitParked: Error {
+    let unit: ParkUnit
+}
+
 // What keeps a warm entry from booting until the config is reloaded or sand restarts, as its log line.
 private struct WarmParked: Error {
     let line: String
@@ -867,6 +989,49 @@ private final class Flag: Sendable {
 
     func set() {
         state.withLock { $0 = true }
+    }
+
+    func clear() {
+        state.withLock { $0 = false }
+    }
+}
+
+// How far the current VM has come, which decides whether its failure counts, and its reports to the park book.
+private final class WarmAttempt: Sendable {
+    enum Stage: Sendable {
+        case beforeVM, clone, boot, preRun, github, installRunner, listen, script, postRun
+
+        var name: String {
+            switch self {
+            case .beforeVM: "prepare"
+            case .clone: "clone"
+            case .boot: "boot"
+            case .preRun: "preRun"
+            case .github: "github"
+            case .installRunner: "install runner"
+            case .listen: "run.sh"
+            case .script: "script"
+            case .postRun: "postRun"
+            }
+        }
+    }
+
+    private let state = Mutex<(stage: Stage, ticket: ParkTicket?)>((.beforeVM, nil))
+
+    var stage: Stage {
+        state.withLock { $0.stage }
+    }
+
+    var ticket: ParkTicket? {
+        state.withLock { $0.ticket }
+    }
+
+    func begin(_ ticket: ParkTicket?) {
+        state.withLock { $0 = (.beforeVM, ticket) }
+    }
+
+    func enter(_ stage: Stage) {
+        state.withLock { $0.stage = stage }
     }
 }
 

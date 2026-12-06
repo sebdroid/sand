@@ -664,6 +664,32 @@ struct RunTests {
         #expect(!FileManager.default.fileExists(atPath: own.url.path))
     }
 
+    @Test func everyWarmLoopReportsToTheSetupsBookWithItsOwnUnit() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: Mac, vm: { source: { type: local, name: golden }, guest: linux } }
+              - { name: agent, vm: { source: { type: local, name: golden }, guest: linux } }
+            github:
+              - { name: work, appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], offers: [Mac], overrides: [{ runnerType: Mac, warm: 1, maxRunners: 1 }] }
+            script:
+              - { name: buildkite, runnerType: agent, run: agent start }
+            runners:
+              - name: box
+                vm: { source: { type: local, name: golden }, guest: linux }
+                provisioner: { type: script, config: { run: "true" } }
+            """)
+
+        let setup = try await s.make(config)
+        let parks = try #require(setup.parks)
+
+        #expect(setup.runners.map(\.vmName) == ["box", "Mac-warm1", "buildkite-1"])
+        #expect(setup.runners.map(\.parking?.unit) == [.runner("box"), .runnerType("mac"), .script("buildkite")])
+        #expect(setup.runners.map(\.parking?.listenUnit) == [nil, .route(type: "mac", server: "work"), nil])
+        #expect(setup.runners.allSatisfy { $0.parking?.parks === parks })
+        #expect(Set(config.parkRules(only: []).keys).isSuperset(of: setup.runners.flatMap { $0.parking?.units ?? [] }))
+    }
+
     @Test func onlyServedUnitsGetARule() throws {
         let config = try load("""
             defaults:
