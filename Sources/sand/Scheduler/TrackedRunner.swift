@@ -163,12 +163,20 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func failed(stage: String, error: String) async {
+        // An image pull fails before the VM exists, which a registry outage would otherwise turn into a park.
+        await failed(stage: stage, error: error, counts: stage == "prepare" ? .uncounted : .vm)
+    }
+
+    func failedOutsideTheVM(stage: String, error: String) async {
+        await failed(stage: stage, error: error, counts: .uncounted)
+    }
+
+    private func failed(stage: String, error: String, counts: ParkCount) async {
         guard phase == .cloning || phase == .booting, !stopWanted, !shuttingDown else {
             return
         }
         logger.warning("\(vm) failed during \(stage): \(error)")
-        // An image pull fails before the VM exists, which a registry outage would otherwise turn into a park.
-        await report(.typeFailed("\(stage): \(error)", counts: stage == "prepare" ? .uncounted : .vm))
+        await report(.typeFailed("\(stage): \(error)", counts: counts))
         await destroy()
     }
 

@@ -198,8 +198,29 @@ struct RunnerDownloadTests {
         await f.start().value
 
         let line = "runnerCache false: VM \(Self.vm) could not download runner 2.330.0 from github.com: curl: (6) Could not resolve host: github.com"
-        #expect(f.reports.all.contains(.typeFailed("install runner: \(line)", counts: .vm)))
+        #expect(f.reports.all.contains(.typeFailed("install runner: \(line)", counts: .uncounted)))
         #expect(lines.count("\(Self.vm) failed during install runner: \(line)") == 1)
+        #expect(f.log.count("run.sh started") == 0)
+    }
+
+    // github.com out of the guest's reach is an outage, as a failed pull is, while a file that does not match its
+    // digest or does not unpack is the VM's own failure and counts toward a park.
+    @Test(arguments: [
+        (Int32(21), "digest \(String(repeating: "d", count: 64)), expected \(String(repeating: "a", count: 64))"),
+        (Int32(22), "tar: Error opening archive: Unrecognized archive format"),
+    ])
+    func aDownloadThatDoesNotMatchOrUnpackCountsAtTheInstallRunnerStage(code: Int32, stderr: String) async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let f = try await fixture(cache: TemporaryFolders.path("cache"), lines: lines)
+        f.host.onExec("curl -fsSL") { _ in
+            throw ProcessRunnerError.failed(exitCode: code, stdout: "", stderr: stderr + "\n", command: ["ssh"])
+        }
+
+        await f.start().value
+
+        let line = RunnerDownload.failure(vm: Self.vm, version: "2.330.0", digest: FixedRunnerRelease.digests["osx-arm64"]!, exitCode: code, stderr: stderr).line
+        #expect(f.reports.all.contains(.typeFailed("install runner: \(line)", counts: .vm)))
         #expect(f.log.count("run.sh started") == 0)
     }
 
