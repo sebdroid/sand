@@ -195,7 +195,7 @@ private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
             job: boot.job,
             scope: boot.scope,
             usesMacOSSlot: boot.usesMacOSSlot,
-            reason: boot.reason.replacing(#/; [\d.]+ GB of \d+ GB for guests left$/#, with: "")
+            reason: boot.reason.replacing(#/; [\d.]+ GB of (the )?[\d.]+ GB for guests (now )?left$/#, with: "")
         )
     }
     return PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)
@@ -1369,7 +1369,7 @@ struct PickerLiveMemoryTests {
         let decision = pick(routes: [linux(0, memoryMb: 4301)], jobs: [linuxJob(1, route: 0, age: 60), linuxJob(2, route: 0, age: 30)], memory: live(free: 22528, outside: 14336))
 
         #expect(decision.boots.map(\.job.id) == [1])
-        #expect(decision.boots.first?.reason.hasSuffix("; 3.8 GB of 22 GB for guests left") == true)
+        #expect(decision.boots.first?.reason.hasSuffix("; 3.8 GB of the 8 GB for guests now left") == true)
         #expect(reason(decision, job: 2) == "needs 4.2 GB for ubuntu on work (route 0), but 3.8 GB of the 8 GB for guests now is free (14 GB in use outside sand's guests)")
     }
 

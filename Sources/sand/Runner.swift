@@ -392,7 +392,7 @@ struct Runner: Sendable {
             }
             if let memory, let size {
                 try await memory.acquireWarm(vmName, mb: size, cores: cores, logger: logger)
-                try await hostLive?.waitForRoom(vmName, mb: size, budget: memory, logger: logger)
+                try await hostLive?.waitForRoom(vmName, mb: size, cores: cores, budget: memory, logger: logger)
             }
         } catch let never as MemoryNeverFits {
             throw WarmParked(line: "\(vmName) needs \(MemoryText.describe(never.needMb)), more than the \(MemoryText.describe(never.budgetMb)) for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")

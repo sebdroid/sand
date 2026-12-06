@@ -117,6 +117,61 @@ struct HostLiveTests {
         #expect(await budget.heldBy(othersThan: "b") == 8602)
     }
 
+    @Test func aGrantedEntryThatAnEarlierEntrysLaterReservationCrowdsOutQueuesAgainInConfigOrder() async throws {
+        let budget = MemoryBudget(budgetMb: 20000, warmReservations: [("a", nil), ("b", nil)])
+        let reading = FakeHostReading(outsideMb: 9000)
+        let live = HostLive(limit: MemoryLimit(physicalMb: 22048, liveCheck: .all), reading: reading, tartHome: URL(fileURLWithPath: "/nowhere"), logger: quiet, recheck: .milliseconds(10), lifetime: .zero)
+        try await budget.acquireWarm("b", mb: 12000, logger: quiet)
+        let waiting = Task { try await live.waitForRoom("b", mb: 12000, budget: budget, logger: quiet) }
+        defer { waiting.cancel() }
+        try await waitUntil("b to read the outside use") { reading.readCount >= 2 }
+
+        try await budget.setWarmSize("a", mb: 12000)
+        reading.set(outsideMb: 0)
+        try await waitUntil("b to queue behind a") { await budget.view().holders.contains { $0.name == "b" && $0.kind == .reserved } }
+        try await budget.acquireWarm("a", mb: 12000, logger: quiet)
+        #expect(await budget.view().holders.map(\.name) == ["a", "b"])
+
+        await budget.release(.warm("a"))
+        try await waiting.value
+        #expect(await budget.view().holders == [.init(name: "b", mb: 12000, kind: .warm)])
+    }
+
+    @Test func aVMProcessIsTartsOnlyWhileItHoldsAFileUnderTartsHomeAndDeviceFilesSayNothing() {
+        let home = "/Users/ci/.tart/"
+        #expect(SystemHostReading.home(paths: ["/Users/ci/.tart/vms/a/disk.img", "/dev/null"], tartHome: home) == .tart)
+        #expect(SystemHostReading.home(paths: ["/Users/ci/Library/other/disk.img"], tartHome: home) == .elsewhere)
+        #expect(SystemHostReading.home(paths: ["/dev/null", "/dev/ttys001", ""], tartHome: home) == .unknown)
+        #expect(SystemHostReading.home(paths: [], tartHome: home) == .unknown)
+        #expect(SystemHostReading.home(paths: nil, tartHome: home) == .unknown)
+    }
+
+    @Test func aVMProcessThatReadsAsAnotherToolsBecomesTartsOnceItHoldsItsDisk() {
+        let tartHome = URL(fileURLWithPath: "/nowhere/tart")
+        let table = FakeProcessTable()
+        table.set(pid: 100, start: 1, paths: ["/System/Library/Frameworks/Virtualization.framework/Resources/x"], footprintMb: 8192)
+        let reading = SystemHostReading(table: table)
+        #expect(reading.vmProcesses(tartHome: tartHome).map(\.home) == [.elsewhere])
+
+        table.set(pid: 100, start: 1, paths: ["/nowhere/tart/vms/a/disk.img"], footprintMb: 8192)
+        #expect(reading.vmProcesses(tartHome: tartHome).map(\.home) == [.tart])
+
+        table.set(pid: 100, start: 1, paths: nil, footprintMb: 8192)
+        #expect(reading.vmProcesses(tartHome: tartHome).map(\.home) == [.tart])
+        #expect(table.openPathReads == 2)
+    }
+
+    @Test func aPidReusedByAnotherProcessIsReadAgain() {
+        let tartHome = URL(fileURLWithPath: "/nowhere/tart")
+        let table = FakeProcessTable()
+        table.set(pid: 100, start: 1, paths: ["/nowhere/tart/vms/a/disk.img"], footprintMb: 4096)
+        let reading = SystemHostReading(table: table)
+        #expect(reading.vmProcesses(tartHome: tartHome).map(\.home) == [.tart])
+
+        table.set(pid: 100, start: 2, paths: ["/Users/ci/other/disk.img"], footprintMb: 4096)
+        #expect(reading.vmProcesses(tartHome: tartHome).map(\.home) == [.elsewhere])
+    }
+
     // The figure itself depends on what this Mac runs, so only its shape is checked here.
     @Test func thisMacsStatisticsAndProcessesCanBeRead() throws {
         let reading = SystemHostReading()
@@ -125,14 +180,13 @@ struct HostLiveTests {
         #expect(pages.pageSize > 0)
         #expect(pages.usedBytes > 0)
         #expect(pages.usedBytes <= ProcessInfo.processInfo.physicalMemory * 2)
-        #expect(!SystemHostReading.userPids().isEmpty)
-        #expect(SystemHostReading.userPids().contains(getpid()))
-        #expect(SystemHostReading.startTime(getpid()) != nil)
-        #expect((SystemHostReading.footprint(getpid()) ?? 0) > 0)
+        #expect(LibprocTable.userPids().contains(getpid()))
+        #expect(LibprocTable().startTime(getpid()) != nil)
+        #expect((LibprocTable().footprint(getpid()) ?? 0) > 0)
         #expect(reading.vmProcesses(tartHome: URL(fileURLWithPath: "/nowhere")).allSatisfy { $0.footprintBytes > 0 })
     }
 
-    @Test func aProcessThatHoldsAFileUnderTartsHomeIsTartsAndOneThatHoldsOthersIsNot() throws {
+    @Test func theOpenFilesOfAProcessShowAFileUnderTartsHome() throws {
         let home = try TemporaryFolders.make("tart-home")
         let file = home.appendingPathComponent("vms/a/disk.img")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -140,9 +194,10 @@ struct HostLiveTests {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         let resolved = SystemHostReading.realPath(home) + "/"
+        let paths = LibprocTable().openPaths(getpid())
 
-        #expect(SystemHostReading.home(of: getpid(), tartHome: resolved) == .tart)
-        #expect(SystemHostReading.home(of: getpid(), tartHome: "/nowhere/") == .elsewhere)
-        #expect(SystemHostReading.home(of: -1, tartHome: resolved) == .unknown)
+        #expect(SystemHostReading.home(paths: paths, tartHome: resolved) == .tart)
+        #expect(SystemHostReading.home(paths: paths, tartHome: "/nowhere/") == .elsewhere)
+        #expect(LibprocTable().openPaths(-1) == nil)
     }
 }

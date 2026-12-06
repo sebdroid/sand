@@ -101,9 +101,16 @@ actor HostLive {
 
     // A warm entry that holds its memory waits before its clone while what is in use outside sand's guests leaves too
     // little, and reads again every 15 seconds, since nothing in the ledger changes when that use drops.
-    func waitForRoom(_ name: String, mb: Int, budget: MemoryBudget, logger: Logger) async throws {
+    func waitForRoom(_ name: String, mb: Int, cores: Int = 0, budget: MemoryBudget, logger: Logger) async throws {
         var waitedSince: ContinuousClock.Instant?
         while true {
+            // An earlier entry that reserved after this one was granted, such as one whose kept VM went, would wait for
+            // this entry's memory while this one waits for its reservation, so this one queues again in config order.
+            if await !budget.fitsNow(name, mb: mb, ceilingMb: budget.budgetMb) {
+                await budget.release(.warm(name))
+                try await budget.acquireWarm(name, mb: mb, cores: cores, logger: logger)
+                continue
+            }
             let now = ceiling(warm: true)
             if await budget.fitsNow(name, mb: mb, ceilingMb: now.mb) {
                 if let waitedSince {
@@ -121,18 +128,33 @@ actor HostLive {
     }
 }
 
+// The VM processes of this user, read from the process table.
+protocol VMProcessTable: Sendable {
+    // Processes that run the Virtualization framework's VM executable.
+    func vmPids() -> [Int32]
+    func startTime(_ pid: Int32) -> ProcessStart?
+    func footprint(_ pid: Int32) -> UInt64?
+    // The paths of its open files, or nil when they cannot be read.
+    func openPaths(_ pid: Int32) -> [String]?
+}
+
+struct ProcessStart: Sendable, Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
+}
+
 // The figures behind HostLive, read with Mach and libproc calls that need no privilege and start no process.
 final class SystemHostReading: HostReading, Sendable {
-    private struct Match: Sendable {
-        let startSeconds: UInt64
-        let startMicroseconds: UInt64
-        let home: VMProcess.Home
-    }
-
     // Each call to mach_host_self() returns a send right, so it is taken once.
     private static let host = mach_host_self()
-    private static let vmProcessName = "com.apple.Virtualization.VirtualMachine"
-    private let matches = Mutex<[Int32: Match]>([:])
+    private let table: VMProcessTable
+    // Only a match under Tart's home is kept: a VM process that does not hold its disk yet reads as another tool's,
+    // and is read again until it does.
+    private let tartMatches = Mutex<[Int32: ProcessStart]>([:])
+
+    init(table: VMProcessTable = LibprocTable()) {
+        self.table = table
+    }
 
     func pages() -> HostPages? {
         var info = vm_statistics64_data_t()
@@ -155,22 +177,34 @@ final class SystemHostReading: HostReading, Sendable {
 
     func vmProcesses(tartHome: URL) -> [VMProcess] {
         let home = Self.realPath(tartHome) + "/"
-        var seen: [Int32: Match] = [:]
-        let processes = Self.userPids().compactMap { pid -> VMProcess? in
-            guard Self.executableName(pid) == Self.vmProcessName, let start = Self.startTime(pid) else {
+        var matched: [Int32: ProcessStart] = [:]
+        let processes = table.vmPids().compactMap { pid -> VMProcess? in
+            guard let start = table.startTime(pid) else {
                 return nil
             }
-            let match: Match
-            if let cached = matches.withLock({ $0[pid] }), cached.startSeconds == start.seconds, cached.startMicroseconds == start.microseconds {
-                match = cached
+            let kind: VMProcess.Home
+            if tartMatches.withLock({ $0[pid] }) == start {
+                kind = .tart
             } else {
-                match = Match(startSeconds: start.seconds, startMicroseconds: start.microseconds, home: Self.home(of: pid, tartHome: home))
+                kind = Self.home(paths: table.openPaths(pid), tartHome: home)
             }
-            seen[pid] = match
-            return VMProcess(pid: pid, footprintBytes: Self.footprint(pid) ?? 0, home: match.home)
+            if kind == .tart {
+                matched[pid] = start
+            }
+            return VMProcess(pid: pid, footprintBytes: table.footprint(pid) ?? 0, home: kind)
         }
-        matches.withLock { $0 = seen }
+        tartMatches.withLock { $0 = matched }
         return processes
+    }
+
+    // From the paths of the process's open files, as lsof shows them. Device files such as /dev/null say nothing
+    // about where a VM lives.
+    static func home(paths: [String]?, tartHome: String) -> VMProcess.Home {
+        let files = (paths ?? []).filter { !$0.isEmpty && !$0.hasPrefix("/dev/") }
+        if files.contains(where: { $0.hasPrefix(tartHome) }) {
+            return .tart
+        }
+        return files.isEmpty ? .unknown : .elsewhere
     }
 
     // The path the kernel reports for open files: URL.resolvingSymlinksInPath drops a leading /private, realpath keeps it.
@@ -180,6 +214,15 @@ final class SystemHostReading: HostReading, Sendable {
         }
         defer { free(resolved) }
         return String(cString: resolved)
+    }
+}
+
+// The process table as libproc reports it for this user.
+struct LibprocTable: VMProcessTable {
+    private static let vmProcessName = "com.apple.Virtualization.VirtualMachine"
+
+    func vmPids() -> [Int32] {
+        Self.userPids().filter { Self.executableName($0) == Self.vmProcessName }
     }
 
     static func userPids() -> [Int32] {
@@ -205,16 +248,16 @@ final class SystemHostReading: HostReading, Sendable {
         return URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)).lastPathComponent
     }
 
-    static func startTime(_ pid: Int32) -> (seconds: UInt64, microseconds: UInt64)? {
+    func startTime(_ pid: Int32) -> ProcessStart? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
             return nil
         }
-        return (info.pbi_start_tvsec, info.pbi_start_tvusec)
+        return ProcessStart(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
     }
 
-    static func footprint(_ pid: Int32) -> UInt64? {
+    func footprint(_ pid: Int32) -> UInt64? {
         var info = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
@@ -222,36 +265,26 @@ final class SystemHostReading: HostReading, Sendable {
         return result == 0 ? info.ri_phys_footprint : nil
     }
 
-    // From the paths of the process's open files, as lsof shows them.
-    static func home(of pid: Int32, tartHome: String) -> VMProcess.Home {
+    func openPaths(_ pid: Int32) -> [String]? {
         let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard size > 0 else {
-            return .unknown
+            return nil
         }
         let stride = MemoryLayout<proc_fdinfo>.stride
         var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 16)
         let filled = descriptors.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
         guard filled > 0 else {
-            return .unknown
+            return nil
         }
-        var readable = false
-        for descriptor in descriptors.prefix(Int(filled) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+        return descriptors.prefix(Int(filled) / stride).filter { $0.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) }.compactMap { descriptor in
             var vnode = vnode_fdinfowithpath()
             let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
             guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &vnode, vnodeSize) == vnodeSize else {
-                continue
+                return nil
             }
-            let path = withUnsafeBytes(of: vnode.pvip.vip_path) { bytes in
+            return withUnsafeBytes(of: vnode.pvip.vip_path) { bytes in
                 String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
             }
-            guard !path.isEmpty, !path.hasPrefix("/dev/") else {
-                continue
-            }
-            if path.hasPrefix(tartHome) {
-                return .tart
-            }
-            readable = true
         }
-        return readable ? .elsewhere : .unknown
     }
 }

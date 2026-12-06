@@ -780,6 +780,9 @@ private struct PickerPass {
         guard let memory = input.memory else {
             return ""
         }
+        if memory.limitedNow {
+            return "; \(MemoryText.describe(max(0, freeMemory))) of the \(MemoryText.describe(memory.ceilingMb)) for guests now left"
+        }
         return "; \(MemoryText.describe(max(0, freeMemory))) of \(MemoryText.describe(memory.budgetMb)) for guests left"
     }
 
