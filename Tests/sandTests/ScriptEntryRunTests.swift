@@ -18,7 +18,6 @@ final class ScriptLoop: Sendable {
 
     init(
         drain: String? = "stop-agent",
-        pipesInput: Bool = true,
         postRun: String? = nil,
         healthCheck: Config.HealthCheck = Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600),
         drainSleep: @escaping WarmDrainHandle.Sleep = { _ in try await Task.sleep(for: .milliseconds(5)) },
@@ -88,7 +87,7 @@ final class ScriptLoop: Sendable {
             ),
             provisioner: .init(
                 type: .script,
-                script: .init(run: "agent start", secretNames: secrets.map(\.name), drain: drain, pipesInput: pipesInput),
+                script: .init(run: "agent start", secretNames: secrets.map(\.name), drain: drain),
                 github: nil
             ),
             preRun: nil,
@@ -225,20 +224,6 @@ struct ScriptEntryRunTests {
         _ = await task.result
     }
 
-    @Test func aRunnersEntryScriptKeepsSandsStandardInputAndItsCommandAsWritten() async throws {
-        let loop = try ScriptLoop(drain: nil, pipesInput: false)
-        let task = loop.start()
-        let script = try await loop.session(1)
-
-        #expect(loop.host.standardInputs.isEmpty)
-        #expect(loop.host.remoteCommands.contains { $0.hasSuffix("'agent start'") })
-        #expect(!loop.host.remoteCommands.contains { $0.contains("SAND_VM_NAME") })
-
-        script.end(exitCode: 0)
-        task.cancel()
-        _ = await task.result
-    }
-
     @Test func aCommandThatExitsZeroIsReplacedAtOnceAndOneThatFailsAfterTheBackoff() async throws {
         let loop = try ScriptLoop()
         let task = loop.start()
@@ -248,7 +233,6 @@ struct ScriptEntryRunTests {
 
         #expect(loop.lines.count("provisioner failed, restarting VM") == 1)
         #expect(loop.lines.count("restart scheduled") == 1)
-        #expect(await loop.handle.completedRuns == 2)
         task.cancel()
         _ = await task.result
     }
@@ -376,9 +360,13 @@ struct ScriptEntryRunTests {
 
     // MARK: Drains
 
-    @Test(arguments: [DrainPurpose.reload, .stop])
-    func aDrainRunsTheDrainCommandOnceAndWaitsForTheScriptWhoseExitIsNoRun(_ purpose: DrainPurpose) async throws {
-        let loop = try ScriptLoop()
+    // A script entry without stopAfter runs the loop that keeps no count, and one with it the loop that draws on its budget.
+    static let budgets: [Int?] = [nil, 100]
+
+    @Test(arguments: [DrainPurpose.reload, .stop], Self.budgets)
+    func aDrainRunsTheDrainCommandOnceAndWaitsForTheScriptWhoseExitIsNoRun(_ purpose: DrainPurpose, _ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(budget: budget)
         loop.drainCommand.stops([true])
         let task = loop.start()
         let script = try await loop.session(1)
@@ -391,7 +379,9 @@ struct ScriptEntryRunTests {
         script.end(exitCode: 0)
         try await loop.phase(.parked)
         #expect(loop.drainCount == 1)
-        #expect(await loop.handle.completedRuns == 0)
+        if let budget {
+            #expect(await budget.finished == 0)
+        }
         #expect(loop.sessions.count == 1)
         #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
         task.cancel()
@@ -418,8 +408,10 @@ struct ScriptEntryRunTests {
         _ = await task.result
     }
 
-    @Test func aDrainCommandThatKeepsFailingLeavesTheDrainWaitingForTheScript() async throws {
-        let loop = try ScriptLoop()
+    @Test(arguments: Self.budgets)
+    func aDrainCommandThatKeepsFailingLeavesTheDrainWaitingForTheScript(_ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(budget: budget)
         let task = loop.start()
         let script = try await loop.session(1)
         try await loop.phase(.busy)
@@ -432,13 +424,17 @@ struct ScriptEntryRunTests {
 
         script.end(exitCode: 0)
         try await loop.phase(.parked)
-        #expect(await loop.handle.completedRuns == 1)
+        if let budget {
+            #expect(await budget.finished == 1)
+        }
         task.cancel()
         _ = await task.result
     }
 
-    @Test func withoutADrainCommandADrainWaitsForTheScriptAsBefore() async throws {
-        let loop = try ScriptLoop(drain: nil)
+    @Test(arguments: Self.budgets)
+    func withoutADrainCommandADrainWaitsForTheScriptAsBefore(_ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(drain: nil, budget: budget)
         let task = loop.start()
         let script = try await loop.session(1)
         try await loop.phase(.busy)
@@ -449,13 +445,17 @@ struct ScriptEntryRunTests {
         script.end(exitCode: 0)
         try await loop.phase(.parked)
         #expect(loop.drainCount == 0)
-        #expect(await loop.handle.completedRuns == 1)
+        if let budget {
+            #expect(await budget.finished == 1)
+        }
         task.cancel()
         _ = await task.result
     }
 
-    @Test func aNonZeroExitAfterTheDrainCommandIsNoFailure() async throws {
-        let loop = try ScriptLoop()
+    @Test(arguments: Self.budgets)
+    func aNonZeroExitAfterTheDrainCommandIsNoFailure(_ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(budget: budget)
         loop.drainCommand.stops([true])
         let task = loop.start()
         let script = try await loop.session(1)
@@ -466,7 +466,9 @@ struct ScriptEntryRunTests {
         script.end(exitCode: 255)
         try await loop.phase(.parked)
         #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
-        #expect(await loop.handle.completedRuns == 0)
+        if let budget {
+            #expect(await budget.finished == 0)
+        }
         task.cancel()
         _ = await task.result
     }
@@ -495,8 +497,10 @@ struct ScriptEntryRunTests {
 
     // A drain command that exited 0 has told the agent to finish, which a call-off, such as one for a change that needs
     // no reload, cannot take back: the script's exit ends the VM uncounted, and the next VM boots.
-    @Test func aCalledOffDrainWhoseCommandAlreadyExitedZeroStillEndsThatVMAsDrained() async throws {
-        let loop = try ScriptLoop()
+    @Test(arguments: Self.budgets)
+    func aCalledOffDrainWhoseCommandAlreadyExitedZeroStillEndsThatVMAsDrained(_ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(budget: budget)
         loop.drainCommand.stops([true])
         let task = loop.start()
         let script = try await loop.session(1)
@@ -508,7 +512,9 @@ struct ScriptEntryRunTests {
         script.end(exitCode: 0)
         try await waitUntil("a second VM") { loop.sessions.count >= 2 }
 
-        #expect(await loop.handle.completedRuns == 0)
+        if let budget {
+            #expect(await budget.finished == 0)
+        }
         #expect(loop.drainCount == 1)
         #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
         task.cancel()
@@ -546,9 +552,10 @@ struct ScriptEntryRunTests {
     }
 
     // An idle agent exits as soon as the drain command signals it, often before that command's own ssh returns.
-    @Test(arguments: [Int32(0), 143])
-    func aScriptThatExitsBeforeItsDrainCommandAnswersWaitsForTheAnswer(_ exitCode: Int32) async throws {
-        let loop = try ScriptLoop()
+    @Test(arguments: [Int32(0), 143], Self.budgets)
+    func aScriptThatExitsBeforeItsDrainCommandAnswersWaitsForTheAnswer(_ exitCode: Int32, _ limit: Int?) async throws {
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(budget: budget)
         loop.drainCommand.stops([true])
         loop.drainCommand.holdUntil("waiting for the drain command")
         let task = loop.start()
@@ -560,7 +567,9 @@ struct ScriptEntryRunTests {
         script.end(exitCode: exitCode)
         try await loop.phase(.parked)
 
-        #expect(await loop.handle.completedRuns == 0)
+        if let budget {
+            #expect(await budget.finished == 0)
+        }
         #expect(loop.failureLines.isEmpty, "\(loop.failureLines)")
         task.cancel()
         _ = await task.result
@@ -589,9 +598,11 @@ struct ScriptEntryRunTests {
 
     // The command's exit ends the VM, so a probe after it, which finds the agent gone, does not turn a clean run into a
     // failure.
-    @Test func aHealthCheckThatFailsAfterTheCommandExitedLeavesTheRunClean() async throws {
+    @Test(arguments: Self.budgets)
+    func aHealthCheckThatFailsAfterTheCommandExitedLeavesTheRunClean(_ limit: Int?) async throws {
         let probe = Mutex((agentGone: false, failed: false))
-        let loop = try ScriptLoop(postRun: "post-cleanup", healthCheck: Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0))
+        let budget = limit.map { RunBudget(limit: $0) }
+        let loop = try ScriptLoop(postRun: "post-cleanup", healthCheck: Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0), budget: budget)
         loop.host.onExec("probe-health") { _ in
             let gone = probe.withLock { state in
                 state.failed = state.failed || state.agentGone
@@ -614,7 +625,9 @@ struct ScriptEntryRunTests {
         script.end(exitCode: 0)
         _ = try await loop.session(2)
 
-        #expect(await loop.handle.completedRuns == 1)
+        if let budget {
+            #expect(await budget.finished == 1)
+        }
         #expect(loop.lines.count("health check failed") == 0 && loop.lines.count("restart scheduled") == 0)
         task.cancel()
         _ = await task.result
@@ -647,7 +660,7 @@ struct ScriptEntryPlanTests {
         #expect(plan.warm.map(\.routeIndex).suffix(3) == [nil, nil, nil])
         #expect(plan.warm.map(\.scriptEntry) == [nil, 0, 0, 1])
         let script = try #require(plan.warm.last?.config.provisioner.script)
-        #expect(script.run == "y" && script.pipesInput)
+        #expect(script.run == "y")
         #expect(!plan.servesOnDemand)
     }
 
@@ -659,7 +672,7 @@ struct ScriptEntryPlanTests {
         #expect(RunPlan(config: config, only: ["agent"], guest: { $0.guestOverride }).warm.isEmpty)
         #expect(ConfigValidator().validateOnly(["pool", "agent"], config: config).isEmpty)
         #expect(ConfigValidator().validateOnly(["nope"], config: config).map(\.message) == [
-            "--only: unknown runner type, runners entry or script entry 'nope'; known: mac, agent, pool, other, idle."
+            "--only: unknown runner type or script entry 'nope'; known: mac, agent, pool, other, idle."
         ])
     }
 
@@ -679,7 +692,7 @@ struct ScriptEntryPlanTests {
           - { name: pool, runnerType: agent, run: x }
         """)
         #expect(Run.nothingToServe(serving) == nil)
-        #expect(Run.nothingToServe(serving, only: ["agent"]) == "Nothing to serve: no github entry offers agent, --only names no runners entry, and --only names no script entry that keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
+        #expect(Run.nothingToServe(serving, only: ["agent"]) == "Nothing to serve: no github entry offers agent, and --only names no script entry that keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
 
         let idle = try load("""
         runnerTypes:
@@ -687,7 +700,7 @@ struct ScriptEntryPlanTests {
         script:
           - { name: pool, runnerType: agent, run: x, warm: 0 }
         """)
-        #expect(Run.nothingToServe(idle) == "Nothing to serve: no github entry offers agent, this config has no runners entries, and no script entry keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
+        #expect(Run.nothingToServe(idle) == "Nothing to serve: no github entry offers agent, and no script entry keeps a VM running. Script entries are served by their own names: pool. sand validate shows how the config resolves.")
     }
 
     @Test func aReloadNamesTheScriptEntriesThatChanged() {

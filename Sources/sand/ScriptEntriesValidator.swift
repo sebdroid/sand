@@ -7,11 +7,7 @@ extension ConfigValidator {
         for type in config.runnerTypes {
             owners[type.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = "runnerType \(type.name)"
         }
-        for runner in config.runners {
-            let name = runner.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            owners[name] = owners[name] ?? "runner \(runner.name)"
-        }
-        let localSources = Self.localSourceNames(config.runners.map(\.vm) + types.compactMap(\.vm))
+        let localSources = Self.localSourceNames(types.compactMap(\.vm))
         let knownTypes = Self.list(config.runnerTypes.map(\.name))
         for (index, entry) in config.script.enumerated() {
             let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -27,7 +23,7 @@ extension ConfigValidator {
                     error("name may only contain letters, digits, '-', '_' and '.', since it becomes part of VM names.")
                 }
                 if let owner = owners[name.lowercased()] {
-                    error("name is also used by \(owner); names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them.")
+                    error("name is also used by \(owner); names must be unique across script entries and runnerTypes, ignoring case, so that --only names one of them.")
                 } else {
                     owners[name.lowercased()] = label
                 }
@@ -105,11 +101,11 @@ extension ConfigValidator {
         }
     }
 
-    // A script entry's VMs are <name>-1 to <name>-<warm>, and a runners entry's VM or a local source with such a
-    // name would be deleted before a clone. Checked whatever warm is, since warm can change on a reload.
+    // A script entry's VMs are <name>-1 to <name>-<warm>, and a local source with such a name would be deleted
+    // before a clone. Checked whatever warm is, since warm can change on a reload.
     private func validateScriptVMNames(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
-        var names: [(name: String, owner: String)] = config.runners.map { ($0.name, "runner \($0.name)") }
-        for (name, vm) in config.runners.map({ ($0.name, $0.vm) }) + types.compactMap({ type in type.vm.map { (type.name, $0) } }) {
+        var names: [(name: String, owner: String)] = []
+        for (name, vm) in types.compactMap({ type in type.vm.map { (type.name, $0) } }) {
             if vm.source.type == .local, let source = vm.source.name {
                 names.append((source, "the local vm.source.name of \(name)"))
             }
@@ -151,12 +147,10 @@ extension ConfigValidator {
             if stopAfter <= 0 {
                 typeIssues.append(.init(severity: .error, message: "stopAfter must be greater than 0."))
             }
-            let typeRoutes = routes.filter { if case .runnerType(index, _, _) = $0.source { return true } else { return false } }
+            let typeRoutes = routes.filter { $0.source.type == index }
             var servers: [Int] = []
-            for route in typeRoutes where route.isOnDemand {
-                if case let .runnerType(_, server, _) = route.source, !servers.contains(server) {
-                    servers.append(server)
-                }
+            for route in typeRoutes where route.isOnDemand && !servers.contains(route.source.server) {
+                servers.append(route.source.server)
             }
             for server in servers {
                 typeIssues.append(.init(

@@ -2,7 +2,7 @@ import Foundation
 import Yams
 
 struct Config: Decodable, Sendable {
-    struct VM: Decodable, Equatable, Sendable {
+    struct VM: Equatable, Sendable {
         let source: VMSource
         let hardware: Hardware?
         let mounts: [DirectoryMount]
@@ -49,43 +49,6 @@ struct Config: Decodable, Sendable {
 
         var guestOverride: GuestOS? {
             guest.flatMap(GuestOS.init(configValue:))
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.source = try container.decode(VMSource.self, forKey: .source)
-            self.hardware = try container.decodeIfPresent(Hardware.self, forKey: .hardware)
-            self.mounts = try container.decodeIfPresent([DirectoryMount].self, forKey: .mounts) ?? []
-            self.cache = try container.decodeIfPresent(LegacyRunnerCache.self, forKey: .cache)
-            self.run = try container.decodeIfPresent(RunOptions.self, forKey: .run) ?? .default
-            self.diskSizeGb = try container.decodeIfPresent(Int.self, forKey: .diskSizeGb)
-            self.ssh = try container.decodeIfPresent(SSH.self, forKey: .ssh) ?? .standard
-            self.guest = try container.decodeIfPresent(String.self, forKey: .guest)
-            self.toolCaches = try container.decodeIfPresent([String].self, forKey: .toolCaches)
-            self.resolvedToolCaches = []
-            self.runnerCache = try container.decodeIfPresent(RunnerCacheMode.self, forKey: .runnerCache) ?? .linked
-            self.runnerCacheFolder = Config.expandPath(HostConfig.Caches.defaultRunner)
-        }
-
-        func with(runnerCacheFolder: String, toolCacheCatalog: ToolCacheCatalog) -> VM {
-            VM(
-                source: source, hardware: hardware, mounts: mounts, cache: cache, runnerCache: runnerCache, runnerCacheFolder: runnerCacheFolder,
-                run: run, diskSizeGb: diskSizeGb, ssh: ssh, guest: guest, toolCaches: toolCaches,
-                resolvedToolCaches: toolCacheCatalog.resolve(list: toolCaches)
-            )
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case source
-            case hardware
-            case mounts
-            case cache
-            case run
-            case diskSizeGb
-            case ssh
-            case guest
-            case toolCaches
-            case runnerCache
         }
     }
 
@@ -507,34 +470,21 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Provisioner: Decodable, Equatable, Sendable {
-        enum ProvisionerType: String, ConfigEnum, Sendable {
+    struct Provisioner: Equatable, Sendable {
+        enum ProvisionerType: Sendable {
             case script
             case github
         }
 
-        // A runners entry sets only run. A script entry also sets the rest, and its command reads its secrets from
-        // standard input, which is a pipe of its own rather than sand's.
-        struct Script: Decodable, Equatable, Sendable {
+        struct Script: Equatable, Sendable {
             let run: String
             let secretNames: [String]
             let drain: String?
-            let pipesInput: Bool
 
-            init(run: String, secretNames: [String] = [], drain: String? = nil, pipesInput: Bool = false) {
+            init(run: String, secretNames: [String] = [], drain: String? = nil) {
                 self.run = run
                 self.secretNames = secretNames
                 self.drain = drain
-                self.pipesInput = pipesInput
-            }
-
-            init(from decoder: Decoder) throws {
-                let container = try decoder.container(keyedBy: CodingKeys.self)
-                self.init(run: try container.decode(String.self, forKey: .run))
-            }
-
-            private enum CodingKeys: String, CodingKey {
-                case run
             }
         }
 
@@ -549,27 +499,9 @@ struct Config: Decodable, Sendable {
             self.script = script
             self.github = github
         }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            let type = try container.decode(ProvisionerType.self, forKey: .type)
-            switch type {
-            case .script:
-                let script = try container.decode(Script.self, forKey: .config)
-                self.init(type: type, script: script, github: nil)
-            case .github:
-                let github = try container.decode(GitHub.self, forKey: .config)
-                self.init(type: type, script: nil, github: github)
-            }
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case type
-            case config
-        }
     }
 
-    struct RunnerConfig: Decodable, Equatable, Sendable {
+    struct RunnerConfig: Equatable, Sendable {
         let name: String
         let vm: VM
         let provisioner: Provisioner
@@ -577,9 +509,6 @@ struct Config: Decodable, Sendable {
         let postRun: String?
         let stopAfter: Int?
         let healthCheck: HealthCheck?
-        let warm: Int?
-        let maxRunners: Int?
-        let idleTimeout: String?
         let parkAfter: String?
         let parkFor: String?
 
@@ -591,9 +520,6 @@ struct Config: Decodable, Sendable {
             postRun: String?,
             stopAfter: Int?,
             healthCheck: HealthCheck?,
-            warm: Int? = nil,
-            maxRunners: Int? = nil,
-            idleTimeout: String? = nil,
             parkAfter: String? = nil,
             parkFor: String? = nil
         ) {
@@ -604,32 +530,15 @@ struct Config: Decodable, Sendable {
             self.postRun = postRun
             self.stopAfter = stopAfter
             self.healthCheck = healthCheck
-            self.warm = warm
-            self.maxRunners = maxRunners
-            self.idleTimeout = idleTimeout
             self.parkAfter = parkAfter
             self.parkFor = parkFor
         }
 
-        var resolvedWarm: Int {
-            warm ?? 1
-        }
-
-        // A runners entry does not read defaults, which resolve only into runner types.
         var park: ParkRule? {
             ParkRule(after: parkAfter, for: parkFor)
         }
-
-        var resolvedMaxRunners: Int {
-            maxRunners ?? 1
-        }
-
-        var isOnDemand: Bool {
-            resolvedMaxRunners > resolvedWarm
-        }
     }
 
-    let runners: [RunnerConfig]
     let defaults: Defaults?
     let runnerTypes: [RunnerType]
     let github: [GitHubServer]
@@ -641,7 +550,6 @@ struct Config: Decodable, Sendable {
     let keyIssues: [ConfigValidationIssue]
 
     init(
-        runners: [RunnerConfig],
         defaults: Defaults? = nil,
         runnerTypes: [RunnerType] = [],
         github: [GitHubServer] = [],
@@ -651,7 +559,6 @@ struct Config: Decodable, Sendable {
         toolCaches: ToolCacheMap = ToolCacheMap(),
         keyIssues: [ConfigValidationIssue] = []
     ) {
-        self.runners = runners
         self.defaults = defaults
         self.runnerTypes = runnerTypes
         self.github = github
@@ -665,7 +572,6 @@ struct Config: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            runners: try container.decodeIfPresent([RunnerConfig].self, forKey: .runners) ?? [],
             defaults: try container.decodeIfPresent(Defaults.self, forKey: .defaults),
             runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
             github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
@@ -677,7 +583,6 @@ struct Config: Decodable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case runners
         case defaults
         case runnerTypes
         case github
@@ -707,6 +612,9 @@ struct Config: Decodable, Sendable {
     static func load(data: Data) throws -> Config {
         guard let contents = String(data: data, encoding: .utf8) else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        if ConfigKeys.writesRunners(yaml: contents) {
+            throw RunnersSectionRemoved()
         }
         let decoder = YAMLDecoder()
         let decoded = try decoder.decode(Config.self, from: contents)
@@ -754,24 +662,7 @@ struct Config: Decodable, Sendable {
             return .defined(definition)
         })
         let catalog = Self.toolCacheCatalog(host: host, toolCaches: toolCaches)
-        let expandVM = { (vm: VM) in self.expandVM(vm).with(runnerCacheFolder: runnerCacheFolder, toolCacheCatalog: catalog) }
         let expandPartialVM = { (vm: PartialVM) in self.expandPartialVM(vm, runnerCacheFolder: runnerCacheFolder, toolCacheCatalog: catalog) }
-        let expandedRunners = runners.map { runner in
-            RunnerConfig(
-                name: runner.name,
-                vm: expandVM(runner.vm),
-                provisioner: runner.provisioner.expanded(),
-                preRun: runner.preRun,
-                postRun: runner.postRun,
-                stopAfter: runner.stopAfter,
-                healthCheck: runner.healthCheck,
-                warm: runner.warm,
-                maxRunners: runner.maxRunners,
-                idleTimeout: runner.idleTimeout,
-                parkAfter: runner.parkAfter,
-                parkFor: runner.parkFor
-            )
-        }
         let expandedDefaults = defaults.map { defaults in
             Defaults(
                 vm: defaults.vm.map(expandPartialVM),
@@ -807,7 +698,6 @@ struct Config: Decodable, Sendable {
             return expanded
         }
         return Config(
-            runners: expandedRunners,
             defaults: expandedDefaults,
             runnerTypes: expandedTypes,
             github: expandedGitHub,
@@ -844,22 +734,6 @@ struct Config: Decodable, Sendable {
         LegacyRunnerCache(host: cache.host.map(Config.expandPath), name: cache.name)
     }
 
-    private func expandVM(_ vm: VM) -> VM {
-        VM(
-            source: vm.source,
-            hardware: vm.hardware,
-            mounts: expandMounts(vm.mounts),
-            cache: vm.cache.map(expandCache),
-            runnerCache: vm.runnerCache,
-            runnerCacheFolder: vm.runnerCacheFolder,
-            run: vm.run,
-            diskSizeGb: vm.diskSizeGb,
-            ssh: vm.ssh,
-            guest: vm.guest,
-            toolCaches: vm.toolCaches
-        )
-    }
-
     static func expandPath(_ path: String) -> String {
         if path.hasPrefix("~") {
             return (path as NSString).expandingTildeInPath
@@ -886,23 +760,6 @@ struct Config: Decodable, Sendable {
         }
         let last = URL(fileURLWithPath: trimmedHost).lastPathComponent
         return last.isEmpty ? trimmedHost : last
-    }
-}
-
-extension Config.Provisioner {
-    func expanded() -> Config.Provisioner {
-        switch type {
-        case .script:
-            return self
-        case .github:
-            guard let github else {
-                return self
-            }
-            var expanded = github
-            expanded.privateKeyPath = github.privateKeyPath.map(Config.expandPath)
-            expanded.privateKeyCommand = github.privateKeyCommand.map(Config.expandProgram)
-            return Config.Provisioner(type: type, script: nil, github: expanded)
-        }
     }
 }
 

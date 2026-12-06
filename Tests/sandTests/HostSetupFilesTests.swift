@@ -335,7 +335,7 @@ struct HostSetupFilesTests {
             if has_warm_runner "$(<'\(routes.path)')"; then print -r -- ssh; else print -r -- polls; fi
             """)
 
-        #expect(RouteTable.shown(for: config) && table.first == "Routes:", "\(name)")
+        #expect(table.first == "Routes:", "\(name)")
         #expect(run.status == 0 && run.output == (warm ? "ssh\n" : "polls\n"), "\(name): \(run.output)\n\(table.joined(separator: "\n"))")
     }
 

@@ -22,6 +22,7 @@ struct ServerUrlValidatorTests {
         .init(testDescription: "query", serverUrl: "https://ghes.example.com?x=1", severity: .error, message: "serverUrl must not contain a query or fragment."),
         .init(testDescription: "API path", serverUrl: "https://ghes.example.com/api/v3", severity: .error, message: "serverUrl is the web URL of the instance, not the API URL; remove /api/v3, sand adds it itself."),
         .init(testDescription: "non-default port", serverUrl: "https://ghes.example.com:8443", severity: .error, message: "serverUrl must use the default port (got 8443); the Actions runner drops the port when it registers."),
+        .init(testDescription: "path", serverUrl: "https://github.com/my-org", severity: .error, message: "serverUrl must be the root of the instance without a path (got '/my-org'); list the organization under organizations, or the repository under repositories."),
         .init(testDescription: "API host", serverUrl: "https://api.github.com", severity: .error, message: "serverUrl points at the API host 'api.github.com'; use the web URL https://github.com instead."),
         .init(testDescription: "http", serverUrl: "http://ghes.internal", severity: .warning, message: "serverUrl uses http; the GitHub App token and the runner configs are sent unencrypted.")
     ]
@@ -37,39 +38,6 @@ struct ServerUrlValidatorTests {
         return ConfigValidator().validate(try ConfigYAML.load(yaml))
     }
 
-    // A runners entry's organization and repository keys are what the path message names.
-    private func runnerIssues(serverUrl: String) throws -> [ConfigValidationIssue] {
-        let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-        let vm = Config.VM(
-            source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
-            hardware: nil,
-            mounts: [],
-            run: .default,
-            diskSizeGb: nil,
-            ssh: .standard
-        )
-        let github = GitHubProvisionerConfig(
-            appId: 1,
-            organization: "acme",
-            repository: nil,
-            privateKeyPath: keyURL.path,
-            runnerName: "runner-1",
-            extraLabels: nil,
-            serverUrl: serverUrl
-        )
-        let runner = Config.RunnerConfig(
-            name: "runner-1",
-            vm: vm,
-            provisioner: Config.Provisioner(type: .github, script: nil, github: github),
-            preRun: nil,
-            postRun: nil,
-            stopAfter: nil,
-            healthCheck: nil
-        )
-        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
-    }
-
     @Test(arguments: [nil, "https://github.com", "https://octocorp.ghe.com", "https://ghes.example.com/"])
     func validServerUrlHasNoIssues(_ serverUrl: String?) throws {
         #expect(try issues(serverUrl: serverUrl).isEmpty)
@@ -79,12 +47,6 @@ struct ServerUrlValidatorTests {
     func reportsServerUrlIssue(_ testCase: IssueCase) throws {
         #expect(try issues(serverUrl: testCase.serverUrl) == [
             ConfigValidationIssue(severity: testCase.severity, message: "github work: \(testCase.message)")
-        ])
-    }
-
-    @Test func aServerUrlWithAPathIsRefused() throws {
-        #expect(try runnerIssues(serverUrl: "https://github.com/my-org") == [
-            ConfigValidationIssue(severity: .error, message: "runner runner-1: provisioner.config.serverUrl must be the root of the instance without a path (got '/my-org'); set the organization and repository in provisioner.config.organization and provisioner.config.repository.")
         ])
     }
 

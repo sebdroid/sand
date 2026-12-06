@@ -363,6 +363,7 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
         imageRefresh: imageRefresh,
+        budget: config.stopAfter.map { RunBudget(limit: $0) },
         parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
     #expect(await firstFailure(runner)?.hasPrefix("clone: ") == true)

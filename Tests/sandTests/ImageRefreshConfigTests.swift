@@ -46,8 +46,8 @@ func decodesRefresh(line: String, expected: Config.VMSource.Refresh) throws {
 
 @Test(.removesTemporaryFolders) func fullFixtureRefreshesDaily() throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_full_config.yml").path)
-    #expect(config.runners.map(\.vm.source.refreshPolicy) == [.every(ConfigDuration(seconds: 86_400)), .every(ConfigDuration(seconds: 86_400))])
+    let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_runner_types_full_config.yml").path)
+    #expect(config.resolvedRunnerTypes.map { $0.vm?.source.refreshPolicy } == [.every(ConfigDuration(seconds: 86_400)), .every(ConfigDuration(seconds: 3_600)), .every(ConfigDuration(seconds: 3_600))])
 }
 
 @Test(.removesTemporaryFolders, arguments: ["", "Never", "ALWAYS", "sometimes", "0s", "1.5h", "30", "-1d"])

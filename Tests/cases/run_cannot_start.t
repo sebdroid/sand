@@ -11,16 +11,16 @@ trap 'cleanup_dir "$workdir"' EXIT
 
 config="$workdir/bad.yml"
 cat >"$config" <<'EOF_CONFIG'
-runners:
-  - name: ""
+runnerTypes:
+  - name: box
     vm:
       source:
         type: local
         name: golden
-    provisioner:
-      type: script
-      config:
-        run: "true"
+script:
+  - name: ""
+    runnerType: box
+    run: "true"
 EOF_CONFIG
 
 expect_exit() {
@@ -41,7 +41,7 @@ sand_path=$PATH
 for command in run prepare "run --dry-run" destroy; do
   if [ "$command" != destroy ]; then
     # destroy goes on to the real ~/.local/state/sand after a validation error; the unit tests cover its 78.
-    expect_exit 78 "Error: $config: runner name must not be empty." $command --config "$config"
+    expect_exit 78 "Error: $config: script\[0\]: name must not be empty." $command --config "$config"
   fi
   expect_exit 78 "Error: config file not found: $workdir/missing.yml" $command --config "$workdir/missing.yml"
   expect_exit 78 "Error: cannot open log file $workdir: is a directory" $command --config "$config" --log-file "$workdir"

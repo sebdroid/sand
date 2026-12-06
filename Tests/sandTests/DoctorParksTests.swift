@@ -82,8 +82,9 @@ struct DoctorParksTests {
         #expect(FileManager.default.fileExists(atPath: dead.url.path))
     }
 
-    // The park of a runners entry, as the file of an older sand run that still runs records it.
-    @Test func doctorShowsParksForAWarmOnlyConfig() async throws {
+    // The park of a runners entry, as the file of an older sand run that still runs records it, is shown by its kind
+    // and name.
+    @Test func doctorShowsTheParkOfAnOlderSandsRunnersEntry() async throws {
         let directory = stateDirectory()
         let folder = ParkFile.directory(stateDirectory: directory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -94,9 +95,9 @@ struct DoctorParksTests {
         let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 
         #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
-        #expect(lines.contains("    runners entry slot: since 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
+        #expect(lines.contains("    runner slot: since 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
         #expect(issues.map(\.severity) == [.warning])
-        #expect(issues.last?.message.hasPrefix("runners entry slot is parked by sand run pid 4242 after 3 failed VMs") == true)
+        #expect(issues.last?.message.hasPrefix("runner slot is parked by sand run pid 4242 after 3 failed VMs") == true)
     }
 
     // A park until reload can be days old, and a timed one can end on another day.

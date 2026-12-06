@@ -41,9 +41,6 @@ extension ConfigValidator {
             let servers = config.github.filter { config.offeredTypeIndices($0).contains(index) }.map(\.serverUrl)
             entries.append(("runner type \(type.name)", vm, servers))
         }
-        for runner in config.runners where runner.provisioner.type == .github && runner.vm.runnerCache == .off {
-            entries.append(("runner \(runner.name)", runner.vm, [runner.provisioner.github?.serverUrl]))
-        }
         var issues: [ConfigValidationIssue] = []
         for entry in entries {
             if entry.vm.run.softnet, !entry.vm.run.softnetBlock.isEmpty {
@@ -62,24 +59,19 @@ extension ConfigValidator {
     }
 
     func validateOnly(_ only: [String], config: Config) -> [ConfigValidationIssue] {
-        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name) + config.script.map(\.name)
+        let known = config.runnerTypes.map(\.name) + config.script.map(\.name)
         let lowered = Set(known.map { $0.lowercased() })
-        let kinds = config.script.isEmpty ? "runner type or runners entry" : "runner type, runners entry or script entry"
         return only.filter { !lowered.contains($0.lowercased()) }.map { name in
-            .init(severity: .error, message: "--only: unknown \(kinds) '\(name)'; known: \(Self.list(known)).")
+            .init(severity: .error, message: "--only: unknown runner type or script entry '\(name)'; known: \(Self.list(known)).")
         }
     }
 
     private func validateTypes(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var owners: [String: String] = [:]
-        for runner in config.runners {
-            let name = runner.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            owners[name] = owners[name] ?? "runner \(runner.name)"
-        }
         let cacheDirs = Self.runnerCacheDirs(config, types: types)
-        let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
-        let toolCacheBuildImages = Self.toolCacheBuildImages(runners: config.runners, types: types)
+        let toolCacheImages = Self.toolCacheImages(types: types)
+        let toolCacheBuildImages = Self.toolCacheBuildImages(types: types)
         let installing = config.runnerTypeIndicesInstallingRunner
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
@@ -99,7 +91,7 @@ extension ConfigValidator {
                     ))
                 }
                 if let owner = owners[name.lowercased()] {
-                    typeIssues.append(.init(severity: .error, message: "name is also used by \(owner); names must be unique across runnerTypes and runners, ignoring case."))
+                    typeIssues.append(.init(severity: .error, message: "name is also used by \(owner); names must be unique across runnerTypes, ignoring case."))
                 } else {
                     owners[name.lowercased()] = label
                 }
@@ -167,7 +159,7 @@ extension ConfigValidator {
                 }
             }
             Self.appIssues(appId: server.appId, clientId: server.clientId, prefix: "").forEach(error)
-            if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, prefix: nil, issues: &serverIssues) {
+            if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, issues: &serverIssues) {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }
             do {
@@ -228,10 +220,7 @@ extension ConfigValidator {
             serverIssues.append(contentsOf: validateOverrides(config, server: server, knownTypes: knownTypes))
 
             let onDemand = routes.filter { route in
-                guard case let .runnerType(_, routeServer, override) = route.source, routeServer == index else {
-                    return false
-                }
-                return route.isOnDemand && override.flatMap { server.overrides[$0].registration } == nil
+                route.source.server == index && route.isOnDemand && route.source.override.flatMap { server.overrides[$0].registration } == nil
             }
             if server.resolvedRegistration == .token {
                 if onDemand.isEmpty {
@@ -364,9 +353,7 @@ extension ConfigValidator {
         var warmByType: [Int: Int] = [:]
         var warmByServer: [Int: Int] = [:]
         for route in routes {
-            guard case let .runnerType(type, server, override) = route.source else {
-                continue
-            }
+            let (type, server, override) = (route.source.type, route.source.server, route.source.override)
             warmByType[type, default: 0] += route.warm
             warmByServer[server, default: 0] += route.warm
             if route.isOnDemand, route.guest == .linux, route.maxRunners == nil, route.typeMaxRunners == nil, route.serverMaxRunners == nil {
@@ -399,19 +386,13 @@ extension ConfigValidator {
     // sand creates or clones from may look like one.
     private func validateGeneratedNames(_ config: Config, types: [Config.ResolvedRunnerType], routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         let onDemand = Self.unique(routes.filter(\.isOnDemand).map(\.name))
-        let warm = Self.unique(routes.filter { route in
-            guard case .runnerType = route.source else {
-                return false
-            }
-            return route.warm > 0
-        }.map(\.name))
+        let warm = Self.unique(routes.filter { $0.warm > 0 }.map(\.name))
         let stems = onDemand.map { (prefix: $0, marker: "od", kind: "on-demand") } + warm.map { (prefix: $0, marker: "warm", kind: "warm") }
         guard !stems.isEmpty else {
             return []
         }
         var names: [(name: String, owner: String)] = config.runnerTypes.map { ($0.name, "runnerType \($0.name)") }
-        names += config.runners.map { ($0.name, "runner \($0.name)") }
-        for (name, vm) in config.runners.map({ ($0.name, $0.vm) }) + types.compactMap({ type in type.vm.map { (type.name, $0) } }) {
+        for (name, vm) in types.compactMap({ type in type.vm.map { (type.name, $0) } }) {
             if vm.source.type == .local, let source = vm.source.name {
                 names.append((source, "the local vm.source.name of \(name)"))
             }

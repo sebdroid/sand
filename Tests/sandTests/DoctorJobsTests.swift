@@ -4,7 +4,7 @@ import Testing
 
 @Suite(.removesTemporaryFolders)
 struct DoctorJobsTests {
-    private func run(_ fixture: DemandFixture, auth: (DemandCredential) throws -> GitHubAuthenticating = { _ in MockAuth() }) async -> (lines: [String], issues: [ConfigValidationIssue]) {
+    private func run(_ fixture: DemandFixture, auth: (Config.GitHubServer) throws -> GitHubAuthenticating = { _ in MockAuth() }) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         await DoctorJobs.run(config: fixture.config, session: fixture.session, auth: auth, guest: { $0.guestOverride }, clock: fixture.manual.clock)
     }
 
@@ -220,41 +220,6 @@ struct DoctorJobsTests {
         #expect(issues.first?.severity == .error)
         #expect(issues.first?.message.contains("private key") == true)
         #expect(fixture.session.requests.isEmpty)
-    }
-
-    @Test func aRunnersEntryRouteIsPrintedUnderItsOwnKey() async throws {
-        let fixture = try organization("""
-        runners:
-          - name: build
-            vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
-            warm: 0
-            provisioner:
-              type: github
-              config:
-                appId: 42
-                serverUrl: https://example.ghe.com
-                organization: iOS
-                privateKeyPath: /tmp/work.pem
-                runnerName: build
-                extraLabels: [xcode]
-        """, labels: ["self-hosted", "xcode"])
-        var given: [DemandCredential] = []
-
-        let (lines, issues) = await run(fixture, auth: { credential in
-            given.append(credential)
-            return MockAuth()
-        })
-
-        #expect(lines.first == "- github jobs:")
-        #expect(lines.contains("  github runner build (https://api.example.ghe.com), App 1"))
-        #expect(lines.contains("      permissions: actions read (needs read), organization_self_hosted_runners write (needs write)"))
-        #expect(lines.contains(#"      ios/app job 456 "build" [self-hosted, xcode], group none shown, 1h old -> build on example.ghe.com (iOS), organization ios"#))
-        #expect(issues.isEmpty)
-        guard given.count == 1, case .runner(let github) = given[0] else {
-            Issue.record("expected the runners entry's credential, got \(given)")
-            return
-        }
-        #expect(github.appId == 42)
     }
 
     @Test func aConfigWithoutGithubEntriesHasNothingToRead() async throws {

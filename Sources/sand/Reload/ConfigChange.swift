@@ -33,7 +33,6 @@ struct ConfigChange: Equatable, Sendable {
     }
 
     var runnerTypes = Group()
-    var runners = Group()
     var servers = Group()
     var script = Group()
     var toolCaches = Group()
@@ -42,7 +41,7 @@ struct ConfigChange: Equatable, Sendable {
     var unreadable = false
 
     var isEmpty: Bool {
-        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && toolCaches.isEmpty && !pollInterval && !host && !unreadable
+        runnerTypes.isEmpty && servers.isEmpty && script.isEmpty && toolCaches.isEmpty && !pollInterval && !host && !unreadable
     }
 
     var summary: String {
@@ -51,7 +50,6 @@ struct ConfigChange: Equatable, Sendable {
         }
         let parts = [
             runnerTypes.describe("runner types"),
-            runners.describe("runners entries"),
             servers.describe("servers"),
             script.describe("script entries"),
             toolCaches.describe("tool caches"),
@@ -75,9 +73,6 @@ struct ConfigChange: Equatable, Sendable {
     static func between(old: Config, new: Config) -> ConfigChange {
         var change = ConfigChange()
         change.runnerTypes = compare(old.resolvedRunnerTypes, new.resolvedRunnerTypes) { type, _ in type.name }
-        change.runners = compare(old.runners, new.runners) { runner, index in
-            runner.name.isEmpty ? "runner\(index + 1)" : runner.name
-        }
         change.servers = compare(old.github, new.github) { server, _ in
             server.name ?? server.serverUrl ?? "github.com"
         }

@@ -6,9 +6,10 @@ import Testing
 struct ConfigTests {
     @Test func parsesConfigAndExpandsPaths() throws {
         let yaml = """
-        runners:
-          - name: runner-1
+        runnerTypes:
+          - name: mac
             stopAfter: 1
+            extraLabels: [fast, xcode]
             vm:
               source:
                 type: local
@@ -34,15 +35,6 @@ struct ConfigTests {
                 password: admin
                 port: 22
                 connectMaxRetries: 20
-            provisioner:
-              type: github
-              config:
-                appId: 42
-                organization: acme
-                repository: repo
-                privateKeyPath: ~/key.pem
-                runnerName: runner-1
-                extraLabels: [fast, arm64]
             preRun: |
               echo "pre-run"
             postRun: |
@@ -51,47 +43,52 @@ struct ConfigTests {
               command: "pgrep -f run.sh"
               interval: 15
               delay: 45
+        github:
+          - appId: 42
+            privateKeyPath: ~/key.pem
+            repositories: [acme/repo]
+            overrides: [{ runnerType: mac, warm: 1 }]
         """
         let url = try writeTempFile(contents: yaml)
         let config = try Config.load(path: url.path)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        #expect(config.runners.count == 1)
-        #expect(config.runners.first?.stopAfter == 1)
-        #expect(config.runners.first?.vm.hardware?.ramGb == 4)
-        #expect(config.runners.first?.vm.source.type == .local)
-        #expect(config.runners.first?.vm.source.resolvedSource == "my-vm")
-        #expect(config.runners.first?.vm.mounts.first?.hostPath == "\(home)/cache")
-        #expect(Config.resolveMountName(
-            hostPath: config.runners.first?.vm.mounts.first?.hostPath ?? "",
-            name: config.runners.first?.vm.mounts.first?.name
-        ) == "cache")
-        #expect(config.runners.first?.vm.mounts.first?.mode == .ro)
-        #expect(config.runners.first?.vm.run.noGraphics == false)
-        #expect(config.runners.first?.vm.run.noClipboard == true)
-        #expect(config.runners.first?.vm.run.nested == true)
-        #expect(config.runners.first?.vm.run.rootDiskOpts == "caching=cached,sync=none")
-        #expect(config.runners.first?.vm.diskSizeGb == 80)
-        #expect(config.runners.first?.vm.ssh.user == "admin")
-        #expect(config.runners.first?.vm.ssh.password == "admin")
-        #expect(config.runners.first?.vm.ssh.port == 22)
-        #expect(config.runners.first?.vm.ssh.connectMaxRetries == 20)
-        #expect(config.runners.first?.vm.hardware?.display?.refit == true)
-        #expect(config.runners.first?.provisioner.type == .github)
-        #expect(config.runners.first?.provisioner.github?.organization == "acme")
-        #expect(config.runners.first?.provisioner.github?.repository == "repo")
-        #expect(config.runners.first?.provisioner.github?.extraLabels ?? [] == ["fast", "arm64"])
-        #expect(config.runners.first?.provisioner.github?.privateKeyPath?.hasPrefix(home) ?? false)
-        #expect(config.runners.first?.preRun?.contains("pre-run") ?? false)
-        #expect(config.runners.first?.postRun?.contains("post-run") ?? false)
-        #expect(config.runners.first?.healthCheck?.command == "pgrep -f run.sh")
-        #expect(config.runners.first?.healthCheck?.interval == 15)
-        #expect(config.runners.first?.healthCheck?.delay == 45)
+        let runner = try #require(config.warmRouteRunners().first?.config)
+        #expect(config.warmRouteRunners().count == 1)
+        #expect(runner.name == "mac-warm1")
+        #expect(runner.stopAfter == 1)
+        #expect(runner.vm.hardware?.ramGb == 4)
+        #expect(runner.vm.source.type == .local)
+        #expect(runner.vm.source.resolvedSource == "my-vm")
+        #expect(runner.vm.mounts.first?.hostPath == "\(home)/cache")
+        #expect(Config.resolveMountName(hostPath: runner.vm.mounts.first?.hostPath ?? "", name: runner.vm.mounts.first?.name) == "cache")
+        #expect(runner.vm.mounts.first?.mode == .ro)
+        #expect(runner.vm.run.noGraphics == false)
+        #expect(runner.vm.run.noClipboard == true)
+        #expect(runner.vm.run.nested == true)
+        #expect(runner.vm.run.rootDiskOpts == "caching=cached,sync=none")
+        #expect(runner.vm.diskSizeGb == 80)
+        #expect(runner.vm.ssh.user == "admin")
+        #expect(runner.vm.ssh.password == "admin")
+        #expect(runner.vm.ssh.port == 22)
+        #expect(runner.vm.ssh.connectMaxRetries == 20)
+        #expect(runner.vm.hardware?.display?.refit == true)
+        #expect(runner.provisioner.type == .github)
+        #expect(runner.provisioner.github?.organization == "acme")
+        #expect(runner.provisioner.github?.repository == "repo")
+        #expect(runner.provisioner.github?.extraLabels ?? [] == ["mac", "fast", "xcode"])
+        #expect(runner.provisioner.github?.privateKeyPath?.hasPrefix(home) ?? false)
+        #expect(config.github.first?.privateKeyPath?.hasPrefix(home) ?? false)
+        #expect(runner.preRun?.contains("pre-run") ?? false)
+        #expect(runner.postRun?.contains("post-run") ?? false)
+        #expect(runner.healthCheck?.command == "pgrep -f run.sh")
+        #expect(runner.healthCheck?.interval == 15)
+        #expect(runner.healthCheck?.delay == 45)
     }
 
-    @Test func scriptProvisioner() throws {
+    @Test func aScriptEntrysVMTakesTheDefaultsOfEveryKeyItLeavesOut() throws {
         let yaml = """
-        runners:
-          - name: runner-1
+        runnerTypes:
+          - name: box
             vm:
               source:
                 type: oci
@@ -100,100 +97,33 @@ struct ConfigTests {
                 user: runner
                 password: secret
                 port: 2222
-            provisioner:
-              type: script
-              config:
-                run: |
-                  echo "Hello World"
-                  sleep 1
             healthCheck:
               command: "true"
-        """
-        let url = try writeTempFile(contents: yaml)
-        let config = try Config.load(path: url.path)
-        #expect(config.runners.count == 1)
-        #expect(config.runners.first?.vm.hardware == nil)
-        #expect(config.runners.first?.vm.source.type == .oci)
-        #expect(config.runners.first?.vm.source.resolvedSource == "ghcr.io/acme/vm:latest")
-        #expect(config.runners.first?.vm.run.noGraphics == true)
-        #expect(config.runners.first?.vm.run.noClipboard == false)
-        #expect(config.runners.first?.vm.run.nested == false)
-        #expect(config.runners.first?.vm.run.rootDiskOpts == nil)
-        #expect(config.runners.first?.vm.ssh.user == "runner")
-        #expect(config.runners.first?.vm.ssh.password == "secret")
-        #expect(config.runners.first?.vm.ssh.port == 2222)
-        #expect(config.runners.first?.vm.ssh.connectMaxRetries == nil)
-        #expect(config.runners.first?.provisioner.type == .script)
-        #expect(config.runners.first?.provisioner.script?.run.contains("Hello World") ?? false)
-        #expect(config.runners.first?.healthCheck?.interval == 30)
-        #expect(config.runners.first?.healthCheck?.delay == 60)
-    }
-
-    @Test func explicitRunnersConfig() throws {
-        let yaml = """
-        runners:
-          - name: runner-a
-            vm:
-              source:
-                type: local
-                name: vm-a
-              ssh:
-                user: admin
-                password: admin
-                port: 22
-            provisioner:
-              type: script
-              config:
-                run: echo "A"
-            healthCheck:
-              command: "true"
-          - name: runner-b
-            stopAfter: 2
-            vm:
-              source:
-                type: local
-                name: vm-b
-              ssh:
-                user: admin
-                password: admin
-                port: 22
-            provisioner:
-              type: script
-              config:
-                run: echo "B"
-        """
-        let url = try writeTempFile(contents: yaml)
-        let config = try Config.load(path: url.path)
-        #expect(config.runners.count == 2)
-        #expect(config.runners.first?.name == "runner-a")
-        #expect(config.runners.first?.vm.source.resolvedSource == "vm-a")
-        #expect(config.runners.last?.stopAfter == 2)
-        #expect(config.runners.last?.vm.source.resolvedSource == "vm-b")
-        #expect(config.runners.first?.healthCheck?.command == "true")
-    }
-
-    @Test func runnerGroupDecodes() throws {
-        let yaml = """
-        runners:
-          - name: runner-1
-            vm:
-              source:
-                type: oci
-                image: ghcr.io/acme/vm:latest
-              ssh:
-                user: admin
-                password: admin
-            provisioner:
-              type: github
-              config:
-                appId: 42
-                organization: acme
-                privateKeyPath: ~/key.pem
-                runnerName: runner-1
-                runnerGroup: mac-fleet
+        script:
+          - name: slot
+            runnerType: box
+            run: |
+              echo "Hello World"
+              sleep 1
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
-        #expect(config.runners.first?.provisioner.github?.runnerGroup == "mac-fleet")
+        let runner = try #require(config.scriptRunners().first?.config)
+        #expect(config.scriptRunners().count == 1)
+        #expect(runner.vm.hardware == nil)
+        #expect(runner.vm.source.type == .oci)
+        #expect(runner.vm.source.resolvedSource == "ghcr.io/acme/vm:latest")
+        #expect(runner.vm.run.noGraphics == true)
+        #expect(runner.vm.run.noClipboard == false)
+        #expect(runner.vm.run.nested == false)
+        #expect(runner.vm.run.rootDiskOpts == nil)
+        #expect(runner.vm.ssh.user == "runner")
+        #expect(runner.vm.ssh.password == "secret")
+        #expect(runner.vm.ssh.port == 2222)
+        #expect(runner.vm.ssh.connectMaxRetries == nil)
+        #expect(runner.provisioner.type == .script)
+        #expect(runner.provisioner.script?.run.contains("Hello World") ?? false)
+        #expect(runner.healthCheck?.interval == 30)
+        #expect(runner.healthCheck?.delay == 60)
     }
 
     @Test func fixturesLoad() throws {
@@ -257,23 +187,21 @@ struct ConfigTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("fixtures")
-        let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let caches = HostConfig.Caches(runner: "\(home)/.cache/sand/actions-runner", tools: "\(home)/.cache/sand/tool-cache", dotComTokenPath: "\(home)/.config/sand/github-com-token")
 
-        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB")), caches: caches))
         #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB")), caches: caches))
         #expect(types.coreLimit(on: HostFacts(physicalMb: 24576, cores: 8))?.budget == 6)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let plan = MemoryPlan(config: types, detector: detector, limit: try #require(types.memoryLimit(on: HostFacts(physicalMb: 24576))))
-        #expect(plan.warm.map(\.name) == ["mac-burst", "macos-26-warm1", "buildkite-1"])
-        #expect(plan.warm.map(\.group) == ["mac-burst", "macos-26", "buildkite"])
-        #expect(CorePlan(config: types, detector: detector, host: HostFacts(physicalMb: 24576, cores: 8)).warm.map(\.cores) == [nil, 6, 4])
+        #expect(plan.warm.map(\.name) == ["macos-26-warm1", "buildkite-1"])
+        #expect(plan.warm.map(\.group) == ["macos-26", "buildkite"])
+        #expect(CorePlan(config: types, detector: detector, host: HostFacts(physicalMb: 24576, cores: 8)).warm.map(\.cores) == [6, 4])
         #expect(try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_sizing.yml").path).coreLimit(on: HostFacts(physicalMb: 24576, cores: 8)) == nil)
     }
 
-    @Test func parkKeysResolveFromDefaultsTypesAndEntries() throws {
+    @Test func parkKeysResolveFromDefaultsAndTypes() throws {
         let config = try Config.load(path: writeTempFile(contents: """
             defaults:
               parkAfter: 5
@@ -292,21 +220,12 @@ struct ConfigTests {
                 overrides: [{ runnerType: macos-26, warm: 1 }]
             script:
               - { name: agent, runnerType: ubuntu, run: agent start }
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
-                parkAfter: never
-              - name: plain
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
             """).path)
 
         #expect(config.resolvedRunnerTypes.map(\.park) == [
             ParkRule(after: 5, duration: .seconds(1_800)),
             ParkRule(after: 2, duration: nil),
         ])
-        #expect(config.runners.map(\.park) == [ParkRule(after: nil, duration: nil), .standard])
         #expect(config.scriptRunners().map(\.config.park) == [ParkRule(after: 2, duration: nil)])
         #expect(config.warmRouteRunners().map(\.config.park) == [ParkRule(after: 5, duration: .seconds(1_800))])
         let routes = try ScheduledRoute.routes(config: config)

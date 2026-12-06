@@ -38,9 +38,9 @@ enum RunnerPhase: Sendable, Equatable {
     }
 }
 
+// Its own type, so a runner type's index never mixes with a route's or a server's in the counts and backoffs.
 enum TypeKey: Sendable, Hashable {
     case runnerType(Int)
-    case runner(Int)
 }
 
 struct ScopeKey: Sendable, Hashable {
@@ -67,11 +67,11 @@ struct PickerRoute: Sendable, Equatable {
     let index: Int
     let title: String
     let typeName: String
-    let serverName: String?
+    let serverName: String
     let image: String
     let apiURL: String
     let type: TypeKey
-    let server: Int?
+    let server: Int
     let countsAsMacOS: Bool
     let served: Bool
     let onDemand: Bool
@@ -795,9 +795,7 @@ private struct PickerPass {
     private mutating func count(_ route: PickerRoute, by amount: Int) {
         routeCount[route.index, default: 0] += amount
         typeCount[route.type, default: 0] += amount
-        if let server = route.server {
-            serverCount[server, default: 0] += amount
-        }
+        serverCount[route.server, default: 0] += amount
     }
 
     private mutating func take(_ route: PickerRoute) {
@@ -834,7 +832,7 @@ private struct PickerPass {
         let caps: [(count: Int, cap: Int)] = [
             route.maxRunners.map { (routeCount[route.index] ?? 0, $0) },
             route.typeMaxRunners.map { (typeCount[route.type] ?? 0, $0) },
-            route.server.flatMap { server in route.serverMaxRunners.map { (serverCount[server] ?? 0, $0) } },
+            route.serverMaxRunners.map { (serverCount[route.server] ?? 0, $0) },
         ].compactMap { $0 }
         guard let tightest = caps.min(by: { $0.cap - $0.count < $1.cap - $1.count }) else {
             return "Linux"
@@ -890,7 +888,7 @@ private struct PickerPass {
         if let cap = route.typeMaxRunners, typeCount[route.type] ?? 0 >= cap {
             found.append(.typeCap(cap))
         }
-        if let server = route.server, let cap = route.serverMaxRunners, serverCount[server] ?? 0 >= cap {
+        if let cap = route.serverMaxRunners, serverCount[route.server] ?? 0 >= cap {
             found.append(.serverCap(cap))
         }
         if let memory = input.memory, route.imageReady {
@@ -978,7 +976,7 @@ private struct PickerPass {
         case .typeCap:
             return .type(route.type)
         case .serverCap:
-            return route.server.map(Limit.server)
+            return .server(route.server)
         case .memory(let need):
             return .memory(need)
         case .cores(let need):
@@ -1031,7 +1029,7 @@ private struct PickerPass {
         case .typeCap(let cap):
             return "type \(route.typeName) cap \(cap) reached"
         case .serverCap(let cap):
-            return "server \(route.serverName ?? route.title) cap \(cap) reached"
+            return "server \(route.serverName) cap \(cap) reached"
         case .image:
             return "image \(route.image) is not pulled yet"
         case .delay(let delay):
@@ -1046,8 +1044,7 @@ private struct PickerPass {
         case .notBefore(let answer):
             return "recheck answered \(answer); waits for the next poll"
         case .memoryUnreadable(let path):
-            let entry = if case .runner = route.type { "runners entry \(route.typeName)" } else { "type \(route.typeName)" }
-            return "cannot read the memory size of \(route.image) from Tart's config.json (\(path)); set vm.hardware.ramGb on \(entry), or host.memory: unlimited"
+            return "cannot read the memory size of \(route.image) from Tart's config.json (\(path)); set vm.hardware.ramGb on type \(route.typeName), or host.memory: unlimited"
         case .warmSizeUnknown(let names):
             return names.count == 1
                 ? "waits until the memory size of warm VM \(names[0]) is known, once its image is pulled; set vm.hardware.ramGb on it to count it from the start"

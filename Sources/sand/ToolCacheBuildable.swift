@@ -214,13 +214,7 @@ extension ToolCacheBuilds {
     // ConfigValidator.validateMacOSGuests counts them: those known to boot macOS and those whose guest sand cannot tell yet.
     private static func warmGroups(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [(name: String, count: Int, vm: Config.VM)] {
         let types = config.resolvedRunnerTypes
-        let runners = config.runners.filter { $0.resolvedWarm > 0 && Config.serves($0.name, only: only) }.map { (name: "runner \($0.name)", count: $0.resolvedWarm, vm: $0.vm) }
-        let routes = config.routes(guest: guest).filter { route in
-            guard case .runnerType = route.source else {
-                return false
-            }
-            return route.warm > 0 && Config.serves(route.name, only: only)
-        }.compactMap { route in
+        let routes = config.routes(guest: guest).filter { $0.warm > 0 && Config.serves($0.name, only: only) }.compactMap { route in
             MemoryPlan.vm(of: route, config: config).map { (name: route.title, count: route.warm, vm: $0) }
         }
         let scripts = config.script.compactMap { entry -> (name: String, count: Int, vm: Config.VM)? in
@@ -229,6 +223,6 @@ extension ToolCacheBuilds {
             }
             return (entry.label, entry.resolvedWarm, vm)
         }
-        return runners + routes + scripts
+        return routes + scripts
     }
 }

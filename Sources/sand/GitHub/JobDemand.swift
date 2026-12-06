@@ -63,34 +63,23 @@ struct DemandRoute: Sendable, Equatable {
     let index: Int
     let typeIndex: Int
     let onDemand: Bool
-    let entry: Int?
-    let runner: Int?
+    let entry: Int
     let title: String
     let labels: [String]
     let organizations: Set<String>
     let repositories: Set<String>
     let runnerGroup: String?
 
-    // A runners entry's typeIndex follows every runner type, so a type wins a tie and runners keep their order.
-    static func routes(config: Config, entries: [Int], runners: [Int] = [], guest: (Config.VM) -> GuestOS?) -> [DemandRoute] {
+    static func routes(config: Config, entries: [Int], guest: (Config.VM) -> GuestOS?) -> [DemandRoute] {
         config.routes(guest: guest).enumerated().compactMap { index, route in
-            let typeIndex: Int
-            let entry: Int?
-            let runner: Int?
-            switch route.source {
-            case let .runnerType(type, server, _) where entries.contains(server):
-                (typeIndex, entry, runner) = (type, server, nil)
-            case let .runner(position) where runners.contains(position):
-                (typeIndex, entry, runner) = (config.runnerTypes.count + position, nil, position)
-            default:
+            guard entries.contains(route.source.server) else {
                 return nil
             }
             return DemandRoute(
                 index: index,
-                typeIndex: typeIndex,
+                typeIndex: route.source.type,
                 onDemand: route.isOnDemand,
-                entry: entry,
-                runner: runner,
+                entry: route.source.server,
                 title: route.title,
                 labels: route.labels,
                 organizations: Set(route.organizations.map { $0.lowercased() }),

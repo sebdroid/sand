@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-// Each scenario of a runners section beside the same setup in runner types, github and script entries, as
-// docs/moving-from-runners.md shows them. A newer file has to give the same Actions runners and the same warm loops,
-// so a change that takes away the newer form's way of saying one of them fails here.
+// Each scenario of the runners section that older versions of sand read, beside the same setup in runner types, github
+// and script entries, as docs/moving-from-runners.md shows them. sand refuses each older file with one error, and a
+// newer file has to give the Actions runners and warm loops the older file gave, so a change that takes away the
+// newer form's way of saying one of them fails here.
 @Suite(.removesTemporaryFolders)
 struct MovingFromRunnersTests {
     static let folder = URL(fileURLWithPath: #filePath)
@@ -138,16 +139,11 @@ struct MovingFromRunnersTests {
 
     static func actionsRunners(_ config: Config) throws -> [ActionsRunner] {
         let routes = config.routes()
-        let warm = plan(config).warm.filter { $0.config.stopAfter != 0 }.compactMap { loop -> ActionsRunner? in
+        let warm = plan(config).warm.compactMap { loop -> ActionsRunner? in
             guard let github = loop.config.provisioner.github else {
                 return nil
             }
-            let typeName = loop.routeIndex.flatMap { index -> String? in
-                guard case .runnerType = routes[index].source else {
-                    return nil
-                }
-                return routes[index].name
-            }
+            let typeName = loop.routeIndex.map { routes[$0].name }
             return ActionsRunner(
                 warm: true, server: github.serverUrl ?? "https://github.com", app: github.app,
                 targets: [github.repository.map { "\(github.organization)/\($0)" } ?? github.organization].map { $0.lowercased() },
@@ -156,10 +152,9 @@ struct MovingFromRunnersTests {
             )
         }
         let onDemand = try ScheduledRoute.routes(config: config).filter(\.onDemand).map { route in
-            let typeName: String? = if case .runnerType = route.type { route.typeName } else { nil }
-            return ActionsRunner(
+            ActionsRunner(
                 warm: false, server: route.apiURL, app: route.app, targets: routes[route.index].targets.map { $0.lowercased() }.sorted(),
-                runnerGroup: route.runnerGroup, labels: labels(route.extraLabels, vm: route.runnerConfig.vm), typeName: typeName, source: route.source,
+                runnerGroup: route.runnerGroup, labels: labels(route.extraLabels, vm: route.runnerConfig.vm), typeName: route.typeName, source: route.source,
                 registration: route.runnerConfig.provisioner.github?.resolvedRegistration ?? .jit, runnerName: route.nameBase,
                 room: [route.maxRunners, route.typeMaxRunners, route.serverMaxRunners].compactMap { $0 }.min().map { $0 - route.warm }, idleTimeout: route.idleTimeout
             )
@@ -167,7 +162,7 @@ struct MovingFromRunnersTests {
         return warm + onDemand
     }
 
-    // What a warm loop runs in each VM, whichever section it comes from. A loop with stopAfter: 0 runs nothing.
+    // What a warm loop runs in each VM.
     struct Loop: Equatable, Sendable {
         let run: String?
         let source: Config.VMSource
@@ -178,7 +173,7 @@ struct MovingFromRunnersTests {
         var parkFor: String? = nil
     }
 
-    // What the runners file of a pair serves, which each newer file of the pair has to serve too.
+    // What the runners file of a pair served while sand still read it, which each newer file of the pair has to serve.
     struct Served: Sendable {
         let runners: [ActionsRunner]
         let loops: [Loop]
@@ -190,12 +185,12 @@ struct MovingFromRunnersTests {
     }
 
     static func loops(_ plan: RunPlan) -> [Loop] {
-        plan.warm.map(\.config).filter { $0.stopAfter != 0 }.map {
+        plan.warm.map(\.config).map {
             Loop(run: $0.provisioner.script?.run, source: $0.vm.source, preRun: $0.preRun, postRun: $0.postRun, healthCheck: $0.healthCheck, parkAfter: $0.parkAfter, parkFor: $0.parkFor)
         }
     }
 
-    // An entry counts its own runs and a type counts those of all its loops, so the totals are what must agree.
+    // A type counts the runs of all its loops, and an older entry counted its own, so the totals are what must agree.
     static func boundedRuns(_ plan: RunPlan) -> Int {
         Dictionary(grouping: plan.warm.filter { $0.config.stopAfter != nil }) { $0.budgetType ?? $0.config.name }
             .values.compactMap { $0.first?.config.stopAfter }.reduce(0, +)
@@ -225,31 +220,29 @@ struct MovingFromRunnersTests {
     @Test(arguments: moves)
     func theNewerFilesServeWhatTheRunnersFileServed(_ move: Move) throws {
         let served = try #require(Self.served[move.runners])
-        func check(_ name: String, _ config: Config, keepingNames: Bool) throws {
+        for name in move.new {
+            let config = try Self.load(name + ".new.yml")
             #expect(Self.errors(config).isEmpty, "\(name): \(Self.errors(config))")
-            let left = Self.unmatched(served.runners, try Self.actionsRunners(config)) { $0.isMoved(to: $1, keepingNames: keepingNames) }
+            let left = Self.unmatched(served.runners, try Self.actionsRunners(config)) { $0.isMoved(to: $1, keepingNames: move.keepsNames) }
             #expect(left.old.isEmpty && left.new.isEmpty, "\(name): runners only before \(left.old), only after \(left.new)")
             let plan = Self.plan(config)
             let loops = Self.unmatched(served.loops, Self.loops(plan), ==)
             #expect(loops.old.isEmpty && loops.new.isEmpty, "\(name): loops only before \(loops.old), only after \(loops.new)")
             #expect(Self.boundedRuns(plan) == served.boundedRuns, "\(name)")
         }
+    }
 
-        let old = try Self.load(move.runners + ".runners.yml")
-        #expect(!old.runners.isEmpty)
-        try check(move.runners, old, keepingNames: true)
-        for name in move.new {
-            let new = try Self.load(name + ".new.yml")
-            #expect(new.runners.isEmpty)
-            try check(name, new, keepingNames: move.keepsNames)
-        }
+    @Test(arguments: moves.map(\.runners))
+    func everyOlderFileGetsTheOneError(_ name: String) throws {
+        let path = try writeTempFile(contents: try String(contentsOf: Self.folder.appendingPathComponent(name + ".runners.yml"), encoding: .utf8), suffix: ".yml").path
+        #expect(throws: RunnersSectionRemoved()) { try Self.load(name + ".runners.yml") }
+        #expect(throws: CommandFailure(problems: ["\(path): \(RunnersSectionRemoved.message)"])) { try Config.loadForCommand(path: path) }
     }
 
     @Test(arguments: refused.keys.sorted())
     func aNewerFileWrittenAsTheOlderFormAllowedIsRefused(_ name: String) throws {
         let config = try Self.load(name + ".refused.yml")
         let expected = try #require(Self.refused[name])
-        #expect(config.runners.isEmpty)
         #expect(Self.errors(config).contains { $0.contains(expected) }, "\(Self.errors(config))")
     }
 
@@ -270,32 +263,43 @@ struct MovingFromRunnersTests {
         }
     }
 
-    // The section keeps working, and each command that checks a config says once, however many entries it has, which
-    // page moves it. A reload takes such a config, since only a warning that names an unknown key refuses one.
-    @Test func aRunnersSectionGetsOneWarningThatNamesThePage() async throws {
+    // sand no longer reads the section. Every command that reads the config stops on one line that names the page
+    // moving it, whatever else the file holds, before any section is decoded or checked.
+    @Test func aRunnersSectionGetsOneErrorThatNamesThePage() async throws {
         let page = Self.folder.appendingPathComponent("../../docs/moving-from-runners.md").standardizedFileURL
-        #expect(ConfigValidator.runnersSectionWarning.contains("docs/moving-from-runners.md"))
+        #expect(RunnersSectionRemoved.message.contains("docs/moving-from-runners.md in the sand repository"))
+        #expect(RunnersSectionRemoved.message.contains("remove the runners section"))
         #expect(FileManager.default.fileExists(atPath: page.path))
-        #expect(!ConfigKeys.namesAnUnknownKey(ConfigValidator.runnersSectionWarning))
+        #expect(!ConfigKeys.namesAnUnknownKey(RunnersSectionRemoved.message))
 
-        let yaml = try String(contentsOf: Self.folder.appendingPathComponent("04-script-stop-after.runners.yml"), encoding: .utf8) + "host: { memory: unlimited }\n"
-        let path = try writeTempFile(contents: yaml, suffix: ".yml").path
-        let config = try Config.load(path: path)
-        func count(_ issues: [ConfigValidationIssue]) -> Int {
-            issues.filter { $0 == .runnersSection }.count
+        let older = try String(contentsOf: Self.folder.appendingPathComponent("04-script-stop-after.runners.yml"), encoding: .utf8)
+        let files = [
+            older,
+            older + ConfigYAML.script(),
+            "runners: []\n",
+            "runners:\n",
+            "x-old: &old\n  runners: []\n<<: *old\n",
+        ]
+        for yaml in files {
+            #expect(throws: RunnersSectionRemoved(), "\(yaml)") { try Config.load(data: Data(yaml.utf8)) }
         }
-        #expect(config.runners.count == 2)
-        #expect(count(ConfigValidator().validate(config)) == 1)
-        #expect(count(try Validate.parse(["--config", path]).issues(config, path: path, detector: GuestOSDetector())) == 1)
-        #expect(count(StartCheck(config, only: [], validator: ConfigValidator()).warnings) == 1)
-        let doctor = try Doctor.parse(["--config", path])
-        #expect(count(await doctor.checkConfig(.given(path))) == 1)
-        #expect(count(ConfigValidator().validate(try Self.load("04-script-stop-after.new.yml"))) == 0)
+        #expect(ConfigKeys.writesRunners(yaml: "x-old:\n  runners: []\nscript: []\n") == false)
+        #expect(throws: DecodingError.self) { try Config.load(data: Data("runners: [\n".utf8)) }
 
-        guard case .valid = ReloadCheck.fileChecks(ConfigSnapshot(path: path, data: Data(yaml.utf8)), only: [], validator: ConfigValidator()) else {
-            Issue.record("a reload refused a config with a runners section")
+        let path = try writeTempFile(contents: older + ConfigYAML.script(), suffix: ".yml").path
+        let line = "\(path): \(RunnersSectionRemoved.message)"
+        #expect(throws: CommandFailure(problems: [line])) { try Config.loadForCommand(path: path) }
+        #expect(throws: CommandFailure(problems: [line], exitCode: EXIT_FAILURE)) { try Validate.parse(["--config", path]).run() }
+        #expect(try await Doctor.parse(["--config", path]).checkConfig(.given(path)) == [.init(severity: .error, message: line)])
+        #expect(throws: CommandFailure(problems: [line])) {
+            try Run.startConfig(path: path, only: [], validator: ConfigValidator(), carry: nil, logger: Logger(label: "test", minimumLevel: .critical))
+        }
+        guard case let .invalid(kind, problems) = ReloadCheck.fileChecks(ConfigSnapshot(path: path, data: Data((older + ConfigYAML.script()).utf8)), only: [], validator: ConfigValidator()) else {
+            Issue.record("a reload took a config with a runners section")
             return
         }
+        #expect(kind == .content)
+        #expect(problems == [line])
     }
 
     @Test func aScriptEntrysTypeIsLeftOutOfAServerWithoutOffersAndNoted() throws {
@@ -307,9 +311,8 @@ struct MovingFromRunnersTests {
 
     @Test func aTypesRunnerNameKeepsTheEntrysRunnerName() throws {
         for (file, name) in [("01-warm-repository-runner", "mac-runner"), ("15-host-prefix", "ec2-1-mac")] {
-            let old = try Self.actionsRunners(try Self.load(file + ".runners.yml"))
             let new = try Self.actionsRunners(try Self.load(file + ".new.yml"))
-            #expect(old.map(\.runnerName) == [name] && new.map(\.runnerName) == [name], "\(file)")
+            #expect(Self.served[file]?.runners.map(\.runnerName) == [name] && new.map(\.runnerName) == [name], "\(file)")
             #expect(new.allSatisfy { $0.typeName != name }, "\(file)")
         }
     }

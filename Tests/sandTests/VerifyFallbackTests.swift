@@ -79,8 +79,8 @@ enum SetupFault: String, CaseIterable, Sendable, CustomTestStringConvertible {
 @Suite(.removesTemporaryFolders)
 struct VerifyFallbackTests {
     private func todaysCalls(_ harness: VerifyHarness) -> [[String]] {
-        ["true", "echo pre", "run.sh", "echo post"].map { command in
-            ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", "/bin/bash -lc '\(command)'"]
+        ["true", "echo pre", harness.scriptCommand, "echo post"].map { command in
+            ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", VerifyHarness.remote(command)]
         }
     }
 

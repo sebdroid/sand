@@ -45,15 +45,6 @@ struct GitHubClientIdTests {
 
     """
 
-    private static func runner(_ name: String, _ app: String) -> String {
-        """
-          - name: \(name)
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: github, config: { \(app), organization: acme, privateKeyPath: KEY, runnerName: \(name) } }
-
-        """
-    }
-
     @Test func aClientIdWinsOverAnAppIdAndNeitherNamesNoApp() {
         #expect(GitHubApp(appId: 1, clientId: Self.clientId) == .clientId(Self.clientId))
         #expect(GitHubApp(appId: 1, clientId: nil) == .appId(1))
@@ -63,7 +54,7 @@ struct GitHubClientIdTests {
         #expect(GitHubApp.appId(42).description == "42")
     }
 
-    @Test func theFixtureNamesTheAppByClientIdInBothPlaces() throws {
+    @Test func theFixtureNamesTheAppByClientId() throws {
         let config = try Config.load(path: Self.fixtures.appendingPathComponent("sample_runner_types_client_id_config.yml").path)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         #expect(config.keyIssues.isEmpty)
@@ -74,14 +65,8 @@ struct GitHubClientIdTests {
         #expect(server.app == .clientId(Self.clientId))
         #expect(server.privateKeyPath == "\(home)/.config/sand/work.pem")
 
-        let github = try #require(config.runners[0].provisioner.github)
-        #expect(github.clientId == Self.clientId)
-        #expect(github.appId == nil)
-        #expect(github.app == .clientId(Self.clientId))
-        #expect(github.privateKeyPath == "\(home)/.config/sand/work.pem")
-
         let keys = try GitHubDemandClient.clientKeys(config: config)
-        #expect(keys == [DemandClientKey(apiURL: "https://api.example.ghe.com", app: .clientId(Self.clientId), githubEntries: [0], runnerEntries: [0])])
+        #expect(keys == [DemandClientKey(apiURL: "https://api.example.ghe.com", app: .clientId(Self.clientId), githubEntries: [0])])
     }
 
     @Test func theTokenIsSignedForTheClientIdTheConfigGives() async throws {
@@ -91,7 +76,7 @@ struct GitHubClientIdTests {
         """)
         let keys = try await loadAppKeys(config)
 
-        #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: keys).app == .clientId(Self.clientId))
+        #expect(try DoctorJobs.appAuth(config.github[0], keys: keys).app == .clientId(Self.clientId))
     }
 
     @Test func anEntryThatNamesNoAppGivesNoAppToCleanUpWith() throws {
@@ -120,19 +105,6 @@ struct GitHubClientIdTests {
         #expect(found.contains("github empty: clientId must be non-empty text without spaces."))
         #expect(found.contains("github spaced: clientId must be non-empty text without spaces."))
         #expect(!found.contains { $0.hasPrefix("github fine:") })
-    }
-
-    @Test func aRunnersEntrySetsExactlyOneOfAppIdAndClientId() throws {
-        let found = try messages("runners:\n"
-            + Self.runner("both", "appId: 1, clientId: \(Self.clientId)")
-            + Self.runner("neither", "registration: jit")
-            + Self.runner("spaced", "clientId: \"Iv23\tli\"")
-            + Self.runner("fine", "clientId: \(Self.clientId)"))
-
-        #expect(found.contains("runner both: provisioner.config.appId and provisioner.config.clientId are both set; set only one of them."))
-        #expect(found.contains("runner neither: set one of provisioner.config.appId and provisioner.config.clientId."))
-        #expect(found.contains("runner spaced: provisioner.config.clientId must be non-empty text without spaces."))
-        #expect(!found.contains { $0.hasPrefix("runner fine:") })
     }
 
     @Test func clientIdIsAKnownKeyOfAGithubEntry() {
@@ -185,8 +157,8 @@ struct GitHubClientIdTests {
         let (lines, _) = await DoctorJobs.run(
             config: fixture.config,
             session: fixture.session,
-            auth: { credential in
-                guard case let .server(server) = credential, let app = server.app else {
+            auth: { server in
+                guard let app = server.app else {
                     throw GitHubAuthError.invalidPrivateKey("no App")
                 }
                 return NamedAuth(app: app)

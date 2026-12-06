@@ -3,10 +3,6 @@ import Foundation
 // What sand validate prints after the issues: every route grouped by server, two lines each, the second with its
 // labels and memory, so a row stays readable in an 80-column terminal.
 enum RouteTable {
-    static func shown(for config: Config) -> Bool {
-        !config.runnerTypes.isEmpty || !config.script.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
-    }
-
     // The memory of a route's or a script entry's VM as the table shows it, or nil while host.memory is unlimited.
     static func memory(_ config: Config, detector: GuestOSDetector) -> ((Config.VM?) -> String)? {
         guard config.limitsMemory else {
@@ -29,7 +25,7 @@ enum RouteTable {
         let routeMemory = memory.map { memory in { (route: RunnerRoute) in memory(MemoryPlan.vm(of: route, config: config)) } }
         var lines: [String] = []
         for (index, server) in config.github.enumerated() {
-            let rows = served.filter { if case .runnerType(_, index, _) = $0.source { return true } else { return false } }
+            let rows = served.filter { $0.source.server == index }
             guard !rows.isEmpty else {
                 continue
             }
@@ -47,16 +43,6 @@ enum RouteTable {
         if !shared.isEmpty {
             lines += ["", "shared targets"] + shared
         }
-        let runners = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }
-        if !runners.isEmpty {
-            let rows = runners.map { index, runner -> (RunnerRoute, String) in
-                if let route = served.first(where: { $0.source == .runner(index) }) {
-                    return (route, "\(route.targetsText) on \(route.server)")
-                }
-                return (scriptRoute(runner, index: index), "script")
-            }
-            lines += ["", "runners"] + block(rows, memory: routeMemory)
-        }
         let scripts = config.script.filter { Config.serves($0.name, only: only) }
         if !scripts.isEmpty {
             let types = config.resolvedRunnerTypes
@@ -68,23 +54,19 @@ enum RouteTable {
         if !budgets.isEmpty {
             lines += ["", "stopAfter"] + budgets
         }
-        let unknown = ConfigValidator.unique(served.filter { route in
-            if case .runnerType = route.source { return route.guest == nil } else { return false }
-        }.map(\.name))
+        let unknown = ConfigValidator.unique(served.filter { $0.guest == nil }.map(\.name))
         if !unknown.isEmpty {
             lines += [""] + wrap("sand cannot tell the guest of \(ConfigValidator.list(unknown)) yet, so it counts \(unknown.count == 1 ? "it" : "them") as macOS. Set vm.guest or pull the image to be sure.")
         }
         return lines.isEmpty ? [] : ["Routes:"] + lines
     }
 
-    // How each runner type and github runners entry gets the Actions runner, under the one folder this Mac keeps it in.
+    // How each runner type gets the Actions runner, under the one folder this Mac keeps it in.
     static func runnerCacheLines(_ config: Config, only: [String] = []) -> [String] {
         let installing = config.runnerTypeIndicesInstallingRunner
-        let types = config.resolvedRunnerTypes.enumerated()
+        let rows = config.resolvedRunnerTypes.enumerated()
             .filter { installing.contains($0.offset) && Config.serves($0.element.name, only: only) }
             .compactMap { _, type in type.vm.map { (type.name, $0) } }
-        let runners = config.runners.filter { $0.provisioner.type == .github && Config.serves($0.name, only: only) }.map { ("runner \($0.name)", $0.vm) }
-        let rows = types + runners
         guard let folder = rows.first?.1.runnerCacheFolder else {
             return []
         }
@@ -92,7 +74,7 @@ enum RouteTable {
         return ["Runner cache: \(folder)"] + rows.map { "  \(pad($0.0, width))  \($0.1.runnerCache.configText)" }
     }
 
-    // The tool caches each runner type and runners entry takes, saying so when a list leaves out github, and for a
+    // The tool caches each runner type takes, saying so when a list leaves out github, and for a
     // Linux one the Ubuntu image its VMs take or that they boot without, then each cache they take with its build limit
     // and what it gives jobs. A Linux type that takes no cache is left out.
     static func toolCacheLines(
@@ -149,12 +131,11 @@ enum RouteTable {
         }
     }
 
-    // The served runner types and runners entries, with how their rows and notes name them; Linux ones only when they
-    // take a cache.
+    // The served runner types, with how their rows and notes name them; Linux ones only when they take a cache.
     private static func toolCacheRows(_ config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [(name: String, label: String, vm: Config.VM)] {
-        let types = config.resolvedRunnerTypes.filter { Config.serves($0.name, only: only) }.compactMap { type in type.vm.map { (type.name, "runner type \(type.name)", $0) } }
-        let runners = config.runners.filter { Config.serves($0.name, only: only) }.map { ("runner \($0.name)", "runner \($0.name)", $0.vm) }
-        return (types + runners).filter { guest($0.2) != .linux || !$0.2.resolvedToolCaches.isEmpty }
+        config.resolvedRunnerTypes.filter { Config.serves($0.name, only: only) }
+            .compactMap { type in type.vm.map { (type.name, "runner type \(type.name)", $0) } }
+            .filter { guest($0.2) != .linux || !$0.2.resolvedToolCaches.isEmpty }
     }
 
     private static func block(_ rows: [(route: RunnerRoute, targets: String)], memory: ((RunnerRoute) -> String)?) -> [String] {
@@ -193,9 +174,10 @@ enum RouteTable {
             }
             let entries = scripts.filter { $0.resolvedWarm > 0 && config.scriptRunnerType($0) == index }.map(\.name)
             let warmRoutes = routes.compactMap { route -> String? in
-                guard case let .runnerType(routeType, server, _) = route.source, routeType == index, route.warm > 0 else {
+                guard route.source.type == index, route.warm > 0 else {
                     return nil
                 }
+                let server = route.source.server
                 return "\(route.name) on \(config.github[server].resolvedName ?? "github[\(server)]")"
             }
             let users = entries + warmRoutes
@@ -241,25 +223,6 @@ enum RouteTable {
 
     private static func pad(_ text: String, _ width: Int) -> String {
         text.padding(toLength: max(width, text.count), withPad: " ", startingAt: 0)
-    }
-
-    private static func scriptRoute(_ runner: Config.RunnerConfig, index: Int) -> RunnerRoute {
-        RunnerRoute(
-            source: .runner(index),
-            label: "runner \(runner.name)",
-            name: runner.name,
-            server: "",
-            organizations: [],
-            repositories: [],
-            runnerGroup: nil,
-            labels: [],
-            guest: nil,
-            warm: runner.resolvedWarm,
-            maxRunners: runner.resolvedMaxRunners,
-            typeMaxRunners: nil,
-            serverMaxRunners: nil,
-            idleTimeout: runner.idleTimeout ?? Config.defaultIdleTimeout
-        )
     }
 }
 

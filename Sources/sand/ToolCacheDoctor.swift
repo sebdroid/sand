@@ -22,7 +22,7 @@ struct ToolCacheDoctor: Sendable {
         let detector = disk.detector
         let guest = { (vm: Config.VM) in detector.guest(for: vm) }
         let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
-        let vms = config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        let vms = config.resolvedRunnerTypes.compactMap(\.vm)
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         let root = ToolCacheGuard.root(stateDirectory: stateDirectory)
@@ -280,7 +280,7 @@ struct ToolCacheDoctor: Sendable {
         if URL(fileURLWithPath: oldDefaultRoot).standardized.path != URL(fileURLWithPath: root).standardized.path {
             lines += entries(oldDefaultRoot) { $0.hasPrefix("macos-arm64.") }.map(line)
         }
-        let linux = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { guest($0) == .linux }
+        let linux = config.resolvedRunnerTypes.compactMap(\.vm).filter { guest($0) == .linux }
         for folder in entries(root, where: { owned.contains($0.lowercased()) }) {
             let name = URL(fileURLWithPath: folder).lastPathComponent
             let takers = linux.filter { vm in vm.resolvedToolCaches.contains { $0.builds && $0.name.lowercased() == name.lowercased() } }

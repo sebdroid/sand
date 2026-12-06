@@ -4,7 +4,7 @@ extension ConfigValidator {
     static let toolCacheNameLimit = 32
     static let buildTimeoutRange = ConfigDuration(seconds: 600)...ConfigDuration(seconds: 21_600)
 
-    // One entry per runner type and github runners entry: its label in messages, its VM and who its runners serve.
+    // One entry per runner type: its label in messages, its VM and who its runners serve.
     private struct ToolCacheTaker {
         let label: String
         let vm: Config.VM
@@ -245,13 +245,6 @@ extension ConfigValidator {
                 readers += owners.map { "\($0) on \(host)" }
             }
             takers.append(ToolCacheTaker(label: "runner type \(type.name)", vm: vm, readers: readers))
-        }
-        for runner in config.runners {
-            var readers: [String] = []
-            if runner.provisioner.type == .github, let github = runner.provisioner.github {
-                readers.append("\(github.organization) on \(Config.githubHostName(serverUrl: github.serverUrl) ?? "github.com")")
-            }
-            takers.append(ToolCacheTaker(label: "runner \(runner.name)", vm: runner.vm, readers: readers))
         }
         return takers
     }

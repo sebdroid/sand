@@ -12,14 +12,14 @@ enum RecordCleanup {
     static let missingCloneRecheck: Duration = .seconds(300)
     static let missingAppRepeat: Duration = .seconds(600)
 
-    // Every github entry and runners entry with a GitHub provisioner, served or not, gives its App.
+    // Every github entry, served or not, gives its App.
     static func apps(config: Config) -> Set<AppIdentity> {
         let keys = (try? GitHubDemandClient.clientKeys(config: config)) ?? []
         return Set(keys.compactMap { key in key.app.map { AppIdentity(apiURL: key.apiURL, app: $0) } })
     }
 
     private static func keyUses(config: Config, clientKeys: [DemandClientKey]) -> [GitHubAppKeys.Use] {
-        let sources = Set(clientKeys.compactMap { GitHubDemandClient.credential(for: $0, config: config)?.keySource })
+        let sources = Set(clientKeys.compactMap { GitHubDemandClient.credential(for: $0, config: config).privateKeySource })
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
 
@@ -35,19 +35,10 @@ enum RecordCleanup {
         }
         let keys = await loaded.adding(keyUses(config: config, clientKeys: clientKeys)) { logger.error($0) }
         return clientKeys.compactMap { key in
-            guard let credential = GitHubDemandClient.credential(for: key, config: config) else {
-                return nil
-            }
-            let serverUrl: String?
-            switch credential {
-            case .server(let server):
-                serverUrl = server.serverUrl
-            case .runner(let github):
-                serverUrl = github.serverUrl
-            }
+            let server = GitHubDemandClient.credential(for: key, config: config)
             do {
                 let label = "App \(key.app?.description ?? "?") on \(key.apiURL)"
-                return RegistrationApp(host: try GitHubHost(serverUrl: serverUrl), auth: try DoctorJobs.appAuth(credential, keys: keys)) { level, message in
+                return RegistrationApp(host: try GitHubHost(serverUrl: server.serverUrl), auth: try DoctorJobs.appAuth(server, keys: keys)) { level, message in
                     logger.log(level, "\(label): \(message)")
                 }
             } catch {

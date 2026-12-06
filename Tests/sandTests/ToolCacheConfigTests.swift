@@ -482,9 +482,8 @@ struct ToolCacheConfigTests {
         ])
     }
 
-    @Test(arguments: ["sample_full_config.yml", "sample_runner_types_full_config.yml"])
-    func theFullFixturesUseTheMapAndLoadClean(file: String) throws {
-        let path = Self.fixtures.appendingPathComponent(file).path
+    @Test func theFullFixtureUsesTheMapAndLoadsClean() throws {
+        let path = Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path
         let text = try String(contentsOfFile: path, encoding: .utf8)
         #expect(!text.contains("toolCache:"))
         #expect(text.contains("toolCaches:"))
@@ -494,6 +493,9 @@ struct ToolCacheConfigTests {
         let definitions = config.toolCaches.entries.values.compactMap(\.definition)
         #expect(definitions.contains { $0.image != nil && $0.env != nil })
         #expect(definitions.contains { $0.steps != nil })
+        #expect(definitions.contains { $0.from == nil && $0.tools?.add != nil && $0.env != nil && $0.commands != nil })
+        #expect(config.toolCaches.entries["github"]?.definition?.refresh == "7d")
+        #expect(!ConfigValidator().validate(config).contains { $0.message.contains("toolCaches.legacy") })
     }
 
     @Test func aMistypedKeyInsideACacheIsNamedWithTheClosestOne() {

@@ -143,7 +143,7 @@ final class MacOSGuestLimitTests {
 
     @Test func fullFixtureSetsTheGuest() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_full_config.yml").path)
-        #expect(config.runners.first?.vm.guestOverride == .linux)
+        let config = try Config.load(path: root.appendingPathComponent("fixtures/sample_runner_types_full_config.yml").path)
+        #expect(config.resolvedRunnerTypes.map { $0.vm?.guestOverride } == [.macos, .linux, .linux])
     }
 }

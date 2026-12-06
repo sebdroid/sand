@@ -11,15 +11,15 @@ trap 'cleanup_dir "$workdir"' EXIT
 
 config="$workdir/bad.yml"
 cat >"$config" <<'EOF_CONFIG'
-runners:
+runnerTypes:
   - name: ""
     vm:
       source:
         type: oci
-    provisioner:
-      type: script
-      config:
-        run: ""
+script:
+  - name: ""
+    runnerType: ""
+    run: ""
 EOF_CONFIG
 
 set +e

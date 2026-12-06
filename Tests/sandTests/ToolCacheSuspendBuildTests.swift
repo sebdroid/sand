@@ -947,7 +947,7 @@ extension ToolCacheSuspendBuildTests {
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(), runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger), control: RunnerControl(), vmName: "slot",
             logLabel: "slot", logLevel: .critical, logSink: nil, sshRetryDelays: [0.01], sshWaitInterval: 0.001, guestDetector: GuestOSDetector(tartHome: rig.tartHome),
-            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1), limitRefusals: refusals
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1), budget: config.stopAfter.map { RunBudget(limit: $0) }, limitRefusals: refusals
         )
     }
 

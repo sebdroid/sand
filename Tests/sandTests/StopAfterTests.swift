@@ -105,6 +105,7 @@ struct StopAfterTests {
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking, parkEndsRun: ending.parkEndsRun
         )
     }

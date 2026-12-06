@@ -33,7 +33,6 @@ func demandRoute(
         typeIndex: typeIndex,
         onDemand: onDemand,
         entry: entry,
-        runner: nil,
         title: "route \(index)",
         labels: labels,
         organizations: organizations,

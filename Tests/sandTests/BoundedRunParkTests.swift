@@ -24,6 +24,7 @@ struct BoundedRunParkTests {
             sshRetryDelays: [], sshWaitInterval: 0.001,
             memory: MemoryBudget(budgetMb: nil, coreBudget: 6, warmReservations: [(host.vmName, 0)]),
             guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: WarmParking(parks: TypeParks(rules: [:], file: nil, logger: quiet), unit: .script("big")),
             parkEndsRun: parkEndsRun
         )
@@ -71,12 +72,12 @@ struct BoundedRunParkTests {
             BoundedRunParked(unit: "runner type agent", line: "agent-warm1 cannot fit", budget: spent),
             BoundedRunParked(unit: "script entry pool", line: "pool-1 cannot fit", budget: short),
             BoundedRunParked(unit: "script entry pool", line: "pool-2 cannot fit", budget: short),
-            BoundedRunParked(unit: "runners entry box", line: "box cannot fit", budget: RunBudget(limit: 1)),
+            BoundedRunParked(unit: "script entry box", line: "box-1 cannot fit", budget: RunBudget(limit: 1)),
         ]
 
         #expect(await BoundedRunParked.exit(Array(parked.prefix(1))) == nil)
         #expect(await BoundedRunParked.exit(parked)?.problems == [
-            "stopAfter: script entry pool and runners entry box are parked until a reload, and every other run has ended, so sand exits 1: pool-1 cannot fit; box cannot fit",
+            "stopAfter: script entry pool and script entry box are parked until a reload, and every other run has ended, so sand exits 1: pool-1 cannot fit; box-1 cannot fit",
         ])
         #expect(await BoundedRunParked.exit(parked)?.exitCode == EXIT_FAILURE)
     }

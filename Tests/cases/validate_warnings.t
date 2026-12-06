@@ -10,11 +10,16 @@ workdir=$(mktemp_dir)
 trap 'cleanup_dir "$workdir"' EXIT
 
 runner=$(unique_runner_name)
+key_file="$workdir/key.pem"
 config="$workdir/warn.yml"
+
+printf 'key' >"$key_file"
+chmod 600 "$key_file"
+
 cat >"$config" <<EOF_CONFIG
-runners:
-  - name: ${runner}
-    stopAfter: 0
+runnerTypes:
+  - name: ${runner}-vm
+    stopAfter: 1
     vm:
       source:
         type: oci
@@ -26,16 +31,29 @@ runners:
       mounts:
         - host: /path/does/not/exist
           name: e2e
-          mode: ro
+  - name: ${runner}-gh
+    vm:
+      source:
+        type: oci
+        image: ${SAND_E2E_IMAGE}
+      guest: linux
+      hardware: { ramGb: 2 }
       cache:
         host: /tmp/runner-cache
-    provisioner:
-      type: script
-      config:
-        run: "echo warn"
+    maxRunners: 1
+github:
+  - appId: 1
+    privateKeyPath: ${key_file}
+    organizations: [acme]
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    warm: 0
+    run: "echo warn"
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
 assert_match "^Config is valid, with [0-9]* warnings:$" "$output"
-assert_match "stopAfter" "$output"
-assert_match "vm.cache is set but provisioner is not github" "$output"
+assert_match "stopAfter has no effect" "$output"
+assert_match "has no mode and defaults to rw" "$output"
+assert_match "vm.cache.host is now host.caches.runner" "$output"

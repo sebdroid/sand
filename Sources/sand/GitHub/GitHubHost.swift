@@ -38,7 +38,7 @@ enum GitHubHostError: LocalizedError, Equatable, CustomStringConvertible {
         case .apiPath:
             return "is the web URL of the instance, not the API URL; remove /api/v3, sand adds it itself."
         case let .path(path):
-            return "must be the root of the instance without a path (got '\(path)'); set the organization and repository in provisioner.config.organization and provisioner.config.repository."
+            return "must be the root of the instance without a path (got '\(path)'); list the organization under organizations, or the repository under repositories."
         case let .port(port):
             return "must use the default port (got \(port)); the Actions runner drops the port when it registers."
         case let .apiHost(host, webHost):

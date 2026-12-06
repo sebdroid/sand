@@ -100,7 +100,7 @@ struct ReloadCheck: Sendable {
 
     // A key or secret file that lands after the config that names it comes right without a change to the config.
     static func onlyKeyFileProblems(_ start: StartCheck, config: Config) -> Bool {
-        let paths = config.runners.compactMap { $0.provisioner.github?.privateKeyPath } + config.github.compactMap(\.privateKeyPath)
+        let paths = config.github.compactMap(\.privateKeyPath)
         let secretFiles = config.script.flatMap { entry in entry.secrets.compactMap { name, secret in secret.path.map { (name, $0) } } }
         let keyProblems = paths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.compactMap(ConfigValidator.privateKeyProblem)
             + secretFiles.compactMap { name, path in ConfigValidator.secretFileProblem(path.trimmingCharacters(in: .whitespacesAndNewlines), name: name) }

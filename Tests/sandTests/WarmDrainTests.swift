@@ -52,8 +52,9 @@ private final class WarmDrainFixture: Sendable {
     let handle: WarmDrainHandle
     let runner: Runner
     let control = RunnerControl()
+    let budget: RunBudget?
 
-    init(stopAfter: Int?, registration: Registration = .jit, cloneGate: Latch? = nil, carriedRuns: Int = 0) throws {
+    init(stopAfter: Int?, registration: Registration = .jit, cloneGate: Latch? = nil) throws {
         lines = try LogLines()
         host = FakeVMHost(vmName: "slot", log: log)
         sessions = Sessions(log: log)
@@ -99,12 +100,12 @@ private final class WarmDrainFixture: Sendable {
             healthCheck: Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
         )
         let control = control
+        budget = stopAfter.map { RunBudget(limit: $0) }
         handle = WarmDrainHandle(
             label: "slot",
             control: control,
             registrations: registrations,
             registrationScope: (apiURL: "https://api.github.com", app: .appId(1), scope: .organization("org")),
-            completedRuns: carriedRuns,
             clock: manual.clock,
             sleep: { _ in try await Task.sleep(for: .seconds(3_600)) },
             logger: Logger(label: "host.slot", minimumLevel: .debug, sink: lines.sink)
@@ -125,7 +126,7 @@ private final class WarmDrainFixture: Sendable {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             drain: handle,
-            carriedRuns: carriedRuns
+            budget: budget
         )
     }
 
@@ -183,14 +184,14 @@ struct WarmDrainTests {
         #expect(f.log.last("tart delete slot")! > f.log.first("tart clone slot")!)
         #expect(f.failureLines.isEmpty, "\(f.failureLines)")
         #expect(await f.handle.state == .quiet)
-        #expect(await f.handle.completedRuns == 0)
+        #expect(await f.budget?.finished == 0)
 
         await f.handle.callOff()
         let session = try await f.listen(1)
         session.print("Running job: build")
         session.end(exitCode: 0)
         try await task.value
-        #expect(await f.handle.completedRuns == 1)
+        #expect(await f.budget?.finished == 1)
     }
 
     @Test(arguments: [DrainPurpose.reload, .stop])
@@ -244,14 +245,14 @@ struct WarmDrainTests {
         #expect(f.log.first("DELETE 42")! < f.log.first("run.sh terminated")!)
         #expect(f.lines.count("for \(purpose.goal)") == 2, "\(f.lines.lines)")
         #expect(f.failureLines.isEmpty, "\(f.failureLines)")
-        #expect(await f.handle.completedRuns == 0)
+        #expect(await f.budget?.finished == 0)
 
         await f.handle.callOff()
         let second = try await f.listen(2)
         second.print("Running job: build")
         second.end(exitCode: 0)
         try await task.value
-        #expect(await f.handle.completedRuns == 1)
+        #expect(await f.budget?.finished == 1)
     }
 
     @Test func aJITRunShThatExitsByItselfAfterTheDeleteIsADrainedIteration() async throws {
@@ -289,7 +290,7 @@ struct WarmDrainTests {
         first.end(exitCode: 0)
         try await task.value
         #expect(f.log.count("DELETE 42") == 1)
-        #expect(await f.handle.completedRuns == 1)
+        #expect(await f.budget?.finished == 1)
     }
 
     @Test func aJobMarkerInTheVetoWindowKeepsTheRunner() async throws {
@@ -308,7 +309,7 @@ struct WarmDrainTests {
 
         first.end(exitCode: 0)
         try await task.value
-        #expect(await f.handle.completedRuns == 1)
+        #expect(await f.budget?.finished == 1)
     }
 
     @Test func aFailedDeleteIsTriedAgainOnceItIsDue() async throws {
@@ -380,7 +381,7 @@ struct WarmDrainTests {
 
         first.end(exitCode: 0)
         try await task.value
-        #expect(await f.handle.completedRuns == 1)
+        #expect(await f.budget?.finished == 1)
     }
 
     @Test func aTokenRunnerThatNeverPrintsListeningIsRemovedAfterTheFallback() async throws {
@@ -406,8 +407,9 @@ struct WarmDrainTests {
         _ = await task.result
     }
 
-    @Test func aRunningScriptCountsAsBusyAndIsLeftToFinish() async throws {
-        let f = try WarmDrainFixture(stopAfter: nil, registration: .script)
+    @Test(arguments: [nil, 5] as [Int?])
+    func aRunningScriptCountsAsBusyAndIsLeftToFinish(_ stopAfter: Int?) async throws {
+        let f = try WarmDrainFixture(stopAfter: stopAfter, registration: .script)
         let task = f.start()
         let script = try await f.waitForSession(1)
         try await f.waitForPhase(.busy)
@@ -416,8 +418,10 @@ struct WarmDrainTests {
         #expect(await f.handle.advance() == .busy)
         script.end(exitCode: 0)
         try await f.waitForPhase(.parked)
-        #expect(await f.handle.completedRuns == 1)
         #expect(f.sessions.count == 1)
+        if let budget = f.budget {
+            #expect(await budget.finished == 1)
+        }
 
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
@@ -434,20 +438,10 @@ struct WarmDrainTests {
         #expect(await f.handle.phase == .ended)
     }
 
-    @Test func runsCarriedFromBeforeAReloadCountTowardStopAfter() async throws {
-        let f = try WarmDrainFixture(stopAfter: 2, carriedRuns: 1)
-        let task = f.start()
-        let session = try await f.listen(1)
-        session.print("Running job: build")
-        session.end(exitCode: 0)
-        try await task.value
-        #expect(f.sessions.count == 1)
-        #expect(await f.handle.completedRuns == 2)
-    }
-
     @Test func theDrainAddsUpItsHandles() async throws {
         let f = try WarmDrainFixture(stopAfter: 1)
-        let drain = Drain(handles: [f.handle])
+        let key = RunBudget.key(runnerType: "slot")
+        let drain = Drain(handles: [f.handle], budgets: [key: try #require(f.budget)])
         let task = f.start()
         let first = try await f.listen(1)
         first.print("Running job: build")
@@ -459,7 +453,7 @@ struct WarmDrainTests {
         first.end(exitCode: 0)
         try await task.value
         #expect(await drain.status().quiet)
-        #expect(await drain.completedRuns() == ["slot": 1])
+        #expect(await drain.completedRuns() == [key: 1])
     }
 
     // The real Drain ignored a second begin, so a drain to stop that took over a reload's drain kept its words.

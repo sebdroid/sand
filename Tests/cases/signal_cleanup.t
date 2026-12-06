@@ -21,9 +21,8 @@ run_signal_case() {
   local expected_status="$4"
 
   cat >"$config_path" <<EOF_CONFIG
-runners:
-  - name: ${runner}
-    stopAfter: null
+runnerTypes:
+  - name: ${runner}-vm
     vm:
       source:
         type: oci
@@ -35,27 +34,27 @@ runners:
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e signal provision ${runner}"
-          sleep 60
     healthCheck:
       command: "true"
       interval: 5
       delay: 1
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      echo "e2e signal provision ${runner}"
+      sleep 60
 EOF_CONFIG
 
   register_e2e_artifacts "$config_path" "$log"
   start_sand_run "$config_path" "$log"
-  wait_for_vm_running "$runner" 180
+  wait_for_vm_running "${runner}-1" 180
 
   kill "-$signal" "$sand_pid"
   local status=0
   wait_for_process_exit "$sand_pid" 60 || status=$?
   assert_eq "$status" "$expected_status"
-  wait_for_vm_stopped_or_absent "$runner" 180
+  wait_for_vm_stopped_or_absent "${runner}-1" 180
 }
 
 runner_int=$(unique_runner_name)
