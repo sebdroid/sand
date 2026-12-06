@@ -163,12 +163,7 @@ extension ConfigValidator {
             }
         }
         for (index, step) in (definition.steps ?? []).enumerated() {
-            issues += Self.stepIssues(label: label, number: index + 1, step: step)
-        }
-        if !(definition.steps ?? []).isEmpty, definition.image == nil {
-            issues.append(.init(severity: .warning, message: definition.fillsOnlyBySteps(name: name)
-                ? "\(label).steps are not run yet, so sand builds no image for \(name)"
-                : "\(label).steps are not run yet, so \(name) is built without them"))
+            issues += Self.stepIssues(cache: name, number: index + 1, step: step)
         }
         if let refresh = definition.refresh {
             if refresh.trimmingCharacters(in: .whitespaces) == "always" {
@@ -216,8 +211,10 @@ extension ConfigValidator {
         return issues
     }
 
-    // sand runs only JavaScript actions from a repository in a build, and evaluates no expressions.
-    private static func stepIssues(label: String, number: Int, step: Config.ToolCacheDefinition.Step) -> [ConfigValidationIssue] {
+    // sand runs only JavaScript actions from a repository in a build, evaluates no expressions, and gives a build no
+    // credentials. A credential's value is never repeated in a message.
+    private static func stepIssues(cache: String, number: Int, step: Config.ToolCacheDefinition.Step) -> [ConfigValidationIssue] {
+        let label = "toolCaches.\(cache)"
         let prefix = "\(label) step \(number):"
         let uses = step.uses.trimmingCharacters(in: .whitespaces)
         var messages: [String] = []
@@ -231,6 +228,7 @@ extension ConfigValidator {
         for input in (step.with ?? [:]).keys.sorted() where step.with?[input]?.contains("${{") == true {
             messages.append("\(prefix) \(uses) input \(input) holds an expression, and sand evaluates no expressions in a cache build; write the value itself")
         }
+        messages += ToolCacheStepInputRules.issues(cache: cache, number: number, uses: uses, with: step.with ?? [:])
         return messages.map { .init(severity: .error, message: $0) }
     }
 

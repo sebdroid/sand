@@ -649,6 +649,23 @@ struct ToolCacheGuestScriptTests {
         #expect(g.target(g.archives.appendingPathComponent("actions_checkout")) != nil)
     }
 
+    @Test func aVolumeFolderThatIsALinkHasNothingUnderItLinked() async throws {
+        let g = try GuestTree()
+        let outside = g.root.appendingPathComponent("outside")
+        try g.makeVolume(at: outside, marker: nil, node: ["24.23.0"], python: [])
+        try g.file(g.volume("steps").appendingPathComponent(".sand-tool-cache"), "1\n")
+        try g.link(g.volume("steps").appendingPathComponent("hostedtoolcache"), to: outside.appendingPathComponent("hostedtoolcache").path)
+        try g.link(g.volume("steps").appendingPathComponent("actionarchivecache"), to: outside.appendingPathComponent("actionarchivecache").path)
+
+        let result = try await g.run([built("steps", entries: ["node/24.23.0/arm64"])])
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!g.exists(g.toolCache.appendingPathComponent("node/24.23.0")) && g.target(g.toolCache.appendingPathComponent("node/24.23.0")) == nil)
+        #expect(g.target(g.archives.appendingPathComponent("actions_checkout")) == nil)
+        #expect(result.has("SAND_TC note tool cache steps: hostedtoolcache is a link, which could lead out of the volume; nothing under it was linked"))
+        #expect(result.has("SAND_TC note tool cache steps: actionarchivecache is a link, which could lead out of the volume; nothing under it was linked"))
+    }
+
     @Test func aCacheWhoseLockRecordsNeitherAToolVersionNorItsFrameworkLinksNeither() async throws {
         let g = try GuestTree()
         try g.makeVolume(at: g.volume("dotnet"), node: ["22.1.0"], python: ["3.12.4"], archives: [])

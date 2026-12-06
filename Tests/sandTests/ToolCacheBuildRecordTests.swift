@@ -105,7 +105,7 @@ struct ToolCacheBuildRecordTests {
         let lock = try await rig.build()
 
         #expect(rig.diskutil.calls.count == 1)
-        #expect(Array(rig.stepNames.dropFirst(firstSteps)) == ["prepare", "cleanup", "tool3", "tool4", "tool5", "python", "actions", "finish"])
+        #expect(Array(rig.stepNames.dropFirst(firstSteps)) == ["prepare", "cleanup", "tool3", "tool4", "tool5", "python", "actions", "checks", "finish"])
         #expect(rig.prepareTexts.last?.contains("SAND_TCB_PICKUP=1\n") == true)
         #expect(rig.guest.texts.last { $0.contains("SAND_TCB_STEP=cleanup") }?.contains("SAND_TCB_LINES='3 4 5'\n") == true)
         #expect(toolCacheFileIdentity(rig.image)?.inode == halfBuilt.inode)
@@ -155,7 +155,7 @@ struct ToolCacheBuildRecordTests {
 
         let lock = try await rig.build()
 
-        #expect(Array(rig.stepNames.dropFirst(firstSteps)) == ["prepare", "cleanup", "tool4", "python", "actions", "finish"])
+        #expect(Array(rig.stepNames.dropFirst(firstSteps)) == ["prepare", "cleanup", "tool4", "python", "actions", "checks", "finish"])
         #expect(rig.guest.texts.last { $0.contains("SAND_TCB_STEP=cleanup") }?.contains("SAND_TCB_LINES='4'\n") == true)
         #expect(lock.python == .init(pip: "25.1", certifi: "2025.1.31"))
     }

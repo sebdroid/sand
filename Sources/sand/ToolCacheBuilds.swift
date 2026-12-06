@@ -1370,6 +1370,7 @@ extension ToolCacheBuilds {
     ) -> [ToolCacheBuildTarget] {
         var order: [String] = []
         var specs: [String: ToolCacheBuildSpec] = [:]
+        var runnerFolders: [String: String] = [:]
         var hosts: [String: [ToolCacheActionHost]] = [:]
         var sources: [String: [Config.VMSource]] = [:]
         var onDemand: [String: Set<String>] = [:]
@@ -1392,6 +1393,7 @@ extension ToolCacheBuilds {
             for spec in entry.vm.resolvedToolCaches.compactMap(ToolCacheBuildSpec.init) {
                 if specs[spec.image] == nil {
                     specs[spec.image] = spec
+                    runnerFolders[spec.image] = entry.vm.runnerCacheFolder
                     order.append(spec.image)
                 }
                 if let github = entry.github, let host = try? GitHubHost(serverUrl: github.serverUrl), let token = token(github),
@@ -1403,10 +1405,14 @@ extension ToolCacheBuilds {
         return order.compactMap { image in
             specs[image].map { spec in
                 let all = Set((sources[image] ?? []).map(\.resolvedSource))
-                return ToolCacheBuildTarget(
+                var target = ToolCacheBuildTarget(
                     spec: spec, actionHosts: hosts[image] ?? [], sources: sources[image] ?? [],
                     warmSources: all.subtracting(onDemand[image] ?? []), implicitSources: all.subtracting(listed[image] ?? [])
                 )
+                if let folder = runnerFolders[image] {
+                    target.runnerCacheFolder = folder
+                }
+                return target
             }
         }
     }

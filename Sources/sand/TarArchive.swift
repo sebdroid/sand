@@ -143,28 +143,17 @@ enum TarHeader {
     }
 }
 
-// The SHA-256 of every regular file in a .tar.gz, by its path without a leading ./, read while it is streamed. An
-// AppleDouble ._ entry is left out: macOS tar makes it the extended attributes of the file it belongs to, so it never
-// lands in a folder a macOS builder unpacks the archive into.
-struct TarFileHashes {
-    private(set) var hashes: [String: String] = [:]
+// A tar stream walked header by header: each regular file is announced with its path without a leading ./, then its
+// bytes in pieces, then its end. GNU long names and pax paths are followed.
+struct TarStream {
     private(set) var finished = false
     private var pending: [UInt8] = []
     private var remaining = 0
     private var padding = 0
-    private var current: (path: String, hasher: SHA256)?
+    private var inFile = false
     private var nameData: [UInt8]?
     private var nameIsPax = false
     private var nextName: String?
-
-    static func read(archive: URL) throws -> [String: String] {
-        var walker = TarFileHashes()
-        try GzipStream.read(archive) { bytes in
-            walker.feed(bytes)
-            return walker.finished
-        }
-        return walker.hashes
-    }
 
     static func normalized(_ path: String) -> String {
         var name = Substring(path)
@@ -174,21 +163,23 @@ struct TarFileHashes {
         return String(name)
     }
 
-    mutating func feed(_ bytes: UnsafeBufferPointer<UInt8>) {
+    mutating func feed(
+        _ bytes: UnsafeBufferPointer<UInt8>, file: (String) -> Void, data: (UnsafeBufferPointer<UInt8>) -> Void, ended: () -> Void
+    ) {
         var index = 0
         while index < bytes.count, !finished {
             if remaining > 0 {
                 let step = min(remaining, bytes.count - index)
                 let slice = UnsafeBufferPointer(rebasing: bytes[index..<(index + step)])
-                if current != nil {
-                    current?.hasher.update(bufferPointer: UnsafeRawBufferPointer(slice))
+                if inFile {
+                    data(slice)
                 } else if nameData != nil {
                     nameData?.append(contentsOf: slice)
                 }
                 remaining -= step
                 index += step
                 if remaining == 0 {
-                    entryEnded()
+                    entryEnded(ended)
                 }
                 continue
             }
@@ -204,12 +195,12 @@ struct TarFileHashes {
             if pending.count == 512 {
                 let header = pending
                 pending.removeAll(keepingCapacity: true)
-                start(header)
+                start(header, file: file, ended: ended)
             }
         }
     }
 
-    private mutating func start(_ header: [UInt8]) {
+    private mutating func start(_ header: [UInt8], file: (String) -> Void, ended: () -> Void) {
         if header.allSatisfy({ $0 == 0 }) {
             finished = true
             return
@@ -224,24 +215,132 @@ struct TarFileHashes {
         default:
             let path = Self.normalized(nextName ?? TarHeader.path(header))
             nextName = nil
-            if TarHeader.isRegularFile(header), !path.isEmpty, !path.split(separator: "/").last!.hasPrefix("._") {
-                current = (path, SHA256())
+            if TarHeader.isRegularFile(header), !path.isEmpty {
+                inFile = true
+                file(path)
             }
         }
         if size == 0 {
-            entryEnded()
+            entryEnded(ended)
         }
     }
 
-    private mutating func entryEnded() {
+    private mutating func entryEnded(_ ended: () -> Void) {
         if let data = nameData {
             nameData = nil
             nextName = TarHeader.longName(data, pax: nameIsPax)
             return
         }
-        if let (path, hasher) = current {
-            current = nil
-            hashes[path] = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if inFile {
+            inFile = false
+            ended()
+        }
+    }
+}
+
+// The SHA-256 of every regular file in a .tar.gz, by its path without a leading ./, read while it is streamed. An
+// AppleDouble ._ entry is left out: macOS tar makes it the extended attributes of the file it belongs to, so it never
+// lands in a folder a macOS builder unpacks the archive into.
+enum TarFileHashes {
+    static func read(archive: URL) throws -> [String: String] {
+        var stream = TarStream()
+        var hashes: [String: String] = [:]
+        var current: (path: String, hasher: SHA256)?
+        try GzipStream.read(archive) { bytes in
+            stream.feed(bytes, file: { path in
+                current = path.split(separator: "/").last?.hasPrefix("._") == true ? nil : (path, SHA256())
+            }, data: { slice in
+                current?.hasher.update(bufferPointer: UnsafeRawBufferPointer(slice))
+            }, ended: {
+                if let (path, hasher) = current {
+                    hashes[path] = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                }
+                current = nil
+            })
+            return stream.finished
+        }
+        return hashes
+    }
+}
+
+enum TarFiles {
+    // Every regular file's path, and the contents of those `wanted` picks, each at most `limit` bytes.
+    static func read(archive: URL, limit: Int = 1 << 20, wanted: (String) -> Bool) throws -> (paths: [String], contents: [String: Data]) {
+        var stream = TarStream()
+        var paths: [String] = []
+        var contents: [String: Data] = [:]
+        var current: (path: String, data: Data)?
+        var tooLarge: String?
+        try GzipStream.read(archive) { bytes in
+            stream.feed(bytes, file: { path in
+                paths.append(path)
+                current = wanted(path) ? (path, Data()) : nil
+            }, data: { slice in
+                guard current != nil else {
+                    return
+                }
+                current?.data.append(contentsOf: slice)
+                if (current?.data.count ?? 0) > limit {
+                    tooLarge = current?.path
+                    current = nil
+                }
+            }, ended: {
+                if let (path, data) = current {
+                    contents[path] = data
+                }
+                current = nil
+            })
+            return stream.finished
+        }
+        if let tooLarge {
+            throw ArchiveFailure(reason: "\(tooLarge) in the archive is larger than \(limit) bytes")
+        }
+        return (paths, contents)
+    }
+
+    // Writes one regular file of the archive to `destination`, with the mode given.
+    static func extract(archive: URL, path: String, to destination: URL, mode: mode_t = 0o755) throws {
+        var stream = TarStream()
+        var output: FileHandle?
+        var found = false
+        var failure: Error?
+        try GzipStream.read(archive) { bytes in
+            stream.feed(bytes, file: { name in
+                guard name == path, !found, failure == nil else {
+                    return
+                }
+                do {
+                    try? FileManager.default.removeItem(at: destination)
+                    guard FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: [.posixPermissions: mode]) else {
+                        throw ArchiveFailure(reason: "cannot make \(destination.path)")
+                    }
+                    output = try FileHandle(forWritingTo: destination)
+                    found = true
+                } catch {
+                    failure = error
+                }
+            }, data: { slice in
+                guard let handle = output else {
+                    return
+                }
+                do {
+                    try handle.write(contentsOf: UnsafeRawBufferPointer(slice))
+                } catch {
+                    failure = error
+                    output = nil
+                }
+            }, ended: {
+                try? output?.close()
+                output = nil
+            })
+            return stream.finished || failure != nil || (found && output == nil)
+        }
+        try? output?.close()
+        if let failure {
+            throw failure
+        }
+        guard found else {
+            throw ArchiveFailure(reason: "the archive holds no \(path)")
         }
     }
 }

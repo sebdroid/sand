@@ -1,0 +1,32 @@
+# A tool cache for .NET, which GitHub publishes no tool cache build for: sand runs its setup action in a builder VM
+# and keeps what it installs in the cache's volume. Jobs keep their own setup-dotnet step, which finds the SDKs
+# through DOTNET_INSTALL_DIR and DOTNET_CHECK_LATEST and logs "Skipping download".
+toolCaches:
+  dotnet:
+    steps:
+      - uses: actions/setup-dotnet@v6.1.0   # a 40-hex sha keeps it fixed; a tag is resolved again at each refresh
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+    script: |                               # runs after the steps, with their PATH and env additions
+      dotnet --list-sdks
+    env:                                    # seen by the steps and the script while building, and exported to jobs
+      DOTNET_INSTALL_DIR: ${volume}/dotnet
+      DOTNET_CHECK_LATEST: "false"
+      DOTNET_ROOT: ${volume}/dotnet
+    commands:                               # for jobs only: linked into a folder sand owns, at the end of PATH
+      dotnet: ${volume}/dotnet/dotnet
+    refresh: 30d
+
+runnerTypes:
+  - name: dotnet-full
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
+      guest: macos
+      toolCaches: [github, dotnet]   # the guest image's own entries win, then the first listed
+
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]

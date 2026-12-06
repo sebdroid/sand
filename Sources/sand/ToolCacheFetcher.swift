@@ -92,10 +92,14 @@ struct ToolCacheFetcher: Sendable {
     let http: ToolCacheHTTP
     // The API roots of the GitHub hosts whose runners use the image, such as https://ghes.example/api/v3.
     let apiRoots: [String]
+    // Told the X-OAuth-Scopes header of each answer api.github.com gives to a request with a token, which can only be
+    // host.caches.dotComTokenPath's.
+    var tokenScopes: (@Sendable (String) -> Void)?
 
-    init(http: ToolCacheHTTP = SystemToolCacheHTTP(), apiRoots: [String] = []) {
+    init(http: ToolCacheHTTP = SystemToolCacheHTTP(), apiRoots: [String] = [], tokenScopes: (@Sendable (String) -> Void)? = nil) {
         self.http = http
         self.apiRoots = apiRoots.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        self.tokenScopes = tokenScopes
     }
 
     static func describe(_ url: URL) -> String {
@@ -211,6 +215,9 @@ struct ToolCacheFetcher: Sendable {
                 throw CancellationError()
             } catch {
                 throw ToolCacheFetchError(url: url, reason: (error as NSError).localizedDescription)
+            }
+            if sendToken != nil, url.host?.lowercased() == "api.github.com" {
+                tokenScopes?(response.header("X-OAuth-Scopes") ?? "")
             }
             if (300..<400).contains(response.status), let location = response.header("Location") {
                 guard let next = URL(string: location, relativeTo: url)?.absoluteURL, isAllowedRedirect(next) else {

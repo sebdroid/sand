@@ -55,14 +55,17 @@ struct PrepareBuild: Sendable {
         ToolCacheBuilds.targets(vms: served, guest: guest, token: { _ in nil })
     }
 
-    // Only the Apps of runners whose VMs take a cache with actions.add that prepare may build, whose actions sand
-    // fetches from those runners' own servers. Without them api.github.com is asked with no token, which skips actions
-    // on other servers.
+    // Only the Apps of runners whose VMs take a cache that prepare may build and whose actions sand fetches from those
+    // runners' own servers: every cache with actions.add, and a cache with steps only for runners on a server other than
+    // github.com, where a step's action may live. Without them api.github.com is asked with no token, which skips
+    // actions on other servers.
     func keyUses(images: Set<String>? = nil) -> [GitHubAppKeys.Use] {
-        let plain = plainTargets
-        let fetching = Set(plain.filter { target in !target.spec.actionsAdd.isEmpty && images?.contains(target.image) ?? true }.map(\.image))
+        let wanted = plainTargets.filter { images?.contains($0.image) ?? true }
+        let adding = Set(wanted.filter { !$0.spec.actionsAdd.isEmpty }.map(\.image))
+        let stepping = Set(wanted.filter { !$0.spec.steps.isEmpty }.map(\.image))
         let sources = Set(served.filter { entry in
-            entry.vm.resolvedToolCaches.contains { $0.builds && fetching.contains($0.image) }
+            let ownServer = (try? GitHubHost(serverUrl: entry.github?.serverUrl)).map { $0.apiURL != GitHubHost.dotCom.apiURL } ?? false
+            return entry.vm.resolvedToolCaches.contains { $0.builds && (adding.contains($0.image) || (ownServer && stepping.contains($0.image))) }
         }.compactMap { $0.github?.privateKeySource })
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }

@@ -82,6 +82,58 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var actionarchivecache: Int64?
     }
 
+    // One setup action as it ran, with tokens and masked values shown as ***.
+    struct Step: Codable, Sendable, Equatable {
+        var number: Int
+        var uses: String
+        var ref: String
+        var sha: String
+        var archiveSHA256: String
+        var using: String
+        var node: String?
+        var runner: String
+        var inputs: [String: ToolCacheStepCheck.Input]
+        var outputs: [String: String]
+        var additions: ToolCacheStepReport.Additions
+        var seconds: Int?
+        var result: String
+        var lastLine: String?
+    }
+
+    // Exactly what jobs get, with ${volume} at the platform's mount point.
+    struct Exported: Codable, Sendable, Equatable {
+        var volume: String
+        var env: [String: String]
+        var commands: [String: String]
+        var toolCache: [String]
+    }
+
+    struct Suggested: Codable, Sendable, Equatable {
+        var env: [String: String]
+    }
+
+    struct Executables: Codable, Sendable, Equatable {
+        var step: Int
+        var folder: String
+        var names: [String]
+        var more: Int?
+    }
+
+    struct NotSuggested: Codable, Sendable, Equatable {
+        var step: Int
+        var kind: String
+        var name: String?
+        var path: String?
+        var reason: String
+    }
+
+    struct Checked: Codable, Sendable, Equatable {
+        var value: String
+        var resolved: String
+        var exists: Bool
+        var inside: Bool
+    }
+
     var version = ToolCacheLock.currentVersion
     var fingerprint: String
     var contentKey: String
@@ -113,6 +165,12 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
     var suspends: Int?
     var addressChanges: Int?
     var buildTimeout: Int?
+    var steps: [Step]?
+    var exported: Exported?
+    var suggested: Suggested?
+    var executables: [Executables]?
+    var notSuggested: [NotSuggested]?
+    var checked: [Checked]?
 
     enum Read: Sendable, Equatable {
         case missing

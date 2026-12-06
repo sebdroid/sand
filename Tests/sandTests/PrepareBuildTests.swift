@@ -196,6 +196,12 @@ struct PrepareBuildTests {
         #expect(p.prepare(try p.config(runners: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[github]"))).keyUses().isEmpty)
         #expect(p.prepare(adding).keyUses(images: [rig.image]).isEmpty)
         #expect(p.prepare(adding).keyUses(images: [p.apps.image]).map(\.source) == [.file("/dev/null")])
+
+        // A step's action is looked up on the runners' own server first, which matters only off github.com.
+        let steps = "{ steps: [{ uses: widget-org/setup-widget@v2, with: { widget-version: 2.x } }] }"
+        #expect(p.prepare(try p.config(runners: [], apps: steps, extra: type("[apps]"))).keyUses().isEmpty)
+        let ownServer = type("[apps]").replacingOccurrences(of: "appId: 1", with: "appId: 1\n    serverUrl: https://work.ghe.example")
+        #expect(p.prepare(try p.config(runners: [], apps: steps, extra: ownServer)).keyUses().map(\.source) == [.file("/dev/null")])
     }
 
     // MARK: When prepare builds nothing
@@ -235,7 +241,7 @@ struct PrepareBuildTests {
         #expect(rig.host.callCount("tart clone") == 0)
 
         rig.host.placeSuspended("other-tool")
-        #expect(try await p.prepare(config).run() == .init(built: 2))
+        #expect(try await p.prepare(config).run() == .init(built: 2), "\(rig.lines.lines.suffix(20))")
     }
 
     // Only images that are missing or due are left, each with a line, not the ones already in place.

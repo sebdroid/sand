@@ -83,6 +83,8 @@ final class CycleRig: Sendable {
             ("SAND_TCB_STEP=cleanup", ""),
             ("SAND_TCB_STEP=tool", "SAND_TCB installed Tool 1.0 4\n"),
             ("SAND_TCB_STEP=python", "SAND_TCB python 3.12.10 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15\n"),
+            ("SAND_TCB_STEP=steps", "SAND_TCB stepsreport \(Data(#"{"steps":[],"kept":[],"nodeOptions":[],"notes":[],"candidates":[]}"#.utf8).base64EncodedString())\n"),
+            ("SAND_TCB_STEP=checks", ""),
             ("SAND_TCB_STEP=actions", "SAND_TCB actions repositories=2 archives=2\n"),
             ("SAND_TCB_STEP=finish", "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n"),
             ("export SAND_TOOL_CACHE_VOLUME=", ""),
@@ -140,10 +142,12 @@ final class CycleRig: Sendable {
         "github_codeql-action/c1.tar.gz": GitHubToolData.sha(Data("c1".utf8)),
     ]
 
-    /// Steps are polled every few milliseconds rather than seconds.
+    /// Steps are polled every few milliseconds rather than seconds, and a fake SSH command is never cut short by a limit
+    /// in real seconds, which a loaded machine can pass: the suite's own time limit ends a test that hangs.
     func environment(limits: ToolCacheLimits = ToolCacheLimits()) -> ToolCacheBuildEnvironment {
         var limits = limits
         limits.poll = min(limits.poll, 0.002)
+        limits.command = max(limits.command, 3_600)
         return ToolCacheBuildEnvironment(
             processRunner: diskutil,
             guestDetector: GuestOSDetector(tartHome: tartHome),
@@ -254,8 +258,8 @@ struct ToolCacheBuildCycleTests {
         #expect(!run.contains { $0.contains("sync=none") || $0.contains("jobfolder") })
         #expect(rig.diskutil.calls.count == 1)
 
-        #expect(rig.stepNames == ["prepare", "tool1", "tool2", "tool3", "tool4", "tool5", "python", "actions", "finish"])
-        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "finish"])
+        #expect(rig.stepNames == ["prepare", "tool1", "tool2", "tool3", "tool4", "tool5", "python", "actions", "checks", "finish"])
+        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "checks", "finish"])
         #expect(rig.host.execCommands.last?.contains("shutdown -h now") == true)
         #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
         #expect(!rig.host.isListed(vm))
@@ -319,7 +323,7 @@ struct ToolCacheBuildCycleTests {
         let rig = try CycleRig(toolCache: .init(actions: .init(remove: ["github/codeql-action"])))
         let prepared = try await rig.cycle().prepare(previous: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: prepared.share.path).sorted()
-        #expect(names == ["action-versions.tar.gz", "actions.tsv", "archives.sha256", "files.sha256", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz", "share-check"])
+        #expect(names == ["action-versions.tar.gz", "actions.tsv", "archives.sha256", "checks.list", "files.sha256", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz", "share-check"])
         let planText = try String(contentsOf: prepared.share.appendingPathComponent("plan.tsv"), encoding: .utf8)
         #expect(planText.split(separator: "\n").first == "setup\tnode\t22.23.5\tnode-22.23.5-darwin-arm64.tar.gz\tNode")
         #expect(planText.split(separator: "\n").last == "ruby\tRuby\t3.4.7\truby-3.4.7-darwin-arm64.tar.gz\tRuby")
@@ -341,7 +345,7 @@ struct ToolCacheBuildCycleTests {
     @Test func aScriptRunsAfterTheToolsAndBeforeTheArchiveStepWithTheVolumesFolders() async throws {
         let rig = try CycleRig(toolCache: .init(script: "brew install something"))
         _ = try await rig.build()
-        #expect(rig.stepNames.suffix(4) == ["python", "script", "actions", "finish"])
+        #expect(rig.stepNames.suffix(5) == ["python", "script", "actions", "checks", "finish"])
         let script = try #require(rig.guest.texts.first { $0.contains("brew install something") })
         #expect(script.contains("export RUNNER_TOOL_CACHE="))
         #expect(script.contains("/Volumes/SandToolCache-github/hostedtoolcache"))
@@ -508,7 +512,7 @@ struct ToolCacheBuildCycleTests {
         var limits = ToolCacheLimits()
         limits.pollFailures = 3
         _ = try await rig.build(limits: limits)
-        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "finish"])
+        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "checks", "finish"])
     }
 
     @Test func readsThatSSHDoesNotAnswerAsOftenAsPollsMayEndTheStep() async throws {

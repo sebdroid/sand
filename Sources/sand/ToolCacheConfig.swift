@@ -87,14 +87,6 @@ extension Config {
             self.image = image
         }
 
-        // Steps and nothing else to fill the cache: no list from GitHub, no tools, actions, script or image.
-        func fillsOnlyBySteps(name: String) -> Bool {
-            let from = from.flatMap(ToolCacheBuildSpec.Defaults.init) ?? (name == ToolCacheCatalog.builtIn ? .github : .none)
-            return !(steps ?? []).isEmpty && image == nil && from == .none
-                && (tools?.add ?? [:]).values.allSatisfy(\.isEmpty) && (actions?.add ?? []).isEmpty
-                && (script ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-
         // The keys that only a cache sand builds reads, in the order the README lists them.
         var builderKeysSet: [String] {
             [
