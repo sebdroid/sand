@@ -637,7 +637,8 @@ actor ToolCacheBuilds {
 }
 
 extension ToolCacheBuilds {
-    // One target for each image the served macOS VMs build, with the GitHub hosts of their runners in config order.
+    // One target for each image of every cache the served macOS VMs take, the implicit github included, with the GitHub
+    // hosts of their runners in config order.
     static func targets(
         vms: [(vm: Config.VM, github: Config.Provisioner.GitHub?)],
         guest: (Config.VM) -> GuestOS?,
@@ -647,16 +648,15 @@ extension ToolCacheBuilds {
         var specs: [String: ToolCacheBuildSpec] = [:]
         var hosts: [String: [ToolCacheActionHost]] = [:]
         for entry in vms where guest(entry.vm) != .linux {
-            guard let spec = ToolCacheBuildSpec(entry.vm.toolCache) else {
-                continue
-            }
-            if specs[spec.image] == nil {
-                specs[spec.image] = spec
-                order.append(spec.image)
-            }
-            if let github = entry.github, let host = try? GitHubHost(serverUrl: github.serverUrl), let token = token(github),
-               !(hosts[spec.image] ?? []).contains(where: { $0.apiRoot == host.apiURL }) {
-                hosts[spec.image, default: []].append(ToolCacheActionHost(apiRoot: host.apiURL, label: URLComponents(string: host.webURL)?.host ?? host.webURL, token: token))
+            for spec in entry.vm.resolvedToolCaches.compactMap(ToolCacheBuildSpec.init) {
+                if specs[spec.image] == nil {
+                    specs[spec.image] = spec
+                    order.append(spec.image)
+                }
+                if let github = entry.github, let host = try? GitHubHost(serverUrl: github.serverUrl), let token = token(github),
+                   !(hosts[spec.image] ?? []).contains(where: { $0.apiRoot == host.apiURL }) {
+                    hosts[spec.image, default: []].append(ToolCacheActionHost(apiRoot: host.apiURL, label: URLComponents(string: host.webURL)?.host ?? host.webURL, token: token))
+                }
             }
         }
         return order.compactMap { image in

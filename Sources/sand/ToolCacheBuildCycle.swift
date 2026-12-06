@@ -375,7 +375,7 @@ struct ToolCacheBuildCycle: Sendable {
         await step("empty image")
         let maker = ToolCacheImageMaker(processRunner: environment.processRunner, attachment: environment.attachment, clone: environment.clone, timeout: environment.limits.diskutil)
         do {
-            switch try await maker.make(files, at: newImage) {
+            switch try await maker.make(files, name: target.spec.name, at: newImage) {
             case .template(let template):
                 log(.info, "made the empty image \(newImage) from the template \(template)")
             case .diskutil(let seconds):
@@ -573,16 +573,16 @@ struct ToolCacheBuildCycle: Sendable {
     private func guestSteps(_ prepared: ToolCachePrepared, ssh: SSHClient) async throws -> GuestFacts {
         var facts = GuestFacts()
         let started = ContinuousClock.now
-        let prepareOutput = try await guest("prepare", ToolCacheBuilderGuest.command(.prepare), ssh: ssh, limit: environment.limits.guestStep)
+        let prepareOutput = try await guest("prepare", ToolCacheBuilderGuest.command(.prepare, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
         facts.report = ToolCacheBuilderGuest.Report(stdout: prepareOutput)
         let user = facts.report.first("user")?.split(separator: " ").first.map(String.init) ?? "unknown"
         log(.info, "volume ready after \(DoctorJobs.describe(ContinuousClock.now - started)), owned by \(user) (uid \(facts.report.field("user", "uid") ?? "?")), Spotlight \(facts.report.first("spotlight") ?? "unknown")")
-        if let grew = facts.report.first("grew") {
-            log(.info, "grew the builder's own disk (\(grew))")
+        if let grew = facts.report.all("disk").first(where: { $0.hasPrefix("grew ") }) {
+            log(.info, "grew the builder's own disk (\(grew.dropFirst("grew ".count)))")
         }
         var stdout = prepareOutput
         for (index, tool) in prepared.plan.tools.enumerated() {
-            let output = try await guest("install \(tool.tool.title) \(tool.version)", ToolCacheBuilderGuest.command(.tool, line: index + 1), ssh: ssh, limit: environment.limits.tool)
+            let output = try await guest("install \(tool.tool.title) \(tool.version)", ToolCacheBuilderGuest.command(.tool, name: target.spec.name, line: index + 1), ssh: ssh, limit: environment.limits.tool)
             stdout += output
             let report = ToolCacheBuilderGuest.Report(stdout: output)
             if let installed = report.first("installed") {
@@ -594,14 +594,14 @@ struct ToolCacheBuildCycle: Sendable {
             }
         }
         if prepared.plan.tools.contains(where: { $0.tool == .python }) {
-            let output = try await guest("python", ToolCacheBuilderGuest.command(.python), ssh: ssh, limit: environment.limits.guestStep)
+            let output = try await guest("python", ToolCacheBuilderGuest.command(.python, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
             stdout += output
             for line in ToolCacheBuilderGuest.Report(stdout: output).all("python") {
                 let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
                 log(.info, "Python \(parts.first ?? "?") runs from the volume (\(parts.count > 3 ? parts[3] : "?"))")
             }
         }
-        let actions = try await guest("actions", ToolCacheBuilderGuest.command(.actions), ssh: ssh, limit: environment.limits.guestStep)
+        let actions = try await guest("actions", ToolCacheBuilderGuest.command(.actions, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
         stdout += actions
         let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
         log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
@@ -610,7 +610,7 @@ struct ToolCacheBuildCycle: Sendable {
             let scriptStarted = ContinuousClock.now
             do {
                 _ = try await runWithTimeout(environment.limits.script) {
-                    try await ssh.exec(command: ToolCacheBuilderGuest.userScript(script))
+                    try await ssh.exec(command: ToolCacheBuilderGuest.userScript(script, name: target.spec.name))
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -622,7 +622,7 @@ struct ToolCacheBuildCycle: Sendable {
             }
             log(.info, "script finished (\(DoctorJobs.describe(ContinuousClock.now - scriptStarted)))")
         }
-        stdout += try await guest("finish", ToolCacheBuilderGuest.command(.finish), ssh: ssh, limit: environment.limits.guestStep)
+        stdout += try await guest("finish", ToolCacheBuilderGuest.command(.finish, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
         facts.report = ToolCacheBuilderGuest.Report(stdout: stdout)
         return facts
     }

@@ -8,15 +8,15 @@ enum BootOutcome: Sendable {
     case untrusted(String)
 }
 
-// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one. A tool cache
-// builder instead gets the new image it fills, attached without sync=none so its writes reach the host's disk.
+// What a fresh clone boots with: the vm.mounts shares, and a clone of each tool cache it takes, in its order. A tool
+// cache builder instead gets the new image it fills, attached without sync=none so its writes reach the host's disk.
 struct BootAttachments: Sendable, Equatable {
     var mounts: [Tart.DirectoryMount] = []
-    var toolCache: ToolCacheDisk.Attached?
+    var toolCaches: [ToolCacheDisk.Attached] = []
     var builderDisk: String?
 
     var hasDisk: Bool {
-        toolCache != nil || builderDisk != nil
+        !toolCaches.isEmpty || builderDisk != nil
     }
 }
 
@@ -168,32 +168,45 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
-        let disk = toolCache.prepare(vm: name, config: vm, logger: logger)
+        let disks = toolCache.prepare(vm: name, config: vm, facts: imageKey.flatMap { runnerCache.facts?.load($0) }, logger: logger)
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return BootAttachments(mounts: directoryMounts, toolCache: disk)
+        return BootAttachments(mounts: directoryMounts, toolCaches: disks)
     }
 
     func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
         var attachments = attachments
         var started = try await start(name: name, attachments: attachments)
-        // Tart ends at once when it refuses a disk image. Only a start without the disk that gets further shows the
-        // disk was the cause, so only then is the image left off for later boots.
-        if case let .endedEarly(refused) = started, let disk = attachments.toolCache {
+        // Tart ends at once when it refuses a disk image, and names the clone in what it says when it can. Only a start
+        // without the disk that gets further shows the disk was the cause, so only then is the image left off for later
+        // boots. When Tart names none of several clones, each is a suspect, and later boots attach one suspect at a time.
+        if case let .endedEarly(refused) = started, !attachments.toolCaches.isEmpty {
             var output: String?
             if !Task.isCancelled {
                 output = await tartRunOutput(refused)
             }
             // A stop can land while the output is read, so the check is made again before starting again.
             if let output, !Task.isCancelled {
-                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM was ready with \(disk.path) attached (\(output)); starting \(name) again without it")
-                try? FileManager.default.removeItem(atPath: disk.path)
-                attachments.toolCache = nil
+                let named = attachments.toolCaches.filter { ToolCacheDisk.names(output, path: $0.path) }
+                let dropped = named.isEmpty ? attachments.toolCaches : named
+                let caches = dropped.count == 1 ? "the tool cache \(dropped[0].name)" : "the tool caches \(dropped.map(\.name).joined(separator: ", "))"
+                logger.warning("VM \(name) boots without \(caches): tart run ended before the VM was ready with \(dropped.map(\.path).joined(separator: ", ")) attached (\(output)); starting \(name) again without \(dropped.count == 1 ? "it" : "them")")
+                for disk in dropped {
+                    try? FileManager.default.removeItem(atPath: disk.path)
+                }
+                attachments.toolCaches.removeAll { disk in dropped.contains { $0.path == disk.path } }
                 started = try await start(name: name, attachments: attachments)
-                if started.gotFurther, !Task.isCancelled, toolCache.refusals.record(disk) {
-                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again")
+                if started.gotFurther, !Task.isCancelled {
+                    if named.isEmpty, dropped.count > 1 {
+                        toolCache.refusals.suspect(dropped)
+                        logger.warning("tool cache images \(dropped.map(\.image).joined(separator: ", ")): Tart refused to start with them attached and did not say which it refused, so later VMs attach one of them at a time to find it")
+                    } else {
+                        for disk in dropped where toolCache.refusals.record(disk) {
+                            logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache \(disk.name) for an hour, or until the file changes or sand starts again")
+                        }
+                    }
                 }
             } else {
                 await logTartRunExit(refused, name: name)
@@ -204,8 +217,10 @@ struct VMLifecycle: Sendable {
         switch started {
         case let .ready(tartRun, ip, ssh):
             await readFacts(name: name, ssh: ssh)
-            if attachments.toolCache != nil {
-                await linkToolCache(name: name, ssh: ssh)
+            if !attachments.toolCaches.isEmpty {
+                toolCache.refusals.clearSuspects(attachments.toolCaches)
+                let grow = await growDisk(name: name, ssh: ssh)
+                await linkToolCaches(name: name, disks: attachments.toolCaches, grow: grow, ssh: ssh)
             }
             return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
         case let .notReady(outcome):
@@ -236,7 +251,7 @@ struct VMLifecycle: Sendable {
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
             softnetBlock: softnetLists.block,
-            disks: (attachments.toolCache.map { [Tart.Disk(path: $0.path, syncNone: true)] } ?? [])
+            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true) }
                 + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
         )
         logRunOptions(name: name, options: runOptions)
@@ -388,13 +403,42 @@ struct VMLifecycle: Sendable {
         }
     }
 
-    // Never fails the boot: without the cache, the setup actions download as they always have.
-    private func linkToolCache(name: String, ssh: SSHClient) async {
+    // Never fails the boot: a guest that cannot grow keeps its image's disk size. nil when the step said nothing.
+    private func growDisk(name: String, ssh: SSHClient) async -> ToolCacheGuest.Grow? {
+        let started = ContinuousClock.now
+        let grow: ToolCacheGuest.Grow
+        do {
+            guard let said = ToolCacheGuest.Grow(stdout: try await execWithRetry(command: ToolCacheGuest.growScript, ssh: ssh, stage: "grow disk")?.stdout ?? "") else {
+                logger.debug("VM \(name) grow step printed nothing")
+                return nil
+            }
+            grow = said
+        } catch {
+            logger.debug("VM \(name) grow step did not run: \(String(describing: error))")
+            return nil
+        }
+        switch grow {
+        case let .grew(store, from, to):
+            logger.info("VM \(name) grew its disk: \(store) from \(Self.gigabytes(from)) to \(Self.gigabytes(to)) (\(String(format: "%.1f", (ContinuousClock.now - started).seconds))s)")
+        case .unchanged:
+            logger.debug("VM \(name) disk unchanged: nothing is left to grow into")
+        case .note(let note):
+            logger.warning("VM \(name) keeps its image's disk size: \(note)")
+        }
+        return grow
+    }
+
+    static func gigabytes(_ bytes: Int64?) -> String {
+        bytes.map { String(format: "%.1f GB", Double($0) / 1_000_000_000) } ?? "an unknown size"
+    }
+
+    // Never fails the boot: without a cache, the setup actions download as they always have.
+    private func linkToolCaches(name: String, disks: [ToolCacheDisk.Attached], grow: ToolCacheGuest.Grow?, ssh: SSHClient) async {
         let started = ContinuousClock.now
         let without = "VM \(name) tool cache is not available for this job"
         let stdout: String
         do {
-            stdout = try await execWithRetry(command: ToolCacheGuest.script, ssh: ssh, stage: "tool cache")?.stdout ?? ""
+            stdout = try await execWithRetry(command: ToolCacheGuest.command(disks.map(\.cache)), ssh: ssh, stage: "tool cache")?.stdout ?? ""
         } catch {
             // A shutdown or a reload stopped the boot, so no job will miss the cache.
             if error is CancellationError || Task.isCancelled {
@@ -408,27 +452,70 @@ struct VMLifecycle: Sendable {
                 error.localizedDescription
             }
             logger.warning("\(without): \(reason); setup actions download as before")
+            recordToolCacheBoot(grow: grow, mounts: [:])
             return
         }
         let report = ToolCacheGuest.Report(stdout: stdout)
+        let mounts = Dictionary(disks.compactMap { disk in report.mounts[disk.name].map { (disk.image, (disk, $0)) } }, uniquingKeysWith: { first, _ in first })
+        let stored = recordToolCacheBoot(grow: grow, mounts: mounts.mapValues { ImageFacts.ToolCacheMount(result: $0.1, image: $0.0.stamp, hostOSBuild: toolCache.hostOSBuild) })
         guard let linked = report.linkedLine else {
             logger.warning("\(without): the guest step printed no summary; setup actions download as before")
             return
         }
-        let seconds = (ContinuousClock.now - started).seconds
-        logger.info("VM \(name) tool cache volume: \(report.mounted ?? "unknown")")
-        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
-        var folders = "VM \(name) tool cache folders: tools \(report.toolFolder ?? "unknown"), actions \(report.actionFolder ?? "unknown")"
-        if let appended = report.appended {
-            folders += "; exports appended to \(appended)"
+        let source = config.vm.source.resolvedSource
+        for unavailable in report.unavailable {
+            if unavailable.code == "not-mounted", stored, let disk = disks.first(where: { $0.name == unavailable.name }) {
+                let line = report.mounts[disk.name] ?? unavailable.detail
+                logger.warning("VM \(name): the tool cache \(disk.name) (\(disk.image)) did not mount in image \(source) (\(line)); this image boots without it until the image, the cache or this Mac's macOS changes")
+            } else {
+                logger.warning("VM \(name) tool cache \(unavailable.name) is not available for this job: \(ToolCacheGuest.unavailableReason(unavailable)); setup actions download as before")
+            }
         }
-        logger.info("\(folders)")
+        for cache in report.caches {
+            logger.debug("VM \(name) tool cache \(cache.name) volume: mounted=\(cache.fields["mounted"] ?? "unknown") waited=\(cache.fields["waited"] ?? "?")")
+            logger.info("VM \(name) tool cache \(cache.name): \(cache.linkedLine)")
+            let variables = cache.count("env")
+            let commands = cache.count("commands")
+            if variables + commands > 0 {
+                logger.info("VM \(name) tool cache \(cache.name): exported \(variables) variables and \(commands) commands")
+            }
+        }
+        let seconds = (ContinuousClock.now - started).seconds
+        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
+        if let tools = report.toolFolder {
+            var folders = "VM \(name) tool cache folders: tools \(tools), actions \(report.actionFolder ?? "unknown")"
+            if let appended = report.appended {
+                folders += "; exports appended to \(appended)"
+            }
+            logger.info("\(folders)")
+        }
         for note in report.notes {
-            logger.warning("VM \(name) tool cache: \(note)")
+            logger.warning("VM \(name) \(note)")
         }
         if report.count("failed") > 0 {
             logger.warning("VM \(name) tool cache: \(report.count("failed")) entries could not be linked; those download as before")
         }
+    }
+
+    // What this boot showed about the image: whether its disk can grow, and how each cache volume fared. False when
+    // there is nowhere to keep it.
+    @discardableResult
+    private func recordToolCacheBoot(grow: ToolCacheGuest.Grow?, mounts: [String: ImageFacts.ToolCacheMount]) -> Bool {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return false
+        }
+        guard grow != nil || !mounts.isEmpty else {
+            return true
+        }
+        _ = store.update(key) { facts in
+            if let grow {
+                facts.grow = grow.fact
+            }
+            if !mounts.isEmpty {
+                facts.toolCacheMount = (facts.toolCacheMount ?? [:]).merging(mounts) { _, new in new }
+            }
+        }
+        return true
     }
 
     func runPreRun(ssh: SSHClient) async throws {

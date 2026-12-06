@@ -10,13 +10,19 @@ func makeLifecycle(
     run: Config.RunOptions = .default,
     guest: String? = nil,
     toolCache: Config.ToolCache? = nil,
+    // Several caches, and whether the VM's list names them or they are the default it takes.
+    toolCaches: [Config.ToolCache]? = nil,
+    listed: Bool = true,
     preRun: String? = nil,
     clone: @escaping ToolCacheDisk.Clone = ToolCacheDisk.systemClone,
+    disk: ToolCacheDisk? = nil,
+    runnerCache: RunnerCache = RunnerCache(),
     logger: Logger = Logger(label: "test", minimumLevel: .critical),
     runningVMs: RunningVMs = RunningVMs(),
     addressWait: AddressWait = AddressWait()
 ) -> VMLifecycle {
     let tart = Tart(processRunner: host, logger: logger)
+    let caches = toolCaches ?? toolCache.map { [$0] } ?? []
     let vm = Config.VM(
         source: .init(type: .local, image: nil, name: "golden"),
         hardware: nil,
@@ -25,7 +31,8 @@ func makeLifecycle(
         diskSizeGb: nil,
         ssh: .standard,
         guest: guest,
-        toolCache: toolCache
+        toolCaches: listed ? (toolCaches == nil && toolCache == nil ? nil : caches.map(\.name)) : nil,
+        resolvedToolCaches: caches
     )
     let config = Config.RunnerConfig(
         name: host.vmName,
@@ -41,11 +48,11 @@ func makeLifecycle(
         config: config,
         imageRefresh: nil,
         runnerVersionResolver: GitHubRunnerVersionResolver(),
-        runnerCache: RunnerCache(),
-        guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
+        runnerCache: runnerCache,
+        guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
         coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
         control: control,
-        toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")), clone: clone),
+        toolCache: disk ?? ToolCacheDisk(detector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")), clone: clone),
         sshRetryDelays: [],
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: 1,

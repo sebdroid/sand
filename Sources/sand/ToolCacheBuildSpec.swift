@@ -4,7 +4,7 @@ import Foundation
 // What one tool cache asks sand to build, normalized so that two definitions that ask for the same thing compare equal.
 struct ToolCacheBuildSpec: Sendable, Equatable {
     // Bumped whenever the build steps change what lands on the image, which rebuilds every image once.
-    static let builderRevision = 2
+    static let builderRevision = 3
     static let layoutVersion = 1
     static let architecture = "arm64"
     static let defaultRefresh = "7d"

@@ -147,8 +147,12 @@ actor HostDisk {
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
         let paths = (warm + onDemand).flatMap { vm -> [String] in
-            let built = vm.toolCache.flatMap { $0.builds ? ToolCacheFiles(image: $0.image) : nil }
-            return [vm.runnerCache == .off ? nil : vm.runnerCacheFolder, vm.toolCache?.image, built?.downloads.path, built?.template].compactMap { $0 }
+            // Linux guests get no tool cache yet.
+            let caches = guest(vm) == .linux ? [] : vm.resolvedToolCaches.flatMap { cache -> [String] in
+                let built = cache.builds ? ToolCacheFiles(image: cache.image) : nil
+                return [cache.image, built?.downloads.path, built?.template].compactMap { $0 }
+            }
+            return [vm.runnerCache == .off ? nil : vm.runnerCacheFolder].compactMap { $0 } + caches
         }
         return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
     }

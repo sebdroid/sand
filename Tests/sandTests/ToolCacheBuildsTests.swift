@@ -245,7 +245,7 @@ struct ToolCacheBuildsTests {
         let attempt = try #require(ToolCacheAttempt.read(rig.directory))
         #expect(attempt.state == .failed && attempt.step == "empty image" && attempt.failures == 1)
         #expect(rig.lines.count("tool cache build failed at empty image: diskutil image create failed (exit status 1: Operation not permitted)") == 1)
-        #expect(rig.lines.count("To make the empty image once in a terminal: \(ToolCacheImageMaker.templateCommand(rig.files)); sand then clones it and never runs diskutil") == 1)
+        #expect(rig.lines.count("To make the empty image once in a terminal: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil") == 1)
         #expect(ToolCacheGuard.holder(rig.directory) == nil)
     }
 
@@ -378,5 +378,16 @@ struct ToolCacheBuildsTests {
                               toolCache: .built("/images/c.img"))
         let targets = ToolCacheBuilds.targets(vms: [(built, nil), (built, nil), (handMade, nil), (linux, nil)], guest: { $0.guestOverride }, token: { _ in nil })
         #expect(targets.map(\.image) == ["/images/a.img"])
+    }
+
+    @Test func everyCacheAVMTakesIsATargetTheDefaultGithubIncluded() {
+        let source = Config.VMSource(type: .local, image: nil, name: "golden")
+        let listed = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, toolCaches: ["legacy", "tools"],
+                               resolvedToolCaches: [.built("/images/legacy.img", name: "legacy", definition: .init(tools: .init(add: ["node": ["20.*"]]))), .handMade("/images/tools.img")])
+        let byDefault = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, resolvedToolCaches: [.built("/images/github.img")])
+
+        let targets = ToolCacheBuilds.targets(vms: [(listed, nil), (byDefault, nil)], guest: { _ in .macos }, token: { _ in nil })
+
+        #expect(targets.map(\.spec.name) == ["legacy", "github"])
     }
 }

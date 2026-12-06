@@ -51,12 +51,6 @@ struct Config: Decodable, Sendable {
             guest.flatMap(GuestOS.init(configValue:))
         }
 
-        // The one cache a VM attaches and builds for now: the first of a list it writes. The implicit github waits
-        // for the safeguards that decide which images may take it.
-        var toolCache: ToolCache? {
-            toolCaches == nil ? nil : resolvedToolCaches.first
-        }
-
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.source = try container.decode(VMSource.self, forKey: .source)

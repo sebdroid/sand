@@ -39,13 +39,13 @@ struct ToolCacheImageMakerTests {
         try Data("stale".utf8).write(to: URL(fileURLWithPath: path))
         let diskutil = FakeDiskutil()
 
-        let made = try await maker(diskutil).make(files, at: path)
+        let made = try await maker(diskutil).make(files, name: "legacy", at: path)
 
         guard case .diskutil = made else {
             Issue.record("expected diskutil to make the image, got \(made)")
             return
         }
-        #expect(diskutil.calls == [["image", "create", "blank", "--format", "RAW", "--size", "64000000000", "--volumeName", "SandToolCache", path]])
+        #expect(diskutil.calls == [["image", "create", "blank", "--format", "RAW", "--size", "64000000000", "--volumeName", "SandToolCache-legacy", path]])
         #expect(diskutil.pathExistedWhenCalled == [false])
         #expect(ToolCacheImageMaker.problem(path) == nil)
     }
@@ -55,17 +55,17 @@ struct ToolCacheImageMakerTests {
         let diskutil = FakeDiskutil(.fails(exitCode: 1, stderr: "Could not create image: Operation not permitted\n"))
         await #expect(throws: ToolCacheImageMaker.Failure(
             reason: "diskutil image create failed (exit status 1: Could not create image: Operation not permitted)",
-            hint: "diskutil image create blank --format RAW --size 64000000000 --volumeName SandToolCache '\(files.template)'"
+            hint: "diskutil image create blank --format RAW --size 64000000000 --volumeName SandToolCache-legacy '\(files.template)'"
         )) {
-            try await maker(diskutil).make(files, at: files.newImage("t"))
+            try await maker(diskutil).make(files, name: "legacy", at: files.newImage("t"))
         }
         #expect(!FileManager.default.fileExists(atPath: files.newImage("t")))
     }
 
     @Test func aDiskutilThatHangsIsStoppedAtTheLimit() async throws {
         let files = try files()
-        await #expect(throws: ToolCacheImageMaker.Failure(reason: "diskutil image create did not finish within 0s", hint: ToolCacheImageMaker.templateCommand(files))) {
-            try await maker(FakeDiskutil(.hangs), timeout: 0.05).make(files, at: files.newImage("t"))
+        await #expect(throws: ToolCacheImageMaker.Failure(reason: "diskutil image create did not finish within 0s", hint: ToolCacheImageMaker.templateCommand(files, name: "legacy"))) {
+            try await maker(FakeDiskutil(.hangs), timeout: 0.05).make(files, name: "legacy", at: files.newImage("t"))
         }
     }
 
@@ -74,7 +74,7 @@ struct ToolCacheImageMakerTests {
         let files = try files()
         let path = files.newImage("t")
         do {
-            _ = try await maker(FakeDiskutil(.makesFile(bytes: bytes, gpt: gpt))).make(files, at: path)
+            _ = try await maker(FakeDiskutil(.makesFile(bytes: bytes, gpt: gpt))).make(files, name: "legacy", at: path)
             Issue.record("expected a failure")
         } catch let failure as ToolCacheImageMaker.Failure {
             #expect(failure.reason.hasPrefix("diskutil image create made no usable image: "))
@@ -87,7 +87,7 @@ struct ToolCacheImageMakerTests {
         FakeDiskutil.makeImage(files.template)
         let diskutil = FakeDiskutil()
         let clones = Clones()
-        let made = try await maker(diskutil, clones: clones).make(files, at: files.newImage("t"))
+        let made = try await maker(diskutil, clones: clones).make(files, name: "legacy", at: files.newImage("t"))
         #expect(made == .template(files.template))
         #expect(diskutil.calls.isEmpty)
         #expect(clones.all == ["\(files.template) -> \(files.newImage("t"))"])
@@ -97,7 +97,7 @@ struct ToolCacheImageMakerTests {
         let files = try files()
         try Data("not an image".utf8).write(to: URL(fileURLWithPath: files.template))
         do {
-            _ = try await maker(FakeDiskutil()).make(files, at: files.newImage("t"))
+            _ = try await maker(FakeDiskutil()).make(files, name: "legacy", at: files.newImage("t"))
             Issue.record("expected a failure")
         } catch let failure as ToolCacheImageMaker.Failure {
             #expect(failure.reason.hasPrefix("the template is not an empty image sand can use: "))
@@ -109,8 +109,8 @@ struct ToolCacheImageMakerTests {
         FakeDiskutil.makeImage(files.template)
         let held = HeldLock(files.template)
         defer { held.release() }
-        await #expect(throws: ToolCacheImageMaker.Failure(reason: "the template \(files.template) is attached on this Mac (opened in Finder?); eject the volume SandToolCache", hint: nil)) {
-            try await maker(FakeDiskutil()).make(files, at: files.newImage("t"))
+        await #expect(throws: ToolCacheImageMaker.Failure(reason: "the template \(files.template) is attached on this Mac (opened in Finder?); eject the volume SandToolCache-legacy", hint: nil)) {
+            try await maker(FakeDiskutil()).make(files, name: "legacy", at: files.newImage("t"))
         }
         #expect(ToolCacheAttachment.flockHeld(files.template))
         held.release()
@@ -137,7 +137,7 @@ struct ToolCacheImageMakerTests {
     @Test func aHandMadeImageIsNeverAskedOfHdiutilWhenAVMBoots() throws {
         let folder = try TemporaryFolders.make("tart")
         let image = try TemporaryFolders.make("images").appendingPathComponent("cache.img").path
-        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+        try Data(count: 512).write(to: URL(fileURLWithPath: image))
         let asked = Box(0)
         let attachment = ToolCacheAttachment(attachedImages: { asked.update { $0 += 1 }; return [image] })
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: folder), refusals: ToolCacheRefusals(), attachment: attachment, building: ToolCacheBuildStatus())
@@ -147,7 +147,7 @@ struct ToolCacheImageMakerTests {
         let logger = Logger(label: "host.slot", minimumLevel: .debug, sink: try LogLines().sink)
         _ = disk.prepare(vm: "slot", config: vm(nil), logger: logger)
         #expect(asked.get == 0)
-        #expect(disk.prepare(vm: "slot", config: vm(true), logger: logger) == nil)
+        #expect(disk.prepare(vm: "slot", config: vm(true), logger: logger).isEmpty)
         #expect(asked.get == 1)
     }
 }

@@ -216,7 +216,7 @@ private struct JoinedHarness {
         harness = try VerifyHarness(vm: vm)
         host = GuestWithTartHome(guest: harness.guest, tartHome: try TemporaryFolders.make("tart"), sshFolder: harness.store?.directory(vm: vm))
         image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
-        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+        try Data(count: 512).write(to: URL(fileURLWithPath: image))
     }
 
     var vm: String {
@@ -236,7 +236,7 @@ private struct JoinedHarness {
     }
 
     var clonePath: String {
-        ToolCacheDisk(detector: detector).clonePath(vm: vm, image: image)
+        ToolCacheDisk(detector: detector).clonePath(vm: vm, name: "tools", image: image)
     }
 
     var tart: Tart {
@@ -437,7 +437,7 @@ struct JoinedBootTests {
         j.guest.presentImpostor(fromConnection: 1)
         let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
         let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
-        #expect(attachments.toolCache?.path == j.clonePath)
+        #expect(attachments.toolCaches.map(\.path) == [j.clonePath])
 
         let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
 
@@ -456,7 +456,7 @@ struct JoinedBootTests {
         j.host.refuseProbes()
         let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)))
         let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: true)
-        #expect(attachments.toolCache?.path == j.clonePath)
+        #expect(attachments.toolCaches.map(\.path) == [j.clonePath])
 
         let outcome = try await lifecycle.boot(name: j.vm, attachments: attachments)
 
@@ -556,7 +556,7 @@ struct JoinedBootTests {
         let running = RunningVMs()
         let lifecycle = j.lifecycle(j.harness.scriptConfig(vm: j.vmConfig(.auto)), runningVMs: running)
         let attachments = try await lifecycle.cloneFresh(name: j.vm, deleteLeftover: false)
-        #expect(attachments.toolCache != nil)
+        #expect(!attachments.toolCaches.isEmpty)
         guard case .ready = try await lifecycle.boot(name: j.vm, attachments: attachments) else {
             Issue.record("the boot did not end ready: \(j.host.steps)")
             return
@@ -712,7 +712,7 @@ struct JoinedBootTests {
         let tarball = try verifiedTarball(in: cache)
         let tree = cache.appendingPathComponent(RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest)).path
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
-        try Data("image".utf8).write(to: URL(fileURLWithPath: image))
+        try Data(count: 512).write(to: URL(fileURLWithPath: image))
         return (cache, tree, try TemporaryFolders.make("data"), try TemporaryFolders.make("tart"), image)
     }
 
@@ -724,7 +724,7 @@ struct JoinedBootTests {
 
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", name: "tools", image: s.image)
         #expect(host.tartRunArguments == [[
             "run", "slot", "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
@@ -752,7 +752,7 @@ struct JoinedBootTests {
         f.listener.end(exitCode: 0)
         await task.value
 
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: OnDemandFixture.vm, image: s.image)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: OnDemandFixture.vm, name: "tools", image: s.image)
         #expect(f.host.tartRunArguments == [[
             "run", OnDemandFixture.vm, "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
@@ -772,7 +772,7 @@ struct JoinedBootTests {
 
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", name: "tools", image: s.image)
         let shares = ["run", "slot", "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "\(s.tree):ro,tag=sand-actions-runner"]
         #expect(host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
@@ -790,7 +790,7 @@ struct JoinedBootTests {
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
         host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         host.place("slot", running: true)
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", name: "tools", image: s.image)
         try FileManager.default.createDirectory(at: try #require(host.vmDirectory("slot")), withIntermediateDirectories: true)
         try Data("leftover".utf8).write(to: URL(fileURLWithPath: clone))
         let store = SSHFileStore(root: try TemporaryFolders.make("state").appendingPathComponent("ssh"), owner: getpid())
@@ -841,7 +841,7 @@ struct JoinedBootTests {
         await task.value
 
         let vm = OnDemandFixture.vm
-        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: vm, image: s.image)
+        let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: vm, name: "tools", image: s.image)
         let shares = ["run", vm, "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "\(s.tree):ro,tag=sand-actions-runner"]
         #expect(f.host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)

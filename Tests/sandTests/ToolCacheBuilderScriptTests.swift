@@ -48,7 +48,7 @@ private final class BuilderTree {
 
     let root: URL
     var share: URL { root.appendingPathComponent("Volumes/My Shared Files/sand-tool-cache-build") }
-    var volume: URL { root.appendingPathComponent("Volumes/SandToolCache") }
+    var volume: URL { root.appendingPathComponent("Volumes/SandToolCache-legacy") }
     var toolCache: URL { volume.appendingPathComponent("hostedtoolcache") }
     var frameworks: URL { root.appendingPathComponent("Library/Frameworks") }
     var runnerToolCache: URL { root.appendingPathComponent("Users/runner/hostedtoolcache") }
@@ -199,7 +199,7 @@ private final class BuilderTree {
     }
 
     @discardableResult
-    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], afterResizeKB: String = "99999999") async throws -> Result {
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999") async throws -> Result {
         if writesShare {
             try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
             try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
@@ -208,7 +208,7 @@ private final class BuilderTree {
         let partitionList = partitions.enumerated().map { "    \($0.offset)) echo \($0.element) ;;" }.joined(separator: "\n")
         let diskutilStub = try stub("diskutil", """
             case "$1 $2" in
-              "unmount SandToolCache") rm -f '\(mountedFlag.path)' ;;
+              "unmount SandToolCache-legacy") rm -f '\(mountedFlag.path)' ;;
               "apfs resizeContainer") echo \(afterResizeKB) > '\(freeFile.path)' ;;
               "info -plist") echo store-plist ;;
               "list -plist") echo list-plist ;;
@@ -218,7 +218,10 @@ private final class BuilderTree {
         let plutilStub = try stub("plutil", """
             case "$2" in
               APFSPhysicalStores.0.APFSPhysicalStore) echo disk0s2 ;;
+              AllDisksAndPartitions.0.Size) echo \(diskBytes) ;;
               AllDisksAndPartitions.0.Partitions) echo \(partitions.count) ;;
+              AllDisksAndPartitions.0.Partitions.*.Size) echo 1000 ;;
+              AllDisksAndPartitions.0.Partitions.*.Content) echo Apple_APFS_Recovery ;;
               AllDisksAndPartitions.0.Partitions.*.DeviceIdentifier)
                 n=${2#AllDisksAndPartitions.0.Partitions.}; n=${n%.DeviceIdentifier}
                 case $n in
@@ -235,6 +238,7 @@ private final class BuilderTree {
         var environment = [
             "HOME": root.path,
             "SAND_TCB_STEP": step,
+            "SAND_TCB_NAME": "legacy",
             "SAND_TCB_ROOT": root.path,
             "SAND_TCB_SUDO": sudoStub,
             "SAND_TCB_DISKUTIL": diskutilStub,
@@ -265,8 +269,8 @@ struct ToolCacheBuilderScriptTests {
     }
 
     @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
-        #expect(ToolCacheBuilderGuest.command(.tool, line: 3).hasPrefix("SAND_TCB_STEP=tool\nSAND_TCB_LINE=3\nset -u\n"))
-        #expect(ToolCacheBuilderGuest.userScript("make tools").hasSuffix("export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='/Volumes/SandToolCache/actionarchivecache'\nmake tools"))
+        #expect(ToolCacheBuilderGuest.command(.tool, name: "legacy", line: 3).hasPrefix("SAND_TCB_STEP=tool\nSAND_TCB_NAME=legacy\nSAND_TCB_LINE=3\nset -u\n"))
+        #expect(ToolCacheBuilderGuest.userScript("make tools", name: "legacy").hasSuffix("export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='/Volumes/SandToolCache-legacy/actionarchivecache'\nmake tools"))
     }
 
     // MARK: prepare
@@ -301,8 +305,9 @@ struct ToolCacheBuilderScriptTests {
         let t = try BuilderTree(mounted: false)
         let result = try await t.run("prepare", diskutil: #"[ "$1" = mount ] && exit 1; exit 0"#)
         #expect(result.exitCode == 3)
-        #expect(t.recordedCalls.contains("diskutil mount SandToolCache"))
-        #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil mount SandToolCache"))
+        #expect(result.stderr == "SandToolCache-legacy did not mount within 0s, and diskutil mount SandToolCache-legacy did not mount it\n")
+        #expect(t.recordedCalls.contains("diskutil mount SandToolCache-legacy"))
+        #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil mount SandToolCache-legacy"))
     }
 
     @Test func aVolumeThatDiskutilMountsIsUsed() async throws {
@@ -332,7 +337,16 @@ struct ToolCacheBuilderScriptTests {
         let repair = try #require(calls.firstIndex(of: "sudo -n \(t.root.path)/stubs/diskutil repairDisk disk0"))
         let resize = try #require(calls.firstIndex(of: "sudo -n \(t.root.path)/stubs/diskutil apfs resizeContainer disk0s2 0"))
         #expect(repair < resize)
-        #expect(result.has("SAND_TCB grew disk0s2"))
+        #expect(result.has("SAND_TCB disk grew disk0s2 from=1000 to=1000"))
+    }
+
+    @Test func aBuilderDiskWithNothingLeftToGrowIntoIsNotResized() async throws {
+        let t = try BuilderTree()
+        try t.file(t.freeFile, "10")
+        let result = try await t.run("prepare", diskBytes: 2_000 + 40_960)
+        #expect(result.exitCode == 6)
+        #expect(result.has("SAND_TCB disk unchanged"))
+        #expect(!t.recordedCalls.contains { $0.contains("resizeContainer") || $0.contains("repairDisk") })
     }
 
     @Test func aDiskThatStaysShortStopsWith6() async throws {
@@ -348,7 +362,7 @@ struct ToolCacheBuilderScriptTests {
         try t.file(t.freeFile, "10")
         let result = try await t.run("prepare", partitions: ["disk0s1", "disk0s2", "disk0s3"])
         #expect(result.exitCode == 6)
-        #expect(result.stderr.contains("disk0s3 follows its APFS container disk0s2"))
+        #expect(result.stderr.contains("the build needs 0 MB; it cannot grow: disk0s3 (Apple_APFS_Recovery) follows the APFS container disk0s2, so it cannot grow"))
         #expect(!t.recordedCalls.contains { $0.contains("repairDisk") })
     }
 
@@ -493,7 +507,7 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
         #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
-        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: <internal:require>:136:in 'require': cannot load such file -- \(library) (LoadError)"))
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not load its extensions from /Users/runner/hostedtoolcache: <internal:require>:136:in 'require': cannot load such file -- \(library) (LoadError)"))
         #expect(!result.stdout.contains("from -e:1"))
     }
 
@@ -511,7 +525,7 @@ struct ToolCacheBuilderScriptTests {
         try await t.rubyTarball(ruby: "#!/bin/bash\necho 'dyld: missing symbol' >&2\nexit 1")
         let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
-        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: dyld: missing symbol"))
+        #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not load its extensions from /Users/runner/hostedtoolcache: dyld: missing symbol"))
     }
 
     // MARK: Python
@@ -578,9 +592,9 @@ struct ToolCacheBuilderScriptTests {
         let result = try await t.run("finish")
         #expect(result.exitCode == 0, "\(result.stderr)")
         let marker = try #require(t.read(t.volume.appendingPathComponent(".sand-tool-cache")))
-        #expect(marker.hasPrefix("1\nuid=\(getuid())\nbuilt="))
+        #expect(marker.hasPrefix("1\nuid=\(getuid())\nname=legacy\nbuilt="))
         #expect(!t.exists(t.volume.appendingPathComponent(".sand-tool-cache.tmp")))
-        #expect(t.recordedCalls.contains("diskutil unmount SandToolCache"))
+        #expect(t.recordedCalls.contains("diskutil unmount SandToolCache-legacy"))
         #expect(result.has("SAND_TCB unmounted"))
         #expect(result.has("SAND_TCB foreign 0"))
     }

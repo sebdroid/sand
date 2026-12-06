@@ -336,7 +336,7 @@ private struct Rig {
     func attachments(_ kind: EarlyEndDisk) -> BootAttachments {
         switch kind {
         case .toolCache:
-            BootAttachments(toolCache: disk)
+            BootAttachments(toolCaches: [disk])
         case .builder:
             BootAttachments(builderDisk: builderDisk)
         case .none:
@@ -406,8 +406,8 @@ private struct Rig {
     }
 }
 
-private let fallback = "[warning] test VM slot boots without the tool cache: tart run ended before the VM was ready with "
-private let recorded = "Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour"
+private let fallback = "[warning] test VM slot boots without the tool cache tools: tart run ended before the VM was ready with "
+private let recorded = "Tart refused it as a disk, so macOS VMs boot without the tool cache tools for an hour"
 
 private func cutShort(_ point: EarlyEndPoint) -> String? {
     switch point {
@@ -579,6 +579,7 @@ struct EarlyEndBootTests {
             "tart exec /bin/sh",
             "tart list",
             "ssh true",
+            "ssh set",
             "ssh set",
         ])
         let disk = "\(rig.clone):sync=none"

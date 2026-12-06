@@ -614,7 +614,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             return
         }
         for route in routes where route.served && route.onDemand && countsAsMacOS(route) {
-            guard let cache = route.runnerConfig.vm.toolCache, cache.builds, ready.contains(cache.image),
+            guard let cache = route.runnerConfig.vm.resolvedToolCaches.first(where: { $0.builds && ready.contains($0.image) }),
                   route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) else {
                 continue
             }

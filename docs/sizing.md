@@ -59,7 +59,7 @@ Each of these sizes got one short job:
 
 The smallest sizes that worked, a Linux guest with 1 core and 1 GB and a macOS guest with 2 cores and 4 GB, also ran a job that kept every core busy for 90 seconds. Whether they are enough for a long busy job or one that needs a lot of memory is not known. Tart itself gives a new macOS VM at least 4 cores, because with fewer the VMs often freeze, so treat 2 cores as the floor for a macOS guest and not as a default.
 
-Tart holds a macOS guest to the smallest size that Apple's requirements give for its version of macOS, and it does not hold a Linux guest to any. A `diskSizeGb` larger than the image's disk is fine, because both images grow their file system to fill the disk when they boot, unless the VM has a [tool cache disk](../README.md#tool-cache-disk). A smaller one is refused. These are the messages Tart gave for the two macOS sizes above and for a disk smaller than the image's:
+Tart holds a macOS guest to the smallest size that Apple's requirements give for its version of macOS, and it does not hold a Linux guest to any. A `diskSizeGb` larger than the image's disk is fine, because both images grow their file system to fill the disk when they boot. With a [tool cache disk](../README.md#tool-cache-disk) attached, sand grows a macOS guest's disk instead, which needs passwordless sudo in the image. A smaller one is refused. These are the messages Tart gave for the two macOS sizes above and for a disk smaller than the image's:
 
 ```text
 Error: LessThanMinimalResourcesError: VM should have 4294967296 bytes of memory at minimum (requested 3221225472)
