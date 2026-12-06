@@ -153,13 +153,34 @@ struct ConfigLocationTests {
 
     // MARK: Which file was used
 
-    @Test func validateNamesAConfigTheLookupFoundAndOnlyThatOne() {
-        let issue = [ConfigValidationIssue(severity: .warning, message: "w")]
+    static let warning = ConfigValidationIssue(severity: .warning, message: "w")
+    static let error = ConfigValidationIssue(severity: .error, message: "e")
 
+    @Test func validateNamesAConfigTheLookupFoundAndOnlyThatOne() {
         #expect(Validate.heading(issues: [], location: .found("/h/.config/sand/config.yml")) == "Config /h/.config/sand/config.yml is valid.")
-        #expect(Validate.heading(issues: issue, location: .found("/h/.config/sand/config.yml")) == "sand validate found issues in /h/.config/sand/config.yml:")
+        #expect(Validate.heading(issues: [Self.error], location: .found("/h/.config/sand/config.yml")) == "sand validate found issues in /h/.config/sand/config.yml:")
         #expect(Validate.heading(issues: [], location: .given("/etc/sand.yml")) == "Config is valid.")
-        #expect(Validate.heading(issues: issue, location: .given("/etc/sand.yml")) == "sand validate found issues:")
+        #expect(Validate.heading(issues: [Self.error], location: .given("/etc/sand.yml")) == "sand validate found issues:")
+    }
+
+    // A config that only warns is valid and validate exits 0, so its heading says so instead of reading as a failure.
+    @Test func validateAndDoctorCallAConfigWithOnlyWarningsValid() {
+        let found = ConfigLocation.found("/h/.config/sand/config.yml")
+        let given = ConfigLocation.given("/etc/sand.yml")
+
+        #expect(Validate.heading(issues: [Self.warning], location: given) == "Config is valid, with 1 warning:")
+        #expect(Validate.heading(issues: [Self.warning, Self.warning, Self.warning], location: given) == "Config is valid, with 3 warnings:")
+        #expect(Validate.heading(issues: [Self.warning], location: found) == "Config /h/.config/sand/config.yml is valid, with 1 warning:")
+        #expect(Validate.heading(issues: [Self.warning, Self.warning], location: found) == "Config /h/.config/sand/config.yml is valid, with 2 warnings:")
+        #expect(Validate.heading(issues: [Self.warning, Self.error], location: given) == "sand validate found issues:")
+        #expect(Validate.heading(issues: [Self.error, Self.warning], location: found) == "sand validate found issues in /h/.config/sand/config.yml:")
+
+        #expect(Doctor.heading(issues: []) == "Your system is ready to run sand.")
+        #expect(Doctor.heading(issues: [Self.warning]) == "Your system is ready to run sand, with 1 warning:")
+        #expect(Doctor.heading(issues: [Self.warning, Self.warning]) == "Your system is ready to run sand, with 2 warnings:")
+        #expect(Doctor.heading(issues: [Self.warning, Self.error]) == "sand doctor found issues:")
+        #expect(Doctor.heading(issues: [Self.error]) == "sand doctor found issues:")
+        #expect(Doctor.heading(issues: [Self.warning], configFound: false) == "sand doctor found issues:")
     }
 
     @Test func destroyLogsAConfigTheLookupFoundAndOnlyThatOne() throws {

@@ -8,6 +8,13 @@ struct ConfigValidationIssue: Equatable, Sendable {
 
     let severity: Severity
     let message: String
+
+    static func warningsPhrase(ifValid issues: [ConfigValidationIssue]) -> String? {
+        guard !issues.isEmpty, !issues.contains(where: { $0.severity == .error }) else {
+            return nil
+        }
+        return issues.count == 1 ? "with 1 warning" : "with \(issues.count) warnings"
+    }
 }
 
 final class ConfigValidator {

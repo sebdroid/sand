@@ -36,6 +36,6 @@ runners:
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
-assert_match "warning" "$output"
+assert_match "^Config is valid, with [0-9]* warnings:$" "$output"
 assert_match "stopAfter" "$output"
 assert_match "vm.cache is set but provisioner is not github" "$output"

@@ -23,18 +23,27 @@ struct Doctor: AsyncParsableCommand {
         let issues = await collectIssues { message in
             print(message, to: &stderr)
         }
-        let errors = issues.filter { $0.severity == .error }
-        if issues.isEmpty {
-            print("Your system is ready to run sand.", to: &stderr)
-            return
+        var configFound = true
+        if case .notFound = ConfigLocation.lookup(config) {
+            configFound = false
         }
-        print("sand doctor found issues:", to: &stderr)
+        print(Self.heading(issues: issues, configFound: configFound), to: &stderr)
         for issue in issues {
             print("- [\(issue.severity.rawValue)] \(issue.message)", to: &stderr)
         }
-        if !errors.isEmpty {
+        if issues.contains(where: { $0.severity == .error }) {
             throw ExitCode(1)
         }
+    }
+
+    static func heading(issues: [ConfigValidationIssue], configFound: Bool = true) -> String {
+        if issues.isEmpty {
+            return "Your system is ready to run sand."
+        }
+        if configFound, let warnings = ConfigValidationIssue.warningsPhrase(ifValid: issues) {
+            return "Your system is ready to run sand, \(warnings):"
+        }
+        return "sand doctor found issues:"
     }
 
     private func collectIssues(_ report: (String) -> Void) async -> [ConfigValidationIssue] {
