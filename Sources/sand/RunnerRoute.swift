@@ -170,7 +170,7 @@ extension Config {
                 repository: repository,
                 privateKeyPath: server.privateKeyPath,
                 privateKeyCommand: server.privateKeyCommand,
-                runnerName: type.name,
+                runnerName: type.runnerName,
                 extraLabels: Array(route.labels.dropFirst(4)),
                 runnerGroup: route.runnerGroup,
                 serverUrl: server.serverUrl,

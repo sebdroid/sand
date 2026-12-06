@@ -203,4 +203,33 @@ struct RunnerTypesConfigTests {
             #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "runners must not be empty.")])
         }
     }
+
+    @Test func runnerNameNamesTheRunnersOfEveryRouteAndLeavesTheLabelAlone() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, runnerName: ec2-1-mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other } } }
+        github:
+          - name: one
+            appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios]
+            overrides: [{ runnerType: mac, warm: 1 }]
+          - name: two
+            serverUrl: https://example.ghe.com
+            appId: 2
+            privateKeyPath: /k2.pem
+            organizations: [platform]
+        """)
+
+        #expect(config.resolvedRunnerTypes.map(\.runnerName) == ["ec2-1-mac", "box"])
+        let warm = try #require(config.warmRouteRunners().first)
+        #expect(warm.vmName == "mac-warm1")
+        #expect(warm.config.provisioner.github?.runnerName == "ec2-1-mac")
+        let scheduled = try ScheduledRoute.routes(config: config)
+        #expect(scheduled.map(\.typeName) == ["mac", "box", "mac", "box"])
+        #expect(scheduled.map(\.nameBase) == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
+        #expect(scheduled.map { $0.runnerConfig.provisioner.github?.runnerName } == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
+        #expect(config.routes().allSatisfy { $0.labels.contains($0.name) && !$0.labels.contains("ec2-1-mac") })
+    }
 }

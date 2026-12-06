@@ -292,6 +292,7 @@ import Yams
           parkFor: 1h
         runnerTypes:
           - name: macos
+            runnerName: mac-1-macos
             vm:
         \(vm(indent: 6))
             preRun: echo macos

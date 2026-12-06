@@ -100,6 +100,40 @@ struct RunnerTypesValidatorTests {
         #expect(found.contains("github github.com: name is also used by github[0]; give each github entry its own name, ignoring case. Two entries on one host need a name each."))
     }
 
+    @Test func aRunnerNameTakesTheCharactersOfATypeName() throws {
+        let found = try issues("""
+        runnerTypes:
+          - { name: spaced, runnerName: "my runner", vm: { source: { type: local, name: a } } }
+          - { name: quoted, runnerName: "mac;rm", vm: { source: { type: local, name: b } } }
+          - { name: empty, runnerName: "", vm: { source: { type: local, name: c } } }
+          - { name: plain, runnerName: ec2-1.mac_27, vm: { source: { type: local, name: d } } }
+        github:
+          - { appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        """)
+        let charset = "runnerName may only contain letters, digits, '-', '_' and '.', since it is passed to config.sh on a command line."
+        #expect(found.filter { $0.message.contains("runnerName") } == [
+            .init(severity: .error, message: "runnerType spaced: \(charset)"),
+            .init(severity: .error, message: "runnerType quoted: \(charset)"),
+            .init(severity: .error, message: "runnerType empty: runnerName must not be empty when set."),
+        ])
+    }
+
+    @Test func aRunnerNameOnATypeOnlyScriptEntriesUseIsNoted() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: a } } }
+          - { name: agent, runnerName: agent-runner, vm: { source: { type: local, name: b } } }
+        github:
+          - { appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [mac] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .warning, message: "runnerType agent: runnerName names no runner, since no github entry offers this type and its script entries register none."),
+        ])
+        #expect(try issues(yaml.replacingOccurrences(of: "offers: [mac]", with: "offers: [mac, agent]")).isEmpty)
+    }
+
     @Test func eachServerNeedsAnAppAKeyAndTargets() throws {
         let found = try messages(types + """
         github:

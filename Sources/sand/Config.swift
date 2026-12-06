@@ -790,6 +790,7 @@ struct Config: Decodable, Sendable {
         let expandedTypes = runnerTypes.map { type in
             RunnerType(
                 name: type.name,
+                runnerName: type.runnerName,
                 vm: type.vm.map(expandPartialVM),
                 preRun: type.preRun,
                 postRun: type.postRun,

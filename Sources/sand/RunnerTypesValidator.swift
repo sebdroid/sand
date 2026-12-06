@@ -89,7 +89,7 @@ extension ConfigValidator {
             if name.isEmpty {
                 typeIssues.append(.init(severity: .error, message: "name must not be empty."))
             } else {
-                if name.contains(where: { !($0.isASCII && ($0.isLetter || $0.isNumber)) && !"-_.".contains($0) }) {
+                if !Self.isPlainName(name) {
                     typeIssues.append(.init(severity: .error, message: "name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
                 }
                 if let builtIn = Self.builtInLabels.first(where: { $0.lowercased() == name.lowercased() }) {
@@ -102,6 +102,18 @@ extension ConfigValidator {
                     typeIssues.append(.init(severity: .error, message: "name is also used by \(owner); names must be unique across runnerTypes and runners, ignoring case."))
                 } else {
                     owners[name.lowercased()] = label
+                }
+            }
+            if let runnerName = type.runnerName {
+                if runnerName.isEmpty {
+                    typeIssues.append(.init(severity: .error, message: "runnerName must not be empty when set."))
+                } else if !Self.isPlainName(runnerName) {
+                    typeIssues.append(.init(
+                        severity: .error,
+                        message: "runnerName may only contain letters, digits, '-', '_' and '.', since it is passed to config.sh on a command line."
+                    ))
+                } else if !installing.contains(index), config.script.contains(where: { config.scriptRunnerType($0) == index }) {
+                    typeIssues.append(.init(severity: .warning, message: "runnerName names no runner, since no github entry offers this type and its script entries register none."))
                 }
             }
             if let maxRunners = type.maxRunners, maxRunners <= 0 {
@@ -409,6 +421,10 @@ extension ConfigValidator {
     }
 
     private static let builtInLabels = ["self-hosted", "macOS", "Linux", "ARM64", "sand"]
+
+    static func isPlainName(_ name: String) -> Bool {
+        name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+    }
 
     static func checkDuration(_ value: String?, key: String, label: String?, issues: inout [ConfigValidationIssue]) {
         guard let value, ConfigDuration(value) == nil else {

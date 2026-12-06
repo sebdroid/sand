@@ -52,7 +52,7 @@ struct ScheduledRoute: Sendable {
                     repository: nil,
                     privateKeyPath: server.privateKeyPath,
                     privateKeyCommand: server.privateKeyCommand,
-                    runnerName: type.name,
+                    runnerName: type.runnerName,
                     extraLabels: extraLabels,
                     runnerGroup: route.runnerGroup,
                     serverUrl: server.serverUrl,
@@ -87,7 +87,7 @@ struct ScheduledRoute: Sendable {
                         parkFor: type.parkFor
                     ),
                     runnerGroup: route.runnerGroup,
-                    nameBase: type.name,
+                    nameBase: type.runnerName,
                     extraLabels: extraLabels,
                     parkUnit: .runnerType(named: type.name),
                     listenUnit: .route(typeNamed: type.name, server: route.server)

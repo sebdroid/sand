@@ -77,6 +77,7 @@ defaults:
 # and list order breaks ties when a job's labels match several types.
 runnerTypes:
   - name: macos-26
+    runnerName: mac-1-macos-26   # its GitHub runners are named this, - and 5 hex characters (default: the name)
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
       guest: macos
