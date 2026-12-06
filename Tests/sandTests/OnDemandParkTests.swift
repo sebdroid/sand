@@ -53,8 +53,17 @@ struct OnDemandParkTests {
             organizations: [mac]
         """
 
-    /// The clone fails `seconds.count` times, and after each failure the clock moves past the type's backoff.
-    private func failClones(_ f: SchedulerFixture, backoffs seconds: [Int], from first: Int = 1) async throws {
+    private static let limit = "Error: Domain=VZErrorDomain Code=6 VirtualMachineLimitExceeded"
+    private static let builder = ToolCacheBuildSpec.builderPrefix + "0a1b2c3d4e5f"
+
+    enum LimitRefusal: CaseIterable, Sendable {
+        case besideASuspendedBuilder
+        case withNoBuilderSuspended
+        case besideASuspendedBuilderWhileTwoOtherMacOSVMsRun
+    }
+
+    /// The VM fails `seconds.count` times, and after each failure the clock moves past the type's backoff.
+    private func failVMs(_ f: SchedulerFixture, backoffs seconds: [Int], from first: Int = 1) async throws {
         for (offset, wait) in seconds.enumerated() {
             let failure = first + offset
             try await f.waitFor("failure \(failure)") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == failure }
@@ -70,7 +79,7 @@ struct OnDemandParkTests {
         f.demand.setJobs([f.job(7001)])
 
         await f.scheduler.step()
-        try await failClones(f, backoffs: [10, 20, 40])
+        try await failVMs(f, backoffs: [10, 20, 40])
         #expect(await parks.park(of: Self.type)?.failures == 3)
 
         f.demand.setJobs([f.job(7001), f.job(7002)])
@@ -129,7 +138,7 @@ struct OnDemandParkTests {
         f.demand.setJobs([f.job(7001)])
 
         await f.scheduler.step()
-        try await failClones(f, backoffs: [10, 20])
+        try await failVMs(f, backoffs: [10, 20])
         try await f.listen(session: 1, vm: Self.od1)
 
         #expect(await parks.failed(Self.type, vm: "macos-27-od2", error: "boot: the VM got no IP address") == nil)
@@ -143,7 +152,7 @@ struct OnDemandParkTests {
         f.demand.setJobs([f.job(7001)])
 
         await f.scheduler.step()
-        try await failClones(f, backoffs: [10, 20])
+        try await failVMs(f, backoffs: [10, 20])
         try await f.waitFor("run.sh") { f.sessions.count == 1 }
         f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
@@ -161,11 +170,11 @@ struct OnDemandParkTests {
         f.clients[0].setJobs([workJob])
 
         await f.scheduler.step()
-        try await failClones(f, backoffs: [10])
+        try await failVMs(f, backoffs: [10])
         f.clients[0].setJobs([])
         f.clients[1].setJobs([homeJob])
         try await f.advance(.seconds(30))
-        try await failClones(f, backoffs: [20, 40], from: 2)
+        try await failVMs(f, backoffs: [20, 40], from: 2)
         #expect(await parks.park(of: Self.type)?.failures == 3)
 
         f.clients[0].setJobs([workJob])
@@ -270,5 +279,50 @@ struct OnDemandParkTests {
         #expect(await f.scheduler.typeBackoffs[Self.typeKey]?.failures == 1)
         #expect(await parks.failed(Self.work, vm: "x", error: "e") == nil)
         #expect(await parks.failed(Self.work, vm: "y", error: "e") == nil)
+    }
+
+    // Apple's limit refused the boot in a slot that sand's own suspended builder should have left free.
+    @Test func bootsRefusedAtTheLimitBesideASuspendedBuilderParkNothing() async throws {
+        let f = try await SchedulerFixture(parking: true)
+        let parks = try #require(f.parks)
+        f.host.placeSuspended(Self.builder)
+        f.host.endTartRun(stderr: Self.limit) { $0.contains(Self.od1) }
+        f.demand.setJobs([f.job(7001)])
+
+        await f.scheduler.step()
+        try await failVMs(f, backoffs: [10, 20, 40])
+        try await f.waitFor("failure 4") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == 4 }
+
+        #expect(f.host.runCount(Self.od1) == 4)
+        #expect(await parks.all().isEmpty)
+        #expect(await parks.failed(Self.type, vm: "x", error: "e") == nil)
+        #expect(await parks.failed(Self.type, vm: "y", error: "e") == nil)
+        #expect(f.lines.count("[warning] sand.park") == 0)
+    }
+
+    @Test(arguments: LimitRefusal.allCases)
+    func aBootRefusedAtTheLimitCountsUnlessSandsOwnSuspendedBuilderLeftTheSlot(_ refusal: LimitRefusal) async throws {
+        let f = try await OnDemandFixture()
+        switch refusal {
+        case .besideASuspendedBuilder:
+            f.host.placeSuspended(Self.builder)
+        case .withNoBuilderSuspended:
+            break
+        case .besideASuspendedBuilderWhileTwoOtherMacOSVMsRun:
+            f.host.placeSuspended(Self.builder)
+            f.host.place("by-hand-1", running: true)
+            f.host.place("by-hand-2", running: true)
+        }
+        f.host.endTartRun(stderr: Self.limit) { $0.contains(OnDemandFixture.vm) }
+        let stops = Box(0)
+        f.limitRefusals.onRefusedBesideSuspendedBuilder { stops.update { $0 += 1 } }
+
+        await f.start().value
+
+        let expected: RunnerReport = refusal == .besideASuspendedBuilder
+            ? .typeFailed("boot: \(OnDemandRunnerError.refusedBesideSuspendedBuilder)", counts: .uncounted)
+            : .typeFailed("boot: \(OnDemandRunnerError.ipNotReady)", counts: .vm)
+        #expect(f.reports.all.contains(expected))
+        #expect(stops.get == (refusal == .besideASuspendedBuilder ? 1 : 0))
     }
 }

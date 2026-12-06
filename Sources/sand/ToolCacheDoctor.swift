@@ -9,6 +9,8 @@ struct ToolCacheDoctor: Sendable {
     var capacity: @Sendable (URL) -> Int64? = ToolCacheBuildEnvironment.freeBytes
     // host.disk.reserve, which a build keeps free when it is more than the build's own margin.
     var diskReserve: Int64 = 0
+    // The Tart in use, when doctor read it, so a suspension record of another Tart is said to be proven again.
+    var tartVersion: String? = nil
 
     static func date(_ date: Date) -> String {
         date.formatted(.iso8601)
@@ -43,6 +45,7 @@ struct ToolCacheDoctor: Sendable {
             lines += result.lines
             issues += result.issues
         }
+        lines += ToolCacheSuspension.statusLines(config: config, guest: disk.detector.guest(for:), store: .standard(root: root), tartVersion: tartVersion)
         return (lines, issues)
     }
 
@@ -74,8 +77,10 @@ struct ToolCacheDoctor: Sendable {
         if let holder, !building {
             lines.append("\(prefix) pid \(holder.pid) holds it since \(Self.date(holder.since)) for a build whose builder has not started: it fetches what to install, or waits for an idle moment with a free macOS slot")
         }
+        let record = ToolCacheBuildRecord.read(files.buildRecord)
         if let holder, building {
-            lines.append("\(prefix) a build is running in pid \(holder.pid) (builder VM \(holder.builderVM), started \(Self.date(holder.since)))")
+            let suspended = record.flatMap { $0.suspended ? $0.suspendedAt : nil }.map { ", suspended since \(Self.date($0))" } ?? ""
+            lines.append("\(prefix) a build is running in pid \(holder.pid) (builder VM \(holder.builderVM), started \(Self.date(holder.since))\(suspended))")
         } else if let identity = toolCacheFileIdentity(image) {
             switch ToolCacheLock.read(files.lockFile) {
             case .missing:
@@ -117,13 +122,22 @@ struct ToolCacheDoctor: Sendable {
         }
         if ToolCacheGuard.holder(directory) == nil {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
-            let record = ToolCacheBuildRecord.read(files.buildRecord)
             let kept = record.flatMap { $0.fingerprint == spec.fingerprint && FileManager.default.fileExists(atPath: $0.newImage) ? $0 : nil }
-            if let kept {
+            // Tart keeps a suspended VM's saved state in its folder until a resume restores it.
+            let suspended = kept.flatMap { kept in
+                kept.suspended && FileManager.default.fileExists(atPath: ToolCacheSuspension.Order.stateFile(tartHome: disk.detector.tartHome, vm: kept.builderVM).path) ? kept : nil
+            }
+            if let suspended {
+                let since = suspended.suspendedAt.map { " since \(Self.date($0))" } ?? ""
+                let total = DoctorJobs.describe(.seconds(Int(suspended.suspendedSeconds)))
+                lines.append("\(prefix) the builder \(suspended.builderVM) is suspended at \(suspended.stepRunning ?? "a step boundary")\(since) (\(suspended.suspends) suspends, \(total) suspended in all), with \(URL(fileURLWithPath: suspended.newImage).lastPathComponent) and its saved state on disk; the next start resumes it")
+            } else if let kept {
                 lines.append("\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent) with \(kept.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps done; the next build picks it up from its build record")
             }
+            let keptShare = suspended?.share
             var left = names.filter { name in
-                (files.isNewImage(name) && files.folder.appendingPathComponent(name).path != kept?.newImage) || files.isShare(name)
+                let path = files.folder.appendingPathComponent(name).path
+                return (files.isNewImage(name) && path != kept?.newImage) || (files.isShare(name) && path != keptShare)
             }
             if record != nil, kept == nil {
                 left.append(URL(fileURLWithPath: files.buildRecord).lastPathComponent)

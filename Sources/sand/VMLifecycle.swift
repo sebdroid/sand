@@ -6,6 +6,9 @@ enum BootOutcome: Sendable {
     case sshNotReady
     // The VM could not be verified and must not be used: it is torn down and never reached over SSH.
     case untrusted(String)
+    // Apple's limit refused the VM while one of sand's builders was suspended and the other macOS VMs left a slot, so
+    // the fault is the suspend's and not the VM's.
+    case refusedBesideSuspendedBuilder
 }
 
 // What a fresh clone boots with: the vm.mounts shares, and a clone of each tool cache it takes, in its order. A tool
@@ -14,6 +17,7 @@ struct BootAttachments: Sendable, Equatable {
     var mounts: [Tart.DirectoryMount] = []
     var toolCaches: [ToolCacheDisk.Attached] = []
     var builderDisk: String?
+    var suspendable = false
 
     var hasDisk: Bool {
         !toolCaches.isEmpty || builderDisk != nil
@@ -86,6 +90,7 @@ struct VMLifecycle: Sendable {
     let vmLogger: Logger
     var sshFiles: SSHFileStore? = nil
     var runningVMs = RunningVMs.shared
+    var limitRefusals = MacOSLimitRefusals.shared
     var addressWait = AddressWait()
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
@@ -187,7 +192,7 @@ struct VMLifecycle: Sendable {
         if case let .endedEarly(refused) = started, !attachments.toolCaches.isEmpty {
             var output: String?
             if !Task.isCancelled {
-                output = await tartRunOutput(refused)
+                output = await tartRunOutput(refused, name: name)
             }
             // A stop can land while the output is read, so the check is made again before starting again.
             if let output, !Task.isCancelled {
@@ -214,7 +219,7 @@ struct VMLifecycle: Sendable {
                 await logTartRunExit(refused, name: name)
             }
         } else if case let .endedEarly(refused) = started, let disk = attachments.builderDisk, !Task.isCancelled {
-            logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused)))")
+            logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused, name: name)))")
         }
         switch started {
         case let .ready(tartRun, ip, ssh):
@@ -227,7 +232,11 @@ struct VMLifecycle: Sendable {
             return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
         case let .notReady(outcome):
             return outcome
-        case .endedEarly:
+        case let .endedEarly(refused):
+            if !Task.isCancelled, await refusedBesideSuspendedBuilder(refused, name: name) {
+                logger.warning("VM \(name): Apple's limit of running macOS VMs refused it although a suspended tool cache build had left a macOS slot free, which does not count against its runner type; it boots again after the usual backoff")
+                return .refusedBesideSuspendedBuilder
+            }
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
             return .ipNotReady
         case let .failed(failure as AddressWaitFailure):
@@ -241,37 +250,16 @@ struct VMLifecycle: Sendable {
     }
 
     private func start(name: String, attachments: BootAttachments) async throws -> TartStart {
-        let vm = config.vm
-        let softnetLists = SoftnetHostBlock.lists(for: vm.run)
-        let runOptions = Tart.RunOptions(
-            directoryMounts: attachments.mounts,
-            noAudio: vm.hardware?.audio == false,
-            noGraphics: vm.run.noGraphics,
-            noClipboard: vm.run.noClipboard,
-            nested: vm.run.nested,
-            rootDiskOpts: vm.run.rootDiskOpts,
-            softnet: vm.run.softnet,
-            softnetAllow: softnetLists.allow,
-            softnetBlock: softnetLists.block,
-            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true) }
-                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
-        )
-        logRunOptions(name: name, options: runOptions)
+        logRunOptions(name: name, options: runOptions(attachments))
         logger.info("boot VM \(name)")
         await coordinator.starting()
         let tartRun: ProcessHandle
         do {
-            tartRun = try tart.run(name: name, options: runOptions)
+            tartRun = try startRun(name: name, attachments: attachments, logged: true)
         } catch {
             logger.error("tart run failed for \(name): \(String(describing: error))")
             await coordinator.cleanup(reason: "tart run failed")
             throw error
-        }
-        // Counted apart from the exit log, which a refused start never gets.
-        runningVMs.started(name)
-        _ = Task { [runningVMs] in
-            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
-            runningVMs.stopped(name)
         }
         // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
         let watchExit: () -> Void = {
@@ -319,13 +307,62 @@ struct VMLifecycle: Sendable {
         return reached
     }
 
+    // The tart run of a boot, and of a resume, which restores a suspended VM only when it runs with the same options.
+    func startRun(name: String, attachments: BootAttachments, logged: Bool = false) throws -> ProcessHandle {
+        let runOptions = runOptions(attachments)
+        if !logged {
+            logRunOptions(name: name, options: runOptions)
+        }
+        let tartRun = try tart.run(name: name, options: runOptions)
+        // Counted apart from the exit log, which a refused start never gets.
+        runningVMs.started(name)
+        _ = Task { [runningVMs] in
+            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+            runningVMs.stopped(name)
+        }
+        return tartRun
+    }
+
+    private func runOptions(_ attachments: BootAttachments) -> Tart.RunOptions {
+        let vm = config.vm
+        let softnetLists = SoftnetHostBlock.lists(for: vm.run)
+        var runOptions = Tart.RunOptions(
+            directoryMounts: attachments.mounts,
+            noAudio: vm.hardware?.audio == false,
+            noGraphics: vm.run.noGraphics,
+            noClipboard: vm.run.noClipboard,
+            nested: vm.run.nested,
+            rootDiskOpts: vm.run.rootDiskOpts,
+            softnet: vm.run.softnet,
+            softnetAllow: softnetLists.allow,
+            softnetBlock: softnetLists.block,
+            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true) }
+                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
+        )
+        runOptions.suspendable = attachments.suspendable
+        return runOptions
+    }
+
+    // The host key and login key a resumed VM is reached with, set up again through the guest agent when the process
+    // that pinned them has gone: nil where vm.ssh.verify leaves keys unpinned.
+    func pin(name: String) async throws -> SSHIdentity? {
+        switch try await guestSSHSetup().run(vm: name) {
+        case .off, .skipped:
+            return nil
+        case .verified(let identity):
+            return identity
+        case .failed(let reason):
+            throw ToolCacheBuildFailure(step: "resume", reason: reason)
+        }
+    }
+
     // An address never counts once tart run has ended, so each step after it stops when the run ends. sand cancels a
     // boot before it stops the VM, so an end seen while cancelled is a stop and not an early end.
     private func reach(name: String, ip: String, tartRun: ProcessHandle) async throws -> TartStart {
         logger.info("VM IP \(ip)")
         await logVMStatusAfterBoot(name: name)
         if await tartRun.hasEnded, !Task.isCancelled {
-            logger.warning("VM \(name): tart run ended right after the VM had an address: \(await tartRunOutput(tartRun))")
+            logger.warning("VM \(name): tart run ended right after the VM had an address: \(await tartRunOutput(tartRun, name: name))")
             return .endedEarly(tartRun)
         }
         var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
@@ -392,15 +429,16 @@ struct VMLifecycle: Sendable {
                 return finished
             }
         }
-        logger.warning("VM \(name): tart run ended, so sand \(cutShort): \(await tartRunOutput(tartRun))")
+        logger.warning("VM \(name): tart run ended, so sand \(cutShort): \(await tartRunOutput(tartRun, name: name))")
         return nil
     }
 
-    private func tartRunOutput(_ tartRun: ProcessHandle) async -> String {
+    private func tartRunOutput(_ tartRun: ProcessHandle, name: String) async -> String {
         do {
             let result = try await tartRun.waitAsync(terminateOnCancel: false)
             return ProcessRunnerError.failed(exitCode: 0, stdout: "", stderr: result.stderr, command: ["tart"]).localizedDescription
         } catch {
+            await noteLimitRefusal(error.localizedDescription, name: name)
             return error.localizedDescription
         }
     }
@@ -823,6 +861,8 @@ struct VMLifecycle: Sendable {
                             message = "vm missing"
                         case .stopped:
                             message = "vm stopped"
+                        case .suspended:
+                            message = "vm suspended"
                         case .running:
                             message = "vm running"
                         }
@@ -1154,7 +1194,7 @@ struct VMLifecycle: Sendable {
                 lastStatusError = nil
                 logger.debug("waitForSSH attempt \(attempt): VM status \(statusLabel(status))")
                 if status != .running {
-                    let reason = status == .missing ? "missing" : "stopped"
+                    let reason = statusLabel(status)
                     if status == .missing {
                         logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), restarting VM")
                         return .notReady
@@ -1232,8 +1272,38 @@ struct VMLifecycle: Sendable {
             logIfNonEmpty(label: "tart run stderr", text: result.stderr)
             logger.info("tart run for \(name) exited with code 0")
         } catch {
+            await noteLimitRefusal(String(describing: error), name: name)
             logger.warning("tart run for \(name) exited: \(String(describing: error))")
         }
+    }
+
+    // With the macOS VMs Tart lists running beside the refused one, which tell a full Mac from a slot a suspend did not free.
+    private func noteLimitRefusal(_ text: String, name: String) async {
+        guard text.contains(MacOSLimitRefusals.marker) else {
+            return
+        }
+        limitRefusals.note(text, othersRunning: await macOSBeside(name)?.running)
+    }
+
+    private func refusedBesideSuspendedBuilder(_ tartRun: ProcessHandle, name: String) async -> Bool {
+        do {
+            _ = try await tartRun.waitAsync(terminateOnCancel: false)
+            return false
+        } catch {
+            guard String(describing: error).contains(MacOSLimitRefusals.marker), let beside = await macOSBeside(name) else {
+                return false
+            }
+            return beside.builderSuspended && beside.running < MacOSSlots.capacity
+        }
+    }
+
+    // nil when Tart could not list its VMs.
+    private func macOSBeside(_ name: String) async -> (running: Int, builderSuspended: Bool)? {
+        guard let listed = try? await tart.list() else {
+            return nil
+        }
+        let macOS = listed.filter { $0.name != name && guestDetector.guest(vmNamed: $0.name) != .linux }
+        return (macOS.filter(\.running).count, macOS.contains { $0.suspended && $0.name.hasPrefix(ToolCacheBuildSpec.builderPrefix) })
     }
 
     // One wait with one limit: in testing, asking the same VM again after `tart ip --wait` gave up never found an
@@ -1395,6 +1465,8 @@ struct VMLifecycle: Sendable {
             return "stopped"
         case .running:
             return "running"
+        case .suspended:
+            return "suspended"
         }
     }
 

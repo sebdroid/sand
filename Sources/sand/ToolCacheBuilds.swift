@@ -68,6 +68,8 @@ actor ToolCacheBuilds {
         var held: ToolCacheGuard?
         var prepared: ToolCachePrepared?
         var buildTask: Task<Void, Never>?
+        // How the placer asks the build under way to give its place to a job.
+        var control: ToolCacheSuspendControl?
         var said: Set<String> = []
         // The image and lock file a due decision was made from.
         var basis: String?
@@ -82,6 +84,7 @@ actor ToolCacheBuilds {
     private var targets: [String: Target] = [:]
     private let order: [String]
     private let environment: ToolCacheBuildEnvironment
+    nonisolated let suspension: ToolCacheSuspension.Setup?
     private let root: URL
     private let status: ToolCacheBuildStatus
     private let mode: Mode
@@ -125,6 +128,7 @@ actor ToolCacheBuilds {
         self.targets = map
         order = targets.map(\.image).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
         self.environment = environment
+        suspension = mode == .serve ? environment.suspension : nil
         self.root = root
         self.status = status
     }
@@ -627,12 +631,56 @@ actor ToolCacheBuilds {
         state.phase = .building(holder)
         state.prepared = nil
         state.held?.builderStarts()
+        state.control = suspension == nil ? nil : ToolCacheSuspendControl()
         targets[image] = state
         return Claim(image: image, prepared: prepared)
     }
 
     var readyImages: [String] {
         order.filter { targets[$0]?.phase == .ready }
+    }
+
+    func control(_ image: String) -> ToolCacheSuspendControl? {
+        targets[image]?.control
+    }
+
+    // Whether another sand holds the probe of this key now.
+    nonisolated func probedElsewhere(base: Config.RunnerConfig, key: ToolCacheSuspension.Key) -> Bool {
+        guard let held = ImageFactsBootLock.acquire(root: root, vm: ToolCacheSuspension.Probe.vmName(key, source: base.vm.source.resolvedSource)) else {
+            return true
+        }
+        held.release()
+        return false
+    }
+
+    // An image whose builder an earlier sand left suspended, on its way to be resumed: no other build starts first.
+    var suspendedImages: [String] {
+        order.filter { image in
+            switch targets[image]?.phase {
+            case .due, .preparing, .ready:
+                return ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord)?.suspended == true
+            default:
+                return false
+            }
+        }
+    }
+
+    // Proves suspension for a key on a throwaway clone of the base, in a place the placer found free.
+    func probe(base: Config.RunnerConfig, key: ToolCacheSuspension.Key) async {
+        guard let suspension, !draining else {
+            return
+        }
+        let probe = ToolCacheSuspension.Probe(environment: environment, setup: suspension, root: root)
+        let task = Task<Void, Never> {
+            await probe.run(base: base, key: key)
+        }
+        factsTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        factsTask = nil
     }
 
     // The images a ready build may boot its builder from: those of the macOS major it is built on, or, when none is
@@ -704,7 +752,8 @@ actor ToolCacheBuilds {
         guard targets[claim.image] != nil else {
             return
         }
-        let cycle = cycle(claim.prepared.target)
+        var cycle = cycle(claim.prepared.target)
+        cycle.control = targets[claim.image]?.control
         // A claim taken before a drain began reaches here after it: the drain does not wait for a whole build.
         guard !draining else {
             cycle.discard(claim.prepared)
@@ -717,6 +766,8 @@ actor ToolCacheBuilds {
                 await self?.succeeded(claim.image, lock: lock)
             } catch is CancellationError {
                 await self?.cancelled(claim.image, reason: nil)
+            } catch is ToolCacheBuildStopped {
+                await self?.stoppedPartWay(claim.image)
             } catch let failure as ToolCacheBuildFailure {
                 await self?.recordFailure(claim.image, step: failure.step, reason: failure.reason, retryAfter: failure.retryAfter, contentKey: claim.prepared.contentKey, hint: failure.hint)
             } catch {
@@ -730,8 +781,96 @@ actor ToolCacheBuilds {
             task.cancel()
         }
         targets[claim.image]?.buildTask = nil
+        targets[claim.image]?.control = nil
         scheduleTimer()
         kickPrepare()
+    }
+
+    // After a suspend or a resume that failed: no failure and no backoff, and the next build picks it up from its record.
+    private func stoppedPartWay(_ image: String) {
+        cancelAttempt(image)
+        releaseGuard(image)
+        targets[image]?.phase = .due("stopped part way")
+    }
+
+    private func cancelAttempt(_ image: String) {
+        if var attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .running {
+            attempt.state = .cancelled
+            attempt.retryAt = nil
+            attempt.newImage = nil
+            attempt.newInode = nil
+            try? attempt.write(directory(image))
+        }
+    }
+
+    // Each suspended build of this process stops part way, the one in a place and one an earlier sand left: its builder
+    // goes with its saved state, and its new image and build record stay for the next build to pick up, as after a stop
+    // of a running build, with no backoff. Returns the names of the builds it stopped.
+    func stopSuspended() async -> [String] {
+        var stopped: [String] = []
+        for image in order {
+            guard let state = targets[image] else {
+                continue
+            }
+            if let task = state.buildTask {
+                guard let control = state.control else {
+                    continue
+                }
+                let first = control.stopSuspended()
+                if first || control.stopRequested {
+                    await task.value
+                }
+                if first {
+                    stopped.append(state.target.spec.name)
+                }
+                continue
+            }
+            if case .building = state.phase {
+                continue
+            }
+            if await stopLeftSuspended(image) {
+                stopped.append(state.target.spec.name)
+            }
+        }
+        return stopped
+    }
+
+    private func stopLeftSuspended(_ image: String) async -> Bool {
+        let files = ToolCacheFiles(image: image)
+        guard var record = ToolCacheBuildRecord.read(files.buildRecord), record.suspended else {
+            return false
+        }
+        var taken: ToolCacheGuard?
+        if targets[image]?.held == nil {
+            guard case .held(let held) = ToolCacheGuard.acquire(root: root, image: image, now: environment.now()) else {
+                return false
+            }
+            taken = held
+        }
+        defer { taken?.release() }
+        do {
+            try await environment.tart.delete(name: record.builderVM)
+        } catch {
+            guard (try? await environment.tart.status(name: record.builderVM)) == .missing else {
+                logger.warning("tool cache build of \(targets[image]?.target.spec.name ?? image): cannot delete its suspended builder \(record.builderVM): \(error.localizedDescription)")
+                return false
+            }
+        }
+        if let share = record.share.map(URL.init(fileURLWithPath:)), share.deletingLastPathComponent().standardizedFileURL == files.folder.standardizedFileURL,
+           files.isShare(share.lastPathComponent) {
+            try? FileManager.default.removeItem(at: share)
+        }
+        record.suspended = false
+        record.suspendedAt = nil
+        try? record.write(to: files.buildRecord)
+        cancelAttempt(image)
+        switch targets[image]?.phase {
+        case .preparing, .ready:
+            break
+        default:
+            targets[image]?.phase = .due("stopped part way")
+        }
+        return true
     }
 
     private func succeeded(_ image: String, lock: ToolCacheLock) {
@@ -786,13 +925,7 @@ actor ToolCacheBuilds {
         guard targets[image] != nil else {
             return
         }
-        if var attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .running {
-            attempt.state = .cancelled
-            attempt.retryAt = nil
-            attempt.newImage = nil
-            attempt.newInode = nil
-            try? attempt.write(directory(image))
-        }
+        cancelAttempt(image)
         if let prepared = targets[image]?.prepared, let target = targets[image]?.target {
             cycle(target).discard(prepared)
         }

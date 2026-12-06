@@ -11,7 +11,8 @@ protocol OnDemandRunnerEvents: Sendable {
     func rechecked(_ answer: JobRecheck) async -> Bool
     func booting() async
     func failed(stage: String, error: String) async
-    // A failure outside the VM, such as github.com out of the guest's reach, which never counts toward a park.
+    // A failure outside the VM, such as github.com out of the guest's reach, or a boot Apple's limit refused beside a
+    // suspended builder of sand's own, which never counts toward a park.
     func failedOutsideTheVM(stage: String, error: String) async
     func refused(_ refusal: TartSizeRefusal) async
     func pullRefused(_ refusal: PullRefused) async
@@ -41,6 +42,7 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
     case ipNotReady
     case sshNotReady
     case untrusted(String)
+    case refusedBesideSuspendedBuilder
 
     var description: String {
         switch self {
@@ -50,6 +52,8 @@ enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
             return "SSH to the VM did not become ready"
         case .untrusted(let reason):
             return "the VM could not be verified: \(reason)"
+        case .refusedBesideSuspendedBuilder:
+            return "Apple's limit of running macOS VMs refused the VM although a suspended tool cache build had left a macOS slot free"
         }
     }
 
@@ -94,6 +98,9 @@ struct OnDemandRunner: Sendable {
                 throw OnDemandRunnerError.sshNotReady
             case .untrusted(let reason):
                 throw OnDemandRunnerError.untrusted(reason)
+            case .refusedBesideSuspendedBuilder:
+                await lifecycle.limitRefusals.refusedBesideSuspendedBuilder()
+                throw OnDemandRunnerError.refusedBesideSuspendedBuilder
             }
             stage = "preRun"
             try await lifecycle.runPreRun(ssh: ssh)
@@ -123,6 +130,8 @@ struct OnDemandRunner: Sendable {
         } catch let download as RunnerDownloadError where download.isOutage {
             healthCheck?.cancel()
             await events.failedOutsideTheVM(stage: stage, error: download.localizedDescription)
+        } catch OnDemandRunnerError.refusedBesideSuspendedBuilder {
+            await events.failedOutsideTheVM(stage: stage, error: OnDemandRunnerError.refusedBesideSuspendedBuilder.localizedDescription)
         } catch {
             healthCheck?.cancel()
             await events.failed(stage: stage, error: error.localizedDescription)

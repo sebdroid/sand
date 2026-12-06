@@ -141,7 +141,8 @@ struct Runner: Sendable {
         scriptInput: ScriptInputHolder = ScriptInputHolder(),
         budget: RunBudget? = nil,
         toolCacheAttachment: ToolCacheAttachment = .flockOnly,
-        parking: WarmParking? = nil
+        parking: WarmParking? = nil,
+        limitRefusals: MacOSLimitRefusals = .shared
     ) {
         self.parking = parking
         self.tart = tart
@@ -170,7 +171,7 @@ struct Runner: Sendable {
         let vmLogger = Logger(label: "vm.\(logLabel)", minimumLevel: logLevel, sink: logSink)
         self.logger = logger
         self.vmLogger = vmLogger
-        self.lifecycle = VMLifecycle(
+        var lifecycle = VMLifecycle(
             tart: tart,
             config: config,
             imageRefresh: imageRefresh,
@@ -187,6 +188,8 @@ struct Runner: Sendable {
             vmLogger: vmLogger,
             sshFiles: sshFiles
         )
+        lifecycle.limitRefusals = limitRefusals
+        self.lifecycle = lifecycle
     }
 
     func run() async throws {
@@ -515,6 +518,12 @@ struct Runner: Sendable {
             await recordFailure("boot: \(OnDemandRunnerError.untrusted(reason))")
             await scheduleRestart(reason: .stageFailed("ssh verify"))
             await shutdownCoordinator.cleanup(reason: "ssh verify failed")
+            return .ran
+        case .refusedBesideSuspendedBuilder:
+            await lifecycle.limitRefusals.refusedBesideSuspendedBuilder()
+            await recordFailure("boot: \(OnDemandRunnerError.refusedBesideSuspendedBuilder)", counts: .uncounted)
+            await scheduleRestart(reason: .ipNotReady)
+            await shutdownCoordinator.cleanup(reason: "refused at Apple's limit")
             return .ran
         }
         if let drain, await drain.draining {
@@ -880,7 +889,7 @@ struct Runner: Sendable {
     }
 
     // A failure counts from the clone on, unless it is GitHub's answer or the VM had already worked. counts is given
-    // only for a health check, whose failure is the VM's own at any stage, and for an outage outside the VM.
+    // only for a health check, whose failure is the VM's own at any stage, and for a failure outside the VM.
     private func recordFailure(_ text: String, counts: ParkCount? = nil) async {
         guard let ticket = attempt.ticket, !Task.isCancelled else {
             return

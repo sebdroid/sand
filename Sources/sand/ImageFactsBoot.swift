@@ -40,7 +40,7 @@ struct ImageFactsBoot: Sendable {
             switch try await lifecycle.boot(name: vm, attachments: attachments) {
             case .ready:
                 break
-            case .ipNotReady:
+            case .ipNotReady, .refusedBesideSuspendedBuilder:
                 failure = "the VM did not come up: tart run ended before it was ready, or it got no IP address"
             case .sshNotReady:
                 failure = "SSH to the VM did not answer"

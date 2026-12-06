@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-enum GuestOS: String, Sendable, CaseIterable {
+enum GuestOS: String, Codable, Sendable, CaseIterable {
     case macos
     case linux
 

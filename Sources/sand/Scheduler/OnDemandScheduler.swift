@@ -969,7 +969,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             logger: hostLogger
         )
         let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles, runnerTrees: environment.runnerCache.trees)
-        let lifecycle = VMLifecycle(
+        var lifecycle = VMLifecycle(
             tart: tart,
             config: route.runnerConfig,
             imageRefresh: environment.imageRefresh?.refreshes(route.source) == true ? environment.imageRefresh : nil,
@@ -986,6 +986,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             vmLogger: environment.logger("vm.\(vm)"),
             sshFiles: environment.sshFiles
         )
+        lifecycle.limitRefusals = environment.toolCachePlacer?.limitRefusals ?? .shared
         let isOrganization: Bool
         if case .organization = boot.scope {
             isOrganization = true

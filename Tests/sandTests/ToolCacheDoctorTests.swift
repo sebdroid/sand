@@ -172,6 +172,56 @@ struct ToolCacheDoctorTests {
         #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left \(rig.files.stem).build.json, \(rig.files.stem).new-x.img, \(rig.files.stem).new-y.img; the next start removes them")
     }
 
+    // A drain to stop or a stop leaves the builder suspended with its share, which the next start resumes.
+    @Test func aBuilderLeftSuspendedIsNamedAndItsShareIsNotLeftover() throws {
+        let rig = try CycleRig()
+        let newImage = rig.files.newImage("x")
+        try Data().write(to: URL(fileURLWithPath: newImage))
+        let share = rig.files.folder.appendingPathComponent("\(rig.files.stem).share-x")
+        try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
+        var record = ToolCacheBuildRecord(
+            fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
+            newImage: newImage, stepsDone: ["prepare", "tool 1"], stepRunning: "tool 2", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
+        )
+        record.suspended = true
+        record.suspendedAt = Date(timeIntervalSince1970: 3_600)
+        record.suspends = 2
+        record.suspendedSeconds = 5_400
+        record.share = share.path
+        try record.write(to: rig.files.buildRecord)
+        let state = ToolCacheSuspension.Order.stateFile(tartHome: rig.tartHome, vm: rig.builderVM)
+        try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("saved".utf8).write(to: state)
+        #expect(rig.files.isShare(share.lastPathComponent))
+
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): the builder \(rig.builderVM) is suspended at tool 2 since 1970-01-01T01:00:00Z (2 suspends, 1h 30m suspended in all), with \(rig.files.stem).new-x.img and its saved state on disk; the next start resumes it")
+
+        // Without its saved state the builder is booted afresh, and the share goes.
+        try FileManager.default.removeItem(at: state)
+        #expect(try report(rig).lines.suffix(2) == [
+            "tool cache image \(rig.image): a build stopped part way at tool 2 left \(rig.files.stem).new-x.img with 1 steps done; the next build picks it up from its build record",
+            "tool cache image \(rig.image): a stopped build left \(share.lastPathComponent); the next start removes them",
+        ])
+    }
+
+    @Test func aRunningBuildWhoseBuilderIsSuspendedSaysSo() throws {
+        let rig = try CycleRig()
+        guard case .held(let held) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
+            throw CancellationError()
+        }
+        defer { held.release() }
+        held.builderStarts()
+        var record = ToolCacheBuildRecord(
+            fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
+            newImage: rig.files.newImage("x"), startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
+        )
+        record.suspended = true
+        record.suspendedAt = Date(timeIntervalSince1970: 3_600)
+        try record.write(to: rig.files.buildRecord)
+
+        #expect(try report(rig).lines.contains { $0.hasPrefix("tool cache image \(rig.image): a build is running in pid \(getpid()) (builder VM \(rig.builderVM), started ") && $0.hasSuffix(", suspended since 1970-01-01T01:00:00Z)") })
+    }
+
     @Test func aTokenFileOthersCanReadIsAWarning() throws {
         let rig = try CycleRig()
         let token = try writeTempFile(contents: "ghp_x")

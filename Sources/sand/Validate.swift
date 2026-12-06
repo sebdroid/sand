@@ -54,6 +54,7 @@ struct Validate: ParsableCommand {
         }
         if !failed {
             let notes = unbuildable(config, detector: detector).filter { !$0.isWarning }.map { "- [info] \($0.text)" }
+                + suspensionLines(config, detector: detector).map { "- [info] \($0)" }
             for block in [RouteTable.runnerCacheLines(config, only: only), RouteTable.toolCacheLines(config, only: only, guest: detector.guest(for:)) + notes] where !block.isEmpty {
                 print("")
                 block.forEach { print($0) }
@@ -94,6 +95,12 @@ struct Validate: ParsableCommand {
         ToolCacheBuilds.unbuildable(
             config: config, only: only, guest: detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: detector, now: Date()
         )
+    }
+
+    func suspensionLines(
+        _ config: Config, detector: GuestOSDetector, stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+    ) -> [String] {
+        ToolCacheSuspension.statusLines(config: config, guest: detector.guest(for:), store: .standard(root: ToolCacheGuard.root(stateDirectory: stateDirectory)))
     }
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.

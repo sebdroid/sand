@@ -302,6 +302,8 @@ private func label(_ outcome: BootOutcome) -> String {
         "sshNotReady"
     case .untrusted:
         "untrusted"
+    case .refusedBesideSuspendedBuilder:
+        "refusedBesideSuspendedBuilder"
     }
 }
 

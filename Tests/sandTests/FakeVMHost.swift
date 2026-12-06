@@ -10,6 +10,8 @@ import Testing
 /// in it, as Tart's VMDirectory.delete does, so a tool cache clone inside it goes with the VM.
 /// With `endTartRun`, a `tart run` the rule picks ends at once with tart's words on stderr, and `tart ip` for that VM
 /// waits until it is cancelled, as Tart does when it refuses an attached disk.
+/// `tart suspend` saves a tracked VM: its `tart run` ends and `tart list` shows it suspended until it runs again. A
+/// `tart run --suspendable` reports its own end, as a real process does.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
     typealias CommandHandler = @Sendable (_ remote: String, _ call: Int) async throws -> ProcessResult
@@ -26,6 +28,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
     private var ipHandlers: [Int: ExecHandler] = [:]
     private var tartHooks: [String: TartHook] = [:]
+    private var tartAnswers: [String: @Sendable ([String]) async throws -> ProcessResult] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
     private var vms: [String: Bool] = [:]
@@ -125,6 +128,15 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { startHandlers.append((match, handler)) }
     }
 
+    /// Answers every call of a tart subcommand, such as "ip" or "exec", in place of the fake, with its arguments.
+    func answerTart(_ subcommand: String, _ handler: @escaping @Sendable ([String]) async throws -> ProcessResult) {
+        lock.withLock { tartAnswers[subcommand] = handler }
+    }
+
+    func isSuspended(_ name: String) -> Bool {
+        lock.withLock { suspendedVMs.contains(name) }
+    }
+
     /// Runs before the fake answers a tart subcommand, such as "pull" or "clone".
     func onTart(_ subcommand: String, _ hook: @escaping TartHook) {
         lock.withLock { tartHooks[subcommand] = hook }
@@ -221,18 +233,23 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                 }
                 endedEarly.remove(name)
                 vmRunning = true
+                suspendedVMs.remove(name)
                 if tracksClones {
                     vms[name] = true
                 }
                 return nil
             }
+            let reportsEnd = arguments.contains("--suspendable")
+            let ended: @Sendable () -> Bool = { [self] in !isRunning(name) }
             if let refusal {
+                let refusedEnded: @Sendable () -> Bool = { true }
                 return ProcessHandle(
                     waitAsync: { [self] in
                         lock.withLock { _ = earlyEndSeen.insert(name) }
                         throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: refusal, command: ["tart"] + arguments)
                     },
-                    terminate: {}
+                    terminate: {},
+                    hasEnded: reportsEnd ? refusedEnded : nil
                 )
             }
             return ProcessHandle(
@@ -247,7 +264,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                     }
                     return succeeded()
                 },
-                terminate: {}
+                terminate: {},
+                hasEnded: reportsEnd ? ended : nil
             )
         }
         let remote = arguments.last ?? ""
@@ -287,7 +305,18 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         if let failure {
             throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: failure, command: ["tart"] + arguments)
         }
+        if let answer = lock.withLock({ tartAnswers[subcommand] }) {
+            return try await answer(arguments)
+        }
         switch subcommand {
+        case "suspend":
+            if tracksClones, let name {
+                lock.withLock {
+                    vms[name] = false
+                    suspendedVMs.insert(name)
+                }
+            }
+            return succeeded()
         case "pull":
             if let name {
                 lock.withLock { _ = ociImages?.insert(name) }

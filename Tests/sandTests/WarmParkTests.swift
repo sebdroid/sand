@@ -82,6 +82,15 @@ private func exitFailure(_ code: Int32, stderr: String = "") -> ProcessRunnerErr
     .failed(exitCode: code, stdout: "", stderr: stderr, command: ["ssh"])
 }
 
+private let limitRefusal = "Error: Domain=VZErrorDomain Code=6 VirtualMachineLimitExceeded"
+
+/// What `tart list` shows beside the warm VM: a suspended builder of sand's own when asked, and macOS VMs it did not start.
+private func listing(builderSuspended: Bool, othersRunning: Int) -> String {
+    let builder = builderSuspended ? [#"{"Name":"\#(ToolCacheBuildSpec.builderPrefix)0a1b2c3d4e5f","Running":false,"State":"suspended"}"#] : []
+    let others = (0..<othersRunning).map { #"{"Name":"by-hand-\#($0)","Running":true,"State":"running"}"# }
+    return "[" + (builder + others).joined(separator: ",") + "]"
+}
+
 private func failing(_ error: ProcessRunnerError) -> ProcessHandle {
     ProcessHandle(waitAsync: { throw error }, terminate: {})
 }
@@ -159,7 +168,8 @@ private final class WarmParkHarness: Sendable {
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
         restartBackoff: RestartBackoffPolicy = RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
-        book: TypeParks? = nil
+        book: TypeParks? = nil,
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
     ) -> Runner {
         let quiet = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: host, logger: quiet)
@@ -221,7 +231,8 @@ private final class WarmParkHarness: Sendable {
             drain: drain,
             restartBackoff: restartBackoff,
             budget: budget,
-            parking: WarmParking(parks: book ?? parks, unit: unit, listenUnit: listenUnit)
+            parking: WarmParking(parks: book ?? parks, unit: unit, listenUnit: listenUnit),
+            limitRefusals: limitRefusals
         )
     }
 
@@ -278,6 +289,46 @@ struct WarmParkTests {
         #expect(host.runCount("slot") == 3)
         #expect(h.lines.count("[warning] sand.park runners entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address); it boots nothing until \(ParkText.reload)") == 1)
         #expect(h.lines.count("[info] host.slot not booting slot: runners entry slot is parked") == 1)
+        await h.stop(task)
+    }
+
+    // Apple's limit refused the boot in a slot that sand's own suspended builder should have left free.
+    @Test func warmBootsRefusedAtTheLimitBesideASuspendedBuilderParkNothing() async throws {
+        let h = try WarmParkHarness(rules: [Self.slot: .standard])
+        let host = h.host("slot")
+        host.answerTart("list") { _ in succeeded(listing(builderSuspended: true, othersRunning: 0)) }
+        host.endTartRun(stderr: limitRefusal) { _ in true }
+        let refusals = MacOSLimitRefusals()
+        let stops = Box(0)
+        refusals.onRefusedBesideSuspendedBuilder { stops.update { $0 += 1 } }
+
+        let task = h.start(h.runner(host, kind: .script("run-agent"), unit: Self.slot, limitRefusals: refusals))
+        try await waitUntil("four refused boots") { host.runCount("slot") >= 4 }
+        await h.stop(task)
+        #expect(stops.get >= 3)
+
+        #expect(await h.parks.all().isEmpty)
+        #expect(await h.parks.failed(Self.slot, vm: "x", error: "e") == nil)
+        #expect(await h.parks.failed(Self.slot, vm: "y", error: "e") == nil)
+        #expect(h.lines.count("Apple's limit of running macOS VMs refused it although a suspended tool cache build had left a macOS slot free") >= 3)
+    }
+
+    @Test(arguments: [(false, 0), (true, 2)])
+    func warmBootsRefusedAtTheLimitOtherwiseCount(builderSuspended: Bool, othersRunning: Int) async throws {
+        let h = try WarmParkHarness(rules: [Self.slot: .standard])
+        let host = h.host("slot")
+        host.answerTart("list") { _ in succeeded(listing(builderSuspended: builderSuspended, othersRunning: othersRunning)) }
+        host.endTartRun(stderr: limitRefusal) { _ in true }
+        let refusals = MacOSLimitRefusals()
+        let stops = Box(0)
+        refusals.onRefusedBesideSuspendedBuilder { stops.update { $0 += 1 } }
+
+        let task = h.start(h.runner(host, kind: .script("run-agent"), unit: Self.slot, limitRefusals: refusals))
+        try await h.waitForPark(Self.slot)
+
+        #expect(host.runCount("slot") == 3)
+        #expect(stops.get == 0)
+        #expect(h.lines.count("[warning] sand.park runners entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address)") == 1)
         await h.stop(task)
     }
 
