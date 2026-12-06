@@ -43,6 +43,10 @@ enum RouteTable {
             header += ", polls every \(config.pollInterval(for: server))"
             lines += ["", header] + block(rows.map { ($0, $0.targetsText) }, memory: routeMemory)
         }
+        let shared = sharedTargetLines(config, routes: routes)
+        if !shared.isEmpty {
+            lines += ["", "shared targets"] + shared
+        }
         let runners = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }
         if !runners.isEmpty {
             let rows = runners.map { index, runner -> (RunnerRoute, String) in
@@ -173,6 +177,22 @@ enum RouteTable {
         }
         let nameWidth = rows.map(\.name.count).max() ?? 0
         return rows.map { "  \(pad($0.name, nameWidth))  \($0.text)" }
+    }
+
+    private static func sharedTargetLines(_ config: Config, routes: [RunnerRoute]) -> [String] {
+        let rows = config.sharedTargets(routes: routes).map { shared -> (place: String, text: String) in
+            let host = URLComponents(string: shared.webURL)?.host ?? shared.webURL
+            let name = { (index: Int) in config.github[index].resolvedName ?? "github[\(index)]" }
+            let warm = shared.entries.filter { !shared.onDemand.contains($0) }.map(name)
+            let text = if let booting = shared.onDemand.first {
+                "\(name(booting)) boots VMs for its jobs; \(ConfigValidator.prose(warm)) \(warm.count == 1 ? "keeps" : "keep") warm runners only"
+            } else {
+                "no entry boots VMs for its jobs; \(ConfigValidator.prose(warm)) keep warm runners only"
+            }
+            return ("\(shared.target) on \(host)", text)
+        }
+        let width = rows.map(\.place.count).max() ?? 0
+        return rows.map { "  \(pad($0.place, width))  \($0.text)" }
     }
 
     private static func caps(_ route: RunnerRoute) -> String {

@@ -81,8 +81,10 @@ enum JobRouting {
         return job.labels.allSatisfy { offered.contains($0.lowercased()) }
     }
 
+    // A type that two entries list on one target ties on labels and type. The route that boots on demand wins, since
+    // the other entry's idle runners still serve the job, and its busy ones would leave the job waiting.
     private static func isPreferred(_ lhs: DemandRoute, _ rhs: DemandRoute) -> Bool {
-        (lhs.labels.count, lhs.typeIndex, lhs.index) < (rhs.labels.count, rhs.typeIndex, rhs.index)
+        (lhs.labels.count, lhs.typeIndex, lhs.onDemand ? 0 : 1, lhs.index) < (rhs.labels.count, rhs.typeIndex, rhs.onDemand ? 0 : 1, rhs.index)
     }
 
     private static func groupName(route: DemandRoute, groups: OrganizationGroups?) -> String {

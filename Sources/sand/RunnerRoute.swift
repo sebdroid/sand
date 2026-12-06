@@ -132,6 +132,70 @@ extension Config {
     }
 }
 
+struct SharedTarget: Sendable, Equatable {
+    enum Kind: String, Sendable {
+        case organization, repository
+    }
+
+    let kind: Kind
+    let target: String
+    let webURL: String
+    let entries: [Int]
+    // Entries whose App lists no entry with the repository, so that App's queue gives its jobs to the organization.
+    let throughOrganization: [Int]
+    let onDemand: [Int]
+}
+
+extension Config {
+    func sharedTargets(routes: [RunnerRoute]) -> [SharedTarget] {
+        let hosts = github.map { try? GitHubHost(serverUrl: $0.serverUrl).webURL }
+        var found: [(kind: SharedTarget.Kind, target: String, webURL: String, entries: [Int])] = []
+        for (index, server) in github.enumerated() {
+            guard let webURL = hosts[index] else {
+                continue
+            }
+            for (kind, targets) in [(SharedTarget.Kind.organization, server.organizations), (.repository, server.repositories)] {
+                for target in targets {
+                    if let position = found.firstIndex(where: { $0.kind == kind && $0.webURL == webURL && $0.target.lowercased() == target.lowercased() }) {
+                        if !found[position].entries.contains(index) {
+                            found[position].entries.append(index)
+                        }
+                    } else {
+                        found.append((kind, target, webURL, [index]))
+                    }
+                }
+            }
+        }
+        return found.compactMap { shared in
+            let lowered = shared.target.lowercased()
+            var through: [Int] = []
+            if shared.kind == .repository {
+                let owner = JobRouting.owner(of: lowered)
+                let listingApps = shared.entries.map { github[$0].app }
+                through = github.indices.filter { index in
+                    hosts[index] == shared.webURL && !listingApps.contains(github[index].app)
+                        && github[index].organizations.contains { $0.lowercased() == owner }
+                }
+            }
+            let entries = (shared.entries + through).sorted()
+            guard entries.count > 1 else {
+                return nil
+            }
+            let onDemand = entries.filter { entry in
+                let viaOrganization = shared.kind == .organization || through.contains(entry)
+                let name = viaOrganization ? JobRouting.owner(of: lowered) : lowered
+                return routes.contains { route in
+                    guard case let .runnerType(_, server, _) = route.source, server == entry, route.isOnDemand else {
+                        return false
+                    }
+                    return (viaOrganization ? route.organizations : route.repositories).contains { $0.lowercased() == name }
+                }
+            }
+            return SharedTarget(kind: shared.kind, target: shared.target, webURL: shared.webURL, entries: entries, throughOrganization: through, onDemand: onDemand)
+        }
+    }
+}
+
 // A warm VM of a runner-type route, run by the loop a runners entry uses. Its VM is <type>-warm<n>, numbered
 // from 1 per type over the whole file, so --only never renumbers it.
 struct WarmRouteRunner: Sendable {
