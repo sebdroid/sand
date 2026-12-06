@@ -55,21 +55,7 @@ struct KeyCommandSignalTests {
         let pidFile = directory.appendingPathComponent("sleep.pid")
         let log = directory.appendingPathComponent("sand.log")
         let config = directory.appendingPathComponent("sand.yml")
-        let yaml = """
-        runners:
-          - name: mac-1
-            vm:
-              source:
-                type: local
-                name: golden
-            provisioner:
-              type: github
-              config:
-                appId: 1
-                organization: acme
-                runnerName: mac-1
-                privateKeyCommand: ['/bin/sh', '-c', '/bin/sleep 600 & echo $! > "$1"; wait', 'sh', '\(pidFile.path)']
-        """
+        let yaml = ConfigYAML.githubWarm(key: "privateKeyCommand: \(ConfigYAML.list(["/bin/sh", "-c", "/bin/sleep 600 & echo $! > \"$1\"; wait", "sh", pidFile.path]))")
         try yaml.write(to: config, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
 
@@ -301,12 +287,7 @@ struct PrepareProcessTests {
 
     private func config(in directory: URL, source: String) throws -> URL {
         let config = directory.appendingPathComponent("sand.yml")
-        try """
-            runners:
-              - name: mac-1
-                vm: { source: \(source) }
-                provisioner: { type: script, config: { run: "true" } }
-            """.write(to: config, atomically: true, encoding: .utf8)
+        try ConfigYAML.script(vm: "{ source: \(source) }").write(to: config, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
         return config
     }
@@ -373,7 +354,7 @@ struct PrepareProcessTests {
         #expect(process.terminationReason == .exit && process.terminationStatus == 0)
         #expect(lines.filter { $0.contains(Prepare.dryRunNotice) }.count == (noticed ? 1 : 0), "\(lines)")
         #expect(lines.contains { $0.contains("=== sand prepare start ===") })
-        #expect(lines.contains { $0.contains("prepare: local source golden for mac-1; skipping registry pull") })
+        #expect(lines.contains { $0.contains("prepare: local source golden for box; skipping registry pull") })
         #expect(lines.contains { $0.contains("prepare complete") })
         #expect(!lines.contains { $0.contains("dry-run:") || $0.contains("sand run start") })
     }

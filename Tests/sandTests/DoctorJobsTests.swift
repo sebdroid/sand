@@ -258,12 +258,7 @@ struct DoctorJobsTests {
     }
 
     @Test func aConfigWithoutGithubEntriesHasNothingToRead() async throws {
-        let fixture = try DemandFixture("""
-        runners:
-          - name: lint
-            vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
-            provisioner: { type: script, config: { run: ./lint.sh } }
-        """)
+        let fixture = try DemandFixture(ConfigYAML.script("lint", type: "ubuntu", vm: "{ source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }", run: "./lint.sh"))
 
         let (lines, issues) = await run(fixture)
 

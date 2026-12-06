@@ -180,14 +180,7 @@ struct OnDemandCleanupTests {
 
     @Test func aWarmOnlySchedulerReturnsOnceItsRecordsAreCleanedUp() async throws {
         let f = try await SchedulerFixture(
-            yaml: """
-                runners:
-                  - name: mac-warm
-                    vm: { source: { type: local, name: golden } }
-                    provisioner:
-                      type: github
-                      config: { appId: 1, organization: ios, privateKeyPath: /dev/null, runnerName: mac-warm }
-                """,
+            yaml: ConfigYAML.githubWarm("mac"),
             clientEntries: [],
             state: OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1)]),
             sleep: { _ in try await Task.sleep(nanoseconds: 2_000_000) }

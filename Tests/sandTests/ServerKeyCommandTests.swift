@@ -56,14 +56,10 @@ struct ServerKeyCommandTests {
         #expect(try messages("    privateKeyCommand: [sand-no-such-program-4b1d]\n").isEmpty)
     }
 
-    @Test func theUnknownKeyCheckKnowsTheCommandInBothPlaces() throws {
+    @Test func theUnknownKeyCheckKnowsTheCommand() throws {
         let yaml = Self.types + """
             github:
               - { appId: 1, privateKeyCommand: [/bin/echo], organizations: [acme] }
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: [/bin/echo], runnerName: mac } }
             """
         #expect(ConfigKeys.issues(yaml: yaml).isEmpty)
         #expect(try Config.load(path: writeTempFile(contents: yaml).path).keyIssues.isEmpty)
@@ -97,24 +93,15 @@ struct ServerKeyCommandTests {
         #expect(issues.first?.message.hasPrefix("\(path) can be changed by other users (mode 664) and sets privateKeyCommand") == true)
     }
 
-    @Test func aRunnersEntryAndAServerWithOneCommandShareOneKeyAndOneLine() async throws {
+    @Test func twoServersWithOneCommandShareOneKeyAndOneLine() async throws {
         let command = ["/bin/sh", "-c", "echo nope >&2; exit 3"]
-        let config = try load("""
-              - name: work
-                appId: 1
-                privateKeyCommand: [/bin/sh, -c, "echo nope >&2; exit 3"]
-                organizations: [acme]
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyCommand: [/bin/sh, -c, "echo nope >&2; exit 3"], runnerName: mac } }
-            """)
+        let config = try ConfigYAML.load(ConfigYAML.githubPair(key: "privateKeyCommand: \(ConfigYAML.list(command))"))
         let uses = GitHubAppKeys.uses(in: config)
-        #expect(uses == [.init(source: .command(command), owners: [.runner("mac"), .server("github work")])])
+        #expect(uses == [.init(source: .command(command), owners: [.server("github work"), .server("github other")])])
         let failure = await #expect(throws: GitHubAppKeys.LoadFailure.self) {
             _ = try await GitHubAppKeys.load(uses)
         }
-        #expect(failure?.description == "runner mac: provisioner.config.privateKeyCommand: /bin/sh exited with status 3 (it wrote 5 bytes to standard error, not shown) (also used by github work)")
+        #expect(failure?.description == "github work: privateKeyCommand: /bin/sh exited with status 3 (it wrote 5 bytes to standard error, not shown) (also used by github other)")
 
         let serverOnly = try #require(GitHubAppKeys.uses(in: try load("  - { name: work, appId: 1, privateKeyCommand: [/bin/sh, -c, \"exit 3\"], organizations: [acme] }\n")).first)
         let serverFailure = await #expect(throws: GitHubAppKeys.LoadFailure.self) {

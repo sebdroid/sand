@@ -294,54 +294,23 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
 
 @Suite(.removesTemporaryFolders) struct GitHubJITConfigRegistrationKeyTests {
     private func load(registration: String?) throws -> GitHubProvisionerConfig? {
-        let yaml = """
-        runners:
-          - name: runner-1
-            vm:
-              source:
-                type: oci
-                image: ghcr.io/acme/vm:latest
-            provisioner:
-              type: github
-              config:
-                appId: 42
-                organization: acme
-                privateKeyPath: ~/key.pem
-                runnerName: runner-1
-        \(registration.map { "        registration: \($0)" } ?? "")
-        """
-        return try Config.load(path: writeTempFile(contents: yaml).path).runners.first?.provisioner.github
+        let yaml = ConfigYAML.githubWarm(
+            vm: "{ source: { type: oci, image: ghcr.io/acme/vm:latest } }",
+            key: "privateKeyPath: ~/key.pem",
+            serverKeys: registration.map { ["registration: \($0)"] } ?? []
+        )
+        return try ConfigYAML.load(yaml).warmRouteRunners().first?.config.provisioner.github
     }
 
     private func issues(registration: GitHubProvisionerConfig.Registration?) throws -> [ConfigValidationIssue] {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-        let github = GitHubProvisionerConfig(
-            appId: 1,
-            organization: "acme",
-            repository: nil,
-            privateKeyPath: keyURL.path,
-            runnerName: "runner-1",
-            extraLabels: nil,
-            registration: registration
+        let yaml = ConfigYAML.githubWarm(
+            vm: "{ source: { type: oci, image: ghcr.io/acme/vm:latest } }",
+            key: "privateKeyPath: \(keyURL.path)",
+            serverKeys: registration.map { ["registration: \($0.rawValue)"] } ?? []
         )
-        let runner = Config.RunnerConfig(
-            name: "runner-1",
-            vm: Config.VM(
-                source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
-                hardware: nil,
-                mounts: [],
-                run: .default,
-                diskSizeGb: nil,
-                ssh: .standard
-            ),
-            provisioner: Config.Provisioner(type: .github, script: nil, github: github),
-            preRun: nil,
-            postRun: nil,
-            stopAfter: nil,
-            healthCheck: nil
-        )
-        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
+        return ConfigValidator().validate(try ConfigYAML.load(yaml))
     }
 
     @Test func registrationDefaultsToJIT() throws {
@@ -369,9 +338,10 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("fixtures/sample_full_config.yml")
+            .appendingPathComponent("fixtures/sample_runner_types_full_config.yml")
         let config = try Config.load(path: fixture.path)
-        #expect(config.runners.compactMap(\.provisioner.github).map(\.registration) == [.jit])
+        #expect(config.github.map(\.registration) == [.jit, nil])
+        #expect(config.github[0].overrides.map(\.registration) == [.jit])
     }
 
     @Test(arguments: [nil, GitHubProvisionerConfig.Registration.jit])
@@ -383,7 +353,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
         #expect(try issues(registration: .token) == [
             ConfigValidationIssue(
                 severity: .warning,
-                message: "runner runner-1: provisioner.config.registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."
+                message: "github github.com: registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."
             )
         ])
     }
