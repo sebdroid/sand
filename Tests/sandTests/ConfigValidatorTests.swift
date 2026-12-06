@@ -381,4 +381,65 @@ struct ConfigValidatorTests {
             #expect(try messages("host: { memory: { liveCheck: \(value) } }\n").isEmpty)
         }
     }
+
+    private func parkIssues(_ yaml: String) throws -> [ConfigValidationIssue] {
+        let config = try Config.load(path: writeTempFile(contents: yaml).path)
+        return ConfigValidator().validate(config).filter { $0.message.contains("park") }
+    }
+
+    private static let scriptRunner = "vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: \"true\" } }"
+
+    @Test func parkKeysAreValidated() throws {
+        let found = try parkIssues("""
+            defaults:
+              parkAfter: 0
+            runnerTypes:
+              - { name: a, vm: { source: { type: local, name: golden } }, parkAfter: -1 }
+              - { name: b, vm: { source: { type: local, name: golden } }, parkAfter: 1.5 }
+              - { name: c, vm: { source: { type: local, name: golden } }, parkFor: x }
+              - { name: d, vm: { source: { type: local, name: golden } }, parkAfter: 4, parkFor: 2h }
+              - { name: e, vm: { source: { type: local, name: golden } }, parkAfter: never }
+              - { name: f, vm: { source: { type: local, name: golden } }, parkFor: reload }
+            github:
+              - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
+            runners:
+              - { name: mac, \(Self.scriptRunner), parkAfter: soon }
+              - { name: lin, \(Self.scriptRunner), parkAfter: 1, parkFor: 1d }
+            """)
+
+        #expect(found == [
+            .init(severity: .error, message: "runner mac: parkAfter must be a whole number greater than 0 or never, not 'soon'."),
+            .init(severity: .error, message: "defaults: parkAfter must be a whole number greater than 0 or never, not '0'."),
+            .init(severity: .error, message: "runnerType a: parkAfter must be a whole number greater than 0 or never, not '-1'."),
+            .init(severity: .error, message: "runnerType b: parkAfter must be a whole number greater than 0 or never, not '1.5'."),
+            .init(severity: .error, message: "runnerType c: parkFor must be reload or an interval, not 'x'. An interval is \(ConfigDuration.acceptedForms)"),
+        ])
+    }
+
+    @Test func parkKeysWarnWithStopAfterAndNever() throws {
+        let found = try parkIssues("""
+            defaults:
+              parkAfter: never
+              parkFor: 1h
+            runnerTypes:
+              - { name: a, vm: { source: { type: local, name: golden } }, parkFor: 30m }
+              - { name: b, vm: { source: { type: local, name: golden } }, parkAfter: 3, parkFor: 30m }
+              - { name: c, vm: { source: { type: local, name: golden } }, stopAfter: 10, parkAfter: 4 }
+              - { name: e, vm: { source: { type: local, name: golden } }, parkAfter: never }
+            github:
+              - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
+            runners:
+              - { name: mac, \(Self.scriptRunner), stopAfter: 2, parkFor: 10m }
+              - { name: lin, \(Self.scriptRunner), parkAfter: never, parkFor: 10m }
+              - { name: box, \(Self.scriptRunner), stopAfter: 2 }
+            """)
+
+        #expect(found == [
+            .init(severity: .warning, message: "runner mac: parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."),
+            .init(severity: .warning, message: "runner lin: parkFor has no effect, since parkAfter is never."),
+            .init(severity: .warning, message: "defaults: parkFor has no effect, since parkAfter is never."),
+            .init(severity: .warning, message: "runnerType a: parkFor has no effect, since parkAfter is never."),
+            .init(severity: .warning, message: "runnerType c: parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."),
+        ])
+    }
 }

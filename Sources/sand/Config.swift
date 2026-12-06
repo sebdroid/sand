@@ -656,6 +656,8 @@ struct Config: Decodable, Sendable {
         let warm: Int?
         let maxRunners: Int?
         let idleTimeout: String?
+        let parkAfter: String?
+        let parkFor: String?
 
         init(
             name: String,
@@ -667,7 +669,9 @@ struct Config: Decodable, Sendable {
             healthCheck: HealthCheck?,
             warm: Int? = nil,
             maxRunners: Int? = nil,
-            idleTimeout: String? = nil
+            idleTimeout: String? = nil,
+            parkAfter: String? = nil,
+            parkFor: String? = nil
         ) {
             self.name = name
             self.vm = vm
@@ -679,10 +683,17 @@ struct Config: Decodable, Sendable {
             self.warm = warm
             self.maxRunners = maxRunners
             self.idleTimeout = idleTimeout
+            self.parkAfter = parkAfter
+            self.parkFor = parkFor
         }
 
         var resolvedWarm: Int {
             warm ?? 1
+        }
+
+        // A runners entry does not read defaults, which resolve only into runner types.
+        var park: ParkRule? {
+            ParkRule(after: parkAfter, for: parkFor)
         }
 
         var resolvedMaxRunners: Int {
@@ -779,7 +790,9 @@ struct Config: Decodable, Sendable {
                 healthCheck: runner.healthCheck,
                 warm: runner.warm,
                 maxRunners: runner.maxRunners,
-                idleTimeout: runner.idleTimeout
+                idleTimeout: runner.idleTimeout,
+                parkAfter: runner.parkAfter,
+                parkFor: runner.parkFor
             )
         }
         let expandedDefaults = defaults.map { defaults in
@@ -789,7 +802,9 @@ struct Config: Decodable, Sendable {
                 postRun: defaults.postRun,
                 healthCheck: defaults.healthCheck,
                 extraLabels: defaults.extraLabels,
-                idleTimeout: defaults.idleTimeout
+                idleTimeout: defaults.idleTimeout,
+                parkAfter: defaults.parkAfter,
+                parkFor: defaults.parkFor
             )
         }
         let expandedTypes = runnerTypes.map { type in
@@ -802,7 +817,9 @@ struct Config: Decodable, Sendable {
                 extraLabels: type.extraLabels,
                 maxRunners: type.maxRunners,
                 idleTimeout: type.idleTimeout,
-                stopAfter: type.stopAfter
+                stopAfter: type.stopAfter,
+                parkAfter: type.parkAfter,
+                parkFor: type.parkFor
             )
         }
         let expandedGitHub = github.map { server in

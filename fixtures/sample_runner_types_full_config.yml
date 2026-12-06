@@ -50,6 +50,8 @@ defaults:
     delay: 60
   extraLabels: [office]
   idleTimeout: 5m   # how long an on-demand VM may wait for a job before sand removes it
+  parkAfter: 3   # failed VMs in a row before a type boots nothing more; never turns it off
+  parkFor: reload   # or an interval, such as 30m, after which the type tries again
 
 # One entry per kind of VM. The name becomes a runner label and the prefix of its VMs' names,
 # and list order breaks ties when a job's labels match several types.
@@ -78,6 +80,7 @@ runnerTypes:
       guest: linux
       toolCache: { enabled: false }   # Linux guests never get the clone; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
+    parkFor: 30m
   - name: ubuntu-agent   # for the script entry below, so no server offers it
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed

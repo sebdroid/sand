@@ -279,4 +279,64 @@ struct ConfigTests {
         #expect(CorePlan(config: types, detector: detector, host: HostFacts(physicalMb: 24576, cores: 8)).warm.map(\.cores) == [nil, 6, 4])
         #expect(try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_sizing.yml").path).coreLimit(on: HostFacts(physicalMb: 24576, cores: 8)) == nil)
     }
+
+    @Test func parkKeysResolveFromDefaultsTypesAndEntries() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+            defaults:
+              parkAfter: 5
+            runnerTypes:
+              - name: macos-26
+                vm: { source: { type: local, name: golden } }
+                parkFor: 30m
+              - name: ubuntu
+                vm: { source: { type: local, name: golden } }
+                parkAfter: 2
+            github:
+              - appId: 1
+                privateKeyPath: /k.pem
+                organizations: [acme]
+                offers: [macos-26]
+                overrides: [{ runnerType: macos-26, warm: 1 }]
+            script:
+              - { name: agent, runnerType: ubuntu, run: agent start }
+            runners:
+              - name: mac
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+                parkAfter: never
+              - name: plain
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+            """).path)
+
+        #expect(config.resolvedRunnerTypes.map(\.park) == [
+            ParkRule(after: 5, duration: .seconds(1_800)),
+            ParkRule(after: 2, duration: nil),
+        ])
+        #expect(config.runners.map(\.park) == [ParkRule(after: nil, duration: nil), .standard])
+        #expect(config.scriptRunners().map(\.config.park) == [ParkRule(after: 2, duration: nil)])
+        #expect(config.warmRouteRunners().map(\.config.park) == [ParkRule(after: 5, duration: .seconds(1_800))])
+        let routes = try ScheduledRoute.routes(config: config)
+        #expect(routes.filter { $0.typeName == "macos-26" }.map(\.runnerConfig.park) == [ParkRule(after: 5, duration: .seconds(1_800))])
+    }
+
+    @Test func parkAfterTakesANumberOrNever() throws {
+        func type(_ value: String) throws -> Config.ResolvedRunnerType {
+            let config = try Config.load(path: writeTempFile(contents: """
+                runnerTypes:
+                  - name: box
+                    vm: { source: { type: local, name: golden } }
+                    parkAfter: \(value)
+                github:
+                  - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
+                """).path)
+            return try #require(config.resolvedRunnerTypes.first)
+        }
+
+        #expect(try type("3").parkAfter == "3")
+        #expect(try type("\"3\"").parkAfter == "3")
+        #expect(try type("3").park == ParkRule(after: 3, duration: nil))
+        #expect(try type("\"3\"").park == ParkRule(after: 3, duration: nil))
+        #expect(try type("never").park == ParkRule(after: nil, duration: nil))
+    }
 }
