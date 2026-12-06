@@ -57,25 +57,18 @@ struct RunnerCacheConfigTests {
 
     @Test func theDefaultIsLinked() throws {
         #expect(try load(types()).resolvedRunnerTypes[0].vm?.runnerCache == .linked)
-        let runners = try load("""
-        runners:
-          - { name: slot, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: "true" } } }
-        """)
-        #expect(runners.runners[0].vm.runnerCache == .linked)
+        #expect(try load(ConfigYAML.script()).resolvedRunnerTypes[0].vm?.runnerCache == .linked)
     }
 
-    @Test func aRunnerTypeOverridesDefaultsAndARunnersEntryKeepsItsOwn() throws {
+    @Test func aRunnerTypeOverridesDefaults() throws {
         let config = try load("""
         defaults:
           vm: { source: { type: local, name: golden }, guest: macos, runnerCache: copy }
         runnerTypes:
           - { name: plain, vm: { runnerCache: false } }
           - { name: copied, vm: {} }
-        runners:
-          - { name: slot, vm: { source: { type: local, name: golden }, runnerCache: false }, provisioner: { type: script, config: { run: "true" } } }
         """)
         #expect(config.resolvedRunnerTypes.map { $0.vm?.runnerCache } == [.off, .copy])
-        #expect(config.runners[0].vm.runnerCache == .off)
     }
 
     @Test func theRunnerCacheFolderIsOnePerMac() throws {
@@ -132,18 +125,18 @@ struct RunnerCacheConfigTests {
     // defaults block counts through the types that inherit it.
     @Test func onlyVMsThatInstallARunnerNameTheFolder() throws {
         let yaml = """
-        runners:
-          - { name: lint, vm: { source: { type: local, name: golden }, cache: { host: /tmp/runner-cache } }, provisioner: { type: script, config: { run: "true" } } }
-          - name: mac
-            vm: { source: { type: local, name: golden }, cache: { host: /opt/a } }
-            provisioner: { type: github, config: { appId: 42, organization: ios, privateKeyPath: KEY, runnerName: mac } }
+        runnerTypes:
+          - { name: lint, vm: { source: { type: local, name: golden }, cache: { host: /tmp/runner-cache } } }
+          - { name: mac, vm: { source: { type: local, name: golden }, cache: { host: /opt/a } } }
+        script:
+          - { name: lint-slot, runnerType: lint, run: "true" }
+        github:
+          - { appId: 42, privateKeyPath: KEY, organizations: [ios], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
         """
         let config = try load(yaml)
-        #expect(config.runners.map(\.vm.runnerCacheFolder) == ["/opt/a", "/opt/a"])
+        #expect(config.resolvedRunnerTypes.map { $0.vm?.runnerCacheFolder } == ["/opt/a", "/opt/a"])
         #expect(try issues(yaml) == [
             .init(severity: .warning, message: "vm.cache.host is now host.caches.runner"),
-            .runnersSection,
-            .init(severity: .warning, message: "runner lint: vm.cache is set but provisioner is not github; cache will be ignored."),
         ])
 
         let overridden = types(defaults: ", cache: { host: /tmp/a }", type: "cache: { host: /tmp/b }")
@@ -158,15 +151,10 @@ struct RunnerCacheConfigTests {
     }
 
     @Test func theRetiredShareKeysAreErrors() throws {
-        let yaml = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden }, cache: { host: /tmp/c, share: true, shareLayout: links } }
-            provisioner: { type: script, config: { run: "true" } }
-        """
+        let yaml = ConfigYAML.script(vm: "{ source: { type: local, name: golden }, cache: { host: /tmp/c, share: true, shareLayout: links } }")
         #expect(try issues(yaml).filter { $0.severity == .error } == [
-            .init(severity: .error, message: "runner slot: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
-            .init(severity: .error, message: "runner slot: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
+            .init(severity: .error, message: "runnerType box: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+            .init(severity: .error, message: "runnerType box: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
         ])
     }
 
@@ -224,8 +212,6 @@ struct RunnerCacheConfigTests {
           - { appId: 42, privateKeyPath: KEY, organizations: [ios], offers: [macos-26, plain, ubuntu] }
         script:
           - { name: buildkite, runnerType: agent, run: "true" }
-        runners:
-          - { name: lint, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: "true" } } }
         """)
         #expect(RouteTable.runnerCacheLines(config) == [
             "Runner cache: /tmp/runners",
@@ -234,10 +220,7 @@ struct RunnerCacheConfigTests {
             "  ubuntu    copy",
         ])
         #expect(RouteTable.runnerCacheLines(config, only: ["ubuntu"]) == ["Runner cache: /tmp/runners", "  ubuntu  copy"])
-        #expect(RouteTable.runnerCacheLines(try load("""
-        runners:
-          - { name: lint, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: "true" } } }
-        """)) == [])
+        #expect(RouteTable.runnerCacheLines(try load(ConfigYAML.script())) == [])
     }
 
     @Test func theFixturesUseTheNewKeys() throws {

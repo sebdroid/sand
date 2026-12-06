@@ -7,77 +7,53 @@ struct ConfigValidatorTests {
     @Test func validConfigHasNoIssues() throws {
         let keyURL = try writeTempFile(contents: "key", suffix: ".pem")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-        let vm = Config.VM(
-            source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
-            hardware: nil,
-            mounts: [],
-            runnerCache: .copy, runnerCacheFolder: "/tmp/sand-cache",
-            run: .default,
-            diskSizeGb: nil,
-            ssh: .standard
-        )
-        let github = GitHubProvisionerConfig(
-            appId: 1,
-            organization: "acme",
-            repository: nil,
-            privateKeyPath: keyURL.path,
-            runnerName: "runner-1",
-            extraLabels: nil
-        )
-        let runner = Config.RunnerConfig(
-            name: "runner-1",
-            vm: vm,
-            provisioner: Config.Provisioner(type: .github, script: nil, github: github),
-            preRun: nil,
-            postRun: nil,
-            stopAfter: 1,
-            healthCheck: Config.HealthCheck(command: "true")
-        )
-        let config = Config(runners: [runner])
-        let issues = ConfigValidator().validate(config)
-        #expect(issues == [.runnersSection])
+        let config = try Config.load(data: Data((ConfigYAML.githubWarm(
+            vm: "{ source: { type: oci, image: ghcr.io/acme/vm:latest }, runnerCache: copy }",
+            key: "privateKeyPath: \(keyURL.path)",
+            typeKeys: ["stopAfter: 1", "healthCheck: { command: \"true\" }"]
+        ) + "host: { caches: { runner: /tmp/sand-cache } }\n").utf8))
+        #expect(ConfigValidator().validate(config) == [])
     }
 
-    @Test func invalidConfigReportsIssues() {
-        let vm = Config.VM(
-            source: Config.VMSource(type: .local, image: nil, name: "  "),
-            hardware: Config.Hardware(
-                ramGb: 0,
-                cpuCores: 0,
-                display: Config.Display(width: 0, height: 0, unit: nil, refit: nil),
-                audio: nil
-            ),
-            mounts: [Config.DirectoryMount(hostPath: "/missing-mount", name: "bad/name", mode: .rw)],
-            run: .default,
-            diskSizeGb: 0,
-            ssh: Config.SSH(user: "", password: "", port: 70_000, connectMaxRetries: 0)
-        )
+    @Test func invalidConfigReportsIssues() throws {
+        let config = try Config.load(data: Data(ConfigYAML.script(
+            vm: """
+            { source: { type: local, name: "  " }, hardware: { ramGb: 0, cpuCores: 0, display: { width: 0, height: 0 } }, \
+            mounts: [{ host: /missing-mount, name: bad/name, mode: rw }], diskSizeGb: 0, \
+            ssh: { user: "", password: "", port: 70000, connectMaxRetries: 0 } }
+            """,
+            run: "  ",
+            typeKeys: ["healthCheck: { command: \"  \", interval: 0, delay: -1 }"]
+        ).utf8))
+        let issues = ConfigValidator().validate(config)
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.source.name is required for local sources.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.hardware.ramGb must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.hardware.cpuCores must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.hardware.display width/height must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.diskSizeGb must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.ssh.user must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.ssh.password must not be empty unless vm.ssh.verify is required.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.ssh.port must be between 1 and 65535.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.ssh.connectMaxRetries must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: vm.mounts.name must not contain '/'.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "script slot: run must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: healthCheck.command must not be empty.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: healthCheck.interval must be greater than 0.")))
+        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runnerType box: healthCheck.delay must be greater than or equal to 0.")))
+    }
+
+    @Test func aRunnersEntryWithStopAfterZeroWarns() {
         let runner = Config.RunnerConfig(
             name: "runner-1",
-            vm: vm,
-            provisioner: Config.Provisioner(type: .script, script: .init(run: "  "), github: nil),
+            vm: Config.VM(source: Config.VMSource(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard),
+            provisioner: Config.Provisioner(type: .script, script: .init(run: "true"), github: nil),
             preRun: nil,
             postRun: nil,
             stopAfter: 0,
-            healthCheck: Config.HealthCheck(command: "  ", interval: 0, delay: -1)
+            healthCheck: nil
         )
-        let config = Config(runners: [runner])
-        let issues = ConfigValidator().validate(config)
+        let issues = ConfigValidator().validate(Config(runners: [runner]))
         #expect(issues.contains(ConfigValidationIssue(severity: .warning, message: "runner runner-1: stopAfter is 0; sand will exit immediately.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.source.name is required for local sources.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.ramGb must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.cpuCores must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.hardware.display width/height must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.diskSizeGb must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.user must not be empty.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.password must not be empty unless vm.ssh.verify is required.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.port must be between 1 and 65535.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.ssh.connectMaxRetries must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: vm.mounts.name must not contain '/'.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: provisioner.config.run must not be empty for script provisioner.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.command must not be empty.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.interval must be greater than 0.")))
-        #expect(issues.contains(ConfigValidationIssue(severity: .error, message: "runner runner-1: healthCheck.delay must be greater than or equal to 0.")))
     }
 
     @Test func duplicateRunnerNamesAreRejected() {
@@ -171,15 +147,8 @@ struct ConfigValidatorTests {
     }
 
     @Test func aNegativeReserveIsAnErrorAndAReserveWithTheCheckOffHasNoEffect() throws {
-        let runner = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
-
-        """
         func messages(_ extra: String) throws -> [ConfigValidationIssue] {
-            ConfigValidator().validate(try Config.load(path: writeTempFile(contents: runner + extra).path)).withoutRunnersSectionWarning
+            ConfigValidator().validate(try Config.load(path: writeTempFile(contents: ConfigYAML.script() + extra).path))
         }
 
         let error = { (message: String) in [ConfigValidationIssue(severity: .error, message: message)] }
@@ -217,8 +186,6 @@ struct ConfigValidatorTests {
         return ConfigValidator().validate(config).filter { $0.message.contains("park") }
     }
 
-    private static let scriptRunner = "vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: \"true\" } }"
-
     @Test func parkKeysAreValidated() throws {
         let found = try parkIssues("""
             defaults:
@@ -230,19 +197,18 @@ struct ConfigValidatorTests {
               - { name: d, vm: { source: { type: local, name: golden } }, parkAfter: 4, parkFor: 2h }
               - { name: e, vm: { source: { type: local, name: golden } }, parkAfter: never }
               - { name: f, vm: { source: { type: local, name: golden } }, parkFor: reload }
+              - { name: mac, vm: { source: { type: local, name: golden } }, parkAfter: soon }
+              - { name: lin, vm: { source: { type: local, name: golden } }, parkAfter: 1, parkFor: 1d }
             github:
               - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
-            runners:
-              - { name: mac, \(Self.scriptRunner), parkAfter: soon }
-              - { name: lin, \(Self.scriptRunner), parkAfter: 1, parkFor: 1d }
             """)
 
         #expect(found == [
-            .init(severity: .error, message: "runner mac: parkAfter must be a whole number greater than 0 or never, not 'soon'."),
             .init(severity: .error, message: "defaults: parkAfter must be a whole number greater than 0 or never, not '0'."),
             .init(severity: .error, message: "runnerType a: parkAfter must be a whole number greater than 0 or never, not '-1'."),
             .init(severity: .error, message: "runnerType b: parkAfter must be a whole number greater than 0 or never, not '1.5'."),
             .init(severity: .error, message: "runnerType c: parkFor must be reload or an interval, not 'x'. An interval is \(ConfigDuration.acceptedForms)"),
+            .init(severity: .error, message: "runnerType mac: parkAfter must be a whole number greater than 0 or never, not 'soon'."),
         ])
     }
 
@@ -257,22 +223,21 @@ struct ConfigValidatorTests {
               - { name: c, vm: { source: { type: local, name: golden } }, stopAfter: 10, parkAfter: 4, parkFor: 30m }
               - { name: d, vm: { source: { type: local, name: golden } }, stopAfter: 10 }
               - { name: e, vm: { source: { type: local, name: golden } }, parkAfter: never }
+              - { name: mac, vm: { source: { type: local, name: golden } }, stopAfter: 2, parkAfter: 3, parkFor: 10m }
+              - { name: lin, vm: { source: { type: local, name: golden } }, parkAfter: never, parkFor: 10m }
+              - { name: box, vm: { source: { type: local, name: golden } }, stopAfter: 2, parkAfter: 3 }
+              - { name: run, vm: { source: { type: local, name: golden } }, stopAfter: 2, parkAfter: never }
             github:
               - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
-            runners:
-              - { name: mac, \(Self.scriptRunner), stopAfter: 2, parkFor: 10m }
-              - { name: lin, \(Self.scriptRunner), parkAfter: never, parkFor: 10m }
-              - { name: box, \(Self.scriptRunner), stopAfter: 2 }
-              - { name: run, \(Self.scriptRunner), stopAfter: 2, parkAfter: never }
             """)
 
         let retried = "parkAfter is never, so a failed run under stopAfter is tried again for as long as it fails, and sand runs until its stopAfter runs have finished."
         #expect(found == [
-            .init(severity: .warning, message: "runner lin: parkFor has no effect, since parkAfter is never."),
-            .init(severity: .warning, message: "runner run: \(retried)"),
             .init(severity: .warning, message: "defaults: parkFor has no effect, since parkAfter is never."),
             .init(severity: .warning, message: "runnerType a: parkFor has no effect, since parkAfter is never."),
             .init(severity: .warning, message: "runnerType d: \(retried)"),
+            .init(severity: .warning, message: "runnerType lin: parkFor has no effect, since parkAfter is never."),
+            .init(severity: .warning, message: "runnerType run: \(retried)"),
         ])
     }
 }

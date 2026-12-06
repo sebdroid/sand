@@ -5,34 +5,20 @@ import Testing
 private typealias Refresh = Config.VMSource.Refresh
 
 private func load(refreshLine: String) throws -> Config.VMSource {
-    let yaml = """
-    runners:
-      - name: runner-1
-        vm:
-          source:
-            type: oci
-            image: ghcr.io/example/a:latest
-            \(refreshLine)
-        provisioner:
-          type: script
-          config:
-            run: "true"
-    """
-    let url = try writeTempFile(contents: yaml, suffix: ".yml")
-    return try #require(try Config.load(path: url.path).runners.first).vm.source
+    let refresh = refreshLine.isEmpty ? "" : ", \(refreshLine)"
+    let yaml = ConfigYAML.script(vm: "{ source: { type: oci, image: ghcr.io/example/a:latest\(refresh) } }")
+    return try #require(try Config.load(path: writeTempFile(contents: yaml, suffix: ".yml").path).resolvedRunnerTypes.first?.vm).source
 }
 
-private func runner(_ name: String, _ source: Config.VMSource) -> Config.RunnerConfig {
-    let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
-    return Config.RunnerConfig(name: name, vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
+private func oci(_ image: String, refresh: String) -> String {
+    "{ type: oci, image: \"\(image)\", refresh: \"\(refresh)\" }"
 }
 
-private func oci(_ image: String, refresh: String?) -> Config.VMSource {
-    Config.VMSource(type: .oci, image: image, name: nil, refresh: refresh)
-}
-
-private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
+// Each type gets a script entry of its own, so every type keeps a VM warm.
+private func issues(_ types: [(name: String, source: String)]) throws -> [ConfigValidationIssue] {
+    let yaml = "runnerTypes:\n" + types.map { "  - { name: \($0.name), vm: { source: \($0.source) } }\n" }.joined()
+        + "script:\n" + types.map { "  - { name: \($0.name)-slot, runnerType: \($0.name), run: \"true\" }\n" }.joined()
+    return ConfigValidator().validate(try Config.load(data: Data(yaml.utf8)))
 }
 
 @Test(.removesTemporaryFolders) func refreshDefaultsToHourly() throws {
@@ -82,33 +68,31 @@ func rejectsUnknownRefreshValues(text: String) {
 }
 
 @Test(.removesTemporaryFolders) func invalidRefreshIsAnErrorListingTheAcceptedForms() throws {
-    let found = issues([runner("slot", oci("ghcr.io/example/a:latest", refresh: "3x"))])
+    let found = try issues([("slot", oci("ghcr.io/example/a:latest", refresh: "3x"))])
     let issue = try #require(found.first)
     #expect(found.count == 1)
     #expect(issue.severity == .error)
-    #expect(issue.message.contains("runner slot: vm.source.refresh must be never, always or an interval, not '3x'."))
+    #expect(issue.message.contains("runnerType slot: vm.source.refresh must be never, always or an interval, not '3x'."))
     #expect(issue.message.contains(ConfigDuration.acceptedForms))
 }
 
 @Test(.removesTemporaryFolders, arguments: ["never", "always", "1d", "2 weeks"])
-func validRefreshHasNoIssues(text: String) {
-    #expect(issues([runner("slot", oci("ghcr.io/example/a:latest", refresh: text))]).isEmpty)
+func validRefreshHasNoIssues(text: String) throws {
+    #expect(try issues([("slot", oci("ghcr.io/example/a:latest", refresh: text))]).isEmpty)
 }
 
-@Test(.removesTemporaryFolders) func refreshOnALocalSourceIsIgnoredWithAWarning() {
-    let local = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "1d")
-    #expect(issues([runner("slot", local)]) == [
-        .init(severity: .warning, message: "runner slot: vm.source.refresh only applies to oci sources and is ignored for local sources."),
+@Test(.removesTemporaryFolders) func refreshOnALocalSourceIsIgnoredWithAWarning() throws {
+    #expect(try issues([("slot", "{ type: local, name: golden, refresh: 1d }")]) == [
+        .init(severity: .warning, message: "runnerType slot: vm.source.refresh only applies to oci sources and is ignored for local sources."),
     ])
-    let never = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "never")
-    #expect(issues([runner("slot", never)]).isEmpty)
+    #expect(try issues([("slot", "{ type: local, name: golden, refresh: never }")]).isEmpty)
 }
 
-@Test(.removesTemporaryFolders) func differingRefreshOnASharedImageWarns() {
-    let found = issues([
-        runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
-        runner("b", oci("oci://ghcr.io/example/a:latest", refresh: "1d")),
-        runner("c", oci("ghcr.io/example/other:latest", refresh: "always")),
+@Test(.removesTemporaryFolders) func differingRefreshOnASharedImageWarns() throws {
+    let found = try issues([
+        ("a", oci("ghcr.io/example/a:latest", refresh: "never")),
+        ("b", oci("oci://ghcr.io/example/a:latest", refresh: "1d")),
+        ("c", oci("ghcr.io/example/other:latest", refresh: "always")),
     ])
     #expect(found == [
         .init(
@@ -118,13 +102,13 @@ func validRefreshHasNoIssues(text: String) {
     ])
 }
 
-@Test(.removesTemporaryFolders) func sameRefreshOnASharedImageDoesNotWarn() {
-    #expect(issues([
-        runner("a", oci("ghcr.io/example/a:latest", refresh: "never")),
-        runner("b", oci("ghcr.io/example/a:latest", refresh: "never")),
+@Test(.removesTemporaryFolders) func sameRefreshOnASharedImageDoesNotWarn() throws {
+    #expect(try issues([
+        ("a", oci("ghcr.io/example/a:latest", refresh: "never")),
+        ("b", oci("ghcr.io/example/a:latest", refresh: "never")),
     ]).isEmpty)
-    #expect(issues([
-        runner("a", oci("ghcr.io/example/a:latest", refresh: "1d")),
-        runner("b", oci("ghcr.io/example/a:latest", refresh: "24h")),
+    #expect(try issues([
+        ("a", oci("ghcr.io/example/a:latest", refresh: "1d")),
+        ("b", oci("ghcr.io/example/a:latest", refresh: "24h")),
     ]).isEmpty)
 }
