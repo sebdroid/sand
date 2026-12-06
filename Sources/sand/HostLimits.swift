@@ -25,6 +25,9 @@ enum LiveCheck: String, Sendable, Equatable, CaseIterable {
 // host.memory resolved for one Mac, in whole MiB: the most sand's guests may be given together.
 struct MemoryLimit: Sendable, Equatable {
     static let defaultReserveMb = 2048
+    // What an idle Mac held outside sand's guests on average in testing, which `sand validate --host-memory-gb` counts
+    // for the Mac it cannot read.
+    static let typicalOutsideMb = 2560
     // Every VM counts at this much of what it is given, a margin over the host memory a VM takes beyond its guest's:
     // a macOS guest's process held within about 35 MiB of its size in testing.
     static let vmFactor = 1.05
@@ -191,9 +194,15 @@ struct MemoryPlan {
     let limit: MemoryLimit
     let warm: [Entry]
     let onDemand: [Entry]
+    // What is in use outside sand's guests on the Mac the plan is for, while the live check counts it.
+    let outsideMb: Int?
+    // Whether outsideMb is what an idle Mac held in testing rather than a reading, for another Mac.
+    let outsideAssumed: Bool
 
-    init(config: Config, detector: GuestOSDetector, limit: MemoryLimit, only: [String] = []) {
+    init(config: Config, detector: GuestOSDetector, limit: MemoryLimit, only: [String] = [], outsideMb: Int? = nil, outsideAssumed: Bool = false) {
         self.limit = limit
+        self.outsideMb = limit.liveCheck == .off ? nil : outsideMb
+        self.outsideAssumed = outsideAssumed
         let guest = { (vm: Config.VM) in detector.guest(for: vm) }
         let routes = config.routes(guest: guest)
         let types = config.resolvedRunnerTypes
@@ -267,6 +276,33 @@ struct MemoryPlan {
         limit.budgetMb
     }
 
+    // The memory for guests on the Mac the plan is for, with what is in use outside them when that is known.
+    var availableMb: Int {
+        limit.ceilingMb(outsideMb: outsideMb)
+    }
+
+    // What warm VMs boot against: what guests get now, unless the live check leaves warm boots out.
+    var warmAvailableMb: Int {
+        limit.liveCheck == .all ? availableMb : limit.budgetMb
+    }
+
+    // (24 GB less 2.5 GB in use outside sand's guests less host.memory.reserve 2 GB), or (host.memory.use).
+    var availableSource: String {
+        source(of: availableMb)
+    }
+
+    private func source(of available: Int) -> String {
+        guard let outsideMb, available < limit.budgetMb || (!limit.usesLimit && available == availableMb) else {
+            return limit.source
+        }
+        return "(\(MemoryText.describe(limit.physicalMb)) less \(outsideText(outsideMb)) less \(limit.reserveText))"
+    }
+
+    // 2.5 GB in use outside sand's guests, or for another Mac, 2.5 GB counted for macOS and other apps.
+    private func outsideText(_ mb: Int) -> String {
+        outsideAssumed ? "\(MemoryText.describe(mb)) counted for macOS and other apps" : "\(MemoryText.describe(mb)) in use outside sand's guests"
+    }
+
     static func vm(of route: RunnerRoute, config: Config) -> Config.VM? {
         switch route.source {
         case let .runnerType(type, _, _):
@@ -287,10 +323,10 @@ struct MemoryPlan {
     }
 
     // The lines sand run logs at start, with what is in use outside sand's guests when the live check reads it.
-    func startLines(outsideMb: Int? = nil) -> [(level: LogLevel, text: String)] {
+    func startLines() -> [(level: LogLevel, text: String)] {
         var line = "memory for guests: \(limit.budgetText)"
         if !warm.isEmpty {
-            line += "; warm VMs hold \(MemoryText.describe(warmMb)), \(MemoryText.describe(max(0, budgetMb - warmMb))) left for on-demand VMs"
+            line += "; warm VMs hold \(MemoryText.describe(warmMb)), \(MemoryText.describe(max(0, availableMb - warmMb))) left for on-demand VMs"
         }
         switch limit.liveCheck {
         case .off:
@@ -304,6 +340,9 @@ struct MemoryPlan {
             }
         }
         var lines: [(LogLevel, String)] = [(.info, line)]
+        if let crowdedWarm {
+            lines.append((.warning, crowdedWarm))
+        }
         for entry in warm where entry.size == .notPulled {
             lines.append((.info, "the size of warm VM \(entry.name) is known once its image is pulled; on-demand VMs wait until then, or set vm.hardware.ramGb on it to count it from the start"))
         }
@@ -312,41 +351,76 @@ struct MemoryPlan {
 
     static let unlimitedLine = "host.memory is unlimited, so sand does not add up the memory of its VMs"
 
+    // Warm VMs that need more than guests get, so the later ones wait, with the ramGb that would fit them all. One
+    // that alone needs more than the budget never boots.
+    var crowdedWarm: String? {
+        let available = warmAvailableMb
+        let warmKnown = warm.filter { $0.size.mb != nil }
+        guard warmMb > available, !warmKnown.isEmpty else {
+            return nil
+        }
+        var held = 0
+        var waiting: [String] = []
+        var never: [String] = []
+        for entry in warmKnown {
+            let mb = entry.size.countedMb ?? 0
+            if mb > limit.budgetMb {
+                never.append(entry.name)
+            } else if waiting.isEmpty, held + mb <= available {
+                held += mb
+            } else {
+                waiting.append(entry.name)
+            }
+        }
+        var line = "warm VMs (\(warmKnown.map(\.name).joined(separator: ", "))) need \(MemoryText.describe(warmMb)), more than the \(MemoryText.describe(available)) for guests on this Mac \(source(of: available)); sand run boots them in config order while they fit"
+        if !waiting.isEmpty {
+            line += ", and \(ConfigValidator.list(waiting)) \(waiting.count == 1 ? "waits" : "wait") for memory"
+        }
+        if !never.isEmpty {
+            line += ", and \(ConfigValidator.list(never)) \(never.count == 1 ? "never boots" : "never boot"), since alone it needs more than the \(MemoryText.describe(limit.budgetMb)) for guests"
+        }
+        let ramGb = Int(Double(available) / Double(warmKnown.count) / MemoryLimit.vmFactor) / 1024
+        if ramGb >= 1 {
+            line += ". Give them vm.hardware.ramGb: \(ramGb), or set host.memory: unlimited"
+        }
+        return line + "."
+    }
+
     // Warnings only, since the Mac that checks may not be the host.
     var issues: [ConfigValidationIssue] {
         var messages: [String] = []
+        let budgetMb = availableMb
         let budget = MemoryText.describe(budgetMb)
-        let warmKnown = warm.filter { $0.size.mb != nil }
-        if warmMb > budgetMb {
-            var held = 0
-            var waiting: [String] = []
-            for entry in warmKnown {
-                let mb = entry.size.countedMb ?? 0
-                if waiting.isEmpty, held + mb <= budgetMb {
-                    held += mb
-                } else {
-                    waiting.append(entry.name)
-                }
-            }
-            let verb = waiting.count == 1 ? "waits" : "wait"
-            messages.append("warm VMs (\(warmKnown.map(\.name).joined(separator: ", "))) are given \(MemoryText.describe(warmMb)), more than the \(budget) for guests on this Mac \(limit.source); sand run boots them in config order while they fit, and \(ConfigValidator.list(waiting)) \(verb) for memory.")
+        if let crowdedWarm {
+            messages.append(crowdedWarm)
+        }
+        if let use = limit.useMb, use > limit.physicalMb - limit.reserveMb {
+            messages.append("host.memory.use \(MemoryText.describe(use)) is more than this Mac's \(MemoryText.describe(limit.physicalMb)) less \(limit.reserveText), so it has no effect.")
         }
         var seen = Set<String>()
         let routes = onDemand.filter { seen.insert($0.label).inserted }
         var crowded: [String] = []
+        var crowdedNow: [String] = []
         for entry in routes {
             guard let mb = entry.size.countedMb else {
                 continue
             }
             if mb > budgetMb {
                 messages.append("\(entry.label) needs \(MemoryText.describe(mb)), more than the \(budget) for guests on this Mac; its jobs stay queued.")
-            } else if mb > budgetMb - warmMb {
+            } else if mb > limit.budgetMb - warmMb {
                 crowded.append("\(entry.name) (\(MemoryText.describe(mb)))")
+            } else if mb > budgetMb - warmMb {
+                crowdedNow.append("\(entry.name) (\(MemoryText.describe(mb)))")
             }
         }
         // Warm VMs over the budget are told of above.
         if !crowded.isEmpty, warmMb <= budgetMb {
             messages.append("warm VMs hold \(MemoryText.part(warmMb, of: budgetMb)) for guests on this Mac, so the on-demand runners of \(ConfigValidator.list(crowded)) never boot.")
+        }
+        if !crowdedNow.isEmpty, warmMb <= budgetMb, let outsideMb {
+            let outside = outsideAssumed ? "with \(outsideText(outsideMb))" : "while \(MemoryText.describe(outsideMb)) is in use outside sand's guests"
+            let keys = ["a smaller vm.hardware.ramGb", "host.memory.reserve", "host.memory.liveCheck"]
+            messages.append("warm VMs hold \(MemoryText.part(warmMb, of: budgetMb)) for guests on this Mac \(outside), so the on-demand runners of \(ConfigValidator.list(crowdedNow)) wait until that drops or a warm VM ends; \(keys.dropLast().joined(separator: ", ")) or \(keys.last ?? "") changes that.")
         }
         for entry in warm + routes {
             switch entry.size {
@@ -361,9 +435,16 @@ struct MemoryPlan {
         return messages.map { .init(severity: .warning, message: $0) }
     }
 
-    // sand doctor's memory block.
+    // sand doctor's memory block: how much guests get, and how many of each type fit in it.
     var doctorLines: [String] {
-        var lines = ["- memory: \(MemoryText.describe(limit.physicalMb)) on this Mac, \(limit.usesLimit ? "host.memory.use" : limit.reserveText), \(budget) for guests"]
+        let budgetMb = availableMb
+        let now = outsideMb == nil ? "" : " now"
+        var lines = ["- memory: \(MemoryText.describe(limit.physicalMb)) on this Mac; guests get \(MemoryText.describe(budgetMb))\(now) \(availableSource); each VM counts at \(MemoryLimit.vmFactor) times what it is given"]
+        if outsideMb != nil {
+            lines.append("  in use outside sand's guests includes macOS, other apps and any host memory sand's VMs use beyond what their guests hold")
+        } else if limit.liveCheck == .off {
+            lines.append("  host.memory.liveCheck is off, so sand counts only what its guests are given")
+        }
         var names: [String] = []
         var rows: [String: (size: MemorySize, image: String, warm: Int, onDemand: Int)] = [:]
         for entry in warm.map({ ($0, true) }) + onDemand.map({ ($0, false) }) {
@@ -384,7 +465,7 @@ struct MemoryPlan {
             }
             switch row.size {
             case .known(let mb, let origin):
-                var parts = ["\(MemoryText.describe(mb)) (\(origin == .ramGb ? "vm.hardware.ramGb" : "image"))"]
+                var parts = ["\(MemoryText.describe(mb)) (\(origin == .ramGb ? "vm.hardware.ramGb" : "image")), counts as \(MemoryText.describe(MemoryLimit.counted(mb)))"]
                 if row.warm > 0 {
                     parts.append("\(row.warm) warm")
                 }
@@ -399,10 +480,12 @@ struct MemoryPlan {
             }
         }
         let left = max(0, budgetMb - warmMb)
+        var short = false
         let fits = onDemand.compactMap { entry -> String? in
             guard let mb = entry.size.countedMb, mb > 0, entry.count > 0 else {
                 return nil
             }
+            short = short || left / mb < entry.count
             return "\(min(entry.count, left / mb)) \(entry.name) at a time"
         }
         var last = "  warm VMs: \(MemoryText.describe(warmMb)); \(MemoryText.describe(left)) left for on-demand VMs"
@@ -410,10 +493,93 @@ struct MemoryPlan {
             last += ", " + fits.joined(separator: ", ")
         }
         lines.append(last)
+        if let crowdedWarm {
+            lines.append("  \(crowdedWarm)")
+        } else if short {
+            let keys = ["a smaller vm.hardware.ramGb", "host.memory.reserve"] + (limit.liveCheck == .off ? [] : ["host.memory.liveCheck"]) + (limit.usesLimit ? ["host.memory.use"] : [])
+            lines.append("  fewer fit than the caps allow; \(keys.dropLast().joined(separator: ", ")) or \(keys.last ?? "") changes that")
+        }
         return lines
     }
+}
 
-    private var budget: String {
-        MemoryText.describe(budgetMb)
+// The cores a config gives its guests on one Mac, for sand validate and sand doctor.
+struct CorePlan {
+    let limit: CoreLimit?
+    let cores: Int
+    let warm: [(name: String, cores: Int?)]
+    let types: [(label: String, cores: Int?)]
+
+    init(config: Config, detector: GuestOSDetector, host: HostFacts, only: [String] = []) {
+        limit = config.coreLimit(on: host)
+        cores = host.cores
+        let guest = { (vm: Config.VM) in detector.guest(for: vm) }
+        warm = RunPlan(config: config, only: only, guest: guest).memoryReservers(guest: guest).map { ($0.config.name, detector.cpuCount(for: $0.config.vm)) }
+        var seen = Set<String>()
+        types = config.routes(guest: guest).filter { Config.serves($0.name, only: only) && $0.isOnDemand && seen.insert($0.name).inserted }.compactMap { route in
+            MemoryPlan.vm(of: route, config: config).map { vm in
+                let label = if case .runner = route.source { "runners entry \(route.name)" } else { "type \(route.name)" }
+                return (label, detector.cpuCount(for: vm))
+            }
+        }
+    }
+
+    var warmCores: Int {
+        warm.compactMap(\.cores).reduce(0, +)
+    }
+
+    // Warnings only, and none without a limit, since cores shared with other work never make a job fail.
+    var issues: [ConfigValidationIssue] {
+        guard let limit else {
+            return []
+        }
+        var messages: [String] = []
+        if warmCores > limit.budget {
+            var held = 0
+            var waiting: [String] = []
+            var never: [String] = []
+            for entry in warm {
+                let need = entry.cores ?? 0
+                if need > limit.budget {
+                    never.append(entry.name)
+                } else if waiting.isEmpty, held + need <= limit.budget {
+                    held += need
+                } else {
+                    waiting.append(entry.name)
+                }
+            }
+            var parts: [String] = []
+            if !waiting.isEmpty {
+                parts.append("\(ConfigValidator.list(waiting)) \(waiting.count == 1 ? "waits" : "wait")")
+            }
+            if !never.isEmpty {
+                parts.append("\(ConfigValidator.list(never)) \(never.count == 1 ? "never boots" : "never boot"), since alone \(never.count == 1 ? "it needs" : "each needs") more")
+            }
+            messages.append("warm VMs are given \(warmCores) cores, more than the \(limit.budget) cores for guests on this Mac \(limit.source); \(parts.joined(separator: ", and ")).")
+        }
+        for type in types {
+            if let need = type.cores, need > limit.budget {
+                messages.append("\(type.label) gives its guest \(need) cores, more than the \(limit.budget) cores for guests on this Mac; its jobs stay queued.")
+            }
+        }
+        if let use = limit.use, use > cores - (limit.reserve ?? 0) {
+            messages.append("host.cores.use \(use) is more than this Mac's \(cores) cores less host.cores.reserve \(limit.reserve ?? 0), so it has no effect.")
+        }
+        return messages.map { .init(severity: .warning, message: $0) }
+    }
+
+    var doctorLines: [String] {
+        let split = [Self.performanceCores("hw.perflevel0.physicalcpu").map { "\($0) performance" }, Self.performanceCores("hw.perflevel1.physicalcpu").map { "\($0) efficiency" }].compactMap { $0 }
+        let kinds = split.isEmpty ? "" : " (\(split.joined(separator: ", ")))"
+        guard let limit else {
+            return ["- cores: \(cores) on this Mac\(kinds); no limit, since host.cores sets none; warm VMs are given \(warmCores)"]
+        }
+        return ["- cores: \(cores) on this Mac\(kinds); \(limit.budget) for guests \(limit.source); warm VMs are given \(warmCores), \(max(0, limit.budget - warmCores)) left for on-demand VMs"]
+    }
+
+    private static func performanceCores(_ name: String) -> Int? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname(name, &value, &size, nil, 0) == 0 && value > 0 ? Int(value) : nil
     }
 }

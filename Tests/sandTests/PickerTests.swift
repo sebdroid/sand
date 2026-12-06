@@ -149,7 +149,7 @@ private func pick(
     memory: PickerMemory? = nil,
     sourceLocation: SourceLocation = #_sourceLocation
 ) -> PickerDecision {
-    func decide(_ routes: [PickerRoute], _ memory: PickerMemory?) -> PickerDecision {
+    func decide(_ routes: [PickerRoute], _ memory: PickerMemory?, cores: PickerCores? = nil, disk: DiskView? = nil) -> PickerDecision {
         Picker.pick(PickerInput(
             now: now,
             date: date,
@@ -165,7 +165,9 @@ private func pick(
             notBefore: notBefore,
             busyRunnerNames: busy,
             canRecord: canRecord,
-            memory: memory
+            memory: memory,
+            disk: disk,
+            cores: cores
         ))
     }
     let decision = decide(routes, memory)
@@ -174,10 +176,14 @@ private func pick(
         let sized = routes.map { route in
             var route = route
             route.memoryMb = route.memoryMb ?? 4096
+            route.cores = route.cores ?? 4
             return route
         }
         let fits = decide(sized, PickerMemory(budgetMb: 1 << 30, freeMb: 1 << 30))
         #expect(withoutMemoryLeft(fits) == decision, "the same table with memory that fits", sourceLocation: sourceLocation)
+        let roomy = DiskView(volume: "/System/Volumes/Data", freeBytes: 1 << 50, reserveBytes: DiskLimit.defaultReserveBytes, shortCacheVolumes: [:], useBytes: 1 << 50, takenBytes: 0, holdings: DiskHoldings())
+        let everyLimit = decide(sized, PickerMemory(budgetMb: 1 << 30, freeMb: 1 << 30, ceilingMb: (1 << 30) - 1, outsideMb: 1), cores: PickerCores(budget: 1 << 20, free: 1 << 20), disk: roomy)
+        #expect(withoutMemoryLeft(everyLimit) == decision, "the same table with memory, cores and disk that fit", sourceLocation: sourceLocation)
     }
     return decision
 }
@@ -189,7 +195,7 @@ private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
             job: boot.job,
             scope: boot.scope,
             usesMacOSSlot: boot.usesMacOSSlot,
-            reason: boot.reason.replacing(#/; \d+ GB of \d+ GB for guests left$/#, with: "")
+            reason: boot.reason.replacing(#/; [\d.]+ GB of \d+ GB for guests left$/#, with: "")
         )
     }
     return PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)

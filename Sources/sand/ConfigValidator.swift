@@ -305,11 +305,26 @@ final class ConfigValidator {
 
     // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked while host.memory is
     // unlimited or a host value is an error.
-    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostFacts = .thisMac, only: [String] = []) -> [ConfigValidationIssue] {
-        guard let limit = config.memoryLimit(on: host), Self.hostIssues(config).isEmpty else {
+    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostFacts = .thisMac, only: [String] = [], outsideMb: Int? = nil, outsideAssumed: Bool = false) -> [ConfigValidationIssue] {
+        guard Self.hostIssues(config).isEmpty else {
             return []
         }
-        return MemoryPlan(config: config, detector: detector, limit: limit, only: only).issues
+        let memory = config.memoryLimit(on: host).map { MemoryPlan(config: config, detector: detector, limit: $0, only: only, outsideMb: outsideMb, outsideAssumed: outsideAssumed).issues } ?? []
+        return memory + CorePlan(config: config, detector: detector, host: host, only: only).issues
+    }
+
+    // What sand already takes on disk against host.disk.use, read on this Mac.
+    static func diskIssues(_ config: Config, only: [String] = [], detector: GuestOSDetector, reading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
+        let total = reading.totalBytes(at: detector.tartHome.deletingLastPathComponent()) ?? 0
+        guard hostIssues(config).isEmpty, let use = config.diskLimit(totalBytes: total)?.useBytes else {
+            return []
+        }
+        let caches = HostDisk.caches(config: config, only: only, guest: { detector.guest(for: $0) })
+        let held = HostDisk.heldBeforeBoots(caches: caches, reading: reading, tartHome: detector.tartHome)
+        guard held.totalBytes >= use else {
+            return []
+        }
+        return [.init(severity: .warning, message: "cached images and caches on this Mac already take \(DiskText.describe(held.totalBytes)), more than host.disk.use \(DiskText.describe(use)); sand boots nothing until they shrink.")]
     }
 
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {

@@ -15,7 +15,7 @@ enum RouteTable {
         return { route in
             switch MemoryPlan.vm(of: route, config: config).map(detector.memoryMb(for:)) {
             case .known(let mb, _)?:
-                return MemoryText.describe(mb)
+                return "\(MemoryText.describe(mb)), counts as \(MemoryText.describe(MemoryLimit.counted(mb)))"
             case .notPulled?:
                 return "known once pulled"
             case .unreadable?, nil:

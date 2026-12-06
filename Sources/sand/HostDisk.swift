@@ -137,17 +137,32 @@ actor HostDisk {
         guard let limit = config.diskLimit(totalBytes: total) else {
             return nil
         }
+        return HostDisk(limit: limit, reading: reading, tartHome: tartHome, caches: caches(config: config, only: only, guest: guest))
+    }
+
+    static func caches(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [URL] {
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
         let paths = (warm + onDemand).flatMap { vm in [vm.cache?.hostPath, vm.toolCache?.activeImage].compactMap { $0 } }
-        return HostDisk(limit: limit, reading: reading, tartHome: tartHome, caches: Set(paths).sorted().map { URL(fileURLWithPath: $0) })
+        return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
     }
 
-    func startLine() -> String {
+    // What sand takes before it boots anything: the cached images and the caches.
+    static func heldBeforeBoots(caches: [URL], reading: DiskReading, tartHome: URL) -> DiskHoldings {
+        DiskHoldings(
+            imagesBytes: reading.allocatedBytes(under: tartHome.appendingPathComponent("cache", isDirectory: true)),
+            cachesBytes: caches.map { reading.allocatedBytes(under: $0) }.reduce(0, +)
+        )
+    }
+
+    func startLine(measured: Bool = false) -> String {
         let view = view()
         var line = "disk: \(limit.reserveText) stays free on \(view.volume) (\(DiskText.describe(view.freeBytes)) free now)"
         if let use = limit.useBytes {
             line += "; host.disk.use \(DiskText.describe(use)), sand takes \(DiskText.describe(view.takenBytes)) now (\(view.holdings.parts))"
+        } else if measured {
+            let held = Self.heldBeforeBoots(caches: caches, reading: reading, tartHome: tartHome)
+            line += "; no budget; cached images take \(DiskText.describe(held.imagesBytes)) and caches \(DiskText.describe(held.cachesBytes))"
         }
         return line
     }
@@ -305,9 +320,8 @@ actor HostDisk {
     private func holdings() -> DiskHoldings {
         let now = ContinuousClock.now
         if measured.map({ $0.at.duration(to: now) >= lifetime }) ?? true {
-            let images = reading.allocatedBytes(under: tartHome.appendingPathComponent("cache", isDirectory: true))
-            let caches = caches.map { reading.allocatedBytes(under: $0) }.reduce(0, +)
-            measured = (now, images, caches)
+            let held = Self.heldBeforeBoots(caches: caches, reading: reading, tartHome: tartHome)
+            measured = (now, held.imagesBytes, held.cachesBytes)
         }
         let vmsBytes = vms.keys.map { reading.privateBytes(under: vmsFolder.appendingPathComponent($0, isDirectory: true)) }.reduce(0, +)
         return DiskHoldings(imagesBytes: measured?.imagesBytes ?? 0, vmsBytes: vmsBytes, cachesBytes: measured?.cachesBytes ?? 0)
