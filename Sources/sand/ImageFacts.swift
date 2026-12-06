@@ -79,6 +79,15 @@ struct ImageFacts: Codable, Equatable, Sendable {
 
     static let ownTagRetry: TimeInterval = 7 * 24 * 3_600
 
+    // Why the implicit github stays off the image: with a cache disk attached, sand grows the guest's disk, which needs
+    // passwordless sudo and a container nothing follows. nil while the facts allow it or are not known.
+    var implicitGithubRefusal: String? {
+        guard let sudo else {
+            return nil
+        }
+        return sudo ? grow.flatMap { ToolCacheGuest.Grow.describesImage($0) ? $0 : nil } : "no passwordless sudo"
+    }
+
     // Why the cache image did not mount in a VM of this image, while that still holds.
     func toolCacheMountFailure(image: String, stamp: ToolCacheDisk.Stamp, hostOSBuild: String) -> String? {
         guard let mount = toolCacheMount?[image], mount.result != "ok", mount.image == stamp, mount.hostOSBuild == hostOSBuild else {

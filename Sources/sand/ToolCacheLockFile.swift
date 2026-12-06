@@ -35,6 +35,16 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var digestChecked: Bool
         // The Homebrew formulas a Ruby build loads by absolute path, which every guest that runs it needs.
         var homebrew: [String]?
+        var minimumOS: String?
+        var calledForBy: [Int]?
+    }
+
+    // A tool-cache entry on the image, which guests link only when their macOS is at least its minimum.
+    struct Entry: Codable, Sendable, Equatable {
+        var entry: String
+        var minimumOS: String?
+        // tools when sand's own tools step made it, steps when a step or the script did.
+        var madeBy: String
     }
 
     struct Release: Codable, Sendable, Equatable {
@@ -88,6 +98,11 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
     var python: Python?
     var script: String?
     var sizes: Sizes?
+    var platform: String?
+    // The served macOS majors the union was worked out for, and per major the toolset file its plan came from.
+    var majors: [Int]?
+    var toolsets: [String: String]?
+    var toolCache: [Entry]?
 
     enum Read: Sendable, Equatable {
         case missing
@@ -128,6 +143,24 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
             return versions.isEmpty ? nil : "\(tool.title) \(versions.joined(separator: ", "))"
         }
         return groups.isEmpty ? "no tools" : groups.joined(separator: "; ")
+    }
+
+    // Every minimum this build read, of the versions it installed and of those it left out, so the next build of the
+    // same versions reads none of them again.
+    var knownMinimums: [String: String] {
+        var known: [String: String] = [:]
+        for tool in tools {
+            if let minimum = tool.minimumOS {
+                known[ToolCachePlan.minimumKey(tool.tool, tool.version)] = minimum
+            }
+        }
+        for skip in skipped {
+            let words = skip.what.split(separator: " ")
+            if let minimum = skip.minimumOS, words.count == 2, let tool = ToolCacheBuildSpec.Tool.named(String(words[0])) {
+                known[ToolCachePlan.minimumKey(tool, String(words[1]))] = minimum
+            }
+        }
+        return known
     }
 }
 

@@ -54,14 +54,49 @@ struct ToolCacheDoctorTests {
         guard case .lock(var lock) = ToolCacheLock.read(rig.files.lockFile) else {
             throw CancellationError()
         }
-        lock.defaults = .init(value: "github", repository: "actions/runner-images", commit: GitHubToolData.commit, toolset: "images/macos/toolsets/toolset-26.json")
+        lock.defaults = .init(value: "github", repository: "actions/runner-images", commit: GitHubToolData.commit)
+        lock.toolsets = ["26": "toolset-26.json"]
         lock.actions.archives = 7
         lock.actions.removed = ["github_codeql-action"]
         lock.actions.skipped = [.init(what: "acme/secret@v1", reason: "github.com: HTTP 404")]
+        lock.majors = nil
         try lock.write(to: rig.files.lockFile)
         #expect(try report(rig).lines == [
             "tool cache image \(rig.image): built 1970-01-12T13:46:40Z from actions/runner-images@aaaaaaa (toolset-26.json): Node 24.23.0; action archives v1.0.60 (7 archives, 1 removed, 1 skipped); next refresh check 1970-01-19T13:46:40Z",
         ])
+    }
+
+    @Test func aBuiltImageNamesTheMacOSVersionsItWasMadeForAndTheirToolsets() async throws {
+        let rig = try CycleRig()
+        try await rig.built(contentKey: "k", majors: [14, 26])
+        guard case .lock(var lock) = ToolCacheLock.read(rig.files.lockFile) else {
+            throw CancellationError()
+        }
+        lock.defaults = .init(value: "github", repository: "actions/runner-images", commit: GitHubToolData.commit)
+        lock.toolsets = ["26": "toolset-26.json", "14": "toolset-14.json", "27": "toolset-26.json"]
+        try lock.write(to: rig.files.lockFile)
+        #expect(try report(rig).lines.first?.hasPrefix("tool cache image \(rig.image): built 1970-01-12T13:46:40Z from actions/runner-images@aaaaaaa (toolset-14.json, toolset-26.json) for macOS 14 and 26: Node 24.23.0;") == true)
+    }
+
+    @Test func aBuiltImageSaysPerServedImageWhichEntriesItsGuestsLeaveOut() async throws {
+        let rig = try CycleRig()
+        try await rig.built(contentKey: "k", majors: [14, 26])
+        guard case .lock(var lock) = ToolCacheLock.read(rig.files.lockFile) else {
+            throw CancellationError()
+        }
+        lock.toolCache = [
+            .init(entry: "node/24.23.0/arm64", minimumOS: "13.5", madeBy: "tools"),
+            .init(entry: "Ruby/3.4.7/arm64", minimumOS: "15.0", madeBy: "tools"),
+            .init(entry: "go/1.27.4/arm64", minimumOS: "14.7", madeBy: "tools"),
+        ]
+        try lock.write(to: rig.files.lockFile)
+        let facts = ImageFactsStore.standard(stateDirectory: rig.root.deletingLastPathComponent())
+        let key = try #require(ImageFactsStore.key(for: rig.golden, detector: GuestOSDetector(tartHome: rig.tartHome)))
+        _ = facts.update(key) { $0.macOS = "14.6" }
+
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): VMs of image golden (macOS 14.6) leave out Ruby 3.4.7 (needs 15.0), go 1.27.4 (needs 14.7)")
+        _ = facts.update(key) { $0.macOS = "26.1" }
+        #expect(try report(rig).lines.count == 1)
     }
 
     @Test func anImageWithoutALockFileIsTheOperatorsAndAChangedConfigRebuilds() async throws {

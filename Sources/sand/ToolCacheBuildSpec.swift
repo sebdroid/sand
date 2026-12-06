@@ -7,6 +7,7 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     static let builderRevision = 3
     static let layoutVersion = 1
     static let architecture = "arm64"
+    static let platform = "macos-arm64"
     static let defaultRefresh = "7d"
 
     enum Tool: String, CaseIterable, Sendable, Codable, Comparable {
@@ -211,10 +212,17 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         script.map { Self.sha256Hex(Data($0.utf8)) }
     }
 
+    // The builder runs every version it installs, which the newest served macOS can, while what a script builds has no
+    // minimum sand can know, so a cache of only a script is built on the oldest served macOS, which every newer runs.
+    var buildsOnNewest: Bool {
+        defaults != .none || !add.isEmpty || script == nil
+    }
+
     // A hash of what decides the image's contents, with no network: the same config builds the same list.
     var fingerprint: String {
         struct Canonical: Encodable {
             let layout: Int
+            let platform: String
             let architecture: String
             let builderRevision: Int
             let defaults: String
@@ -226,6 +234,7 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         }
         let canonical = Canonical(
             layout: Self.layoutVersion,
+            platform: Self.platform,
             architecture: Self.architecture,
             builderRevision: Self.builderRevision,
             defaults: defaults.text,
@@ -295,7 +304,13 @@ struct ToolCacheFiles: Sendable, Equatable {
         folder.appendingPathComponent("\(stem).empty\(dotExtension)").path
     }
 
+    // One folder per cache, which its platforms share.
     var downloads: URL {
+        folder.appendingPathComponent("downloads", isDirectory: true)
+    }
+
+    // Where an earlier sand kept this image's downloads.
+    var oldDownloads: URL {
         folder.appendingPathComponent("\(stem).downloads", isDirectory: true)
     }
 

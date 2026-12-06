@@ -212,8 +212,9 @@ private final class GuestTree {
         }
     }
 
+    /// With macOS, sw_vers says that version, or fails when it is empty; without it, the script calls the real one.
     @discardableResult
-    func run(_ caches: [ToolCacheGuest.Cache] = GuestTree.handMade, sudo: Sudo = .works, diskutil: Diskutil = .fails, login: LoginShell = .readsTheLoginFile) async throws -> Result {
+    func run(_ caches: [ToolCacheGuest.Cache] = GuestTree.handMade, sudo: Sudo = .works, diskutil: Diskutil = .fails, login: LoginShell = .readsTheLoginFile, macOS: String? = nil) async throws -> Result {
         let sudoStub = try stub("sudo", """
             printf 'sudo %s\\n' "$*" >> '\(calls.path)'
             \(Self.sudoBody(sudo))
@@ -230,7 +231,7 @@ private final class GuestTree {
             """)
         let script = root.appendingPathComponent("guest.sh")
         try file(script, ToolCacheGuest.command(caches))
-        let environment = [
+        var environment = [
             "HOME": home.path,
             "SAND_TC_ROOT": root.path,
             "SAND_TC_SUDO": sudoStub,
@@ -238,6 +239,9 @@ private final class GuestTree {
             "SAND_TC_WAIT": "0",
             "SAND_TC_LOGIN_SHELL": loginStub,
         ]
+        if let macOS {
+            environment["SAND_TC_SW_VERS"] = try stub("sw_vers", macOS.isEmpty ? "exit 1" : "[ \"$1\" = -productVersion ] || exit 64; echo \(macOS)")
+        }
         lastEnvironment = environment
         return try await Self.bash(script, environment: environment, in: root)
     }
@@ -1072,6 +1076,80 @@ struct ToolCacheGuestScriptTests {
             }
             #expect(target.hasPrefix(g.volume.path) || target.hasPrefix(g.real(g.volume)), "\(relative) -> \(target)")
         }
+    }
+
+    // MARK: Versions an older guest cannot run
+
+    private func rubyAndNode() -> ToolCacheGuest.Cache {
+        built("github", entries: ["node/24.23.0/arm64@13.5", "node/22.23.5/arm64@11.0", "Ruby/4.0.10/arm64@15.0", "Ruby/3.4.7/arm64@15.0"])
+    }
+
+    @Test func aMacOS14GuestLeavesOutWhatNeedsANewerMacOSAndNamesEveryVersionInOneNote() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(at: g.volume("github"), node: ["24.23.0", "22.23.5"], python: [], ruby: ["4.0.10", "3.4.7"])
+        try g.homebrew(["gmp", "libyaml", "openssl@4"])
+
+        let result = try await g.run([rubyAndNode()], macOS: "14.7.2")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.exists(g.toolCache.appendingPathComponent("node/24.23.0")))
+        #expect(g.exists(g.toolCache.appendingPathComponent("node/22.23.5")))
+        #expect(!g.exists(g.toolCache.appendingPathComponent("Ruby/4.0.10")))
+        #expect(!g.exists(g.toolCache.appendingPathComponent("Ruby/3.4.7")))
+        #expect(result.lines(starting: "SAND_TC note tool cache github left out") == ["SAND_TC note tool cache github left out for macOS 14.7.2: Ruby 4.0.10 (needs 15.0), Ruby 3.4.7 (needs 15.0)"])
+        #expect(result.has("SAND_TC cache github mounted=by-itself waited=0s tools=2 python=0 frameworks=0 actions=1 kept=0 shadowed=0 failed=0 env=0 commands=0"))
+    }
+
+    @Test func aMacOS15GuestLinksAVersionThatNeedsMacOS15AndSaysNothingIsLeftOut() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(at: g.volume("github"), node: ["24.23.0", "22.23.5"], python: [], ruby: ["4.0.10", "3.4.7"])
+        try g.homebrew(["gmp", "libyaml", "openssl@4"])
+
+        let result = try await g.run([rubyAndNode()], macOS: "15.0")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/4.0.10")) == g.volume("github").appendingPathComponent("hostedtoolcache/Ruby/4.0.10").path)
+        #expect(g.exists(g.toolCache.appendingPathComponent("Ruby/3.4.7")))
+        #expect(result.lines(starting: "SAND_TC note tool cache github left out").isEmpty)
+    }
+
+    @Test func theMinimumIsComparedByMajorAndMinor() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(at: g.volume("github"), node: ["24.23.0", "22.23.5"], python: [], archives: [])
+
+        let result = try await g.run([built("github", entries: ["node/24.23.0/arm64@13.5", "node/22.23.5/arm64@13.4"])], macOS: "13.4.1")
+
+        #expect(!g.exists(g.toolCache.appendingPathComponent("node/24.23.0")))
+        #expect(g.exists(g.toolCache.appendingPathComponent("node/22.23.5")))
+        #expect(result.lines(starting: "SAND_TC note tool cache github left out") == ["SAND_TC note tool cache github left out for macOS 13.4.1: node 24.23.0 (needs 13.5)"])
+    }
+
+    @Test func aGuestWhoseMacOSCannotBeReadLinksEveryListedEntry() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(at: g.volume("github"), node: ["24.23.0"], python: [], archives: [])
+
+        let result = try await g.run([built("github", entries: ["node/24.23.0/arm64@99.0"])], macOS: "")
+
+        #expect(g.exists(g.toolCache.appendingPathComponent("node/24.23.0")))
+        #expect(result.lines(starting: "SAND_TC note tool cache github left out").isEmpty)
+    }
+
+    @Test func anEntryNotInTheListIsNotLinkedWhateverItsFolderHolds() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(at: g.volume("github"), node: ["24.23.0", "22.23.5"], python: [], archives: [])
+        try g.file(g.volume("github").appendingPathComponent("hostedtoolcache/go/1.27.4/arm64/bin/go"), "go", executable: true)
+
+        let result = try await g.run([built("github", entries: ["node/24.23.0/arm64@13.5"])], macOS: "26.1")
+
+        #expect(g.exists(g.toolCache.appendingPathComponent("node/24.23.0")))
+        #expect(!g.exists(g.toolCache.appendingPathComponent("node/22.23.5")))
+        #expect(!g.exists(g.toolCache.appendingPathComponent("go")))
+        #expect(result.has("SAND_TC linked tools=1 python=0 frameworks=0 actions=0 kept=0 shadowed=0 failed=0"))
+    }
+
+    @Test func anEntryWithAMinimumIsPassedWithItAndAMalformedMinimumIsLeftOut() {
+        let caches = [built("github", entries: ["node/24.23.0/arm64@13.5", "go/1.27.4/arm64@13.0'", "Ruby/4.0.10/arm64@", "Python/3.14.10/arm64"])]
+        #expect(ToolCacheGuest.arguments(caches) == "set -- 'cache' 'github' 'entry' 'node/24.23.0/arm64@13.5' 'entry' 'Python/3.14.10/arm64'")
     }
 
     // MARK: What sand reads from the script

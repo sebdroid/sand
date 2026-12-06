@@ -20,18 +20,24 @@ struct ToolCacheDoctor: Sendable {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         let root = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        var takers: [String: [Config.VMSource]] = [:]
+        for vm in vms {
+            for cache in vm.resolvedToolCaches where cache.builds && !(takers[cache.image] ?? []).contains(where: { $0.resolvedSource == vm.source.resolvedSource }) {
+                takers[cache.image, default: []].append(vm.source)
+            }
+        }
         for cache in vms.flatMap(\.resolvedToolCaches) {
             guard let spec = ToolCacheBuildSpec(cache), seen.insert(spec.image).inserted else {
                 continue
             }
-            let result = describe(spec, root: root)
+            let result = describe(spec, root: root, sources: takers[spec.image] ?? [])
             lines += result.lines
             issues += result.issues
         }
         return (lines, issues)
     }
 
-    private func describe(_ spec: ToolCacheBuildSpec, root: URL) -> (lines: [String], issues: [ConfigValidationIssue]) {
+    private func describe(_ spec: ToolCacheBuildSpec, root: URL, sources: [Config.VMSource]) -> (lines: [String], issues: [ConfigValidationIssue]) {
         let image = spec.image
         let files = ToolCacheFiles(image: image)
         let prefix = "tool cache image \(image):"
@@ -55,6 +61,7 @@ struct ToolCacheDoctor: Sendable {
                     lines.append("\(prefix) the config changed since the last build; sand rebuilds it")
                 } else {
                     lines.append("\(prefix) \(Self.built(lock, refresh: spec.refresh))")
+                    lines += leftOut(lock, sources: sources).map { "\(prefix) \($0)" }
                 }
             }
         } else {
@@ -106,6 +113,25 @@ struct ToolCacheDoctor: Sendable {
         return (lines, issues)
     }
 
+    // Per image of the VMs that take the cache, as far as its facts know its macOS version, the entries its guests
+    // leave out because they need a newer macOS.
+    private func leftOut(_ lock: ToolCacheLock, sources: [Config.VMSource]) -> [String] {
+        let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        return sources.compactMap { source in
+            guard let key = ImageFactsStore.key(for: source, detector: disk.detector), let version = facts.load(key)?.macOS else {
+                return nil
+            }
+            let left = (lock.toolCache ?? []).compactMap { entry -> String? in
+                guard let minimum = entry.minimumOS, !MachOMinimum.runs(minimum, on: version) else {
+                    return nil
+                }
+                let parts = entry.entry.split(separator: "/")
+                return "\(parts.prefix(2).joined(separator: " ")) (needs \(minimum))"
+            }
+            return left.isEmpty ? nil : "VMs of image \(source.resolvedSource) (macOS \(version)) leave out \(left.joined(separator: ", "))"
+        }
+    }
+
     // What sits in host.caches.tools under no cache's name, and the single image of the old default folder that came
     // before named caches. sand neither uses nor deletes them, so doctor names them for the operator to remove.
     static func unownedLines(_ config: Config, oldDefaultRoot: String = Config.expandPath(HostConfig.Caches.defaultTools)) -> [String] {
@@ -127,9 +153,13 @@ struct ToolCacheDoctor: Sendable {
         var from = lock.defaults.value
         if let commit = lock.defaults.commit {
             from = "\(lock.defaults.repository ?? ToolCacheResolver.runnerImages)@\(commit.prefix(7))"
-            if let toolset = lock.defaults.toolset {
-                from += " (\(URL(fileURLWithPath: toolset).lastPathComponent))"
+            let toolsets = Set(lock.toolsets?.values.map { $0 } ?? []).sorted { (ToolCacheResolver.toolsetNumber($0) ?? 0) < (ToolCacheResolver.toolsetNumber($1) ?? 0) }
+            if !toolsets.isEmpty {
+                from += " (\(toolsets.joined(separator: ", ")))"
             }
+        }
+        if let majors = lock.majors, !majors.isEmpty {
+            from += " for macOS \(ToolCacheBuildCycle.majorsText(majors))"
         }
         var archives = "action archives \(lock.actions.release?.tag ?? "none")"
         var counts: [String] = []

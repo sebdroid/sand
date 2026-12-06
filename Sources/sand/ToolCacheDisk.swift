@@ -38,7 +38,7 @@ struct ToolCacheDisk: Sendable {
         var inode: UInt64 = 0
     }
 
-    static let platform = "macos-arm64"
+    static let platform = ToolCacheBuildSpec.platform
 
     let detector: GuestOSDetector
     let clone: Clone
@@ -48,6 +48,7 @@ struct ToolCacheDisk: Sendable {
     let building: ToolCacheBuildStatus
     let tokenChecks: ToolCacheTokenChecks
     let hostOSBuild: String
+    let leftOut: ToolCacheSaidOnce
 
     init(
         detector: GuestOSDetector,
@@ -57,7 +58,8 @@ struct ToolCacheDisk: Sendable {
         attachment: ToolCacheAttachment = .flockOnly,
         building: ToolCacheBuildStatus = .shared,
         tokenChecks: ToolCacheTokenChecks = .shared,
-        hostOSBuild: String = ToolCacheDisk.systemOSBuild
+        hostOSBuild: String = ToolCacheDisk.systemOSBuild,
+        leftOut: ToolCacheSaidOnce = .leftOut
     ) {
         self.detector = detector
         self.clone = clone
@@ -67,6 +69,7 @@ struct ToolCacheDisk: Sendable {
         self.building = building
         self.tokenChecks = tokenChecks
         self.hostOSBuild = hostOSBuild
+        self.leftOut = leftOut
     }
 
     // The Mac's macOS build, which a guest's failure to mount a cache volume is kept against.
@@ -181,12 +184,11 @@ struct ToolCacheDisk: Sendable {
         // passwordless sudo, so the default takes only images known to grow, and never shrinks a VM's disk.
         if implicit {
             let without = "VM \(vm) boots without the default github tool cache"
-            guard let sudo = facts?.sudo else {
+            guard facts?.sudo != nil else {
                 logger.debug("\(without): sand does not know yet whether image \(source) can grow its own disk with a cache attached; this boot finds out")
                 return nil
             }
-            let note = sudo ? facts?.grow.flatMap { ToolCacheGuest.Grow.describesImage($0) ? $0 : nil } : "no passwordless sudo"
-            if let note {
+            if let note = facts?.implicitGithubRefusal {
                 logger.info("\(without): image \(source) cannot grow its own disk with a cache attached (\(note)), and the default never shrinks a VM's disk; list github in vm.toolCaches to take it anyway")
                 return nil
             }
@@ -256,12 +258,13 @@ struct ToolCacheDisk: Sendable {
     }
 
     // An image whose lock file describes it gives the guest only the entries and Python frameworks that lock file
-    // records. Any other image is the operator's own, used as it is.
+    // records, each entry with the oldest macOS that runs it. Any other image is the operator's own, used as it is.
     static func guestCache(_ cache: Config.ToolCache, stamp: Stamp) -> ToolCacheGuest.Cache {
         var entries: [String]?
         var frameworks: [String] = []
         if cache.builds, case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: cache.image).lockFile), lock.image.inode == stamp.inode {
-            entries = lock.tools.map { "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)" }
+            entries = lock.toolCache.map { list in list.map { entry in entry.minimumOS.map { "\(entry.entry)@\($0)" } ?? entry.entry } }
+                ?? lock.tools.map { "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)" }
             let pythons = lock.tools.filter { $0.tool == .python }.map { $0.version.split(separator: ".").prefix(2).joined(separator: ".") }
             frameworks = Array(Set(pythons)).sorted().map { "Python.framework/\($0)" }
         }
@@ -457,5 +460,16 @@ final class ToolCacheTokenChecks: Sendable {
         }
         let key = ([cache.name, cache.image] + issues).joined(separator: "\u{0}")
         return (issues, said.withLock { $0.insert(key).inserted })
+    }
+}
+
+// Lines said at their level the first time in a run and at debug after that.
+final class ToolCacheSaidOnce: Sendable {
+    static let leftOut = ToolCacheSaidOnce()
+
+    private let said = Mutex<Set<String>>([])
+
+    func first(_ key: String) -> Bool {
+        said.withLock { $0.insert(key).inserted }
     }
 }

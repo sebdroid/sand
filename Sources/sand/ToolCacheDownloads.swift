@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// <stem>.downloads: every file a build installs, checked and kept between builds so a retry or a small refresh
+// <name>/downloads: every file a cache's builds install, checked and kept between builds so a retry or a small refresh
 // downloads only what changed. The folder is sand's own and private, and a kept file is hashed again before use.
 struct ToolCacheDownloads: Sendable {
     // An added action's tarball larger than this is refused.

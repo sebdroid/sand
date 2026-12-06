@@ -190,7 +190,7 @@ struct HostDiskTests {
             """).path)
 
         #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }).map(\.path) == [
-            "/tmp/hand.img", "/tmp/runner", "/tmp/tc/github/macos-arm64.downloads", "/tmp/tc/github/macos-arm64.empty.img", "/tmp/tc/github/macos-arm64.img",
+            "/tmp/hand.img", "/tmp/runner", "/tmp/tc/github/downloads", "/tmp/tc/github/macos-arm64.empty.img", "/tmp/tc/github/macos-arm64.img",
         ])
     }
 

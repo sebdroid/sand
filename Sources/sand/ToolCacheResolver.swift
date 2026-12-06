@@ -7,8 +7,6 @@ struct ToolCachePlan: Sendable, Equatable {
         var repository: String?
         var commit: String?
         var commitDate: Date?
-        var toolset: String?
-        var toolsetSHA256: String?
     }
 
     struct Tool: Codable, Sendable, Equatable {
@@ -20,6 +18,9 @@ struct ToolCachePlan: Sendable, Equatable {
         // sha256 hex published beside the file, which only ruby-builder has.
         var digest: String?
         var bytes: Int64?
+        // The oldest macOS the build runs on, once read from its binary.
+        var minimumOS: String? = nil
+        var calledForBy: [Int] = []
 
         var fileName: String {
             URL(string: url)?.lastPathComponent ?? "\(tool.rawValue)-\(version).tar.gz"
@@ -35,6 +36,8 @@ struct ToolCachePlan: Sendable, Equatable {
     struct Skipped: Codable, Sendable, Equatable {
         var what: String
         var reason: String
+        // Kept for a version no served macOS can run, so a later resolve need not read its binary again.
+        var minimumOS: String? = nil
     }
 
     struct Release: Codable, Sendable, Equatable {
@@ -62,8 +65,14 @@ struct ToolCachePlan: Sendable, Equatable {
     var added: [AddedAction]
     var skippedActions: [Skipped]
     var fingerprint: String
+    // The served macOS majors the union is worked out for, and the toolset file each one's plan came from.
+    var majors: [Int] = []
+    var toolsets: [Int: String] = [:]
+    // What a script builds needs the macOS it was built on, so for a cache with a script a new base major rebuilds.
+    var scriptBaseMajor: Int? = nil
 
-    // What a refresh check compares: when it matches the lock file, a new build would install the same files.
+    // What a refresh check compares: when it matches the lock file, a new build would install the same files. A
+    // version left out because no served macOS runs it installs nothing, so it is not part of it.
     var contentKey: String {
         struct Key: Encodable {
             let fingerprint: String
@@ -71,13 +80,17 @@ struct ToolCachePlan: Sendable, Equatable {
             let release: String?
             let added: [String]
             let skipped: [String]
+            let toolsets: [String]
+            let scriptBaseMajor: Int?
         }
         let key = Key(
             fingerprint: fingerprint,
             tools: tools.map { "\($0.tool.rawValue) \($0.version) \($0.url) \($0.digest ?? "-")" }.sorted(),
             release: release.map { "\($0.tag) \($0.url) \($0.digest ?? "-")" },
             added: added.map { "\($0.action) \($0.sha)" }.sorted(),
-            skipped: (skipped + skippedActions).map { "\($0.what): \($0.reason)" }.sorted()
+            skipped: (skipped.filter { $0.minimumOS == nil } + skippedActions).map { "\($0.what): \($0.reason)" }.sorted(),
+            toolsets: Set(toolsets.values).sorted(),
+            scriptBaseMajor: scriptBaseMajor
         )
         return ToolCacheBuildSpec.sha256Hex(ToolCacheBuildSpec.canonicalJSON(key))
     }
@@ -89,6 +102,44 @@ struct ToolCachePlan: Sendable, Equatable {
             return versions.isEmpty ? nil : "\(tool.title) \(versions.joined(separator: ", "))"
         }
         return groups.isEmpty ? "no tools" : groups.joined(separator: "; ")
+    }
+
+    static func minimumKey(_ tool: ToolCacheBuildSpec.Tool, _ version: String) -> String {
+        "\(tool.rawValue) \(version)"
+    }
+
+    // Sets each version's minimum from what is known, and moves a version no served major can run to the skips.
+    // Returns a line for each version it moved. A version whose minimum is not known yet stays.
+    mutating func applyMinimums(_ known: [String: String]) -> [String] {
+        for index in tools.indices {
+            let tool = tools[index]
+            tools[index].minimumOS = tool.tool == .python ? MachOMinimum.python(tool.version) : known[Self.minimumKey(tool.tool, tool.version)] ?? tool.minimumOS
+        }
+        guard let newest = majors.max() else {
+            return []
+        }
+        var lines: [String] = []
+        tools.removeAll { tool in
+            guard let minimum = tool.minimumOS, let needed = MachOMinimum.parts(minimum).first else {
+                return false
+            }
+            let callers = tool.calledForBy.isEmpty ? majors : tool.calledForBy
+            guard !callers.contains(where: { $0 >= needed }), let caller = callers.max() else {
+                return false
+            }
+            let reason = caller == newest
+                ? "needs macOS \(minimum), and the newest macOS served here is \(newest)"
+                : "needs macOS \(minimum), and the newest macOS served here that calls for it is \(caller)"
+            skipped.append(.init(what: "\(tool.tool.title) \(tool.version)", reason: reason, minimumOS: minimum))
+            lines.append("\(tool.tool.rawValue) \(tool.version) \(reason)")
+            return true
+        }
+        for index in tools.indices {
+            if let needed = tools[index].minimumOS.flatMap({ MachOMinimum.parts($0).first }) {
+                tools[index].calledForBy.removeAll { $0 < needed }
+            }
+        }
+        return lines
     }
 
     // What changed against the last build, for the line that says why a refresh is due.
@@ -150,7 +201,10 @@ struct ToolCacheResolver: Sendable {
         dotComToken
     }
 
-    func resolve(_ spec: ToolCacheBuildSpec) async throws -> ToolCachePlan {
+    // One plan per served macOS major, from that major's toolset and the same manifests for tools.add, joined into
+    // the union one image holds. Without majors, the newest toolset alone, as when nothing is known of the guests.
+    // minimums are what earlier builds read from the binaries, so a version none of the majors can run is a skip.
+    func resolve(_ spec: ToolCacheBuildSpec, majors: [Int] = [], minimums: [String: String] = [:]) async throws -> ToolCachePlan {
         var plan = ToolCachePlan(
             defaults: .init(value: spec.defaults.text),
             tools: [],
@@ -162,55 +216,77 @@ struct ToolCacheResolver: Sendable {
             skippedActions: [],
             fingerprint: spec.fingerprint
         )
-        var patterns: [ToolCacheBuildSpec.Tool: [(pattern: String, from: String)]] = [:]
+        plan.majors = Array(Set(majors)).sorted()
+        if spec.script != nil {
+            plan.scriptBaseMajor = spec.buildsOnNewest ? plan.majors.last : plan.majors.first
+        }
+        let groups: [Int?] = plan.majors.isEmpty ? [nil] : plan.majors
+        var patterns: [Int?: [ToolCacheBuildSpec.Tool: [(pattern: String, from: String)]]] = [:]
         var manifests: [ToolCacheBuildSpec.Tool: URL] = [:]
         var commitDate: Date?
         if spec.defaults != .none {
-            let toolset = try await githubToolset(spec.defaults)
-            plan.defaults = toolset.defaults
-            commitDate = toolset.defaults.commitDate
-            for entry in toolset.entries {
-                patterns[entry.tool, default: []] += entry.patterns.map { ($0, "defaults") }
-                if let url = entry.manifest {
-                    manifests[entry.tool] = url
+            let toolsets = try await githubToolsets(spec.defaults, majors: plan.majors)
+            plan.defaults = toolsets.defaults
+            plan.toolsets = toolsets.files
+            commitDate = toolsets.defaults.commitDate
+            for group in groups {
+                for entry in toolsets.entries[group] ?? [] {
+                    patterns[group, default: [:]][entry.tool, default: []] += entry.patterns.map { ($0, "defaults") }
+                    if let url = entry.manifest {
+                        manifests[entry.tool] = url
+                    }
                 }
             }
         }
-        for (tool, list) in spec.add {
-            patterns[tool, default: []] += list.map { ($0, "add") }
+        for group in groups {
+            for (tool, list) in spec.add {
+                patterns[group, default: [:]][tool, default: []] += list.map { ($0, "add") }
+            }
         }
         var rubyReleases: [RubyRelease]?
-        for tool in ToolCacheBuildSpec.Tool.allCases {
-            guard let wanted = patterns[tool], !wanted.isEmpty else {
-                continue
-            }
-            var found: [(pattern: String, from: String, tool: ToolCachePlan.Tool?)] = []
-            if tool == .ruby {
-                if rubyReleases == nil {
-                    rubyReleases = try await self.rubyReleases(patterns: wanted.map(\.pattern))
-                }
-                for item in wanted {
-                    found.append((item.pattern, item.from, Self.pickRuby(item.pattern, from: item.from, releases: rubyReleases ?? [])))
-                }
-            } else {
-                let manifest = manifests[tool] ?? Self.defaultManifest(tool)
-                let entries = try await self.manifest(manifest, tool: tool)
-                for item in wanted {
-                    found.append((item.pattern, item.from, Self.pick(item.pattern, from: item.from, tool: tool, manifest: entries)))
-                }
-            }
-            for item in found {
-                guard let picked = item.tool else {
-                    let what = "\(tool.title) \(item.pattern)"
-                    if item.from == "add" {
-                        throw ToolCacheResolveError.notFound("tools.add \(what) matches no darwin/arm64 build GitHub publishes")
-                    }
-                    log(.warning, "tool cache build: GitHub's list asks for \(what), which has no darwin/arm64 build; left out")
-                    plan.skipped.append(.init(what: what, reason: "no darwin/arm64 build"))
+        var manifestEntries: [ToolCacheBuildSpec.Tool: [ManifestEntry]] = [:]
+        var picks: [String: ToolCachePlan.Tool?] = [:]
+        for group in groups {
+            for tool in ToolCacheBuildSpec.Tool.allCases {
+                guard let wanted = patterns[group]?[tool], !wanted.isEmpty else {
                     continue
                 }
-                if !plan.tools.contains(where: { $0.tool == picked.tool && $0.version == picked.version }) {
-                    plan.tools.append(picked)
+                for item in wanted {
+                    let pickKey = "\(tool.rawValue) \(item.pattern) \(item.from)"
+                    if picks[pickKey] == nil {
+                        if tool == .ruby {
+                            if rubyReleases == nil {
+                                let all = groups.flatMap { patterns[$0]?[.ruby] ?? [] }.map(\.pattern)
+                                rubyReleases = try await self.rubyReleases(patterns: all)
+                            }
+                            picks[pickKey] = .some(Self.pickRuby(item.pattern, from: item.from, releases: rubyReleases ?? []))
+                        } else {
+                            if manifestEntries[tool] == nil {
+                                manifestEntries[tool] = try await self.manifest(manifests[tool] ?? Self.defaultManifest(tool), tool: tool)
+                            }
+                            picks[pickKey] = .some(Self.pick(item.pattern, from: item.from, tool: tool, manifest: manifestEntries[tool] ?? []))
+                        }
+                    }
+                    guard let picked = picks[pickKey] ?? nil else {
+                        let what = "\(tool.title) \(item.pattern)"
+                        if item.from == "add" {
+                            throw ToolCacheResolveError.notFound("tools.add \(what) matches no darwin/arm64 build GitHub publishes")
+                        }
+                        if !plan.skipped.contains(where: { $0.what == what }) {
+                            log(.warning, "tool cache build: GitHub's list asks for \(what), which has no darwin/arm64 build; left out")
+                            plan.skipped.append(.init(what: what, reason: "no darwin/arm64 build"))
+                        }
+                        continue
+                    }
+                    if let index = plan.tools.firstIndex(where: { $0.tool == picked.tool && $0.version == picked.version }) {
+                        if let group, !plan.tools[index].calledForBy.contains(group) {
+                            plan.tools[index].calledForBy.append(group)
+                        }
+                    } else {
+                        var entry = picked
+                        entry.calledForBy = group.map { [$0] } ?? []
+                        plan.tools.append(entry)
+                    }
                 }
             }
         }
@@ -224,6 +300,9 @@ struct ToolCacheResolver: Sendable {
         }
         keepOnePythonPerMinor(&plan)
         plan.tools.sort { ($0.tool, VersionPattern.numeric($0.version) ?? []) < ($1.tool, VersionPattern.numeric($1.version) ?? []) }
+        for line in plan.applyMinimums(minimums) {
+            log(.info, "tool cache build: \(line)")
+        }
         if spec.defaults != .none {
             plan.release = try await actionVersions(at: commitDate)
         }
@@ -283,7 +362,10 @@ struct ToolCacheResolver: Sendable {
         let name: String
     }
 
-    func githubToolset(_ defaults: ToolCacheBuildSpec.Defaults) async throws -> (defaults: ToolCachePlan.Defaults, entries: [ToolsetEntry]) {
+    // The commit of GitHub's list, and per served major the toolset file its plan reads: toolset-<major>.json, the
+    // newest file for a major newer than every file, and the oldest, with a warning, for one older than all of them.
+    // Without majors, the newest file alone, under the key nil.
+    func githubToolsets(_ defaults: ToolCacheBuildSpec.Defaults, majors: [Int]) async throws -> (defaults: ToolCachePlan.Defaults, files: [Int: String], entries: [Int?: [ToolsetEntry]]) {
         let repository = Self.runnerImages
         var info = ToolCachePlan.Defaults(value: defaults.text, repository: repository)
         let sha: String
@@ -308,7 +390,7 @@ struct ToolCacheResolver: Sendable {
             sha = String(decoding: try await fetcher.data(url, accept: "application/vnd.github.sha", token: apiToken).body, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         case .none:
-            return (info, [])
+            return (info, [:], [:])
         }
         guard Self.isSHA(sha) else {
             throw ToolCacheResolveError.unusable("\(repository): the commit answer is not a SHA")
@@ -316,30 +398,55 @@ struct ToolCacheResolver: Sendable {
         info.commit = sha
         let listing = try Self.url("\(Self.dotComAPI)/repos/\(repository)/contents/\(Self.toolsetFolder)?ref=\(sha)")
         let names = try await fetcher.json([ContentJSON].self, listing, token: apiToken).0.map(\.name)
-        guard let newest = Self.newestToolset(names) else {
+        let numbered = names.compactMap { name in Self.toolsetNumber(name).map { ($0, name) } }.sorted { $0.0 < $1.0 }
+        guard let oldest = numbered.first, let newest = numbered.last else {
             throw ToolCacheResolveError.notFound("\(repository) has no macOS toolset file at \(sha.prefix(7))")
         }
-        info.toolset = "\(Self.toolsetFolder)/\(newest)"
-        let file = try Self.url("https://raw.githubusercontent.com/\(repository)/\(sha)/\(Self.toolsetFolder)/\(newest)")
-        let body = try await fetcher.data(file, accept: "application/json").body
-        info.toolsetSHA256 = ToolCacheBuildSpec.sha256Hex(body)
-        let entries = try Self.toolsetEntries(body, name: newest, commit: sha, log: log)
-        log(.info, "tool cache build: GitHub's list at \(repository)@\(sha.prefix(7)) (\(newest))")
-        return (info, entries)
+        var chosen: [Int?: String] = [:]
+        for major in majors {
+            if let exact = numbered.first(where: { $0.0 == major }) {
+                chosen[major] = exact.1
+            } else if major > newest.0 {
+                chosen[major] = newest.1
+            } else if major < oldest.0 {
+                log(.warning, "tool cache build: GitHub's list has no toolset for macOS \(major); \(oldest.1), the oldest, is used for it")
+                chosen[major] = oldest.1
+            } else {
+                chosen[major] = numbered.last { $0.0 < major }?.1 ?? oldest.1
+            }
+        }
+        if majors.isEmpty {
+            chosen[nil] = newest.1
+        }
+        var parsed: [String: [ToolsetEntry]] = [:]
+        for file in Set(chosen.values).sorted(by: { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }) {
+            let url = try Self.url("https://raw.githubusercontent.com/\(repository)/\(sha)/\(Self.toolsetFolder)/\(file)")
+            let body = try await fetcher.data(url, accept: "application/json").body
+            parsed[file] = try Self.toolsetEntries(body, name: file, commit: sha, log: log)
+        }
+        let files = parsed.keys.sorted { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }
+        log(.info, "tool cache build: GitHub's list at \(repository)@\(sha.prefix(7)) (\(files.joined(separator: ", ")))")
+        var entries: [Int?: [ToolsetEntry]] = [:]
+        var byMajor: [Int: String] = [:]
+        for (major, file) in chosen {
+            entries[major] = parsed[file] ?? []
+            if let major {
+                byMajor[major] = file
+            }
+        }
+        return (info, byMajor, entries)
     }
 
     // Only toolset-<number>.json counts: the folder also holds files such as toolset-xcode-27.json.
-    static func newestToolset(_ names: [String]) -> String? {
-        names.compactMap { name -> (Int, String)? in
-            guard name.hasPrefix("toolset-"), name.hasSuffix(".json") else {
-                return nil
-            }
-            let middle = name.dropFirst("toolset-".count).dropLast(".json".count)
-            guard !middle.isEmpty, middle.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(middle) else {
-                return nil
-            }
-            return (number, name)
-        }.max { $0.0 < $1.0 }?.1
+    static func toolsetNumber(_ name: String) -> Int? {
+        guard name.hasPrefix("toolset-"), name.hasSuffix(".json") else {
+            return nil
+        }
+        let middle = name.dropFirst("toolset-".count).dropLast(".json".count)
+        guard !middle.isEmpty, middle.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return Int(middle)
     }
 
     static func toolsetEntries(_ body: Data, name: String, commit: String, log: (LogLevel, String) -> Void) throws -> [ToolsetEntry] {

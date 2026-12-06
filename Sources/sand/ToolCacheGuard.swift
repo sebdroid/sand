@@ -246,6 +246,18 @@ struct ToolCacheLeftovers: Sendable {
                 logger.info("tool cache build: removed the builder VM \(vm.name), which no image sand knows of uses")
             }
         }
+        for vm in listed ?? [] where vm.name.hasPrefix(ImageFactsBoot.prefix) {
+            guard let held = ImageFactsBootLock.acquire(root: root, vm: vm.name) else {
+                continue
+            }
+            if vm.running {
+                try? await tart.stop(name: vm.name, timeout: 0)
+            }
+            if (try? await tart.delete(name: vm.name)) != nil {
+                logger.info("tool cache build: removed the facts boot VM \(vm.name), which a stopped sand left")
+            }
+            held.release()
+        }
         return busy
     }
 }
