@@ -202,7 +202,7 @@ private func memory(
     foreign: Int = 0,
     holders: [MemoryView.Holding] = [],
     unknown: [String] = [],
-    holdsForOldest: Bool = Picker.holdsMemoryForOldest,
+    holdsForOldest: Bool = Picker.holdsForOldest,
     waitsForWarmSize: Bool = Picker.waitsForUnknownWarmSize
 ) -> PickerMemory {
     var memory = PickerMemory(budgetMb: budget, freeMb: free, warmMb: warm, foreignMb: foreign, holders: holders, warmSizeUnknown: unknown)
@@ -1164,12 +1164,12 @@ struct PickerMemoryTests {
 
         #expect(held.boots.isEmpty)
         #expect(reason(held, job: 1) == "needs 8 GB for macos-26 on work (route 0), but 6 GB of the 24 GB for guests is free")
-        #expect(reason(held, job: 2) == "waits behind job 1, the oldest job waiting for memory (8 GB for macos-26 on work (route 0))")
+        #expect(reason(held, job: 2) == "waits behind job 1, the oldest job waiting for memory or cores (8 GB for macos-26 on work (route 0))")
 
         let unheld = pick(routes: routes, jobs: jobs, memory: memory(free: 6144, holdsForOldest: false))
 
         #expect(unheld.boots.map(\.job.id) == [2])
-        #expect(Picker.holdsMemoryForOldest)
+        #expect(Picker.holdsForOldest)
     }
 
     @Test func noJobIsHeldForWhenTheOldestWaitsOnMoreThanMemoryOrCanNeverFit() {
@@ -1530,5 +1530,54 @@ struct PickerCoresTests {
         let decision = pickWithCores(routes: [linuxCores(0)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(budget: 22528, free: 2048), cores: cores(budget: 6, free: 2))
 
         #expect(reason(decision, job: 1) == "needs 4.2 GB for ubuntu on work (route 0), but 2 GB of the 22 GB for guests is free; it also needs 4 cores, and 2 of the 6 cores for guests are free")
+    }
+}
+
+struct PickerHostHeadTests {
+    @Test func theOldestJobWaitingOnlyForCoresHoldsAYoungerJobThatWouldFit() {
+        let routes = [linuxCores(0, cores: 4), linuxCores(1, type: 2, cores: 2)]
+        let jobs = [linuxJob(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        let held = pickWithCores(routes: routes, jobs: jobs, runners: [coreRunner("ubuntu-od1", route: 0, .busy, cores: 4)], cores: cores(budget: 6, free: 2))
+
+        #expect(held.boots.isEmpty)
+        #expect(reason(held, job: 2) == "waits behind job 1, the oldest job waiting for memory or cores (4 cores for ubuntu on work (route 0))")
+    }
+
+    @Test func oneHeadCoversAJobShortOfBothMemoryAndCores() {
+        let routes = [linuxCores(0, cores: 4, memoryMb: 8602), linuxCores(1, type: 2, cores: 1, memoryMb: 1075)]
+        let jobs = [linuxJob(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        let held = pickWithCores(routes: routes, jobs: jobs, memory: memory(budget: 22528, free: 4096), cores: cores(budget: 6, free: 2))
+
+        #expect(held.boots.isEmpty)
+        #expect(reason(held, job: 2) == "waits behind job 1, the oldest job waiting for memory or cores (8.4 GB and 4 cores for ubuntu on work (route 0))")
+    }
+
+    @Test func aJobThatWarmVMsLeaveNoCoresForMakesNoHeadAndAYoungerJobBoots() {
+        let routes = [linuxCores(0, cores: 4), linuxCores(1, type: 2, cores: 2)]
+        let jobs = [linuxJob(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        let decision = pickWithCores(routes: routes, jobs: jobs, cores: cores(budget: 6, free: 2, warm: 4))
+
+        #expect(decision.boots.map(\.job.id) == [2])
+        #expect(reason(decision, job: 1)?.contains("but warm VMs hold 4 of the 6 cores for guests") == true)
+    }
+
+    @Test func aJobThatFitsOnlyOnceForeignVMsEndMakesNoHead() {
+        let routes = [linuxCores(0, cores: 4), linuxCores(1, type: 2, cores: 2)]
+        let jobs = [linuxJob(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        var foreign = cores(budget: 6, free: 2)
+        foreign.foreign = 4
+        let decision = pickWithCores(routes: routes, jobs: jobs, cores: foreign)
+
+        #expect(decision.boots.map(\.job.id) == [2])
+    }
+
+    @Test func withoutTheHoldTheYoungerJobBoots() {
+        let routes = [linuxCores(0, cores: 4), linuxCores(1, type: 2, cores: 2)]
+        let jobs = [linuxJob(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)]
+        var unheld = memory(budget: 1 << 30, free: 1 << 30)
+        unheld.holdsForOldest = false
+        let decision = pickWithCores(routes: routes, jobs: jobs, memory: unheld, cores: cores(budget: 6, free: 2))
+
+        #expect(decision.boots.map(\.job.id) == [2])
     }
 }
