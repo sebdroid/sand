@@ -626,6 +626,73 @@ struct RunTests {
         #expect(!f.host.isListed("macos-27-od1"))
         #expect(try f.recorded("macos-27-od1") == nil)
     }
+
+    @Test func aNewSetupNeverReadsParksBack() async throws {
+        let s = try Setup()
+        let park = Park(failures: 3, lastVM: "macos-27-od1", lastError: "boot: the VM got no IP address", since: Date(), until: nil, untilDate: nil)
+        let own = ParkFile(stateDirectory: s.stateDirectory)
+        let dead = ParkFile(stateDirectory: s.stateDirectory, pid: Int32.max)
+        let other = ParkFile(stateDirectory: s.stateDirectory, pid: 1)
+        for file in [own, dead, other] {
+            try file.write([.runnerType(named: "macos-27"): park])
+        }
+        try s.writeState(OnDemandState(pid: 1, backoffs: [
+            RecordedBackoff(key: "type macos-27", failures: 5, until: Date().addingTimeInterval(3_600), lastError: "boot: the VM got no IP address"),
+        ]))
+        let config = try s.config("""
+            runnerTypes:
+              - { name: macos-27, vm: { source: { type: local, name: golden } } }
+            github:
+              - { appId: 1, privateKeyPath: KEY, organizations: [acme] }
+            """)
+
+        let setup = try await s.make(config)
+        let parks = try #require(setup.parks)
+
+        #expect(await parks.all().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: own.url.path))
+        #expect(!FileManager.default.fileExists(atPath: dead.url.path))
+        #expect(FileManager.default.fileExists(atPath: other.url.path))
+        let unit = ParkUnit.runnerType(named: "macos-27")
+        #expect(await parks.failed(unit, vm: "macos-27-od2", error: "boot: the VM got no IP address") == nil)
+        #expect(await parks.failed(unit, vm: "macos-27-od3", error: "boot: the VM got no IP address") == nil)
+        #expect(await parks.failed(unit, vm: "macos-27-od4", error: "boot: the VM got no IP address") != nil)
+        #expect(FileManager.default.fileExists(atPath: own.url.path))
+
+        setup.close()
+
+        #expect(!FileManager.default.fileExists(atPath: own.url.path))
+    }
+
+    @Test func onlyServedUnitsGetARule() throws {
+        let config = try load("""
+            defaults:
+              parkAfter: 4
+            runnerTypes:
+              - { name: macos-27, vm: { source: { type: local, name: golden } }, parkFor: 1h }
+              - { name: Ubuntu, vm: { source: { type: local, name: golden } } }
+              - { name: agent, vm: { source: { type: local, name: golden } }, parkAfter: never }
+            github:
+              - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [macos-27, Ubuntu] }
+            script:
+              - { name: buildkite, runnerType: agent, run: agent start }
+            runners:
+              - name: mac
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+            """)
+
+        #expect(config.parkRules(only: []) == [
+            .runnerType("macos-27"): ParkRule(after: 4, duration: .seconds(3_600)),
+            .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
+            .script("buildkite"): ParkRule(after: nil, duration: nil),
+            .runner("mac"): .standard,
+        ])
+        #expect(config.parkRules(only: ["ubuntu", "mac"]) == [
+            .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
+            .runner("mac"): .standard,
+        ])
+    }
 }
 
 private final class Flag: Sendable {

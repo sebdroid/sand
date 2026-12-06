@@ -139,6 +139,8 @@ struct RunSetup: Sendable {
     let keys: GitHubAppKeys
     var scriptInputs = ScriptInputs()
     var toolCacheBuilds: ToolCacheBuilds? = nil
+    var parks: TypeParks? = nil
+    var parkFile: ParkFile? = nil
 
     var holdsStateLock: Bool {
         store != nil
@@ -224,6 +226,9 @@ struct RunSetup: Sendable {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
         let plan = RunPlan(config: config, only: only, guest: guest)
         let scriptInputs = try await ScriptInputs.load(config: config, only: only)
+        let parkFile = ParkFile(stateDirectory: stateDirectory)
+        parkFile.removeOwn()
+        ParkFile.removeDead(directory: parkFile.directory)
         let opened: (store: OnDemandStateStore, state: OnDemandState)?
         do {
             opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
@@ -238,6 +243,7 @@ struct RunSetup: Sendable {
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
         let memoryLimit = config.memoryLimit(on: hostFacts)
         let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
+        let parks = TypeParks(rules: config.parkRules(only: only), file: parkFile, logger: makeLogger("sand.park"))
         let hostLive = memoryLimit.flatMap { limit in
             limit.liveCheck == .off ? nil : HostLive(limit: limit, reading: hostReading, tartHome: guestDetector.tartHome, logger: makeLogger("sand.memory"))
         }
@@ -485,7 +491,9 @@ struct RunSetup: Sendable {
             recordRegistrations: shared,
             keys: keys,
             scriptInputs: scriptInputs,
-            toolCacheBuilds: toolCacheBuilds
+            toolCacheBuilds: toolCacheBuilds,
+            parks: parks,
+            parkFile: parkFile
         )
     }
 
@@ -518,6 +526,7 @@ struct RunSetup: Sendable {
 
     // After the runners are stopped, so the state file was flushed under the lock.
     func close() {
+        parkFile?.close()
         store?.releaseLock()
         for lock in warmLocks {
             lock.release()
