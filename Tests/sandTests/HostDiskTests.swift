@@ -175,20 +175,22 @@ struct HostDiskTests {
     // host.disk.use counts what sand keeps for an image it builds next to the image, script entries' VMs included.
     @Test func anImageSandBuildsCountsItsDownloadsAndTemplateAndAHandMadeOneOnlyItself() throws {
         let config = try Config.load(path: writeTempFile(contents: """
-            host: { caches: { runner: /tmp/runner } }
+            host: { caches: { runner: /tmp/runner, tools: /tmp/tc } }
+            toolCaches:
+              hand: { image: /tmp/hand.img }
             runnerTypes:
               - name: agent
-                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: /tmp/tc/cache.img, build: true } }
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
             script:
               - { name: pool, runnerType: agent, run: ./agent.sh }
             runners:
               - name: slot
-                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: /tmp/hand.img } }
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [hand] }
                 provisioner: { type: script, config: { run: "true" } }
             """).path)
 
         #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }).map(\.path) == [
-            "/tmp/hand.img", "/tmp/runner", "/tmp/tc/cache.downloads", "/tmp/tc/cache.empty.img", "/tmp/tc/cache.img",
+            "/tmp/hand.img", "/tmp/runner", "/tmp/tc/github/macos-arm64.downloads", "/tmp/tc/github/macos-arm64.empty.img", "/tmp/tc/github/macos-arm64.img",
         ])
     }
 

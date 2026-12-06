@@ -60,23 +60,7 @@ runners:
         image: "ghcr.io/cirruslabs/ubuntu:latest"
         refresh: 1d
       runnerCache: linked      # linked (default) shares the runner read-only; copy copies it in; false downloads it in each VM
-      toolCache:
-        image: ~/.cache/sand/tool-cache.img   # optional with build: true; defaults to ~/.cache/sand/tool-cache/macos-arm64.img
-        enabled: true
-        build: true            # sand makes and refreshes the image; false uses a hand-made one as it is
-        defaults: github       # GitHub's macOS list; github@<commit> pins its patterns, none starts empty
-        tools:
-          add:
-            python: ["3.10.*"]
-          remove:
-            go: ["*"]
-        actions:
-          add: ["ruby/setup-ruby@v1"]
-          remove: ["github/codeql-action"]
-          dotComTokenPath: ~/.config/sand/github-com-token
-        script: |
-          echo "runs last in the builder VM"
-        refresh: 7d            # or never
+      toolCaches: [github, legacy]   # ordered; a list replaces the default [github] as a whole, and [] takes none
       ssh:
         user: admin
         password: admin
@@ -114,3 +98,39 @@ host:
     reserve: 5GB
   caches:
     runner: ~/.cache/sand/actions-runner
+    tools: ~/.cache/sand/tool-cache
+    dotComTokenPath: ~/.config/sand/github-com-token
+toolCaches:
+  github:                  # built in; leaving it out, a bare github: and github: {} all mean it as it is
+    from: github           # GitHub's macOS list; github@<commit> pins its patterns
+    tools:
+      add:
+        python: ["3.10.*"]
+      remove:
+        go: ["*"]
+    actions:
+      add: ["ruby/setup-ruby@v1"]
+      remove: ["github/codeql-action"]
+    script: |
+      echo "runs last in the builder VM"
+    refresh: 7d            # or never
+    buildTimeout: 90m      # 10m to 6h
+  legacy:                  # a cache of your own starts empty and holds what you add
+    tools:
+      add:
+        node: ["20.*"]
+    env:
+      LEGACY_TOOLS: ${volume}/hostedtoolcache
+    commands:
+      node20: ${volume}/hostedtoolcache/node/20.19.0/arm64/bin/node
+  dotnet:                  # for a tool GitHub publishes no build for: its setup actions, run in the builder
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+    env:
+      DOTNET_INSTALL_DIR: ${volume}/dotnet
+  handmade:
+    image: ~/.cache/sand/tool-cache.img   # made by hand and used as it is, never built
+    env: { JAVA_HOME: /Volumes/SandToolCache-handmade/jdk/Contents/Home }
+    commands:
+      javac: ${volume}/jdk/Contents/Home/bin/javac

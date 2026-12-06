@@ -27,8 +27,6 @@ actor MacOSSlots {
     private let reservationOrder: [String]
     private var adoptedKept: Set<String> = []
     private var foreign: [String] = []
-    // The builder VM a warm runner runs in its own slot, so the VM is never counted as foreign.
-    private var builders: [String: String] = [:]
     private var waiters: [String: CheckedContinuation<Void, Error>] = [:]
     private var changeContinuations: [UUID: AsyncStream<Void>.Continuation] = [:]
 
@@ -125,13 +123,9 @@ actor MacOSSlots {
         return true
     }
 
-    func setBuilder(_ vm: String?, in holder: String) {
-        builders[holder] = vm
-    }
-
-    // Every VM name a slot here stands for, builders in warm slots included.
+    // Every VM name a slot here stands for.
     func heldNames() -> Set<String> {
-        Set(held.map(\.name)).union(builders.values)
+        Set(held.map(\.name))
     }
 
     // A leftover VM of a warm entry that runs at start. It takes the entry's own warm slot when the entry's place in

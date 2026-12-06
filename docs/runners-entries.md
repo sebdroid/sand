@@ -4,7 +4,7 @@ This page is for a config that already has `runners` entries, the form from befo
 
 ## An entry
 
-An entry has a `name`, a `vm` and a `provisioner`, and it takes `preRun`, `postRun` and `healthCheck` as a runner type does. Its `vm` takes every key that a runner type's `vm` takes, `vm.toolCache` included. An entry keeps one VM warm unless it sets `warm`:
+An entry has a `name`, a `vm` and a `provisioner`, and it takes `preRun`, `postRun` and `healthCheck` as a runner type does. Its `vm` takes every key that a runner type's `vm` takes, `vm.toolCaches` included. An entry keeps one VM warm unless it sets `warm`:
 
 ```yaml
 runners:
@@ -101,7 +101,7 @@ A running `script` command counts as a running job when sand stops now, so sand 
 
 ## Stopping after a number of runs
 
-Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload. A tool cache build that an entry runs in its own slot between two VMs is no run, so `stopAfter` does not count it.
+Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
 
 Once every `stopAfter` entry has finished and nothing else is served, sand exits 0. The launch agent of _Running sand when you sign in_ then leaves it stopped until your next sign-in or Start, and `launchctl kickstart gui/$(id -u)/dev.sand.agent` starts it again.
 

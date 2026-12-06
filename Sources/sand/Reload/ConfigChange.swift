@@ -36,12 +36,13 @@ struct ConfigChange: Equatable, Sendable {
     var runners = Group()
     var servers = Group()
     var script = Group()
+    var toolCaches = Group()
     var pollInterval = false
     var host = false
     var unreadable = false
 
     var isEmpty: Bool {
-        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && !pollInterval && !host && !unreadable
+        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && toolCaches.isEmpty && !pollInterval && !host && !unreadable
     }
 
     var summary: String {
@@ -53,6 +54,7 @@ struct ConfigChange: Equatable, Sendable {
             runners.describe("runners entries"),
             servers.describe("servers"),
             script.describe("script entries"),
+            toolCaches.describe("tool caches"),
             pollInterval ? "pollInterval changed" : nil,
             host ? "host changed" : nil
         ].compactMap { $0 }
@@ -82,9 +84,17 @@ struct ConfigChange: Equatable, Sendable {
         change.script = compare(old.script, new.script) { entry, index in
             entry.name.isEmpty ? "script[\(index)]" : entry.name
         }
+        let caches = { (config: Config) in config.toolCaches.entries.sorted { $0.key < $1.key }.map { ToolCacheChange(name: $0.key, entry: $0.value) } }
+        change.toolCaches = compare(caches(old), caches(new)) { cache, _ in cache.name }
         change.pollInterval = old.pollInterval != new.pollInterval
         change.host = (old.host ?? HostConfig()) != (new.host ?? HostConfig())
         return change
+    }
+
+    // A map has no order, so the caches are compared sorted by name.
+    private struct ToolCacheChange: Equatable {
+        let name: String
+        let entry: Config.ToolCacheEntry
     }
 
     // Entries keep the order of the new config; one whose key repeats is told apart by its position.

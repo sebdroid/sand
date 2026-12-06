@@ -468,16 +468,6 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let now = clock.instant()
         let route = routesByIndex[warm.info.routeIndex]
         switch phase {
-        case .buildingToolCache:
-            // Like a runner that is gone, with no restart grace and no take, so a job GitHub releases meanwhile can
-            // boot an on-demand runner in a free slot.
-            warm.phase = .gone
-            warm.restartingSince = nil
-            warm.take = nil
-            warm.runnerName = nil
-            for index in clients.indices where clients[index].routes.contains(warm.info.routeIndex) {
-                clients[index].poked = true
-            }
         case .booting:
             warm.phase = .booting
             warm.since = now
@@ -624,11 +614,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             return
         }
         for route in routes where route.served && route.onDemand && countsAsMacOS(route) {
-            guard let image = route.runnerConfig.vm.toolCache?.activeImage, route.runnerConfig.vm.toolCache?.builds == true, ready.contains(image),
+            guard let cache = route.runnerConfig.vm.toolCache, cache.builds, ready.contains(cache.image),
                   route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) else {
                 continue
             }
-            let vm = ToolCacheBuildSpec.builderVM(image: image)
+            let vm = ToolCacheBuildSpec.builderVM(image: cache.image)
             guard await slots.takeBuilder(vm) else {
                 return
             }
@@ -636,7 +626,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 await slots.release(.builder(vm))
                 return
             }
-            guard let claim = await builds.claim(image: image, by: vm) else {
+            guard let claim = await builds.claim(image: cache.image, by: vm) else {
                 await releaseBuilderHolds(vm)
                 return
             }

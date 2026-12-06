@@ -74,20 +74,10 @@ struct ToolCacheSlotTests {
         #expect(await slots.freeForOnDemand() == 1)
     }
 
-    @Test func aBuilderVMInAWarmSlotIsHeldAndNeverForeign() async {
-        let slots = MacOSSlots(capacity: 2, warmReservations: ["slot"])
-        _ = try? await slots.acquireWarm("slot", guest: .macos, logger: Logger(label: "test", minimumLevel: .critical))
-        await slots.setBuilder("sand-tool-cache-a", in: "slot")
-        #expect(await slots.heldNames() == ["slot", "sand-tool-cache-a"])
-        await slots.setForeign(["sand-tool-cache-a", "other"])
-        #expect(await slots.holders().filter { if case .foreign = $0 { true } else { false } } == [.foreign("other")])
-        await slots.setBuilder(nil, in: "slot")
-        #expect(await slots.heldNames() == ["slot"])
-    }
-
     // MARK: A warm runner
 
-    @Test func aWarmRunnerBuildsInItsOwnSlotThenBootsItsJobInTheSameIteration() async throws {
+    // A warm runner's slot stays its own, so a build that is ready waits for a free slot and the runner boots its VM.
+    @Test func aWarmRunnerNeverBuildsInItsOwnSlot() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()
         await builds.start()
@@ -98,53 +88,29 @@ struct ToolCacheSlotTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
         let phases = Phases()
-        let slots = MacOSSlots(warmReservations: ["slot"])
-        let logger = Logger(label: "test", minimumLevel: .critical)
-        let tart = Tart(processRunner: rig.diskutil, logger: logger)
-        let records = WarmRecords.directory(stateDirectory: try TemporaryFolders.make("state"))
-        let lockDuringBuild = Box<WarmVMLock.Outcome?>(nil)
-        let builderVM = rig.builderVM
-        rig.host.onTart("clone") { arguments in
-            guard arguments.contains(builderVM) else { return }
-            let probe = WarmVMLock(directory: records, vm: "slot")
-            lockDuringBuild.set(probe.acquire())
-            probe.release()
-        }
-        let leftovers = WarmLeftovers(
-            vm: "slot", lock: WarmVMLock(directory: records, vm: "slot"), directory: records,
-            registrations: WarmRecordRegistrations(own: nil, others: FakeRegistrations(log: EventLog()), apps: []),
-            tart: tart, coordinator: nil, slots: nil, runningVMs: RunningVMs(), logger: logger
-        )
-        let runner = Runner(
-            tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(), runnerCache: RunnerCache(),
-            config: Config.RunnerConfig(name: "slot", vm: rig.base.vm, provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil),
-            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-            sshRetryDelays: [0.01], sshWaitInterval: 0.001, macOSSlots: slots,
-            guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: phases, leftovers: leftovers, toolCacheBuilds: builds
-        )
+        let runner = try warmRunner(rig, observer: phases)
 
         try await runner.run()
 
-        #expect(lockDuringBuild.get == .held(pid: getpid()))
         #expect(jobs.get == 1)
-        #expect(phases.all.prefix(2) == [.buildingToolCache, .booting])
-        #expect(FileManager.default.fileExists(atPath: rig.files.lockFile))
-        let runArguments = try #require(rig.host.runArguments("slot"))
-        #expect(runArguments.contains("\(rig.tartHome.path)/vms/slot/sand-tool-cache.img:sync=none"))
-        #expect(rig.lines.count("tool cache build: builder VM \(rig.builderVM) from golden in the macOS slot of slot") == 1)
+        #expect(phases.all.first == .booting)
+        #expect(!rig.host.isListed(rig.builderVM))
+        #expect(await rig.phase(builds) == .ready)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.lockFile))
+        await builds.cancelAll(reason: "the stop")
     }
 
     // MARK: The on-demand scheduler
 
-    private static func yaml(image: String, sized: Bool = false) -> String {
+    private static func yaml(_ rig: CycleRig, sized: Bool = false) -> String {
         """
+        \(rig.hostCaches)
         runnerTypes:
           - name: macos-27
             vm:
               source: { type: local, name: golden }
               cache: { host: CACHE }
-              toolCache: { image: \(image), build: true }
+              toolCaches: [github]
               \(sized ? "hardware: { ramGb: 8, cpuCores: 4 }" : "")
             healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
         \(SchedulerFixture.defaultGitHub)
@@ -163,7 +129,7 @@ struct ToolCacheSlotTests {
             while !gate.get { try await Task.sleep(for: .milliseconds(5)) }
             return succeeded("SAND_TCB unmounted\n")
         } }
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
 
         await f.scheduler.tick()
         try await waitUntil("the build in a free slot") { reached.get }
@@ -181,7 +147,7 @@ struct ToolCacheSlotTests {
         let rig = try CycleRig()
         let builds = rig.builds()
         let (reached, gate) = holdAtFinish(rig)
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), toolCacheBuilds: builds, parking: true)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds, parking: true)
         let parks = try #require(f.parks)
         for number in 1...3 {
             _ = await parks.failed(.runnerType(named: "macos-27"), vm: "macos-27-od\(number)", error: "boot: the VM got no IP address")
@@ -206,7 +172,7 @@ struct ToolCacheSlotTests {
         let builds = rig.builds()
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), warmReservations: ["w1", "w2"], toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), warmReservations: ["w1", "w2"], toolCacheBuilds: builds)
         await f.scheduler.tick()
         try await f.settlePolls()
         #expect(await f.slots.holders().isEmpty)
@@ -226,7 +192,7 @@ struct ToolCacheSlotTests {
             try await Task.sleep(for: .seconds(60))
             return succeeded()
         } }
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
         await f.scheduler.tick()
         try await waitUntil("the build") { reached.get }
 
@@ -236,19 +202,6 @@ struct ToolCacheSlotTests {
         try await f.waitFor("an on-demand VM beside the build") { await f.slots.holders().contains(.onDemand("macos-27-od1")) }
         #expect(await f.slots.holders().contains(.builder(rig.builderVM)))
         await builds.cancelAll(reason: "the stop")
-        await f.scheduler.shutdown()
-    }
-
-    @Test func aWarmRunnerThatBuildsIsNoSupplySoAReleasedJobBootsOnDemand() async throws {
-        let f = try await SchedulerFixture(warmRunners: [WarmRunnerInfo(vm: "warm", routeIndex: 0, apiURL: "https://api.github.com", scope: .organization("ios"))])
-        await f.scheduler.warmRunner("warm", didEnter: .booting)
-        f.demand.setJobs([f.job(1)])
-        try await f.advance(.seconds(31))
-        #expect(await f.slots.holders().isEmpty)
-
-        await f.scheduler.warmRunner("warm", didEnter: .buildingToolCache)
-        try await f.advance(.seconds(31))
-        try await f.waitFor("an on-demand VM for the job") { await f.slots.holders().contains(.onDemand("macos-27-od1")) }
         await f.scheduler.shutdown()
     }
 
@@ -263,7 +216,7 @@ struct ToolCacheSlotTests {
             try await Task.sleep(for: .seconds(60))
             return succeeded()
         } }
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
         await f.scheduler.tick()
         try await waitUntil("the build") { reached.get }
 
@@ -300,7 +253,7 @@ struct ToolCacheSlotTests {
         let (reached, gate) = holdAtFinish(rig)
         let memory = MemoryBudget(budgetMb: 16_000, coreBudget: 8, warmReservations: [])
         let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: 50_000_000_000), tartHome: rig.tartHome)
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image, sized: true), memory: memory, hostDisk: disk, toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig, sized: true), memory: memory, hostDisk: disk, toolCacheBuilds: builds)
 
         await f.scheduler.tick()
         try await waitUntil("the build in a free slot") { reached.get }
@@ -345,7 +298,7 @@ struct ToolCacheSlotTests {
             free = DiskLimit.defaultReserveBytes
         }
         let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: rig.tartHome)
-        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image, sized: true), memory: memory, hostLive: hostLive, hostDisk: disk, toolCacheBuilds: builds)
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig, sized: true), memory: memory, hostLive: hostLive, hostDisk: disk, toolCacheBuilds: builds)
 
         await f.scheduler.tick()
         try await f.settlePolls()
@@ -359,7 +312,6 @@ struct ToolCacheSlotTests {
 
     private func warmRunner(
         _ rig: CycleRig,
-        builds: ToolCacheBuilds,
         config: Config.RunnerConfig? = nil,
         slots: MacOSSlots = MacOSSlots(warmReservations: ["slot"]),
         memory: MemoryBudget? = nil,
@@ -388,100 +340,14 @@ struct ToolCacheSlotTests {
             control: RunnerControl(), vmName: config.name, logLabel: config.name, logLevel: .critical, logSink: nil,
             sshRetryDelays: [0.01], sshWaitInterval: 0.001, macOSSlots: slots, memory: memory, hostDisk: hostDisk,
             guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, drain: drain, leftovers: leftovers, budget: budget,
-            toolCacheBuilds: builds, parking: parking
+            parking: parking
         )
     }
 
-    private func sized(_ vm: Config.VM) -> Config.VM {
-        Config.VM(
-            source: vm.source, hardware: Config.Hardware(ramGb: 8, cpuCores: 4, display: nil, audio: nil), mounts: vm.mounts, cache: vm.cache,
-            run: vm.run, diskSizeGb: vm.diskSizeGb, ssh: vm.ssh, guest: vm.guest, toolCache: vm.toolCache
-        )
-    }
-
-    // The builder boots from the runner's own VM, so the memory, cores and disk allowance the runner holds for its next
-    // VM cover it, and the build takes nothing of its own. The build takes disk, so that VM asks for its room again.
-    @Test func aWarmRunnerBuildsUnderWhatItHoldsForItsVMAndAsksForDiskAgainBeforeIt() async throws {
+    // Another loop or the scheduler can park the unit while this loop waits out its backoff. The loop takes its holds
+    // again after the backoff, then gives back the slot, the memory, the cores and the disk allowance while it sits out.
+    @Test func aWarmRunnerWhoseUnitParksDuringItsBackoffHoldsNothingWhileItSitsOut() async throws {
         let rig = try CycleRig()
-        let builds = rig.builds()
-        await builds.start()
-        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        rig.host.onStart("./job.sh") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
-        let memory = MemoryBudget(budgetMb: 20_000, coreBudget: 8, warmReservations: [("slot", Self.builderMb)], warmCores: ["slot": 4])
-        let reading = FakeDiskReading(freeBytes: 50_000_000_000)
-        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: rig.tartHome, recheck: .milliseconds(10))
-        let during = Box<[String]>([])
-        let cloned = Box<[String]>([])
-        let builderVM = rig.builderVM
-        rig.host.onTart("clone") { arguments in
-            if arguments.contains(builderVM) {
-                let holders = await memory.view().holders.map { "\($0.name) \($0.mb) \($0.kind) \($0.cores)" }
-                during.set(holders + ["free \(await disk.view().freeBytes)"])
-            } else {
-                cloned.update { $0.append("slot") }
-            }
-        }
-        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
-            reading.set(freeBytes: DiskLimit.defaultReserveBytes)
-            return succeeded("SAND_TCB unmounted\n")
-        } }
-        let base = rig.base
-        let runner = try warmRunner(rig, builds: builds, config: Config.RunnerConfig(
-            name: "slot", vm: sized(base.vm), provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
-            preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil
-        ), memory: memory, hostDisk: disk)
-
-        let run = Task { try await runner.run() }
-        try await waitUntil("the build to end") { FileManager.default.fileExists(atPath: rig.files.lockFile) }
-        let reads = reading.freeReads
-        try await waitUntil("the VM to wait for disk") { reading.freeReads >= reads + 3 }
-        #expect(cloned.get.isEmpty)
-        reading.set(freeBytes: 50_000_000_000)
-        try await run.value
-
-        #expect(during.get == ["slot \(Self.builderMb) warm 4", "free \(50_000_000_000 - DiskLimit.bootAllowanceBytes)"])
-        #expect(cloned.get == ["slot"])
-        #expect(await memory.view().holders.isEmpty)
-    }
-
-    @Test func aWarmRunnerStoppedDuringItsBuildGivesTheBuildBackAndHoldsNothing() async throws {
-        let rig = try CycleRig()
-        let builds = rig.builds()
-        await builds.start()
-        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        let reached = Box(false)
-        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
-            reached.set(true)
-            try await Task.sleep(for: .seconds(60))
-            return succeeded()
-        } }
-        let slots = MacOSSlots(warmReservations: ["slot"])
-        let memory = MemoryBudget(budgetMb: 20_000, warmReservations: [("slot", Self.builderMb)])
-        let base = rig.base
-        let runner = try warmRunner(rig, builds: builds, config: Config.RunnerConfig(
-            name: "slot", vm: sized(base.vm), provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
-            preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
-        ), slots: slots, memory: memory)
-
-        let run = Task { try await runner.run() }
-        try await waitUntil("the build") { reached.get }
-        #expect(await rig.phase(builds) == .building("slot"))
-        run.cancel()
-        _ = try? await run.value
-
-        #expect(await slots.heldNames().isEmpty)
-        #expect(await memory.view().holders.isEmpty)
-        #expect(!rig.host.isListed(rig.builderVM))
-        try await waitUntil("the build to be ready for another slot") { await rig.phase(builds) == .ready }
-        #expect(await builds.claim(image: rig.image, by: "another") != nil)
-        await builds.cancelAll(reason: "the stop")
-    }
-
-    // Another loop or the scheduler can park the unit while this loop waits out its backoff; the loop then builds
-    // nothing in its slot and gives the slot back.
-    @Test func aWarmRunnerWhoseUnitParksDuringItsBackoffStartsNoBuild() async throws {
-        let rig = try CycleRig()
-        let builds = rig.builds()
         rig.host.onStart("./job.sh") { _ in
             ProcessHandle(waitAsync: { throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "agent failed", command: ["ssh"]) }, terminate: {})
         }
@@ -493,34 +359,45 @@ struct ToolCacheSlotTests {
             sleep: { try await backoff.sleep($0) }, logger: Logger(label: "test", minimumLevel: .critical)
         )
         let slots = MacOSSlots(warmReservations: ["slot"])
-        let phases = Phases()
+        let memory = MemoryBudget(budgetMb: 20_000, coreBudget: 8, warmReservations: [("slot", Self.builderMb)], warmCores: ["slot": 4])
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: 50_000_000_000), tartHome: rig.tartHome)
+        let base = rig.base
+        let config = Config.RunnerConfig(
+            name: "slot",
+            vm: Config.VM(
+                source: base.vm.source, hardware: Config.Hardware(ramGb: 8, cpuCores: 4, display: nil, audio: nil), mounts: base.vm.mounts,
+                cache: base.vm.cache, run: base.vm.run, diskSizeGb: base.vm.diskSizeGb, ssh: base.vm.ssh, guest: base.vm.guest
+            ),
+            provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
+            preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
+        )
         let runner = try warmRunner(
-            rig, builds: builds, config: rig.base, slots: slots, observer: phases, drain: drain,
+            rig, config: config, slots: slots, memory: memory, hostDisk: disk, drain: drain,
             parking: WarmParking(parks: parks, unit: unit)
         )
 
         let run = Task { try await runner.run() }
         try await waitUntil("the loop in its backoff") { backoff.entered == 1 }
-        await builds.start()
-        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        #expect(await slots.heldNames() == ["slot"])
+        #expect(await memory.view().holders.map { "\($0.name) \($0.mb) \($0.cores)" } == ["slot \(Self.builderMb) 4"])
         _ = await parks.failed(unit, vm: "slot", error: "script: exit 1: agent failed")
         #expect(await parks.failed(unit, vm: "slot", error: "script: exit 1: agent failed")?.failures == 3)
         backoff.endOldest()
         try await waitUntil("the loop to sit out the park") { await parks.waiting(for: unit) == 1 }
 
-        #expect(!phases.all.contains(.buildingToolCache))
         #expect(rig.host.callCount("tart clone") == 1)
         #expect(await slots.heldNames().isEmpty)
-        #expect(await rig.phase(builds) == .ready)
+        #expect(await memory.view().holders.isEmpty)
+        #expect(await disk.view().freeBytes == 50_000_000_000)
         run.cancel()
         _ = try? await run.value
-        await builds.cancelAll(reason: "the stop")
     }
 
     // MARK: Script entries
 
     private func scriptConfig(_ rig: CycleRig) throws -> Config {
         try Config.load(path: writeTempFile(contents: """
+            \(rig.hostCaches)
             runnerTypes:
               - name: agent
                 vm:
@@ -528,20 +405,17 @@ struct ToolCacheSlotTests {
                   guest: macos
                   diskSizeGb: 80
                   ssh: { user: admin, password: admin, verify: off }
-                  toolCache: { image: \(rig.image), build: true }
+                  toolCaches: [github]
                 stopAfter: 1
             script:
               - { name: pool, runnerType: agent, run: ./agent.sh }
             """).path)
     }
 
-    // A script entry's VMs are VMs of their runner type, so they get the clone and the guest step, and their loop
-    // builds in its slot. The build is no run, so the type's one run is the agent's.
-    @Test func aScriptEntrysLoopBuildsInItsSlotAndItsVMGetsTheCloneAndTheBuildCountsNoRun() async throws {
+    // A script entry's loop is a warm runner of its type, so it builds nothing in its slot, and a config of warm
+    // runners only prepares no build, since builds take only a free slot an on-demand route finds.
+    @Test func aScriptEntrysLoopBuildsNothingInItsSlot() async throws {
         let rig = try CycleRig()
-        let builds = rig.builds()
-        await builds.start()
-        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
         let agents = Box(0)
         rig.host.onStart("./agent.sh") { _ in
             agents.update { $0 += 1 }
@@ -551,20 +425,17 @@ struct ToolCacheSlotTests {
         let entry = try #require(config.scriptRunners().first)
         let budget = RunBudget(limit: 1)
         let phases = Phases()
-        let runner = try warmRunner(rig, builds: builds, config: entry.config, slots: MacOSSlots(warmReservations: ["pool-1"]), budget: budget, observer: phases)
+        let runner = try warmRunner(rig, config: entry.config, slots: MacOSSlots(warmReservations: ["pool-1"]), budget: budget, observer: phases)
 
         try await runner.run()
 
         #expect(agents.get == 1)
         #expect(await budget.finished == 1)
-        #expect(phases.all.prefix(2) == [.buildingToolCache, .booting])
-        #expect(rig.lines.count("tool cache build: builder VM \(rig.builderVM) from golden in the macOS slot of pool-1") == 1)
-        let runArguments = try #require(rig.host.runArguments("pool-1"))
-        #expect(runArguments.contains("\(rig.tartHome.path)/vms/pool-1/sand-tool-cache.img:sync=none"))
-        #expect(rig.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
+        #expect(phases.all.first == .booting)
+        #expect(!rig.host.isListed(rig.builderVM))
     }
 
-    @Test func aScriptEntrysLoopIsGivenTheBuildsAndItsImageIsBuilt() async throws {
+    @Test func aConfigOfWarmRunnersOnlyPreparesNoBuild() async throws {
         let rig = try CycleRig()
         let config = try scriptConfig(rig)
         let detector = GuestOSDetector(tartHome: rig.tartHome)
@@ -586,8 +457,7 @@ struct ToolCacheSlotTests {
         )
 
         #expect(setup.runners.map(\.config.name) == ["pool-1"])
-        #expect(setup.runners.first?.toolCacheBuilds != nil)
-        #expect(await setup.toolCacheBuilds?.images == [rig.image])
+        #expect(setup.toolCacheBuilds == nil)
     }
 
     // MARK: sand destroy
@@ -649,9 +519,9 @@ struct ToolCacheSlotTests {
         #expect(DestroyError.toolCacheBuilding(pid: 7).description == "a tool cache build by pid 7 is running; stop sand first")
     }
 
-    // A warm slot holds its lock before it builds, so destroy keeps that slot's VM and its record, leaves the builder
-    // to the build's own lock, and asks GitHub about nothing, so no App key is loaded.
-    @Test func destroyKeepsAWarmSlotThatBuildsAndItsBuilderAndLoadsNoKey() async throws {
+    // A running sand holds its warm slot's lock and the build's own lock, so destroy keeps that slot's VM and its
+    // record, leaves the builder to the build's lock, and asks GitHub about nothing, so no App key is loaded.
+    @Test func destroyKeepsAWarmSlotAndARunningBuilderAndLoadsNoKey() async throws {
         let rig = try CycleRig()
         let stateDirectory = rig.root.deletingLastPathComponent()
         let warm = WarmRecords.directory(stateDirectory: stateDirectory)

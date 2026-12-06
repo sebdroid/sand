@@ -2,8 +2,6 @@ import Foundation
 import Synchronization
 
 enum WarmPhase: Sendable, Equatable {
-    // The runner's slot builds the tool cache image before it boots its next VM, so it is no supply meanwhile.
-    case buildingToolCache
     case booting
     case started(runnerName: String)
     case listening
@@ -60,7 +58,6 @@ struct Runner: Sendable {
     let stopRegistrations: WarmRegistrations?
     let scriptInput: ScriptInputHolder
     let budget: RunBudget?
-    let toolCacheBuilds: ToolCacheBuilds?
     let parking: WarmParking?
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
@@ -143,11 +140,9 @@ struct Runner: Sendable {
         sshFiles: SSHFileStore? = nil,
         scriptInput: ScriptInputHolder = ScriptInputHolder(),
         budget: RunBudget? = nil,
-        toolCacheBuilds: ToolCacheBuilds? = nil,
         toolCacheAttachment: ToolCacheAttachment = .flockOnly,
         parking: WarmParking? = nil
     ) {
-        self.toolCacheBuilds = toolCacheBuilds
         self.parking = parking
         self.tart = tart
         self.scriptInput = scriptInput
@@ -478,22 +473,6 @@ struct Runner: Sendable {
         }
     }
 
-    // In this runner's own slot, between its last VM and its next one, under the memory, cores and disk allowance it
-    // holds for that VM, since the builder boots from the same VM; a build is no run, so stopAfter and the restart
-    // backoff never see it. Returns whether it built.
-    private func buildToolCacheIfDue() async throws -> Bool {
-        guard let toolCacheBuilds, macOSSlots != nil, guestDetector.guest(for: config.vm) != .linux,
-              let claim = await toolCacheBuilds.claim(for: config.vm, by: vmName) else {
-            return false
-        }
-        await report(.buildingToolCache)
-        await macOSSlots?.setBuilder(claim.builderVM, in: vmName)
-        await toolCacheBuilds.build(claim, base: config, slot: "in the macOS slot of \(vmName)")
-        await macOSSlots?.setBuilder(nil, in: vmName)
-        try Task.checkCancellation()
-        return true
-    }
-
     private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
@@ -508,11 +487,6 @@ struct Runner: Sendable {
         try await takeHolds()
         // Another loop or the scheduler can park the unit while this one waits out its backoff, a pull or a hold.
         try await throwIfParked()
-        // A build takes disk and can take long, so the VM after it asks for its room again.
-        if try await buildToolCacheIfDue() {
-            try await takeHolds()
-            try await throwIfParked()
-        }
         if let drain, !(await drain.enterBooting()) {
             logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
             return .drained

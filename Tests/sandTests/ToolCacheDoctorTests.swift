@@ -4,11 +4,13 @@ import Testing
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheDoctorTests {
-    private func report(_ rig: CycleRig, toolCache: String? = nil) throws -> (lines: [String], issues: [ConfigValidationIssue]) {
+    private func report(_ rig: CycleRig, caches: String = "{}", token: String? = nil) throws -> (lines: [String], issues: [ConfigValidationIssue]) {
         let config = try Config.load(path: writeTempFile(contents: """
+            host: { caches: { tools: \(rig.toolsRoot)\(token.map { ", dotComTokenPath: \($0)" } ?? "") } }
+            toolCaches: { github: \(caches) }
             runners:
               - name: slot
-                vm: { source: { type: local, name: golden }, toolCache: \(toolCache ?? "{ image: \(rig.image), build: true }") }
+                vm: { source: { type: local, name: golden }, toolCaches: [github] }
                 provisioner: { type: script, config: { run: ./job.sh } }
             """).path)
         let doctor = ToolCacheDoctor(disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1_000_000_000_000 })
@@ -25,9 +27,10 @@ struct ToolCacheDoctorTests {
         lock.sizes = .init(hostedtoolcache: 5_000_000, frameworks: 0, actionarchivecache: 0)
         try lock.write(to: rig.files.lockFile)
         let config = try Config.load(path: writeTempFile(contents: """
+            \(rig.hostCaches)
             runners:
               - name: slot
-                vm: { source: { type: local, name: golden }, toolCache: { image: \(rig.image), build: true } }
+                vm: { source: { type: local, name: golden }, toolCaches: [github] }
                 provisioner: { type: script, config: { run: ./job.sh } }
             """).path)
         func issues(reserve: Int64) -> [String] {
@@ -94,17 +97,17 @@ struct ToolCacheDoctorTests {
     @Test func whatAStoppedBuildLeftIsNamed() throws {
         let rig = try CycleRig()
         try Data("half".utf8).write(to: URL(fileURLWithPath: rig.files.newImage("x")))
-        #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left cache.new-x.img; the next start removes them")
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left \(rig.files.stem).new-x.img; the next start removes them")
     }
 
     @Test func aTokenFileOthersCanReadIsAWarning() throws {
         let rig = try CycleRig()
         let token = try writeTempFile(contents: "ghp_x")
         chmod(token.path, 0o644)
-        let issues = try report(rig, toolCache: "{ image: \(rig.image), build: true, actions: { dotComTokenPath: \(token.path) } }").issues
-        #expect(issues.map(\.message) == ["vm.toolCache.actions.dotComTokenPath \(token.path) can be read by group or others (mode 644); chmod 600 it."])
+        let issues = try report(rig, token: token.path).issues
+        #expect(issues.map(\.message) == ["host.caches.dotComTokenPath \(token.path) can be read by group or others (mode 644); chmod 600 it."])
         chmod(token.path, 0o600)
-        #expect(try report(rig, toolCache: "{ image: \(rig.image), build: true, actions: { dotComTokenPath: \(token.path) } }").issues.isEmpty)
+        #expect(try report(rig, token: token.path).issues.isEmpty)
     }
 
     // The build checks a template the same way before it clones it, so doctor says so before a build fails on it.
@@ -119,8 +122,44 @@ struct ToolCacheDoctorTests {
         #expect(try report(rig).issues.isEmpty)
     }
 
-    @Test func buildFalseIsSaid() throws {
+    // ToolCacheDisk's own doctor line covers a hand-made image, so the builder's report leaves it out.
+    @Test func aHandMadeImageGetsNoBuilderLine() throws {
         let rig = try CycleRig()
-        #expect(try report(rig, toolCache: "{ image: \(rig.image), build: false }").lines == ["tool cache image \(rig.image): build: false; sand uses the image as it is"])
+        #expect(try report(rig, caches: "{ image: \(rig.image) }").lines == [])
+    }
+
+    // Built images moved from one image in the tools folder to a folder per cache. sand neither uses nor deletes what
+    // no cache owns, so doctor names it.
+    @Test func whatNoCacheOwnsIsListed() throws {
+        let tools = try TemporaryFolders.make("tools")
+        let oldDefault = try TemporaryFolders.make("old-default")
+        for folder in ["github", "Legacy", "gone"] {
+            try FileManager.default.createDirectory(at: tools.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        for file in [".DS_Store", "macos-arm64.img"] {
+            try Data().write(to: tools.appendingPathComponent(file))
+        }
+        for file in ["macos-arm64.img", "macos-arm64.lock.json", "notes.txt"] {
+            try Data().write(to: oldDefault.appendingPathComponent(file))
+        }
+        try FileManager.default.createDirectory(at: oldDefault.appendingPathComponent("macos-arm64.downloads"), withIntermediateDirectories: true)
+        let config = try Config.load(path: writeTempFile(contents: """
+            host: { caches: { tools: \(tools.path) } }
+            toolCaches: { legacy: { tools: { add: { node: ["20.*"] } } } }
+            runnerTypes: []
+            """, suffix: ".yml").path)
+        let line = { (path: String) in "tool caches: \(path) belongs to no tool cache in this config; sand neither uses nor deletes it" }
+
+        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: oldDefault.path) == [
+            line(tools.appendingPathComponent("gone").path),
+            line(tools.appendingPathComponent("macos-arm64.img").path),
+            line(oldDefault.appendingPathComponent("macos-arm64.downloads").path),
+            line(oldDefault.appendingPathComponent("macos-arm64.img").path),
+            line(oldDefault.appendingPathComponent("macos-arm64.lock.json").path),
+        ])
+        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: tools.path) == [
+            line(tools.appendingPathComponent("gone").path),
+            line(tools.appendingPathComponent("macos-arm64.img").path),
+        ])
     }
 }

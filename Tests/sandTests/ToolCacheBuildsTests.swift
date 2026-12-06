@@ -140,7 +140,7 @@ struct ToolCacheBuildsTests {
     }
 
     @Test func refreshNeverChecksOnlyTheConfigAndTheFile() async throws {
-        let rig = try CycleRig(toolCache: .init(image: nil, refresh: "never"))
+        let rig = try CycleRig(toolCache: .init(refresh: "never"))
         try await rig.built(contentKey: "k", checkedAt: Date(timeIntervalSince1970: 0))
         let builds = rig.builds()
         await builds.start()
@@ -220,8 +220,8 @@ struct ToolCacheBuildsTests {
         let builds = rig.builds()
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        let claim = try #require(await builds.claim(for: rig.base.vm, by: "slot"))
-        #expect(await builds.claim(for: rig.base.vm, by: "other") == nil)
+        let claim = try #require(await builds.claim(image: rig.image, by: "slot"))
+        #expect(await builds.claim(image: rig.image, by: "other") == nil)
         await builds.build(claim, base: rig.base, slot: "in the macOS slot of slot")
         #expect(await rig.phase(builds) == .idle(nextCheck: Date(timeIntervalSince1970: 1_000_000 + 7 * 86_400)))
         #expect(ToolCacheAttempt.read(rig.directory) == nil)
@@ -315,7 +315,7 @@ struct ToolCacheBuildsTests {
     @Test func aClaimThatArrivesWhileTheDrainWaitsIsRefused() async throws {
         let rig = try CycleRig()
         let other = URL(fileURLWithPath: rig.image).deletingLastPathComponent().appendingPathComponent("other.img").path
-        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(Config.ToolCache(image: other, enabled: true, build: true))!)
+        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(.built(other))!)
         let downloads = Box(0)
         let held = Box(false)
         let sawCancel = Box(false)
@@ -371,11 +371,11 @@ struct ToolCacheBuildsTests {
 
     @Test func oneTargetForEachImageAndOnlyForMacOSVMsThatBuild() {
         let built = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
-                              toolCache: Config.ToolCache(image: "/images/a.img", enabled: true, build: true))
+                              toolCache: .built("/images/a.img"))
         let handMade = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
-                                 toolCache: Config.ToolCache(image: "/images/b.img"))
+                                 toolCache: .handMade("/images/b.img"))
         let linux = Config.VM(source: .init(type: .local, image: nil, name: "noble"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux",
-                              toolCache: Config.ToolCache(image: "/images/c.img", enabled: true, build: true))
+                              toolCache: .built("/images/c.img"))
         let targets = ToolCacheBuilds.targets(vms: [(built, nil), (built, nil), (handMade, nil), (linux, nil)], guest: { $0.guestOverride }, token: { _ in nil })
         #expect(targets.map(\.image) == ["/images/a.img"])
     }

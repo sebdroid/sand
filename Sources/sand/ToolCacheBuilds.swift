@@ -28,7 +28,6 @@ actor ToolCacheBuilds {
     // The host work happens before any slot is taken; a slot is claimed only for a target that is ready to boot.
     struct Claim: Sendable {
         let image: String
-        let builderVM: String
         fileprivate let prepared: ToolCachePrepared
     }
 
@@ -408,14 +407,7 @@ actor ToolCacheBuilds {
 
     // MARK: Claims
 
-    // A warm runner's slot, or a free slot the scheduler found, for a target whose host work is done.
-    func claim(for vm: Config.VM, by holder: String) -> Claim? {
-        guard let image = vm.toolCache?.activeImage, vm.toolCache?.builds == true else {
-            return nil
-        }
-        return claim(image: image, by: holder)
-    }
-
+    // A free slot the scheduler found, for a target whose host work is done.
     func claim(image: String, by holder: String) -> Claim? {
         guard !draining, var state = targets[image], state.phase == .ready, let prepared = state.prepared else {
             return nil
@@ -423,7 +415,7 @@ actor ToolCacheBuilds {
         state.phase = .building(holder)
         state.prepared = nil
         targets[image] = state
-        return Claim(image: image, builderVM: state.target.builderVM, prepared: prepared)
+        return Claim(image: image, prepared: prepared)
     }
 
     var readyImages: [String] {

@@ -620,7 +620,6 @@ private final class DiskObserver: RunnerObserver {
 
     func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {
         let name = switch phase {
-        case .buildingToolCache: "building"
         case .booting: "booting"
         case .started: "started"
         case .listening: "listening"

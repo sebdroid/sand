@@ -57,7 +57,7 @@ private struct ToolCacheHost {
         Config.VM(
             source: .init(type: .local, image: nil, name: "golden"),
             hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
-            guest: guest, toolCache: toolCache ?? Config.ToolCache(image: image)
+            guest: guest, toolCache: toolCache ?? .handMade(image)
         )
     }
 }
@@ -192,9 +192,13 @@ struct ToolCacheDiskTests {
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in calls.add(); return 0 }
 
         #expect(disk.prepare(vm: "slot", config: h.vm(guest: "linux"), logger: h.logger) == nil)
-        #expect(disk.prepare(vm: "slot", config: h.vm(toolCache: Config.ToolCache(image: h.image, enabled: false)), logger: h.logger) == nil)
-        #expect(disk.prepare(vm: "slot", config: h.vm(toolCache: Config.ToolCache(image: nil)), logger: h.logger) == nil)
-        #expect(disk.prepare(vm: "slot", config: h.vm(guest: "linux", toolCache: Config.ToolCache(image: h.image + ".missing")), logger: h.logger) == nil)
+        let source = Config.VMSource(type: .local, image: nil, name: "golden")
+        let optedOut = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, toolCaches: [])
+        #expect(disk.prepare(vm: "slot", config: optedOut, logger: h.logger) == nil)
+        // The implicit github waits for the safeguards that decide which images may take it.
+        let implicit = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, resolvedToolCaches: [.built(h.image)])
+        #expect(disk.prepare(vm: "slot", config: implicit, logger: h.logger) == nil)
+        #expect(disk.prepare(vm: "slot", config: h.vm(guest: "linux", toolCache: .handMade(h.image + ".missing")), logger: h.logger) == nil)
         let failing = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in EXDEV }
         #expect(failing.prepare(vm: "slot", config: h.vm(guest: "linux"), logger: h.logger) == nil)
         #expect(calls.value == 0)
@@ -222,7 +226,7 @@ struct ToolCacheDiskTests {
         #expect(access(h.image, W_OK) != 0)
 
         let host = FakeVMHost(vmName: "warm", tartHome: h.tartHome)
-        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: .handMade(h.image)).run()
         #expect(host.runArguments("warm")?.suffix(2) == ["--disk", "\(h.clone("warm")):sync=none"])
     }
 
@@ -251,7 +255,7 @@ struct ToolCacheDiskTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
 
-        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image)).run()
 
         #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics", "--disk", "\(h.clone("slot")):sync=none"])
         #expect(seen.withLock { $0 } == "tool cache image")
@@ -267,7 +271,7 @@ struct ToolCacheDiskTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
 
-        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, guest: "linux", toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, guest: "linux", toolCache: .handMade(h.image)).run()
 
         #expect(host.runArguments("slot")?.contains("--disk") == false)
         #expect(!cloned.withLock { $0 })
@@ -291,7 +295,7 @@ struct ToolCacheDiskTests {
         }
 
         // With stopAfter 1, a run that charged a restart backoff ends run() with an error instead.
-        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image)).run()
 
         #expect(ran.value == 1)
         #expect(host.runArguments("slot")?.contains("--disk") == false)
@@ -309,7 +313,7 @@ struct ToolCacheDiskTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
 
-        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: .handMade(h.image)).run()
 
         #expect(seen.withLock { $0 } == "tool cache image")
     }
@@ -327,7 +331,7 @@ struct ToolCacheDiskTests {
         }
 
         // With stopAfter 1, a run that charged a restart backoff ends run() with an error instead.
-        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image)).run()
 
         #expect(host.runCount("slot") == 2)
         #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics"])
@@ -415,7 +419,7 @@ struct ToolCacheDiskTests {
         let now = Now()
         let refusals = ToolCacheRefusals(now: { now.value })
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), refusals: refusals)
-        let built = h.vm(toolCache: Config.ToolCache(image: h.image, build: true))
+        let built = h.vm(toolCache: .built(h.image))
         #expect(built.toolCache?.builds == true)
         let first = try #require(disk.prepare(vm: "slot", config: built, logger: h.logger))
         try FileManager.default.removeItem(atPath: first.path)
@@ -470,7 +474,7 @@ struct ToolCacheDiskTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
 
-        try await makeRunner(host: host, provisionerRun: "./job.sh", stopAfter: 3, logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", stopAfter: 3, logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image)).run()
 
         // Refused and started again, then started once without the disk, then the changed image refused and started again.
         #expect(host.runCount("slot") == 5)
@@ -484,7 +488,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
         host.endTartRun(stderr: "Error: something else") { _ in true }
-        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image))
+        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image))
 
         #expect(await earlyEndReason(runner) == .ipNotReady)
         #expect(host.runCount("slot") == 2)
@@ -508,7 +512,7 @@ struct ToolCacheDiskTests {
             withUnsafeCurrentTask { $0?.cancel() }
             return arguments.contains("--disk")
         }
-        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: Config.ToolCache(image: h.image))
+        let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image))
 
         await #expect(throws: CancellationError.self) {
             try await runner.run()
@@ -524,7 +528,7 @@ struct ToolCacheDiskTests {
     @Test func anOnDemandVMWhoseDiskTartRefusesStartsAgainWithoutItAndTheNextVMLeavesItOff() async throws {
         let h = try ToolCacheHost()
         let vm = OnDemandFixture.vm
-        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: Config.ToolCache(image: h.image), logSink: h.lines.sink)
+        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: .handMade(h.image), logSink: h.lines.sink)
         f.host.endTartRun(stderr: refusal) { $0.contains("--disk") }
 
         try await f.startListening()
@@ -536,7 +540,7 @@ struct ToolCacheDiskTests {
         #expect(h.lines.count("Tart refused it as a disk") == 1)
         #expect(h.lines.count(refusal) == 1)
 
-        let next = try await OnDemandFixture(tartHome: try TemporaryFolders.make("tart"), toolCache: Config.ToolCache(image: h.image))
+        let next = try await OnDemandFixture(tartHome: try TemporaryFolders.make("tart"), toolCache: .handMade(h.image))
         next.host.endTartRun(stderr: refusal) { $0.contains("--disk") }
         try await next.startListening()
 
@@ -557,7 +561,7 @@ struct ToolCacheDiskTests {
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
 
-        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: Config.ToolCache(image: h.image)).run()
+        try await makeRunner(host: host, provisionerRun: "./job.sh", toolCache: .handMade(h.image)).run()
 
         #expect(cloned.withLock { $0 })
         #expect(!h.exists(h.clone("slot")))
@@ -574,7 +578,7 @@ struct ToolCacheDiskTests {
         let runner = makeRunner(
             host: host, provisionerRun: "./job.sh",
             ssh: Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 1),
-            toolCache: Config.ToolCache(image: h.image)
+            toolCache: .handMade(h.image)
         )
 
         #expect(await earlyEndReason(runner) == .sshNotReady)
@@ -601,9 +605,10 @@ struct ToolCacheDiskTests {
         try Data(testKeyPEM.utf8).write(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(path: writeTempFile(contents: """
+            toolCaches: { hand: { image: \(h.image) } }
             runners:
               - name: plain
-                vm: { source: { type: local, name: golden }, toolCache: { image: \(h.image) } }
+                vm: { source: { type: local, name: golden }, toolCaches: [hand] }
                 provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(key.path), runnerName: plain } }
             """).path)
         let host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: h.tartHome)
@@ -655,7 +660,7 @@ struct ToolCacheDiskTests {
 
     @Test func anOnDemandMacOSVMBootsWithItsCloneAndItsNormalEndRemovesIt() async throws {
         let h = try ToolCacheHost()
-        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: Config.ToolCache(image: h.image))
+        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: .handMade(h.image))
         let vm = OnDemandFixture.vm
 
         try await f.startListening()
@@ -671,7 +676,7 @@ struct ToolCacheDiskTests {
 
     @Test func anOnDemandVMStoppedAtShutdownLosesItsClone() async throws {
         let h = try ToolCacheHost()
-        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: Config.ToolCache(image: h.image))
+        let f = try await OnDemandFixture(tartHome: h.tartHome, toolCache: .handMade(h.image))
         try await f.startListening()
         #expect(h.exists(h.clone(OnDemandFixture.vm)))
 
@@ -684,8 +689,8 @@ struct ToolCacheDiskTests {
     @Test func anOnDemandVMTheSchedulerBootsGetsItsCloneAndTheGuestStepAndLosesTheCloneWhenItEnds() async throws {
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
         try Data("tool cache image".utf8).write(to: URL(fileURLWithPath: image))
-        let types = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      toolCache: { image: \(image) }")
-        let f = try await SchedulerFixture(yaml: types + "\n" + SchedulerFixture.defaultGitHub)
+        let types = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      toolCaches: [hand]")
+        let f = try await SchedulerFixture(yaml: "toolCaches: { hand: { image: \(image) } }\n" + types + "\n" + SchedulerFixture.defaultGitHub)
         let vm = "macos-27-od1"
         let clone = try #require(f.host.vmDirectory(vm)).appendingPathComponent(ToolCacheDisk.cloneName(image: image)).standardizedFileURL.path
         f.host.onExec("SAND_TC_ROOT") { [log = f.log] _ in
@@ -730,9 +735,10 @@ struct ToolCacheDiskTests {
 
     private func doctorLines(image: String, disk: ToolCacheDisk, guest: String = "macos") async throws -> (lines: [String], issues: [ConfigValidationIssue]) {
         let path = try writeTempFile(contents: """
+            toolCaches: { hand: { image: \(image) } }
             runners:
               - name: slot
-                vm: { source: { type: local, name: golden }, guest: \(guest), toolCache: { image: \(image) } }
+                vm: { source: { type: local, name: golden }, guest: \(guest), toolCaches: [hand] }
                 provisioner: { type: script, config: { run: ./job.sh } }
             """).path
         let lines = Mutex<[String]>([])
@@ -802,11 +808,16 @@ struct ToolCacheDiskTests {
 
     // sand made a built image, so the way out is to have it made again, not a diskutil command.
     @Test func doctorTellsTheOwnerOfABuiltImageThatIsNoDiskImageToDeleteIt() async throws {
-        let h = try ToolCacheHost(imageData: Data(count: 4_096))
+        let h = try ToolCacheHost()
+        let tools = try TemporaryFolders.make("tool-cache")
+        let image = tools.appendingPathComponent("github/macos-arm64.img")
+        try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(count: 4_096).write(to: image)
         let path = try writeTempFile(contents: """
+            host: { caches: { tools: \(tools.path) } }
             runnerTypes:
               - name: mac
-                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: \(h.image), build: true } }
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
             github:
               - appId: 1
                 privateKeyPath: /dev/null
@@ -815,7 +826,7 @@ struct ToolCacheDiskTests {
         let issues = try await Doctor.parse(["--config", path]).checkConfig(.given(path), toolCacheDisk: h.disk) { _ in }
         #expect(issues.filter { $0.message.contains("raw disk image") } == [.init(
             severity: .warning,
-            message: "tool cache image \(h.image): it has no GPT header at byte 512, so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; delete it, and sand builds it again."
+            message: "tool cache image \(image.path): it has no GPT header at byte 512, so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it; delete it, and sand builds it again."
         )])
     }
 

@@ -11,10 +11,11 @@ indirect enum ConfigKeys: Sendable {
     case dictionary(ConfigKeys)
     case list(ConfigKeys)
     case value
-    // A key sand no longer reads: an error wherever it is written, with what replaced it.
+    // A key sand no longer reads: an error wherever it is written, with what replaced it. {path} in the message
+    // becomes the key's path, for keys under a map of the operator's own names.
     case retired(String)
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host"]
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host", "toolCaches"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -52,17 +53,26 @@ indirect enum ConfigKeys: Sendable {
             "verify": .value,
             "agentTimeout": .value,
         ]),
-        "toolCache": .map([
-            "image": .value,
-            "enabled": .value,
-            "build": .value,
-            "defaults": .value,
-            // The tool names are free keys, which the validator checks.
-            "tools": .map(["add": .value, "remove": .value]),
-            "actions": .map(["add": .value, "remove": .value, "dotComTokenPath": .value]),
-            "script": .value,
-            "refresh": .value,
+        "toolCache": .retired("vm.toolCache is now a toolCaches entry keyed by its name; list the name in vm.toolCaches, or rely on the built-in github cache"),
+        "toolCaches": .value,
+    ])
+
+    // env and commands are the operator's own names, and the tool names are free keys too; the validator checks them.
+    static let toolCache = ConfigKeys.map([
+        "from": .value,
+        "tools": .map(["add": .value, "remove": .value]),
+        "actions": .map([
+            "add": .value,
+            "remove": .value,
+            "dotComTokenPath": .retired("{path} is now host.caches.dotComTokenPath"),
         ]),
+        "steps": .list(.map(["uses": .value, "with": .value])),
+        "script": .value,
+        "env": .value,
+        "commands": .value,
+        "refresh": .value,
+        "buildTimeout": .value,
+        "image": .value,
     ])
 
     // Each resource is a map of its limits or the word unlimited. Keys for more than limits can sit beside them.
@@ -70,7 +80,7 @@ indirect enum ConfigKeys: Sendable {
         "memory": .map(["use": .value, "reserve": .value, "liveCheck": .value]),
         "cores": .map(["use": .value, "reserve": .value]),
         "disk": .map(["use": .value, "reserve": .value]),
-        "caches": .map(["runner": .value]),
+        "caches": .map(["runner": .value, "tools": .value, "dotComTokenPath": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
@@ -221,6 +231,12 @@ indirect enum ConfigKeys: Sendable {
                     let label = scalar(node, "name").map { "script \($0)" } ?? "script[\(index)]"
                     issues += check(node, scriptEntry, label: label, severity: .error)
                 }
+            case "toolCaches":
+                if value.sequence != nil {
+                    issues.append(.init(severity: .error, message: "toolCaches is now a map keyed by the cache's name: write <name>: { ... }"))
+                } else {
+                    issues += check(value, .dictionary(toolCache), label: nil, severity: .error, path: "toolCaches")
+                }
             default:
                 break
             }
@@ -232,7 +248,8 @@ indirect enum ConfigKeys: Sendable {
         switch schema {
         case .value:
             return []
-        case let .retired(message):
+        case let .retired(text):
+            let message = text.replacingOccurrences(of: "{path}", with: path)
             return [.init(severity: .error, message: label.map { "\($0): \(message)" } ?? message)]
         case let .list(element):
             return items(node).enumerated().flatMap { index, item in

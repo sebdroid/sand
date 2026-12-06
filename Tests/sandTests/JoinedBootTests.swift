@@ -253,7 +253,7 @@ private struct JoinedHarness {
             diskSizeGb: nil,
             ssh: harness.ssh(verify, agentTimeout: agentTimeout),
             guest: GuestOS.macos.rawValue,
-            toolCache: Config.ToolCache(image: image)
+            toolCache: .handMade(image)
         )
     }
 
@@ -744,7 +744,7 @@ struct JoinedBootTests {
             mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
             uname: Self.macOS,
             tartHome: s.tartHome,
-            toolCache: Config.ToolCache(image: s.image)
+            toolCache: .handMade(s.image)
         )
 
         let task = await f.start()
@@ -831,7 +831,7 @@ struct JoinedBootTests {
             mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
             uname: Self.macOS,
             tartHome: s.tartHome,
-            toolCache: Config.ToolCache(image: s.image)
+            toolCache: .handMade(s.image)
         )
         f.host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
 
@@ -865,7 +865,7 @@ struct JoinedBootTests {
         let s = try await shareAndImage()
         let host = Mutex<FakeVMHost?>(nil)
         let trees = try trees { host.withLock { $0 } }
-        let f = try await OnDemandFixture(cache: s.cache, runnerCache: .linked, guest: "macos", uname: Self.macOS, tartHome: s.tartHome, toolCache: Config.ToolCache(image: s.image), trees: trees)
+        let f = try await OnDemandFixture(cache: s.cache, runnerCache: .linked, guest: "macos", uname: Self.macOS, tartHome: s.tartHome, toolCache: .handMade(s.image), trees: trees)
         host.withLock { $0 = f.host }
         f.host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
         let file = trees.directory.appendingPathComponent("\(OnDemandFixture.vm).json")
@@ -937,7 +937,7 @@ struct JoinedBootTests {
                 diskSizeGb: nil,
                 ssh: .standard,
                 guest: "macos",
-                toolCache: Config.ToolCache(image: image)
+                toolCache: .handMade(image)
             ),
             provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
             preRun: nil,

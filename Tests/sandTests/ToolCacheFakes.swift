@@ -174,8 +174,8 @@ struct GitHubToolData {
     }
 }
 
-func spec(_ toolCache: Config.ToolCache) -> ToolCacheBuildSpec {
-    ToolCacheBuildSpec(Config.ToolCache(image: "/images/cache.img", enabled: true, build: true, defaults: toolCache.defaults, tools: toolCache.tools, actions: toolCache.actions, script: toolCache.script, refresh: toolCache.refresh))!
+func spec(_ definition: Config.ToolCacheDefinition) -> ToolCacheBuildSpec {
+    ToolCacheBuildSpec(.built("/images/cache.img", definition: definition))!
 }
 
 /// Answers `/usr/sbin/diskutil image create blank` by making a sparse file of the asked size with a GPT header, as

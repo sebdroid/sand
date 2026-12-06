@@ -121,7 +121,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | Environment file of the launchd job | `~/.config/sand/env` |
 | Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, and the tool cache build locks and failed attempts | `~/.local/state/sand/` |
 | Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `host.caches.runner` names |
-| The tool cache image that sand builds, its `.lock.json` and its downloads | `~/.cache/sand/tool-cache/`, or the folder of `vm.toolCache.image` |
+| The tool cache images that sand builds, their `.lock.json` and their downloads | `~/.cache/sand/tool-cache/<name>/`, or `host.caches.tools` |
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
@@ -237,7 +237,7 @@ When registering the App, the **minimum required permissions** are each of these
 - Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. It covers the whole organization, whatever repositories the App is installed on.
 - Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories`.
 
-When `vm.toolCache.actions.add` names an action in a private repository that the App is installed on, the App also needs:
+When a tool cache's `actions.add` names an action in a private repository that the App is installed on, the App also needs:
 
 - Repository permission `Contents`: read-only, to be able to download that action into the tool cache.
 
@@ -526,21 +526,22 @@ github:
 
 #### Tool cache disk
 
-A tool cache disk gives every macOS VM the tools and action archives that GitHub puts on its own macOS runners, without that copy. sand builds the disk image, clones it for each VM, and links what is on it into the guest's tool cache before the job starts, so the setup actions find their tools there:
+A tool cache disk gives every macOS VM the tools and action archives that GitHub puts on its own macOS runners, without that copy. Tool caches are defined once under `toolCaches`, keyed by name, and a runner type takes them with `vm.toolCaches`. sand builds the disk image, clones it for each VM, and links what is on it into the guest's tool cache before the job starts, so the setup actions find their tools there:
 
 ```yaml
+toolCaches:
+  github:                                    # built in: GitHub's own list, in ~/.cache/sand/tool-cache/github/
+    tools: { add: { python: ["3.10.*"] } }   # on top of GitHub's own list; remove takes tools out
+    actions: { add: ["ruby/setup-ruby@v1"] } # action archives on top of GitHub's own
+    refresh: 7d                              # how often sand checks GitHub's list again, or never
 defaults:
   vm:
-    toolCache:
-      enabled: true                                  # sand builds ~/.cache/sand/tool-cache/macos-arm64.img
-      tools: { add: { python: ["3.10.*"] } }         # on top of GitHub's own list; remove takes tools out
-      actions: { add: ["ruby/setup-ruby@v1"] }       # action archives on top of GitHub's own
-      refresh: 7d                                    # how often sand checks GitHub's list again, or never
+    toolCaches: [github]
 ```
 
-A build takes a macOS slot for a few minutes, a warm runner's own slot between its jobs or a free slot while no job waits, and the host limits count the builder as a VM of that runner. VMs that boot before the image exists run without it. Delete the image to have sand build it again. The builder needs HTTPS to pypi.org and files.pythonhosted.org for pip. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `script` or by hand, that some repository using the runners may not see. With the disk attached, the guest keeps its image's disk size, even when `diskSizeGb` is larger. Linux guests are not covered.
+A build takes a free macOS slot for a few minutes while no job waits, never a warm runner's slot, and the host limits count the builder as a VM of the on-demand runner type it boots from. VMs that boot before the image exists run without it. Delete the image to have sand build it again. The builder needs HTTPS to pypi.org and files.pythonhosted.org for pip. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `script` or by hand, that some repository using the runners may not see. With the disk attached, the guest keeps its image's disk size, even when `diskSizeGb` is larger. Linux guests are not covered.
 
-If you would rather make the image yourself, set `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
+If you would rather make the image yourself, set a cache's `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
 
 ## Caveats
 

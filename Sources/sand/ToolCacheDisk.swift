@@ -102,15 +102,16 @@ struct ToolCacheDisk: Sendable {
     // The clone to attach, or nil to boot without the cache. Every reason for nil but an opt-out or a Linux
     // guest is one warning. A guest whose system cannot be told counts as macOS.
     func prepare(vm: String, config: Config.VM, logger: Logger) -> Attached? {
-        guard let image = config.toolCache?.activeImage, guest(of: vm, config: config) != .linux else {
+        guard let cache = config.toolCache, guest(of: vm, config: config) != .linux else {
             return nil
         }
+        let image = cache.image
         let destination = clonePath(vm: vm, image: image)
         let skip = "VM \(vm) boots without the tool cache"
         guard let stamp = Self.stamp(of: image) else {
             let why = if building.isBuilding(image) {
                 "the image is being built"
-            } else if config.toolCache?.builds == true {
+            } else if cache.builds {
                 "sand has not built the image \(image) yet (sand doctor says why)"
             } else {
                 "the image \(image) is not ready (it does not exist yet)"
@@ -119,7 +120,7 @@ struct ToolCacheDisk: Sendable {
             return nil
         }
         // An image attached on the host would give a clone the host is still writing to.
-        guard !attachment.isAttached(image, askHdiutil: config.toolCache?.builds == true) else {
+        guard !attachment.isAttached(image, askHdiutil: cache.builds) else {
             logger.warning("\(skip): the image \(image) is attached on this Mac (opened in Finder?); eject it")
             return nil
         }
@@ -227,17 +228,19 @@ struct ToolCacheDisk: Sendable {
     func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
-        let images = ConfigValidator.toolCacheImages(runners: config.runners, types: config.resolvedRunnerTypes, where: { detector.guest(for: $0) != .linux })
-        let built = Set(ConfigValidator.toolCacheBuildImages(runners: config.runners, types: config.resolvedRunnerTypes))
+        let vms = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { detector.guest(for: $0) != .linux }
+        var seen = Set<String>()
+        let caches = vms.compactMap(\.toolCache).filter { seen.insert($0.image).inserted }
         // An image sand builds and has not built yet gets its line from the builder's report.
-        for image in images where !(built.contains(image) && !FileManager.default.fileExists(atPath: image)) {
+        for cache in caches where !(cache.builds && !FileManager.default.fileExists(atPath: cache.image)) {
+            let image = cache.image
             let (line, cloneable) = doctorLine(image: image)
             lines.append(line)
             if !cloneable, FileManager.default.fileExists(atPath: image) {
                 issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
             }
             if let problem = Self.formatProblem(image: image) {
-                let remedy = built.contains(image)
+                let remedy = cache.builds
                     ? "delete it, and sand builds it again"
                     : "make it with diskutil image create blank --format RAW as How sand works describes"
                 issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem)); \(remedy)."))

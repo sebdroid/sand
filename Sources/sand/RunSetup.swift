@@ -315,7 +315,7 @@ struct RunSetup: Sendable {
         // Without an HTTP client nothing is built, so a setup made in a test never reaches GitHub.
         let toolCacheBuilds = toolCacheHTTP.flatMap { http in
             makeToolCacheBuilds(
-                config: config, only: only, plan: plan, guest: guest, keys: keys, credentials: credentials,
+                config: config, only: only, guest: guest, keys: keys, credentials: credentials,
                 environment: ToolCacheBuildEnvironment(
                     processRunner: processRunner, guestDetector: guestDetector, imageRefresh: imageRefresh, http: http,
                     attachment: toolCacheAttachment, sshFiles: sshFiles, pullGate: hostDisk, diskReserve: Int64(hostDisk?.limit.reserveBytes ?? 0),
@@ -472,7 +472,6 @@ struct RunSetup: Sendable {
                 sshFiles: sshFiles,
                 scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
                 budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] },
-                toolCacheBuilds: toolCacheBuilds,
                 toolCacheAttachment: toolCacheAttachment,
                 parking: warm.parkUnit.map { WarmParking(parks: parks, unit: $0, listenUnit: warm.listenUnit) }
             ))
@@ -513,20 +512,20 @@ struct RunSetup: Sendable {
         )
     }
 
-    // One build target for each image the served macOS VMs build. actions.add is read with the App of each runner
-    // that clones the image, through the installation token its GitHubService already mints.
+    // One build target for each image the served on-demand macOS VMs build. actions.add is read with the App of each
+    // runner that clones the image, through the installation token its GitHubService already mints.
     static func makeToolCacheBuilds(
         config: Config,
         only: [String],
-        plan: RunPlan,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         keys: GitHubAppKeys,
         credentials: GitHubCredentialCache,
         environment: ToolCacheBuildEnvironment,
         stateDirectory: URL
     ) -> ToolCacheBuilds? {
+        // Builds take only a free slot, which the scheduler finds for an on-demand route that takes the cache.
         let routes = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter { $0.served && $0.onDemand }
-        let vms = plan.warm.map { ($0.config.vm, $0.config.provisioner.github) } + routes.map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
+        let vms = routes.map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
         let targets = ToolCacheBuilds.targets(vms: vms, guest: guest) { github in
             guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
