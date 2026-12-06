@@ -179,7 +179,7 @@ A drain to a stop waits for such a job as for any other, with no time limit, and
 
 A runner type whose own VMs fail three times in a row, with none of them listening in between, is parked: it boots nothing more, warm or on demand, until the config is reloaded with `pkill -HUP -x sand` or sand restarts. Its warm VMs give back their macOS slots and the memory, cores and disk they held, so other types can use them, and its jobs wait in GitHub's queue with the reason in the log. `sand doctor` lists what is parked. If a VM that was already booting listens after all, the park ends at once.
 
-Only a failure from the clone on counts, such as no IP address, SSH that never becomes ready, a failed `preRun` or a runner that cannot be downloaded. A failed image pull, a refused registration, a host limit that does not fit, a drain or a stop never counts, so an outage of the registry or of GitHub keeps its backoff and never parks a type. Nothing a VM does after it listened counts either. A runner whose `run.sh` ends before it prints `Listening for Jobs` counts toward its type on that server only, so one server cannot park the type on another. An on-demand runner that sand removes idle without that line only backs off.
+Only a failure from the clone on counts, such as no IP address, SSH that never becomes ready, a failed `preRun` or a runner that cannot be downloaded. A failed image pull, a refused registration, a host limit that does not fit, a drain or a stop never counts, so an outage of the registry or of GitHub keeps its backoff and never parks a type. A VM that comes up without its tool cache disk, or with the runner copied in rather than linked, has not failed. Nothing a VM does after it listened counts either. A runner whose `run.sh` ends before it prints `Listening for Jobs` counts toward its type on that server only, so one server cannot park the type on another. An on-demand runner that sand removes idle without that line only backs off.
 
 | Setting | Description | Default |
 | --- | --- | --- |
@@ -257,34 +257,29 @@ When a `sand run` has left a state file on this Mac, the check also prints its r
 
 ## Sharing the unpacked runner
 
-The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section gives the setting. With `vm.cache.share: true`, sand unpacks each verified runner archive once on the Mac, next to the archive in `vm.cache.host`, into a folder named after the archive's SHA-256, and shares that folder only once it is complete. It attaches the folder of the VM's version and platform when it starts the VM, and the guest puts the runner together in `~/actions-runner` on its own disk. Registration, `run.sh` and the health check stay as they are, and with the key off, sand runs the same commands as before.
+The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section gives the setting. With `vm.runnerCache: linked`, the default, sand unpacks each verified runner archive once on the Mac, next to the archive in `host.caches.runner`, into a folder named after the archive's SHA-256, and shares that folder only once it is complete. It attaches the folder of the VM's version and platform when it starts the VM, and the guest puts the runner together in `~/actions-runner` on its own disk. Registration, `run.sh` and the health check stay as they are.
 
-### The layouts
+The guest copies the runner's top-level files and builds a real `bin` folder, in which `Runner.Listener`, `Runner.Worker` and `Runner.PluginHost` are copied with their `.dll`, `.deps.json` and `.runtimeconfig.json`, and every other file is a link into the share. `externals` is a link. `bin` has to be a real folder, because the runner takes its root folder from where `bin` really is and writes its log folder, its `run-helper.sh` and its registration there.
 
-`vm.cache.shareLayout` picks how the guest puts the runner together. `links` is the default, and `mixed` and `copy` stay available. The setting only means something with `share: true`, and `sand validate` refuses it otherwise.
+### Its own tag, and the fallback
 
-- `mixed` copies the runner's top-level files and its `bin` folder, and makes `externals` a link into the share. `bin` has to be a real copy, because the runner takes its root folder from where `bin` really is and writes its log folder, its `run-helper.sh` and its registration there.
-- `copy` copies the whole runner and links nothing, so a job no longer needs the share once the runner is put together. In a macOS guest it copies with `cp -pRX`, because a plain `cp -pR` failed in testing on files under `externals` whose extended attributes it could not copy.
-- `links` copies the top-level files and builds a real `bin` folder, in which `Runner.Listener`, `Runner.Worker` and `Runner.PluginHost` are copied with their `.dll`, `.deps.json` and `.runtimeconfig.json`, and every other file is a link into the share. `externals` is a link. Linking `bin` itself is not offered, because the runner then takes its root from the read-only share, cannot write its log folder there and never starts.
+The share is a virtio-fs device of its own, with the tag `sand-actions-runner`, in both guests. sand mounts it over SSH and knows at once from the exit code whether that worked: a macOS guest mounts it read-only with `mount_virtiofs -r` at `~/.sand/runner-cache`, with `sudo` only when the plain mount is refused, and a Linux guest mounts it with `sudo -n mount -t virtiofs -o ro` at `/mnt/sand-actions-runner`. Tart attaches it read-only on the Mac's side, and the guest's own read-only flag is a second layer. A `preRun` that mounts `com.apple.virtio-fs.automount` for your own folders sees them as before.
 
-The Mac's log says `runner <version> shared read-only with <vm> from <folder> (layout <layout>)` when sand attaches the share, and the guest prints `Runner assembled from the share (layout <layout>)` once the runner is put together.
+When a guest cannot use it, sand tries, in order:
+- the shared folder on Tart's default tag, which a macOS guest mounts by itself under `/Volumes/My Shared Files` and which sand waits up to 30 seconds for, but only for a macOS image that needed root for the own tag and only for a VM without a writable `vm.mounts` folder, since there the runner would share a device with that folder;
+- the copy, which is always there, so a VM is never left without a runner.
+
+sand remembers per image, in `~/.local/state/sand/images/`, only what the image causes: a macOS image where `mount_virtiofs` needs root without passwordless `sudo` or is missing, or a Linux image without passwordless `sudo`, and only after two boots in a row failed the same way. A device the guest does not see at all is a fault on the Mac's side and is never remembered. sand tries the own tag again when the image changes, when sand changes, and a week later. Each line about this in the log starts with `runner cache:`.
+
+### What a job can change
+
+The share holds only the unpacked runner of one version and platform, and none of the archives or anything else in `host.caches.runner`. Tart attaches it read-only on the Mac's side. In testing, writing to it failed with "Operation not permitted" in both guests, even though the Linux mount reported `rw`; that was with the macOS share still on the default tag, and the same check on the macOS own tag has not run yet. A writable `vm.mounts` folder that contains the cache, or sits inside it, would undo this, so `sand validate` refuses one. It also refuses a `host.caches.runner` that contains `:`, which `tart run --dir` reads as a separator, and a `vm.mounts` entry named `sand-actions-runner`.
+
+An unpacked runner stays while a VM that booted with it still exists, also across a reload or a restart: sand keeps a file per VM in `~/.local/state/sand/runner-trees/` that names its tree.
 
 ### What testing measured
 
-In testing on a Mac with 8 cores and 24 GB of memory, a macOS guest took about 50 seconds from SSH being ready to a listening runner without the share, and about 20 seconds with the `links` layout, which is why it is the default. A Linux guest took about 8 seconds without the share and about 3 with it. On macOS, `mixed` and `copy` gained little over no share at all. Each unpacked runner took about 450 MB for macOS and 470 MB for Linux, so with the three versions that sand keeps for each platform, the share adds about 1.4 GB per platform to the archives. An unpacked runner is removed together with its archive.
-
-### What the guest needs
-
-- A macOS guest mounts Tart's shared folders under `/Volumes/My Shared Files` by itself, and sand waits up to 30 seconds for the share to appear there. An image that does not mount it there, or a `preRun` that unmounts it, falls back after those 30 seconds.
-- On a macOS guest, the runner share and the `vm.mounts` folders are folders of one shared device. A job might then hard link a runner file from the read-only share into a writable folder and write through the link, and testing has not shown whether the host refuses that. So a macOS VM with a writable `vm.mounts` folder gets no share: `sand validate` reports an error when it knows that the guest is macOS, and otherwise sand copies the runner in for that VM with one warning. Read-only mounts are fine.
-- A Linux guest mounts nothing by itself, so sand mounts the share at `/mnt/sand-actions-runner` with `sudo -n mount -t virtiofs -o ro sand-actions-runner /mnt/sand-actions-runner`. The share has a mount tag of its own, so a `preRun` that mounts `com.apple.virtio-fs.automount` for your own folders sees them as before.
-- sand attaches the share when it starts the VM, so it has to know the guest before boot. It reads `vm.guest`, or else Tart's copy of the image once the image is pulled, and `sand validate` and `sand doctor` warn when they cannot tell.
-
-### The fallback, and what a job can change
-
-When anything gets in the way, sand copies and unpacks the runner for that VM as it does without the key, and logs one warning that starts with `vm.cache.share:`. That covers a guest whose platform cannot be told before boot or turns out to be another one, a Mac that cannot fetch or unpack the archive, a share that the guest cannot read or will not mount, and an assembly that fails part way. A VM is never left without a runner because of the key. One case has no fallback: an unpacked runner is removed as soon as its archive drops out of the three kept versions, even while a VM started earlier still uses it, so a long-running VM with the `mixed` or `links` layout can lose its `externals` folder when three newer releases come out during its life. What the VM then sees has not been tested.
-
-The share holds only the unpacked runner of one version and platform, and none of the archives or anything else in `vm.cache.host`. Tart attaches it read-only, so the Mac refuses every write: in testing, writing to it failed with "Operation not permitted" in both guests, even though the Linux mount reported `rw`. A writable `vm.mounts` folder that contains the cache, or sits inside it, would undo this, so `sand validate` refuses one while the key is on. It also refuses a `vm.cache.host` that contains `:`, which `tart run --dir` reads as a separator, and a `vm.mounts` entry named `sand-actions-runner` in any case, because a later folder of the same name would silently replace the share.
+In testing on a Mac with 8 cores and 24 GB of memory, a macOS guest took about 50 seconds from SSH being ready to a listening runner without the share, and about 20 seconds with it, on the default tag. A Linux guest took about 8 seconds without the share and about 3 with it. Mounting the own tag took well under a second. Each unpacked runner took about 450 MB for macOS and 470 MB for Linux, so with the three versions that sand keeps for each platform, the share adds about 1.4 GB per platform to the archives.
 
 ## SSH host keys and logins
 

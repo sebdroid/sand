@@ -121,6 +121,12 @@ struct VMLifecycle: Sendable {
     func cloneFresh(name: String, deleteLeftover: Bool) async throws -> BootAttachments {
         let vm = config.vm
         let source = vm.source.resolvedSource
+        var cloned = false
+        defer {
+            if !cloned {
+                runnerCache.trees?.release(vm: name)
+            }
+        }
         do {
             if try await tart.isRunning(name: name) {
                 logger.info("VM \(name) already running, stopping before boot")
@@ -153,6 +159,8 @@ struct VMLifecycle: Sendable {
             logger.error("clone VM \(name) from \(source) failed: \(String(describing: error))")
             throw error
         }
+        cloned = true
+        runnerCache.trees?.record(vm: name)
         await coordinator.activate(name: name, started: false)
         do {
             try await applyVMConfigIfNeeded(name: name, vm: vm)
@@ -195,6 +203,7 @@ struct VMLifecycle: Sendable {
         }
         switch started {
         case let .ready(tartRun, ip, ssh):
+            await readFacts(name: name, ssh: ssh)
             if attachments.toolCache != nil {
                 await linkToolCache(name: name, ssh: ssh)
             }
@@ -450,34 +459,74 @@ struct VMLifecycle: Sendable {
         logger.info("postRun finished")
     }
 
-    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
-    // failure here means no share and today's copy, never a VM without a runner.
+    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot, and the way
+    // it is attached comes from what earlier boots of the image showed. Every failure here means the copy, never a VM
+    // without a runner.
     func prepareRunnerShare(name: String) async throws -> RunnerShare? {
         guard config.provisioner.type == .github, config.vm.runnerCache == .linked else {
             return nil
         }
         guard let guest = guestDetector.guest(for: config.vm) else {
-            logger.warning("runner cache: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
+            logger.warning("runner cache: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the runner cache.")
             return nil
         }
-        if guest == .macos, let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
-            logger.warning("runner cache: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
-            return nil
+        let source = config.vm.source.resolvedSource
+        var attachment = RunnerShare.Attachment.ownTag
+        if let given = givenUpOwnTag() {
+            if given.mount == .defaultTag, guest == .macos {
+                // On the default tag the runner share would sit on the same device as the VM's writable folders.
+                if let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
+                    logger.warning("runner cache: VM \(name) cannot mount the runner cache on its own tag (\(given.message)) and has the writable mount \(writable.hostPath); sand copies the runner in rather than put the runner cache on the same device as a writable folder")
+                    return nil
+                }
+                attachment = .defaultTag
+            } else {
+                logger.warning("runner cache: VM \(name) cannot use the runner cache (\(given.message)); copying the runner in. sand copies for image \(source) until it changes")
+                return nil
+            }
         }
         let platform = RunnerRoute.platform(guest)
         do {
             try ensureDirectoryExists(runnerCacheDirectory)
             let tarball = try await resolveVerifiedTarball(platform: platform)
+            // Reserved before the unpack, so that another VM's prune cannot take the tree before this VM's clone exists.
+            runnerCache.trees?.reserve(vm: name, tree: RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest))
             let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
             try Task.checkCancellation()
-            let layout = RunnerShare.Layout.links
-            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
-            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
+            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (\(attachment.label))")
+            return RunnerShare(vm: name, guest: guest, platform: platform, version: tarball.version, treePath: treePath, attachment: attachment)
         } catch where error is CancellationError || Task.isCancelled {
+            runnerCache.trees?.release(vm: name)
             throw CancellationError()
         } catch {
+            runnerCache.trees?.release(vm: name)
             logger.warning("runner cache: \(error.localizedDescription); copying the runner into \(name) instead")
             return nil
+        }
+    }
+
+    private var imageKey: String? {
+        ImageFactsStore.key(for: config.vm.source, detector: guestDetector)
+    }
+
+    private func givenUpOwnTag() -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        return store.load(key)?.ownTagGivenUp(now: store.now(), sandVersion: store.sandVersion)
+    }
+
+    // Never fails the boot: what the guest says only informs later boots of the image.
+    private func readFacts(name: String, ssh: SSHClient) async {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return
+        }
+        do {
+            let output = try await execWithRetry(command: ImageFacts.stepCommand, ssh: ssh, stage: "image facts")?.stdout ?? ""
+            let facts = store.update(key) { $0.read(stepOutput: output) }
+            logger.debug("VM \(name) image facts: \(facts.macOS.map { "macOS \($0)" } ?? facts.os ?? "unknown"), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown")")
+        } catch {
+            logger.debug("VM \(name) image facts not read: \(String(describing: error))")
         }
     }
 
@@ -528,15 +577,83 @@ struct VMLifecycle: Sendable {
 
     // An ssh exit of 255 that outlasts the retries means SSH itself is down, and the copy would fail the same way.
     private func assembleFromShare(_ share: RunnerShare, ssh: SSHClient) async throws -> Bool {
+        let started = ContinuousClock.now
         do {
-            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, layout: share.layout), ssh: ssh, stage: "runner share")
-            logIfNonEmpty(label: "stdout (runner share)", text: result?.stdout ?? "")
-            logger.info("runner \(share.version) put together from the read-only share")
+            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, attachment: share.attachment), ssh: ssh, stage: "runner cache")
+            logIfNonEmpty(label: "stdout (runner cache)", text: result?.stdout ?? "")
+            logger.info("VM \(share.vm) runner linked from the runner cache (\(share.attachment.label)) in \(String(format: "%.1f", (ContinuousClock.now - started).seconds))s")
+            if share.attachment == .ownTag {
+                recordOwnTag(share, code: 0, message: "", storable: false)
+            } else {
+                recordDefaultTag(folderMissing: false, code: 0, message: "")
+            }
             return true
         } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
-            logger.warning("runner cache: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
+            let reason = RunnerShare.reason(exitCode: exitCode, stderr: stderr)
+            guard share.attachment == .ownTag else {
+                var line = "runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in"
+                if recordDefaultTag(folderMissing: exitCode == 3, code: exitCode, message: reason)?.mount == .copy {
+                    line += ". sand copies for image \(config.vm.source.resolvedSource) until it changes"
+                }
+                logger.warning("\(line)")
+                return false
+            }
+            await ownTagFailed(share, code: exitCode, reason: reason, ssh: ssh)
             return false
         }
+    }
+
+    // Only a failure the image causes is remembered: mount_virtiofs needing root or missing on macOS, or no
+    // passwordless sudo on Linux. A tag the guest does not see is the Mac's fault.
+    private func ownTagFailed(_ share: RunnerShare, code: Int32, reason: String, ssh: SSHClient) async {
+        let source = config.vm.source.resolvedSource
+        let storable: Set<Int32> = share.guest == .macos ? [8, 127] : [5]
+        if code == 7 {
+            let tags = await guestTags(ssh)
+            logger.warning("runner cache: VM \(share.vm) did not see the device \(RunnerShare.tag) (fs_tag not found); this is a fault on the Mac's side, so nothing is remembered about the image. Tags the guest sees: \(tags)")
+            recordOwnTag(share, code: code, message: reason, storable: false)
+            return
+        }
+        guard storable.contains(code) else {
+            var line = "runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in"
+            if code == 6, share.guest == .macos {
+                line += ". Tags the guest sees: \(await guestTags(ssh))"
+            }
+            logger.warning("\(line)")
+            recordOwnTag(share, code: code, message: reason, storable: false)
+            return
+        }
+        switch recordOwnTag(share, code: code, message: reason, storable: true)?.mount {
+        case .defaultTag:
+            logger.warning("runner cache: VM \(share.vm) cannot mount the runner cache on its own tag (\(reason)); image \(source) uses the shared folder on the default tag until it changes")
+        case .copy:
+            logger.warning("runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in. sand copies for image \(source) until it changes")
+        case .ownTag, nil:
+            logger.warning("runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in")
+        }
+    }
+
+    @discardableResult
+    private func recordOwnTag(_ share: RunnerShare, code: Int32, message: String, storable: Bool) -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        let fallback: ImageFacts.RunnerCache.Mount = share.guest == .linux ? .copy : .defaultTag
+        return store.recordOwnTag(key, code: code, message: message, storedAs: storable ? fallback : nil)
+    }
+
+    @discardableResult
+    private func recordDefaultTag(folderMissing: Bool, code: Int32, message: String) -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        return store.recordDefaultTag(key, folderMissing: folderMissing, code: code, message: message)
+    }
+
+    private func guestTags(_ ssh: SSHClient) async -> String {
+        let output = (try? await ssh.exec(command: RunnerShare.tagsCommand))?.stdout ?? ""
+        let tags = RunnerShare.tags(ioregOutput: output)
+        return tags.isEmpty ? "none" : tags.joined(separator: ", ")
     }
 
     func startHealthCheck(

@@ -98,7 +98,8 @@ struct Destroy: AsyncParsableCommand {
         let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)
         let shared = AppRegistrations(make: registrations)
         let apps = RecordCleanup.apps(config: config)
-        async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
+        let trees = RunnerTreeFiles.standard(stateDirectory: stateDirectory, tart: tart)
+        async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, trees: trees, registrations: shared, apps: apps, deadline: deadline, logger: logger)
         var recordsError: DestroyError?
         var left: [String] = []
         if stateExists {
@@ -106,6 +107,7 @@ struct Destroy: AsyncParsableCommand {
                 left = try await destroyRecords(
                     config: config,
                     tart: tart,
+                    trees: trees,
                     directory: stateDirectory,
                     registrations: shared,
                     deadline: deadline,
@@ -124,7 +126,7 @@ struct Destroy: AsyncParsableCommand {
             }
         }
         var firstError: Error?
-        let destroyer = VMDestroyer(tart: tart, logger: logger)
+        let destroyer = VMDestroyer(tart: tart, logger: logger, runnerTrees: trees)
         for name in warmNames where !warm.keep.contains(name) {
             do {
                 try await destroyer.destroy(name: name)
@@ -182,6 +184,7 @@ struct Destroy: AsyncParsableCommand {
         scan: WarmRecords.Scan,
         directory: URL,
         tart: Tart,
+        trees: RunnerTreeFiles,
         registrations: RunnerRegistrations,
         apps: Set<AppIdentity>,
         deadline: Duration,
@@ -252,7 +255,7 @@ struct Destroy: AsyncParsableCommand {
                     slots: nil,
                     records: store,
                     registrations: registrations,
-                    teardown: VMTeardown(tart: tart, logger: logger),
+                    teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
                     control: RunnerControl(),
                     delegate: SilentRunnerDelegate(),
                     clock: .system,
@@ -285,6 +288,7 @@ struct Destroy: AsyncParsableCommand {
     private static func destroyRecords(
         config: Config,
         tart: Tart,
+        trees: RunnerTreeFiles,
         directory: URL,
         registrations: RunnerRegistrations,
         deadline: Duration,
@@ -319,7 +323,7 @@ struct Destroy: AsyncParsableCommand {
                 slots: nil,
                 records: records,
                 registrations: registrations,
-                teardown: VMTeardown(tart: tart, logger: logger),
+                teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
                 control: RunnerControl(),
                 delegate: SilentRunnerDelegate(),
                 clock: .system,

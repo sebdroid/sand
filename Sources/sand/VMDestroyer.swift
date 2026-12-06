@@ -7,6 +7,7 @@ struct VMDestroyer {
     let tart: Tart
     let logger: Logger
     var sshFiles: SSHFileStore? = nil
+    var runnerTrees: RunnerTreeFiles? = nil
 
     // The time tart stop gives the guest before it forces the VM off: the usual limit, or less so that the stop ends
     // by `deadline`, but never under the shortest.
@@ -35,10 +36,11 @@ struct VMDestroyer {
             try await tart.delete(name: name)
         } catch {
             logger.warning("failed to delete VM \(name): \(String(describing: error))")
-            if (try? await tart.status(name: name)) == .missing {
-                return
+            guard (try? await tart.status(name: name)) == .missing else {
+                throw error
             }
-            throw error
         }
+        // Only once the VM is gone, since its runner tree is kept for as long as the file names it.
+        runnerTrees?.remove(vm: name)
     }
 }

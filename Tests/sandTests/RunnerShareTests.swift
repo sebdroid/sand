@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import sand
 
@@ -52,23 +53,21 @@ struct RunnerShareTests {
     }
 
     @Test(arguments: ["macos", "linux"])
-    func theShareIsAttachedReadOnlyForTheTreeOnly(guest: String) async throws {
+    func theShareIsAttachedReadOnlyOnItsOwnTagForTheTreeOnly(guest: String) async throws {
         let cache = try await bothArchives()
         let data = try TemporaryFolders.make("data")
         let f = try await OnDemandFixture(
             cache: cache,
             runnerCache: .linked,
             guest: guest,
-            mounts: [.init(hostPath: data.path, name: "data", mode: guest == "macos" ? .ro : .rw)],
+            mounts: [.init(hostPath: data.path, name: "data", mode: .ro)],
             uname: guest == "macos" ? Self.macOS : Self.linux
         )
 
         try await runUntilListening(f)
 
         let tree = try treePath(cache, platform: guest == "macos" ? "osx-arm64" : "linux-arm64")
-        let share = guest == "macos" ? "sand-actions-runner:\(tree):ro" : "\(tree):ro,tag=sand-actions-runner"
-        let user = guest == "macos" ? "data:\(data.path):ro" : "data:\(data.path)"
-        #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics", "--dir", user, "--dir", share]])
+        #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics", "--dir", "data:\(data.path):ro", "--dir", "\(tree):ro,tag=sand-actions-runner"]])
         #expect(tree != cache.path)
         let entries = try FileManager.default.subpathsOfDirectory(atPath: tree)
         #expect(entries.contains("bin/Runner.Listener"))
@@ -76,28 +75,22 @@ struct RunnerShareTests {
     }
 
     @Test func guestCommandsAreThoseThatWorkedInTesting() {
-        let macOS = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/Volumes/My Shared Files/sand-actions-runner"; R=~/actions-runner; i=0; while [ ! -d "$S" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done; "#
-        let linux = #"PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; S="/mnt/sand-actions-runner"; R=~/actions-runner; if ! mount | grep -qF " on $S "; then sudo -n true || exit 5; sudo -n mkdir -p "$S" && sudo -n mount -t virtiofs -o ro sand-actions-runner "$S" || exit 6; fi; "#
-        let check = #"head -c 1 "$S/bin/Runner.Listener" > /dev/null || exit 3; rm -rf "$R" && mkdir "$R" || exit 4; "#
-        let top = #"for f in "$S"/* "$S"/.[!.]*; do [ -e "$f" ] || continue; n=${f##*/}; case $n in bin|externals) continue ;; esac; if [ -d "$f" ]; then ln -s "$f" "$R/$n" || exit 4; else cp -p "$f" "$R/$n" || exit 4; fi; done; "#
-        let mixed = top + #"cp -pR "$S/bin" "$R/bin" && ln -s "$S/externals" "$R/externals" || exit 4; "#
-        let links = top + #"mkdir "$R/bin" || exit 4; for f in "$S/bin"/*; do [ -f "$f" ] && [ -x "$f" ] && [ -f "$f.dll" ] || continue; n=${f##*/}; for x in "" .dll .deps.json .runtimeconfig.json; do [ ! -f "$f$x" ] || cp -p "$f$x" "$R/bin/$n$x" || exit 4; done; done; for f in "$S/bin"/* "$S/bin"/.[!.]*; do [ -e "$f" ] || continue; n=${f##*/}; [ -e "$R/bin/$n" ] || [ -L "$R/bin/$n" ] || ln -s "$f" "$R/bin/$n" || exit 4; done; ln -s "$S/externals" "$R/externals" || exit 4; "#
+        let environment = "PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; umask 022; "
+        let ownTag = #"S="$HOME/.sand/runner-cache"; R=~/actions-runner; if ! mount | grep -qF " on $S "; then mkdir -p "$S" || exit 4; command -v mount_virtiofs > /dev/null || { echo "mount_virtiofs: command not found" >&2; exit 127; }; if ! out=$(mount_virtiofs -r sand-actions-runner "$S" 2>&1); then case $out in *"not found"*) printf "%s\n" "$out" >&2; exit 7 ;; esac; sudo -n true 2> /dev/null || { printf "%s\n" "$out" >&2; exit 8; }; sudo -n mount_virtiofs -r sand-actions-runner "$S" || exit 6; fi; fi; "#
+        let defaultTag = #"S="/Volumes/My Shared Files/sand-actions-runner"; R=~/actions-runner; i=0; while [ ! -d "$S" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done; "#
+        let linux = #"S="/mnt/sand-actions-runner"; R=~/actions-runner; if ! mount | grep -qF " on $S "; then sudo -n true || exit 5; sudo -n mkdir -p "$S" && sudo -n mount -t virtiofs -o ro sand-actions-runner "$S" || exit 6; fi; "#
+        let links = #"head -c 1 "$S/bin/Runner.Listener" > /dev/null || exit 3; rm -rf "$R" && mkdir "$R" || exit 4; for f in "$S"/* "$S"/.[!.]*; do [ -e "$f" ] || continue; n=${f##*/}; case $n in bin|externals) continue ;; esac; if [ -d "$f" ]; then ln -s "$f" "$R/$n" || exit 4; else cp -p "$f" "$R/$n" || exit 4; fi; done; mkdir "$R/bin" || exit 4; for f in "$S/bin"/*; do [ -f "$f" ] && [ -x "$f" ] && [ -f "$f.dll" ] || continue; n=${f##*/}; for x in "" .dll .deps.json .runtimeconfig.json; do [ ! -f "$f$x" ] || cp -p "$f$x" "$R/bin/$n$x" || exit 4; done; done; for f in "$S/bin"/* "$S/bin"/.[!.]*; do [ -e "$f" ] || continue; n=${f##*/}; [ -e "$R/bin/$n" ] || [ -L "$R/bin/$n" ] || ln -s "$f" "$R/bin/$n" || exit 4; done; ln -s "$S/externals" "$R/externals" || exit 4; "#
 
-        #expect(RunnerShare.assembleCommand(guest: .macos, layout: .mixed) == macOS + check + mixed + #"echo "Runner assembled from the share (layout mixed) after ${i}s""#)
-        #expect(RunnerShare.assembleCommand(guest: .linux, layout: .mixed) == linux + check + mixed + #"echo "Runner assembled from the share (layout mixed)""#)
-        #expect(RunnerShare.assembleCommand(guest: .macos, layout: .copy) == macOS + check + #"cp -pRX "$S/." "$R" || exit 4; echo "Runner assembled from the share (layout copy) after ${i}s""#)
-        #expect(RunnerShare.assembleCommand(guest: .linux, layout: .copy) == linux + check + #"cp -pR "$S/." "$R" || exit 4; echo "Runner assembled from the share (layout copy)""#)
-        #expect(RunnerShare.assembleCommand(guest: .macos, layout: .links) == macOS + check + links + #"echo "Runner assembled from the share (layout links) after ${i}s""#)
-        #expect(RunnerShare.assembleCommand(guest: .linux, layout: .links) == linux + check + links + #"echo "Runner assembled from the share (layout links)""#)
-        for layout in RunnerShare.Layout.allCases {
-            for guest in [GuestOS.macos, .linux] {
-                #expect(!RunnerShare.assembleCommand(guest: guest, layout: layout).contains("'"))
-            }
+        #expect(RunnerShare.assembleCommand(guest: .macos) == environment + ownTag + links + #"echo "Runner assembled from the share""#)
+        #expect(RunnerShare.assembleCommand(guest: .macos, attachment: .defaultTag) == environment + defaultTag + links + #"echo "Runner assembled from the share after ${i}s""#)
+        #expect(RunnerShare.assembleCommand(guest: .linux) == environment + linux + links + #"echo "Runner assembled from the share""#)
+        for (guest, attachment) in [(GuestOS.macos, RunnerShare.Attachment.ownTag), (.macos, .defaultTag), (.linux, .ownTag)] {
+            #expect(!RunnerShare.assembleCommand(guest: guest, attachment: attachment).contains("'"))
         }
     }
 
     // A tree in the runner's layout: the apphosts Runner.Listener and Runner.Worker, each next to a .dll of the same
-    // name, other files in bin, and a file under externals that carries an extended attribute.
+    // name, and other files in bin and externals.
     private func makeShareTree() throws -> String {
         let share = try TemporaryFolders.make("share")
         let executables: Set = ["run.sh", "bin/Runner.Listener", "bin/Runner.Worker", "bin/createdump", "externals/node24/bin/node"]
@@ -114,91 +107,36 @@ struct RunnerShareTests {
             try Data("\(file)\n".utf8).write(to: url)
             chmod(url.path, executables.contains(file) ? 0o755 : 0o644)
         }
-        let value = Array("from the share".utf8)
-        try #require(setxattr(share.path + "/externals/node24/bin/node", Self.attribute, value, value.count, 0, 0) == 0)
         return share.path
     }
 
-    private static let attribute = "com.example.sand-test"
-
-    private func hasAttribute(_ path: String) -> Bool {
-        getxattr(path, Self.attribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0
+    private struct ScriptRun {
+        let status: Int32
+        let stdout: String
+        let stderr: String
     }
 
-    // The Linux commands need sudo and are never run here. After the mount they are this same text, except that the
-    // copy layout's cp has no -X there. The second run puts tools that always fail first on PATH, as a Homebrew folder
-    // in a login shell's PATH would be.
-    @Test(arguments: RunnerShare.Layout.allCases, [false, true])
-    func theMacOSAssemblyBuildsTheTestedLayout(layout: RunnerShare.Layout, shadowedTools: Bool) async throws {
-        let share = try makeShareTree()
-        let home = try TemporaryFolders.make("home")
-        try #require(home.lastPathComponent.hasPrefix(TemporaryFolders.namePrefix))
-        try #require(home.standardizedFileURL != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
-        let before = try snapshot(share)
-        var path = "/usr/bin:/bin"
-        if shadowedTools {
-            let tools = try TemporaryFolders.make("tools")
-            for tool in ["cp", "ln", "head", "rm", "mkdir"] {
-                let url = tools.appendingPathComponent(tool)
-                try Data("#!/bin/sh\nexit 9\n".utf8).write(to: url)
-                chmod(url.path, 0o755)
-            }
-            path = tools.path + ":" + path
-        }
-
+    private func runScript(_ script: String, environment: [String: String]) throws -> ScriptRun {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", RunnerShare.assembleCommand(guest: .macos, layout: layout, sharePath: share, waitSeconds: 0)]
-        process.environment = ["HOME": home.path, "PATH": path]
+        process.arguments = ["-c", script]
+        process.environment = environment
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
         process.standardError = errors
         try process.run()
+        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
+        return ScriptRun(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
 
-        let runner = home.appendingPathComponent("actions-runner").path
-        #expect(process.terminationStatus == 0, "\(String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))")
-        #expect(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) == "Runner assembled from the share (layout \(layout.rawValue)) after 0s\n")
-        for file in ["run.sh", "config.sh", ".env"] {
-            #expect(kind(runner + "/" + file) == S_IFREG, "\(file)")
-        }
-        #expect(FileManager.default.isExecutableFile(atPath: runner + "/run.sh"))
-        #expect(kind(runner + "/bin") == S_IFDIR)
-        let copied = ["Runner.Listener", "Runner.Listener.dll", "Runner.Listener.deps.json", "Runner.Listener.runtimeconfig.json", "Runner.Worker", "Runner.Worker.dll"]
-        let rest = ["System.Private.CoreLib.dll", "createdump", ".marker", "sub"]
-        for file in copied {
-            #expect(kind(runner + "/bin/" + file) == S_IFREG, "\(file)")
-        }
-        #expect(FileManager.default.isExecutableFile(atPath: runner + "/bin/Runner.Listener"))
-        // A stop now's pkill -x matches the process name, which is the name of the file the listener starts from. A
-        // Linux process name keeps 15 bytes.
-        let told = String(RunnerControl.tellCommand.split(separator: " ").last ?? "")
-        #expect(kind(runner + "/bin/" + told) == S_IFREG)
-        #expect(told.utf8.count <= 15)
-        switch layout {
-        case .mixed:
-            for file in rest {
-                #expect(kind(runner + "/bin/" + file) == (file == "sub" ? S_IFDIR : S_IFREG), "\(file)")
-            }
-            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: runner + "/externals") == share + "/externals")
-        case .copy:
-            for entry in try FileManager.default.subpathsOfDirectory(atPath: runner) {
-                #expect(kind(runner + "/" + entry) != S_IFLNK, "\(entry)")
-            }
-            #expect(try snapshot(runner) == before)
-            let node = runner + "/externals/node24/bin/node"
-            #expect(kind(node) == S_IFREG)
-            #expect(FileManager.default.isExecutableFile(atPath: node))
-            #expect(hasAttribute(share + "/externals/node24/bin/node"))
-            #expect(!hasAttribute(node))
-        case .links:
-            for file in rest {
-                #expect(try FileManager.default.destinationOfSymbolicLink(atPath: runner + "/bin/" + file) == share + "/bin/" + file)
-            }
-            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: runner + "/externals") == share + "/externals")
-        }
-        #expect(try snapshot(share) == before)
+    private func home() throws -> URL {
+        let home = try TemporaryFolders.make("home")
+        try #require(home.lastPathComponent.hasPrefix(TemporaryFolders.namePrefix))
+        try #require(home.standardizedFileURL != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
+        return home
     }
 
     private func kind(_ path: String) -> mode_t? {
@@ -215,6 +153,222 @@ struct RunnerShareTests {
         return files
     }
 
+    private func expectLinkedRunner(_ runner: String, share: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        for file in ["run.sh", "config.sh", ".env"] {
+            #expect(kind(runner + "/" + file) == S_IFREG, "\(file)", sourceLocation: sourceLocation)
+        }
+        #expect(FileManager.default.isExecutableFile(atPath: runner + "/run.sh"), sourceLocation: sourceLocation)
+        #expect(kind(runner + "/bin") == S_IFDIR, sourceLocation: sourceLocation)
+        for file in ["Runner.Listener", "Runner.Listener.dll", "Runner.Listener.deps.json", "Runner.Listener.runtimeconfig.json", "Runner.Worker", "Runner.Worker.dll"] {
+            #expect(kind(runner + "/bin/" + file) == S_IFREG, "\(file)", sourceLocation: sourceLocation)
+        }
+        #expect(FileManager.default.isExecutableFile(atPath: runner + "/bin/Runner.Listener"), sourceLocation: sourceLocation)
+        // A stop now's pkill -x matches the process name, which is the name of the file the listener starts from. A
+        // Linux process name keeps 15 bytes.
+        let told = String(RunnerControl.tellCommand.split(separator: " ").last ?? "")
+        #expect(kind(runner + "/bin/" + told) == S_IFREG, sourceLocation: sourceLocation)
+        #expect(told.utf8.count <= 15, sourceLocation: sourceLocation)
+        for file in ["System.Private.CoreLib.dll", "createdump", ".marker", "sub"] {
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: runner + "/bin/" + file) == share + "/bin/" + file, sourceLocation: sourceLocation)
+        }
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: runner + "/externals") == share + "/externals", sourceLocation: sourceLocation)
+    }
+
+    // The Linux commands need sudo and are never run here; after the mount they are this same text. The second run puts
+    // tools that always fail first on PATH, as a Homebrew folder in a login shell's PATH would be.
+    @Test(arguments: [false, true])
+    func theDefaultTagAssemblyBuildsTheTestedLayout(shadowedTools: Bool) async throws {
+        let share = try makeShareTree()
+        let home = try home()
+        let before = try snapshot(share)
+        var path = "/usr/bin:/bin"
+        if shadowedTools {
+            let tools = try TemporaryFolders.make("tools")
+            for tool in ["cp", "ln", "head", "rm", "mkdir"] {
+                let url = tools.appendingPathComponent(tool)
+                try Data("#!/bin/sh\nexit 9\n".utf8).write(to: url)
+                chmod(url.path, 0o755)
+            }
+            path = tools.path + ":" + path
+        }
+
+        let run = try runScript(RunnerShare.assembleCommand(guest: .macos, attachment: .defaultTag, sharePath: share, waitSeconds: 0), environment: ["HOME": home.path, "PATH": path])
+
+        #expect(run.status == 0, "\(run.stderr)")
+        #expect(run.stdout == "Runner assembled from the share after 0s\n")
+        try expectLinkedRunner(home.appendingPathComponent("actions-runner").path, share: share)
+        #expect(try snapshot(share) == before)
+    }
+
+    // Stand-ins for the guest's mount, mount_virtiofs and sudo, first on PATH, with the system's own folders that hold
+    // mount and mount_virtiofs left off it, so the script never reaches this Mac's mounts. Each stand-in writes its
+    // arguments to calls.
+    private func standIns(mounted: String? = nil, mountVirtiofs: String?, sudo: String = "exit 1") throws -> URL {
+        let tools = try TemporaryFolders.make("tools")
+        let calls = tools.appendingPathComponent("calls").path
+        var scripts = [
+            "mount": mounted.map { "echo \"sand-actions-runner on \($0) (virtiofs, local, read-only)\"" } ?? "echo \"/dev/disk3s1 on / (apfs, local, read-only)\"",
+            "sudo": "echo \"sudo $*\" >> \"\(calls)\"\n\(sudo)",
+        ]
+        if let mountVirtiofs {
+            scripts["mount_virtiofs"] = "echo \"mount_virtiofs $*\" >> \"\(calls)\"\n\(mountVirtiofs)"
+        }
+        for (name, body) in scripts {
+            let url = tools.appendingPathComponent(name)
+            try Data("#!/bin/bash\n\(body)\n".utf8).write(to: url)
+            chmod(url.path, 0o755)
+        }
+        return tools
+    }
+
+    private func calls(_ tools: URL) -> [String] {
+        ((try? String(contentsOf: tools.appendingPathComponent("calls"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    private func runOwnTag(_ tools: URL, share: String, mountPoint: String) throws -> ScriptRun {
+        let path = tools.path + ":/usr/bin:/bin"
+        return try runScript(
+            RunnerShare.assembleCommand(guest: .macos, sharePath: mountPoint, path: path),
+            environment: ["HOME": try home().path, "PATH": path, "TREE": share]
+        )
+    }
+
+    @Test func theOwnTagScriptMountsTheTagReadOnlyWithoutRootAndLinksTheRunner() throws {
+        let share = try makeShareTree()
+        let mountPoint = TemporaryFolders.path("mount").appendingPathComponent("runner-cache").path
+        let tools = try standIns(mountVirtiofs: "cp -pR \"$TREE/.\" \"$3\"")
+
+        let path = tools.path + ":/usr/bin:/bin"
+        let home = try home()
+        let run = try runScript(RunnerShare.assembleCommand(guest: .macos, sharePath: mountPoint, path: path), environment: ["HOME": home.path, "PATH": path, "TREE": share])
+
+        #expect(run.status == 0, "\(run.stderr)")
+        #expect(run.stdout == "Runner assembled from the share\n")
+        #expect(calls(tools) == ["mount_virtiofs -r sand-actions-runner \(mountPoint)"])
+        try expectLinkedRunner(home.appendingPathComponent("actions-runner").path, share: mountPoint)
+    }
+
+    @Test func aMountedShareIsNotMountedAgain() throws {
+        let share = try makeShareTree()
+        let tools = try standIns(mounted: share, mountVirtiofs: "exit 1")
+
+        let run = try runOwnTag(tools, share: share, mountPoint: share)
+
+        #expect(run.status == 0, "\(run.stderr)")
+        #expect(calls(tools) == [])
+    }
+
+    @Test func aTagThatIsNotAttachedExitsSeven() throws {
+        let share = try makeShareTree()
+        let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: fs_tag sand-actions-runner not found\"; exit 1", sudo: "shift; exec \"$@\"")
+
+        let mountPoint = TemporaryFolders.path("mount").path
+
+        let run = try runOwnTag(tools, share: share, mountPoint: mountPoint)
+
+        #expect(run.status == 7)
+        #expect(run.stderr == "mount_virtiofs: fs_tag sand-actions-runner not found\n")
+        #expect(calls(tools) == ["mount_virtiofs -r sand-actions-runner \(mountPoint)"])
+    }
+
+    @Test func aMountThatNeedsRootWithoutPasswordlessSudoExitsEight() throws {
+        let share = try makeShareTree()
+        let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: Operation not permitted\"; exit 1")
+
+        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+
+        #expect(run.status == 8)
+        #expect(run.stderr == "mount_virtiofs: Operation not permitted\n")
+        #expect(calls(tools).map { $0.split(separator: " ").prefix(2).joined(separator: " ") } == ["mount_virtiofs -r", "sudo -n"])
+    }
+
+    @Test func aMountThatNeedsRootIsMountedWithSudo() throws {
+        let share = try makeShareTree()
+        let mountPoint = TemporaryFolders.path("mount").appendingPathComponent("runner-cache").path
+        let tools = try standIns(mountVirtiofs: "[ -n \"$AS_ROOT\" ] || { echo \"mount_virtiofs: Operation not permitted\"; exit 1; }; cp -pR \"$TREE/.\" \"$3\"", sudo: "shift; AS_ROOT=1 exec \"$@\"")
+
+        let run = try runOwnTag(tools, share: share, mountPoint: mountPoint)
+
+        #expect(run.status == 0, "\(run.stderr)")
+        #expect(calls(tools) == [
+            "mount_virtiofs -r sand-actions-runner \(mountPoint)",
+            "sudo -n true",
+            "sudo -n mount_virtiofs -r sand-actions-runner \(mountPoint)",
+            "mount_virtiofs -r sand-actions-runner \(mountPoint)",
+        ])
+    }
+
+    @Test func aMountThatFailsAsRootExitsSix() throws {
+        let share = try makeShareTree()
+        let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: Invalid argument\"; exit 1", sudo: "shift; exec \"$@\"")
+
+        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+
+        #expect(run.status == 6)
+    }
+
+    @Test func aGuestWithoutMountVirtiofsExits127() throws {
+        let share = try makeShareTree()
+        let tools = try standIns(mountVirtiofs: nil)
+
+        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+
+        #expect(run.status == 127)
+        #expect(run.stderr == "mount_virtiofs: command not found\n")
+    }
+
+    @Test func eachExitCodeHasItsReason() {
+        #expect(RunnerShare.reason(exitCode: 7, stderr: "mount_virtiofs: fs_tag sand-actions-runner not found\n") == "the guest does not see the device sand-actions-runner (mount_virtiofs: fs_tag sand-actions-runner not found)")
+        #expect(RunnerShare.reason(exitCode: 8, stderr: "mount_virtiofs: Operation not permitted\n") == "mounting the runner share needs root in this guest, and it has no passwordless sudo (mount_virtiofs: Operation not permitted)")
+        #expect(RunnerShare.reason(exitCode: 127, stderr: "mount_virtiofs: command not found\n") == "the guest has no mount_virtiofs (mount_virtiofs: command not found)")
+        #expect(RunnerShare.reason(exitCode: 6, stderr: "") == "the guest could not mount the runner share")
+    }
+
+    @Test func theTagsComeFromIoreg() {
+        let output = """
+            |   |   "AppleVirtIOFSTag" = "sand-actions-runner"
+            |   |   "AppleVirtIOFSTag" = "com.apple.virtio-fs.automount"
+            |   |   "AppleVirtIOFSTag" = "sand-actions-runner"
+            """
+        #expect(RunnerShare.tags(ioregOutput: output) == ["sand-actions-runner", "com.apple.virtio-fs.automount"])
+        #expect(RunnerShare.tags(ioregOutput: "") == [])
+    }
+
+    // Another VM's unpack during this VM's clone lists VMs before the clone exists; the tree stays reserved then, the
+    // file is written once the clone exists, and it goes with the VM.
+    @Test func aLinkedBootKeepsItsTreeThroughItsCloneAndItsFileGoesWithTheVM() async throws {
+        let host = Mutex<FakeVMHost?>(nil)
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) {
+            guard let host = host.withLock({ $0 }) else {
+                return nil
+            }
+            return (try? await Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical)).list()).map { Set($0.map(\.name)) }
+        }
+        let cache = try await bothArchives()
+        let f = try await OnDemandFixture(cache: cache, runnerCache: .linked, guest: "macos", trees: trees)
+        host.withLock { $0 = f.host }
+        let tree = (try treePath(cache, platform: "osx-arm64") as NSString).lastPathComponent
+        let file = trees.directory.appendingPathComponent("\(Self.vm).json")
+        let duringClone = Mutex<(inUse: Set<String>, written: Bool)?>(nil)
+        f.host.onTart("clone") { _ in
+            let inUse = await trees.inUse()
+            duringClone.withLock { $0 = (inUse, FileManager.default.fileExists(atPath: file.path)) }
+        }
+
+        let task = await f.start()
+        try await f.waitFor("run.sh") { [log = f.log] in log.count("run.sh started") == 1 }
+
+        #expect(duringClone.withLock { $0?.inUse } == [tree])
+        #expect(duringClone.withLock { $0?.written } == false)
+        #expect(try JSONDecoder().decode(RunnerTreeFiles.Record.self, from: Data(contentsOf: file)).tree == tree)
+        #expect(await trees.inUse() == [tree])
+
+        f.listener.end(exitCode: 0)
+        await task.value
+        try await f.waitFor("the tree file to go with the VM") { !FileManager.default.fileExists(atPath: file.path) }
+        #expect(f.host.callCount("tart delete") >= 1)
+    }
+
     @Test func wrongPlatformFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
@@ -228,12 +382,12 @@ struct RunnerShareTests {
         #expect(lines.count("runner cache: the share holds the osx-arm64 runner but the guest is linux-arm64; copying the runner in instead") == 1)
     }
 
-    @Test func missingShareFallsBack() async throws {
+    @Test func anUnreadableShareFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
         let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "macos", logSink: lines.sink)
         f.host.onExec(RunnerShare.name) { _ in
-            throw ProcessRunnerError.failed(exitCode: 3, stdout: "", stderr: "head: /Volumes/My Shared Files/sand-actions-runner/bin/Runner.Listener: No such file or directory\n", command: ["ssh"])
+            throw ProcessRunnerError.failed(exitCode: 3, stdout: "", stderr: "head: /Users/admin/.sand/runner-cache/bin/Runner.Listener: No such file or directory\n", command: ["ssh"])
         }
 
         try await runUntilListening(f)
@@ -243,11 +397,11 @@ struct RunnerShareTests {
         #expect(assembly < (remote.firstIndex(of: Self.copied) ?? -1))
         expectCopyAndUnpack(f.host)
         #expect(lines.count("runner cache:") == 1)
-        #expect(lines.count("runner cache: the runner share is not readable in the guest (head: /Volumes/My Shared Files/sand-actions-runner/bin/Runner.Listener: No such file or directory); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache: VM \(Self.vm) cannot use the runner cache (the runner share is not readable in the guest (head: /Users/admin/.sand/runner-cache/bin/Runner.Listener: No such file or directory)); copying the runner in") == 1)
     }
 
-    @Test(arguments: [(Int32(5), "mounting the runner share needs passwordless sudo in the guest (sudo: a password is required)"), (6, "the guest could not mount the runner share, because it has no virtiofs or the share is not attached (mount: unknown filesystem type 'virtiofs'.)")])
-    func refusedMountFallsBack(exitCode: Int32, reason: String) async throws {
+    @Test(arguments: [(Int32(5), "mounting the runner share needs passwordless sudo in the guest (sudo: a password is required)"), (6, "the guest could not mount the runner share (mount: unknown filesystem type 'virtiofs'.)")])
+    func aRefusedLinuxMountFallsBack(exitCode: Int32, reason: String) async throws {
         let lines = try LogLines()
         defer { lines.remove() }
         let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "linux", uname: Self.linux, logSink: lines.sink)
@@ -260,7 +414,8 @@ struct RunnerShareTests {
 
         expectCopyAndUnpack(f.host)
         #expect(lines.count("runner cache:") == 1)
-        #expect(lines.count("runner cache: \(reason); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache: VM \(Self.vm) cannot use the runner cache (\(reason)); copying the runner in") == 1)
+        #expect(!f.host.remoteCommands.contains { $0.contains("ioreg") })
     }
 
     @Test func anUnknownGuestFallsBack() async throws {
@@ -273,7 +428,7 @@ struct RunnerShareTests {
         #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics"]])
         expectCopyAndUnpack(f.host)
         #expect(lines.count("runner cache:") == 1)
-        #expect(lines.count("runner cache: sand cannot tell whether \(Self.vm) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.") == 1)
+        #expect(lines.count("runner cache: sand cannot tell whether \(Self.vm) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the runner cache.") == 1)
     }
 
     @Test func anArchiveThatDoesNotUnpackFallsBack() async throws {
@@ -291,7 +446,6 @@ struct RunnerShareTests {
     }
 
     @Test func aFailedAssemblyFallsBack() async throws {
-        let layout = RunnerShare.Layout.links
         let lines = try LogLines()
         defer { lines.remove() }
         let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "macos", logSink: lines.sink)
@@ -302,11 +456,11 @@ struct RunnerShareTests {
         try await runUntilListening(f)
 
         let remote = f.host.remoteCommands
-        let assembly = try #require(remote.firstIndex(of: "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: layout))'"))
+        let assembly = try #require(remote.firstIndex(of: "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'"))
         #expect(assembly < (remote.firstIndex(of: Self.copied) ?? -1))
         expectCopyAndUnpack(f.host)
         #expect(lines.count("runner cache:") == 1)
-        #expect(lines.count("runner cache: putting the runner together from the share failed (cp: /Users/admin/actions-runner/externals: Operation not permitted); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache: VM \(Self.vm) cannot use the runner cache (putting the runner together from the share failed (cp: /Users/admin/actions-runner/externals: Operation not permitted)); copying the runner in") == 1)
     }
 
     @Test func anAssembledRunnerSkipsTheExtract() async throws {
@@ -317,14 +471,14 @@ struct RunnerShareTests {
 
         try await runUntilListening(f)
 
-        let used = RunnerShare.Layout.links
         #expect(f.host.remoteCommands == [
             "/bin/bash -lc 'true'",
             "/bin/bash -lc 'uname -s; uname -m'",
-            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: used))'",
+            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'",
             #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
         ])
-        #expect(lines.count("runner 2.330.0 shared read-only with \(Self.vm) from \(try treePath(cache, platform: "osx-arm64")) (layout \(used.rawValue))") == 1)
+        #expect(lines.count("runner 2.330.0 shared read-only with \(Self.vm) from \(try treePath(cache, platform: "osx-arm64")) (own tag)") == 1)
+        #expect(lines.count("VM \(Self.vm) runner linked from the runner cache (own tag) in ") == 1)
         #expect(lines.count("runner cache:") == 0)
     }
 
@@ -335,9 +489,9 @@ struct RunnerShareTests {
 
         try await warmRunner(host: host, cache: try await bothArchives(), share: true).run()
 
-        #expect(host.tartRunArguments.first?.last?.hasPrefix("sand-actions-runner:") == true)
+        #expect(host.tartRunArguments.first?.last?.hasSuffix(":ro,tag=sand-actions-runner") == true)
         #expect(Array(host.remoteCommands.suffix(2)) == [
-            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'",
+            "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'",
             #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
         ])
         #expect(!host.remoteCommands.contains(Self.copied))
@@ -405,38 +559,6 @@ struct RunnerShareTests {
             sshWaitInterval: 0.001,
             guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         )
-    }
-
-    // On a macOS guest the runner share and the user's folders are one virtiofs device, so a hard link from the
-    // read-only runner into a writable folder might reach the runner's files. Nothing has shown that Tart's host side
-    // refuses it, so such a VM gets no share.
-    @Test(arguments: ["macos", "linux"])
-    func aWritableMountKeepsTheShareOffOnlyOnMacOS(guest: String) async throws {
-        let lines = try LogLines()
-        defer { lines.remove() }
-        let data = try TemporaryFolders.make("data")
-        let f = try await OnDemandFixture(
-            cache: try await bothArchives(),
-            runnerCache: .linked,
-            guest: guest,
-            mounts: [.init(hostPath: data.path, name: "data", mode: .rw)],
-            uname: guest == "macos" ? Self.macOS : Self.linux,
-            logSink: lines.sink
-        )
-
-        try await runUntilListening(f)
-
-        let arguments = try #require(f.host.tartRunArguments.first)
-        if guest == "macos" {
-            #expect(arguments == ["run", Self.vm, "--no-graphics", "--dir", "data:\(data.path)"])
-            expectCopyAndUnpack(f.host)
-            #expect(lines.count("runner cache:") == 1)
-            #expect(lines.count("runner cache: \(Self.vm) has the writable mount \(data.path), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead") == 1)
-        } else {
-            #expect(arguments.last?.hasSuffix(":ro,tag=sand-actions-runner") == true)
-            #expect(!f.host.remoteCommands.contains(Self.copied))
-            #expect(lines.count("runner cache:") == 0)
-        }
     }
 
     @Test(arguments: ["macos", "linux"])

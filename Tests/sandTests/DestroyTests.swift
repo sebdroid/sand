@@ -82,6 +82,25 @@ struct DestroyTests {
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.isEmpty == true)
     }
 
+    // A tree file keeps its runner tree for as long as it names it, so every VM destroy deletes goes with its file.
+    @Test func eachVMItDeletesTakesItsRunnerTreeFileWithIt() async throws {
+        let s = try await Setup()
+        try await s.runVM(Self.od1)
+        try s.writeState(OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1)]))
+        let trees = RunnerTreeFiles.standard(stateDirectory: s.directory, tart: s.tart)
+        for vm in ["warm", Self.od1, "kept"] {
+            trees.reserve(vm: vm, tree: "osx-arm64-2.330.0-abc")
+            trees.record(vm: vm)
+        }
+        try await s.tart.clone(source: "golden", name: "kept")
+
+        try await s.destroy()
+
+        #expect(!s.host.isListed("warm") && !s.host.isListed(Self.od1))
+        let files = try FileManager.default.contentsOfDirectory(atPath: trees.directory.path)
+        #expect(files == ["kept.json"])
+    }
+
     @Test func withTheLockHeldElsewhereItDestroysWarmVMsAndExitsOne() async throws {
         let s = try await Setup()
         try await s.runVM(Self.od1)

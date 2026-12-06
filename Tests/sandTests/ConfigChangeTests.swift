@@ -547,7 +547,7 @@ import Yams
     static let enumWords = Config.VMSource.SourceType.allCases.map(\.rawValue) + Config.Display.Unit.allCases.map(\.rawValue)
         + Config.DirectoryMount.Mode.allCases.map(\.rawValue) + Config.SSH.Verify.allCases.map(\.rawValue)
         + Config.Provisioner.ProvisionerType.allCases.map(\.rawValue) + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
-        + RunnerShare.Layout.allCases.map(\.rawValue) + RunnerCacheMode.allCases.map(\.configText) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
+        + RunnerCacheMode.allCases.map(\.configText) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
         + ["7", "true", "false", "x", "45s"]
 
     @Test func theWalkCoversEveryTopLevelKey() {

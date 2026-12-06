@@ -1014,7 +1014,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles),
+            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles, runnerTrees: environment.runnerCache.trees),
             control: control,
             delegate: self,
             clock: clock,
@@ -1023,7 +1023,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             memory: memory,
             logger: hostLogger
         )
-        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles)
+        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles, runnerTrees: environment.runnerCache.trees)
         let lifecycle = VMLifecycle(
             tart: tart,
             config: route.runnerConfig,
@@ -1709,7 +1709,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 slots: slots,
                 records: records,
                 registrations: registrations,
-                teardown: VMTeardown(tart: tart, logger: hostLogger),
+                teardown: VMTeardown(tart: tart, logger: hostLogger, runnerTrees: environment.runnerCache.trees),
                 control: RunnerControl(),
                 delegate: self,
                 clock: clock,

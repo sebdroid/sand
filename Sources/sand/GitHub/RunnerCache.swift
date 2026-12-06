@@ -76,13 +76,20 @@ actor RunnerCache {
     private let unpack: @Sendable (_ archive: String, _ destination: String) async throws -> Void
     private var inFlight: [String: Task<String, Error>] = [:]
     private var unpacking: [String: Task<String, Error>] = [:]
+    // One runner cache serves every VM of a run, so it carries what they record about images and trees.
+    nonisolated let trees: RunnerTreeFiles?
+    nonisolated let facts: ImageFactsStore?
 
     init(
         download: @escaping @Sendable (URL) async throws -> URL = RunnerCache.download,
-        unpack: @escaping @Sendable (_ archive: String, _ destination: String) async throws -> Void = RunnerCache.unpack
+        unpack: @escaping @Sendable (_ archive: String, _ destination: String) async throws -> Void = RunnerCache.unpack,
+        trees: RunnerTreeFiles? = nil,
+        facts: ImageFactsStore? = nil
     ) {
         self.download = download
         self.unpack = unpack
+        self.trees = trees
+        self.facts = facts
     }
 
     func verifiedTarball(directory: String, asset: RunnerAsset, digest: String) async throws -> String {
@@ -91,8 +98,9 @@ actor RunnerCache {
             return try await task.value
         }
         let download = download
+        let trees = trees
         let task = Task {
-            try await Self.fetchVerified(directory: directory, path: path, asset: asset, digest: digest, download: download)
+            try await Self.fetchVerified(directory: directory, path: path, asset: asset, digest: digest, download: download, trees: trees)
         }
         inFlight[path] = task
         defer {
@@ -109,8 +117,9 @@ actor RunnerCache {
             return try await task.value
         }
         let unpack = unpack
+        let trees = trees
         let task = Task {
-            try await Self.makeTree(directory: directory, path: path, tarball: tarball, unpack: unpack)
+            try await Self.makeTree(directory: directory, path: path, tarball: tarball, unpack: unpack, keep: await trees?.inUse() ?? [])
         }
         unpacking[path] = task
         defer {
@@ -176,9 +185,10 @@ actor RunnerCache {
         directory: String,
         path: String,
         tarball: VerifiedTarball,
-        unpack: @Sendable (_ archive: String, _ destination: String) async throws -> Void
+        unpack: @Sendable (_ archive: String, _ destination: String) async throws -> Void,
+        keep: Set<String>
     ) async throws -> String {
-        pruneTrees(directory: directory, platform: tarball.platform)
+        pruneTrees(directory: directory, platform: tarball.platform, keep: keep)
         if isTree(path) {
             return path
         }
@@ -246,9 +256,10 @@ actor RunnerCache {
         return fileErrorReason(error)
     }
 
-    // A tree is kept only while the archive it was made from is cached with the digest in its name. A tree that goes
-    // is renamed first, so a crash part way through never leaves a partial tree under a name that is shared.
-    static func pruneTrees(directory: String, platform: String, now: Date = Date()) {
+    // A tree is kept while the archive it was made from is cached with the digest in its name, or while a VM still
+    // links into it (`keep`). A tree that goes is renamed first, so a crash part way through never leaves a partial tree
+    // under a name that is shared.
+    static func pruneTrees(directory: String, platform: String, keep: Set<String> = [], now: Date = Date()) {
         let fileManager = FileManager.default
         let prefix = "actions-runner-\(platform)-"
         let marker = ".unpacked-"
@@ -259,7 +270,7 @@ actor RunnerCache {
                 let version = String(entry[entry.index(entry.startIndex, offsetBy: prefix.count)..<range.lowerBound])
                 let digest = String(entry[range.upperBound...])
                 let archive = (directory as NSString).appendingPathComponent(RunnerAsset(platform: platform, version: version).name)
-                if fileManager.fileExists(atPath: archive), readSidecar(for: archive) == digest {
+                if keep.contains(entry) || (fileManager.fileExists(atPath: archive) && readSidecar(for: archive) == digest) {
                     continue
                 }
                 if let removing = discard(path, directory: directory) {
@@ -293,7 +304,8 @@ actor RunnerCache {
         path: String,
         asset: RunnerAsset,
         digest: String,
-        download: @Sendable (URL) async throws -> URL
+        download: @Sendable (URL) async throws -> URL,
+        trees: RunnerTreeFiles?
     ) async throws -> String {
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: path), (try? sha256(ofFileAt: path)) == digest {
@@ -320,7 +332,7 @@ actor RunnerCache {
             }
             try writeSidecar(digest, for: path)
         }
-        prune(directory: directory, platform: asset.platform)
+        prune(directory: directory, platform: asset.platform, keep: await trees?.inUse() ?? [])
         return path
     }
 
@@ -332,12 +344,12 @@ actor RunnerCache {
         }
     }
 
-    private static func prune(directory: String, platform: String) {
+    private static func prune(directory: String, platform: String, keep: Set<String>) {
         for (path, _) in tarballs(directory: directory, platform: platform).dropFirst(keptVersions) {
             try? FileManager.default.removeItem(atPath: path)
             try? FileManager.default.removeItem(atPath: path + ".sha256")
         }
-        pruneTrees(directory: directory, platform: platform)
+        pruneTrees(directory: directory, platform: platform, keep: keep)
     }
 
     private static func tarballs(directory: String, platform: String) -> [(path: String, version: String)] {

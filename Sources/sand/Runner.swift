@@ -376,7 +376,7 @@ struct Runner: Sendable {
     // A guest too busy to answer the health check may still finish its job, so while the VM runs and GitHub calls its
     // runner busy, neither the session nor the VM ends, and GitHub is asked again every round. Returns once the VM may go.
     private func waitWhileBusy(after message: String, live: LiveRegistration) async {
-        let teardown = VMTeardown(tart: tart, logger: logger)
+        let teardown = VMTeardown(tart: tart, logger: logger, runnerTrees: runnerCache.trees)
         guard await control.sessionHoldsJob, await teardown.isRunning(vmName) else {
             return
         }

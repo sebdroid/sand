@@ -369,6 +369,96 @@ struct RunnerCacheTests {
         #expect(try entries(cache).filter { $0.hasPrefix(".") } == [])
     }
 
+    // An unpacked runner whose archive dropped out of the kept versions stays while a VM that Tart still lists booted
+    // with it, and goes once that VM is gone.
+    @Test func aTreeAVMStillUsesIsKeptUntilTheVMIsGone() async throws {
+        let directory = try TemporaryFolders.make("tree")
+        let listed = Mutex<Set<String>>(["slot"])
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) { listed.withLock { $0 } }
+        var cache = directory
+        var made: [String: String] = [:]
+        let runnerCache = RunnerCache(download: offline, trees: trees)
+        for version in ["2.330.0", "2.331.0", "2.332.0"] {
+            cache = try await runnerArchiveCache(in: directory, version: version)
+            made[version] = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache, version: version))
+        }
+        let oldest = try #require(made["2.330.0"])
+        trees.cloned(vm: "slot", tree: (oldest as NSString).lastPathComponent)
+        trees.cloned(vm: "gone", tree: (try #require(made["2.331.0"]) as NSString).lastPathComponent)
+        let newest = TemporaryFolders.path("newest")
+        try await makeRunnerArchive(at: newest, marker: "2.333.0")
+        let asset = RunnerAsset(platform: "osx-arm64", version: "2.333.0")
+
+        _ = try await RunnerCache(download: FakeDownloader(payload: try Data(contentsOf: newest)).download, trees: trees)
+            .verifiedTarball(directory: cache.path, asset: asset, digest: try RunnerCache.sha256(ofFileAt: newest.path))
+
+        #expect(!FileManager.default.fileExists(atPath: cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz").path))
+        #expect(FileManager.default.fileExists(atPath: oldest))
+        #expect(!FileManager.default.fileExists(atPath: trees.directory.appendingPathComponent("gone.json").path))
+
+        listed.withLock { $0 = [] }
+        RunnerCache.pruneTrees(directory: cache.path, platform: "osx-arm64", keep: await trees.inUse())
+
+        #expect(!FileManager.default.fileExists(atPath: oldest))
+        #expect(!FileManager.default.fileExists(atPath: trees.directory.appendingPathComponent("slot.json").path))
+    }
+
+    @Test func everyNamedTreeIsKeptWhenTartCannotBeAsked() async throws {
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) { nil }
+        trees.cloned(vm: "a", tree: "tree-a")
+        trees.cloned(vm: "b", tree: "tree-b")
+
+        #expect(await trees.inUse() == ["tree-a", "tree-b"])
+        trees.remove(vm: "a")
+        #expect(await trees.inUse() == ["tree-b"])
+    }
+
+    // A VM between choosing its tree and its clone is not in Tart's list yet, so another boot's prune must not take
+    // its tree or treat it as left over.
+    @Test func aVMNotClonedYetKeepsItsTreeThroughAnotherBootsPrune() async throws {
+        let listed = Mutex<Set<String>>(["other"])
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) { listed.withLock { $0 } }
+        let file = trees.directory.appendingPathComponent("booting.json").path
+        trees.reserve(vm: "booting", tree: "tree-a")
+
+        #expect(await trees.inUse() == ["tree-a"])
+        #expect(!FileManager.default.fileExists(atPath: file))
+
+        listed.withLock { $0.insert("booting") }
+        trees.record(vm: "booting")
+        #expect(FileManager.default.fileExists(atPath: file))
+        #expect(await trees.inUse() == ["tree-a"])
+    }
+
+    @Test func aReleasedTreeIsNoLongerKept() async throws {
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) { [] }
+        trees.reserve(vm: "booting", tree: "tree-a")
+        trees.release(vm: "booting")
+        trees.record(vm: "booting")
+
+        #expect(await trees.inUse() == [])
+        #expect(!FileManager.default.fileExists(atPath: trees.directory.appendingPathComponent("booting.json").path))
+    }
+
+    // The tree file goes only once the VM is gone: after a delete, or when the VM is missing although the delete failed.
+    @Test(arguments: [(false, true, false), (true, true, true), (true, false, false)])
+    func theDestroyerRemovesTheTreeFileOnlyOnceTheVMIsGone(deleteFails: Bool, listed: Bool, fileKept: Bool) async throws {
+        let host = FakeVMHost(vmName: "slot", tracksClones: true)
+        let tart = Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical))
+        if listed {
+            try await tart.clone(source: "golden", name: "slot")
+        }
+        let trees = RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) { nil }
+        trees.cloned(vm: "slot", tree: "tree-a")
+        if deleteFails {
+            host.failTart("delete", times: 1)
+        }
+
+        _ = try? await VMDestroyer(tart: tart, logger: Logger(label: "test", minimumLevel: .critical), runnerTrees: trees).destroy(name: "slot")
+
+        #expect(FileManager.default.fileExists(atPath: trees.directory.appendingPathComponent("slot.json").path) == fileKept)
+    }
+
     @Test func aStagingFolderIsSweptOnlyOnceItIsAnHourOld() throws {
         let cache = try TemporaryFolders.make("tree")
         let staging = cache.appendingPathComponent(".actions-runner-osx-arm64-2.330.0.unpacked-abc.\(UUID().uuidString)")
@@ -381,5 +471,13 @@ struct RunnerCacheTests {
 
         RunnerCache.pruneTrees(directory: cache.path, platform: "osx-arm64", now: Date().addingTimeInterval(7_200))
         #expect(try entries(cache) == [])
+    }
+}
+
+extension RunnerTreeFiles {
+    /// What a boot does for a VM whose clone exists: the tree reserved before the clone moves to the VM's file.
+    func cloned(vm: String, tree: String) {
+        reserve(vm: vm, tree: tree)
+        record(vm: vm)
     }
 }

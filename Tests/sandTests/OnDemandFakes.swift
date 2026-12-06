@@ -283,10 +283,13 @@ final class OnDemandFixture: Sendable {
     let tracker: TrackedRunner
     let runner: OnDemandRunner
     let job: QueuedJob
+    // The Tart home the VM's guest detector reads, where the source image's config.json goes.
+    let detectorHome: URL
     private let healthy = HealthFlag()
 
     /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `runnerCache`,
-    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers.
+    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers. `facts` and `trees` are what the
+    /// runner cache records about images and the trees VMs use.
     init(
         healthCheckDelay: TimeInterval = 3_600,
         recheck: JobRecheck? = nil,
@@ -298,10 +301,13 @@ final class OnDemandFixture: Sendable {
         uname: String = "Darwin\narm64\n",
         tartHome: URL? = nil,
         toolCache: Config.ToolCache? = nil,
+        facts: ImageFactsStore? = nil,
+        trees: RunnerTreeFiles? = nil,
         logSink: LogFileSink? = nil
     ) async throws {
         let directory = TemporaryFolders.path("on-demand")
         let cache = try cache ?? verifiedRunnerCache(in: directory)
+        detectorHome = directory.appendingPathComponent("tart")
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
@@ -341,9 +347,9 @@ final class OnDemandFixture: Sendable {
             config: config,
             imageRefresh: nil,
             runnerVersionResolver: offlineRunnerVersionResolver(),
-            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
-            guestDetector: GuestOSDetector(tartHome: directory.appendingPathComponent("tart")),
-            coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }, trees: trees, facts: facts),
+            guestDetector: GuestOSDetector(tartHome: detectorHome),
+            coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger, runnerTrees: trees), logger: logger),
             control: control,
             toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome ?? TemporaryFolders.path("tart"))),
             sshRetryDelays: [0.01],
@@ -375,7 +381,7 @@ final class OnDemandFixture: Sendable {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: logger),
+            teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
             control: control,
             delegate: reports,
             clock: manual.clock,
