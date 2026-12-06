@@ -242,6 +242,14 @@ final class FakeDiskutil: ProcessRunning, @unchecked Sendable {
         return succeeded()
     }
 
+    /// Standard input goes on to `next`, which may record it.
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        guard executable != ToolCacheImageMaker.diskutil, let next else {
+            return try await run(executable: executable, arguments: arguments, wait: wait)
+        }
+        return try await next.run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, standardInput: standardInput, wait: wait)
+    }
+
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
         try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
     }

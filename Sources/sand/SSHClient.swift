@@ -95,6 +95,18 @@ struct SSHClient {
         )
     }
 
+    // The input goes over the connection only, never into the command line or the guest's process list.
+    func exec(command: String, standardInput: Data) async throws -> ProcessResult? {
+        try await processRunner.run(
+            executable: "ssh",
+            arguments: sshArguments(command: command),
+            environment: askpassEnvironment(),
+            outputLimit: Self.outputLimit,
+            standardInput: .data(standardInput),
+            wait: true
+        )
+    }
+
     func start(command: String) throws -> ProcessHandle {
         try start(command: command, lines: nil)
     }

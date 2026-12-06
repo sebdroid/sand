@@ -14,6 +14,8 @@ struct ToolCacheBuildTarget: Sendable {
     var warmSources: Set<String> = []
     // The images that take the cache only as the implicit github, which goes only to an image that can grow its disk.
     var implicitSources: Set<String> = []
+    // host.caches.runner, whose runner archive holds the Node a cache's steps run on.
+    var runnerCacheFolder = Config.expandPath(HostConfig.Caches.defaultRunner)
 
     var image: String {
         spec.image
@@ -119,6 +121,8 @@ struct ToolCacheBuildEnvironment: Sendable {
     // sand run's: what a build needs to be suspended for a job. sand prepare never suspends a builder.
     var suspension: ToolCacheSuspension.Setup? = nil
     var readMinimum: @Sendable (_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String = ToolCacheBuildEnvironment.machOMinimum
+    // The runner of the builder's platform in host.caches.runner, whose bundled Node runs a cache's steps.
+    var runner: @Sendable (_ folder: String) async throws -> ToolCacheRunnerTree = ToolCacheRunnerTree.verified
     let logger: Logger
 
     static func machOMinimum(_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String {
@@ -205,6 +209,7 @@ struct ToolCachePrepared: Sendable {
     let baseMajor: Int
     let startedAt: Date
     let downloadSeconds: Double
+    var steps: ToolCachePreparedSteps? = nil
 }
 
 struct ToolCacheBuildCycle: Sendable {
@@ -216,6 +221,7 @@ struct ToolCacheBuildCycle: Sendable {
     var renaming: @Sendable (String, UInt64) async throws -> Void = { _, _ in }
     // How the placer asks a build of sand run to give its place to a job.
     var control: ToolCacheSuspendControl? = nil
+    private let scopes = ScopeWarning()
 
     private var logger: Logger {
         environment.logger
@@ -225,8 +231,17 @@ struct ToolCacheBuildCycle: Sendable {
         logger.log(level, "tool cache build: \(line)")
     }
 
+    // The token goes into builders only with a cache's steps, so only then do its scopes matter.
     private var fetcher: ToolCacheFetcher {
-        ToolCacheFetcher(http: environment.http, apiRoots: target.actionHosts.map(\.apiRoot))
+        let scopes = scopes
+        let logger = logger
+        let warns = !target.spec.steps.isEmpty
+        return ToolCacheFetcher(http: environment.http, apiRoots: target.actionHosts.map(\.apiRoot), tokenScopes: { header in
+            let listed = header.trimmingCharacters(in: .whitespaces)
+            if warns, scopes.first(), !listed.isEmpty {
+                logger.warning("host.caches.dotComTokenPath: the token has the scopes \(listed); steps get it inside builder VMs, so use a fine-grained token with no permissions")
+            }
+        })
     }
 
     private func dotComToken() -> String? {
@@ -353,23 +368,74 @@ struct ToolCacheBuildCycle: Sendable {
         for action in plan.added {
             archives["\(action.folder)/\(action.sha).tar.gz"] = verified[action.url]?.sha256
         }
+        for found in plan.steps {
+            archives["\(found.folder)/\(found.sha).tar.gz"] = verified[found.url]?.sha256
+        }
+        let steps = try await prepareSteps(plan, verified: verified, previous: previous, hasToken: dotComToken != nil)
         await step("share")
         let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
         let share = target.files.share(token)
         let shareCheck = Self.randomHex()
         let lists: ToolCacheBuilderGuest.ListSums
         do {
-            lists = try writeShare(share, plan: plan, verified: verified, archives: archives, shareCheck: shareCheck)
+            lists = try writeShare(share, plan: plan, verified: verified, archives: archives, steps: steps, shareCheck: shareCheck)
         } catch {
             try? FileManager.default.removeItem(at: share)
             throw ToolCacheBuildFailure(step: "share", reason: "cannot make \(share.path): \(fileErrorReason(error))")
         }
         let baseMajor = target.spec.buildsOnNewest ? newest : oldest
-        log(.info, "plan for macOS \(Self.majorsText(majors)): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined()); built on macOS \(baseMajor)")
+        let stepsText = plan.steps.map { "; step \($0.number) \($0.uses) (\($0.sha.prefix(7)))" }.joined()
+        log(.info, "plan for macOS \(Self.majorsText(majors)): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined())\(stepsText); built on macOS \(baseMajor)")
         return ToolCachePrepared(
             target: target, plan: plan, contentKey: contentKey, token: token, share: share, items: items, verified: verified, archives: archives, lists: lists,
-            shareCheck: shareCheck, baseMajor: baseMajor, startedAt: startedAt, downloadSeconds: Self.seconds(since: hostStarted)
+            shareCheck: shareCheck, baseMajor: baseMajor, startedAt: startedAt, downloadSeconds: Self.seconds(since: hostStarted), steps: steps
         )
+    }
+
+    // Each step's action file, read from its checked archive on the Mac, so a step that cannot run is refused before
+    // the build takes any place. A tag that moved since the last build is said before the build runs the new commit.
+    private func prepareSteps(_ plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], previous: ToolCacheLock?, hasToken: Bool) async throws -> ToolCachePreparedSteps? {
+        guard !plan.steps.isEmpty else {
+            return nil
+        }
+        let name = target.spec.name
+        for found in plan.steps {
+            if let old = previous?.steps?.first(where: { $0.number == found.number && $0.uses == found.uses }), old.sha != found.sha {
+                log(.info, "toolCaches.\(name) step \(found.number): \(found.uses) now points at \(found.sha) (was \(old.sha)); rebuilding with the new commit. Pin a 40-hex sha to keep it fixed.")
+            }
+        }
+        let runner: ToolCacheRunnerTree
+        do {
+            runner = try await environment.runner(target.runnerCacheFolder)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ToolCacheBuildFailure(step: "steps", reason: "cannot get the runner whose Node runs the steps of \(name): \(error.localizedDescription)")
+        }
+        var steps: [ToolCachePreparedSteps.Step] = []
+        for found in plan.steps {
+            let written = target.spec.steps[found.number - 1]
+            guard let file = verified[found.url] else {
+                throw ToolCacheBuildFailure(step: "steps", reason: "toolCaches.\(name) step \(found.number): \(found.uses) was not downloaded")
+            }
+            let action: ToolCacheActionFile
+            let check: ToolCacheStepCheck
+            do {
+                action = try ToolCacheActionFile.parse(ToolCacheActionFile.read(archive: URL(fileURLWithPath: file.path), path: found.path))
+                check = try ToolCacheStepCheck.check(
+                    cache: name, number: found.number, uses: found.uses, action: action, with: written.with, bundled: runner.bundled, runner: runner.version, hasToken: hasToken
+                )
+            } catch let refusal as ToolCacheStepCheck.Refusal {
+                throw ToolCacheBuildFailure(step: "steps", reason: refusal.message)
+            } catch {
+                throw ToolCacheBuildFailure(step: "steps", reason: "toolCaches.\(name) step \(found.number): \(found.uses) cannot be used: \(error.localizedDescription)")
+            }
+            for note in check.notes {
+                log(.warning, note)
+            }
+            steps.append(.init(resolved: found, repository: written.action.repository, ref: written.action.ref, action: action, check: check, archiveSHA256: file.sha256))
+        }
+        return ToolCachePreparedSteps(steps: steps, runner: runner)
     }
 
     // An earlier sand kept the downloads beside the image under the same names. Each file is hashed again against its
@@ -399,6 +465,9 @@ struct ToolCacheBuildCycle: Sendable {
         items += plan.added.map {
             .init(url: $0.url, fileName: "\($0.folder)-\($0.sha).tar.gz", digest: nil, tokenRoot: $0.host, maxBytes: ToolCacheDownloads.actionLimit)
         }
+        for found in plan.steps where !items.contains(where: { $0.url == found.url }) {
+            items.append(.init(url: found.url, fileName: "\(found.folder)-\(found.sha).tar.gz", digest: nil, tokenRoot: found.host, maxBytes: ToolCacheDownloads.actionLimit))
+        }
         return items
     }
 
@@ -426,7 +495,8 @@ struct ToolCacheBuildCycle: Sendable {
     // hold, files.sha256 every file of the share, which the builder checks its copy against, and share-check the value a
     // resumed builder must read in the share.
     private func writeShare(
-        _ share: URL, plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], archives: [String: String], shareCheck: String
+        _ share: URL, plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], archives: [String: String], steps: ToolCachePreparedSteps?,
+        shareCheck: String
     ) throws -> ToolCacheBuilderGuest.ListSums {
         let manager = FileManager.default
         try manager.createDirectory(at: share, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -466,12 +536,51 @@ struct ToolCacheBuildCycle: Sendable {
             try place(file, name)
             actions.append("add\t\(action.folder)\t\(action.sha)\t\(name)")
         }
+        for found in plan.steps {
+            let name = "actions/\(found.folder)-\(found.sha).tar.gz"
+            guard files[name] == nil, let file = verified[found.url] else {
+                continue
+            }
+            try place(file, name)
+            actions.append("add\t\(found.folder)\t\(found.sha)\t\(name)")
+        }
+        if let steps {
+            let folder = ToolCacheStepsDriver.folder
+            try manager.createDirectory(at: share.appendingPathComponent(folder), withIntermediateDirectories: false)
+            for node in Set(steps.steps.map(\.action.using)) {
+                let destination = share.appendingPathComponent("\(folder)/node/\(node)/node")
+                try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try steps.runner.copyNode(node, destination)
+                files["\(folder)/node/\(node)/node"] = try RunnerCache.sha256(ofFileAt: destination.path)
+            }
+            try write([steps.driverNode], "\(folder)/node.txt")
+            try write([ToolCacheStepsDriver.source], "\(folder)/\(ToolCacheStepsDriver.fileName)")
+            let input = String(decoding: ToolCacheBuildSpec.canonicalJSON(steps.driverInput(env: target.spec.env)), as: UTF8.self)
+            try write([input], "\(folder)/\(ToolCacheStepsDriver.inputName)")
+        }
+        try write(Self.checksLines(target.spec), ToolCacheBuilderGuest.checksList)
         try write(planLines, "plan.tsv")
         try write(actions, ToolCacheBuilderGuest.actionsList)
         try write(Self.sumLines(archives), ToolCacheBuilderGuest.archivesList)
         try write([shareCheck], ToolCacheBuilderGuest.shareCheck)
         try Data(Self.sumLines(files).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent(ToolCacheBuilderGuest.filesList))
         return .init(actions: files[ToolCacheBuilderGuest.actionsList] ?? "", archives: files[ToolCacheBuilderGuest.archivesList] ?? "")
+    }
+
+    // Each command and ${volume} env value, as an id, its path after ${volume} in base64, and whether to list the
+    // executables in it.
+    static func checksLines(_ spec: ToolCacheBuildSpec) -> [String] {
+        func line(_ id: String, _ value: String) -> String {
+            let rest = String(value.dropFirst(ToolCacheEnvNames.volume.count))
+            return "\(id) \(Data((rest.isEmpty ? "/" : rest).utf8).base64EncodedString()) 0"
+        }
+        let commands = spec.commands.keys.sorted().compactMap { name in
+            spec.commands[name].flatMap { $0.hasPrefix(ToolCacheEnvNames.volume) ? line("command.\(name)", $0) : nil }
+        }
+        let env = spec.env.keys.sorted().compactMap { name in
+            spec.env[name].flatMap { $0.hasPrefix(ToolCacheEnvNames.volume) ? line("env.\(name)", $0) : nil }
+        }
+        return commands + env
     }
 
     // shasum's form, two spaces between the sum and the path, in path order.
@@ -509,6 +618,8 @@ struct ToolCacheBuildCycle: Sendable {
 
     struct GuestFacts: Sendable {
         var report = ToolCacheBuilderGuest.Report(stdout: "")
+        var steps: ToolCacheStepReport?
+        var checks = ToolCacheChecks()
     }
 
     // A fresh builder found the half-built image damaged.
@@ -625,8 +736,8 @@ struct ToolCacheBuildCycle: Sendable {
     }
 
     // A record of this config on its own half-built image is picked up when what the image would hold has not changed
-    // since. A cache with a script starts again from an empty image, since sand cannot know what a script had half
-    // written, unless its builder is suspended and so never stopped.
+    // since. A cache with steps or a script starts again from an empty image, unless its builder is suspended and so
+    // never stopped.
     private func pickable(_ prepared: ToolCachePrepared) -> ToolCacheBuildRecord? {
         let files = target.files
         guard let record = ToolCacheBuildRecord.read(files.buildRecord) else {
@@ -639,8 +750,8 @@ struct ToolCacheBuildCycle: Sendable {
             reason = "the config changed"
         } else if record.contentKey != prepared.contentKey {
             reason = "what the image would hold changed"
-        } else if target.spec.script != nil, !record.suspended {
-            reason = Self.scriptReason(target.spec.name)
+        } else if let halfWritten = target.spec.halfWritten, !record.suspended {
+            reason = halfWritten
         } else if !ownImage || !FileManager.default.fileExists(atPath: record.newImage) {
             reason = "its image is gone"
         } else {
@@ -648,10 +759,6 @@ struct ToolCacheBuildCycle: Sendable {
         }
         startAgain(record, reason: reason, ownImage: ownImage)
         return nil
-    }
-
-    private static func scriptReason(_ name: String) -> String {
-        "\(name) has a script, and sand cannot know what it had half written"
     }
 
     private func startAgain(_ record: ToolCacheBuildRecord, reason: String, ownImage: Bool = true) {
@@ -712,8 +819,8 @@ struct ToolCacheBuildCycle: Sendable {
                 if let share = stopped.share, ownShare(share) {
                     try? FileManager.default.removeItem(atPath: share)
                 }
-                if target.spec.script != nil {
-                    startAgain(stopped, reason: Self.scriptReason(target.spec.name))
+                if let halfWritten = target.spec.halfWritten {
+                    startAgain(stopped, reason: halfWritten)
                     pickup = nil
                 }
             }
@@ -861,7 +968,17 @@ struct ToolCacheBuildCycle: Sendable {
         await step("rename")
         let now = environment.now()
         let finished = writer.record
-        let lock = makeLock(prepared, facts: facts.report, base: base, identity: identity, now: now, record: finished, runningSeconds: writer.runningSeconds)
+        let suggestions = ToolCacheSuggestions.make(
+            cache: target.spec.name, env: target.spec.env, commands: target.spec.commands, mountPoint: ToolCacheBuilderGuest.volume(for: target.spec.name),
+            report: facts.steps, checks: facts.checks
+        )
+        let lock = makeLock(prepared, guest: facts, suggestions: suggestions, base: base, identity: identity, now: now, record: finished, runningSeconds: writer.runningSeconds)
+        for line in suggestions.lines(cache: target.spec.name, report: facts.steps, entries: lock.toolCache ?? []) {
+            log(.info, line)
+        }
+        for line in suggestions.problems(cache: target.spec.name, env: target.spec.env, commands: target.spec.commands) {
+            log(.warning, line)
+        }
         let previousLock = try? Data(contentsOf: URL(fileURLWithPath: files.lockFile))
         do {
             try await renaming(newImage, identity.inode)
@@ -880,7 +997,7 @@ struct ToolCacheBuildCycle: Sendable {
 
         removeShares(prepared, record: finished, keep: nil)
         ToolCacheDownloads(folder: files.downloads, fetcher: fetcher).prune(keeping: prepared.items.filter { item in
-            plan.added.contains { $0.url == item.url } || !item.url.contains("/tarball/")
+            plan.added.contains { $0.url == item.url } || plan.steps.contains { $0.url == item.url } || !item.url.contains("/tarball/")
         })
         return lock
     }
@@ -1242,9 +1359,10 @@ struct ToolCacheBuildCycle: Sendable {
         case resumed
     }
 
-    // The order is tools, Python's frameworks, the script, then sand's own archive step and the finish. On an image a
-    // stopped build left, a step that finished keeps what it reported, except that Python versions install again until
-    // the framework step has copied them: their frameworks were on the stopped builder's own disk.
+    // The order is tools, Python's frameworks, the steps, the script, then sand's own archive step, the end-of-build
+    // checks and the finish. On an image a stopped build left, a step that finished keeps what it reported, except that
+    // Python versions install again until the framework step has copied them: their frameworks were on the stopped
+    // builder's own disk.
     private func guestSteps(_ prepared: ToolCachePrepared, session: BuilderSession, writer: ToolCacheBuildRecordWriter, mode: StepsMode) async throws -> GuestFacts {
         let name = target.spec.name
         let limits = environment.limits
@@ -1320,12 +1438,43 @@ struct ToolCacheBuildCycle: Sendable {
                 }
             }
         }
+        // The token the steps got is the one the scan looks for, even if the file changes meanwhile. A builder resumed
+        // after its steps ended had them from an earlier sand, so the file is read again.
+        var delivered: String?
+        if let steps = prepared.steps {
+            if let report = kept["steps"] {
+                facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: report).first(ToolCacheStepReport.reportKey))
+                delivered = steps.takesToken ? dotComToken() : nil
+            } else {
+                if steps.takesToken, let token = dotComToken() {
+                    try await secret(ToolCacheBuilderGuest.tokenFile, token, ssh: session.ssh, step: "steps")
+                    delivered = token
+                }
+                // The steps have no limit of their own beyond what is left of buildTimeout.
+                let run = try await detached("steps", as: "steps", ToolCacheBuilderGuest.command(.steps, name: name), session: session, limit: target.spec.buildTimeout, writer: writer)
+                facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: run.stdout).first(ToolCacheStepReport.reportKey))
+                logSteps(facts.steps, prepared: steps)
+                guard run.status == 0 else {
+                    let last = Self.lastLine(run.stderr)
+                    // The driver's own failure line names the step; any other is the builder script's.
+                    throw ToolCacheBuildFailure(step: "steps", reason: run.status == ToolCacheBuilderGuest.Exit.steps.rawValue && last.hasPrefix("step ")
+                        ? "toolCaches.\(name) \(StepText.escaped(last))" : ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr))
+                }
+                guard facts.steps != nil else {
+                    throw ToolCacheBuildFailure(step: "steps", reason: "the steps ended, but the driver's report of them cannot be read")
+                }
+                if run.ownGroup, let pid = run.pid {
+                    _ = try await repeated(ToolCacheBuilderGuest.stopGroupScript(pid: pid), ssh: session.ssh, step: "steps")
+                }
+            }
+        }
         if let script = target.spec.script, kept["script"] == nil {
             let scriptStarted = ContinuousClock.now
+            let text = ToolCacheBuilderGuest.userScript(script, name: name, env: target.spec.env, steps: prepared.steps != nil)
             // The script has no limit of its own beyond what is left of buildTimeout.
-            let run = try await detached("script", as: "script", ToolCacheBuilderGuest.userScript(script, name: name), session: session, limit: target.spec.buildTimeout, writer: writer)
+            let run = try await detached("script", as: "script", text, session: session, limit: target.spec.buildTimeout, writer: writer)
             guard run.status == 0 else {
-                let last = Self.lastLine(run.stderr)
+                let last = StepText.escaped(Self.lastLine(run.stderr))
                 throw ToolCacheBuildFailure(step: "script", reason: "the script exited with \(run.status)" + (last.isEmpty ? "" : " (\(last))"))
             }
             if run.ownGroup, let pid = run.pid {
@@ -1341,9 +1490,82 @@ struct ToolCacheBuildCycle: Sendable {
             let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
             log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
         }
+        if let delivered {
+            try await secret(ToolCacheBuilderGuest.scanFile, Self.tokenPatterns(delivered), ssh: session.ssh, step: "checks")
+        }
+        let python = tools.filter { $0.tool == .python }.map(\.version)
+        let checks = try await detached(
+            "checks", as: "checks", ToolCacheBuilderGuest.command(.checks, name: name, scan: delivered != nil, python: python), session: session, limit: limits.guestStep, writer: writer
+        )
+        let found = StepText.escaped(Self.lastLine(checks.stderr))
+        switch checks.status {
+        case ToolCacheBuilderGuest.Exit.link.rawValue:
+            throw ToolCacheBuildFailure(step: "checks", reason: "toolCaches.\(name): \(found); tool-cache entries must be real folders, so the build is discarded")
+        case ToolCacheBuilderGuest.Exit.token.rawValue:
+            throw ToolCacheBuildFailure(step: "checks", reason: "toolCaches.\(name): \(found) holds the token from host.caches.dotComTokenPath; the build is discarded")
+        case ToolCacheBuilderGuest.Exit.scan.rawValue:
+            throw ToolCacheBuildFailure(step: "checks", reason: "toolCaches.\(name): the token scan could not read the whole volume (\(found)); the build is discarded")
+        default:
+            facts.checks = ToolCacheChecks(report: ToolCacheBuilderGuest.Report(stdout: try checked(checks, step: "checks")))
+        }
         stdout += try checked(try await detached("finish", as: "finish", ToolCacheBuilderGuest.command(.finish, name: name), session: session, limit: limits.guestStep, writer: writer), step: "finish")
         facts.report = ToolCacheBuilderGuest.Report(stdout: stdout)
         return facts
+    }
+
+    // What the token scan looks for: the token, and its base64 at each of the three offsets it can start at inside a
+    // longer encoded value, as in an x-access-token credential. Only the characters that the token's bytes alone decide
+    // are kept, so the encoded text around it does not matter.
+    static func tokenPatterns(_ token: String) -> String {
+        let bytes = Data(token.utf8)
+        var patterns = [token]
+        for offset in 0..<3 {
+            patterns.append(encodedCore(Data(repeating: 0, count: offset) + bytes, offset: offset))
+        }
+        patterns.append(encodedCore(Data("x-access-token:".utf8) + bytes, offset: 0))
+        return patterns.filter { !$0.isEmpty }.map { $0 + "\n" }.joined()
+    }
+
+    private static func encodedCore(_ data: Data, offset: Int) -> String {
+        var text = data.base64EncodedString()
+        while text.hasSuffix("=") {
+            text.removeLast()
+        }
+        if data.count % 3 != 0 {
+            text.removeLast()
+        }
+        return String(text.dropFirst([0, 2, 3][offset]))
+    }
+
+    private func secret(_ file: String, _ text: String, ssh: SSHClient, step: String) async throws {
+        do {
+            _ = try await runWithTimeout(environment.limits.command) {
+                try await ssh.exec(command: ToolCacheBuilderGuest.secretScript(file), standardInput: Data(text.utf8))
+            }
+        } catch {
+            throw stepFailure(error, step: step)
+        }
+    }
+
+    // What the driver said about each step, every text from a step escaped before it is printed.
+    private func logSteps(_ report: ToolCacheStepReport?, prepared: ToolCachePreparedSteps) {
+        guard let report else {
+            return
+        }
+        let name = target.spec.name
+        for note in report.notes {
+            log(.warning, "toolCaches.\(name) step \(note.step): \(note.kind): \(StepText.quoted(note.text))")
+        }
+        for step in report.nodeOptions {
+            log(.warning, "toolCaches.\(name) step \(step): Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command. The line is ignored, as the runner ignores it.")
+        }
+        for kept in report.kept {
+            log(.warning, "toolCaches.\(name) step \(kept.step) wrote \(StepText.escaped(kept.name)) to GITHUB_ENV; later steps keep the value sand set, and the line is recorded")
+        }
+        for step in report.steps {
+            let uses = prepared.steps.first { $0.resolved.number == step.number }?.resolved.uses ?? ""
+            log(.info, "step \(step.number) \(uses): \(step.result) in \(DoctorJobs.describe(.seconds(step.seconds ?? 0)))")
+        }
     }
 
     private func checked(_ run: StepRun, step: String) throws -> String {
@@ -1500,9 +1722,12 @@ struct ToolCacheBuildCycle: Sendable {
     }
 
     private func makeLock(
-        _ prepared: ToolCachePrepared, facts: ToolCacheBuilderGuest.Report, base: Config.RunnerConfig, identity: ToolCacheLock.Image, now: Date,
+        _ prepared: ToolCachePrepared, guest: GuestFacts, suggestions: ToolCacheSuggestions, base: Config.RunnerConfig, identity: ToolCacheLock.Image, now: Date,
         record: ToolCacheBuildRecord?, runningSeconds: Double
     ) -> ToolCacheLock {
+        let facts = guest.report
+        let spec = target.spec
+        let mountPoint = ToolCacheBuilderGuest.volume(for: spec.name)
         let plan = prepared.plan
         var skipped = plan.skipped
         var tools: [ToolCacheLock.Tool] = []
@@ -1538,6 +1763,7 @@ struct ToolCacheBuildCycle: Sendable {
         func size(_ name: String) -> Int64? {
             facts.all("size").first { $0.hasPrefix("\(name) ") }.flatMap { Int64($0.split(separator: " ").last ?? "") }
         }
+        let entries = Self.entries(tools: tools, found: guest.checks.entries, builderMacOS: facts.first("macos"))
         return ToolCacheLock(
             fingerprint: plan.fingerprint,
             contentKey: prepared.contentKey,
@@ -1569,15 +1795,65 @@ struct ToolCacheBuildCycle: Sendable {
             platform: ToolCacheBuildSpec.platform,
             majors: plan.majors,
             toolsets: Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) }),
-            toolCache: tools.map { .init(entry: "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)", minimumOS: $0.minimumOS, madeBy: "tools") },
+            toolCache: entries,
             startedAt: record?.startedAt ?? prepared.startedAt,
             downloadSeconds: record?.downloadSeconds ?? prepared.downloadSeconds,
             runningSeconds: runningSeconds,
             suspendedSeconds: record?.suspendedSeconds ?? 0,
             suspends: record?.suspends ?? 0,
             addressChanges: record?.addressChanges ?? 0,
-            buildTimeout: record?.buildTimeout ?? Int(target.spec.buildTimeout)
+            buildTimeout: record?.buildTimeout ?? Int(target.spec.buildTimeout),
+            steps: stepRecords(prepared.steps, report: guest.steps),
+            exported: .init(
+                volume: mountPoint, env: spec.env.filter { suggestions.given(value: $0.value, command: false) },
+                commands: spec.commands.filter { suggestions.given(value: $0.value, command: true) }, toolCache: entries.map(\.entry)
+            ),
+            suggested: guest.steps == nil ? nil : .init(env: suggestions.suggested),
+            executables: guest.steps == nil ? nil : suggestions.executables,
+            notSuggested: guest.steps == nil ? nil : suggestions.notSuggested,
+            checked: suggestions.checked
         )
+    }
+
+    // An entry a step or the script made carries the builder's macOS major, since sand cannot know what it needs: every
+    // guest of that major links it. A name the guest would not link is left out.
+    static func entries(tools: [ToolCacheLock.Tool], found: [String], builderMacOS: String?) -> [ToolCacheLock.Entry] {
+        let made = tools.map { ToolCacheLock.Entry(entry: "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)", minimumOS: $0.minimumOS, madeBy: "tools") }
+        let builder = builderMacOS.flatMap { MachOMinimum.parts($0).first }.map { "\($0).0" }
+        let known = Set(made.map(\.entry))
+        return made + found.filter { !known.contains($0) && ToolCacheGuest.isEntry($0) }.sorted().map { .init(entry: $0, minimumOS: builder, madeBy: "steps") }
+    }
+
+    // Tokens and inputs that hold a masked value are recorded as ***.
+    private func stepRecords(_ prepared: ToolCachePreparedSteps?, report: ToolCacheStepReport?) -> [ToolCacheLock.Step]? {
+        guard let prepared else {
+            return nil
+        }
+        return prepared.steps.map { step in
+            let ran = report?.steps.first { $0.number == step.resolved.number }
+            let masked = Set(ran?.maskedInputs ?? [])
+            var inputs = step.check.inputs
+            for name in inputs.keys where inputs[name]?.token == true || masked.contains(name) {
+                inputs[name]?.value = "***"
+            }
+            return ToolCacheLock.Step(
+                number: step.resolved.number, uses: step.resolved.uses, ref: step.ref, sha: step.resolved.sha, archiveSHA256: step.archiveSHA256, using: step.action.using,
+                node: ran?.node, runner: prepared.runner.version, inputs: inputs, outputs: ran?.outputs ?? [:], additions: ran?.additions ?? .init(), seconds: ran?.seconds,
+                result: ran?.result ?? "unknown", lastLine: ran?.lastLine
+            )
+        }
+    }
+}
+
+// The token's scopes are said once per resolve of a cache.
+private final class ScopeWarning: Sendable {
+    private let said = Mutex(false)
+
+    func first() -> Bool {
+        said.withLock { said in
+            defer { said = true }
+            return !said
+        }
     }
 }
 

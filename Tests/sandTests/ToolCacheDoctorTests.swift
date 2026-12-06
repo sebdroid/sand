@@ -222,6 +222,18 @@ struct ToolCacheDoctorTests {
         #expect(try report(rig).lines.contains { $0.hasPrefix("tool cache image \(rig.image): a build is running in pid \(getpid()) (builder VM \(rig.builderVM), started ") && $0.hasSuffix(", suspended since 1970-01-01T01:00:00Z)") })
     }
 
+    @Test func aStoppedBuildOfACacheWithAScriptIsNamedAsOneThatStartsAgain() throws {
+        let rig = try CycleRig(toolCache: .init(script: "make tools"))
+        let newImage = rig.files.newImage("x")
+        try Data().write(to: URL(fileURLWithPath: newImage))
+        let record = ToolCacheBuildRecord(
+            fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
+            newImage: newImage, stepsDone: ["prepare", "tool 1"], stepRunning: "script", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
+        )
+        try record.write(to: rig.files.buildRecord)
+        #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): a build stopped part way at script left \(rig.files.stem).new-x.img; the next build starts again from an empty image, because github has a script, and sand cannot know what it had half written, and keeps the downloads")
+    }
+
     @Test func aTokenFileOthersCanReadIsAWarning() throws {
         let rig = try CycleRig()
         let token = try writeTempFile(contents: "ghp_x")

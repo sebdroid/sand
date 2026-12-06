@@ -356,9 +356,9 @@ struct ToolCacheConfigTests {
         #expect(try messages(yaml, .warning) == [])
     }
 
-    // Steps are not run until they are built, so a cache only steps fill is neither built nor attached, and validate
-    // says so rather than show it as built by sand.
-    @Test func aCacheOnlyStepsFillIsNotBuiltYet() throws {
+    // A cache only steps fill is built like any other, and on the oldest served macOS, since sand cannot know what its
+    // steps need.
+    @Test func aCacheOnlyStepsFillIsBuiltOnTheOldestMacOS() throws {
         let caches = """
               dotnet: { steps: [{ uses: actions/setup-dotnet@v4, with: { dotnet-version: 8.0.x } }] }
               both: { tools: { add: { node: ["20.*"] } }, steps: [{ uses: actions/setup-dotnet@v4 }] }
@@ -367,14 +367,16 @@ struct ToolCacheConfigTests {
         let yaml = yaml(caches: caches, mac: "toolCaches: [dotnet]", legacy: "toolCaches: [both]")
         let config = try load(yaml)
 
-        #expect(try messages(yaml, .warning) == [
-            "toolCaches.both.steps are not run yet, so both is built without them",
-            "toolCaches.dotnet.steps are not run yet, so sand builds no image for dotnet",
-        ])
-        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[0].vm?.resolvedToolCaches.first) == nil)
-        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[1].vm?.resolvedToolCaches.first)?.add == [.node: ["20.*"]])
+        #expect(try messages(yaml, .warning) == [])
+        let dotnet = try #require(ToolCacheBuildSpec(config.resolvedRunnerTypes[0].vm?.resolvedToolCaches.first))
+        #expect(dotnet.steps.map(\.action.text) == ["actions/setup-dotnet@v4"])
+        #expect(dotnet.steps.first?.with == ["dotnet-version": "8.0.x"])
+        #expect(!dotnet.buildsOnNewest)
+        let both = try #require(ToolCacheBuildSpec(config.resolvedRunnerTypes[1].vm?.resolvedToolCaches.first))
+        #expect(both.add == [.node: ["20.*"]])
+        #expect(both.buildsOnNewest)
         let targets = ToolCacheBuilds.targets(vms: config.resolvedRunnerTypes.compactMap(\.vm).map { ($0, nil) }, guest: { $0.guestOverride }, token: { _ in nil })
-        #expect(targets.map(\.spec.name) == ["both"])
+        #expect(targets.map(\.spec.name).sorted() == ["both", "dotnet"])
     }
 
     @Test(arguments: ["off", "no", "on", "yes"])

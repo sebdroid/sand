@@ -67,7 +67,7 @@ enum ToolCacheGuest {
         !text.isEmpty && text.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0.value < 0x7f && $0 != "'" && $0 != "\\" }
     }
 
-    private static func isEntry(_ text: String) -> Bool {
+    static func isEntry(_ text: String) -> Bool {
         let halves = text.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
         let parts = halves[0].split(separator: "/", omittingEmptySubsequences: false)
         let minimum = halves.count == 1 || (!halves[1].isEmpty && halves[1].allSatisfy { $0.isASCII && ($0.isNumber || $0 == ".") })
@@ -211,6 +211,43 @@ exit 0
         }
     }
 
+    // Paths are judged after following links, the way a job would reach them. The builder's end-of-build checks and the
+    // job guest share this text, so both judge a path the same way.
+    static let resolve = #"""
+# Paths are judged after following links, the way a job would reach them: a folder through cd -P, a file through
+# its folder and then its own link, followed at most 8 times. Prints the real path and returns 0; for a path that
+# does not exist, prints its longest existing leading folder's real path with the rest as written and returns 2;
+# returns 1 when the links go round too often.
+real_dir() { (cd -P "$1" 2> /dev/null && pwd -P); }
+resolve() {
+  p=$1
+  hops=0
+  while present "$p"; do
+    if [ -d "$p" ]; then
+      real_dir "$p"
+      return
+    fi
+    d=$(real_dir "$(dirname "$p")") || return 1
+    p=$d/$(basename "$p")
+    if [ ! -L "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    hops=$((hops + 1))
+    [ "$hops" -le 8 ] || return 1
+    t=$(readlink "$p") || return 1
+    case $t in /*) p=$t ;; *) p=$d/$t ;; esac
+  done
+  rest=
+  while [ ! -d "$p" ]; do
+    rest=/$(basename "$p")$rest
+    p=$(dirname "$p")
+  done
+  printf '%s%s\n' "$(real_dir "$p")" "$rest"
+  return 2
+}
+"""#
+
     static let script = #"""
 set -u
 umask 022
@@ -345,38 +382,7 @@ mk() { made "$1" || stop 6 "the folder $1 cannot be made or written to"; }
 mk "$tc"
 mk "$ac"
 
-# Paths are judged after following links, the way a job would reach them: a folder through cd -P, a file through
-# its folder and then its own link, followed at most 8 times. Prints the real path and returns 0; for a path that
-# does not exist, prints its longest existing leading folder's real path with the rest as written and returns 2;
-# returns 1 when the links go round too often.
-real_dir() { (cd -P "$1" 2> /dev/null && pwd -P); }
-resolve() {
-  p=$1
-  hops=0
-  while present "$p"; do
-    if [ -d "$p" ]; then
-      real_dir "$p"
-      return
-    fi
-    d=$(real_dir "$(dirname "$p")") || return 1
-    p=$d/$(basename "$p")
-    if [ ! -L "$p" ]; then
-      printf '%s\n' "$p"
-      return 0
-    fi
-    hops=$((hops + 1))
-    [ "$hops" -le 8 ] || return 1
-    t=$(readlink "$p") || return 1
-    case $t in /*) p=$t ;; *) p=$d/$t ;; esac
-  done
-  rest=
-  while [ ! -d "$p" ]; do
-    rest=/$(basename "$p")$rest
-    p=$(dirname "$p")
-  done
-  printf '%s%s\n' "$(real_dir "$p")" "$rest"
-  return 2
-}
+\#(ToolCacheGuest.resolve)
 inside() { case $1 in "$VR" | "$VR"/*) return 0 ;; esac; return 1; }
 
 # What each cache exports, decided before the login file is written: the first cache to set a variable or give a
@@ -731,6 +737,9 @@ link_actions() {
   done
 }
 
+# A folder of the volume that is itself a link could lead out of the volume into this guest's own files, so nothing
+# under it is linked.
+is_linked() { case $linked in *" $1 "*) return 0 ;; esac; return 1; }
 for c in $available; do
   V=$(vol "$c")
   lists_all "$c" || sort_entries "$c"
@@ -742,27 +751,36 @@ for c in $available; do
   shadowed=0
   failed=0
   seen=' '
-  while IFS= read -r e; do
-    [ -n "$e" ] || continue
-    tool=${e%%/*}
-    rest=${e#*/}
-    version=${rest%%/*}
-    case $tool in Python | Ruby) continue ;; esac
-    [ -d "$V/hostedtoolcache/$tool/$version/${rest#*/}" ] || continue
-    case $seen in *" $tool/$version "*) continue ;; esac
-    seen="$seen$tool/$version "
-    if present "$tc/$tool/$version"; then
-      taken "$tc/$tool/$version"
-      continue
+  linked=' '
+  for d in hostedtoolcache Library Library/Frameworks actionarchivecache; do
+    if [ -L "$V/$d" ]; then
+      linked="$linked$d "
+      note "tool cache $c: $d is a link, which could lead out of the volume; nothing under it was linked"
     fi
-    mkdir -p "$tc/$tool" 2> /dev/null
-    link "$V/hostedtoolcache/$tool/$version" "$tc/$tool/$version" && tools=$((tools + 1))
-  done << EOF
+  done
+  if ! is_linked hostedtoolcache; then
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      tool=${e%%/*}
+      rest=${e#*/}
+      version=${rest%%/*}
+      case $tool in Python | Ruby) continue ;; esac
+      [ -d "$V/hostedtoolcache/$tool/$version/${rest#*/}" ] || continue
+      case $seen in *" $tool/$version "*) continue ;; esac
+      seen="$seen$tool/$version "
+      if present "$tc/$tool/$version"; then
+        taken "$tc/$tool/$version"
+        continue
+      fi
+      mkdir -p "$tc/$tool" 2> /dev/null
+      link "$V/hostedtoolcache/$tool/$version" "$tc/$tool/$version" && tools=$((tools + 1))
+    done << EOF
 $(entries_of "$c")
 EOF
-  link_python
-  link_ruby
-  link_actions
+    is_linked Library || is_linked Library/Frameworks || link_python
+    link_ruby
+  fi
+  is_linked actionarchivecache || link_actions
   counts=$(values "$c" exported)
   say "cache $c mounted=$(values "$c" mounted) waited=${waited}s tools=$tools python=$python frameworks=$frameworks actions=$actions kept=$kept shadowed=$shadowed failed=$failed env=${counts% *} commands=${counts#* }"
   t_tools=$((t_tools + tools))

@@ -1,11 +1,11 @@
 import Foundation
 
 // The guest half of a tool cache build: one fixed script per step, started detached so that a lost connection or a
-// stop of sand does not end it in the middle of writing. Nothing from the config goes into it; what to install comes
-// from plan.tsv and actions.tsv in the read-only share sand made, which the prepare step copies onto the builder's own
-// disk for every later step. Every outside effect comes from a variable with a default, so a test can point the script
-// at a folder of its own: SAND_TCB_ROOT prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df,
-// stat, mount_virtiofs, route and the waits can be replaced.
+// stop of sand does not end it in the middle of writing. Nothing from the config goes into it; what to install and run
+// comes from the read-only share sand made (plan.tsv, actions.tsv, checks.list and the steps' steps.json), which the
+// prepare step copies onto the builder's own disk for every later step. Every outside effect comes from a variable with
+// a default, so a test can point the script at a folder of its own: SAND_TCB_ROOT prefixes every absolute path, and
+// sudo, diskutil, mdutil, plutil, mount, df, stat, mount_virtiofs, route and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
     // In the share: the SHA-256 of each of its files and of each file the archive step lays out, and that step's lines.
@@ -14,6 +14,8 @@ enum ToolCacheBuilderGuest {
     static let actionsList = "actions.tsv"
     // A random value sand checks the guest's view of the share against after a resume.
     static let shareCheck = "share-check"
+    // The commands and ${volume} env values the end-of-build checks resolve, each relative to the volume.
+    static let checksList = "checks.list"
 
     static func volume(for name: String) -> String {
         "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
@@ -24,7 +26,9 @@ enum ToolCacheBuilderGuest {
         case cleanup
         case tool
         case python
+        case steps
         case actions
+        case checks
         case finish
     }
 
@@ -41,12 +45,27 @@ enum ToolCacheBuilderGuest {
         case noSudo = 13
         case copy = 14
         case unverified = 15
+        case link = 16
+        case token = 17
+        case steps = 18
+        case scan = 19
     }
 
     // The cache's name is checked by the config validator to letters, digits and -. pickup marks a prepare step on a
-    // half-built image, and lines are the plan lines the cleanup step clears before they install again.
-    static func command(_ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, lists: ListSums? = nil) -> String {
+    // half-built image, and lines are the plan lines the cleanup step clears before they install again. python names
+    // the versions sand's own Python step installed, whose entries the checks judge by their own rule: the plan in the
+    // builder's copy of the share is written by the same user the steps run as.
+    static func command(
+        _ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, lists: ListSums? = nil, scan: Bool = false, python: [String] = []
+    ) -> String {
         var command = "SAND_TCB_STEP=\(step.rawValue)\nSAND_TCB_NAME=\(name)\n"
+        if scan {
+            command += "SAND_TCB_SCAN=1\n"
+        }
+        let versions = python.filter { !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._+-".contains($0)) } }
+        if !versions.isEmpty {
+            command += "SAND_TCB_PYTHON='\(versions.joined(separator: " "))'\n"
+        }
         if let lists {
             command += "SAND_TCB_ACTIONS_SHA=\(lists.actions)\nSAND_TCB_ARCHIVES_SHA=\(lists.archives)\n"
         }
@@ -135,6 +154,14 @@ enum ToolCacheBuilderGuest {
         "d=\"\(stepFolder)\"; n='\(id)'; tail -c 65536 \"$d/$n.err\""
     }
 
+    // A secret read from SSH standard input into a 0600 file on the builder's own disk, never on the volume.
+    static func secretScript(_ name: String) -> String {
+        "umask 077; d=\"\(stepFolder)\"; mkdir -p \"$d\" && cat > \"$d/\(name).tmp\" && mv \"$d/\(name).tmp\" \"$d/\(name)\""
+    }
+
+    static let tokenFile = "token"
+    static let scanFile = "scan"
+
     static let startWriteExit: Int32 = 30
     static let noGroupExit: Int32 = 31
 
@@ -142,16 +169,40 @@ enum ToolCacheBuilderGuest {
         Data(text.utf8).base64EncodedString()
     }
 
-    // The configured script runs on its own, with the volume's folders in its environment.
-    static func userScript(_ text: String, name: String) -> String {
+    static let workFolder = "\(stepFolder)/work"
+
+    // The configured script runs with the cache's env, then what the steps added to PATH and the environment, as the
+    // steps saw them, then the volume's folders, which nothing replaces.
+    static func userScript(_ text: String, name: String, env: [String: String] = [:], steps: Bool = false) -> String {
         let volume = volume(for: name)
-        return """
-        export SAND_TOOL_CACHE_VOLUME='\(volume)'
-        export RUNNER_TOOL_CACHE='\(volume)/hostedtoolcache'
-        export AGENT_TOOLSDIRECTORY='\(volume)/hostedtoolcache'
-        export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='\(volume)/actionarchivecache'
-        \(text)
-        """
+        var lines = env.keys.sorted().filter(isShellName).map { key in
+            let value = env[key] ?? ""
+            let expanded = value.hasPrefix(ToolCacheEnvNames.volume) ? volume + value.dropFirst(ToolCacheEnvNames.volume.count) : value
+            return "export \(key)=\(shellQuoted(expanded))"
+        }
+        if steps {
+            let file = "\(workFolder)/\(ToolCacheStepsDriver.scriptEnvName)"
+            lines.append("[ -f \"\(file)\" ] || { echo \"the steps left no \(file) for the script\" >&2; exit 1; }")
+            lines.append(". \"\(file)\"")
+        }
+        lines += [
+            "export SAND_TOOL_CACHE_VOLUME=\(shellQuoted(volume))",
+            "export RUNNER_TOOL_CACHE=\(shellQuoted(volume + "/hostedtoolcache"))",
+            "export AGENT_TOOLSDIRECTORY=\(shellQuoted(volume + "/hostedtoolcache"))",
+            "export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=\(shellQuoted(volume + "/actionarchivecache"))",
+        ]
+        return lines.joined(separator: "\n") + "\n" + text
+    }
+
+    private static func isShellName(_ name: String) -> Bool {
+        guard let first = name.unicodeScalars.first, first == "_" || (first.isASCII && CharacterSet.letters.contains(first)) else {
+            return false
+        }
+        return name.unicodeScalars.allSatisfy { $0 == "_" || ($0.isASCII && CharacterSet.alphanumerics.contains($0)) }
+    }
+
+    private static func shellQuoted(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     static let script = #"""
@@ -185,6 +236,8 @@ TC=$V/hostedtoolcache
 FW=$R/Library/Frameworks
 RUNNER_TC=$R/Users/runner/hostedtoolcache
 STATE=$R/private/tmp/sand-tcb
+TOKEN=$HOME/.sand-tcb/token
+SCAN=$HOME/.sand-tcb/scan
 TAB=$(printf '\t')
 
 say() { printf 'SAND_TCB %s\n' "$*"; }
@@ -204,6 +257,9 @@ mk() {
 \#(ToolCacheGuest.rubyFormulas)
 
 \#(ToolCacheGuest.growRoot)
+
+\#(ToolCacheGuest.resolve)
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
 # The share is mounted where the automount puts it, or by the step itself when that folder is missing, then copied
 # whole onto the builder's own disk and checked, so that no later step reads the share.
@@ -459,6 +515,103 @@ archives_differ() {
   stop 10 "the volume's action archives do not match what sand fetched: $1"
 }
 
+# The setup actions, run by the driver with the runner's own Node from the share. The token file sand wrote over SSH
+# standard input goes when the driver ends, whatever happened.
+steps() {
+  D=$IN/steps
+  W=$HOME/.sand-tcb/work
+  node=$(sed -n 1p "$D/node.txt" 2> /dev/null)
+  if [ -z "$node" ] || [ ! -f "$D/node/$node/node" ]; then
+    rm -f "$TOKEN"
+    stop 18 "the share holds no Node for the steps"
+  fi
+  chmod 755 "$D"/node/*/node 2> /dev/null
+  if ! { rm -rf "$W" && mkdir -p "$W"; }; then
+    rm -f "$TOKEN"
+    stop 18 "cannot make $W"
+  fi
+  "$D/node/$node/node" "$D/driver.js" "$IN" "$W" "$TOKEN" "$V"
+  rc=$?
+  rm -f "$TOKEN"
+  [ "$rc" -eq 0 ] || exit 18
+}
+
+# Before the marker. No tool-cache entry may be a link, nor the folders that hold them: a link could lead out of the
+# volume into the guest's own files, and guests link entries by name without opening them. The one exception is a link
+# in an entry of a Python version sand's own step installed, into the framework that step copied. Every path sand or a
+# step named is resolved after following links. And the volume must hold no copy of the token, plain or in base64.
+sand_python() { case " ${SAND_TCB_PYTHON:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+into_framework() {
+  case $1 in
+    *..*) return 1 ;;
+    /Library/Frameworks/Python.framework/Versions/* | /Library/Frameworks/PythonT.framework/Versions/*) return 0 ;;
+  esac
+  return 1
+}
+checks() {
+  trap 'rm -f "$SCAN"' EXIT
+  VR=$(real_dir "$V")
+  for d in "$TC" "$V/Library" "$V/Library/Frameworks" "$V/Library/Frameworks/"*.framework "$V/Library/Frameworks/"*.framework/Versions; do
+    [ -L "$d" ] && stop 16 "${d#"$V"/} is a link (to $(readlink "$d"))"
+  done
+  for t in "$TC"/* "$TC"/*/* "$TC"/*/*/*; do
+    [ -L "$t" ] || continue
+    e=${t#"$TC"/}
+    case $e in
+      Python/*/*)
+        v=${e#Python/}
+        sand_python "${v%%/*}" && into_framework "$(readlink "$t")" && continue
+        ;;
+    esac
+    stop 16 "hostedtoolcache/$e is a link (to $(readlink "$t"))"
+  done
+  for c in "$TC"/*/*/*.complete; do
+    a=${c%.complete}
+    [ -f "$c" ] && [ -d "$a" ] && say "entry ${a#"$TC"/}"
+  done
+  for list in "$IN/checks.list" "$HOME/.sand-tcb/work/candidates"; do
+    [ -f "$list" ] || continue
+    while read -r id encoded listing; do
+      [ -n "$id" ] || continue
+      p=$(printf '%s' "$encoded" | base64 -d 2> /dev/null) || continue
+      [ "$list" = "$IN/checks.list" ] && p=$V$p
+      r=$(resolve "$p")
+      rc=$?
+      exists=0
+      [ "$rc" -eq 0 ] && exists=1
+      inside=0
+      if [ "$rc" -ne 1 ]; then
+        case $r in "$VR" | "$VR"/*) inside=1 ;; esac
+      fi
+      say "checked $id $exists $inside $(b64 "$r")"
+      [ "$listing" = 1 ] && [ "$exists" = 1 ] && [ "$inside" = 1 ] && [ -d "$r" ] || continue
+      names=
+      total=0
+      for f in "$r"/* "$r"/.[!.]*; do
+        present "$f" || continue
+        fr=$(resolve "$f") || continue
+        case $fr in "$VR"/*) ;; *) continue ;; esac
+        [ -f "$fr" ] && [ -x "$fr" ] || continue
+        total=$((total + 1))
+        [ "$total" -le 50 ] && names="$names $(b64 "${f##*/}")"
+      done
+      say "exec $id $total$names"
+    done < "$list"
+  done
+  # The scan reads as root, so no file a step made unreadable is left out, skips devices and FIFOs, which would block
+  # it, and fails on any file it could not read.
+  if [ "${SAND_TCB_SCAN:-}" = 1 ]; then
+    [ -s "$SCAN" ] || stop 17 "the token scan got no patterns"
+    mkdir -p "$STATE" 2> /dev/null
+    "$SUDO" -n grep -rlF -D skip -f "$SCAN" "$V" > "$STATE/scan.out" 2> "$STATE/scan.err"
+    rc=$?
+    found=$(head -n 1 "$STATE/scan.out")
+    rm -f "$STATE/scan.out"
+    [ -z "$found" ] || stop 17 "\${volume}${found#"$V"}"
+    [ "$rc" -le 1 ] || stop 19 "$(grep -v '^[[:space:]]*$' "$STATE/scan.err" | tail -n 1)"
+  fi
+}
+
 finish() {
   for d in hostedtoolcache Library actionarchivecache; do
     say "size $d $(du -sk "$V/$d" 2> /dev/null | awk '{ print $1 }')"
@@ -480,7 +633,9 @@ case $STEP in
   cleanup) cleanup ;;
   tool) tool ;;
   python) python ;;
+  steps) steps ;;
   actions) actions ;;
+  checks) checks ;;
   finish) finish ;;
   *) stop 2 "unknown step $STEP" ;;
 esac
@@ -548,11 +703,19 @@ exit 0
             reason = "the builder could not copy the share onto its own disk"
         case .unverified:
             reason = "the half-built image did not pass diskutil verifyVolume"
+        case .link:
+            reason = "a tool-cache entry is a link"
+        case .token:
+            reason = "the volume holds the token"
+        case .steps:
+            reason = "a setup step failed"
+        case .scan:
+            reason = "the token scan could not read the whole volume"
         case nil where exitCode == 255:
             reason = "SSH to the builder failed"
         case nil:
             reason = "the builder step ended with exit code \(exitCode)"
         }
-        return detail.isEmpty ? reason : "\(reason) (\(detail))"
+        return detail.isEmpty ? reason : "\(reason) (\(StepText.escaped(detail)))"
     }
 }

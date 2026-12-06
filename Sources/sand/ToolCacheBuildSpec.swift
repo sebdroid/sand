@@ -4,7 +4,7 @@ import Foundation
 // What one tool cache asks sand to build, normalized so that two definitions that ask for the same thing compare equal.
 struct ToolCacheBuildSpec: Sendable, Equatable {
     // Bumped whenever the build steps change what lands on the image, which rebuilds every image once.
-    static let builderRevision = 4
+    static let builderRevision = 6
     static let layoutVersion = 1
     static let architecture = "arm64"
     static let platform = "macos-arm64"
@@ -155,6 +155,12 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         }
     }
 
+    // A setup action the builder runs, with its inputs as written.
+    struct Step: Sendable, Equatable {
+        let action: ActionRef
+        let with: [String: String]
+    }
+
     let name: String
     let image: String
     let defaults: Defaults
@@ -163,11 +169,14 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     let actionsAdd: [ActionRef]
     // owner_repo folder names, lowercased, since the runner's folders are matched without regard to case.
     let actionsRemove: [String]
+    let steps: [Step]
     let script: String?
     let refresh: Refresh
     let dotComTokenPath: String?
-    // Checked against the token at host preparation; not in the fingerprint.
+    // Seen by the steps and the script while building, so in the fingerprint of a cache that has either.
     let env: [String: String]
+    // Given to jobs only, and never in the fingerprint.
+    let commands: [String: String]
     // Counted in the builder's running time from the empty image to the rename; not in the fingerprint, so a change
     // applies to the next build.
     let buildTimeout: TimeInterval
@@ -188,17 +197,14 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         actionsRemove = Array(Set((definition.actions?.remove ?? []).filter(ActionRef.isRepository).map {
             $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "_").lowercased()
         })).sorted()
+        steps = (definition.steps ?? []).compactMap { step in ActionRef(step.uses).map { Step(action: $0, with: step.with ?? [:]) } }
         script = definition.script.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         refresh = definition.refresh.flatMap(Refresh.init) ?? Refresh(Self.defaultRefresh)!
         dotComTokenPath = toolCache.dotComTokenPath
         env = definition.env ?? [:]
+        commands = definition.commands ?? [:]
         let timeout = definition.buildTimeout.flatMap(ConfigDuration.init) ?? ConfigDuration(Config.ToolCacheCatalog.defaultBuildTimeout)
         buildTimeout = TimeInterval(timeout?.seconds ?? 5_400)
-        // Steps are not run yet, so a cache only they would fill would be built empty, and an attached empty disk
-        // still stops Tart's agent from growing the guest's disk.
-        if definition.fillsOnlyBySteps(name: toolCache.name) {
-            return nil
-        }
     }
 
     private static func patterns(_ lists: [String: [String]]?) -> [Tool: [String]] {
@@ -229,10 +235,28 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         script.map { Self.sha256Hex(Data($0.utf8)) }
     }
 
-    // The builder runs every version it installs, which the newest served macOS can, while what a script builds has no
-    // minimum sand can know, so a cache of only a script is built on the oldest served macOS, which every newer runs.
+    // The builder runs every version it installs, which the newest served macOS can, while what steps or a script build
+    // has no minimum sand can know, so a cache of only those is built on the oldest served macOS, which every newer runs.
     var buildsOnNewest: Bool {
-        defaults != .none || !add.isEmpty || script == nil
+        defaults != .none || !add.isEmpty || (script == nil && steps.isEmpty)
+    }
+
+    var hasStepsOrScript: Bool {
+        script != nil || !steps.isEmpty
+    }
+
+    // Why a build of this cache stopped part way starts again from an empty image, or nil when it is picked up.
+    var halfWritten: String? {
+        switch (steps.isEmpty, script == nil) {
+        case (false, false):
+            return "\(name) has steps and a script, and sand cannot know what they had half written"
+        case (false, true):
+            return "\(name) has steps, and sand cannot know what they had half written"
+        case (true, false):
+            return "\(name) has a script, and sand cannot know what it had half written"
+        case (true, true):
+            return nil
+        }
     }
 
     // A hash of what decides the image's contents, with no network: the same config builds the same list.
@@ -248,6 +272,8 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
             let actionsAdd: [String]
             let actionsRemove: [String]
             let script: String?
+            let steps: [String]?
+            let env: [String: String]?
         }
         let canonical = Canonical(
             layout: Self.layoutVersion,
@@ -259,7 +285,11 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
             remove: Dictionary(uniqueKeysWithValues: remove.map { ($0.key.rawValue, $0.value) }),
             actionsAdd: actionsAdd.map(\.text),
             actionsRemove: actionsRemove,
-            script: scriptSHA256
+            script: scriptSHA256,
+            steps: steps.isEmpty ? nil : steps.map { step in
+                step.action.text + " " + String(decoding: Self.canonicalJSON(step.with), as: UTF8.self)
+            },
+            env: hasStepsOrScript && !env.isEmpty ? env : nil
         )
         return Self.sha256Hex(Self.canonicalJSON(canonical))
     }

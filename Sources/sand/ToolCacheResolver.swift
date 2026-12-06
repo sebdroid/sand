@@ -47,6 +47,17 @@ struct ToolCachePlan: Sendable, Equatable {
         var bytes: Int64?
     }
 
+    // A setup action of the cache's steps, resolved to the commit the build runs.
+    struct Step: Codable, Sendable, Equatable {
+        var number: Int
+        var uses: String
+        var folder: String
+        var path: String?
+        var sha: String
+        var host: String
+        var url: String
+    }
+
     struct AddedAction: Codable, Sendable, Equatable {
         var action: String
         var folder: String
@@ -64,12 +75,14 @@ struct ToolCachePlan: Sendable, Equatable {
     var actionsRemove: [String]
     var added: [AddedAction]
     var skippedActions: [Skipped]
+    var steps: [Step] = []
     var fingerprint: String
     // The served macOS majors the union is worked out for, and the toolset file each one's plan came from.
     var majors: [Int] = []
     var toolsets: [Int: String] = [:]
-    // What a script builds needs the macOS it was built on, so for a cache with a script a new base major rebuilds.
-    var scriptBaseMajor: Int? = nil
+    // What steps or a script build needs the macOS it was built on, so for a cache with either a new base major
+    // rebuilds.
+    var baseMajor: Int? = nil
 
     // What a refresh check compares: when it matches the lock file, a new build would install the same files. A
     // version left out because no served macOS runs it installs nothing, so it is not part of it.
@@ -81,7 +94,8 @@ struct ToolCachePlan: Sendable, Equatable {
             let added: [String]
             let skipped: [String]
             let toolsets: [String]
-            let scriptBaseMajor: Int?
+            let baseMajor: Int?
+            let steps: [String]?
         }
         let key = Key(
             fingerprint: fingerprint,
@@ -90,7 +104,8 @@ struct ToolCachePlan: Sendable, Equatable {
             added: added.map { "\($0.action) \($0.sha)" }.sorted(),
             skipped: (skipped.filter { $0.minimumOS == nil } + skippedActions).map { "\($0.what): \($0.reason)" }.sorted(),
             toolsets: Set(toolsets.values).sorted(),
-            scriptBaseMajor: scriptBaseMajor
+            baseMajor: baseMajor,
+            steps: steps.isEmpty ? nil : steps.map { "\($0.number) \($0.uses) \($0.sha)" }
         )
         return ToolCacheBuildSpec.sha256Hex(ToolCacheBuildSpec.canonicalJSON(key))
     }
@@ -162,6 +177,9 @@ struct ToolCachePlan: Sendable, Equatable {
         for action in added where !lock.actions.added.contains(where: { $0.action == action.action && $0.sha == action.sha }) {
             lines.append("\(action.action) at \(action.sha.prefix(7))")
         }
+        for step in steps where !(lock.steps ?? []).contains(where: { $0.uses == step.uses && $0.sha == step.sha }) {
+            lines.append("step \(step.number) \(step.uses) at \(step.sha.prefix(7))")
+        }
         return lines
     }
 }
@@ -217,8 +235,8 @@ struct ToolCacheResolver: Sendable {
             fingerprint: spec.fingerprint
         )
         plan.majors = Array(Set(majors)).sorted()
-        if spec.script != nil {
-            plan.scriptBaseMajor = spec.buildsOnNewest ? plan.majors.last : plan.majors.first
+        if spec.hasStepsOrScript {
+            plan.baseMajor = spec.buildsOnNewest ? plan.majors.last : plan.majors.first
         }
         let groups: [Int?] = plan.majors.isEmpty ? [nil] : plan.majors
         var patterns: [Int?: [ToolCacheBuildSpec.Tool: [(pattern: String, from: String)]]] = [:]
@@ -315,6 +333,14 @@ struct ToolCacheResolver: Sendable {
             case .failure(let skip):
                 log(.warning, "tool cache build: skipped \(action.text): \(skip.reason)")
                 plan.skippedActions.append(.init(what: action.text, reason: skip.reason))
+            }
+        }
+        for (index, step) in spec.steps.enumerated() {
+            switch await resolveAction(step.action, added: false) {
+            case .success(let found):
+                plan.steps.append(.init(number: index + 1, uses: step.action.text, folder: found.folder, path: step.action.path, sha: found.sha, host: found.host, url: found.url))
+            case .failure(let skip):
+                throw ToolCacheResolveError.notFound("toolCaches.\(spec.name) step \(index + 1): \(step.action.text) cannot be resolved to a commit (\(skip.reason))")
             }
         }
         return plan
@@ -644,7 +670,8 @@ struct ToolCacheResolver: Sendable {
         return roots
     }
 
-    private func resolveAction(_ action: ToolCacheBuildSpec.ActionRef) async -> Result<ToolCachePlan.AddedAction, ActionSkip> {
+    // added says the action is an actions.add entry rather than a step's, which the log line names.
+    private func resolveAction(_ action: ToolCacheBuildSpec.ActionRef, added: Bool = true) async -> Result<ToolCachePlan.AddedAction, ActionSkip> {
         var reasons: [String] = []
         for host in actionRoots {
             let token: String?
@@ -665,7 +692,7 @@ struct ToolCacheResolver: Sendable {
                     reasons.append("\(host.label): the answer is not a commit SHA")
                     continue
                 }
-                log(.info, "tool cache build: added \(action.text) (\(sha.prefix(7)), from \(host.label))")
+                log(.info, added ? "tool cache build: added \(action.text) (\(sha.prefix(7)), from \(host.label))" : "tool cache build: \(action.text) is \(sha.prefix(7)), from \(host.label)")
                 return .success(.init(action: action.text, folder: action.folder, sha: sha, host: host.root, url: "\(host.root)/repos/\(action.owner)/\(action.repo)/tarball/\(sha)"))
             } catch let error as ToolCacheFetchError {
                 reasons.append("\(host.label): \(error.status.map { "HTTP \($0)" } ?? error.reason)")

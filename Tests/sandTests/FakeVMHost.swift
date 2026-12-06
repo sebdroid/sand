@@ -197,6 +197,14 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
     }
 
+    /// A command run to its end with standard input records the input, as a started one does.
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        if executable == "ssh", case .data(let data)? = standardInput {
+            lock.withLock { inputs.append((arguments.last ?? "", data)) }
+        }
+        return try await run(executable: executable, arguments: arguments, wait: wait)
+    }
+
     /// The standard input of every ssh command started with one, with its remote command.
     var standardInputs: [(remote: String, data: Data)] {
         lock.withLock { inputs }

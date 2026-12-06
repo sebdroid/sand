@@ -95,6 +95,7 @@ struct ToolCacheDoctor: Sendable {
                     lines.append("\(prefix) the config changed since the last build; sand rebuilds it")
                 } else {
                     lines.append("\(prefix) \(Self.built(lock, refresh: spec.refresh))")
+                    lines += Self.givenLines(spec, lock)
                     lines += leftOut(lock, sources: sources).map { "\(prefix) \($0)" }
                 }
             }
@@ -132,7 +133,12 @@ struct ToolCacheDoctor: Sendable {
                 let total = DoctorJobs.describe(.seconds(Int(suspended.suspendedSeconds)))
                 lines.append("\(prefix) the builder \(suspended.builderVM) is suspended at \(suspended.stepRunning ?? "a step boundary")\(since) (\(suspended.suspends) suspends, \(total) suspended in all), with \(URL(fileURLWithPath: suspended.newImage).lastPathComponent) and its saved state on disk; the next start resumes it")
             } else if let kept {
-                lines.append("\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent) with \(kept.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps done; the next build picks it up from its build record")
+                let left = "\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent)"
+                if let halfWritten = spec.halfWritten {
+                    lines.append("\(left); the next build starts again from an empty image, because \(halfWritten), and keeps the downloads")
+                } else {
+                    lines.append("\(left) with \(kept.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps done; the next build picks it up from its build record")
+                }
             }
             let keptShare = suspended?.share
             var left = names.filter { name in
@@ -207,6 +213,43 @@ struct ToolCacheDoctor: Sendable {
             paths += entries(oldDefaultRoot) { $0.hasPrefix("macos-arm64.") }
         }
         return paths.map { "tool caches: \($0) belongs to no tool cache in this config; sand neither uses nor deletes it" }
+    }
+
+    // What jobs get from a built cache, what its steps asked for that they do not get, and its commands as the last
+    // build found them.
+    static func givenLines(_ spec: ToolCacheBuildSpec, _ lock: ToolCacheLock) -> [String] {
+        var lines: [String] = []
+        let name = spec.name
+        if let exported = lock.exported {
+            let env = exported.env.keys.sorted()
+            let commands = exported.commands.keys.sorted()
+            let entries = exported.toolCache.map { StepText.escaped($0) }
+            var line = "toolCaches.\(name) (built \(date(lock.builtAt))): jobs get \(env.isEmpty ? "no variables" : env.joined(separator: ", ")), "
+                + "\(commands.isEmpty ? "no commands" : "the commands " + commands.joined(separator: ", ")), "
+                + "and \(entries.isEmpty ? "no tool-cache entries" : "the tool-cache entries " + entries.joined(separator: ", "))."
+            let asked = lock.steps == nil ? [] : (lock.notSuggested ?? []).map { StepText.quoted($0.name ?? $0.path ?? "") } + (lock.executables ?? []).map { StepText.quoted($0.folder) }
+                + (lock.suggested?.env ?? [:]).keys.sorted()
+            if !asked.isEmpty {
+                line += " The steps also asked for \(asked.joined(separator: ", ")), which jobs do not get"
+                let copy = (lock.suggested?.env ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
+                line += copy.isEmpty ? "." : "; lines you can copy: \(copy.joined(separator: "; "))"
+            }
+            lines.append(line)
+        }
+        let checked = Dictionary((lock.checked ?? []).map { ($0.value, $0) }, uniquingKeysWith: { first, _ in first })
+        for command in spec.commands.keys.sorted() {
+            guard let value = spec.commands[command] else {
+                continue
+            }
+            if checked[value]?.exists == false {
+                lines.append("toolCaches.\(name).commands.\(command) was not found in the last build")
+            } else if checked[value]?.inside == false {
+                lines.append("toolCaches.\(name).commands.\(command) led outside the cache volume in the last build")
+            } else if lock.exported?.commands[command] != value {
+                lines.append("toolCaches.\(name).commands.\(command) was added after the last build and has not been checked yet")
+            }
+        }
+        return lines
     }
 
     static func built(_ lock: ToolCacheLock, refresh: ToolCacheBuildSpec.Refresh) -> String {
