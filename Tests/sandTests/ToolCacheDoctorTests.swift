@@ -45,7 +45,7 @@ struct ToolCacheDoctorTests {
 
     @Test func anImageNotBuiltYetSaysWhenItWillBe() throws {
         let rig = try CycleRig()
-        #expect(try report(rig).lines == ["tool cache image \(rig.image): not built yet; the first build starts when sand runs and a macOS slot is free"])
+        #expect(try report(rig).lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet)"])
     }
 
     @Test func aBuiltImageSaysWhatIsOnItAndWhenItIsCheckedNext() async throws {

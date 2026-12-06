@@ -117,21 +117,17 @@ struct ToolCacheSlotTests {
         """
     }
 
-    @Test func aPassThatBootsNothingStartsTheBuildInAFreeSlot() async throws {
+    @Test func aBuildStartsInAFreeSlotOnceTheMacHasBeenIdleForTheWindow() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        let gate = Box(false)
-        let reached = Box(false)
-        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
-            reached.set(true)
-            while !gate.get { try await Task.sleep(for: .milliseconds(5)) }
-            return succeeded("SAND_TCB unmounted\n")
-        } }
+        let (reached, gate) = holdAtFinish(rig)
         let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
 
-        await f.scheduler.tick()
+        try await f.idle(for: .seconds(270))
+        #expect(await f.slots.holders().isEmpty)
+        try await f.idle(for: .seconds(60))
         try await waitUntil("the build in a free slot") { reached.get }
         #expect(await f.slots.holders().contains(.builder(rig.builderVM)))
         #expect(await f.slots.freeForOnDemand() == 1)
@@ -158,7 +154,7 @@ struct ToolCacheSlotTests {
 
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        try await f.advance(.seconds(31))
+        try await f.idle()
 
         try await waitUntil("the build in a free slot") { reached.get }
         #expect(await f.slots.holders() == [.builder(rig.builderVM)])
@@ -173,34 +169,77 @@ struct ToolCacheSlotTests {
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
         let f = try await SchedulerFixture(yaml: Self.yaml(rig), warmReservations: ["w1", "w2"], toolCacheBuilds: builds)
-        await f.scheduler.tick()
-        try await f.settlePolls()
+        try await f.idle(for: .seconds(900))
         #expect(await f.slots.holders().isEmpty)
         #expect(await rig.phase(builds) == .ready)
+        #expect(f.lines.count("[info] sand.tool-cache tool cache build of github waits: no macOS slot is free of VMs and of what warm runners are owed") == 1)
         await builds.cancelAll(reason: "the stop")
         await f.scheduler.shutdown()
     }
 
-    @Test func aJobThatArrivesDuringTheBuildBootsInTheOtherSlot() async throws {
+    // The build is never ended for a job: a job boots in the other slot, and one that needs the build's slot waits,
+    // with a line at once and every 5 minutes.
+    @Test func aJobThatArrivesDuringTheBuildBootsInTheOtherSlotAndOneThatNeedsItsSlotWaitsAndSaysSo() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()
         await builds.start()
         try await waitUntil("the host work") { await rig.phase(builds) == .ready }
-        let reached = Box(false)
-        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
-            reached.set(true)
-            try await Task.sleep(for: .seconds(60))
-            return succeeded()
-        } }
+        let (reached, gate) = holdAtFinish(rig)
         let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
-        await f.scheduler.tick()
+        try await f.idle()
         try await waitUntil("the build") { reached.get }
 
-        f.demand.setJobs([f.job(1)])
+        f.demand.setJobs([f.job(1, queuedFor: 90), f.job(2, queuedFor: 60)])
         try await f.advance(.seconds(31))
 
         try await f.waitFor("an on-demand VM beside the build") { await f.slots.holders().contains(.onDemand("macos-27-od1")) }
         #expect(await f.slots.holders().contains(.builder(rig.builderVM)))
+        let line = "[info] sand.tool-cache a queued job of ios/app (self-hosted, macos-27) waits for the macOS slot of the tool cache build of github, which sand does not end for a job and cannot suspend now (suspension is not proven on this Mac); it runs at most 90m more"
+        #expect(f.lines.count(line) == 1)
+        try await f.idle(for: .seconds(240))
+        #expect(f.lines.count("waits for the macOS slot of the tool cache build of github") == 1)
+        try await f.idle(for: .seconds(60))
+        #expect(f.lines.count("waits for the macOS slot of the tool cache build of github") == 2)
+        gate.set(true)
+        await builds.cancelAll(reason: "the stop")
+        await f.scheduler.shutdown()
+    }
+
+    // A failed poll cannot show that no job waits, so the Mac does not count as idle.
+    @Test func aPollThatFailsKeepsTheBuildBack() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
+        f.demand.setSucceeds(false)
+
+        try await f.idle(for: .seconds(900))
+
+        #expect(await f.slots.holders().isEmpty)
+        #expect(f.lines.count("[info] sand.tool-cache tool cache build of github waits: the last poll of work is too old to tell that no job waits") == 1)
+        f.demand.setSucceeds(true)
+        try await f.idle()
+        try await f.waitFor("the build once polls succeed again") { await f.slots.holders().contains(.builder(rig.builderVM)) }
+        await builds.cancelAll(reason: "the stop")
+        await f.scheduler.shutdown()
+    }
+
+    // A job its route could boot a VM for keeps the Mac from being idle, and so does the VM booted for it while it
+    // comes up.
+    @Test func aQueuedJobTheSchedulerCouldBootForKeepsTheBuildBack() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
+        f.demand.setJobs([f.job(1)])
+
+        try await f.idle()
+
+        #expect(await !f.slots.holders().contains(.builder(rig.builderVM)))
+        #expect(f.lines.count("[info] sand.tool-cache tool cache build of github waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+        #expect(f.lines.count("[info] sand.tool-cache tool cache build of github waits: VM macos-27-od1 is coming up") == 1)
         await builds.cancelAll(reason: "the stop")
         await f.scheduler.shutdown()
     }
@@ -217,7 +256,7 @@ struct ToolCacheSlotTests {
             return succeeded()
         } }
         let f = try await SchedulerFixture(yaml: Self.yaml(rig), toolCacheBuilds: builds)
-        await f.scheduler.tick()
+        try await f.idle()
         try await waitUntil("the build") { reached.get }
 
         await Drain(handles: [], scheduler: f.scheduler, builds: builds).begin(.reload)
@@ -234,18 +273,6 @@ struct ToolCacheSlotTests {
 
     private static let builderMb = MemoryLimit.counted(8192)
 
-    // Lets the build run until the gate opens, at its last guest step.
-    private func holdAtFinish(_ rig: CycleRig) -> (reached: Box<Bool>, gate: Box<Bool>) {
-        let gate = Box(false)
-        let reached = Box(false)
-        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
-            reached.set(true)
-            while !gate.get { try await Task.sleep(for: .milliseconds(5)) }
-            return succeeded("SAND_TCB unmounted\n")
-        } }
-        return (reached, gate)
-    }
-
     @Test func aBuildInAFreeSlotHoldsItsMemoryCoresAndDiskAllowanceUntilItEndsAndAJobSaysSo() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()
@@ -256,10 +283,10 @@ struct ToolCacheSlotTests {
         let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: 50_000_000_000), tartHome: rig.tartHome)
         let f = try await SchedulerFixture(yaml: Self.yaml(rig, sized: true), memory: memory, hostDisk: disk, toolCacheBuilds: builds)
 
-        await f.scheduler.tick()
+        try await f.idle()
         try await waitUntil("the build in a free slot") { reached.get }
         #expect(await memory.view().holders == [.init(name: rig.builderVM, mb: Self.builderMb, kind: .onDemand, cores: 4)])
-        #expect(await disk.view().freeBytes == 50_000_000_000 - DiskLimit.bootAllowanceBytes)
+        #expect(await disk.view().freeBytes == 50_000_000_000 - Int(ToolCacheBuilds.firstImageBytes) - 8_192 * 1_048_576)
 
         f.demand.setJobs([f.job(1)])
         try await f.advance(.seconds(31))
@@ -301,9 +328,16 @@ struct ToolCacheSlotTests {
         let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: rig.tartHome)
         let f = try await SchedulerFixture(yaml: Self.yaml(rig, sized: true), memory: memory, hostLive: hostLive, hostDisk: disk, toolCacheBuilds: builds)
 
-        await f.scheduler.tick()
-        try await f.settlePolls()
+        try await f.idle()
+        try await f.idle()
         #expect(await f.slots.holders().isEmpty)
+        let why = switch short {
+        case .memory: "the builder needs 8.4 GB of memory, and 8.4 GB of the host.memory budget is free"
+        case .cores: "the builder needs 4 cores, and 3 of the cores for guests are free"
+        case .liveMemory: "the builder needs 8.4 GB of memory, and what is in use outside sand's guests leaves"
+        case .disk: "5.0 GB free on /System/Volumes/Data, and it needs 38.6 GB"
+        }
+        #expect(f.lines.count("[info] sand.tool-cache tool cache build of github waits: \(why)") == 1)
         #expect(await memory?.view().holders.isEmpty ?? true)
         #expect(await disk.view().freeBytes == free)
         #expect(await rig.phase(builds) == .ready)
@@ -413,8 +447,8 @@ struct ToolCacheSlotTests {
             """).path)
     }
 
-    // A script entry's loop is a warm runner of its type, so it builds nothing in its slot, and a config of warm
-    // runners only prepares no build, since builds take only a free slot an on-demand route finds.
+    // A script entry's loop is a warm runner of its type, so it builds nothing in its slot. A config of warm runners
+    // only builds in the slot they are not owed, through a placer of its own that watches their phases.
     @Test func aScriptEntrysLoopBuildsNothingInItsSlot() async throws {
         let rig = try CycleRig()
         let agents = Box(0)
@@ -436,7 +470,7 @@ struct ToolCacheSlotTests {
         #expect(!rig.host.isListed(rig.builderVM))
     }
 
-    @Test func aConfigOfWarmRunnersOnlyPreparesNoBuild() async throws {
+    @Test func aConfigOfWarmRunnersOnlyBuildsThroughAPlacerOfItsOwn() async throws {
         let rig = try CycleRig()
         let config = try scriptConfig(rig)
         let detector = GuestOSDetector(tartHome: rig.tartHome)
@@ -458,7 +492,9 @@ struct ToolCacheSlotTests {
         )
 
         #expect(setup.runners.map(\.config.name) == ["pool-1"])
-        #expect(setup.toolCacheBuilds == nil)
+        #expect(setup.toolCacheBuilds != nil)
+        #expect(setup.toolCachePlacer != nil)
+        #expect(setup.scheduler == nil)
     }
 
     // MARK: sand destroy

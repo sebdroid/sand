@@ -168,6 +168,9 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     let dotComTokenPath: String?
     // Checked against the token at host preparation; not in the fingerprint.
     let env: [String: String]
+    // Counted in the builder's running time from the empty image to the rename; not in the fingerprint, so a change
+    // applies to the next build.
+    let buildTimeout: TimeInterval
 
     // nil for a hand-made image. Parts the validator refuses are left out, since such a config never runs. github
     // starts from GitHub's list and every other cache starts empty.
@@ -189,6 +192,8 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         refresh = definition.refresh.flatMap(Refresh.init) ?? Refresh(Self.defaultRefresh)!
         dotComTokenPath = toolCache.dotComTokenPath
         env = definition.env ?? [:]
+        let timeout = definition.buildTimeout.flatMap(ConfigDuration.init) ?? ConfigDuration(Config.ToolCacheCatalog.defaultBuildTimeout)
+        buildTimeout = TimeInterval(timeout?.seconds ?? 5_400)
         // Steps are not run yet, so a cache only they would fill would be built empty, and an attached empty disk
         // still stops Tart's agent from growing the guest's disk.
         if definition.fillsOnlyBySteps(name: toolCache.name) {
@@ -206,6 +211,18 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
             result[tool] = Array(Set((result[tool] ?? []) + valid)).sorted()
         }
         return result.filter { !$0.value.isEmpty }
+    }
+
+    // A duration as the config writes it: 90m, 3h, 7d.
+    static func durationText(_ seconds: TimeInterval) -> String {
+        let whole = Int(seconds)
+        if whole >= 86_400, whole % 86_400 == 0 {
+            return "\(whole / 86_400)d"
+        }
+        if whole >= 3_600, whole % 3_600 == 0 {
+            return "\(whole / 3_600)h"
+        }
+        return whole % 60 == 0 ? "\(whole / 60)m" : DoctorJobs.describe(.seconds(whole))
     }
 
     var scriptSHA256: String? {

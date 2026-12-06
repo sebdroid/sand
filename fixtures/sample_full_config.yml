@@ -114,7 +114,7 @@ toolCaches:
     script: |
       echo "runs last in the builder VM"
     refresh: 7d            # or never
-    buildTimeout: 90m      # 10m to 6h
+    buildTimeout: 90m      # 10m to 6h, counted while the builder runs; a job may wait this long for its slot
   legacy:                  # a cache of your own starts empty and holds what you add
     tools:
       add:

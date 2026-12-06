@@ -198,7 +198,10 @@ private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
             reason: boot.reason.replacing(#/; [\d.]+ GB of (the )?[\d.]+ GB for guests (now )?left$/#, with: "")
         )
     }
-    return PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)
+    var same = PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)
+    same.wantMacOSSlot = decision.wantMacOSSlot
+    same.waitingForMacOSSlot = decision.waitingForMacOSSlot
+    return same
 }
 
 private func memory(
@@ -372,6 +375,32 @@ struct PickerTests {
 
         #expect(decision.boots.map(\.routeIndex) == [1])
         #expect(reason(decision, job: 1) == "type type0 backs off until \(clock(40)) after 3 failures: tart run failed")
+    }
+
+    // A job holds a tool cache build back only when sand could boot a macOS VM for it if the build did not take the
+    // slot: not one of a parked type, of a refused route, of a route this run does not serve, of a warm-only route,
+    // of a Linux route, or one a runner already serves.
+    @Test func onlyAJobSandCouldBootAMacOSVMForWantsTheSlotABuildWouldTake() {
+        var parked = route(1, type: 1)
+        parked.parked = PickerPark(subject: "type type1", failures: 3, lastError: "boot: the VM got no IP address", until: nil)
+        var refused = route(2, type: 2)
+        refused.refused = "tart refuses vm.hardware.ramGb"
+        let decision = pick(
+            routes: [
+                route(0), parked, refused, route(3, type: 3, served: false), route(4, type: 4, onDemand: false, warm: 1),
+                route(5, type: 5, macOS: false, maxRunners: 2), route(6, type: 6),
+            ],
+            jobs: [
+                job(1, route: 0, age: 90), job(2, route: 1, age: 85), job(3, route: 2, age: 80), job(4, route: 3, age: 75), job(5, route: 4, age: 70),
+                job(6, route: 5, age: 65), job(7, route: 6, age: 60), job(8, route: 0, age: 55),
+            ],
+            runners: [runner("od6", route: 6, idle(for: 5))],
+            free: 1
+        )
+
+        #expect(decision.wantMacOSSlot.map(\.id) == [1, 8])
+        #expect(decision.boots.map(\.job.id).sorted() == [1, 6])
+        #expect(decision.waitingForMacOSSlot.map(\.id) == [8])
     }
 
     @Test func aParkedRouteWaitsWithItsReason() {

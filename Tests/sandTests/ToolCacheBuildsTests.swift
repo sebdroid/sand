@@ -378,6 +378,20 @@ struct ToolCacheBuildsTests {
         #expect(ToolCacheGuard.holder(rig.directory) == nil)
     }
 
+    // MARK: buildTimeout
+
+    // The limit is not in the fingerprint, so a change applies to the next build and rebuilds nothing.
+    @Test func buildTimeoutIs90mByDefaultAndACachesOwnValueOtherwise() throws {
+        let rig = try CycleRig()
+        let byDefault = try #require(ToolCacheBuildSpec(.built(rig.image)))
+        let own = try #require(ToolCacheBuildSpec(.built(rig.image, definition: .init(buildTimeout: "3h"))))
+        #expect(byDefault.buildTimeout == 5_400)
+        #expect(own.buildTimeout == 10_800)
+        #expect(own.fingerprint == byDefault.fingerprint)
+        #expect(ToolCacheBuildSpec.durationText(byDefault.buildTimeout) == "90m")
+        #expect(ToolCacheBuildSpec.durationText(own.buildTimeout) == "3h")
+    }
+
     // MARK: Targets
 
     @Test func oneTargetForEachImageAndOnlyForMacOSVMsThatBuild() {
@@ -389,6 +403,17 @@ struct ToolCacheBuildsTests {
                               toolCache: .built("/images/c.img"))
         let targets = ToolCacheBuilds.targets(vms: [(built, nil), (built, nil), (handMade, nil), (linux, nil)], guest: { $0.guestOverride }, token: { _ in nil })
         #expect(targets.map(\.image) == ["/images/a.img"])
+    }
+
+    // A cache only warm VMs take is built too, in a slot no warm runner is owed, and its images count as warm only.
+    @Test func aCacheOnlyWarmVMsTakeIsATarget() {
+        let warm = Config.VM(source: .init(type: .local, image: nil, name: "warm"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
+                             toolCache: .built("/images/warm.img"))
+        let onDemand = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
+                                 toolCache: .built("/images/a.img"))
+        let targets = ToolCacheBuilds.targets(vms: [(onDemand, nil)], warm: [(warm, nil)], guest: { _ in .macos }, token: { _ in nil })
+        #expect(targets.map(\.image) == ["/images/a.img", "/images/warm.img"])
+        #expect(targets.last?.warmSources == ["warm"])
     }
 
     @Test func everyCacheAVMTakesIsATargetTheDefaultGithubIncluded() {

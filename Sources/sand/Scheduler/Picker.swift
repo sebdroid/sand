@@ -307,6 +307,11 @@ struct PickerDecision: Sendable, Equatable {
     let waiting: [Waiting]
     // Oldest job first, one entry for each image.
     let imageWaits: [ImageWait]
+    // Jobs a served, on-demand, macOS route that is neither parked nor refused could boot a VM for, which no runner
+    // serves or has likely taken: each would take a macOS slot a tool cache build might want.
+    var wantMacOSSlot: [QueuedJob] = []
+    // Of those, the ones this pass left waiting for a free macOS slot.
+    var waitingForMacOSSlot: [QueuedJob] = []
 }
 
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
@@ -324,12 +329,17 @@ enum Picker {
         var pass = PickerPass(input)
         pass.assignSupply()
         pass.cancelTakes()
+        let wantMacOSSlot = pass.unmet.filter(\.route.countsAsMacOS).map(\.job.job)
         pass.boot()
+        let waitingForMacOSSlot = pass.unmet.filter { $0.route.countsAsMacOS && pass.waitsForSlot($0.job, $0.route) }.map(\.job.job)
         pass.explainWaits()
         let stops = pass.stops()
         let order = Dictionary(pass.jobs.enumerated().map { ($1.job.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = pass.waiting.sorted { (order[$0.jobID] ?? 0) < (order[$1.jobID] ?? 0) }
-        return PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: pass.imageWaits)
+        var decision = PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: pass.imageWaits)
+        decision.wantMacOSSlot = wantMacOSSlot
+        decision.waitingForMacOSSlot = waitingForMacOSSlot
+        return decision
     }
 }
 
@@ -824,6 +834,10 @@ private struct PickerPass {
             return "Linux"
         }
         return "Linux, \(tightest.count) of \(tightest.cap)"
+    }
+
+    func waitsForSlot(_ job: PickerJob, _ route: PickerRoute) -> Bool {
+        blockers(job, route).contains { if case .slot = $0 { true } else { false } }
     }
 
     private func blockers(_ job: PickerJob, _ route: PickerRoute) -> [Blocker] {

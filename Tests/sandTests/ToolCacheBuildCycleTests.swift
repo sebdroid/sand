@@ -721,23 +721,127 @@ struct ToolCacheBuildCycleTests {
         #expect(rig.lines.count("tool cache build: stopped part way at tool 1; \(record.newImage) and its build record stay, so the next build picks it up") == 1)
     }
 
-    @Test func aBuildThatHangsIsStoppedAtItsDeadline() async throws {
+    // MARK: buildTimeout
+
+    // A clock that stands still until the test moves it from inside a step, so the build's limit passes without
+    // waiting for it and a slow machine adds nothing to the times.
+    private func movableClock(_ rig: CycleRig, limit: String? = nil, script: String? = nil) -> (cycle: ToolCacheBuildCycle, ahead: Box<Duration>) {
+        let ahead = Box(Duration.zero)
+        var environment = rig.environment()
+        let start = ContinuousClock.now
+        environment.clock = { start + ahead.get }
+        var target = rig.target
+        target = ToolCacheBuildTarget(
+            spec: ToolCacheBuildSpec(.built(rig.image, definition: .init(script: script, buildTimeout: limit)))!, sources: target.sources
+        )
+        return (ToolCacheBuildCycle(target: target, environment: environment), ahead)
+    }
+
+    @Test func aBuildPastItsBuildTimeoutIsEndedAndRecordedWithItsLine() async throws {
         let rig = try CycleRig()
-        rig.answers.update { $0["SAND_TCB_STEP=python"] = { _ in
+        try rig.oldImage()
+        let (cycle, ahead) = movableClock(rig, limit: "10m")
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            ahead.set(.seconds(601))
             try await Task.sleep(for: .seconds(60))
             return succeeded()
         } }
-        var limits = ToolCacheLimits()
-        limits.whole = 0.5
-        do {
-            _ = try await rig.build(limits: limits)
-            Issue.record("expected the build to fail")
-        } catch let failure as ToolCacheBuildFailure {
-            #expect(failure.step == "build")
-            #expect(failure.reason.hasPrefix("the build did not finish within"))
+        let prepared = try await cycle.prepare(previous: nil)
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
         }
+        #expect(failure?.step == "install Node 22.23.5")
+        #expect(failure?.reason == "passed its 10m limit")
+        #expect(rig.lines.count("[warning] host.slot tool cache build of github (macos-arm64) passed its 10m limit at install Node 22.23.5 and was ended; raise toolCaches.github.buildTimeout if the build is healthy but slow") == 1)
         #expect(!rig.host.isListed(rig.builderVM))
         #expect(rig.leftovers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
+        #expect(try String(contentsOfFile: rig.image, encoding: .utf8) == "old image")
+    }
+
+    // The downloads hold no place, so the limit counts only from the empty image on.
+    @Test func theDownloadsBeforeThePlaceDoNotCountTowardTheLimit() async throws {
+        let rig = try CycleRig()
+        let (cycle, ahead) = movableClock(rig, limit: "10m")
+        let prepared = try await cycle.prepare(previous: nil)
+        ahead.set(.seconds(3_600))
+
+        let lock = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+
+        #expect(lock.buildTimeout == 600)
+        #expect((lock.runningSeconds ?? 0) < 600)
+    }
+
+    // A build picked up from its record goes on with the running time the stopped one left.
+    @Test func aPickedUpBuildCountsTheRunningTimeItsRecordLeft() async throws {
+        let rig = try CycleRig()
+        let (cycle, ahead) = movableClock(rig, limit: "10m")
+        let reached = Box(false)
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in
+            guard call == 1 else {
+                return succeeded("SAND_TCB installed Tool 1.0 4\n")
+            }
+            reached.set(true)
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let prepared = try await cycle.prepare(previous: nil)
+        let base = rig.base
+        let first = Task { try await cycle.build(prepared, base: base, slot: "in a free macOS slot") }
+        try await waitUntil("the first build at its first tool") { reached.get }
+        ahead.set(.seconds(500))
+        first.cancel()
+        _ = try? await first.value
+        let left = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        #expect(left.runningSeconds >= 500)
+
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            ahead.set(.seconds(500 + 101))
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let again = try await cycle.prepare(previous: nil)
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(again, base: base, slot: "in a free macOS slot")
+        }
+        #expect(failure?.reason == "passed its 10m limit")
+    }
+
+    // The fixed 30 minute script limit is gone: a script has what is left of buildTimeout.
+    @Test func aScriptHasNoLimitOfItsOwnBeyondBuildTimeout() async throws {
+        let rig = try CycleRig()
+        let (cycle, ahead) = movableClock(rig, limit: "3h", script: "sleep 3600")
+        rig.answers.update { $0["export SAND_TOOL_CACHE_VOLUME="] = { _ in
+            ahead.set(.seconds(3_600))
+            return succeeded()
+        } }
+        let prepared = try await cycle.prepare(previous: nil)
+
+        let lock = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+
+        #expect(lock.buildTimeout == 10_800)
+        #expect(rig.lines.count("tool cache build: script finished") == 1)
+    }
+
+    @Test func aGoodBuildSaysItsTimeAgainstItsLimitAndWarnsPastThreeQuarters() async throws {
+        let rig = try CycleRig()
+        let (cycle, ahead) = movableClock(rig, limit: "10m")
+        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
+            ahead.set(.seconds(451))
+            return succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n")
+        } }
+        let prepared = try await cycle.prepare(previous: nil)
+
+        _ = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+
+        #expect(rig.lines.count("tool cache build: done in 7m 31s of its 10m limit: github macos-arm64 (2.9 GB used); VMs that boot from now on get it") == 1)
+        #expect(rig.lines.count("tool cache build: downloads took ") == 1)
+        #expect(rig.lines.count("[warning] host.slot tool cache build of github took 7m 31s of its 10m limit; raise toolCaches.github.buildTimeout before a slower build reaches it") == 1)
+
+        let quick = try CycleRig()
+        _ = try await quick.build()
+        #expect(quick.lines.count("of its 90m limit: github macos-arm64") == 1)
+        #expect(quick.lines.count("raise toolCaches.github.buildTimeout before") == 0)
     }
 
     @Test func theBuilderIsStoppedWhenTheHostsDiskRunsLow() async throws {

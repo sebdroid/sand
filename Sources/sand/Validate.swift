@@ -53,7 +53,8 @@ struct Validate: ParsableCommand {
             }
         }
         if !failed {
-            for block in [RouteTable.runnerCacheLines(config, only: only), RouteTable.toolCacheLines(config, only: only, guest: detector.guest(for:))] where !block.isEmpty {
+            let notes = unbuildable(config, detector: detector).filter { !$0.isWarning }.map { "- [info] \($0.text)" }
+            for block in [RouteTable.runnerCacheLines(config, only: only), RouteTable.toolCacheLines(config, only: only, guest: detector.guest(for:)) + notes] where !block.isEmpty {
                 print("")
                 block.forEach { print($0) }
             }
@@ -64,7 +65,10 @@ struct Validate: ParsableCommand {
     }
 
     // This Mac's memory in use outside sand's guests, or for another Mac what an idle one held in testing.
-    func issues(_ config: Config, path: String, detector: GuestOSDetector, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
+    func issues(
+        _ config: Config, path: String, detector: GuestOSDetector, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading(),
+        stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+    ) -> [ConfigValidationIssue] {
         let validator = ConfigValidator(detector: detector)
         var host = HostFacts.thisMac
         if let hostMemoryGb {
@@ -80,6 +84,16 @@ struct Validate: ParsableCommand {
             + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)
             + ConfigValidator.diskIssues(config, only: only, detector: detector, reading: diskReading)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
+            + unbuildable(config, detector: detector, stateDirectory: stateDirectory).filter(\.isWarning).map { .init(severity: .warning, message: $0.text) }
+    }
+
+    // Worked out from the images, their lock files and the facts files, with no network, as sand run and sand doctor do.
+    func unbuildable(
+        _ config: Config, detector: GuestOSDetector, stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+    ) -> [ToolCacheBuilds.Unbuildable] {
+        ToolCacheBuilds.unbuildable(
+            config: config, only: only, guest: detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: detector, now: Date()
+        )
     }
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.

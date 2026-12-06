@@ -148,6 +148,7 @@ struct RunSetup: Sendable {
     let keys: GitHubAppKeys
     var scriptInputs = ScriptInputs()
     var toolCacheBuilds: ToolCacheBuilds? = nil
+    var toolCachePlacer: ToolCacheBuildPlacer? = nil
     var parks: TypeParks? = nil
     var parkFile: ParkFile? = nil
 
@@ -324,6 +325,16 @@ struct RunSetup: Sendable {
                 stateDirectory: stateDirectory
             )
         }
+        let toolCachePlacer = toolCacheBuilds.map { builds in
+            ToolCacheBuildPlacer(
+                builds: builds,
+                bases: ToolCacheBuildPlacer.bases(routes: (try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? [], warm: plan.warm.map(\.config)),
+                slots: slots, memory: memory, hostLive: hostLive, hostDisk: hostDisk,
+                tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"), pullGate: hostDisk), guestDetector: guestDetector,
+                countsForeign: !plan.servesOnDemand, linuxWarm: Set(plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .linux }.map(\.name)),
+                logger: makeLogger("sand.tool-cache")
+            )
+        }
         var session: URLSessionProtocol?
         var shared: GitHubRegistrations?
         if records != nil || warmStart.needsOthers(apps: apps) {
@@ -386,7 +397,7 @@ struct RunSetup: Sendable {
                     guestDetector: guestDetector,
                     logger: makeLogger,
                     sshFiles: sshFiles,
-                    toolCacheBuilds: toolCacheBuilds,
+                    toolCachePlacer: plan.servesOnDemand ? toolCachePlacer : nil,
                     toolCacheAttachment: toolCacheAttachment
                 ),
                 parks: parks,
@@ -402,6 +413,8 @@ struct RunSetup: Sendable {
                 budgets[key] = RunBudget(limit: stopAfter, finished: carriedRuns[key] ?? 0)
             }
         }
+        // With no on-demand route served, the placer watches the warm runners' phases itself.
+        let warmObserver: RunnerObserver? = if plan.servesOnDemand { scheduler } else if let toolCachePlacer { toolCachePlacer } else { scheduler }
         var runners: [Runner] = []
         var warmSlots: [WarmSlot] = []
         var handles: [WarmDrainHandle] = []
@@ -464,7 +477,7 @@ struct RunSetup: Sendable {
                 hostLive: hostLive,
                 hostDisk: hostDisk,
                 guestDetector: guestDetector,
-                observer: scheduler,
+                observer: warmObserver,
                 drain: handle,
                 leftovers: leftovers,
                 registrations: registrations,
@@ -507,13 +520,15 @@ struct RunSetup: Sendable {
             keys: keys,
             scriptInputs: scriptInputs,
             toolCacheBuilds: toolCacheBuilds,
+            // A scheduler without an on-demand route ends once the records it settles are done, so the placer runs on its own.
+            toolCachePlacer: plan.servesOnDemand ? nil : toolCachePlacer,
             parks: parks,
             parkFile: parkFile
         )
     }
 
-    // One build target for each image the served on-demand macOS VMs build, holding what every served macOS VM that
-    // takes it calls for. actions.add is read with the App of each runner that clones the image, through the
+    // One build target for each image the served macOS VMs build, warm or on demand, holding what every one of them
+    // that takes it calls for. actions.add is read with the App of each runner that clones the image, through the
     // installation token its GitHubService already mints.
     static func makeToolCacheBuilds(
         config: Config,
@@ -524,11 +539,11 @@ struct RunSetup: Sendable {
         environment: ToolCacheBuildEnvironment,
         stateDirectory: URL
     ) -> ToolCacheBuilds? {
-        // Builds take only a free slot, which the scheduler finds for an on-demand route that takes the cache.
         let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
         let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
+        let warm = RunPlan(config: config, only: only, guest: guest).warm.map { ($0.config.vm, $0.config.provisioner.github) }
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
-        let targets = ToolCacheBuilds.targets(vms: vms, alsoServed: served.filter { !$0.onDemand }.map(\.runnerConfig.vm), guest: guest) { github in
+        let targets = ToolCacheBuilds.targets(vms: vms, warm: warm, guest: guest) { github in
             guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
                 return nil
             }
@@ -537,7 +552,11 @@ struct RunSetup: Sendable {
         guard !targets.isEmpty else {
             return nil
         }
-        return ToolCacheBuilds(targets: targets, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory))
+        let facts = environment.facts
+        let detector = environment.guestDetector
+        return ToolCacheBuilds(targets: targets, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {
+            ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: facts, detector: detector, now: environment.now())
+        })
     }
 
     // After the runners are stopped, so the state file was flushed under the lock.
@@ -557,8 +576,13 @@ struct RunSetup: Sendable {
     func run() async throws {
         if let toolCacheBuilds {
             let scheduler = self.scheduler
+            let placer = toolCachePlacer
             await toolCacheBuilds.setOnReady {
-                Task { await scheduler?.step() }
+                if let placer {
+                    placer.kick()
+                } else {
+                    Task { await scheduler?.step() }
+                }
             }
             Task { await toolCacheBuilds.start() }
         }
@@ -591,6 +615,10 @@ struct RunSetup: Sendable {
         let runners = self.runners
         let scheduler = self.scheduler
         let servesOnDemand = self.servesOnDemand
+        let placing = toolCachePlacer.map { placer in Task { await placer.run() } }
+        defer {
+            placing?.cancel()
+        }
         try await withThrowingTaskGroup(of: Void.self) { group in
             for runner in runners {
                 group.addTask {

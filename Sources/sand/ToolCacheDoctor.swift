@@ -26,18 +26,25 @@ struct ToolCacheDoctor: Sendable {
                 takers[cache.image, default: []].append(vm.source)
             }
         }
+        let unbuildable = ToolCacheBuilds.unbuildable(
+            config: config, only: [], guest: disk.detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: disk.detector, now: now()
+        )
         for cache in vms.flatMap(\.resolvedToolCaches) {
             guard let spec = ToolCacheBuildSpec(cache), seen.insert(spec.image).inserted else {
                 continue
             }
-            let result = describe(spec, root: root, sources: takers[spec.image] ?? [])
+            let result = describe(spec, root: root, sources: takers[spec.image] ?? [], unbuildable: unbuildable.first { $0.name == spec.name })
             lines += result.lines
             issues += result.issues
         }
         return (lines, issues)
     }
 
-    private func describe(_ spec: ToolCacheBuildSpec, root: URL, sources: [Config.VMSource]) -> (lines: [String], issues: [ConfigValidationIssue]) {
+    static let notBuiltYet = "not built yet; sand builds it at the next idle moment with a free macOS slot, once for 5 minutes no job its on-demand runner types could take is queued, no macOS VM is coming up and no other build runs; or now with sand prepare while sand is stopped"
+
+    private func describe(
+        _ spec: ToolCacheBuildSpec, root: URL, sources: [Config.VMSource], unbuildable: ToolCacheBuilds.Unbuildable?
+    ) -> (lines: [String], issues: [ConfigValidationIssue]) {
         let image = spec.image
         let files = ToolCacheFiles(image: image)
         let prefix = "tool cache image \(image):"
@@ -57,15 +64,22 @@ struct ToolCacheDoctor: Sendable {
                 lockFile = lock
                 if lock.image.inode != identity.inode {
                     lines.append("\(prefix) was replaced by hand (its lock file describes another file); sand uses it as it is and never builds over it")
-                } else if lock.fingerprint != spec.fingerprint {
+                } else if lock.fingerprint != spec.fingerprint, unbuildable == nil {
                     lines.append("\(prefix) the config changed since the last build; sand rebuilds it")
                 } else {
                     lines.append("\(prefix) \(Self.built(lock, refresh: spec.refresh))")
                     lines += leftOut(lock, sources: sources).map { "\(prefix) \($0)" }
                 }
             }
-        } else {
-            lines.append("\(prefix) not built yet; the first build starts when sand runs and a macOS slot is free")
+        } else if unbuildable == nil {
+            lines.append("\(prefix) \(Self.notBuiltYet)")
+        }
+        if let unbuildable, ToolCacheGuard.holder(directory) == nil {
+            if unbuildable.isWarning {
+                issues.append(.init(severity: .warning, message: unbuildable.text))
+            } else {
+                lines.append(unbuildable.text)
+            }
         }
         if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed {
             var line = "\(prefix) last build failed at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded")"
@@ -189,6 +203,13 @@ struct ToolCacheDoctor: Sendable {
             archives += " (\(counts.joined(separator: ", ")))"
         }
         let next = refresh.seconds.map { "next refresh check \(date(lock.checkedAt.addingTimeInterval(TimeInterval($0))))" } ?? "refresh: never"
-        return "built \(date(lock.builtAt)) from \(from): \(lock.toolSummary); \(archives); \(next)"
+        var took = ""
+        if let running = lock.runningSeconds, let limit = lock.buildTimeout {
+            took = " in \(DoctorJobs.describe(.seconds(Int(running)))) of a \(ToolCacheBuildSpec.durationText(TimeInterval(limit))) limit"
+            if let downloads = lock.downloadSeconds {
+                took += " (downloads \(DoctorJobs.describe(.seconds(Int(downloads)))))"
+            }
+        }
+        return "built \(date(lock.builtAt))\(took) from \(from): \(lock.toolSummary); \(archives); \(next)"
     }
 }
