@@ -28,6 +28,9 @@ final class ScriptLoop: Sendable {
         budget: RunBudget? = nil,
         slots: MacOSSlots? = nil,
         vmName: String = "pool-1",
+        hardware: Config.Hardware? = nil,
+        memory: MemoryBudget? = nil,
+        hostDisk: HostDisk? = nil,
         command: (@Sendable (_ number: Int) async throws -> ProcessResult)? = nil
     ) throws {
         lines = try LogLines()
@@ -76,11 +79,11 @@ final class ScriptLoop: Sendable {
             throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "", command: ["ssh"])
         }
         let quiet = Logger(label: "test", minimumLevel: .critical)
-        let tart = Tart(processRunner: host, logger: quiet)
+        let tart = Tart(processRunner: host, logger: quiet, pullGate: hostDisk)
         let config = Config.RunnerConfig(
             name: vmName,
             vm: Config.VM(
-                source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+                source: .init(type: .local, image: nil, name: "golden"), hardware: hardware, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
                 guest: slots == nil ? "linux" : "macos"
             ),
             provisioner: .init(
@@ -117,6 +120,8 @@ final class ScriptLoop: Sendable {
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
             macOSSlots: slots,
+            memory: memory,
+            hostDisk: hostDisk,
             drain: handle,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
             scriptInput: self.secrets,
@@ -243,6 +248,62 @@ struct ScriptEntryRunTests {
         #expect(await loop.handle.completedRuns == 2)
         task.cancel()
         _ = await task.result
+    }
+
+    // MARK: Host limits
+
+    // Counted as a warm runner of its type is: memory at 1.05 times and cores in the ledger, a disk allowance from the
+    // boot until the command starts, and all of it given back when the loop ends under stopAfter.
+    @Test func aScriptEntrysVMHoldsItsMemoryCoresAndDiskAsAWarmRunnerDoesAndALoopThatEndsUnderStopAfterGivesThemBack() async throws {
+        let gib = DiskLimit.bootAllowanceBytes
+        let free = 50 * gib
+        let memory = MemoryBudget(budgetMb: 16384, coreBudget: 6, warmReservations: [("pool-1", MemoryLimit.counted(4096))], warmCores: ["pool-1": 2])
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: TemporaryFolders.path("tart"))
+        let loop = try ScriptLoop(
+            budget: RunBudget(limit: 2),
+            hardware: Config.Hardware(ramGb: 4, cpuCores: 2, display: nil, audio: nil),
+            memory: memory,
+            hostDisk: disk
+        )
+        let pending = EventLog()
+        loop.host.onTart("clone") { _ in pending.append("free \(await disk.view().freeBytes)") }
+        let task = loop.start()
+
+        let first = try await loop.session(1)
+        #expect(await memory.view().holders == [.init(name: "pool-1", mb: 4301, kind: .warm, cores: 2)])
+        #expect(await memory.view().freeCores == 4)
+        #expect(await disk.view().freeBytes == free)
+        first.end(exitCode: 0)
+        try await loop.session(2).end(exitCode: 0)
+        try await task.value
+
+        #expect(pending.entries == ["free \(free - gib)", "free \(free - gib)"])
+        #expect(await memory.view().holders.isEmpty)
+        #expect(await memory.view().freeCores == 6)
+        #expect(await memory.view().freeMb == 16384)
+        #expect(await disk.view().freeBytes == free)
+    }
+
+    @Test func aLoopParkedForMemoryGivesItsClaimBackSoTheTypesOtherLoopRunsEveryRun() async throws {
+        let budget = RunBudget(limit: 2)
+        let parked = try ScriptLoop(
+            budget: budget,
+            hardware: Config.Hardware(ramGb: 32, cpuCores: nil, display: nil, audio: nil),
+            memory: MemoryBudget(budgetMb: 16384, warmReservations: [("pool-1", MemoryLimit.counted(32 * 1024))])
+        )
+        let other = try ScriptLoop(budget: budget, vmName: "pool-2")
+        let waiting = parked.start()
+        try await waitUntil("the parking line") { parked.lines.count("pool-1 needs 33.6 GB, more than the 16 GB for guests on this Mac") == 1 }
+
+        let running = other.start()
+        try await other.session(1).end(exitCode: 0)
+        try await other.session(2).end(exitCode: 0)
+        try await running.value
+
+        #expect(await budget.finished == 2)
+        #expect(parked.log.count("tart clone") == 0)
+        waiting.cancel()
+        _ = await waiting.result
     }
 
     // MARK: Secrets

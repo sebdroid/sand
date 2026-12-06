@@ -272,6 +272,11 @@ struct ConfigTests {
         #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB"))))
         #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB"))))
         #expect(types.coreLimit(on: HostFacts(physicalMb: 24576, cores: 8))?.budget == 6)
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        let plan = MemoryPlan(config: types, detector: detector, limit: try #require(types.memoryLimit(on: HostFacts(physicalMb: 24576))))
+        #expect(plan.warm.map(\.name) == ["mac-burst", "macos-26-warm1", "buildkite-1"])
+        #expect(plan.warm.map(\.group) == ["mac-burst", "macos-26", "buildkite"])
+        #expect(CorePlan(config: types, detector: detector, host: HostFacts(physicalMb: 24576, cores: 8)).warm.map(\.cores) == [nil, 6, 4])
         #expect(try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_sizing.yml").path).coreLimit(on: HostFacts(physicalMb: 24576, cores: 8)) == nil)
     }
 }

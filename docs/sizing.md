@@ -20,7 +20,7 @@ A route boots only when every cap that applies to it has room.
 
 ## Host limits
 
-sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest, times 1.05. A macOS guest took within about 35 MiB of its size in testing, so the factor is a margin. Warm VMs count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 4.2 GB for ubuntu on work, but 2.5 GB is in use outside sand's guests on this Mac, which leaves 19.5 GB for guests now with host.memory.reserve 2 GB on top, and 16.8 GB of it is held by VMs that stay; it waits until that drops`. The oldest job that waits only for memory or cores goes first, so younger jobs wait behind it.
+sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest, times 1.05. A macOS guest took within about 35 MiB of its size in testing, so the factor is a margin. Warm VMs, those of `script` entries included, count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 4.2 GB for ubuntu on work, but 2.5 GB is in use outside sand's guests on this Mac, which leaves 19.5 GB for guests now with host.memory.reserve 2 GB on top, and 16.8 GB of it is held by VMs that stay; it waits until that drops`. The oldest job that waits only for memory or cores goes first, so younger jobs wait behind it.
 
 The `host` section sets the limits. `host.memory.reserve` keeps memory back on top of what macOS and other apps use, and defaults to 2GB. `host.memory.use` caps what guests are given together, as a size or a share of the Mac. `host.memory: unlimited` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
 
@@ -71,7 +71,7 @@ sand logs such a refusal once as an error that names the key to change, such as 
 
 ## Working out a config for a host
 
-For the most runners of each type that can run at once, add up the memory and the cores that each guest is given, and the full disk of each guest. `sand validate` and `sand doctor` show these sums for the Mac they run on. The most VMs of a type that can run at once is its `maxRunners`, or fewer when the caps of the servers that offer it are lower, and macOS VMs of every type together never number more than two.
+For the most runners of each type that can run at once, add up the memory and the cores that each guest is given, and the full disk of each guest. `sand validate` and `sand doctor` show these sums for the Mac they run on. The most VMs of a type that can run at once is its `maxRunners`, or fewer when the caps of the servers that offer it are lower, and macOS VMs of every type together never number more than two. Each warm VM of a `script` entry adds its runner type's sizes on top, outside the type's `maxRunners`.
 
 Here is a made-up config for a Mac with 8 cores and 24 GB of memory, with macOS runners at 6 GB and smaller Linux runners. It leaves out network settings. On an EC2 Mac, add the `run` line from the [example in ec2-mac.md](ec2-mac.md#an-example-config) to both types.
 
