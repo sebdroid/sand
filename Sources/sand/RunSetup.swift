@@ -149,6 +149,7 @@ struct RunSetup: Sendable {
     var scriptInputs = ScriptInputs()
     var toolCacheBuilds: ToolCacheBuilds? = nil
     var toolCachePlacer: ToolCacheBuildPlacer? = nil
+    var reloadBuilds: ReloadBuilds? = nil
     var parks: TypeParks? = nil
     var parkFile: ParkFile? = nil
 
@@ -535,6 +536,7 @@ struct RunSetup: Sendable {
             toolCacheBuilds: toolCacheBuilds,
             // A scheduler without an on-demand route ends once the records it settles are done, so the placer runs on its own.
             toolCachePlacer: plan.servesOnDemand ? nil : toolCachePlacer,
+            reloadBuilds: toolCacheBuilds.map { ToolCacheReloadBuilds(builds: $0, only: only, guest: guest) },
             parks: parks,
             parkFile: parkFile
         )
@@ -553,11 +555,8 @@ struct RunSetup: Sendable {
         stateDirectory: URL,
         mode: ToolCacheBuilds.Mode = .serve
     ) -> ToolCacheBuilds? {
-        let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
-        let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
-        let warm = RunPlan(config: config, only: only, guest: guest).warm.map { ($0.config.vm, $0.config.provisioner.github) }
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
-        let targets = ToolCacheBuilds.targets(vms: vms, warm: warm, guest: guest) { github in
+        let targets = ToolCacheBuilds.targets(config: config, only: only, guest: guest) { github in
             guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
                 return nil
             }

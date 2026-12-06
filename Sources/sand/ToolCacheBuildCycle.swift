@@ -82,6 +82,8 @@ struct ToolCacheLimits: Sendable {
     var poll: TimeInterval = 5
     var command: TimeInterval = 10
     var pollFailures = 12
+    // How long a drain to stop waits for the build under way to be suspended before it stops it part way instead.
+    var drainSuspend: TimeInterval = 180
     // Below this the builder is stopped: a full host disk shows in the guest only as write errors.
     var minimumFree: Int64 = 2_000_000_000
     var margin: Int64 = 10_000_000_000
@@ -544,6 +546,7 @@ struct ToolCacheBuildCycle: Sendable {
         defer {
             control?.end()
         }
+        control?.countRunning { writer.runningSeconds }
         do {
             let lock = try await withinLimit(limit, writer: writer, step: { current.name }) { [cycle] in
                 let pickup = cycle.pickable(prepared)
@@ -984,8 +987,12 @@ struct ToolCacheBuildCycle: Sendable {
         do {
             _ = try await order.suspend(builder, tartRun: session.tartRun)
         } catch {
-            let reason = (error as? ToolCacheSuspension.SuspendFailure)?.reason ?? error.localizedDescription
             writer.resume()
+            // A stop during the suspend is a stop, not a suspend that failed.
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
+            let reason = (error as? ToolCacheSuspension.SuspendFailure)?.reason ?? error.localizedDescription
             suspension.store.markUnavailable(key, reason: "a suspend failed: \(reason)", now: environment.now())
             logger.warning("tool cache build of \(name): the suspend failed (\(reason)); sand stops the build part way, picks it up from its record, and suspends no more \(key.subject) on this Mac until sand, Tart or macOS changes")
             control.answer(.stopped(reason))

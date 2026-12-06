@@ -9,13 +9,15 @@ struct DrainStatus: Sendable, Equatable {
     var leftoverJobs = 0
     // Recorded runners this process cannot act on, which stay for the next start. They never hold the drain up.
     var leftBehind = 0
+    // A tool cache build being suspended for a drain to stop, whose builder the stop that follows must not cut off.
+    var suspendingBuilds = 0
 
     var runningJobs: Int {
         warmJobs + onDemandJobs
     }
 
     var quiet: Bool {
-        runningJobs == 0 && waitingForGitHub == 0 && stopping == 0
+        runningJobs == 0 && waitingForGitHub == 0 && stopping == 0 && suspendingBuilds == 0
     }
 }
 
@@ -79,7 +81,7 @@ actor Drain: ReloadDrain {
         }
         draining = true
         self.purpose = purpose
-        await builds?.cancelAll(reason: self.purpose.goal)
+        await builds?.cancelAll(reason: self.purpose.goal, suspend: self.purpose == .stop)
         await scheduler?.beginDrain(purpose: self.purpose)
         for handle in handles {
             await handle.drain(purpose: self.purpose)
@@ -106,6 +108,7 @@ actor Drain: ReloadDrain {
 
     func status() async -> DrainStatus {
         var status = await scheduler?.drainStatus() ?? DrainStatus()
+        status.suspendingBuilds = await builds?.suspending ?? 0
         for handle in handles {
             switch await handle.advance() {
             case .quiet:

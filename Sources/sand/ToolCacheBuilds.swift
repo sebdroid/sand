@@ -70,6 +70,9 @@ actor ToolCacheBuilds {
         var buildTask: Task<Void, Never>?
         // How the placer asks the build under way to give its place to a job.
         var control: ToolCacheSuspendControl?
+        // The image the builder boots from, and when the build took its place.
+        var base: String?
+        var claimedAt: ContinuousClock.Instant?
         var said: Set<String> = []
         // The image and lock file a due decision was made from.
         var basis: String?
@@ -92,7 +95,13 @@ actor ToolCacheBuilds {
     private var prepareTask: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var draining = false
+    // A reload waits for the build under way: no host work starts and no build takes a place meanwhile.
+    private var held = false
     private var started = false
+    // A drain to stop that suspends the build under way, which the drain waits for.
+    private var settling: Task<Void, Never>?
+    // A builder an earlier sand left suspended counts the time this process serves toward its 24 hours, from here.
+    private var suspendedSince: [String: Date] = [:]
     private let elsewherePoll: TimeInterval
     private let majorsPoll: TimeInterval
     private let factsPoll: TimeInterval
@@ -198,6 +207,7 @@ actor ToolCacheBuilds {
         started = true
         let fingerprints = targets.mapValues(\.target.spec.fingerprint)
         await leftovers.cleanAll(listed: nil) { fingerprints[$0].map { .matching($0) } ?? .nothing }
+        noteSuspended()
         sayUnbuildable()
         repeatUnbuildable()
         await decideAll()
@@ -254,6 +264,12 @@ actor ToolCacheBuilds {
         let now = environment.now()
         let spec = state.target.spec
         let fingerprint = spec.fingerprint
+        // The build a reload or a stop left suspended is wanted as it is, whatever the image in place says.
+        if let record = ToolCacheBuildRecord.read(state.target.files.buildRecord), record.suspended, record.fingerprint == fingerprint {
+            state.phase = .due("its build was suspended part way")
+            targets[image] = state
+            return
+        }
         guard let identity = toolCacheFileIdentity(image) else {
             state.phase = backoff(image, fingerprint: fingerprint, now: now) ?? .due("missing")
             targets[image] = state
@@ -389,7 +405,7 @@ actor ToolCacheBuilds {
     // MARK: Preparing, one target at a time
 
     private func kickPrepare() {
-        guard mode == .serve, prepareTask == nil, !draining else {
+        guard mode == .serve, prepareTask == nil, !draining, !held else {
             return
         }
         // No build can take a slot while this config serves, so its downloads would only wait; sand prepare builds it.
@@ -483,7 +499,7 @@ actor ToolCacheBuilds {
             if let previous, previous.fingerprint == prepared.plan.fingerprint, previous.contentKey == prepared.contentKey,
                toolCacheFileIdentity(image)?.inode == previous.image.inode {
                 cycle.discard(prepared)
-                keep(image, lock: previous, plan: prepared.plan)
+                await keep(image, lock: previous, plan: prepared.plan)
                 return
             }
             guard !draining, !Task.isCancelled else {
@@ -506,7 +522,7 @@ actor ToolCacheBuilds {
     // A refresh check cannot know the minimum macOS of a version that is new since the last build, so such a version
     // makes the build due; once its download shows that no served macOS runs it, the image already holds what a build
     // would install, and only the lock file learns what changed.
-    private func keep(_ image: String, lock: ToolCacheLock, plan: ToolCachePlan) {
+    private func keep(_ image: String, lock: ToolCacheLock, plan: ToolCachePlan) async {
         var lock = lock
         let builderSkips = lock.skipped.filter { skip in
             !plan.skipped.contains { $0.what == skip.what } && plan.tools.contains { "\($0.tool.title) \($0.version)" == skip.what }
@@ -524,10 +540,7 @@ actor ToolCacheBuilds {
         try? lock.write(to: files.lockFile)
         try? ToolCacheAttempt.remove(directory(image))
         if let stopped = ToolCacheBuildRecord.read(files.buildRecord) {
-            if files.isNewImage(URL(fileURLWithPath: stopped.newImage).lastPathComponent) {
-                unlink(stopped.newImage)
-            }
-            ToolCacheBuildRecord.remove(files.buildRecord)
+            await discard(stopped, of: image)
         }
         releaseGuard(image)
         let next = targets[image]?.target.spec.refresh.seconds.map { lock.checkedAt.addingTimeInterval(TimeInterval($0)) }
@@ -584,7 +597,7 @@ actor ToolCacheBuilds {
     }
 
     var factsWanted: [Config.VMSource] {
-        guard !draining else {
+        guard !draining, !held else {
             return []
         }
         var wanted: [Config.VMSource] = []
@@ -625,7 +638,7 @@ actor ToolCacheBuilds {
 
     // A free slot the scheduler found, for a target whose host work is done.
     func claim(image: String, by holder: String) -> Claim? {
-        guard !draining, var state = targets[image], state.phase == .ready, let prepared = state.prepared else {
+        guard !draining, !held, var state = targets[image], state.phase == .ready, let prepared = state.prepared else {
             return nil
         }
         state.phase = .building(holder)
@@ -667,7 +680,7 @@ actor ToolCacheBuilds {
 
     // Proves suspension for a key on a throwaway clone of the base, in a place the placer found free.
     func probe(base: Config.RunnerConfig, key: ToolCacheSuspension.Key) async {
-        guard let suspension, !draining else {
+        guard let suspension, !draining, !held else {
             return
         }
         let probe = ToolCacheSuspension.Probe(environment: environment, setup: suspension, root: root)
@@ -754,6 +767,9 @@ actor ToolCacheBuilds {
         }
         var cycle = cycle(claim.prepared.target)
         cycle.control = targets[claim.image]?.control
+        targets[claim.image]?.base = base.vm.source.resolvedSource
+        targets[claim.image]?.claimedAt = environment.clock()
+        countSuspendedWait(claim.image)
         // A claim taken before a drain began reaches here after it: the drain does not wait for a whole build.
         guard !draining else {
             cycle.discard(claim.prepared)
@@ -782,6 +798,8 @@ actor ToolCacheBuilds {
         }
         targets[claim.image]?.buildTask = nil
         targets[claim.image]?.control = nil
+        targets[claim.image]?.base = nil
+        targets[claim.image]?.claimedAt = nil
         scheduleTimer()
         kickPrepare()
     }
@@ -860,6 +878,8 @@ actor ToolCacheBuilds {
            files.isShare(share.lastPathComponent) {
             try? FileManager.default.removeItem(at: share)
         }
+        addSuspended(image, until: environment.now())
+        record = ToolCacheBuildRecord.read(files.buildRecord) ?? record
         record.suspended = false
         record.suspendedAt = nil
         try? record.write(to: files.buildRecord)
@@ -973,34 +993,83 @@ actor ToolCacheBuilds {
 
     // MARK: Draining and stopping
 
-    // A build is optional work, and a drain takes no new jobs, so a build is cancelled at once rather than waited for.
-    func cancelAll(reason: String) async {
+    // A build is optional work, and a drain takes no new jobs, so a build is stopped part way at once rather than waited
+    // for. A drain to stop suspends a build that can be suspended now instead, for the next start to resume, and the
+    // drain waits for that suspend.
+    func cancelAll(reason: String, suspend: Bool = false) async {
         draining = true
+        held = false
         factsTask?.cancel()
         unbuildableTask?.cancel()
         unbuildableTask = nil
         let preparing = prepareTask
         preparing?.cancel()
         var cancelledAny = preparing != nil
+        var settlingImage: String?
         for image in order {
-            if let task = targets[image]?.buildTask {
-                task.cancel()
-                cancelledAny = true
+            guard let task = targets[image]?.buildTask else {
+                continue
             }
+            if suspend, settling == nil, let state = targets[image], let control = state.control, !control.isSuspended, control.blocker == nil || control.hasRequest {
+                settlingImage = image
+                settle(image, name: state.target.spec.name, control: control, task: task)
+                continue
+            }
+            task.cancel()
+            cancelledAny = true
         }
         await preparing?.value
-        for image in order {
+        for image in order where image != settlingImage {
             await targets[image]?.buildTask?.value
             if targets[image]?.phase == .ready {
                 cancelled(image, reason: nil)
                 cancelledAny = true
             }
         }
+        countSuspendedUntilNow()
         timer?.cancel()
         timer = nil
         if cancelledAny {
             log(.info, "cancelled for \(reason); it starts again after the restart if still due")
         }
+    }
+
+    private func settle(_ image: String, name: String, control: ToolCacheSuspendControl, task: Task<Void, Never>) {
+        logger.info("drain to stop: suspending the tool cache build of \(name); the next start resumes it")
+        let limit = environment.limits.drainSuspend
+        let logger = logger
+        settling = Task { [weak self] in
+            // A suspend another request began, for a job or for a reload, is waited for.
+            let answer = try? await runWithTimeout(limit) {
+                var answer = await control.requestSuspend()
+                while answer == .refused(ToolCacheSuspendControl.underWay), !control.isSuspended {
+                    try await Task.sleep(for: .milliseconds(100))
+                    answer = await control.requestSuspend()
+                }
+                return control.isSuspended ? .suspended(running: 0) : answer
+            }
+            let refusal: String? = switch answer {
+            case .suspended: nil
+            case .refused(let why), .stopped(let why): why
+            case nil: "no answer within \(DoctorJobs.describe(.seconds(Int(limit))))"
+            }
+            // A build that ended meanwhile, or that a stop now ended, was not stopped for want of a suspend.
+            if let refusal, !control.hasEnded {
+                logger.info("drain to stop: the tool cache build of \(name) could not be suspended (\(refusal)), so sand stops it part way; the next start picks it up from its record")
+            }
+            task.cancel()
+            await task.value
+            await self?.settled()
+        }
+    }
+
+    private func settled() {
+        settling = nil
+    }
+
+    // A drain to stop waits while a build is being suspended for it.
+    var suspending: Int {
+        settling == nil ? 0 : 1
     }
 
     // A reload that is called off serves again, and builds again.
@@ -1009,8 +1078,199 @@ actor ToolCacheBuilds {
             return
         }
         draining = false
+        noteSuspended()
         repeatUnbuildable()
         await decideAll()
+    }
+
+    // MARK: A reload during a build
+
+    // The build that holds a place now, as a reload weighs it.
+    struct InSlot: Sendable, Equatable {
+        let image: String
+        let name: String
+        let fingerprint: String
+        // The image the builder boots from.
+        let base: String
+        // Seconds the builder has run, without the time it was suspended, and the limit those count toward.
+        let running: Double
+        let limit: TimeInterval
+        let suspended: Bool
+        // A suspend asked for is under way.
+        let suspending: Bool
+        // Why it cannot be suspended now, or nil when it can.
+        let blocker: String?
+    }
+
+    func inSlot() -> InSlot? {
+        for image in order {
+            guard let state = targets[image], case .building = state.phase else {
+                continue
+            }
+            let control = state.control
+            let wall = state.claimedAt.map { ToolCacheBuildCycle.seconds(environment.clock() - $0) } ?? 0
+            return InSlot(
+                image: image, name: state.target.spec.name, fingerprint: state.target.spec.fingerprint, base: state.base ?? "",
+                running: control?.runningSeconds ?? wall, limit: state.target.spec.buildTimeout, suspended: control?.isSuspended == true,
+                suspending: control?.hasRequest == true, blocker: control.map(\.blocker) ?? ToolCacheBuildPlacer.noSuspension
+            )
+        }
+        return nil
+    }
+
+    func hold() {
+        held = true
+    }
+
+    func releaseHold() {
+        guard held else {
+            return
+        }
+        held = false
+        kickPrepare()
+        scheduleTimer()
+        if !readyImages.isEmpty {
+            onReady()
+        }
+    }
+
+    // A suspended build is not resumed while a reload or a drain is under way.
+    var mayResume: Bool {
+        !held && !draining
+    }
+
+    func suspendInSlot() async -> ToolCacheSuspendControl.Answer {
+        guard let image = inSlot()?.image, let control = targets[image]?.control else {
+            return .refused(ToolCacheBuildPlacer.noSuspension)
+        }
+        return await control.requestSuspend()
+    }
+
+    // Stops the build under way part way, keeping its image and record for the next build to pick up, a suspended one
+    // with its builder's saved state gone; or, for a build the config no longer wants as it is, removes them with the
+    // builder, suspended or not.
+    func stopInSlot(discard: Bool) async {
+        guard let image = inSlot()?.image, let task = targets[image]?.buildTask else {
+            return
+        }
+        if !discard, let control = targets[image]?.control, control.stopSuspended() || control.stopRequested {
+            await task.value
+            return
+        }
+        task.cancel()
+        await task.value
+        guard discard, case .held(let held) = ToolCacheGuard.acquire(root: root, image: image, now: environment.now()) else {
+            return
+        }
+        await leftovers.clean(image: image, listed: nil, keep: .nothing)
+        held.release()
+    }
+
+    // How a build that held a place ended, for the reload that waited for it.
+    func ended(_ image: String) -> String {
+        switch targets[image]?.phase {
+        case .idle:
+            if case .lock(let lock) = lock(image), let seconds = lock.runningSeconds {
+                return "done in \(DoctorJobs.describe(.seconds(Int(seconds))))"
+            }
+            return "done"
+        case .waiting, .parked:
+            return "failed"
+        case .due:
+            return "stopped part way"
+        default:
+            return "ended"
+        }
+    }
+
+    // MARK: A builder an earlier sand left suspended
+
+    private func noteSuspended() {
+        guard mode == .serve else {
+            return
+        }
+        let now = environment.now()
+        for image in order where suspendedSince[image] == nil && ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord)?.suspended == true {
+            suspendedSince[image] = now
+        }
+    }
+
+    private func addSuspended(_ image: String, until now: Date) {
+        guard let since = suspendedSince.removeValue(forKey: image) else {
+            return
+        }
+        let path = ToolCacheFiles(image: image).buildRecord
+        guard var record = ToolCacheBuildRecord.read(path), record.suspended else {
+            return
+        }
+        record.suspendedSeconds += max(0, now.timeIntervalSince(since))
+        try? record.write(to: path)
+    }
+
+    // The build takes the time over from here, as it does for a pause of its own.
+    private func countSuspendedWait(_ image: String) {
+        addSuspended(image, until: environment.now())
+    }
+
+    // A stop adds the pause so far and leaves the builder suspended for the next start.
+    private func countSuspendedUntilNow() {
+        let now = environment.now()
+        for image in Array(suspendedSince.keys) {
+            addSuspended(image, until: now)
+        }
+    }
+
+    // A build that is not picked up: its builder, suspended or not, its half-built image, its share and its record go.
+    private func discard(_ record: ToolCacheBuildRecord, of image: String) async {
+        let files = ToolCacheFiles(image: image)
+        try? await environment.tart.delete(name: ToolCacheBuildSpec.builderVM(image: image))
+        let newImage = URL(fileURLWithPath: record.newImage)
+        if newImage.deletingLastPathComponent().standardizedFileURL == files.folder.standardizedFileURL, files.isNewImage(newImage.lastPathComponent) {
+            unlink(record.newImage)
+        }
+        if let share = record.share.map(URL.init(fileURLWithPath:)), share.deletingLastPathComponent().standardizedFileURL == files.folder.standardizedFileURL,
+           files.isShare(share.lastPathComponent) {
+            try? FileManager.default.removeItem(at: share)
+        }
+        ToolCacheBuildRecord.remove(files.buildRecord)
+    }
+
+    private func suspendedDeadline(_ image: String) -> Date? {
+        guard let since = suspendedSince[image], let record = ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord), record.suspended else {
+            return nil
+        }
+        return since.addingTimeInterval(ToolCacheSuspension.totalLimit - record.suspendedSeconds)
+    }
+
+    // At every pass of the placer: a builder that stays suspended past 24 hours in all while sand serves goes with its
+    // saved state, its half-built image and its record, and the build backs off like a failure, as a build's own pause does.
+    func endLongSuspensions() async {
+        let now = environment.now()
+        for image in order {
+            guard let deadline = suspendedDeadline(image), now > deadline else {
+                continue
+            }
+            switch targets[image]?.phase {
+            case .building, .preparing:
+                continue
+            default:
+                break
+            }
+            if targets[image]?.held == nil {
+                guard case .held(let taken) = ToolCacheGuard.acquire(root: root, image: image, now: now) else {
+                    continue
+                }
+                targets[image]?.held = taken
+            }
+            suspendedSince[image] = nil
+            if let record = ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord) {
+                await discard(record, of: image)
+            }
+            if let target = targets[image]?.target {
+                logger.warning("tool cache build of \(target.spec.name) (\(target.files.stem)) has been suspended for more than 24 hours in all, so sand ends it; this Mac had too little idle time for it. It is tried again after the usual backoff, and sand prepare builds it while sand is stopped")
+            }
+            recordFailure(image, step: "suspended", reason: "suspended for more than 24 hours in all", retryAfter: nil, contentKey: nil)
+        }
     }
 
     // MARK: The timer
@@ -1088,6 +1348,17 @@ actor ToolCacheBuilds {
 }
 
 extension ToolCacheBuilds {
+    // The targets of the served on-demand routes and warm runners of a config.
+    static func targets(
+        config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        token: (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)?
+    ) -> [ToolCacheBuildTarget] {
+        let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
+        let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
+        let warm = RunPlan(config: config, only: only, guest: guest).warm.map { ($0.config.vm, $0.config.provisioner.github) }
+        return targets(vms: vms, warm: warm, guest: guest, token: token)
+    }
+
     // One target for each image of every cache the given macOS VMs take, the implicit github included, with the GitHub
     // hosts of their runners in config order: the on-demand VMs first, then the warm ones. An image only warm VMs take
     // is built only in a slot no warm runner is owed, like any other.

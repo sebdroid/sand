@@ -116,6 +116,11 @@ extension ToolCacheBuilds {
         }
     }
 
+    // How many of the served warm VMs count as macOS, which together may hold both slots.
+    static func warmMacOSVMs(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> Int {
+        warmMacOS(config: config, only: only, guest: guest).reduce(0) { $0 + $1.count }
+    }
+
     // The served warm VMs that count as macOS, as ConfigValidator.validateMacOSGuests counts them: those known to boot
     // macOS and those whose guest sand cannot tell yet.
     private static func warmMacOS(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [(name: String, count: Int, vm: Config.VM)] {

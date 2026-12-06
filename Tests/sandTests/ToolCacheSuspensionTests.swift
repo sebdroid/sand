@@ -594,6 +594,24 @@ struct ToolCacheSuspensionTests {
         #expect(!control.hasRequest)
     }
 
+    @Test func aGrantEndsTheSuspendedStateAtOnceAndIsTakenOnce() async throws {
+        let control = ToolCacheSuspendControl()
+        control.setBlocker(nil)
+        let asked = Task { await control.requestSuspend() }
+        try await waitUntil("the request") { control.hasRequest }
+        control.answer(.suspended(running: 1))
+        _ = await asked.value
+        #expect(control.isSuspended)
+
+        control.grantResume()
+
+        #expect(!control.isSuspended)
+        #expect(control.takeGrant())
+        #expect(!control.takeGrant())
+        control.grantResume()
+        #expect(!control.takeGrant())
+    }
+
     @Test func aRefusalAtTheLimitCountsOnlyWhenFewerOtherMacOSVMsRanThanTheLimitAllows() {
         let refusals = MacOSLimitRefusals()
         let text = "Error: VZErrorDomain Code=6 VirtualMachineLimitExceeded"

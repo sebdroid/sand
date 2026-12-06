@@ -213,6 +213,11 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             await resumeWhenIdle(build, vm: vm, snapshot: snapshot, now: now)
             return
         }
+        // A reload suspended it, and was called off: the slot is free, and the build resumes as after a job's suspend.
+        if !build.asking, build.control?.isSuspended == true {
+            await suspended(vm, now: now)
+            return
+        }
         _ = window.verdict(snapshot: snapshot, now: now)
         let jobs = demand.waitingForSlot
         guard !jobs.isEmpty, !build.asking else {
@@ -247,21 +252,25 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         underWay?.build?.asking = false
         switch answer {
         case .suspended(let running):
-            await slots.release(.builder(vm))
-            await memory?.release(.onDemand(vm))
-            underWay?.build?.suspendedAt = now
-            underWay?.build?.refusalsSeen = limitRefusals.seen
-            window = ToolCacheIdle.Window()
-            jobLines = [:]
+            await suspended(vm, now: now)
             let job = jobs.first.map { " for a queued job of \(Self.describe($0))" } ?? ""
             logger.info("tool cache build of \(build.name) suspended after \(DoctorJobs.describe(.seconds(Int(running)))) to free a macOS slot\(job); it resumes when the Mac is idle again")
-            wake()
         case .refused(let reason):
             underWay?.build?.refused = (reason, now)
             sayJobsWaiting(jobs, build: build, reason: reason, now: now)
         case .stopped:
             break
         }
+    }
+
+    private func suspended(_ vm: String, now: ContinuousClock.Instant) async {
+        await slots.release(.builder(vm))
+        await memory?.release(.onDemand(vm))
+        underWay?.build?.suspendedAt = now
+        underWay?.build?.refusalsSeen = limitRefusals.seen
+        window = ToolCacheIdle.Window()
+        jobLines = [:]
+        wake()
     }
 
     private func resumeWhenIdle(_ build: Build, vm: String, snapshot: ToolCacheIdle.Snapshot, now: ContinuousClock.Instant) async {
@@ -286,7 +295,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         case .idle:
             break
         }
-        guard await slots.takeBuilder(vm) else {
+        guard await builds.mayResume, await slots.takeBuilder(vm) else {
             return
         }
         if let memory, let refusal = await takeMemory(vm, base: build.base, memory: memory) {
@@ -301,6 +310,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     }
 
     private func start(_ verdict: ToolCacheIdle.Verdict, demand: Demand, now: ContinuousClock.Instant) async {
+        await builds.endLongSuspensions()
         let facts = await builds.factsWanted
         let ready = await builds.readyImages
         guard !facts.isEmpty || !ready.isEmpty else {
@@ -595,7 +605,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // At once, then every 5 minutes, for each job that waits for the slot the build holds. The build is never ended for
     // a job, so it runs at most what is left of its limit.
     private func sayJobsWaiting(_ jobs: [QueuedJob], build: Build, reason: String, now: ContinuousClock.Instant) {
-        let left = max(1, Int(((build.limit - ToolCacheBuildCycle.seconds(now - build.since - build.suspendedFor)) / 60).rounded(.up)))
+        let running = build.control?.runningSeconds ?? ToolCacheBuildCycle.seconds(now - build.since - build.suspendedFor)
+        let left = max(1, Int(((build.limit - running) / 60).rounded(.up)))
         sayEach(jobs, now: now) { job in
             "a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name), which sand does not end for a job and cannot suspend now (\(reason)); it runs at most \(left)m more"
         }
