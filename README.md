@@ -433,7 +433,7 @@ vm:
     agentTimeout: 2m  # the default; how long sand waits for the agent and for each setup step
 ```
 
-With `auto`, sand turns password login off inside each VM once the login key works, and from then on connects only with that key and checks the pinned host key. When the image has no agent, or the agent's user has no passwordless `sudo`, sand logs one warning and runs that VM with the password as before, after waiting up to `agentTimeout` for the agent. For such an image, set `verify: off`. `required` removes a VM that cannot be verified instead of falling back. A VM that presents another host key during a job gets no new connection from sand, and is removed once GitHub lets its runner go, not at once.
+With `auto`, sand turns password login off inside each VM once the login key works, and from then on connects only with that key and checks the pinned host key. When the image has no agent, or the agent's user has no passwordless `sudo`, sand logs one warning and runs that VM with the password as before, after waiting up to `agentTimeout` for the agent. For such an image, set `verify: off`. A VM that Tart does not report as running once the agent wait is over is removed instead, since its address may be left over from an earlier VM. `required` removes a VM that cannot be verified instead of falling back. A VM that presents another host key during a job gets no new connection from sand, and is removed once GitHub lets its runner go, not at once.
 
 > [!WARNING]
 > Until the setup turns password login off, a VM accepts the image's password from anything that can reach it, and on the Cirrus Labs images that user has passwordless `sudo`. Only an image built with password login off closes that window.

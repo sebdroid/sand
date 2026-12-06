@@ -161,6 +161,11 @@ struct GuestSSHSetup: Sendable {
         case .noExecCommand(let detail):
             return refuse(vm: vm, mode: mode, "this Tart has no exec command (\(detail)); Tart 2.27.3 or later has one")
         case .silent(let detail):
+            if let state = try await notRunning(vm: vm) {
+                let reason = "Tart does not report the VM as running (\(state)) after the Tart guest agent stayed silent for \(Int(timeout))s"
+                logger.error("VM \(vm): \(reason), so sand does not fall back to password login without a host key check; not using this VM")
+                return .failed(reason)
+            }
             return refuse(vm: vm, mode: mode, "the Tart guest agent did not answer within \(Int(timeout))s (\(detail)); the image \(image) may not include it")
         }
         let output: String
@@ -271,6 +276,24 @@ struct GuestSSHSetup: Sendable {
             return .failed("the guest's sshd does not apply \(GuestScripts.dropIn), so password login would stay on")
         default:
             return nil
+        }
+    }
+
+    // The silent-agent fallback is for an image without the agent. The address sand has for a VM that is not running
+    // may be left over from an earlier VM, and a login there without a host key check could reach another machine.
+    private func notRunning(vm: String) async throws -> String? {
+        do {
+            switch try await tart.status(name: vm) {
+            case .running:
+                return nil
+            case .stopped:
+                return "stopped"
+            case .missing:
+                return "not listed"
+            }
+        } catch {
+            try Task.checkCancellation()
+            return "tart list failed: \(Tart.firstLine(String(describing: error)))"
         }
     }
 
