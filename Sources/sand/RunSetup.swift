@@ -319,7 +319,7 @@ struct RunSetup: Sendable {
                 environment: ToolCacheBuildEnvironment(
                     processRunner: processRunner, guestDetector: guestDetector, imageRefresh: imageRefresh, http: http,
                     attachment: toolCacheAttachment, sshFiles: sshFiles, pullGate: hostDisk, diskReserve: Int64(hostDisk?.limit.reserveBytes ?? 0),
-                    configPath: configPath, logger: makeLogger("sand.tool-cache")
+                    configPath: configPath, facts: runnerCache.facts, logger: makeLogger("sand.tool-cache")
                 ),
                 stateDirectory: stateDirectory
             )
@@ -512,8 +512,9 @@ struct RunSetup: Sendable {
         )
     }
 
-    // One build target for each image the served on-demand macOS VMs build. actions.add is read with the App of each
-    // runner that clones the image, through the installation token its GitHubService already mints.
+    // One build target for each image the served on-demand macOS VMs build, holding what every served macOS VM that
+    // takes it calls for. actions.add is read with the App of each runner that clones the image, through the
+    // installation token its GitHubService already mints.
     static func makeToolCacheBuilds(
         config: Config,
         only: [String],
@@ -524,10 +525,10 @@ struct RunSetup: Sendable {
         stateDirectory: URL
     ) -> ToolCacheBuilds? {
         // Builds take only a free slot, which the scheduler finds for an on-demand route that takes the cache.
-        let routes = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter { $0.served && $0.onDemand }
-        let vms = routes.map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
+        let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
+        let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
-        let targets = ToolCacheBuilds.targets(vms: vms, guest: guest) { github in
+        let targets = ToolCacheBuilds.targets(vms: vms, alsoServed: served.filter { !$0.onDemand }.map(\.runnerConfig.vm), guest: guest) { github in
             guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
                 return nil
             }

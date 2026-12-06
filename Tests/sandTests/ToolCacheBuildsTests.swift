@@ -4,8 +4,15 @@ import Testing
 @testable import sand
 
 extension CycleRig {
-    func builds(elsewherePoll: TimeInterval = 60, limits: ToolCacheLimits = ToolCacheLimits(), status: ToolCacheBuildStatus = ToolCacheBuildStatus()) -> ToolCacheBuilds {
-        ToolCacheBuilds(targets: [target], environment: environment(limits: limits), root: root, status: status, elsewherePoll: elsewherePoll)
+    func builds(
+        elsewherePoll: TimeInterval = 60, limits: ToolCacheLimits = ToolCacheLimits(), status: ToolCacheBuildStatus = ToolCacheBuildStatus(),
+        factsPoll: TimeInterval = 60, now: (@Sendable () -> Date)? = nil, target: ToolCacheBuildTarget? = nil
+    ) -> ToolCacheBuilds {
+        var environment = environment(limits: limits)
+        if let now {
+            environment.now = now
+        }
+        return ToolCacheBuilds(targets: [target ?? self.target], environment: environment, root: root, status: status, elsewherePoll: elsewherePoll, factsPoll: factsPoll)
     }
 
     var directory: URL {
@@ -13,19 +20,20 @@ extension CycleRig {
     }
 
     /// An image and lock file as a finished build leaves them, checked at `checkedAt`.
-    func built(fingerprint: String? = nil, contentKey: String? = nil, checkedAt: Date = Date(timeIntervalSince1970: 1_000_000), writer: ToolCacheLock.Writer = .init(pid: getpid(), config: "/etc/sand.yml")) async throws {
+    func built(fingerprint: String? = nil, contentKey: String? = nil, checkedAt: Date = Date(timeIntervalSince1970: 1_000_000), writer: ToolCacheLock.Writer = .init(pid: getpid(), config: "/etc/sand.yml"), majors: [Int] = [26]) async throws {
         try Data("built".utf8).write(to: URL(fileURLWithPath: image))
         let key: String
         if let contentKey {
             key = contentKey
         } else {
-            key = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: data.http)).resolve(spec).contentKey
+            key = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: data.http)).resolve(spec, majors: [26]).contentKey
         }
         try ToolCacheLock(
             fingerprint: fingerprint ?? spec.fingerprint, contentKey: key, image: toolCacheFileIdentity(image)!, builtAt: checkedAt, checkedAt: checkedAt,
             writer: writer, builder: .init(source: "golden", vm: builderVM), defaults: .init(value: "github"),
             tools: [.init(tool: .node, version: "24.23.0", pattern: "24.*", from: "defaults", url: GitHubToolData.downloadURL("node", "24.23.0"), bytes: 1, sha256: "s", digestChecked: false)],
-            removed: [], skipped: [], actions: .init(release: .init(tag: "v1.0.60", url: "u", bytes: 1, sha256: "s", digestChecked: true), removed: [], added: [], skipped: [])
+            removed: [], skipped: [], actions: .init(release: .init(tag: "v1.0.60", url: "u", bytes: 1, sha256: "s", digestChecked: true), removed: [], added: [], skipped: []),
+            platform: ToolCacheBuildSpec.platform, majors: majors
         ).write(to: files.lockFile)
     }
 
@@ -251,7 +259,8 @@ struct ToolCacheBuildsTests {
 
     @Test func fourFailuresAtOneStepForOneListParkTheTargetUntilTheListMoves() async throws {
         let rig = try CycleRig()
-        let plan = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: rig.data.http)).resolve(rig.spec)
+        var plan = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: rig.data.http)).resolve(rig.spec, majors: [26])
+        _ = plan.applyMinimums(["node 22.23.5": "11.0", "node 24.23.0": "13.5", "go 1.27.4": "13.0", "ruby 3.4.7": "15.0"])
         try StateFile.prepare(rig.directory, privateParent: true)
         try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "python", failures: 3, retryAt: Date(timeIntervalSince1970: 1), contentKey: plan.contentKey).write(rig.directory)
         rig.fail("SAND_TCB_STEP=python", exitCode: 9, stderr: "Python 3.12.10 does not run from the volume")
@@ -314,8 +323,9 @@ struct ToolCacheBuildsTests {
 
     @Test func aClaimThatArrivesWhileTheDrainWaitsIsRefused() async throws {
         let rig = try CycleRig()
-        let other = URL(fileURLWithPath: rig.image).deletingLastPathComponent().appendingPathComponent("other.img").path
-        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(.built(other))!)
+        // Another cache's image, with a downloads folder of its own.
+        let other = URL(fileURLWithPath: rig.toolsRoot).appendingPathComponent("other/macos-arm64.img").path
+        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(.built(other))!, sources: rig.sources.get)
         let downloads = Box(0)
         let held = Box(false)
         let sawCancel = Box(false)

@@ -47,6 +47,13 @@ actor ToolCacheBuilds {
 
     // How often a process that waits for another one's build looks again, and tries to take the guard over.
     static let defaultElsewherePoll: TimeInterval = 60
+    // How often an image in place is looked at again for a macOS version served since its build, which may add versions.
+    static let defaultMajorsPoll: TimeInterval = 600
+    // How often a first build that waits for facts looks again, since a VM's own boot can find them out too.
+    static let defaultFactsPoll: TimeInterval = 60
+    // A facts boot of an image is not tried again sooner, and a first build waits no longer for one that cannot run, so
+    // an image that fails or cannot be booted leaves the build to go ahead with the versions that are known.
+    static let factsRetry: TimeInterval = 3_600
 
     private struct Target {
         let target: ToolCacheBuildTarget
@@ -76,9 +83,21 @@ actor ToolCacheBuilds {
     private var draining = false
     private var started = false
     private let elsewherePoll: TimeInterval
+    private let majorsPoll: TimeInterval
+    private let factsPoll: TimeInterval
+    // By source: when a facts boot last started, and since when a first build has waited for one.
+    private var factsTried: [String: Date] = [:]
+    private var factsAwaited: [String: Date] = [:]
+    private var factsTask: Task<Void, Never>?
 
-    init(targets: [ToolCacheBuildTarget], environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared, elsewherePoll: TimeInterval = ToolCacheBuilds.defaultElsewherePoll) {
+    init(
+        targets: [ToolCacheBuildTarget], environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared,
+        elsewherePoll: TimeInterval = ToolCacheBuilds.defaultElsewherePoll, majorsPoll: TimeInterval = ToolCacheBuilds.defaultMajorsPoll,
+        factsPoll: TimeInterval = ToolCacheBuilds.defaultFactsPoll
+    ) {
         self.elsewherePoll = elsewherePoll
+        self.majorsPoll = majorsPoll
+        self.factsPoll = factsPoll
         var map: [String: Target] = [:]
         for target in targets where map[target.image] == nil {
             map[target.image] = Target(target: target)
@@ -235,6 +254,18 @@ actor ToolCacheBuilds {
             targets[image] = state
             return
         }
+        let recorded = current.majors ?? []
+        let served = state.target.servedMajors(facts: environment.facts, detector: environment.guestDetector, recorded: recorded)
+        if !served.isEmpty, Set(served) != Set(recorded) {
+            targets[image] = state
+            let added = served.filter { !recorded.contains($0) }
+            let gone = recorded.filter { !served.contains($0) }
+            let reason = added.isEmpty
+                ? "macOS \(ToolCacheBuildCycle.majorsText(gone)) \(gone.count > 1 ? "are" : "is") no longer served"
+                : "macOS \(ToolCacheBuildCycle.majorsText(added)) \(added.count > 1 ? "are" : "is") now served"
+            await refreshCheck(image, lock: current, majors: served, because: reason)
+            return
+        }
         guard let seconds = spec.refresh.seconds else {
             state.phase = .idle(nextCheck: nil)
             targets[image] = state
@@ -247,7 +278,7 @@ actor ToolCacheBuilds {
             return
         }
         targets[image] = state
-        await refreshCheck(image, lock: current)
+        await refreshCheck(image, lock: current, majors: served.isEmpty ? recorded : served, because: nil)
     }
 
     // A failure of this config waits out its backoff; four at one step for one content key wait for either to change.
@@ -261,14 +292,15 @@ actor ToolCacheBuilds {
         return nil
     }
 
-    // Resolution only, with no slot and no VM: a build is due only when it would install something else.
-    private func refreshCheck(_ image: String, lock: ToolCacheLock) async {
+    // Resolution only, with no slot and no VM: a build is due only when it would install something else. A refresh
+    // that finds nothing moves checkedAt; a change of the served macOS versions that adds nothing is recorded instead.
+    private func refreshCheck(_ image: String, lock: ToolCacheLock, majors: [Int], because served: String?) async {
         guard let state = targets[image] else {
             return
         }
         let plan: ToolCachePlan
         do {
-            plan = try await cycle(state.target).resolver().resolve(state.target.spec)
+            plan = try await cycle(state.target).resolver().resolve(state.target.spec, majors: majors, minimums: lock.knownMinimums)
         } catch {
             let retry = (error as? ToolCacheFetchError)?.retryAfter
             recordFailure(image, step: "refresh check", reason: error.localizedDescription, retryAfter: retry, contentKey: nil)
@@ -282,12 +314,24 @@ actor ToolCacheBuilds {
             }
             defer { held.release() }
             if case .lock(var fresh) = self.lock(image), fresh.contentKey == lock.contentKey {
-                fresh.checkedAt = environment.now()
+                if let served {
+                    fresh.majors = plan.majors
+                    fresh.toolsets = Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) })
+                    log(.info, "\(image): \(served), which adds nothing to it")
+                } else {
+                    fresh.checkedAt = environment.now()
+                }
                 try? fresh.write(to: ToolCacheFiles(image: image).lockFile)
                 let next = state.target.spec.refresh.seconds.map { fresh.checkedAt.addingTimeInterval(TimeInterval($0)) }
                 targets[image]?.phase = .idle(nextCheck: next)
-                log(.info, "refresh check found nothing new; next check \(next.map { $0.formatted(.iso8601) } ?? "never")")
+                if served == nil {
+                    log(.info, "refresh check found nothing new; next check \(next.map { $0.formatted(.iso8601) } ?? "never")")
+                }
             }
+            return
+        }
+        if let served {
+            targets[image]?.phase = .due(served)
             return
         }
         let changes = plan.changes(since: lock)
@@ -300,7 +344,12 @@ actor ToolCacheBuilds {
         guard prepareTask == nil, !draining else {
             return
         }
-        guard let image = order.first(where: { if case .due = targets[$0]?.phase { true } else { false } }) else {
+        guard let image = order.first(where: { image in
+            guard case .due = targets[image]?.phase else {
+                return false
+            }
+            return !waitsForFacts(image)
+        }) else {
             return
         }
         targets[image]?.basis = Self.basis(image)
@@ -376,6 +425,12 @@ actor ToolCacheBuilds {
                 restoreParked(image)
                 return
             }
+            if let previous, previous.fingerprint == prepared.plan.fingerprint, previous.contentKey == prepared.contentKey,
+               toolCacheFileIdentity(image)?.inode == previous.image.inode {
+                cycle.discard(prepared)
+                keep(image, lock: previous, plan: prepared.plan)
+                return
+            }
             guard !draining, !Task.isCancelled else {
                 cycle.discard(prepared)
                 cancelled(image, reason: "the drain")
@@ -393,6 +448,31 @@ actor ToolCacheBuilds {
         }
     }
 
+    // A refresh check cannot know the minimum macOS of a version that is new since the last build, so such a version
+    // makes the build due; once its download shows that no served macOS runs it, the image already holds what a build
+    // would install, and only the lock file learns what changed.
+    private func keep(_ image: String, lock: ToolCacheLock, plan: ToolCachePlan) {
+        var lock = lock
+        let builderSkips = lock.skipped.filter { skip in
+            !plan.skipped.contains { $0.what == skip.what } && plan.tools.contains { "\($0.tool.title) \($0.version)" == skip.what }
+        }
+        lock.skipped = plan.skipped + builderSkips
+        lock.majors = plan.majors
+        lock.toolsets = Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) })
+        for index in lock.tools.indices {
+            if let tool = plan.tools.first(where: { $0.tool == lock.tools[index].tool && $0.version == lock.tools[index].version }) {
+                lock.tools[index].calledForBy = tool.calledForBy
+            }
+        }
+        lock.checkedAt = environment.now()
+        try? lock.write(to: ToolCacheFiles(image: image).lockFile)
+        try? ToolCacheAttempt.remove(directory(image))
+        releaseGuard(image)
+        let next = targets[image]?.target.spec.refresh.seconds.map { lock.checkedAt.addingTimeInterval(TimeInterval($0)) }
+        targets[image]?.phase = .idle(nextCheck: next)
+        log(.info, "\(image) already holds what a build would install now, so it is not built again; next check \(next.map { $0.formatted(.iso8601) } ?? "never")")
+    }
+
     private func restoreParked(_ image: String) {
         guard var attempt = ToolCacheAttempt.read(directory(image)) else {
             return
@@ -403,6 +483,80 @@ actor ToolCacheBuilds {
         releaseGuard(image)
         targets[image]?.phase = .parked
         log(.info, "\(image) keeps failing at \(attempt.step) and GitHub's list has not moved; the next try waits for a change")
+    }
+
+    // MARK: Facts boots
+
+    // A first build waits for a facts boot of each image that takes the cache and whose macOS version sand does not
+    // know, so the image holds what every served macOS calls for from the start. An image only warm runners serve is
+    // not waited for, since its runner's first boot finds that out. A boot that failed is not tried again within the
+    // hour, an image no facts boot reaches is not waited for longer, and the build then goes ahead with what is known.
+    private func factsWanted(_ image: String) -> [Config.VMSource] {
+        guard let state = targets[image], environment.facts != nil, toolCacheFileIdentity(image) == nil else {
+            return []
+        }
+        let now = environment.now()
+        return state.target.majors(facts: environment.facts, detector: environment.guestDetector).compactMap { served in
+            let key = served.source.resolvedSource
+            guard served.major == nil, !state.target.warmSources.contains(key) else {
+                return nil
+            }
+            if let tried = factsTried[key] {
+                return now.timeIntervalSince(tried) >= Self.factsRetry ? served.source : nil
+            }
+            let since = factsAwaited[key] ?? now
+            factsAwaited[key] = since
+            return now.timeIntervalSince(since) < Self.factsRetry ? served.source : nil
+        }
+    }
+
+    // A first build also needs the macOS version of at least one image it serves.
+    private func waitsForFacts(_ image: String) -> Bool {
+        guard !factsWanted(image).isEmpty else {
+            guard let state = targets[image], environment.facts != nil, toolCacheFileIdentity(image) == nil else {
+                return false
+            }
+            return !state.target.majors(facts: environment.facts, detector: environment.guestDetector).contains { $0.major != nil }
+        }
+        return true
+    }
+
+    var factsWanted: [Config.VMSource] {
+        guard !draining else {
+            return []
+        }
+        var wanted: [Config.VMSource] = []
+        for image in order {
+            guard case .due = targets[image]?.phase else {
+                continue
+            }
+            for source in factsWanted(image) where !wanted.contains(where: { $0.resolvedSource == source.resolvedSource }) {
+                wanted.append(source)
+            }
+        }
+        return wanted
+    }
+
+    // Boots a clone of the base's image in a slot the scheduler found free, reads its facts, and deletes it.
+    func factsBoot(base: Config.RunnerConfig) async {
+        guard !draining else {
+            return
+        }
+        factsTried[base.vm.source.resolvedSource] = environment.now()
+        factsAwaited[base.vm.source.resolvedSource] = nil
+        let boot = ImageFactsBoot(environment: environment, root: root)
+        let task = Task<Void, Never> {
+            _ = await boot.run(base: base)
+        }
+        factsTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        factsTask = nil
+        kickPrepare()
+        scheduleTimer()
     }
 
     // MARK: Claims
@@ -420,6 +574,19 @@ actor ToolCacheBuilds {
 
     var readyImages: [String] {
         order.filter { targets[$0]?.phase == .ready }
+    }
+
+    // The images a ready build may boot its builder from: those of the macOS major it is built on, or, when none is
+    // known to be of it, those whose major is not known yet; never one known to run another. Images whose facts say
+    // the builder's sudo works come first, then those not known, each in config order.
+    func baseSources(_ image: String) -> [String] {
+        guard let state = targets[image], let base = state.prepared?.baseMajor else {
+            return []
+        }
+        let served = state.target.majors(facts: environment.facts, detector: environment.guestDetector)
+        let matching = served.filter { $0.major == base }
+        let candidates = matching.isEmpty ? served.filter { $0.major == nil } : matching
+        return (candidates.filter { $0.sudo == true } + candidates.filter { $0.sudo == nil } + candidates.filter { $0.sudo == false }).map(\.source.resolvedSource)
     }
 
     // Never throws: a failed build is recorded and backs off, and the slot goes back to serving.
@@ -531,6 +698,7 @@ actor ToolCacheBuilds {
     // A build is optional work, and a drain takes no new jobs, so a build is cancelled at once rather than waited for.
     func cancelAll(reason: String) async {
         draining = true
+        factsTask?.cancel()
         let preparing = prepareTask
         preparing?.cancel()
         var cancelledAny = preparing != nil
@@ -577,14 +745,16 @@ actor ToolCacheBuilds {
         for image in order {
             let at: Date?
             switch targets[image]?.phase {
-            case .idle(let next?):
-                at = next
+            case .idle(let next):
+                at = min(next ?? .distantFuture, now.addingTimeInterval(majorsPoll))
             case .waiting(let until):
                 at = until
             case .parked:
                 at = (ToolCacheAttempt.read(directory(image))?.retryAt) ?? now.addingTimeInterval(ToolCacheAttempt.backoff(failures: 5))
             case .elsewhere, .otherProcess:
                 at = now.addingTimeInterval(elsewherePoll)
+            case .due where prepareTask == nil && waitsForFacts(image):
+                at = now.addingTimeInterval(factsPoll)
             default:
                 at = nil
             }
@@ -637,16 +807,35 @@ actor ToolCacheBuilds {
 }
 
 extension ToolCacheBuilds {
-    // One target for each image of every cache the served macOS VMs take, the implicit github included, with the GitHub
-    // hosts of their runners in config order.
+    // One target for each image of every cache the given macOS VMs take, the implicit github included, with the GitHub
+    // hosts of their runners in config order. alsoServed are the other served VMs, whose images count toward what an
+    // image holds and may be a builder's base, but which make no target of their own.
     static func targets(
         vms: [(vm: Config.VM, github: Config.Provisioner.GitHub?)],
+        alsoServed: [Config.VM] = [],
         guest: (Config.VM) -> GuestOS?,
         token: (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)?
     ) -> [ToolCacheBuildTarget] {
         var order: [String] = []
         var specs: [String: ToolCacheBuildSpec] = [:]
         var hosts: [String: [ToolCacheActionHost]] = [:]
+        var sources: [String: [Config.VMSource]] = [:]
+        var onDemand: [String: Set<String>] = [:]
+        var listed: [String: Set<String>] = [:]
+        for (vm, warm) in vms.map({ ($0.vm, false) }) + alsoServed.map({ ($0, true) }) where guest(vm) != .linux {
+            let source = vm.source.resolvedSource
+            for cache in vm.resolvedToolCaches where cache.builds {
+                if !(sources[cache.image] ?? []).contains(where: { $0.resolvedSource == source }) {
+                    sources[cache.image, default: []].append(vm.source)
+                }
+                if !warm {
+                    onDemand[cache.image, default: []].insert(source)
+                }
+                if vm.toolCaches != nil || cache.name != Config.ToolCacheCatalog.builtIn {
+                    listed[cache.image, default: []].insert(source)
+                }
+            }
+        }
         for entry in vms where guest(entry.vm) != .linux {
             for spec in entry.vm.resolvedToolCaches.compactMap(ToolCacheBuildSpec.init) {
                 if specs[spec.image] == nil {
@@ -660,7 +849,13 @@ extension ToolCacheBuilds {
             }
         }
         return order.compactMap { image in
-            specs[image].map { ToolCacheBuildTarget(spec: $0, actionHosts: hosts[image] ?? []) }
+            specs[image].map { spec in
+                let all = Set((sources[image] ?? []).map(\.resolvedSource))
+                return ToolCacheBuildTarget(
+                    spec: spec, actionHosts: hosts[image] ?? [], sources: sources[image] ?? [],
+                    warmSources: all.subtracting(onDemand[image] ?? []), implicitSources: all.subtracting(listed[image] ?? [])
+                )
+            }
         }
     }
 }

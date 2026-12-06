@@ -55,7 +55,6 @@ struct ToolCacheResolverTests {
         let plan = try await resolver(data, lines: lines).resolve(spec(.init()))
 
         #expect(plan.defaults.commit == GitHubToolData.commit)
-        #expect(plan.defaults.toolset == "images/macos/toolsets/toolset-26.json")
         // 3.12.11 has no darwin file, the free-threaded and x64 files are not arm64, and 3.16 has only a prerelease.
         #expect(versions(plan, .python) == ["3.12.10"])
         #expect(versions(plan, .node) == ["22.23.5", "24.23.0"])
@@ -71,8 +70,7 @@ struct ToolCacheResolverTests {
     }
 
     @Test func toolsetNamesMustBeANumberExactly() {
-        #expect(ToolCacheResolver.newestToolset(["toolset-14.json", "toolset-26.json", "toolset-xcode-27.json", "toolset-3a.json"]) == "toolset-26.json")
-        #expect(ToolCacheResolver.newestToolset(["toolset-xcode-27.json"]) == nil)
+        #expect(["toolset-14.json", "toolset-26.json", "toolset-xcode-27.json", "toolset-3a.json", "toolset-.json"].map(ToolCacheResolver.toolsetNumber) == [14, 26, nil, nil, nil])
     }
 
     @Test func aPinnedCommitReadsItsToolsetAndTheActionReleaseOfItsDate() async throws {

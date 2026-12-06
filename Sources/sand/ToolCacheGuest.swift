@@ -21,8 +21,8 @@ enum ToolCacheGuest {
     // What the step gets about one attached cache.
     struct Cache: Equatable, Sendable {
         let name: String
-        // The tool-cache entries its lock file records, as <tool>/<version>/<arch>, or nil to link every entry of an
-        // image sand did not build, which is the operator's own.
+        // The tool-cache entries its lock file records, as <tool>/<version>/<arch>, each with @<minimum macOS> when
+        // known, or nil to link every entry of an image sand did not build, which is the operator's own.
         let entries: [String]?
         // The Python framework versions sand's own Python step installed, as Python.framework/<x.y>.
         let frameworks: [String]
@@ -67,9 +67,11 @@ enum ToolCacheGuest {
         !text.isEmpty && text.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0.value < 0x7f && $0 != "'" && $0 != "\\" }
     }
 
-    private static func isEntry(_ entry: String) -> Bool {
-        let parts = entry.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count == 3 && parts.allSatisfy { part in
+    private static func isEntry(_ text: String) -> Bool {
+        let halves = text.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        let parts = halves[0].split(separator: "/", omittingEmptySubsequences: false)
+        let minimum = halves.count == 1 || (!halves[1].isEmpty && halves[1].allSatisfy { $0.isASCII && ($0.isNumber || $0 == ".") })
+        return minimum && parts.count == 3 && parts.allSatisfy { part in
             !part.isEmpty && part != "." && part != ".." && part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._+-".contains($0)) }
         }
     }
@@ -157,6 +159,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 SUDO=${SAND_TC_SUDO:-sudo}
 DISKUTIL=${SAND_TC_DISKUTIL:-diskutil}
+SW_VERS=${SAND_TC_SW_VERS:-sw_vers}
 PLUTIL=${SAND_TC_PLUTIL:-plutil}
 say() { printf 'SAND_TC %s\n' "$*"; }
 limit() { /usr/bin/perl -e '$s = shift @ARGV; alarm $s; exec @ARGV or exit 127' "$@"; }
@@ -216,6 +219,7 @@ export PATH
 R=${SAND_TC_ROOT:-}
 SUDO=${SAND_TC_SUDO:-sudo}
 DISKUTIL=${SAND_TC_DISKUTIL:-diskutil}
+SW_VERS=${SAND_TC_SW_VERS:-sw_vers}
 WAIT=${SAND_TC_WAIT:-30}
 LOGIN_SHELL=${SAND_TC_LOGIN_SHELL:-/bin/bash}
 : "${HOME:?}"
@@ -492,8 +496,40 @@ entries_of() {
       [ -d "$d" ] && printf '%s\n' "${d#"$e"/}"
     done
   else
-    values "$1" entry
+    values "$1" usable
   fi
+}
+# An entry runs on this guest when its minimum macOS is not newer than the guest's, by major and minor. A guest whose
+# version cannot be read links every entry, as before.
+macos=$("$SW_VERS" -productVersion 2> /dev/null | head -n 1 | tr -cd '0-9.')
+runs_here() {
+  [ -n "$macos" ] || return 0
+  need_major=${1%%.*}
+  need_minor=0
+  case $1 in *.*) need_minor=${1#*.}; need_minor=${need_minor%%.*} ;; esac
+  have_major=${macos%%.*}
+  have_minor=0
+  case $macos in *.*) have_minor=${macos#*.}; have_minor=${have_minor%%.*} ;; esac
+  [ "${have_major:-0}" -gt "${need_major:-0}" ] || { [ "${have_major:-0}" -eq "${need_major:-0}" ] && [ "${have_minor:-0}" -ge "${need_minor:-0}" ]; }
+}
+# The listed entries this guest can run go to spec as usable; the others are named in one note per cache.
+sort_entries() {
+  left=
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    entry=${e%%@*}
+    need=
+    case $e in *@*) need=${e#*@} ;; esac
+    if [ -n "$need" ] && ! runs_here "$need"; then
+      rest=${entry#*/}
+      left="$left, ${entry%%/*} ${rest%%/*} (needs $need)"
+      continue
+    fi
+    spec="$spec$1 usable $entry$NL"
+  done << EOF
+$(values "$1" entry)
+EOF
+  [ -z "$left" ] || note "tool cache $1 left out for macOS $macos: ${left#, }"
 }
 frameworks_of() {
   if lists_all "$1"; then
@@ -697,6 +733,7 @@ link_actions() {
 
 for c in $available; do
   V=$(vol "$c")
+  lists_all "$c" || sort_entries "$c"
   tools=0
   python=0
   frameworks=0

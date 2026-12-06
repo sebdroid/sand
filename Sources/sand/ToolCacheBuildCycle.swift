@@ -6,6 +6,13 @@ struct ToolCacheBuildTarget: Sendable {
     let spec: ToolCacheBuildSpec
     // The GitHub hosts of the runners that use the image, in config order, for actions.add.
     var actionHosts: [ToolCacheActionHost] = []
+    // The images of every served macOS VM that takes the cache, in config order: their macOS versions decide what the
+    // image holds, and the builder boots from one of them.
+    var sources: [Config.VMSource] = []
+    // Of those, the images only warm runners serve, whose first boot finds out their facts without a facts boot.
+    var warmSources: Set<String> = []
+    // The images that take the cache only as the implicit github, which goes only to an image that can grow its disk.
+    var implicitSources: Set<String> = []
 
     var image: String {
         spec.image
@@ -17,6 +24,32 @@ struct ToolCacheBuildTarget: Sendable {
 
     var builderVM: String {
         ToolCacheBuildSpec.builderVM(image: spec.image)
+    }
+
+    struct Served: Sendable {
+        let source: Config.VMSource
+        let major: Int?
+        let sudo: Bool?
+    }
+
+    // An image whose facts keep the implicit github off it never takes the cache, so it neither widens what the image
+    // holds nor builds it.
+    func majors(facts: ImageFactsStore?, detector: GuestOSDetector) -> [Served] {
+        sources.compactMap { source in
+            let known = facts.flatMap { store in ImageFactsStore.key(for: source, detector: detector).flatMap { store.load($0) } }
+            if implicitSources.contains(source.resolvedSource), known?.implicitGithubRefusal != nil {
+                return nil
+            }
+            return Served(source: source, major: known?.macOS.flatMap { MachOMinimum.parts($0).first }, sudo: known?.sudo)
+        }
+    }
+
+    // The majors of the images whose facts are known. While one image's facts are not known, as after a refresh of
+    // it, the majors the last build recorded still count, so a version is never dropped for want of facts.
+    func servedMajors(facts: ImageFactsStore?, detector: GuestOSDetector, recorded: [Int]) -> [Int] {
+        let all = majors(facts: facts, detector: detector)
+        let known = all.compactMap(\.major)
+        return Array(Set(known + (known.count < all.count ? recorded : []))).sorted()
     }
 }
 
@@ -65,7 +98,17 @@ struct ToolCacheBuildEnvironment: Sendable {
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var configPath: String? = nil
     var now: @Sendable () -> Date = { Date() }
+    // What sand knows of each served image, of which a build needs the macOS versions.
+    var facts: ImageFactsStore? = nil
+    var readMinimum: @Sendable (_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String = ToolCacheBuildEnvironment.machOMinimum
     let logger: Logger
+
+    static func machOMinimum(_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String {
+        guard let binary = MachOMinimum.binary(of: tool) else {
+            throw MachOMinimum.Failure(reason: "\(tool.title) has no main binary to read")
+        }
+        return try MachOMinimum.read(archive: URL(fileURLWithPath: path), binary: binary)
+    }
 
     static func freeBytes(_ url: URL) -> Int64? {
         var folder = url
@@ -83,6 +126,47 @@ struct ToolCacheBuildEnvironment: Sendable {
     var tart: Tart {
         Tart(processRunner: processRunner, logger: logger, pullGate: pullGate)
     }
+
+    // A VM of the base's image and hardware with no shares and no tool caches of its own, as builders and facts boots
+    // start.
+    func lifecycle(name: String, base: Config.RunnerConfig, coordinator: VMShutdownCoordinator, runnerCache: RunnerCache = RunnerCache()) -> VMLifecycle {
+        let vm = Config.VM(
+            source: base.vm.source,
+            hardware: base.vm.hardware,
+            mounts: [],
+            run: base.vm.run,
+            diskSizeGb: base.vm.diskSizeGb,
+            ssh: base.vm.ssh,
+            guest: base.vm.guest,
+            toolCaches: []
+        )
+        let config = Config.RunnerConfig(
+            name: name,
+            vm: vm,
+            provisioner: .init(type: .script, script: .init(run: "true"), github: nil),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: nil,
+            healthCheck: nil
+        )
+        return VMLifecycle(
+            tart: tart,
+            config: config,
+            imageRefresh: imageRefresh?.refreshes(base.vm.source) == true ? imageRefresh : nil,
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: runnerCache,
+            guestDetector: guestDetector,
+            coordinator: coordinator,
+            control: RunnerControl(vm: name, logger: logger),
+            toolCache: ToolCacheDisk(detector: guestDetector),
+            sshRetryDelays: sshRetryDelays,
+            sshWaitInterval: sshWaitInterval,
+            healthCheckProbeTimeout: Runner.defaultHealthCheckProbeTimeout,
+            logger: logger,
+            vmLogger: logger,
+            sshFiles: sshFiles
+        )
+    }
 }
 
 // Everything a build needs from the host, made before it takes a macOS slot: the plan, the checked downloads and
@@ -98,6 +182,7 @@ struct ToolCachePrepared: Sendable {
     let verified: [String: ToolCacheDownloads.Verified]
     let expectedArchives: Int
     let releaseArchives: Int
+    let baseMajor: Int
 }
 
 struct ToolCacheBuildCycle: Sendable {
@@ -155,10 +240,15 @@ struct ToolCacheBuildCycle: Sendable {
                 throw ToolCacheBuildFailure(step: "resolve", reason: held.joined(separator: "; "))
             }
         }
+        let majors = target.servedMajors(facts: environment.facts, detector: environment.guestDetector, recorded: previous?.majors ?? [])
+        guard let newest = majors.max(), let oldest = majors.min() else {
+            throw ToolCacheBuildFailure(step: "facts", reason: "sand does not know the macOS version of any served image that takes \(target.spec.name) yet; a VM's first boot of one, or a facts boot, finds it out")
+        }
         let resolver = resolver(token: dotComToken)
+        var minimums = previous?.knownMinimums ?? [:]
         var plan: ToolCachePlan
         do {
-            plan = try await resolver.resolve(target.spec)
+            plan = try await resolver.resolve(target.spec, majors: majors, minimums: minimums)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as ToolCacheFetchError {
@@ -166,10 +256,10 @@ struct ToolCacheBuildCycle: Sendable {
         } catch {
             throw ToolCacheBuildFailure(step: "resolve", reason: error.localizedDescription)
         }
-        let contentKey = plan.contentKey
         let items = Self.items(plan, previous: previous)
         await step("free space")
         let downloads = ToolCacheDownloads(folder: target.files.downloads, fetcher: fetcher, token: { try await resolver.token(forRoot: $0) })
+        moveOldDownloads()
         let pending = items.filter { downloads.kept($0) == nil }
         let pendingBytes = pending.reduce(Int64(0)) { $0 + ($1.expectedBytes(plan) ?? environment.limits.unknownSize) }
         let totalBytes = items.reduce(Int64(0)) { $0 + ($1.expectedBytes(plan) ?? environment.limits.unknownSize) }
@@ -191,6 +281,20 @@ struct ToolCacheBuildCycle: Sendable {
                 throw ToolCacheBuildFailure(step: "download \(item.fileName)", reason: error.localizedDescription, retryAfter: (error as? ToolCacheFetchError)?.retryAfter)
             }
         }
+        for tool in plan.tools where minimums[ToolCachePlan.minimumKey(tool.tool, tool.version)] == nil && tool.tool != .python {
+            guard let file = verified[tool.url] else {
+                continue
+            }
+            do {
+                minimums[ToolCachePlan.minimumKey(tool.tool, tool.version)] = try environment.readMinimum(file.path, tool.tool)
+            } catch {
+                log(.warning, "cannot read the minimum macOS of \(tool.tool.title) \(tool.version) (\(error.localizedDescription)); every guest links it")
+            }
+        }
+        for line in plan.applyMinimums(minimums) {
+            log(.info, line)
+        }
+        let contentKey = plan.contentKey
         for action in plan.added {
             guard let file = verified[action.url] else {
                 continue
@@ -219,11 +323,26 @@ struct ToolCacheBuildCycle: Sendable {
             try? FileManager.default.removeItem(at: share)
             throw ToolCacheBuildFailure(step: "share", reason: "cannot make \(share.path): \(fileErrorReason(error))")
         }
-        log(.info, "plan: \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined())")
+        let baseMajor = target.spec.buildsOnNewest ? newest : oldest
+        log(.info, "plan for macOS \(Self.majorsText(majors)): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined()); built on macOS \(baseMajor)")
         return ToolCachePrepared(
             target: target, plan: plan, contentKey: contentKey, token: token, share: share, items: items, verified: verified,
-            expectedArchives: releaseArchives + plan.added.count, releaseArchives: releaseArchives
+            expectedArchives: releaseArchives + plan.added.count, releaseArchives: releaseArchives, baseMajor: baseMajor
         )
+    }
+
+    // An earlier sand kept the downloads beside the image under the same names. Each file is hashed again against its
+    // record before it is used, so they move rather than download again.
+    private func moveOldDownloads() {
+        let old = target.files.oldDownloads
+        guard FileManager.default.fileExists(atPath: old.path) else {
+            return
+        }
+        if !FileManager.default.fileExists(atPath: target.files.downloads.path), Darwin.rename(old.path, target.files.downloads.path) == 0 {
+            log(.info, "moved the downloads an earlier sand kept in \(old.path) to \(target.files.downloads.path)")
+            return
+        }
+        try? FileManager.default.removeItem(at: old)
     }
 
     static func items(_ plan: ToolCachePlan, previous: ToolCacheLock?) -> [ToolCacheDownloads.Item] {
@@ -324,6 +443,11 @@ struct ToolCacheBuildCycle: Sendable {
         String(format: "%.1f GB", Double(bytes) / 1e9)
     }
 
+    static func majorsText(_ majors: [Int]) -> String {
+        let words = majors.map(String.init)
+        return words.count > 1 ? words.dropLast().joined(separator: ", ") + " and " + words.last! : words.joined()
+    }
+
     // MARK: In the slot
 
     struct GuestFacts: Sendable {
@@ -387,7 +511,7 @@ struct ToolCacheBuildCycle: Sendable {
 
         await step("clone")
         let vm = target.builderVM
-        let lifecycle = makeLifecycle(base: base, coordinator: coordinator)
+        let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator)
         var attachments: BootAttachments
         do {
             try await lifecycle.prepareSource()
@@ -411,7 +535,7 @@ struct ToolCacheBuildCycle: Sendable {
             tartRun = handle
             ssh = readySSH
         case .ipNotReady:
-            throw ToolCacheBuildFailure(step: "boot", reason: "the builder got no IP address (Tart may have refused the new image)")
+            throw ToolCacheBuildFailure(step: "boot", reason: "the builder did not come up: tart run ended before it was ready, or it got no IP address (Tart may have refused the new image)")
         case .sshNotReady:
             throw ToolCacheBuildFailure(step: "boot", reason: "SSH to the builder did not answer")
         case .untrusted(let reason):
@@ -499,45 +623,6 @@ struct ToolCacheBuildCycle: Sendable {
             unlink(lockFile)
             syncFolder(folder)
         }
-    }
-
-    private func makeLifecycle(base: Config.RunnerConfig, coordinator: VMShutdownCoordinator) -> VMLifecycle {
-        let vm = Config.VM(
-            source: base.vm.source,
-            hardware: base.vm.hardware,
-            mounts: [],
-            run: base.vm.run,
-            diskSizeGb: base.vm.diskSizeGb,
-            ssh: base.vm.ssh,
-            guest: base.vm.guest,
-            toolCaches: []
-        )
-        let config = Config.RunnerConfig(
-            name: target.builderVM,
-            vm: vm,
-            provisioner: .init(type: .script, script: .init(run: "true"), github: nil),
-            preRun: nil,
-            postRun: nil,
-            stopAfter: nil,
-            healthCheck: nil
-        )
-        return VMLifecycle(
-            tart: environment.tart,
-            config: config,
-            imageRefresh: environment.imageRefresh?.refreshes(base.vm.source) == true ? environment.imageRefresh : nil,
-            runnerVersionResolver: GitHubRunnerVersionResolver(),
-            runnerCache: RunnerCache(),
-            guestDetector: environment.guestDetector,
-            coordinator: coordinator,
-            control: RunnerControl(vm: target.builderVM, logger: logger),
-            toolCache: ToolCacheDisk(detector: environment.guestDetector),
-            sshRetryDelays: environment.sshRetryDelays,
-            sshWaitInterval: environment.sshWaitInterval,
-            healthCheckProbeTimeout: Runner.defaultHealthCheckProbeTimeout,
-            logger: logger,
-            vmLogger: logger,
-            sshFiles: environment.sshFiles
-        )
     }
 
     // The builder is stopped once the host's disk runs low, since a full disk shows in the guest only as write errors.
@@ -658,7 +743,13 @@ struct ToolCacheBuildCycle: Sendable {
             }
             let homebrew = tool.tool == .ruby ? rubyNeeds.first { $0 == name || $0.hasPrefix(name + " ") }.map { $0.split(separator: " ").dropFirst(2).map(String.init) } : nil
             let file = prepared.verified[tool.url]
-            tools.append(.init(tool: tool.tool, version: tool.version, pattern: tool.pattern, from: tool.from, url: tool.url, bytes: file?.bytes ?? 0, sha256: file?.sha256 ?? "", digestChecked: file?.digestChecked ?? false, homebrew: homebrew))
+            tools.append(.init(
+                tool: tool.tool, version: tool.version, pattern: tool.pattern, from: tool.from, url: tool.url, bytes: file?.bytes ?? 0, sha256: file?.sha256 ?? "",
+                digestChecked: file?.digestChecked ?? false, homebrew: homebrew, minimumOS: tool.minimumOS, calledForBy: tool.calledForBy
+            ))
+        }
+        for index in skipped.indices where skipped[index].minimumOS == nil {
+            skipped[index].minimumOS = plan.tools.first { "\($0.tool.title) \($0.version)" == skipped[index].what }?.minimumOS
         }
         let release = plan.release.flatMap { release in
             prepared.verified[release.url].map { ToolCacheLock.Release(tag: release.tag, url: release.url, bytes: $0.bytes, sha256: $0.sha256, digestChecked: $0.digestChecked) }
@@ -700,7 +791,11 @@ struct ToolCacheBuildCycle: Sendable {
             ),
             python: python,
             script: target.spec.scriptSHA256,
-            sizes: .init(hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache"))
+            sizes: .init(hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache")),
+            platform: ToolCacheBuildSpec.platform,
+            majors: plan.majors,
+            toolsets: Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) }),
+            toolCache: tools.map { .init(entry: "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)", minimumOS: $0.minimumOS, madeBy: "tools") }
         )
     }
 }

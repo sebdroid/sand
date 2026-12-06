@@ -490,6 +490,12 @@ struct VMLifecycle: Sendable {
             logger.info("\(folders)")
         }
         for note in report.notes {
+            // Versions an older guest leaves out are expected, so they are said once per image and cache image.
+            if let disk = disks.first(where: { note.hasPrefix("tool cache \($0.name) left out for macOS ") }) {
+                let first = toolCache.leftOut.first("\(imageKey ?? source) \(disk.image) \(disk.stamp.inode) \(disk.stamp.modifiedSeconds).\(disk.stamp.modifiedNanoseconds)")
+                logger.log(first ? .info : .debug, "VM \(name) \(note)")
+                continue
+            }
             logger.warning("VM \(name) \(note)")
         }
         if report.count("failed") > 0 {

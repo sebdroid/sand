@@ -39,6 +39,13 @@ final class CycleRig: Sendable {
     let answers = Box<[String: FakeVMHost.ExecHandler]>([:])
     let steps = Box<[String]>([])
     let renamings = Box<[String]>([])
+    let facts: ImageFactsStore
+    // The minimum macOS each download's binary declares, by the end of its file name.
+    let minimums = Box<[String: String]>([
+        "node-22.23.5-darwin-arm64.tar.gz": "11.0", "node-24.23.0-darwin-arm64.tar.gz": "13.5",
+        "go-1.27.4-darwin-arm64.tar.gz": "13.0", "ruby-3.4.7-darwin-arm64.tar.gz": "15.0",
+    ])
+    let golden = Config.VMSource(type: .local, image: nil, name: "golden")
 
     var builderVM: String {
         ToolCacheBuildSpec.builderVM(image: image)
@@ -64,6 +71,7 @@ final class CycleRig: Sendable {
         root = try TemporaryFolders.make("state").appendingPathComponent("tool-cache")
         tartHome = try TemporaryFolders.make("tart")
         jobFolder = try TemporaryFolders.make("jobfolder")
+        facts = ImageFactsStore(directory: try TemporaryFolders.make("images"), sandVersion: "test")
         host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: tartHome)
         diskutil = FakeDiskutil(next: host)
         data = GitHubToolData()
@@ -92,12 +100,32 @@ final class CycleRig: Sendable {
             return succeeded()
         }
         spec = ToolCacheBuildSpec(.built(image, definition: toolCache))!
+        try serve(golden, macOS: "26.1")
     }
 
     let spec: ToolCacheBuildSpec
 
+    // The images whose macOS versions the build covers, golden at first.
+    let sources = Box<[Config.VMSource]>([.init(type: .local, image: nil, name: "golden")])
+
     var target: ToolCacheBuildTarget {
-        ToolCacheBuildTarget(spec: spec)
+        ToolCacheBuildTarget(spec: spec, sources: sources.get)
+    }
+
+    // A local image of that name in the rig's Tart home, whose facts give its macOS version, or none.
+    @discardableResult
+    func serve(_ source: Config.VMSource, macOS: String?) throws -> String {
+        let folder = tartHome.appendingPathComponent("vms").appendingPathComponent(source.name ?? "")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.json").path) {
+            try Data("{\"os\":\"darwin\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        }
+        let key = try #require(ImageFactsStore.key(for: source, detector: GuestOSDetector(tartHome: tartHome)))
+        _ = facts.update(key) { $0.macOS = macOS; $0.sudo = macOS == nil ? nil : true }
+        if !sources.get.contains(where: { $0.resolvedSource == source.resolvedSource }) {
+            sources.update { $0.append(source) }
+        }
+        return key
     }
 
     func environment(limits: ToolCacheLimits = ToolCacheLimits()) -> ToolCacheBuildEnvironment {
@@ -115,6 +143,13 @@ final class CycleRig: Sendable {
             sshWaitInterval: 0.001,
             configPath: "/etc/sand.yml",
             now: { Date(timeIntervalSince1970: 1_000_000) },
+            facts: facts,
+            readMinimum: { [minimums] path, _ in
+                guard let minimum = minimums.get.first(where: { path.hasSuffix($0.key) })?.value else {
+                    throw MachOMinimum.Failure(reason: "no binary")
+                }
+                return minimum
+            },
             logger: Logger(label: "host.slot", minimumLevel: .debug, sink: lines.sink)
         )
     }
@@ -290,7 +325,7 @@ struct ToolCacheBuildCycleTests {
         rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB skipped Ruby 3.4.7 needs Homebrew openssl@4, which this builder does not have\n" : "SAND_TCB installed Tool 1.0 4\n") } }
         let lock = try await rig.build()
         #expect(!lock.tools.contains { $0.tool == .ruby })
-        #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "needs Homebrew openssl@4, which this builder does not have")))
+        #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "needs Homebrew openssl@4, which this builder does not have", minimumOS: "15.0")))
     }
 
     @Test func aKeptRubyRecordsTheHomebrewFormulasItNeeds() async throws {
@@ -504,7 +539,8 @@ struct ToolCacheBuildCycleTests {
         var environment = rig.environment()
         environment = ToolCacheBuildEnvironment(
             processRunner: FailingRunEnd(next: rig.diskutil), guestDetector: environment.guestDetector, http: environment.http, attachment: .flockOnly,
-            capacity: environment.capacity, listArchive: environment.listArchive, sshRetryDelays: [0.01], sshWaitInterval: 0.001, logger: environment.logger
+            capacity: environment.capacity, listArchive: environment.listArchive, sshRetryDelays: [0.01], sshWaitInterval: 0.001, facts: rig.facts,
+            readMinimum: environment.readMinimum, logger: environment.logger
         )
         let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
         let prepared = try await cycle.prepare(previous: nil)

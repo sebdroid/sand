@@ -604,29 +604,47 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     // Only in a pass that boots nothing while no job waits, other than for a parked type, and only in a slot nobody
-    // holds, so a build never keeps a job from a slot. The base is the first served on-demand macOS route in config order whose image is ready.
+    // holds, so a build never keeps a job from a slot. A facts boot of an image a first build waits for comes first. A
+    // build's base is a served macOS route that takes the cache, of an image baseSources names, in the order it names
+    // them, then in config order.
     private func startToolCacheBuild() async {
         guard let builds = environment.toolCacheBuilds, builderTask == nil, !draining, !shuttingDown else {
             return
         }
-        let ready = await builds.readyImages
-        guard !ready.isEmpty else {
-            return
-        }
-        for route in routes where route.served && route.onDemand && countsAsMacOS(route) {
-            guard let cache = route.runnerConfig.vm.resolvedToolCaches.first(where: { $0.builds && ready.contains($0.image) }),
-                  route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) else {
+        for source in await builds.factsWanted {
+            guard let route = await firstReady(routes.filter { $0.source.resolvedSource == source.resolvedSource }) else {
                 continue
             }
-            let vm = ToolCacheBuildSpec.builderVM(image: cache.image)
-            guard await slots.takeBuilder(vm) else {
+            let vm = ImageFactsBoot.vmName(source)
+            guard await takeBuilder(vm, route: route) else {
                 return
             }
-            guard await takeBuilderHolds(vm, route: route) else {
-                await slots.release(.builder(vm))
+            let base = route.runnerConfig
+            builderTask = Task {
+                await builds.factsBoot(base: base)
+                await self.builderFinished(vm)
+            }
+            return
+        }
+        for image in await builds.readyImages {
+            var chosen: ScheduledRoute?
+            for source in await builds.baseSources(image) {
+                let takers = routes.filter { route in
+                    route.source.resolvedSource == source && route.runnerConfig.vm.resolvedToolCaches.contains { $0.builds && $0.image == image }
+                }
+                if let route = await firstReady(takers) {
+                    chosen = route
+                    break
+                }
+            }
+            guard let route = chosen else {
+                continue
+            }
+            let vm = ToolCacheBuildSpec.builderVM(image: image)
+            guard await takeBuilder(vm, route: route) else {
                 return
             }
-            guard let claim = await builds.claim(image: cache.image, by: vm) else {
+            guard let claim = await builds.claim(image: image, by: vm) else {
                 await releaseBuilderHolds(vm)
                 return
             }
@@ -637,6 +655,31 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
             return
         }
+    }
+
+    // A builder or a facts boot pulls nothing inside the slot it takes. An on-demand route's image is ready once this
+    // scheduler has prepared it; a warm route's image, which its runner pulls, once Tart lists it.
+    private func firstReady(_ candidates: [ScheduledRoute]) async -> ScheduledRoute? {
+        for route in candidates where route.served && countsAsMacOS(route) {
+            if route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) {
+                return route
+            }
+            if !route.onDemand, (try? await environment.tart.hasOCI(source: route.source.resolvedSource)) == true {
+                return route
+            }
+        }
+        return nil
+    }
+
+    private func takeBuilder(_ vm: String, route: ScheduledRoute) async -> Bool {
+        guard await slots.takeBuilder(vm) else {
+            return false
+        }
+        guard await takeBuilderHolds(vm, route: route) else {
+            await slots.release(.builder(vm))
+            return false
+        }
+        return true
     }
 
     // The builder boots from the route's VM, so it takes what an on-demand boot of the route would: its memory and

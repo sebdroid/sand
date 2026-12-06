@@ -75,6 +75,7 @@ private struct BootRig {
     let host: FakeVMHost
     let facts: ImageFactsStore
     let refusals = ToolCacheRefusals()
+    let leftOut = ToolCacheSaidOnce()
     let key: String
 
     init() throws {
@@ -106,7 +107,7 @@ private struct BootRig {
     }
 
     var disk: ToolCacheDisk {
-        ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome), refusals: refusals, hostOSBuild: "25A1")
+        ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome), refusals: refusals, hostOSBuild: "25A1", leftOut: leftOut)
     }
 
     func lifecycle(_ caches: [Config.ToolCache], listed: Bool = true) -> VMLifecycle {
@@ -363,6 +364,30 @@ struct ToolCacheGuestStepTests {
         #expect(try r.prepare([a, b], facts: facts, disk: afterUpdate) == ["a", "b"])
         try Data(count: 1_024).write(to: URL(fileURLWithPath: b.image))
         #expect(try r.prepare([a, b], facts: facts) == ["a", "b"])
+    }
+
+    @Test func versionsAGuestLeavesOutAreSaidAtInfoOncePerImageAndCacheImageAndAtDebugAfter() async throws {
+        let r = try BootRig()
+        let a = Config.ToolCache.handMade(try r.image("a"), name: "a")
+        r.host.onExec("SAND_TC_ROOT") { _ in
+            succeeded("""
+                SAND_TC note tool cache a left out for macOS 14.7.2: Ruby 3.4.7 (needs 15.0)
+                SAND_TC cache a mounted=by-itself waited=0s tools=0 python=0 frameworks=0 actions=0 kept=0 shadowed=0 failed=0 env=0 commands=0
+                SAND_TC linked tools=0 python=0 frameworks=0 actions=0 kept=0 shadowed=0 failed=0
+
+                """)
+        }
+        let line = "host.slot VM slot tool cache a left out for macOS 14.7.2: Ruby 3.4.7 (needs 15.0)"
+
+        try await r.boot([a])
+        try await r.boot([a])
+        #expect(r.lines.count("[info] \(line)") == 1)
+        #expect(r.lines.count("[debug] \(line)") == 1)
+        #expect(r.lines.count("[warning] \(line)") == 0)
+
+        try Data(count: 1_024).write(to: URL(fileURLWithPath: a.image))
+        try await r.boot([a])
+        #expect(r.lines.count("[info] \(line)") == 2)
     }
 
     @Test func aGuestThatGrowsKeepsOkInTheFacts() async throws {
