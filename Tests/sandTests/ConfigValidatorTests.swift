@@ -372,6 +372,11 @@ struct ConfigValidatorTests {
         #expect(try messages("host: { disk: { keepFreeGb: 5 } }\n") == error("unknown key 'host.disk.keepFreeGb'."))
         #expect(try messages("host: { disk: { use: 1TB, reserve: 0GB } }\n").isEmpty)
         #expect(try messages("host: { disk: unlimited }\n").isEmpty)
+        #expect(try messages("host: { cores: { use: 2.5 } }\n") == error("host.cores.use '2.5' is not an amount; write it as a whole number of cores such as 6, or a share such as 75%."))
+        #expect(try messages("host: { cores: { use: 0 } }\n") == error("host.cores.use must be more than 0."))
+        #expect(try messages("host: { cores: many }\n") == error("host.cores must be a map of use and reserve, or unlimited; 'many' is neither."))
+        #expect(try messages("host: { cores: { use: 6, reserve: 0 } }\n").isEmpty)
+        #expect(try messages("host: { cores: unlimited }\n").isEmpty)
         for value in ["all", "onDemand", "off"] {
             #expect(try messages("host: { memory: { liveCheck: \(value) } }\n").isEmpty)
         }

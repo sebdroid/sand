@@ -58,6 +58,15 @@ final class ConfigValidator {
         case .unlimited, nil:
             break
         }
+        switch host.cores {
+        case .invalid(let text):
+            messages.append("host.cores must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+        case .limited(let cores):
+            messages += amountIssues(cores.use, key: "host.cores.use", kind: .cores, mustBePositive: true)
+            messages += amountIssues(cores.reserve, key: "host.cores.reserve", kind: .cores, mustBePositive: false)
+        case .unlimited, nil:
+            break
+        }
         switch host.disk {
         case .invalid(let text):
             messages.append("host.disk must be a map of use and reserve, or unlimited; '\(text)' is neither.")

@@ -66,8 +66,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         var appErrorAt: ContinuousClock.Instant?
         var drainRemovingSince: ContinuousClock.Instant?
         var drainRemovalGivenUp = false
-        // The memory the runner's VM holds in the ledger.
+        // The memory and cores the runner's VM holds in the ledger.
         var memoryMb = 0
+        var cores = 0
     }
 
     private struct IdleStopCost {
@@ -104,6 +105,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let memory: MemoryBudget?
     // nil while host.memory.liveCheck is off or host.memory is unlimited.
     private let hostLive: HostLive?
+    // Why the core budget is what it is, for reasons.
+    private let coreSource: String
     // nil while host.disk is unlimited.
     private let hostDisk: HostDisk?
     private var pullsRefused: Set<String> = []
@@ -169,6 +172,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         memory: MemoryBudget? = nil,
         hostLive: HostLive? = nil,
         hostDisk: HostDisk? = nil,
+        coreSource: String = "",
         environment: OnDemandEnvironment,
         topLevelPollInterval: Duration,
         clock: DemandClock = .system,
@@ -193,6 +197,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.memory = memory
         self.hostLive = hostLive
         self.hostDisk = hostDisk
+        self.coreSource = coreSource
         self.environment = environment
         self.topLevelPollInterval = topLevelPollInterval
         self.clock = clock
@@ -214,6 +219,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     var runnerPhases: [String: RunnerPhase] {
         runners.mapValues(\.view.phase)
+    }
+
+    var runnerCores: [String: Int] {
+        runners.mapValues(\.cores)
     }
 
     // MARK: Running
@@ -545,12 +554,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             notBefore: marks.mapValues { (until: $0.pollSeen ? $0.earliest : now + .seconds(86_400), reason: $0.reason) },
             busyRunnerNames: busyNames,
             canRecord: canRecord,
-            memory: memoryView.map { view in
+            memory: memoryView.flatMap { view in
+                guard self.memory?.limitsMemory == true else {
+                    return nil
+                }
                 var memory = PickerMemory(view, ceilingMb: live?.mb, outsideMb: live?.outsideMb)
                 memory.reserveMb = hostLive?.limit.reserveMb ?? 0
                 return memory
             },
-            disk: diskView
+            disk: diskView,
+            cores: memoryView.flatMap { PickerCores($0, source: coreSource) }
         )
         let decision = Picker.pick(input)
         imageWaits = decision.imageWaits
@@ -599,6 +612,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             take: tracked.take
         )
         runner.memoryMb = tracked.memoryMb
+        runner.cores = tracked.cores
         return runner
     }
 
@@ -638,6 +652,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             refused: refusedRoutes[route.index]
         )
         picked.runnerCache = route.runnerConfig.vm.cache?.hostPath
+        if memory?.coreBudget != nil {
+            picked.cores = environment.guestDetector.cpuCount(for: route.runnerConfig.vm)
+        }
         switch size {
         case .known(let mb, _):
             picked.memoryMb = MemoryLimit.counted(mb)
@@ -816,7 +833,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 continue
             }
             // The next pass explains the wait.
-            if let memory, let mb = boot.memoryMb, !(await memory.takeOnDemand(vm, mb: mb)) {
+            if let memory, boot.memoryMb != nil || boot.cores != nil, !(await memory.takeOnDemand(vm, mb: boot.memoryMb ?? 0, cores: boot.cores ?? 0)) {
                 if boot.usesMacOSSlot {
                     await slots.release(.onDemand(vm))
                 }
@@ -878,7 +895,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             delegate: self,
             clock: clock,
             retryInterval: source.pollInterval,
-            memoryHolder: memory != nil && boot.memoryMb != nil ? .onDemand(vm) : nil,
+            memoryHolder: memory != nil && (boot.memoryMb != nil || boot.cores != nil) ? .onDemand(vm) : nil,
             memory: memory,
             logger: hostLogger
         )
@@ -932,7 +949,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             scope: boot.scope,
             startedAt: clock.instant(),
             view: TrackedRunnerView(phase: .chosen, record: record),
-            memoryMb: memory == nil ? 0 : boot.memoryMb ?? 0
+            memoryMb: memory == nil ? 0 : boot.memoryMb ?? 0,
+            cores: memory == nil ? 0 : boot.cores ?? 0
         )
         let task = Task { await runner.run() }
         await tracker.attach(task)
@@ -1131,7 +1149,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await slots.setForeign(Set(foreign.filter { environment.guestDetector.guest(vmNamed: $0.name) != .linux }.map(\.name)))
         if let memory {
             var sizes: [String: Int] = [:]
+            var cores: [String: Int] = [:]
             for vm in foreign {
+                if memory.coreBudget != nil {
+                    cores[vm.name] = environment.guestDetector.cpuCount(vmNamed: vm.name) ?? 0
+                }
                 if let mb = environment.guestDetector.memoryMb(vmNamed: vm.name) {
                     sizes[vm.name] = MemoryLimit.counted(mb)
                 } else {
@@ -1141,7 +1163,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     }
                 }
             }
-            await memory.setForeign(sizes)
+            await memory.setForeign(sizes, cores: cores)
         }
         return listed
     }
@@ -1520,7 +1542,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let now = clock.instant()
         let counted = Set(await slots.holders())
         let countedMemory = Dictionary(
-            (await memory?.view().holders ?? []).filter { $0.kind == .kept }.map { ($0.name, $0.mb) },
+            (await memory?.view().holders ?? []).filter { $0.kind == .kept }.map { ($0.name, (mb: $0.mb, cores: $0.cores)) },
             uniquingKeysWith: { first, _ in first }
         )
         let recorded = state.runners.filter { runners[$0.vm] == nil }
@@ -1546,14 +1568,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
             var memoryHolder: MemoryBudget.Holder?
             var memoryMb = 0
+            var keptCores = 0
             if let memory {
                 if countedMemory[record.vm] != nil, !runs {
                     await memory.release(.kept(record.vm))
-                } else if let mb = countedMemory[record.vm] {
-                    (memoryHolder, memoryMb) = (.kept(record.vm), mb)
+                } else if let counted = countedMemory[record.vm] {
+                    (memoryHolder, memoryMb, keptCores) = (.kept(record.vm), counted.mb, counted.cores)
                 } else if runs {
                     memoryMb = RecordCleanup.keptMemory(of: record.vm, detector: environment.guestDetector, logger: logger)
-                    await memory.addKept(record.vm, mb: memoryMb)
+                    keptCores = memory.coreBudget == nil ? 0 : environment.guestDetector.cpuCount(vmNamed: record.vm) ?? 0
+                    await memory.addKept(record.vm, mb: memoryMb, cores: keptCores)
                     memoryHolder = .kept(record.vm)
                 }
             }
@@ -1582,7 +1606,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 scope: record.scope,
                 startedAt: now,
                 view: TrackedRunnerView(phase: phase, record: record),
-                memoryMb: memoryMb
+                memoryMb: memoryMb,
+                cores: keptCores
             )
             if RecordCleanup.needsRequest(record), !apps.contains(RecordCleanup.app(of: record)) {
                 tracked.appMissing = true

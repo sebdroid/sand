@@ -5,6 +5,11 @@ struct MemoryNeverFits: Error, Equatable {
     let budgetMb: Int
 }
 
+struct CoresNeverFit: Error, Equatable {
+    let need: Int
+    let budget: Int
+}
+
 // The ledger as the picker and the log lines see it, in MiB.
 struct MemoryView: Sendable, Equatable {
     struct Holding: Sendable, Equatable {
@@ -15,6 +20,7 @@ struct MemoryView: Sendable, Equatable {
         let name: String
         let mb: Int
         let kind: Kind
+        var cores = 0
     }
 
     let budgetMb: Int
@@ -26,6 +32,11 @@ struct MemoryView: Sendable, Equatable {
     let holders: [Holding]
     // Served warm entries whose size is known only once their image is pulled.
     let warmSizeUnknown: [String]
+    // nil while host.cores sets no limit.
+    var coreBudget: Int? = nil
+    var freeCores = 0
+    var warmCores = 0
+    var foreignCores = 0
 }
 
 // The memory given to every VM this process runs, in the shape of MacOSSlots. Kept VMs count first, then warm
@@ -50,11 +61,18 @@ actor MemoryBudget {
 
     private struct Waiter {
         let mb: Int
+        var cores = 0
         let continuation: CheckedContinuation<Void, Error>
     }
 
     nonisolated let budgetMb: Int
+    // false when only cores are limited: memory is then counted against no budget.
+    nonisolated let limitsMemory: Bool
+    nonisolated let coreBudget: Int?
     private let admitsWarm: Bool
+    private var heldCores: [Holder: Int] = [:]
+    private var pendingCores: [String: Int] = [:]
+    private var foreignCores: [String: Int] = [:]
     private var held: [(holder: Holder, mb: Int)] = []
     private var pending: [(name: String, mb: Int?)] = []
     private var order: [String] = []
@@ -62,35 +80,41 @@ actor MemoryBudget {
     private var foreign: [String: Int] = [:]
     private var waiters: [String: Waiter] = [:]
 
-    init(budgetMb: Int, warmReservations: [(name: String, mb: Int?)], admitsWarm: Bool = MemoryBudget.admitsWarm) {
-        self.budgetMb = budgetMb
+    init(budgetMb: Int?, coreBudget: Int? = nil, warmReservations: [(name: String, mb: Int?)], warmCores: [String: Int] = [:], admitsWarm: Bool = MemoryBudget.admitsWarm) {
+        self.budgetMb = budgetMb ?? HostAmount.largest
+        limitsMemory = budgetMb != nil
+        self.coreBudget = coreBudget
         self.admitsWarm = admitsWarm
         for reservation in warmReservations where !order.contains(reservation.name) {
             order.append(reservation.name)
             pending.append(reservation)
+            pendingCores[reservation.name] = warmCores[reservation.name]
         }
     }
 
     // Grants the warm entry `mb`, or changes what it holds to `mb` when it holds memory already, and waits in config
     // order while that does not fit. A smaller size gives memory back at once.
-    func acquireWarm(_ name: String, mb: Int, logger: Logger) async throws {
-        if admitsWarm, mb > budgetMb {
-            throw MemoryNeverFits(needMb: mb, budgetMb: budgetMb)
-        }
+    func acquireWarm(_ name: String, mb: Int, cores: Int = 0, logger: Logger) async throws {
+        try checkNeverFits(mb: mb, cores: cores)
         let old = heldMb(of: .warm(name))
-        if old == mb {
+        if old == mb, heldCores[.warm(name)] ?? 0 == cores {
             return
         }
         if old == nil {
-            reserve(name, mb: mb)
+            reserve(name, mb: mb, cores: cores)
         }
-        if fits(name, mb: mb) {
-            grant(name, mb: mb)
+        if fits(name, mb: mb, cores: cores) {
+            grant(name, mb: mb, cores: cores)
             return
         }
         try Task.checkCancellation()
         let free = MemoryText.free(budgetMb - heldTotal - reservedBefore(name), of: budgetMb)
-        if let old {
+        if let coreBudget, fitsMemory(name, mb: mb) {
+            let freeCores = max(0, coreBudget - coresHeldTotal - coresReservedBefore(name))
+            let holding = heldCores.filter { $0.key != .warm(name) && $0.value > 0 }.map { "\($0.key.name) \($0.value)" }.sorted()
+            let held = holding.isEmpty ? "" : " (held by \(holding.joined(separator: ", ")))"
+            logger.info("waiting for cores: \(name) needs \(cores) cores; \(freeCores) of the \(coreBudget) cores for guests are free\(held)")
+        } else if let old {
             logger.info("waiting for memory: the image of \(name) now gives its guest \(MemoryText.describe(mb)) instead of \(MemoryText.describe(old)); \(free) for guests is free\(blockers(of: name))")
         } else {
             logger.info("waiting for memory: \(name) needs \(MemoryText.describe(mb)); \(free) for guests is free\(blockers(of: name))")
@@ -98,7 +122,7 @@ actor MemoryBudget {
         let start = ContinuousClock.now
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                waiters[name] = Waiter(mb: mb, continuation: continuation)
+                waiters[name] = Waiter(mb: mb, cores: cores, continuation: continuation)
             }
         } onCancel: {
             Task { await self.cancelWaiter(name) }
@@ -113,12 +137,22 @@ actor MemoryBudget {
 
     // A warm entry's size once its image is pulled, before it waits for a macOS slot, so on-demand boots no longer
     // wait for its size and cannot take its memory meanwhile.
-    func setWarmSize(_ name: String, mb: Int) throws {
-        if admitsWarm, mb > budgetMb {
+    func setWarmSize(_ name: String, mb: Int, cores: Int = 0) throws {
+        try checkNeverFits(mb: mb, cores: cores)
+        if heldMb(of: .warm(name)) == nil {
+            reserve(name, mb: mb, cores: cores)
+        }
+    }
+
+    private func checkNeverFits(mb: Int, cores: Int) throws {
+        guard admitsWarm else {
+            return
+        }
+        if mb > budgetMb {
             throw MemoryNeverFits(needMb: mb, budgetMb: budgetMb)
         }
-        if heldMb(of: .warm(name)) == nil {
-            reserve(name, mb: mb)
+        if let coreBudget, cores > coreBudget {
+            throw CoresNeverFit(need: cores, budget: coreBudget)
         }
     }
 
@@ -129,6 +163,7 @@ actor MemoryBudget {
             return false
         }
         pending.removeAll { $0.name == name }
+        pendingCores[name] = nil
         return true
     }
 
@@ -138,32 +173,38 @@ actor MemoryBudget {
         heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name) + mb <= ceilingMb
     }
 
+    var holdsCores: Bool {
+        coreBudget != nil
+    }
+
     func heldBy(othersThan name: String) -> Int {
         heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name)
     }
 
-    func takeOnDemand(_ name: String, mb: Int) -> Bool {
+    func takeOnDemand(_ name: String, mb: Int, cores: Int = 0) -> Bool {
         if held.contains(where: { $0.holder == .onDemand(name) }) {
             return true
         }
-        guard mb <= freeForOnDemand else {
+        guard mb <= freeForOnDemand, coreBudget.map({ cores <= $0 - coresHeldTotal - pendingCoresTotal - foreignCoresTotal }) ?? true else {
             return false
         }
         held.append((.onDemand(name), mb))
+        heldCores[.onDemand(name)] = cores
         return true
     }
 
     // A leftover VM of a warm entry that runs at start, at its own size. It takes the entry's own memory when the
     // entry's place in config order lets it, and the next VM boots under it. Otherwise it is held as kept, and the
     // entry's reservation waits until the kept memory is released.
-    func adoptLeftover(_ name: String, mb: Int) -> Holder {
+    func adoptLeftover(_ name: String, mb: Int, cores: Int = 0) -> Holder {
         if heldMb(of: .warm(name)) != nil {
             return .warm(name)
         }
         let reservation = pending.first { $0.name == name }
-        let fitsNow = reservation != nil ? fits(name, mb: mb) : !admitsWarm || heldTotal + pendingKnownMb + mb <= budgetMb
+        let coresFit = coreBudget.map { coresHeldTotal + pendingCoresTotal + cores <= $0 } ?? true
+        let fitsNow = reservation != nil ? fits(name, mb: mb, cores: cores) : !admitsWarm || heldTotal + pendingKnownMb + mb <= budgetMb && coresFit
         if fitsNow {
-            grant(name, mb: mb)
+            grant(name, mb: mb, cores: cores)
             return .warm(name)
         }
         if let reservation {
@@ -173,39 +214,48 @@ actor MemoryBudget {
         foreign[name] = nil
         if heldMb(of: .kept(name)) == nil {
             held.append((.kept(name), mb))
+            heldCores[.kept(name)] = cores
         }
         return .kept(name)
     }
 
-    func addKept(_ name: String, mb: Int) {
+    func addKept(_ name: String, mb: Int, cores: Int = 0) {
         guard heldMb(of: .kept(name)) == nil else {
             return
         }
         foreign[name] = nil
+        foreignCores[name] = nil
         held.append((.kept(name), mb))
+        heldCores[.kept(name)] = cores
     }
 
     // Running VMs sand did not start, with their sizes. They hold back on-demand boots only.
-    func setForeign(_ sizes: [String: Int]) {
+    func setForeign(_ sizes: [String: Int], cores: [String: Int] = [:]) {
         let heldNames = Set(held.map(\.holder.name))
         foreign = sizes.filter { !heldNames.contains($0.key) }
+        foreignCores = cores.filter { foreign[$0.key] != nil }
     }
 
     func release(_ holder: Holder) {
         switch holder {
         case let .foreign(name):
             foreign[name] = nil
+            foreignCores[name] = nil
         case let .warm(name):
             pending.removeAll { $0.name == name }
+            pendingCores[name] = nil
             held.removeAll { $0.holder == holder }
+            heldCores[holder] = nil
             waiters.removeValue(forKey: name)?.continuation.resume(throwing: CancellationError())
         case let .kept(name):
             held.removeAll { $0.holder == holder }
+            heldCores[holder] = nil
             if let size = adoptedKept.removeValue(forKey: name), !pending.contains(where: { $0.name == name }) {
                 reserve(name, mb: size)
             }
         case .onDemand:
             held.removeAll { $0.holder == holder }
+            heldCores[holder] = nil
         }
         grantWaiting()
     }
@@ -219,14 +269,15 @@ actor MemoryBudget {
             case .kept: .kept
             case .foreign: .foreign
             }
-            return .init(name: entry.holder.name, mb: entry.mb, kind: kind)
+            return .init(name: entry.holder.name, mb: entry.mb, kind: kind, cores: heldCores[entry.holder] ?? 0)
         } + pending.compactMap { reservation in
-            reservation.mb.map { .init(name: reservation.name, mb: $0, kind: .reserved) }
+            reservation.mb.map { .init(name: reservation.name, mb: $0, kind: .reserved, cores: pendingCores[reservation.name] ?? 0) }
         } + order.compactMap { name in
             let mb = growth(of: name)
             return mb > 0 ? .init(name: name, mb: mb, kind: .reserved) : nil
-        } + foreign.sorted { $0.key < $1.key }.map { .init(name: $0.key, mb: $0.value, kind: .foreign) }
-        return MemoryView(
+        } + foreign.sorted { $0.key < $1.key }.map { .init(name: $0.key, mb: $0.value, kind: .foreign, cores: foreignCores[$0.key] ?? 0) }
+        let warmCores = heldCores.filter { if case .warm = $0.key { true } else { false } }.values.reduce(0, +) + pendingCoresTotal
+        var view = MemoryView(
             budgetMb: budgetMb,
             freeMb: freeForOnDemand,
             warmMb: warmHeld + pendingKnownMb + growingMb,
@@ -234,6 +285,11 @@ actor MemoryBudget {
             holders: holders,
             warmSizeUnknown: pending.filter { $0.mb == nil }.map(\.name)
         )
+        view.coreBudget = coreBudget
+        view.freeCores = coreBudget.map { $0 - coresHeldTotal - pendingCoresTotal - foreignCoresTotal } ?? 0
+        view.warmCores = warmCores
+        view.foreignCores = foreignCoresTotal
+        return view
     }
 
     var hasForeign: Bool {
@@ -242,6 +298,22 @@ actor MemoryBudget {
 
     private var heldTotal: Int {
         held.map(\.mb).reduce(0, +)
+    }
+
+    private var coresHeldTotal: Int {
+        heldCores.values.reduce(0, +)
+    }
+
+    private var pendingCoresTotal: Int {
+        pending.compactMap { pendingCores[$0.name] }.reduce(0, +)
+    }
+
+    private var foreignCoresTotal: Int {
+        foreignCores.values.reduce(0, +)
+    }
+
+    private func coresReservedBefore(_ name: String) -> Int {
+        pending.filter { $0.name != name && rank($0.name) < rank(name) }.compactMap { pendingCores[$0.name] }.reduce(0, +)
     }
 
     private var pendingKnownMb: Int {
@@ -284,21 +356,38 @@ actor MemoryBudget {
     }
 
     // Foreign VMs never hold a warm entry back.
-    private func fits(_ name: String, mb: Int) -> Bool {
-        !admitsWarm || heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name) + mb <= budgetMb
+    private func fits(_ name: String, mb: Int, cores: Int = 0) -> Bool {
+        guard admitsWarm else {
+            return true
+        }
+        let coresFit = coreBudget.map { coresHeldTotal - (heldCores[.warm(name)] ?? 0) + coresReservedBefore(name) + cores <= $0 } ?? true
+        return fitsMemory(name, mb: mb) && coresFit
     }
 
-    private func reserve(_ name: String, mb: Int?) {
+    private func fitsMemory(_ name: String, mb: Int) -> Bool {
+        heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name) + mb <= budgetMb
+    }
+
+    private func reserve(_ name: String, mb: Int?, cores: Int? = nil) {
         if !order.contains(name) {
             order.append(name)
         }
         pending.removeAll { $0.name == name }
         let index = pending.firstIndex { rank($0.name) > rank(name) } ?? pending.endIndex
         pending.insert((name, mb), at: index)
+        if let cores {
+            pendingCores[name] = cores
+        }
     }
 
-    private func grant(_ name: String, mb: Int) {
+    private func grant(_ name: String, mb: Int, cores: Int? = nil) {
         pending.removeAll { $0.name == name }
+        if let cores {
+            heldCores[.warm(name)] = cores
+        } else if let reserved = pendingCores[name] {
+            heldCores[.warm(name)] = reserved
+        }
+        pendingCores[name] = nil
         if let index = held.firstIndex(where: { $0.holder == .warm(name) }) {
             held[index].mb = mb
         } else {
@@ -308,9 +397,9 @@ actor MemoryBudget {
     }
 
     private func grantWaiting() {
-        while let name = order.first(where: { name in waiters[name].map { fits(name, mb: $0.mb) } ?? false }),
+        while let name = order.first(where: { name in waiters[name].map { fits(name, mb: $0.mb, cores: $0.cores) } ?? false }),
               let waiter = waiters.removeValue(forKey: name) {
-            grant(name, mb: waiter.mb)
+            grant(name, mb: waiter.mb, cores: waiter.cores)
             waiter.continuation.resume()
         }
     }

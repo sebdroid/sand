@@ -24,6 +24,24 @@ struct HostLimitsTests {
         #expect(MemoryLimit(.init(use: "lots", reserve: "-1GB"), on: mac) == MemoryLimit(physicalMb: 24576))
     }
 
+    @Test func theCoreBudgetIsTheSmallerOfUseAndTheMacsCoresLessTheReserveAndOnlyWhenAKeyIsSet() {
+        let mac8 = HostFacts(physicalMb: 24576, cores: 8)
+        let mac10 = HostFacts(physicalMb: 16384, cores: 10)
+
+        #expect(CoreLimit(nil, on: mac8) == nil)
+        #expect(CoreLimit(.init(), on: mac8) == nil)
+        #expect(CoreLimit(.init(use: "6"), on: mac8)?.budget == 6)
+        #expect(CoreLimit(.init(reserve: "2"), on: mac8)?.budget == 6)
+        #expect(CoreLimit(.init(reserve: "2"), on: mac10)?.budget == 8)
+        #expect(CoreLimit(.init(use: "6", reserve: "1"), on: mac10)?.budget == 6)
+        #expect(CoreLimit(.init(use: "75%"), on: mac10)?.budget == 7)
+        #expect(CoreLimit(.init(reserve: "0"), on: mac8)?.budget == 8)
+        #expect(CoreLimit(.init(reserve: "20"), on: mac8)?.budget == 0)
+        #expect(CoreLimit(.init(reserve: "2"), on: mac8)?.source == "(8 on this Mac less host.cores.reserve 2)")
+        #expect(CoreLimit(.init(use: "4", reserve: "2"), on: mac8)?.source == "(host.cores.use 4)")
+        #expect(HostFacts.thisMac.cores == ProcessInfo.processInfo.activeProcessorCount)
+    }
+
     @Test func everyVMCountsAtOnePointZeroFiveTimesWhatItIsGivenRoundedUp() {
         #expect(MemoryLimit.vmFactor == 1.05)
         #expect(MemoryLimit.counted(8192) == 8602)

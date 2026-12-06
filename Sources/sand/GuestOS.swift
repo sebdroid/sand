@@ -56,6 +56,27 @@ struct GuestOSDetector: Sendable {
         return Self.memoryMb(configAt: url).map { .known($0, from: .image) } ?? .unreadable(url.path)
     }
 
+    // What `tart set --cpu` gives the clone when cpuCores is set, and otherwise the count the clone keeps from its image.
+    func cpuCount(for vm: Config.VM) -> Int? {
+        if let cores = vm.hardware?.cpuCores {
+            return max(0, cores)
+        }
+        return configURL(for: vm.source).flatMap(Self.cpuCount(configAt:))
+    }
+
+    func cpuCount(vmNamed name: String) -> Int? {
+        configURL(for: Config.VMSource(type: .local, image: nil, name: name)).flatMap(Self.cpuCount(configAt:))
+    }
+
+    // Tart writes cpuCount as a whole number.
+    static func cpuCount(configAt url: URL) -> Int? {
+        guard let number = config(at: url)?["cpuCount"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let count = Int(exactly: number), count > 0, count <= 4096 else {
+            return nil
+        }
+        return count
+    }
+
     // The size a VM in Tart's list runs with.
     func memoryMb(vmNamed name: String) -> Int? {
         configURL(for: Config.VMSource(type: .local, image: nil, name: name)).flatMap(Self.memoryMb(configAt:))

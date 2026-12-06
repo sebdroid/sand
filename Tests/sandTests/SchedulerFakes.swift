@@ -204,7 +204,8 @@ final class SchedulerFixture: Sendable {
         sshFiles: SSHFileStore? = nil,
         memory: MemoryBudget? = nil,
         hostLive: HostLive? = nil,
-        hostDisk: HostDisk? = nil
+        hostDisk: HostDisk? = nil,
+        coreSource: String = ""
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -265,6 +266,7 @@ final class SchedulerFixture: Sendable {
             memory: memory,
             hostLive: hostLive,
             hostDisk: hostDisk,
+            coreSource: coreSource,
             environment: environment,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,

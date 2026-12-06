@@ -252,10 +252,17 @@ struct RunSetup: Sendable {
             logger.info(HostDisk.unlimitedLine)
         }
         // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
-        let memory = memoryLimit.map { memoryLimit in MemoryBudget(
-            budgetMb: memoryLimit.budgetMb,
-            warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).countedMb) }
-        ) }
+        let coreLimit = config.coreLimit(on: hostFacts)
+        if let coreLimit {
+            logger.info("cores for guests: \(coreLimit.budget) \(coreLimit.source)")
+        }
+        let reservers = plan.memoryReservers(guest: guest)
+        let memory: MemoryBudget? = memoryLimit == nil && coreLimit == nil ? nil : MemoryBudget(
+            budgetMb: memoryLimit?.budgetMb,
+            coreBudget: coreLimit?.budget,
+            warmReservations: reservers.map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).countedMb) },
+            warmCores: coreLimit == nil ? [:] : Dictionary(reservers.compactMap { warm in guestDetector.cpuCount(for: warm.config.vm).map { (warm.config.name, $0) } }, uniquingKeysWith: { first, _ in first })
+        )
         let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)
         var listed: [Tart.ListedVM]?
         if (records.map { !$0.state.runners.isEmpty } ?? false) || !warmStart.owned.isEmpty {
@@ -267,7 +274,7 @@ struct RunSetup: Sendable {
             }
             if let memory {
                 for kept in RecordCleanup.keptMemory(state: records.state, listed: listed, detector: guestDetector, logger: logger) {
-                    await memory.addKept(kept.vm, mb: kept.mb)
+                    await memory.addKept(kept.vm, mb: kept.mb, cores: memory.coreBudget == nil ? 0 : guestDetector.cpuCount(vmNamed: kept.vm) ?? 0)
                 }
             }
         }
@@ -335,6 +342,7 @@ struct RunSetup: Sendable {
                 memory: memory,
                 hostLive: hostLive,
                 hostDisk: hostDisk,
+                coreSource: coreLimit?.source ?? "",
                 environment: OnDemandEnvironment(
                     tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"), pullGate: hostDisk),
                     imageRefresh: imageRefresh,
@@ -636,11 +644,12 @@ struct WarmStart {
                 continue
             }
             let mb = RecordCleanup.keptMemory(of: vm, detector: detector, logger: logger)
+            let cores = memory.coreBudget == nil ? 0 : detector.cpuCount(vmNamed: vm) ?? 0
             if orphanLocks[vm] != nil {
-                await memory.addKept(vm, mb: mb)
+                await memory.addKept(vm, mb: mb, cores: cores)
                 adopted[vm] = .kept(vm)
             } else {
-                adopted[vm] = await memory.adoptLeftover(vm, mb: mb)
+                adopted[vm] = await memory.adoptLeftover(vm, mb: mb, cores: cores)
             }
         }
         return adopted

@@ -89,6 +89,8 @@ struct PickerRoute: Sendable, Equatable {
     var memoryUnreadable: String? = nil
     // The runner cache folder on this Mac, whose volume needs host.disk.reserve free too.
     var runnerCache: String? = nil
+    // The cores a VM of this route is given, once known.
+    var cores: Int? = nil
 }
 
 struct PickerJob: Sendable, Equatable {
@@ -145,8 +147,9 @@ struct PickerRunner: Sendable, Equatable {
     // When the runner began its VM: an on-demand runner when it was chosen, a warm one when it reported booting.
     let startedAt: ContinuousClock.Instant
     var take: JobTake? = nil
-    // The memory the runner's VM holds in the ledger.
+    // The memory and cores the runner's VM holds in the ledger.
     var memoryMb: Int = 0
+    var cores: Int = 0
 
     // nil in a phase that takes no job. A warm listener without its marker comes from the 2-minute fallback, which
     // counts from `started` and so from before the unpack: it has most likely started the runner, not shown it listens.
@@ -184,6 +187,35 @@ struct PickerInput: Sendable {
     var memory: PickerMemory? = nil
     // nil while host.disk is unlimited.
     var disk: DiskView? = nil
+    // nil while host.cores sets no limit.
+    var cores: PickerCores? = nil
+}
+
+// The cores in the ledger as one pass sees them.
+struct PickerCores: Sendable {
+    let budget: Int
+    let free: Int
+    var warm = 0
+    var foreign = 0
+    var holders: [MemoryView.Holding] = []
+    // Why the budget is what it is, for reasons.
+    var source = ""
+
+    init(budget: Int, free: Int, warm: Int = 0, foreign: Int = 0, holders: [MemoryView.Holding] = [], source: String = "") {
+        self.budget = budget
+        self.free = free
+        self.warm = warm
+        self.foreign = foreign
+        self.holders = holders
+        self.source = source
+    }
+
+    init?(_ view: MemoryView, source: String = "") {
+        guard let budget = view.coreBudget else {
+            return nil
+        }
+        self.init(budget: budget, free: view.freeCores, warm: view.warmCores, foreign: view.foreignCores, holders: view.holders.filter { $0.cores > 0 }, source: source)
+    }
 }
 
 // The memory ledger as one pass sees it, in MiB. The ledger already holds every running VM.
@@ -234,6 +266,8 @@ struct PickerDecision: Sendable, Equatable {
         let reason: String
         // What the boot takes from the ledger, while host.memory has a limit.
         var memoryMb: Int? = nil
+        // The cores the boot takes, while host.cores sets a limit.
+        var cores: Int? = nil
     }
 
     struct Stop: Sendable, Equatable {
@@ -293,6 +327,14 @@ private enum Limit: Hashable {
     case type(TypeKey)
     case server(Int)
     case memory(Int)
+    case cores(Int)
+
+    var isCap: Bool {
+        switch self {
+        case .memory, .cores: false
+        case .slot, .route, .type, .server: true
+        }
+    }
 }
 
 private enum Blocker {
@@ -316,6 +358,8 @@ private enum Blocker {
     case behindMemory(Int)
     case diskFloor(volume: String, freeBytes: Int, runnerCache: Bool)
     case diskBudget
+    case coresNever(Int)
+    case cores(Int)
 }
 
 private struct PickerPass {
@@ -336,6 +380,7 @@ private struct PickerPass {
     var freeSlots: Int
     // What on-demand boots may still take, after this pass's boots.
     var freeMemory: Int
+    var freeCores: Int
     // What on-demand boots may still take on disk, after this pass's boots, and what sand takes.
     var freeDisk: Int
     var takenDisk: Int
@@ -354,6 +399,7 @@ private struct PickerPass {
         busyNames = Set(input.busyRunnerNames.map { $0.lowercased() })
         freeSlots = max(0, input.freeMacOSSlots)
         freeMemory = input.memory.map { $0.freeMb - ($0.budgetMb - $0.ceilingMb) } ?? 0
+        freeCores = input.cores?.free ?? 0
         freeDisk = input.disk?.freeBytes ?? 0
         takenDisk = input.disk?.takenBytes ?? 0
         for route in input.routes where route.warm > 0 {
@@ -507,7 +553,12 @@ private struct PickerPass {
         for (job, route) in unmet {
             let found = blockers(job, route)
             if let first = found.first {
-                waiting.append(.init(jobID: job.job.id, reason: describe(first, job: job, route: route), key: key(of: first)))
+                var reason = describe(first, job: job, route: route)
+                // One line names both resources when memory and cores are short.
+                if case .memory = first, let cores = found.first(where: { if case .cores = $0 { true } else { false } }), case let .cores(need) = cores {
+                    reason += "; it also needs \(need) cores, and \(max(0, freeCores)) of the \(input.cores?.budget ?? 0) cores for guests are free"
+                }
+                waiting.append(.init(jobID: job.job.id, reason: reason, key: key(of: first)))
             }
             let limits = found.compactMap { limit($0, of: route) }
             let waitsForImage = found.contains { if case .image = $0 { true } else { false } }
@@ -589,32 +640,36 @@ private struct PickerPass {
         return stops
     }
 
-    // Cap limits are covered as before, by one runner that frees all of them; memory by what is free plus what every
-    // freeing runner holds.
+    // Cap limits are covered as before, by one runner that frees all of them; memory and cores each by what is free
+    // plus what every freeing runner holds.
     private func covered(_ limits: Set<Limit>, by freeing: [PickerRunner]) -> Bool {
-        let caps = limits.filter { if case .memory = $0 { false } else { true } }
+        let caps = limits.filter { $0.isCap }
         if !caps.isEmpty, !freeing.contains(where: { other in caps.allSatisfy { frees(other, $0) } }) {
             return false
         }
-        guard let need = memoryNeed(limits) else {
+        guard limits.count > caps.count else {
             return !caps.isEmpty
         }
-        return freeMemory + freeing.map(\.memoryMb).reduce(0, +) >= need
+        return sums(limits, cover: freeing)
     }
 
-    // A stop for memory frees nothing useful unless the runners that could stop would cover the need together.
+    // A stop for memory or cores frees nothing useful unless the runners that could stop would cover every short
+    // resource together.
     private func couldCover(_ limits: Set<Limit>, freeing: [PickerRunner], stoppable: [PickerRunner]) -> Bool {
-        guard let need = memoryNeed(limits) else {
-            return true
-        }
-        return freeMemory + (freeing + stoppable).map(\.memoryMb).reduce(0, +) >= need
+        sums(limits, cover: freeing + stoppable)
     }
 
-    private func memoryNeed(_ limits: Set<Limit>) -> Int? {
-        for case let .memory(need) in limits {
-            return need
+    private func sums(_ limits: Set<Limit>, cover runners: [PickerRunner]) -> Bool {
+        limits.allSatisfy { limit in
+            switch limit {
+            case .memory(let need):
+                return freeMemory + runners.map(\.memoryMb).reduce(0, +) >= need
+            case .cores(let need):
+                return freeCores + runners.map(\.cores).reduce(0, +) >= need
+            case .slot, .route, .type, .server:
+                return true
+            }
         }
-        return nil
     }
 
     // Idle on-demand runners of other routes that rule 3 may stop for this waiter.
@@ -695,6 +750,9 @@ private struct PickerPass {
         if input.memory != nil {
             freeMemory -= route.memoryMb ?? 0
         }
+        if input.cores != nil {
+            freeCores -= route.cores ?? 0
+        }
         freeDisk -= DiskLimit.bootAllowanceBytes
         takenDisk += DiskLimit.bootAllowanceBytes
     }
@@ -711,7 +769,7 @@ private struct PickerPass {
             return
         }
         let reason = "boot \(route.title) for job \(job.job.id) (\(job.job.repository), queued \(age(of: job))): oldest unmet job; \(detail)"
-        boots.append(.init(routeIndex: route.index, job: job.job, scope: scope, usesMacOSSlot: route.countsAsMacOS, reason: reason, memoryMb: input.memory == nil ? nil : route.memoryMb))
+        boots.append(.init(routeIndex: route.index, job: job.job, scope: scope, usesMacOSSlot: route.countsAsMacOS, reason: reason, memoryMb: input.memory == nil ? nil : route.memoryMb, cores: input.cores == nil ? nil : route.cores))
     }
 
     private func linuxDetail(_ route: PickerRoute) -> String {
@@ -751,6 +809,13 @@ private struct PickerPass {
         }
         if let memory = input.memory, route.imageReady {
             found += memoryBlockers(memory, job: job, route: route)
+        }
+        if let cores = input.cores, route.imageReady, let need = route.cores {
+            if need > cores.budget - cores.warm {
+                found.append(.coresNever(need))
+            } else if need > freeCores {
+                found.append(.cores(need))
+            }
         }
         if let disk = input.disk, route.imageReady {
             found += diskBlockers(disk, route: route)
@@ -830,6 +895,8 @@ private struct PickerPass {
             return route.server.map(Limit.server)
         case .memory(let need):
             return .memory(need)
+        case .cores(let need):
+            return .cores(need)
         default:
             return nil
         }
@@ -850,6 +917,8 @@ private struct PickerPass {
             return route.server == server
         case .memory:
             return runner.memoryMb > 0
+        case .cores:
+            return runner.cores > 0
         }
     }
 
@@ -926,6 +995,17 @@ private struct PickerPass {
             let use = DiskText.describe(input.disk?.useBytes ?? 0)
             let parts = input.disk?.holdings.parts ?? ""
             return "needs \(DiskText.describe(DiskLimit.bootAllowanceBytes)) of disk for \(route.title), but sand takes \(DiskText.describe(takenDisk)) of the \(use) host.disk.use allows (\(parts))"
+        case .coresNever(let need):
+            let cores = input.cores
+            let budget = cores?.budget ?? 0
+            if need > budget {
+                return "\(route.title) needs \(need) cores, more than the \(budget) cores for guests on this Mac \(cores?.source ?? ""); it boots nothing until the config changes"
+            }
+            return "\(route.title) needs \(need) cores, but warm VMs hold \(cores?.warm ?? 0) of the \(budget) cores for guests; it boots nothing beside them until the config changes"
+        case .cores(let need):
+            let holders = (input.cores?.holders ?? []).map { "\($0.name) \($0.cores)" }
+            let list = holders.isEmpty ? "" : " (\(holders.joined(separator: ", ")))"
+            return "needs \(need) cores for \(route.title), but \(max(0, freeCores)) of the \(input.cores?.budget ?? 0) cores for guests are free\(list)"
         case .behindMemory(let id):
             let need = memoryHead.map { " (\(MemoryText.describe($0.need)) for \($0.title))" } ?? ""
             return "waits behind job \(id), the oldest job waiting for memory\(need)"
