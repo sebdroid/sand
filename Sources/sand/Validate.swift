@@ -7,14 +7,19 @@ struct Validate: ParsableCommand {
     var config: String?
     @Option(name: .long, help: "Check this Mac as serving only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
-    @Option(name: .long, help: "Check memory as for a Mac with this many GB, instead of this Mac.")
+    @Option(name: .long, help: "Check memory as for a Mac with this many GB, instead of this Mac. macOS and other apps are then counted at 2.5 GB.")
     var hostMemoryGb: Int?
+    @Option(name: .long, help: "Check cores as for a Mac with this many cores, instead of this Mac.")
+    var hostCores: Int?
     @OptionGroup
     var logLevel: LogLevelOptions
 
     func validate() throws {
         if let hostMemoryGb, hostMemoryGb < 1 {
             throw ValidationError("--host-memory-gb must be 1 or more.")
+        }
+        if let hostCores, hostCores < 1 {
+            throw ValidationError("--host-cores must be 1 or more.")
         }
     }
 
@@ -52,13 +57,22 @@ struct Validate: ParsableCommand {
         }
     }
 
-    func issues(_ config: Config, path: String, detector: GuestOSDetector) -> [ConfigValidationIssue] {
+    // This Mac's memory in use outside sand's guests, or for another Mac what an idle one held in testing.
+    func issues(_ config: Config, path: String, detector: GuestOSDetector, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
         let validator = ConfigValidator(detector: detector)
-        let host = hostMemoryGb.map { HostFacts(physicalMb: HostFacts.mb(gb: $0)) } ?? .thisMac
+        var host = HostFacts.thisMac
+        if let hostMemoryGb {
+            host = HostFacts(physicalMb: HostFacts.mb(gb: hostMemoryGb), cores: host.cores)
+        }
+        if let hostCores {
+            host.cores = hostCores
+        }
+        let outside = hostMemoryGb == nil ? reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) } : MemoryLimit.typicalOutsideMb
         return validator.validate(config)
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)
-            + validator.validateMemory(config, detector: detector, host: host, only: only)
+            + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)
+            + ConfigValidator.diskIssues(config, only: only, detector: detector, reading: diskReading)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 

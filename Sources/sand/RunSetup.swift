@@ -239,7 +239,7 @@ struct RunSetup: Sendable {
         }
         if let memoryLimit {
             let outside = await hostLive?.outsideMb()
-            for line in MemoryPlan(config: config, detector: guestDetector, limit: memoryLimit, only: only).startLines(outsideMb: outside) {
+            for line in MemoryPlan(config: config, detector: guestDetector, limit: memoryLimit, only: only, outsideMb: outside).startLines() {
                 logger.log(line.level, line.text)
             }
         } else {

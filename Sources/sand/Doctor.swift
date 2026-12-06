@@ -91,7 +91,7 @@ struct Doctor: AsyncParsableCommand {
         var issues = loaded.issues
         var keys = GitHubAppKeys()
         if let config = loaded.config {
-            Self.memoryLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
+            await Self.hostLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
             let toolCache = toolCacheDisk.doctorReport(config)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
@@ -118,11 +118,25 @@ struct Doctor: AsyncParsableCommand {
         return issues + checked.issues
     }
 
-    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostFacts) -> [String] {
+    // What sand may take from this Mac and how many of each type fit in it now.
+    static func hostLines(_ config: Config, detector: GuestOSDetector, host: HostFacts, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) async -> [String] {
+        let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
+        var lines = memoryLines(config, detector: detector, host: host, outsideMb: outside)
+        lines += CorePlan(config: config, detector: detector, host: host).doctorLines
+        let disk = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: diskReading, tartHome: detector.tartHome)
+        if let disk {
+            lines.append("- \(await disk.startLine(measured: true))")
+        } else {
+            lines.append("- disk: \(HostDisk.unlimitedLine)")
+        }
+        return lines
+    }
+
+    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostFacts, outsideMb: Int? = nil) -> [String] {
         guard let limit = config.memoryLimit(on: host) else {
             return ["- memory: \(MemoryPlan.unlimitedLine)"]
         }
-        return MemoryPlan(config: config, detector: detector, limit: limit).doctorLines
+        return MemoryPlan(config: config, detector: detector, limit: limit, outsideMb: outsideMb).doctorLines
     }
 
     func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
@@ -139,7 +153,10 @@ struct Doctor: AsyncParsableCommand {
             let validator = ConfigValidator(detector: detector)
             var issues = validator.validate(config)
             issues.append(contentsOf: validator.validateMacOSGuests(config))
-            issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac))
+            let reading = SystemHostReading()
+            let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
+            issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac, outsideMb: outside))
+            issues.append(contentsOf: ConfigValidator.diskIssues(config, detector: detector))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: checkRunnerCacheAssets(config))
             issues.append(contentsOf: Self.checkRunnerShare(config))
