@@ -96,13 +96,15 @@ struct VMLifecycle: Sendable {
         case hostKeyRejected
     }
 
-    func prepareSource() async throws {
+    // refresh false takes the image as it is on Tart's disk, pulling it only when it is missing: a builder or a facts
+    // boot holds a macOS slot meanwhile.
+    func prepareSource(refresh: Bool = true) async throws {
         let vm = config.vm
         let source = vm.source.resolvedSource
         if vm.source.type == .oci {
             logger.info("prepare source \(source)")
             do {
-                if let imageRefresh {
+                if refresh, let imageRefresh {
                     try await imageRefresh.prepare(tart: tart, source: source, logger: logger)
                 } else {
                     try await tart.prepare(source: source)

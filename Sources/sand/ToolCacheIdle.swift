@@ -27,6 +27,17 @@ enum ToolCacheIdle {
         case noPlace
         case underWay(String)
 
+        // What the line is about, whatever job or VM it names, so it is said once until the reason changes.
+        var key: String {
+            switch self {
+            case .job: "job"
+            case .stalePoll: "stale poll"
+            case .booting: "booting"
+            case .noPlace: "slot"
+            case .underWay: "under way"
+            }
+        }
+
         var text: String {
             switch self {
             case .job(let job):

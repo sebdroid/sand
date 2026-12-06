@@ -163,6 +163,34 @@ struct ToolCacheSlotTests {
         await f.scheduler.shutdown()
     }
 
+    // A job its route cannot boot for while the route is at maxRunners leaves the free slot to the build, and so does
+    // the poll its server no longer needs while every route it serves is full.
+    @Test func aJobWhoseRouteIsAtItsCapDoesNotHoldTheBuildBack() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        let (reached, gate) = holdAtFinish(rig)
+        let yaml = Self.yaml(rig).replacingOccurrences(of: "  - name: macos-27\n", with: "  - name: macos-27\n    maxRunners: 1\n")
+        let f = try await SchedulerFixture(yaml: yaml, toolCacheBuilds: builds)
+        f.demand.setJobs([f.job(1)])
+        await f.scheduler.step()
+        try await f.listen(session: 1, vm: "macos-27-od1")
+        f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase("macos-27-od1", "busy")
+        f.demand.setJobs([f.job(2), f.job(3)])
+        f.demand.setBusy([f.registrations.registeredNames[0]])
+        try await f.advance(.seconds(31))
+
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        try await f.idle(for: .seconds(600))
+
+        try await waitUntil("the build in the free slot") { reached.get }
+        #expect(Set(await f.slots.holders()) == [.onDemand("macos-27-od1"), .builder(rig.builderVM)])
+        gate.set(true)
+        await builds.cancelAll(reason: "the stop")
+        await f.scheduler.shutdown()
+    }
+
     @Test func noBuildStartsWhileWarmRunnersReserveEverySlot() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()
@@ -333,7 +361,7 @@ struct ToolCacheSlotTests {
         #expect(await f.slots.holders().isEmpty)
         let why = switch short {
         case .memory: "the builder needs 8.4 GB of memory, and 8.4 GB of the host.memory budget is free"
-        case .cores: "the builder needs 4 cores, and 3 of the cores for guests are free"
+        case .cores: "the builder needs 4 cores, and 3 of the cores host.cores leaves for guests are free"
         case .liveMemory: "the builder needs 8.4 GB of memory, and what is in use outside sand's guests leaves"
         case .disk: "5.0 GB free on /System/Volumes/Data, and it needs 38.6 GB"
         }

@@ -304,6 +304,21 @@ struct ServeLoopTests {
         #expect(f.lines.count("drain to stop: done; VMs still run: slot, and may hold a job; the state file still records macos-27-od1 for the next start; exiting") == 1)
     }
 
+    // A stopped sand serves nothing, so it gives serve.lock back and sand prepare may build while it waits.
+    @Test func aSandThatWaitsToBeStoppedGivesServeLockBack() async throws {
+        let f = try LoopFixture()
+        let released = Box(false)
+        var loop = f.loop(exits: false)
+        loop.releaseServeLock = { released.set(true) }
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        #expect(!released.get)
+        try await f.drainToStop()
+        try await f.waitFor("serve.lock to go back") { released.get }
+        running.cancel()
+        try await running.value
+    }
+
     @Test func underASupervisorTheStoppedSandWaitsAndASignalFindsNothingLeftToStop() async throws {
         let f = try LoopFixture()
         let loop = f.loop(exits: false)

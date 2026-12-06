@@ -457,7 +457,7 @@ struct RunTests {
                 provisioner: { type: script, config: { run: "true" } }
             """)
 
-        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger) == 0)
+        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger) == .init())
 
         #expect(s.log.count("tart pull ghcr.io/acme/mac:latest") == 1)
         #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
@@ -477,14 +477,34 @@ struct RunTests {
         let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes)
         let gate = HostDisk(limit: DiskLimit(), reading: reading, tartHome: s.root.appendingPathComponent("tart"))
 
-        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == 1)
+        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == .init(left: 1))
         #expect(s.log.count("tart pull") == 0)
         #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent left out: not pulling ghcr.io/acme/agent:latest yet: ") == 1)
 
         reading.set(freeBytes: 50_000_000_000)
-        #expect(try await Prepare.pull(config: config, only: ["pool"], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == 0)
+        #expect(try await Prepare.pull(config: config, only: ["pool"], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == .init())
         #expect(s.log.count("tart pull ghcr.io/acme/agent:latest") == 1)
         #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent") == 3)
+    }
+
+    // A failed pull is counted for exit 1, and the other pulls still run, as the builds do after them.
+    @Test func aPullThatFailsIsCountedAndTheOthersStillRun() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: mac, vm: { source: { type: oci, image: ghcr.io/acme/mac:latest } } }
+              - { name: tool, vm: { source: { type: oci, image: ghcr.io/acme/tool:latest } } }
+            github:
+              - { name: one, appId: 1, privateKeyPath: /dev/null, organizations: [acme] }
+            """)
+        s.host.failTart("pull", times: 1, stderr: "registry unavailable")
+
+        let code = try await Prepare.run(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: nil, build: nil)
+
+        #expect(code == 1)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/mac:latest for mac failed: ") == 1)
+        #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
+        #expect(s.lines.count("prepare complete, 1 failed") == 1)
     }
 
     @Test func theImageCoordinatorCoversTheSourcesOfServedTypes() throws {

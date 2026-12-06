@@ -222,14 +222,21 @@ private final class BuilderTree {
     }
 
     @discardableResult
-    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999", mountVirtiofs: String = "exit 1") async throws -> Result {
+    /// `changeCopy` runs once the copy of the share is in place, as a script that runs before the step could change it.
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999", mountVirtiofs: String = "exit 1", changeCopy: (BuilderTree) throws -> Void = { _ in }) async throws -> Result {
         if writesShare {
             try writeShare()
+        }
+        var lists: [String: String] = [:]
+        if step == "actions" {
+            lists["SAND_TCB_ACTIONS_SHA"] = try sha(share.appendingPathComponent(ToolCacheBuilderGuest.actionsList))
+            lists["SAND_TCB_ARCHIVES_SHA"] = try sha(share.appendingPathComponent(ToolCacheBuilderGuest.archivesList))
         }
         if step != "prepare", exists(share) {
             try? FileManager.default.removeItem(at: copy)
             try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: share, to: copy)
+            try changeCopy(self)
         }
         let sudoStub = try stub("sudo", Self.sudoBody(sudo))
         let partitionList = partitions.enumerated().map { "    \($0.offset)) echo \($0.element) ;;" }.joined(separator: "\n")
@@ -283,6 +290,7 @@ private final class BuilderTree {
         if let line {
             environment["SAND_TCB_LINE"] = String(line)
         }
+        environment.merge(lists) { $1 }
         environment.merge(extraEnvironment) { $1 }
         let run = try await runChild("/usr/bin/env", ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/sh", script.path], in: root)
         return Result(exitCode: run.status, stdout: run.stdout, stderr: run.stderr)
@@ -296,6 +304,7 @@ struct ToolCacheBuilderScriptTests {
         let scripts = [
             "builder.sh": ToolCacheBuilderGuest.script, "run.sh": ToolCacheBuilderGuest.runScript,
             "start.sh": ToolCacheBuilderGuest.startScript(id: "tool-1", text: "true"), "poll.sh": ToolCacheBuilderGuest.pollScript(id: "tool-1"),
+            "stop.sh": ToolCacheBuilderGuest.stopGroupScript(pid: 812),
         ]
         for (name, text) in scripts {
             try Data(text.utf8).write(to: folder.appendingPathComponent(name))
@@ -305,6 +314,7 @@ struct ToolCacheBuilderScriptTests {
 
     @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
         #expect(ToolCacheBuilderGuest.command(.tool, name: "legacy", line: 3).hasPrefix("SAND_TCB_STEP=tool\nSAND_TCB_NAME=legacy\nSAND_TCB_LINE=3\nset -u\n"))
+        #expect(ToolCacheBuilderGuest.command(.actions, name: "legacy", lists: .init(actions: "aa", archives: "bb")).hasPrefix("SAND_TCB_STEP=actions\nSAND_TCB_NAME=legacy\nSAND_TCB_ACTIONS_SHA=aa\nSAND_TCB_ARCHIVES_SHA=bb\nset -u\n"))
         #expect(ToolCacheBuilderGuest.userScript("make tools", name: "legacy").hasSuffix("export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='/Volumes/SandToolCache-legacy/actionarchivecache'\nmake tools"))
     }
 
@@ -494,18 +504,27 @@ struct ToolCacheBuilderScriptTests {
     // MARK: Detached steps
 
     /// sand's start, poll and read commands, run under /bin/sh with the builder's home in a folder and a ps that says
-    /// whether the step got a process group of its own.
+    /// whether the step got a process group of its own, or the real ps under /bin/bash as SSHClient runs them.
     private struct StepHome {
         let home: URL
         let stubs: URL
+        var shell = "/bin/sh"
 
-        init(ownGroup: Bool) throws {
+        init(ownGroup: Bool?) throws {
             home = try TemporaryFolders.make("step-home")
             stubs = home.appendingPathComponent("stubs")
             try FileManager.default.createDirectory(at: stubs, withIntermediateDirectories: true)
-            let ps = stubs.appendingPathComponent("ps")
-            try Data("#!/bin/sh\n\(ownGroup ? #"echo " $4""# : "echo 1")\n".utf8).write(to: ps)
-            chmod(ps.path, 0o755)
+            if let ownGroup {
+                try stub("ps", ownGroup ? #"echo " $4""# : "echo 1")
+            } else {
+                shell = "/bin/bash"
+            }
+        }
+
+        func stub(_ name: String, _ body: String) throws {
+            let url = stubs.appendingPathComponent(name)
+            try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+            chmod(url.path, 0o755)
         }
 
         var folder: URL {
@@ -513,7 +532,7 @@ struct ToolCacheBuilderScriptTests {
         }
 
         func run(_ script: String) async throws -> ChildRun {
-            try await runChild("/bin/sh", ["-c", script], environment: ["HOME": home.path, "PATH": "\(stubs.path):/usr/bin:/bin"])
+            try await runChild(shell, ["-c", script], environment: ["HOME": home.path, "PATH": "\(stubs.path):/usr/bin:/bin"])
         }
 
         func read(_ name: String) -> String? {
@@ -568,6 +587,60 @@ struct ToolCacheBuilderScriptTests {
         let ended = try await home.run("echo $$")
         try Data(ended.stdout.utf8).write(to: home.folder.appendingPathComponent("tool-2.pid"))
         #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-2")).stdout == "lost\n")
+    }
+
+    // The step leaves rc and exits after the poll found no rc and before kill -0, which this cat stands in for.
+    @Test func aStepThatEndsBetweenThePollsTwoTestsIsDone() async throws {
+        let home = try StepHome(ownGroup: true)
+        try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
+        let ended = try await home.run("echo $$")
+        try Data(ended.stdout.utf8).write(to: home.folder.appendingPathComponent("tool-2.pid"))
+        try home.stub("cat", #"case "$1" in *.pid) echo 0 > "${1%.pid}.rc" ;; esac; exec /bin/cat "$@""#)
+        #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-2")).stdout == "done 0\n")
+    }
+
+    // A start sent again after SSH failed finds the step the first one started, running or ended, and starts no other.
+    @Test func aStartSentAgainFindsTheStepItAlreadyStarted() async throws {
+        let home = try StepHome(ownGroup: true)
+        let marker = home.home.appendingPathComponent("runs")
+        let text = "echo run >> '\(marker.path)'\nwhile [ ! -e '\(home.home.path)/go' ]; do sleep 0.05; done\n"
+        let first = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-3", text: text))
+        #expect(first.status == 0, "\(first.stderr)")
+        try await waitUntil("the step to run") { FileManager.default.fileExists(atPath: marker.path) }
+        let again = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-3", text: text))
+        #expect(again.status == 0, "\(again.stderr)")
+        #expect(again.stdout == first.stdout)
+        try Data().write(to: home.home.appendingPathComponent("go"))
+        try await waitUntil("the step's exit status") { home.read("tool-3.rc") != nil }
+        let ended = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-3", text: text))
+        #expect(ended.status == 0)
+        #expect(ended.stdout == first.stdout)
+        #expect(home.read("tool-3.rc") == "0\n")
+        #expect(try String(contentsOf: marker, encoding: .utf8) == "run\n")
+    }
+
+    // set -m under the bash SSHClient runs commands with, and the real ps, give the step a group of its own.
+    @Test func underBashWithTheRealPsAStepGetsAProcessGroupOfItsOwn() async throws {
+        let home = try StepHome(ownGroup: nil)
+        let start = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-4", text: "exit 0\n"))
+        #expect(start.status == 0, "\(start.stderr)")
+        #expect(home.read("tool-4.pid") == start.stdout)
+        try await waitUntil("the step's exit status") { home.read("tool-4.rc") != nil }
+    }
+
+    @Test func whatAStepLeftRunningInItsGroupIsStoppedAfterIt() async throws {
+        let home = try StepHome(ownGroup: true)
+        let left = home.home.appendingPathComponent("left.pid")
+        let text = "sleep 60 &\necho $! > '\(left.path)'\nexit 0\n"
+        let start = try await home.run(ToolCacheBuilderGuest.startScript(id: "script", text: text))
+        #expect(start.status == 0, "\(start.stderr)")
+        let pid = try #require(Int32(start.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))
+        try await waitUntil("the step's exit status") { home.read("script.rc") != nil }
+        let leftover = try #require(Int32((try String(contentsOf: left, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(leftover, 0) == 0)
+        let stop = try await home.run(ToolCacheBuilderGuest.stopGroupScript(pid: pid))
+        #expect(stop.status == 0)
+        try await waitUntil("what the step left to end") { kill(leftover, 0) != 0 }
     }
 
     // MARK: tools
@@ -816,6 +889,24 @@ struct ToolCacheBuilderScriptTests {
         let result = try await t.run("actions")
         #expect(result.exitCode == 10)
         #expect(result.stderr == "the volume's action archives do not match what sand fetched: actions_checkout/extra.tar.gz is not one sand fetched\n")
+    }
+
+    // The script runs after prepare checked the copy, so the lists are checked again against sand's own sums.
+    @Test(arguments: [ToolCacheBuilderGuest.actionsList, ToolCacheBuilderGuest.archivesList])
+    func aListTheScriptChangedInTheCopyStopsWith10(list: String) async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
+        let result = try await t.run("actions") { t in
+            try t.file(t.copy.appendingPathComponent("actions/actions_checkout-0123.tar.gz"), "planted")
+            let line = list == ToolCacheBuilderGuest.actionsList
+                ? "add\tactions_checkout\t0123\tactions/actions_checkout-0123.tar.gz\n"
+                : "\(GitHubToolData.sha(Data("planted".utf8)))  actions_checkout/0123.tar.gz\n"
+            let url = t.copy.appendingPathComponent(list)
+            try t.file(url, (t.read(url) ?? "") + line)
+        }
+        #expect(result.exitCode == 10)
+        #expect(result.stderr == "the builder's copy of \(list) is not the one sand wrote, so the archive step does not use it\n")
+        #expect(!t.exists(t.volume.appendingPathComponent("actionarchivecache/actions_checkout/0123.tar.gz")))
     }
 
     @Test func anArchiveWithAnotherHashStopsWith10() async throws {

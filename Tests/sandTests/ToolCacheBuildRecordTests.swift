@@ -119,6 +119,33 @@ struct ToolCacheBuildRecordTests {
         #expect(rig.lines.count("tool cache build: picks up the build stopped part way at tool 3 on \(stopped.newImage); the 2 steps it finished stay done") == 1)
     }
 
+    @Test func aBuildStoppedAgainAfterAPickUpCountsEachStepOnceAndNotTheCleanup() async throws {
+        let rig = try CycleRig()
+        try await rig.stopPartWay(at: "SAND_TCB_STEP=tool", call: 3)
+        let again = try await rig.stopPartWay(at: "SAND_TCB_STEP=tool", call: 5)
+        #expect(again.stepsDone == ["prepare", "tool 1", "tool 2", "tool 3"])
+        #expect(again.stepRunning == "tool 4")
+    }
+
+    // diskutil verifyVolume may run twice on a half-built image, each with a wait of its own, so prepare's own limit
+    // does not end it first.
+    @Test func aPickUpsPrepareMayTakeBothVerifyWaits() async throws {
+        let rig = try CycleRig()
+        try await rig.stopPartWay(at: "SAND_TCB_STEP=tool", call: 3)
+        let ahead = Box(Duration.zero)
+        rig.answers.update { $0["SAND_TCB_STEP=prepare"] = { _ in
+            ahead.set(.seconds(Int(ToolCacheLimits().guestStep + ToolCacheBuilderGuest.verifyWait)))
+            return succeeded("SAND_TCB user admin uid=501 gid=20\n")
+        } }
+        var environment = rig.environment()
+        let start = ContinuousClock.now
+        environment.clock = { start + ahead.get }
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
+        let prepared = try await cycle.prepare(previous: nil)
+        _ = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+        #expect(FileManager.default.fileExists(atPath: rig.image))
+    }
+
     // A Python version's framework was on the stopped builder's own disk, so it installs again until the framework
     // step has copied it onto the volume.
     @Test func pythonVersionsInstallAgainOnAFreshBuilderUntilTheFrameworkStepRan() async throws {

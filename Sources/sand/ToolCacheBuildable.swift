@@ -5,6 +5,7 @@ extension ToolCacheBuilds {
     // macOS VMs hold both slots and a build never takes a warm runner's slot.
     struct Unbuildable: Sendable, Equatable {
         enum Kind: Sendable, Equatable {
+            // Every served warm macOS runner, since together they hold both slots.
             case noImage(warm: [String], vms: Int)
             case rebuild(reasons: [String], builtAt: Date, configChanged: Bool)
         }
@@ -26,7 +27,7 @@ extension ToolCacheBuilds {
         var text: String {
             switch kind {
             case let .noImage(warm, vms):
-                return "tool cache \(name) has no image for macOS and cannot be built while sand serves this config: its warm macOS runners (\(ConfigValidator.list(warm)), \(vms) VMs) hold both macOS slots, and a build never takes a warm runner's slot. VMs boot without \(name) and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count by one."
+                return "tool cache \(name) has no image for macOS and cannot be built while sand serves this config: the warm macOS runners (\(ConfigValidator.list(warm)), \(vms) VMs) hold both macOS slots, and a build never takes a warm runner's slot. VMs boot without \(name) and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count by one."
             case let .rebuild(reasons, builtAt, _):
                 return "tool cache \(name) (\(stem)) is due for a rebuild (\(reasons.joined(separator: ", "))) and cannot be rebuilt while sand serves this config: its warm macOS runners hold both macOS slots. VMs keep its current image, built \(ToolCacheDoctor.date(builtAt)). Run sand prepare while sand is stopped to rebuild it."
             }
@@ -109,7 +110,7 @@ extension ToolCacheBuilds {
                 return nil
             }
             guard let rebuild = pending.rebuild else {
-                return .init(name: pending.name, stem: pending.stem, kind: .noImage(warm: takers.map(\.name), vms: vms))
+                return .init(name: pending.name, stem: pending.stem, kind: .noImage(warm: warm.map(\.name), vms: vms))
             }
             return .init(name: pending.name, stem: pending.stem, kind: .rebuild(reasons: rebuild.reasons, builtAt: rebuild.builtAt, configChanged: rebuild.configChanged))
         }

@@ -32,11 +32,14 @@ struct ToolCacheDoctor: Sendable {
         let unbuildable = ToolCacheBuilds.unbuildable(
             config: config, only: [], guest: disk.detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: disk.detector, now: now()
         )
+        let onDemand = config.routes(guest: disk.detector.guest(for:)).contains { route in
+            route.isOnDemand && MemoryPlan.vm(of: route, config: config).map { disk.detector.guest(for: $0) != .linux } ?? true
+        }
         for cache in vms.flatMap(\.resolvedToolCaches) {
             guard let spec = ToolCacheBuildSpec(cache), seen.insert(spec.image).inserted else {
                 continue
             }
-            let result = describe(spec, root: root, sources: takers[spec.image] ?? [], unbuildable: unbuildable.first { $0.name == spec.name })
+            let result = describe(spec, root: root, sources: takers[spec.image] ?? [], unbuildable: unbuildable.first { $0.name == spec.name }, onDemand: onDemand)
             lines += result.lines
             issues += result.issues
         }
@@ -50,10 +53,14 @@ struct ToolCacheDoctor: Sendable {
         return "sand prepare (pid \(record.pid)) is building \(cache) \(ToolCacheFiles(image: image).stem) since \(date(record.since))"
     }
 
-    static let notBuiltYet = "not built yet; sand builds it at the next idle moment with a free macOS slot, once for 5 minutes no job its on-demand runner types could take is queued, no macOS VM is coming up and no other build runs; or now with sand prepare while sand is stopped"
+    // What the idle rule waits for; a job matters only where on-demand macOS runners are served.
+    static func notBuiltYet(onDemand: Bool) -> String {
+        let job = onDemand ? ", no job sand could boot a macOS VM for is queued" : ""
+        return "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up\(job) and no other build or facts boot runs; or now with sand prepare while sand is stopped"
+    }
 
     private func describe(
-        _ spec: ToolCacheBuildSpec, root: URL, sources: [Config.VMSource], unbuildable: ToolCacheBuilds.Unbuildable?
+        _ spec: ToolCacheBuildSpec, root: URL, sources: [Config.VMSource], unbuildable: ToolCacheBuilds.Unbuildable?, onDemand: Bool
     ) -> (lines: [String], issues: [ConfigValidationIssue]) {
         let image = spec.image
         let files = ToolCacheFiles(image: image)
@@ -62,7 +69,12 @@ struct ToolCacheDoctor: Sendable {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         var lockFile: ToolCacheLock?
-        if let holder = ToolCacheGuard.holder(directory) {
+        let holder = ToolCacheGuard.holder(directory)
+        let building = holder.map { $0.builderRuns != false } ?? false
+        if let holder, !building {
+            lines.append("\(prefix) pid \(holder.pid) holds it since \(Self.date(holder.since)) for a build whose builder has not started: it fetches what to install, or waits for an idle moment with a free macOS slot")
+        }
+        if let holder, building {
             lines.append("\(prefix) a build is running in pid \(holder.pid) (builder VM \(holder.builderVM), started \(Self.date(holder.since)))")
         } else if let identity = toolCacheFileIdentity(image) {
             switch ToolCacheLock.read(files.lockFile) {
@@ -82,9 +94,9 @@ struct ToolCacheDoctor: Sendable {
                 }
             }
         } else if unbuildable == nil {
-            lines.append("\(prefix) \(Self.notBuiltYet)")
+            lines.append("\(prefix) \(Self.notBuiltYet(onDemand: onDemand))")
         }
-        if let unbuildable, ToolCacheGuard.holder(directory) == nil {
+        if let unbuildable, !building {
             if unbuildable.isWarning {
                 issues.append(.init(severity: .warning, message: unbuildable.text))
             } else {

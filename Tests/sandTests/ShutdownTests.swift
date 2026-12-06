@@ -587,9 +587,10 @@ private final class TellBarrier: Sendable {
         defer { lines.remove() }
         let log = EventLog()
         let busy = try BusySlot("slot", log: log, lines: lines, stopWaitsForDeregistration: true)
-        // An early deregistration would reach GitHub while the runner still holds the job.
+        // An early deregistration would reach GitHub while the runner still holds the job. Few looks, so that a busy
+        // test run cannot stretch the wait past the tell's own limit.
         busy.reportsWhenTold(log) {
-            _ = try? await eventually(within: .milliseconds(500)) { log.count("DELETE slot") > 0 }
+            _ = try? await eventually(within: .milliseconds(500), every: .milliseconds(50)) { log.count("DELETE slot") > 0 }
         }
         let work = try await busy.startBusy()
 

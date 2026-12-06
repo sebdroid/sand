@@ -55,6 +55,10 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     private let logger: Logger
     private var window = ToolCacheIdle.Window()
     private var underWay: UnderWay?
+    // A pass suspends while it reads Tart, so a pass asked for meanwhile runs once it ends, with the latest demand.
+    private var passing = false
+    private var passAgain: Demand?
+    private var lastForeignCheck: ContinuousClock.Instant?
     private var warmBooting: Set<String> = []
     private var wake: @Sendable () -> Void = {}
     // By what waits, the reason last said and when.
@@ -124,7 +128,23 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // MARK: A pass
 
     func pass(_ demand: Demand = Demand()) async {
+        guard !passing else {
+            passAgain = demand
+            return
+        }
+        passing = true
+        var next: Demand? = demand
+        while let demand = next {
+            await onePass(demand)
+            next = passAgain
+            passAgain = nil
+        }
+        passing = false
+    }
+
+    private func onePass(_ demand: Demand) async {
         let now = clock.instant()
+        await recountForeign(now: now)
         let snapshot = ToolCacheIdle.Snapshot(
             jobs: demand.jobs.map(Self.describe), stalePoll: demand.stalePoll, booting: demand.booting + warmBooting.sorted(),
             freePlaces: await slots.freeForOnDemand(), underWay: underWay?.what
@@ -151,7 +171,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             let subject = "facts boot of image \(source.resolvedSource)"
             guard ToolCacheIdle.allowsFactsBoot(verdict) else {
                 if case .busy(let reason) = verdict {
-                    say(subject, Refusal(text: reason.text, key: reason.text), now: now)
+                    say(subject, Refusal(text: reason.text, key: reason.key), now: now)
                 }
                 continue
             }
@@ -182,7 +202,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             guard ToolCacheIdle.allowsBuild(verdict, firstBuild: builds.isFirstBuild(image), suspensionProven: false) else {
                 switch verdict {
                 case .busy(let reason):
-                    say(subject, Refusal(text: reason.text, key: reason.text), now: now)
+                    say(subject, Refusal(text: reason.text, key: reason.key), now: now)
                 case .settling:
                     say(subject, Refusal(text: "the Mac has to stay idle for \(DoctorJobs.describe(ToolCacheIdle.window)) first", key: "window"), now: now)
                 case .idle:
@@ -286,7 +306,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             if mb > view.freeMb {
                 return Refusal(text: "the builder needs \(MemoryText.describe(mb)) of memory, and \(MemoryText.describe(max(0, view.freeMb))) of the host.memory budget is free", key: "memory")
             }
-            return Refusal(text: "the builder needs \(cores) cores, and \(max(0, view.freeCores)) of the cores for guests are free", key: "cores")
+            return Refusal(text: "the builder needs \(cores) cores, and \(max(0, view.freeCores)) of the cores host.cores leaves for guests are free", key: "cores")
         }
         return nil
     }
@@ -299,22 +319,42 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             let verdict = await hostDisk.admitBoot(vm, warm: true)
             return verdict == .fits ? nil : Refusal(text: hostDisk.describe(verdict), key: "disk", every: Self.diskRepeat)
         }
-        let need = ToolCacheBuildCycle.gigabytes(space.needBytes)
         if let hostDisk {
-            switch await hostDisk.admitBuild(vm, holdBytes: Int(space.holdBytes), spareBytes: Int(space.spareBytes)) {
+            switch await hostDisk.admitBuild(
+                vm, memoryBytes: Int(space.memoryBytes), imageBytes: Int(space.imageBytes), folder: space.folder, newImagePrefix: space.newImagePrefix,
+                spareBytes: Int(space.spareBytes)
+            ) {
             case .fits:
                 return nil
             case let .floor(volume, free, _):
-                return Refusal(text: "\(ToolCacheBuildCycle.gigabytes(Int64(free))) free on \(volume), and it needs \(need)", key: "disk", every: Self.diskRepeat)
+                return Refusal(text: Self.short(free: Int64(free), volume: volume, space: space), key: "disk", every: Self.diskRepeat)
             case let .budget(taken, holdings):
                 let use = DiskText.describe(hostDisk.limit.useBytes ?? 0)
-                return Refusal(text: "sand takes \(DiskText.describe(taken)) of its host.disk.use \(use) (\(holdings.parts)), and it needs \(ToolCacheBuildCycle.gigabytes(space.holdBytes)) more", key: "disk", every: Self.diskRepeat)
+                return Refusal(text: "sand takes \(DiskText.describe(taken)) of its host.disk.use \(use) (\(holdings.parts)), and it needs \(ToolCacheBuildCycle.gigabytes(space.holdBytes)) more; raise host.disk.use or free space sand holds", key: "disk", every: Self.diskRepeat)
             }
         }
         guard space.fits else {
-            return Refusal(text: "\(ToolCacheBuildCycle.gigabytes(space.freeBytes ?? 0)) free on \(space.volume), and it needs \(need)", key: "disk", every: Self.diskRepeat)
+            return Refusal(text: Self.short(free: space.freeBytes ?? 0, volume: space.volume, space: space), key: "disk", every: Self.diskRepeat)
         }
         return nil
+    }
+
+    private static func short(free: Int64, volume: String, space: ToolCacheBuilds.Space) -> String {
+        let need = ToolCacheBuildCycle.gigabytes(space.needBytes)
+        let hold = ToolCacheBuildCycle.gigabytes(space.holdBytes)
+        let spare = ToolCacheBuildCycle.gigabytes(space.spareBytes)
+        return "\(ToolCacheBuildCycle.gigabytes(free)) free on \(volume), and it needs \(need): \(hold) for the image it writes and the builder's memory, and \(spare) that stays free, the larger of host.disk.reserve and 10 GB"
+    }
+
+    // On its own, a VM sand did not start is counted when a take finds it, and looked for again on each pass while one
+    // is counted, so the slot it held comes back once it ends.
+    private func recountForeign(now: ContinuousClock.Instant) async {
+        guard countsForeign, lastForeignCheck.map({ now - $0 >= Self.tickInterval }) ?? true,
+              await slots.holders().contains(where: { if case .foreign = $0 { true } else { false } }) else {
+            return
+        }
+        lastForeignCheck = now
+        await countForeign()
     }
 
     private func countForeign() async {

@@ -43,9 +43,11 @@ struct ToolCacheDoctorTests {
         #expect(issues(reserve: 20_000_000_000) == ["tool cache image \(rig.image): its volume has 20.0 GB free, less than the last build used plus host.disk.reserve 20.0 GB (25.1 GB); the next build may fail for space."])
     }
 
+    // With only warm runners served, no job holds a build back.
     @Test func anImageNotBuiltYetSaysWhenItWillBe() throws {
         let rig = try CycleRig()
-        #expect(try report(rig).lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet)"])
+        #expect(try report(rig).lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: false))"])
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up and no other build or facts boot runs; or now with sand prepare while sand is stopped")
     }
 
     @Test func aBuiltImageSaysWhatIsOnItAndWhenItIsCheckedNext() async throws {
@@ -113,11 +115,26 @@ struct ToolCacheDoctorTests {
             throw CancellationError()
         }
         defer { held.release() }
+        held.builderStarts()
         #expect(try report(rig).lines == ["tool cache image \(rig.image): a build is running in pid \(getpid()) (builder VM \(rig.builderVM), started 1970-01-01T00:16:40Z)"])
         guard case .busy = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
             Issue.record("the guard must still be held by the build")
             return
         }
+    }
+
+    // sand run holds the guard from the downloads on, also while the build waits for an idle moment: that is no build
+    // that runs, and the image is still not built.
+    @Test func aGuardHeldBeforeTheBuilderStartsIsNoBuildThatRuns() throws {
+        let rig = try CycleRig()
+        guard case .held(let held) = ToolCacheGuard.acquire(root: rig.root, image: rig.image, now: Date(timeIntervalSince1970: 1_000)) else {
+            throw CancellationError()
+        }
+        defer { held.release() }
+        #expect(try report(rig).lines == [
+            "tool cache image \(rig.image): pid \(getpid()) holds it since 1970-01-01T00:16:40Z for a build whose builder has not started: it fetches what to install, or waits for an idle moment with a free macOS slot",
+            "tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: false))",
+        ])
     }
 
     @Test func aLastFailureAtTheEmptyImageGivesTheCommandForATemplate() throws {

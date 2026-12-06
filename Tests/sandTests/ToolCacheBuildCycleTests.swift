@@ -347,6 +347,33 @@ struct ToolCacheBuildCycleTests {
         #expect(script.contains("/Volumes/SandToolCache-github/hostedtoolcache"))
     }
 
+    // The archive step checks the copied lists against sums in its own text, and nothing the script left in its process
+    // group runs on into the archive step.
+    @Test func theArchiveStepGetsTheListsSumsAndTheScriptsGroupIsStoppedBeforeIt() async throws {
+        let rig = try CycleRig(toolCache: .init(script: "brew install something"))
+        let stopsAtScript = Box<[Int32]?>(nil)
+        let stopsAtActions = Box<[Int32]?>(nil)
+        rig.answers.update { $0["export SAND_TOOL_CACHE_VOLUME="] = { [guest = rig.guest] _ in
+            stopsAtScript.set(guest.groupStops)
+            return succeeded()
+        } }
+        rig.answers.update { $0["SAND_TCB_STEP=actions"] = { [guest = rig.guest] _ in
+            stopsAtActions.set(guest.groupStops)
+            return succeeded("SAND_TCB actions repositories=2 archives=2\n")
+        } }
+        let cycle = rig.cycle()
+        let prepared = try await cycle.prepare(previous: nil)
+        let actionsSum = GitHubToolData.sha(try Data(contentsOf: prepared.share.appendingPathComponent(ToolCacheBuilderGuest.actionsList)))
+        let archivesSum = GitHubToolData.sha(try Data(contentsOf: prepared.share.appendingPathComponent(ToolCacheBuilderGuest.archivesList)))
+        _ = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+
+        let actions = try #require(rig.guest.texts.first { $0.contains("SAND_TCB_STEP=actions") })
+        #expect(actions.contains("SAND_TCB_ACTIONS_SHA=\(actionsSum)\nSAND_TCB_ARCHIVES_SHA=\(archivesSum)\n"))
+        #expect(stopsAtScript.get == [])
+        #expect(stopsAtActions.get == [DetachedGuest.pid])
+        #expect(rig.guest.groupStops == [DetachedGuest.pid])
+    }
+
     @Test func aRubyTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
         let rig = try CycleRig()
         rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB skipped Ruby 3.4.7 needs Homebrew openssl@4, which this builder does not have\n" : "SAND_TCB installed Tool 1.0 4\n") } }
@@ -473,6 +500,29 @@ struct ToolCacheBuildCycleTests {
         }
     }
 
+    // Starts and reads are safe to send again, so SSH that drops on one costs no more than on a poll.
+    @Test func aStartOrAReadThatSSHDoesNotAnswerIsSentAgainAndTheStepRunsOnce() async throws {
+        let rig = try CycleRig()
+        rig.guest.failStartsAfterTheyBegin(2)
+        rig.guest.failReads(2)
+        var limits = ToolCacheLimits()
+        limits.pollFailures = 3
+        _ = try await rig.build(limits: limits)
+        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "finish"])
+    }
+
+    @Test func readsThatSSHDoesNotAnswerAsOftenAsPollsMayEndTheStep() async throws {
+        let rig = try CycleRig()
+        rig.guest.failReads(3)
+        var limits = ToolCacheLimits()
+        limits.pollFailures = 3
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await rig.build(limits: limits)
+        }
+        #expect(failure?.step == "prepare")
+        #expect(failure?.reason.hasPrefix("SSH to the builder did not answer 3 times in a row") == true)
+    }
+
     // MARK: Downloads
 
     @Test func keptDownloadsAreHashedAgainAndATamperedOneIsFetchedAgain() async throws {
@@ -587,6 +637,30 @@ struct ToolCacheBuildCycleTests {
         #expect(failure?.reason.hasPrefix("not pulling ghcr.io/acme/macos:latest yet") == true)
         #expect(rig.host.callCount("tart clone") == 0)
         #expect(rig.leftovers.isEmpty)
+    }
+
+    // The builder holds a macOS slot from its clone on, so it takes its base as it is on disk, whatever the base's
+    // refresh says; the pull that refresh asks for is the runners' own.
+    @Test func aBuilderTakesItsBaseAsItIsWithoutTheRefreshPull() async throws {
+        let rig = try CycleRig()
+        let source = Config.VMSource(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil, refresh: "always")
+        rig.host.cacheOCI(["ghcr.io/acme/macos:latest"])
+        var environment = rig.environment()
+        environment.imageRefresh = ImageRefreshCoordinator(sources: [source])
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
+        let local = rig.base
+        let base = Config.RunnerConfig(
+            name: local.name,
+            vm: Config.VM(
+                source: source, hardware: nil, mounts: [], run: .default,
+                diskSizeGb: 80, ssh: local.vm.ssh, guest: "macos", toolCaches: local.vm.toolCaches, resolvedToolCaches: local.vm.resolvedToolCaches
+            ),
+            provisioner: local.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
+        )
+        let prepared = try await cycle.prepare(previous: nil)
+        _ = try await cycle.build(prepared, base: base, slot: "in a free macOS slot")
+        #expect(rig.host.callCount("tart pull") == 0)
+        #expect(rig.host.callCount("tart clone") == 1)
     }
 
     // MARK: Failures

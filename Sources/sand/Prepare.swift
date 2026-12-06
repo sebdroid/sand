@@ -84,7 +84,7 @@ struct Prepare: AsyncParsableCommand {
             environment: ToolCacheBuildEnvironment(
                 processRunner: processRunner, guestDetector: detector, http: SystemToolCacheHTTP(), attachment: .system,
                 sshFiles: SSHFileStore.standard(stateDirectory: stateDirectory), pullGate: pullGate, diskReserve: Int64(pullGate?.limit.reserveBytes ?? 0),
-                configPath: start.snapshot.path, writer: .prepare, facts: .standard(stateDirectory: stateDirectory),
+                configPath: start.snapshot.path, facts: .standard(stateDirectory: stateDirectory),
                 logger: Logger(label: "sand.tool-cache", minimumLevel: level, sink: logSink)
             ),
             logger: logger
@@ -106,21 +106,28 @@ struct Prepare: AsyncParsableCommand {
 
     // The pulls, then the builds. Returns the exit code.
     static func run(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk?, build: PrepareBuild?) async throws -> Int32 {
-        let left = try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate)
+        let pulls = try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate)
         guard let build else {
-            logger.info("prepare complete\(left == 0 ? "" : ", \(left) \(left == 1 ? "image" : "images") left out")")
-            return left == 0 ? 0 : 75
+            let parts = [pulls.failed > 0 ? "\(pulls.failed) failed" : nil, pulls.left > 0 ? "\(pulls.left) left out" : nil].compactMap { $0 }
+            logger.info("prepare complete\(parts.isEmpty ? "" : ", \(parts.joined(separator: ", "))")")
+            return pulls.failed > 0 ? 1 : pulls.left > 0 ? 75 : 0
         }
         var summary = try await build.run()
-        summary.left += left
+        summary.left += pulls.left
+        summary.failed += pulls.failed
         logger.info(summary.line)
         return summary.exitCode
     }
 
-    // A pull that would leave less than host.disk.reserve free is left out with the line sand run waits on, and the
-    // others are still pulled. Returns how many were left out.
-    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk? = nil) async throws -> Int {
+    struct Pulls: Sendable, Equatable {
         var left = 0
+        var failed = 0
+    }
+
+    // A pull that would leave less than host.disk.reserve free is left out with the line sand run waits on, a pull that
+    // fails is counted, and the others are still pulled, then the builds tried.
+    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk? = nil) async throws -> Pulls {
+        var pulls = Pulls()
         for (label, source) in RunPlan.preparedSources(config: config, only: only) {
             let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink), pullGate: pullGate)
             if source.type == .oci {
@@ -129,12 +136,20 @@ struct Prepare: AsyncParsableCommand {
                     try await tart.prepare(source: source.resolvedSource)
                 } catch let refused as PullRefused {
                     logger.warning("prepare: image \(source.resolvedSource) for \(label) left out: \(refused.line)")
-                    left += 1
+                    pulls.left += 1
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    logger.error("prepare: image \(source.resolvedSource) for \(label) failed: \(String(describing: error))")
+                    pulls.failed += 1
                 }
             } else {
                 logger.info("prepare: local source \(source.resolvedSource) for \(label); skipping registry pull")
             }
         }
-        return left
+        return pulls
     }
 }

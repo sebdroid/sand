@@ -147,6 +147,8 @@ struct ServeLoop: Sendable {
     let started: @Sendable (ConfigSnapshot) -> Void
     var exitsAfterStop: @Sendable () -> Bool = { isatty(STDIN_FILENO) == 1 && getppid() != 1 }
     var drainFinished: @Sendable () -> Void = {}
+    // A sand that waits to be stopped serves nothing, so it gives serve.lock back and sand prepare may build.
+    var releaseServeLock: @Sendable () -> Void = {}
     let logger: Logger
 
     private var stopRequest: StopRequest {
@@ -290,6 +292,7 @@ struct ServeLoop: Sendable {
         }
         logger.info("drain to stop: done; \(Self.describe(left)); \(exits ? "exiting" : "waiting to be stopped, since a supervisor would start sand again")")
         guard exits else {
+            releaseServeLock()
             await controller.stayStopped()
             return
         }

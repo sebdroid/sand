@@ -29,7 +29,7 @@ struct ToolCacheBuildableTests {
     }
 
     private static func noImage(_ names: String = "runner a, runner b") -> String {
-        "tool cache github has no image for macOS and cannot be built while sand serves this config: its warm macOS runners (\(names), 2 VMs) hold both macOS slots, and a build never takes a warm runner's slot. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count by one."
+        "tool cache github has no image for macOS and cannot be built while sand serves this config: the warm macOS runners (\(names), 2 VMs) hold both macOS slots, and a build never takes a warm runner's slot. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count by one."
     }
 
     @Test func twoWarmMacOSVMsAndNoImageGiveTheWarning() throws {
@@ -37,6 +37,22 @@ struct ToolCacheBuildableTests {
         let found = unbuildable(rig, try config(rig))
         #expect(found.map(\.text) == [Self.noImage()])
         #expect(found.first?.isWarning == true)
+    }
+
+    // Together the warm macOS runners hold both slots, so the warning names each one, also one that does not take it.
+    @Test func theWarningNamesEveryWarmMacOSRunnerItCounts() throws {
+        let rig = try CycleRig()
+        let config = try Config.load(path: writeTempFile(contents: """
+            \(rig.hostCaches)
+            runners:
+              - name: a
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
+                provisioner: { type: script, config: { run: ./job.sh } }
+              - name: b
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [] }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            """).path)
+        #expect(unbuildable(rig, config).map(\.text) == [Self.noImage()])
     }
 
     @Test func oneWarmMacOSVMLeavesASlotThatComesFree() throws {
@@ -123,8 +139,8 @@ struct ToolCacheBuildableTests {
         let rig = try CycleRig()
         let report = ToolCacheDoctor(disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 })
             .report(try config(rig, warm: ["a"]))
-        #expect(report.lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet)"])
-        #expect(ToolCacheDoctor.notBuiltYet == "not built yet; sand builds it at the next idle moment with a free macOS slot, once for 5 minutes no job its on-demand runner types could take is queued, no macOS VM is coming up and no other build runs; or now with sand prepare while sand is stopped")
+        #expect(report.lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: true))"])
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up, no job sand could boot a macOS VM for is queued and no other build or facts boot runs; or now with sand prepare while sand is stopped")
         #expect(report.issues.isEmpty)
     }
 }

@@ -403,6 +403,31 @@ struct PickerTests {
         #expect(decision.waitingForMacOSSlot.map(\.id) == [8])
     }
 
+    // A job at its route's cap, or one no budget could ever fit, cannot boot whatever a build does, so it holds no
+    // build back; one that waits only for a slot, memory or cores a builder would hold does.
+    @Test func aJobThatCannotBootEvenWithAFreePlaceDoesNotWantTheSlot() {
+        let capped = pick(
+            routes: [route(0, maxRunners: 1)], jobs: [job(1, route: 0, age: 90), job(2, route: 0, age: 80)],
+            runners: [runner("od1", route: 0, .busy)], free: 1
+        )
+        #expect(capped.wantMacOSSlot.isEmpty)
+
+        let tooLarge = pick(routes: [route(0, memoryMb: 32_000)], jobs: [job(1, route: 0, age: 90)], memory: PickerMemory(budgetMb: 16_000, freeMb: 16_000))
+        #expect(tooLarge.wantMacOSSlot.isEmpty)
+
+        let unreadable = pick(routes: [route(0, memoryUnreadable: "config.json")], jobs: [job(1, route: 0, age: 90)], memory: PickerMemory(budgetMb: 16_000, freeMb: 16_000))
+        #expect(unreadable.wantMacOSSlot.isEmpty)
+
+        let full = pick(routes: [route(0)], jobs: [job(1, route: 0, age: 90)], free: 0)
+        #expect(full.wantMacOSSlot.map(\.id) == [1])
+
+        let shortOfMemory = pick(routes: [route(0, memoryMb: 8_000)], jobs: [job(1, route: 0, age: 90)], memory: PickerMemory(budgetMb: 16_000, freeMb: 4_000))
+        #expect(shortOfMemory.wantMacOSSlot.map(\.id) == [1])
+
+        let pulling = pick(routes: [route(0, imageReady: false)], jobs: [job(1, route: 0, age: 90)])
+        #expect(pulling.wantMacOSSlot.map(\.id) == [1])
+    }
+
     @Test func aParkedRouteWaitsWithItsReason() {
         var parked = route(0)
         parked.parked = PickerPark(subject: "type type0", failures: 3, lastError: "boot: the VM got no IP address", until: nil)
@@ -415,7 +440,7 @@ struct PickerTests {
         let timed = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
         #expect(timed.boots.isEmpty)
         #expect(reason(timed, job: 1) == "type type0 on server0 is parked until \(clock(1_800)), after 4 failed VMs in a row: run.sh ended (exit 1) without a job")
-        #expect(timed.waiting.map(\.parked) == [true])
+        #expect(timed.wantMacOSSlot.isEmpty)
 
         parked.parked = PickerPark(subject: "type type0", failures: 3, lastError: "boot: the VM got no IP address", until: now + .seconds(86_400))
         let daylong = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
@@ -425,7 +450,7 @@ struct PickerTests {
         #expect(served.boots.isEmpty)
         #expect(served.stops.isEmpty)
         #expect(reason(served, job: 1) == "served by type0-od1 (listening)")
-        #expect(served.waiting.map(\.parked) == [false])
+        #expect(served.wantMacOSSlot.isEmpty)
     }
 
     @Test func aParkedWarmOnlyRouteSaysSo() {
@@ -435,7 +460,7 @@ struct PickerTests {
 
         #expect(decision.boots.isEmpty)
         #expect(reason(decision, job: 1) == "route type0 on work (route 0) has no on-demand VMs, and type type0 is parked until the config is reloaded or sand restarts: boot: the VM got no IP address")
-        #expect(decision.waiting.map(\.parked) == [true])
+        #expect(decision.wantMacOSSlot.isEmpty)
     }
 
     @Test func aRegistrationBackoffOnOneScopeLeavesAnotherScopeOfTheTypeBootable() {

@@ -10,6 +10,9 @@ final class ToolCacheGuard: @unchecked Sendable {
         var image: String
         var builderVM: String
         var since: Date
+        // false while the holder fetches what to install or waits for a place to build in. A record written before
+        // this was known has none, and counts as a builder that runs.
+        var builderRuns: Bool? = nil
     }
 
     enum Outcome {
@@ -27,11 +30,13 @@ final class ToolCacheGuard: @unchecked Sendable {
     private let descriptor: Int32
     private let lock = NSLock()
     private var released = false
+    private var record: Record
 
-    private init(directory: URL, image: String, descriptor: Int32) {
+    private init(directory: URL, image: String, descriptor: Int32, record: Record) {
         self.directory = directory
         self.image = image
         self.descriptor = descriptor
+        self.record = record
     }
 
     deinit {
@@ -71,14 +76,31 @@ final class ToolCacheGuard: @unchecked Sendable {
             }
             return .failed("cannot lock \(path): \(String(cString: strerror(code)))")
         }
-        let record = Record(pid: getpid(), processStart: processStart(getpid()) ?? 0, image: image, builderVM: ToolCacheBuildSpec.builderVM(image: image), since: now)
-        let data = (try? OnDemandStateStore.encoder().encode(record)) ?? Data()
-        guard ftruncate(descriptor, 0) == 0, data.withUnsafeBytes({ pwrite(descriptor, $0.baseAddress, $0.count, 0) }) == data.count else {
+        let record = Record(
+            pid: getpid(), processStart: processStart(getpid()) ?? 0, image: image, builderVM: ToolCacheBuildSpec.builderVM(image: image), since: now, builderRuns: false
+        )
+        guard write(record, to: descriptor) else {
             let reason = String(cString: strerror(errno))
             close(descriptor)
             return .failed("cannot write \(path): \(reason)")
         }
-        return .held(ToolCacheGuard(directory: directory, image: image, descriptor: descriptor))
+        return .held(ToolCacheGuard(directory: directory, image: image, descriptor: descriptor, record: record))
+    }
+
+    private static func write(_ record: Record, to descriptor: Int32) -> Bool {
+        let data = (try? OnDemandStateStore.encoder().encode(record)) ?? Data()
+        return ftruncate(descriptor, 0) == 0 && data.withUnsafeBytes({ pwrite(descriptor, $0.baseAddress, $0.count, 0) }) == data.count
+    }
+
+    // The build took its place, so sand doctor says a build runs rather than that one waits.
+    func builderStarts() {
+        lock.withLock {
+            guard !released, record.builderRuns != true else {
+                return
+            }
+            record.builderRuns = true
+            _ = Self.write(record, to: descriptor)
+        }
     }
 
     // The record stays readable after a kill; it only counts while its process runs.

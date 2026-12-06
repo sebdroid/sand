@@ -26,7 +26,6 @@ struct PrepareBuild: Sendable {
     let config: Config
     let only: [String]
     let stateDirectory: URL
-    // Its writer is prepare's whatever it says.
     let environment: ToolCacheBuildEnvironment
     var loadKeys: @Sendable ([GitHubAppKeys.Use]) async throws -> GitHubAppKeys = { try await RunSetup.loadKeys($0) }
     let logger: Logger
@@ -56,11 +55,12 @@ struct PrepareBuild: Sendable {
         ToolCacheBuilds.targets(vms: served, guest: guest, token: { _ in nil })
     }
 
-    // Only the Apps of runners whose VMs take a cache with actions.add, whose actions sand fetches from those runners'
-    // own servers. Without them api.github.com is asked with no token, which skips actions on other servers.
-    func keyUses() -> [GitHubAppKeys.Use] {
+    // Only the Apps of runners whose VMs take a cache with actions.add that prepare may build, whose actions sand
+    // fetches from those runners' own servers. Without them api.github.com is asked with no token, which skips actions
+    // on other servers.
+    func keyUses(images: Set<String>? = nil) -> [GitHubAppKeys.Use] {
         let plain = plainTargets
-        let fetching = Set(plain.filter { !$0.spec.actionsAdd.isEmpty }.map(\.image))
+        let fetching = Set(plain.filter { target in !target.spec.actionsAdd.isEmpty && images?.contains(target.image) ?? true }.map(\.image))
         let sources = Set(served.filter { entry in
             entry.vm.resolvedToolCaches.contains { $0.builds && fetching.contains($0.image) }
         }.compactMap { $0.github?.privateKeySource })
@@ -72,14 +72,21 @@ struct PrepareBuild: Sendable {
         guard !plainTargets.isEmpty else {
             return summary
         }
+        let pending = ToolCacheBuilds.pending(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now())
+        let due = Set(pending.map(\.image))
         let serving: ServeLock
         switch ServeLock.exclusive(root: root, now: environment.now()) {
         case .held(let held):
             serving = held
-        case .busy:
-            let pending = ToolCacheBuilds.pending(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now())
+        case .busy(let other?):
+            if !due.isEmpty {
+                say("sand prepare (pid \(other.pid)) is already building tool caches on this Mac, so this one builds nothing")
+            }
+            summary.left = due.count
+            return summary
+        case .busy(nil):
             sayServing(pending)
-            summary.left = Set(pending.map(\.image)).count
+            summary.left = due.count
             return summary
         case .failed(let reason):
             logger.error("prepare: \(reason); it builds no tool cache")
@@ -88,7 +95,8 @@ struct PrepareBuild: Sendable {
         }
         defer { serving.release() }
 
-        let uses = keyUses()
+        // Keys are loaded only when an image that is missing or due fetches actions with them.
+        let uses = keyUses(images: due)
         let keys = uses.isEmpty ? GitHubAppKeys() : try await loadKeys(uses)
         var environment = environment
         environment.writer = .prepare
@@ -123,7 +131,7 @@ struct PrepareBuild: Sendable {
                 }
                 if let stop = await refusalBeforeStart(environment, after: last) {
                     say(stop)
-                    summary.left = order.count
+                    summary.left += leave(order[...], due: due, reason: Self.stopped)
                     return summary
                 }
                 serving.update { $0.factsBoot = source }
@@ -139,7 +147,7 @@ struct PrepareBuild: Sendable {
             let title = "tool cache \(spec.name) \(ToolCacheFiles(image: image).stem)"
             if let stop = waitingRun(after: last) {
                 say(stop)
-                summary.left += order.count - index
+                summary.left += leave(order[index...], due: due, reason: Self.stopped)
                 return summary
             }
             serving.update {
@@ -159,10 +167,11 @@ struct PrepareBuild: Sendable {
                 if let stop = await refusalBeforeStart(environment, after: last) {
                     await builds.abandon(image)
                     say(stop)
-                    summary.left += order.count - index
+                    summary.left += leave(order[index...], due: due.union([image]), reason: Self.stopped)
                     return summary
                 }
                 guard let claim = await builds.claim(image: image, by: ToolCacheBuildSpec.builderVM(image: image)) else {
+                    say("\(title) left: its build could not start")
                     summary.left += 1
                     continue
                 }
@@ -196,6 +205,7 @@ struct PrepareBuild: Sendable {
                 if Task.isCancelled {
                     return summary
                 }
+                say("\(title) left: its build could not start")
                 summary.left += 1
             default:
                 sayFailed(title, image: image)
@@ -203,6 +213,17 @@ struct PrepareBuild: Sendable {
             }
         }
         return summary
+    }
+
+    static let stopped = "prepare stopped before it"
+
+    // The images from here on that are missing or due, each named with why it is left. Returns how many.
+    private func leave(_ remaining: ArraySlice<(image: String, spec: ToolCacheBuildSpec)>, due: Set<String>, reason: String) -> Int {
+        let left = remaining.filter { due.contains($0.image) }
+        for entry in left {
+            say("tool cache \(entry.spec.name) \(ToolCacheFiles(image: entry.image).stem) left: \(reason)")
+        }
+        return left.count
     }
 
     private func sayFailed(_ title: String, image: String) {

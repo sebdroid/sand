@@ -161,6 +161,40 @@ struct HostDiskTests {
         #expect(await disk.view().freeBytes == 20 * gib)
     }
 
+    // What a build wrote shows in the free space at once, so it holds only what it has not written yet: a boot is let in
+    // on what is really free, and host.disk.use counts the image once.
+    @Test func aBuildHoldsOnlyWhatItHasNotWrittenYet() async throws {
+        let (disk, reading) = disk(free: 40_000_000_000, use: 100_000_000_000)
+        let folder = try TemporaryFolders.make("github")
+        #expect(await disk.admitBuild("builder", memoryBytes: 4_000_000_000, imageBytes: 20_000_000_000, folder: folder, newImagePrefix: "macos-arm64.new-", spareBytes: 10_000_000_000) == .fits)
+        #expect(await disk.view().freeBytes == 16_000_000_000)
+        let taken = await disk.view().takenBytes
+
+        let image = folder.appendingPathComponent("macos-arm64.new-abcd.img")
+        try Data().write(to: image)
+        reading.setAllocated(12_000_000_000, under: image)
+        reading.set(freeBytes: 28_000_000_000)
+        #expect(await disk.view().freeBytes == 16_000_000_000)
+        #expect(await disk.view().takenBytes == taken)
+        #expect(await disk.admitBoot("macos-27-od1", warm: false) == .fits)
+
+        await disk.forget("builder")
+        #expect(await disk.view().freeBytes == 28_000_000_000 - DiskLimit.bootAllowanceBytes)
+    }
+
+    // The image goes on the volume of host.caches.tools, which is checked on its own when it is not Tart's.
+    @Test func aBuildWhoseImageIsOnAnotherVolumeNeedsRoomThere() async throws {
+        let (disk, reading) = disk(free: 100_000_000_000)
+        let folder = try TemporaryFolders.make("caches")
+        reading.setOtherVolume(folder.path, freeBytes: 15_000_000_000)
+        let verdict = await disk.admitBuild("builder", memoryBytes: 4_000_000_000, imageBytes: 20_000_000_000, folder: folder, newImagePrefix: "macos-arm64.new-", spareBytes: 10_000_000_000)
+        #expect(verdict == .floor(volume: folder.path, freeBytes: 15_000_000_000, runnerCache: false))
+
+        reading.setOtherVolume(folder.path, freeBytes: 40_000_000_000)
+        #expect(await disk.admitBuild("builder", memoryBytes: 4_000_000_000, imageBytes: 20_000_000_000, folder: folder, newImagePrefix: "macos-arm64.new-", spareBytes: 10_000_000_000) == .fits)
+        #expect(await disk.view().freeBytes == 96_000_000_000)
+    }
+
     @Test func aVMWithoutACacheKeyCountsTheDefaultRunnerFolder() throws {
         let config = try Config.load(path: writeTempFile(contents: """
             runners:
