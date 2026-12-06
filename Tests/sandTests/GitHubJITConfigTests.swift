@@ -341,7 +341,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
             stopAfter: nil,
             healthCheck: nil
         )
-        return ConfigValidator().validate(Config(runners: [runner]))
+        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
     }
 
     @Test func registrationDefaultsToJIT() throws {

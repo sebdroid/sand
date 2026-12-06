@@ -39,4 +39,5 @@ runners:
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
-assert_match "Config is valid." "$output"
+assert_match "runners is the older form" "$output"
+assert_eq "1" "$(printf '%s\n' "$output" | grep -c '^- \[')"

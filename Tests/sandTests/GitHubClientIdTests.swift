@@ -162,6 +162,7 @@ struct GitHubClientIdTests {
         """)
 
         #expect(found == [
+            ConfigValidator.runnersSectionWarning,
             "on https://github.com, the App of github work is named by appId and the App of github other, runner mac by clientId. sand cannot tell whether these are the same App, so they share no token and no rate-limit hold; if they are, name it the same way everywhere."
         ])
     }
@@ -176,7 +177,7 @@ struct GitHubClientIdTests {
         \(Self.runner("ghe-mac", "clientId: \(Self.clientId)", serverUrl: "https://example.ghe.com"))
         """)
 
-        #expect(found.isEmpty)
+        #expect(found == [ConfigValidator.runnersSectionWarning])
     }
 
     @Test func theRoutesTablePrintsTheClientId() throws {

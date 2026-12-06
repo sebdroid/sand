@@ -310,3 +310,14 @@ extension Config.ToolCache {
         Config.ToolCache(name: name, definition: definition, image: image)
     }
 }
+
+extension ConfigValidationIssue {
+    static let runnersSection = ConfigValidationIssue(severity: .warning, message: ConfigValidator.runnersSectionWarning)
+}
+
+extension [ConfigValidationIssue] {
+    // Every config with a runners section gets this one warning, which the tests of an entry's own rules leave out.
+    var withoutRunnersSectionWarning: [ConfigValidationIssue] {
+        filter { $0 != .runnersSection }
+    }
+}

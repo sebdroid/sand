@@ -64,7 +64,7 @@ private func runner(_ name: String, _ source: Config.VMSource) -> Config.RunnerC
 }
 
 private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners))
+    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
 }
 
 private func firstRunCommands(source: Config.VMSource) async -> [[String]] {

@@ -52,7 +52,7 @@ struct SoftnetRunOptionsTests {
             stopAfter: 1,
             healthCheck: nil
         )
-        return ConfigValidator().validate(Config(runners: [runner]))
+        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
     }
 
     @Test func defaultRunOptionsEmitNoSoftnetArguments() throws {

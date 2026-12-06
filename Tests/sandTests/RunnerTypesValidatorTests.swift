@@ -33,7 +33,7 @@ struct RunnerTypesValidatorTests {
         let yaml = ownerExampleYAML
             .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: "KEY")
             .replacingOccurrences(of: "~/.config/sand/work.pem", with: "KEY")
-        #expect(try issues(yaml) == [])
+        #expect(try issues(yaml) == [.runnersSection])
     }
 
     @Test func theRetiredShareKeysAreErrorsOnRunnerTypesAndDefaults() throws {
@@ -303,7 +303,7 @@ struct RunnerTypesValidatorTests {
             vm: { source: { type: local, name: golden } }
             provisioner: { type: script, config: { run: "true" } }
         """
-        #expect(try messages(githubOnly) == ["github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."])
+        #expect(try messages(githubOnly) == [ConfigValidator.runnersSectionWarning, "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."])
         let mistyped = """
         runnertypes:
           - { name: box, vm: { source: { type: local, name: golden } } }
@@ -486,7 +486,7 @@ struct RunnerTypesValidatorTests {
             vm: { source: { type: local, name: golden } }
             provisioner: { type: script, config: { run: "true" } }
         """)
-        #expect(found == [.init(severity: .warning, message: "defaults applies only to runnerTypes entries, and this file defines none, so nothing reads it.")])
+        #expect(found == [.runnersSection, .init(severity: .warning, message: "defaults applies only to runnerTypes entries, and this file defines none, so nothing reads it.")])
     }
 
     @Test func runnerNamesMustDifferFromLocalSourcesOfTypes() throws {

@@ -12,6 +12,7 @@ struct ConfigValidationIssue: Equatable, Sendable {
 
 final class ConfigValidator {
     static let macOSGuestsPerHost = 2
+    static let runnersSectionWarning = "runners is the older form and keeps working; docs/moving-from-runners.md shows each entry as runnerTypes, github and script."
 
     let detector: GuestOSDetector?
 
@@ -29,6 +30,9 @@ final class ConfigValidator {
         if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
+        }
+        if !config.runners.isEmpty {
+            issues.append(.init(severity: .warning, message: Self.runnersSectionWarning))
         }
         let types = config.resolvedRunnerTypes
         issues.append(contentsOf: validateRunners(config, types: types))
