@@ -381,6 +381,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     endedTakes.append((pickerRunner(vm, tracked, routeIndex: routeIndex, phase: .gone), tracked.client))
                 }
                 runners[vm] = nil
+                await hostDisk?.forget(vm)
                 if let client = tracked.client {
                     clients[client].poked = true
                 }
@@ -401,6 +402,18 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         case .typeFailed(let error):
             if let route {
                 await typeFailed(route.type, error: error)
+            }
+        case .pullRefused(let line):
+            // The image left Tart's cache and the disk has no room to pull it: the preparer tries again, and the
+            // route's jobs wait for it as for a first pull.
+            if let route {
+                let key = Tart.normalizeOCI(route.source.resolvedSource)
+                if pullsRefused.insert(key).inserted {
+                    logger.info(line)
+                }
+                imageReady.remove(key)
+                imagesPrepared.remove(key)
+                nextPrepare[key] = clock.instant() + Self.pullRecheck
             }
         case .refused(let refusal):
             if let route, refusedRoutes[route.index] == nil {
@@ -496,7 +509,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             let booting = Set(runners.filter { [.chosen, .cloning, .booting, .registering, .starting].contains($0.value.view.phase) }.keys)
             await hostDisk.syncOnDemand(booting: booting, alive: Set(runners.keys))
         }
-        let diskView = await hostDisk?.view(runnerCaches: routes.filter(\.served).compactMap { $0.runnerConfig.vm.cache?.hostPath })
+        let diskView = await hostDisk?.view(runnerCaches: routes.filter(\.served).map(\.runnerConfig.vm.runnerCacheFolder))
         let canRecord = await records.canRecord
         guard !shuttingDown else {
             return
@@ -651,7 +664,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             idleTimeout: route.idleTimeout,
             refused: refusedRoutes[route.index]
         )
-        picked.runnerCache = route.runnerConfig.vm.cache?.hostPath
+        picked.runnerCache = route.runnerConfig.vm.runnerCacheFolder
         if memory?.coreBudget != nil {
             picked.cores = environment.guestDetector.cpuCount(for: route.runnerConfig.vm)
         }
@@ -839,7 +852,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 }
                 continue
             }
-            if let hostDisk, await hostDisk.admitBoot(vm, warm: false, runnerCache: route.runnerConfig.vm.cache?.hostPath) != .fits {
+            if let hostDisk, await hostDisk.admitBoot(vm, warm: false, runnerCache: route.runnerConfig.vm.runnerCacheFolder) != .fits {
                 if boot.usesMacOSSlot {
                     await slots.release(.onDemand(vm))
                 }
@@ -865,7 +878,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let source = clients[index].source
         let date = clock.date()
         let hostLogger = environment.logger("host.\(vm)")
-        let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"))
+        let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"), pullGate: hostDisk)
         let control = RunnerControl(vm: vm, logger: hostLogger)
         let record = OnDemandRecord(
             vm: vm,

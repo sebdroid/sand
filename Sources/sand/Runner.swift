@@ -289,7 +289,10 @@ struct Runner: Sendable {
         await observer?.warmRunner(vmName, didEnter: phase)
     }
 
+    // Every iteration ends here, with its VM gone, so a boot that failed before its runner started gives its disk
+    // allowance back before the restart backoff.
     private func reportFinished() async {
+        await hostDisk?.forget(vmName)
         guard observer != nil else {
             return
         }
@@ -399,7 +402,7 @@ struct Runner: Sendable {
         } catch let never as CoresNeverFit {
             throw WarmParked(line: "\(vmName) needs \(never.need) cores, more than the \(never.budget) cores for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")
         }
-        try await hostDisk?.waitForBoot(vmName, runnerCache: config.vm.cache?.hostPath, logger: logger)
+        try await hostDisk?.waitForBoot(vmName, runnerCache: config.vm.runnerCacheFolder, logger: logger)
     }
 
     private func memorySize() throws -> Int {
@@ -515,6 +518,7 @@ struct Runner: Sendable {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not starting the script")
                 }
                 logger.info("run script provisioner")
+                await hostDisk?.settle(vmName)
                 let values = scriptInput.current
                 let input = script.pipesInput ? values.commandInput(vm: name, names: script.secretNames) : nil
                 let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: values.values, input: input, healthCheckWait: .endsCommand)

@@ -29,6 +29,13 @@ struct DiskLimit: Sendable, Equatable {
     }
 }
 
+extension Config.VM {
+    // The folder the Actions runner is downloaded into on the Mac.
+    var runnerCacheFolder: String {
+        cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
+    }
+}
+
 extension Config {
     // nil while host.disk is unlimited.
     func diskLimit(totalBytes: Int) -> DiskLimit? {
@@ -117,6 +124,8 @@ actor HostDisk {
     private let recheck: Duration
     private let lifetime: Duration
     private var pending: [String: (bytes: Int, warm: Bool)] = [:]
+    // Pulls under way, each at what it was admitted for, so two pulls or a pull and a boot never spend the same space.
+    private var pulling: [String: Int] = [:]
     private var vms: [String: Bool] = [:]
     private var measured: (at: ContinuousClock.Instant, imagesBytes: Int, cachesBytes: Int)?
 
@@ -143,7 +152,7 @@ actor HostDisk {
     static func caches(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [URL] {
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
-        let paths = (warm + onDemand).flatMap { vm in [vm.cache?.hostPath, vm.toolCache?.activeImage].compactMap { $0 } }
+        let paths = (warm + onDemand).flatMap { vm in [vm.runnerCacheFolder, vm.toolCache?.activeImage].compactMap { $0 } }
         return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
     }
 
@@ -182,7 +191,7 @@ actor HostDisk {
 
     func view(runnerCaches: [String] = []) -> DiskView {
         let anchor = anchor
-        let free = (reading.freeBytes(at: anchor) ?? Int.max / 2) - pending.values.map(\.bytes).reduce(0, +)
+        let free = (reading.freeBytes(at: anchor) ?? Int.max / 2) - pendingBytes
         var short: [String: DiskView.CacheVolume] = [:]
         let device = reading.device(of: anchor)
         for path in Set(runnerCaches) {
@@ -199,7 +208,7 @@ actor HostDisk {
             reserveBytes: limit.reserveBytes,
             shortCacheVolumes: short,
             useBytes: limit.useBytes,
-            takenBytes: holdings.totalBytes + pending.values.map(\.bytes).reduce(0, +),
+            takenBytes: holdings.totalBytes + pendingBytes,
             holdings: holdings
         )
     }
@@ -280,7 +289,7 @@ actor HostDisk {
     // size is known only once it is pulled; a refresh needs room for a second copy, which sits beside the cached one
     // until Tart removes the old one.
     func admitPull(_ source: String) -> String? {
-        let free = (reading.freeBytes(at: anchor) ?? Int.max / 2) - pending.values.map(\.bytes).reduce(0, +)
+        let free = (reading.freeBytes(at: anchor) ?? Int.max / 2) - pendingBytes
         let cached = cachedBytes(of: source)
         let need = cached ?? DiskLimit.bootAllowanceBytes
         guard free - limit.reserveBytes < need else {
@@ -292,6 +301,23 @@ actor HostDisk {
             return "not pulling \(source) yet: a refresh needs \(DiskText.describe(cached)) beside the cached copy, and \(volume) has \(room) free above \(limit.reserveText)"
         }
         return "not pulling \(source) yet: \(volume) has \(room) free above \(limit.reserveText)"
+    }
+
+    // Admits the pull and holds what it was admitted for until endPull.
+    func beginPull(_ source: String) -> String? {
+        if let refusal = admitPull(source) {
+            return refusal
+        }
+        pulling[source] = cachedBytes(of: source) ?? DiskLimit.bootAllowanceBytes
+        return nil
+    }
+
+    func endPull(_ source: String) {
+        pulling[source] = nil
+    }
+
+    private var pendingBytes: Int {
+        pending.values.map(\.bytes).reduce(0, +) + pulling.values.reduce(0, +)
     }
 
     func waitForPull(_ source: String, logger: Logger) async throws {

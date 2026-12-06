@@ -99,10 +99,16 @@ struct Tart: Sendable {
     }
 
     func pull(source: String) async throws {
-        if let pullGate, let refusal = await pullGate.admitPull(source) {
+        if let pullGate, let refusal = await pullGate.beginPull(source) {
             throw PullRefused(line: refusal)
         }
-        _ = try await run(arguments: ["pull", source], wait: true)
+        do {
+            _ = try await run(arguments: ["pull", source], wait: true)
+        } catch {
+            await pullGate?.endPull(source)
+            throw error
+        }
+        await pullGate?.endPull(source)
     }
 
     func clone(source: String, name: String) async throws {

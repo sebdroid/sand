@@ -81,6 +81,7 @@ final class FakeDiskReading: DiskReading {
         var otherVolume: (path: String, freeBytes: Int)?
         var allocated: [String: Int] = [:]
         var privateSizes: [String: Int] = [:]
+        var freeReads = 0
     }
 
     private let state: Mutex<State>
@@ -109,8 +110,14 @@ final class FakeDiskReading: DiskReading {
         state.withLock { state in state.otherVolume.flatMap { url.path.hasPrefix($0.path) ? $0 : nil } }
     }
 
+    // How many times free space was read, so a test can let a wait read several times before it checks.
+    var freeReads: Int {
+        state.withLock { $0.freeReads }
+    }
+
     func freeBytes(at url: URL) -> Int? {
-        onOther(url)?.freeBytes ?? state.withLock { $0.freeBytes }
+        state.withLock { $0.freeReads += 1 }
+        return onOther(url)?.freeBytes ?? state.withLock { $0.freeBytes }
     }
 
     func totalBytes(at url: URL) -> Int? {

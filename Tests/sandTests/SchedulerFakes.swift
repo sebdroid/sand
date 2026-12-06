@@ -205,6 +205,7 @@ final class SchedulerFixture: Sendable {
         memory: MemoryBudget? = nil,
         hostLive: HostLive? = nil,
         hostDisk: HostDisk? = nil,
+        imageRefresh: ImageRefreshCoordinator? = nil,
         coreSource: String = ""
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
@@ -245,7 +246,7 @@ final class SchedulerFixture: Sendable {
         }
         let environment = OnDemandEnvironment(
             tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk),
-            imageRefresh: nil,
+            imageRefresh: imageRefresh,
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             provisioner: GitHubProvisioner(),

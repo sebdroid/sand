@@ -407,7 +407,7 @@ struct VMLifecycle: Sendable {
     }
 
     private var runnerCacheDirectory: String {
-        config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
+        config.vm.runnerCacheFolder
     }
 
     private func resolveVerifiedTarball(platform: String) async throws -> VerifiedTarball {

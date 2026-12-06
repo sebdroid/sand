@@ -99,7 +99,7 @@ Every line about the drain starts with `drain to stop`: `drain to stop: started 
 
 ## Image pulls and macOS slots
 
-Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand prepare` only pulls images that are missing. `sand run --dry-run`, the upstream project's name for it, still works and logs that it is now `sand prepare`.
+Runners that share an image share one pull schedule, and the most frequent `refresh` among them wins. `sand prepare` only pulls images that are missing, and like `sand run` it starts no pull that would leave less than `host.disk.reserve` free; it stops with the reason instead of waiting. `sand run --dry-run`, the upstream project's name for it, still works and logs that it is now `sand prepare`.
 
 More than two warm VMs that are known to boot macOS, from `vm.guest` or from Tart's copy of the image, is an error. `sand validate` and `sand doctor` report it, `sand run` and `sand prepare` refuse to start, and a reload refuses the config. When the count passes two only because sand cannot tell some guests yet, which counts each of them as macOS, it is a warning that asks you to set `vm.guest`. A config that only warned at its first start, before its images were pulled, is refused at a later start once sand can tell that they boot macOS. So is a config where the warm macOS VMs take both slots while on-demand macOS runners are configured, since those never boot while the warm VMs run.
 
