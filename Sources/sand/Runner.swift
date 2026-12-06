@@ -60,7 +60,8 @@ struct Runner: Sendable {
     let budget: RunBudget?
     let parking: WarmParking?
     // Set when every warm loop has a stopAfter and nothing boots on demand. Once the other loops used up their runs,
-    // sand would sit with nothing left to run, so a park ends the loop, and sand exits once the others have ended too.
+    // sand would sit with nothing left to run, so a park until a reload ends the loop, and sand exits once the others
+    // have ended too.
     let parkEndsRun: Bool
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
@@ -90,7 +91,6 @@ struct Runner: Sendable {
         case cannotCreateDirectory(path: String, reason: String)
         case vmExitedBeforeIP
         case unsupportedRunnerPlatform(String)
-        case iterationFailed(RestartReason)
 
         var errorDescription: String? {
             switch self {
@@ -106,8 +106,6 @@ struct Runner: Sendable {
                 return "the VM exited before it got an IP address"
             case let .unsupportedRunnerPlatform(output):
                 return "unsupported runner platform: \(output.trimmingCharacters(in: .whitespacesAndNewlines))"
-            case let .iterationFailed(reason):
-                return "run did not complete: \(reason)"
             }
         }
     }
@@ -231,13 +229,19 @@ struct Runner: Sendable {
         await hostDisk?.forget(vmName)
     }
 
-    // A drained iteration counts as no run, so stopAfter counts only runs that completed, here or before a reload.
+    // A drained or failed iteration counts as no run, so stopAfter counts only runs that completed, here or before a
+    // reload, and a failed run is tried again after the restart backoff, as in a loop without a stopAfter.
     // The budget is the loop's own for a runners entry, and shared by every warm loop of a runner type.
     private func runIterations() async throws {
         if let budget {
             while await budget.hasRoom {
+                try Task.checkCancellation()
                 try await leftovers?.settle()
                 try await drain?.parkWhileDraining()
+                if let unit = await parkedUnit() {
+                    try await sitOutPark(unit)
+                    continue
+                }
                 guard await budget.claim() else {
                     return
                 }
@@ -248,6 +252,10 @@ struct Runner: Sendable {
                     await budget.finish(counted: false)
                     await reportFinished()
                     throw CancellationError()
+                } catch let parked as UnitParked {
+                    await budget.finish(counted: false)
+                    try await sitOutPark(parked.unit)
+                    continue
                 } catch let refusal as TartSizeRefusal {
                     await budget.finish(counted: false)
                     try await waitForConfigChange(Self.parkLine(refusal, vm: vmName))
@@ -256,9 +264,11 @@ struct Runner: Sendable {
                     try await waitForConfigChange(parked.line)
                 } catch {
                     await budget.finish(counted: false)
-                    logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
+                    await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
+                    await shutdownCoordinator.cleanup(reason: "runOnce failed")
+                    await drain?.iterationFinished(counted: false)
                     await reportFinished()
-                    throw error
+                    continue
                 }
                 await reportFinished()
                 guard !Task.isCancelled else {
@@ -272,8 +282,9 @@ struct Runner: Sendable {
                 }
                 if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
                     await budget.finish(counted: false)
-                    logger.error("run did not complete (vm=\(vmName)): \(reason); stopAfter is set, exiting")
-                    throw RunnerError.iterationFailed(reason)
+                    await drain?.iterationFinished(counted: false)
+                    logger.warning("run did not complete (vm=\(vmName)): \(reason); it does not count toward stopAfter")
+                    continue
                 }
                 await budget.finish(counted: true)
                 await drain?.iterationFinished(counted: true)
@@ -307,7 +318,7 @@ struct Runner: Sendable {
                 // A transient failure (e.g. two slots cloning the same image at once) must not
                 // retire this slot for good: sand keeps running the other slots, so launchd never restarts it.
                 // The next runOnce waits out the backoff, which grows while the same failure repeats.
-                _ = await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
+                await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
                 // No-op when the failing stage already cleaned up; otherwise don't keep the VM through the backoff.
                 await shutdownCoordinator.cleanup(reason: "runOnce failed")
                 await drain?.iterationFinished(counted: false)
@@ -484,8 +495,7 @@ struct Runner: Sendable {
     private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
-        // stopAfter ends sand at the first failed run, so a loop with a budget never counts toward a park.
-        attempt.begin(budget == nil ? parking.map { ParkTicket(parks: $0.parks, unit: $0.unit, listenUnit: $0.listenUnit, vm: vmName) } : nil)
+        attempt.begin(parking.map { ParkTicket(parks: $0.parks, unit: $0.unit, listenUnit: $0.listenUnit, vm: vmName) })
         guard try await applyRestartBackoffIfNeeded() else {
             return .drained
         }
@@ -539,12 +549,9 @@ struct Runner: Sendable {
         do {
             try await lifecycle.runPreRun(ssh: ssh)
         } catch {
-            if await handleStageFailure(error, stage: "preRun", healthCheckState: nil) {
-                await shutdownCoordinator.cleanup(reason: "preRun failed")
-                return .ran
-            }
+            await handleStageFailure(error, stage: "preRun", healthCheckState: nil)
             await shutdownCoordinator.cleanup(reason: "preRun failed")
-            throw error
+            return .ran
         }
         let healthCheckState = HealthCheckState()
         logger.debug("healthCheck task preparing (vm=\(name))")
@@ -589,14 +596,10 @@ struct Runner: Sendable {
                     await attempt.ticket?.succeeded("'s command exited 0")
                     logger.info("script provisioner finished")
                 case let .failed(error):
-                    if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
-                        await stopHealthCheck(healthCheckTask)
-                        await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                        return .ran
-                    }
+                    await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                    throw error
+                    return .ran
                 case let .healthCheckFailed(message):
                     await recordFailure("health check: \(message)", counts: .vm)
                     await scheduleRestart(reason: .healthCheckFailed(message))
@@ -712,14 +715,10 @@ struct Runner: Sendable {
                     await shutdownCoordinator.cleanup(reason: "provisioner exited")
                     return .ran
                 case let .failed(error):
-                    if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
-                        await stopHealthCheck(healthCheckTask)
-                        await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                        return .ran
-                    }
+                    await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                    throw error
+                    return .ran
                 case let .healthCheckFailed(message):
                     await recordFailure("health check: \(message)", counts: .vm)
                     await scheduleRestart(reason: .healthCheckFailed(message))
@@ -731,25 +730,18 @@ struct Runner: Sendable {
         } catch is StoppedDuringRun {
             throw CancellationError()
         } catch {
-            if await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState) {
-                await stopHealthCheck(healthCheckTask)
-                await shutdownCoordinator.cleanup(reason: "provisioner failed")
-                return .ran
-            }
+            await handleStageFailure(error, stage: "provisioner", healthCheckState: healthCheckState)
             await stopHealthCheck(healthCheckTask)
             await shutdownCoordinator.cleanup(reason: "provisioner failed")
-            throw error
+            return .ran
         }
         attempt.enter(.postRun)
         do {
             try await lifecycle.runPostRun(ssh: ssh)
         } catch {
-            if await handleStageFailure(error, stage: "postRun", healthCheckState: nil) {
-                await shutdownCoordinator.cleanup(reason: "postRun failed")
-                return .ran
-            }
+            await handleStageFailure(error, stage: "postRun", healthCheckState: nil)
             await shutdownCoordinator.cleanup(reason: "postRun failed")
-            throw error
+            return .ran
         }
         await restartBackoff.reset()
         await shutdownCoordinator.cleanup(reason: "runOnce complete")
@@ -864,22 +856,17 @@ struct Runner: Sendable {
         return true
     }
 
-    private func handleStageFailure(_ error: Error, stage: String, healthCheckState: HealthCheckState?) async -> Bool {
+    private func handleStageFailure(_ error: Error, stage: String, healthCheckState: HealthCheckState?) async {
         if let healthCheckState, let message = await healthCheckState.failureMessage() {
             logger.debug("\(stage) failed while healthCheck already failed: \(message)")
             await recordFailure("health check: \(message)", counts: .vm)
             await scheduleRestart(reason: .healthCheckFailed(message))
-            return true
+            return
         }
         logStageFailure(error, stage: stage)
-        guard config.stopAfter == nil else {
-            logger.debug("\(stage) failed; stopAfter set, not restarting")
-            return false
-        }
         logger.warning("\(stage) failed, restarting VM")
         await recordFailure(failureText(error), counts: (error as? RunnerDownloadError)?.isOutage == true ? .uncounted : nil)
         await scheduleRestart(reason: .stageFailed(stage))
-        return true
     }
 
     // In the on-demand runner's words, so that a park line reads alike whichever kind of VM failed last.
@@ -910,7 +897,7 @@ struct Runner: Sendable {
     }
 
     private func parkedUnit() async -> ParkUnit? {
-        guard let parking, budget == nil else {
+        guard let parking else {
             return nil
         }
         for unit in parking.units {
@@ -940,6 +927,9 @@ struct Runner: Sendable {
         slotSettled.clear()
         var parked: ParkUnit? = unit
         while let unit = parked {
+            if let budget, parkEndsRun, let park = await parks.park(of: unit), park.until == nil {
+                throw BoundedRunParked(unit: unit.label, line: "\(unit.label) is parked \(ParkText.cause(park))", budget: budget)
+            }
             try await parks.waitUntilClear(unit)
             parked = await parkedUnit()
         }

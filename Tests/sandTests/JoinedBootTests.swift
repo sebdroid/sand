@@ -267,7 +267,8 @@ private struct JoinedHarness {
     }
 
     func runner(_ config: Config.RunnerConfig, drain: WarmDrainHandle? = nil, github: GitHubService? = nil, slot: WarmSlot? = nil) -> Runner {
-        Runner(
+        let ending = firstFailureParking(vm, stopAfter: config.stopAfter)
+        return Runner(
             tart: tart,
             github: github,
             provisioner: GitHubProvisioner(),
@@ -285,7 +286,9 @@ private struct JoinedHarness {
             guestDetector: detector,
             drain: drain,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
-            sshFiles: store
+            sshFiles: store,
+            parking: ending.parking,
+            parkEndsRun: ending.parkEndsRun
         )
     }
 
@@ -404,9 +407,9 @@ struct JoinedBootTests {
     @Test func aWarmVMThatRequiredGivesUpOnLosesItsCloneAndNeverRunsTheStep() async throws {
         let j = try JoinedHarness()
         j.guest.loginKeyStep = .authorizedKeysFails
-        let reason = await earlyEndReason(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
+        let failure = await firstFailure(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         #expect(j.host.tartRunArguments.first?.suffix(2) == ["--disk", "\(j.clonePath):sync=none"])
         #expect(j.host.toolCacheCalls.isEmpty)
         #expect(j.guest.sshCalls.isEmpty)
@@ -505,9 +508,9 @@ struct JoinedBootTests {
         } else {
             j.guest.loginKeyStep = .authorizedKeysFails
         }
-        let reason = await earlyEndReason(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
+        let failure = await firstFailure(j.runner(j.harness.scriptConfig(vm: j.vmConfig(.required, agentTimeout: "1s"))))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         let runs = j.host.tartRunArguments
         #expect(runs.count == 2)
         #expect(runs.last == runs.first.map { Array($0.dropLast(2)) })

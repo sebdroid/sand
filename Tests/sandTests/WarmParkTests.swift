@@ -169,7 +169,8 @@ private final class WarmParkHarness: Sendable {
         drain: WarmDrainHandle? = nil,
         restartBackoff: RestartBackoffPolicy = RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
         book: TypeParks? = nil,
-        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals(),
+        parkEndsRun: Bool = false
     ) -> Runner {
         let quiet = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: host, logger: quiet)
@@ -232,7 +233,8 @@ private final class WarmParkHarness: Sendable {
             restartBackoff: restartBackoff,
             budget: budget,
             parking: WarmParking(parks: book ?? parks, unit: unit, listenUnit: listenUnit),
-            limitRefusals: limitRefusals
+            limitRefusals: limitRefusals,
+            parkEndsRun: parkEndsRun
         )
     }
 
@@ -497,24 +499,6 @@ struct WarmParkTests {
         await h.stop(agent)
     }
 
-    @Test func stopAfterEndsSandBeforeAnyPark() async throws {
-        let h = try WarmParkHarness(rules: [Self.type: .standard])
-        let budget = RunBudget(limit: 5, finished: 0)
-        let hosts = (1...3).map { h.host("t-warm\($0)") }
-        var tasks: [Task<Void, Error>] = []
-        for host in hosts {
-            host.endTartRun(stderr: "no network") { _ in true }
-            tasks.append(h.start(h.runner(host, kind: .script("run-agent"), unit: Self.type, stopAfter: 5, budget: budget)))
-        }
-        for task in tasks {
-            await #expect(throws: Runner.RunnerError.self) { try await task.value }
-        }
-
-        #expect(hosts.map { $0.runCount($0.vmName) } == [1, 1, 1])
-        #expect(await h.parks.all().isEmpty)
-        #expect(h.lines.count("is parked") == 0)
-    }
-
     @Test func scriptEntryParksOnItsOwn() async throws {
         let entry = ParkUnit.script("buildkite")
         let agentType = ParkUnit.runnerType(named: "agent")
@@ -695,5 +679,141 @@ struct WarmParkTests {
         #expect(h.lines.count("[info] host.t-warm2 not booting t-warm2: runner type t is parked") == 1)
         await h.stop(failing)
         await h.stop(waiting)
+    }
+}
+
+// A loop with a stopAfter takes the path of any loop for a failed run: the VM is replaced after the restart backoff,
+// the run is not counted, and its failures count toward its unit's park.
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct BoundedRunFailureTests {
+    private static let crashed = exitFailure(1, stderr: "agent crashed")
+
+    private static func exits(_ code: Int32) -> ProcessHandle {
+        code == 0 ? ProcessHandle(waitAsync: { succeeded() }, terminate: {}) : failing(crashed)
+    }
+
+    // A script entry draws on its type's shared count, and a runners entry on its own.
+    private func bounded(_ h: WarmParkHarness, _ host: FakeVMHost, unit: ParkUnit, stopAfter: Int, budget: RunBudget? = nil, parkEndsRun: Bool = true) -> Runner {
+        let shared: RunBudget? = if case .script = unit { budget ?? RunBudget(limit: stopAfter) } else { nil }
+        return h.runner(host, kind: .script("run-agent"), unit: unit, stopAfter: stopAfter, budget: shared, parkEndsRun: parkEndsRun)
+    }
+
+    private func setup(_ runners: [Runner]) -> RunSetup {
+        RunSetup(runners: runners, warmSlots: [], scheduler: nil, servesOnDemand: false, keys: GitHubAppKeys())
+    }
+
+    @Test(arguments: [ParkUnit.script("pool"), .runner("slot")])
+    func aBoundedLoopWhoseRunsKeepFailingParksAndSandExitsOneNamingThePark(unit: ParkUnit) async throws {
+        let h = try WarmParkHarness(rules: [unit: .standard])
+        let host = h.host("slot")
+        host.onStart("run-agent") { _ in Self.exits(1) }
+
+        await #expect(throws: CommandFailure(
+            problems: ["stopAfter: \(unit.label) is parked until a reload, and every other run has ended, so sand exits 1: \(unit.label) is parked after 3 failed VMs in a row (last slot, script: exit 1: agent crashed)"],
+            exitCode: EXIT_FAILURE
+        )) { try await setup([bounded(h, host, unit: unit, stopAfter: 5)]).run() }
+        #expect(host.callCount("tart clone") == 3)
+        #expect(h.lines.count("run did not complete (vm=slot): provisioner failed; it does not count toward stopAfter") == 3)
+    }
+
+    @Test(arguments: [ParkUnit.script("pool"), .runner("slot")])
+    func aFailedRunBetweenGoodRunsIsTriedAgainAndTheTotalStaysExact(unit: ParkUnit) async throws {
+        let h = try WarmParkHarness(rules: [unit: .standard])
+        let host = h.host("slot")
+        let runs = Counter()
+        host.onStart("run-agent") { _ in Self.exits(runs.next() == 2 ? 1 : 0) }
+
+        try await setup([bounded(h, host, unit: unit, stopAfter: 3)]).run()
+
+        #expect(host.callCount("tart clone") == 4)
+        #expect(host.callCount("run-agent") == 4)
+        #expect(await h.parks.all().isEmpty)
+    }
+
+    @Test func twoLoopsOfOneTypeShareTheCountWhenOneRunFails() async throws {
+        let unit = ParkUnit.script("pool")
+        let h = try WarmParkHarness(rules: [unit: .standard])
+        let budget = RunBudget(limit: 3)
+        let first = h.host("pool-1")
+        let second = h.host("pool-2")
+        let firstRuns = Counter()
+        first.onStart("run-agent") { _ in Self.exits(firstRuns.next() == 1 ? 1 : 0) }
+        second.onStart("run-agent") { _ in Self.exits(0) }
+
+        try await setup([bounded(h, first, unit: unit, stopAfter: 3, budget: budget), bounded(h, second, unit: unit, stopAfter: 3, budget: budget)]).run()
+
+        #expect(first.callCount("tart clone") + second.callCount("tart clone") == 4)
+        #expect(await budget.finished == 3)
+        #expect(!(await budget.hasRoom))
+    }
+
+    @Test func parkAfterNeverTriesAFailedRunAgainPastThree() async throws {
+        let unit = ParkUnit.script("pool")
+        let h = try WarmParkHarness(rules: [unit: ParkRule(after: nil, duration: nil)])
+        let host = h.host("slot")
+        let runs = Counter()
+        host.onStart("run-agent") { _ in Self.exits(runs.next() <= 5 ? 1 : 0) }
+
+        try await setup([bounded(h, host, unit: unit, stopAfter: 1)]).run()
+
+        #expect(host.callCount("run-agent") == 6)
+        #expect(await h.parks.all().isEmpty)
+    }
+
+    @Test func theEndOfAParkForLetsTheRunsGoOn() async throws {
+        let unit = ParkUnit.script("pool")
+        let h = try WarmParkHarness(rules: [unit: ParkRule(after: 3, duration: .seconds(1_800))])
+        let host = h.host("slot")
+        let runs = Counter()
+        host.onStart("run-agent") { _ in Self.exits(runs.next() <= 3 ? 1 : 0) }
+
+        let task = Task { try await setup([bounded(h, host, unit: unit, stopAfter: 2)]).run() }
+        try await h.waitForPark(unit)
+        #expect(host.callCount("run-agent") == 3)
+
+        h.timers.endOldest()
+        try await task.value
+
+        #expect(host.callCount("run-agent") == 5)
+        #expect(await h.parks.all().isEmpty)
+    }
+
+    @Test func anImagePullOutageDoesNotCountTowardThePark() async throws {
+        let unit = ParkUnit.script("pool")
+        let h = try WarmParkHarness(rules: [unit: .standard])
+        let host = h.host("slot")
+        host.cacheOCI([])
+        host.failTart("pull", times: 5)
+        host.onStart("run-agent") { _ in Self.exits(0) }
+        let image = Config.VMSource(type: .oci, image: "ghcr.io/acme/agent:latest", name: nil)
+        let runner = h.runner(host, kind: .script("run-agent"), unit: unit, source: image, stopAfter: 1, budget: RunBudget(limit: 1), parkEndsRun: true)
+
+        try await setup([runner]).run()
+
+        #expect(host.callCount("tart pull") == 6)
+        #expect(host.callCount("run-agent") == 1)
+    }
+
+    @Test func aParkedBoundedLoopSitsOutWhileALoopWithoutStopAfterKeepsSandRunning() async throws {
+        let unit = ParkUnit.script("pool")
+        let open = ParkUnit.runner("open")
+        let h = try WarmParkHarness(rules: [unit: .standard, open: .standard])
+        let host = h.host("slot")
+        host.onStart("run-agent") { _ in Self.exits(1) }
+        let openHost = h.host("open")
+        let agent = LongRunningCommand()
+        openHost.onStart("serve") { _ in agent.handle() }
+
+        let task = Task { try await setup([
+            bounded(h, host, unit: unit, stopAfter: 5, parkEndsRun: false),
+            h.runner(openHost, kind: .script("serve"), unit: open),
+        ]).run() }
+        try await h.waitForPark(unit)
+        try await waitUntil("the other loop's agent") { openHost.callCount("serve") == 1 }
+
+        #expect(host.callCount("tart clone") == 3)
+        #expect(h.lines.count("not booting slot: script entry pool is parked") == 1)
+        task.cancel()
+        _ = await task.result
     }
 }

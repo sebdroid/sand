@@ -356,16 +356,16 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
     let tart = quietTart(fake)
     let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
+    let ending = firstFailureParking("slot", stopAfter: 1)
     let runner = Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(), config: config,
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-        imageRefresh: imageRefresh
+        imageRefresh: imageRefresh,
+        parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
-    await #expect(throws: FakeTart.Failure.clone) {
-        try await runner.run()
-    }
+    #expect(await firstFailure(runner)?.hasPrefix("clone: ") == true)
     return await fake.calls
 }
 

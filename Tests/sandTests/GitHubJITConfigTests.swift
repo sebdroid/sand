@@ -477,6 +477,7 @@ private func makeGitHubRunner(
     )
     let offline = URLSessionConfiguration.ephemeral
     offline.protocolClasses = [OfflineURLProtocol.self]
+    let ending = firstFailureParking(host.vmName, stopAfter: config.stopAfter)
     let runner = Runner(
         tart: tart,
         github: GitHubService(auth: MockAuth(), session: api, organization: "org", repository: nil, host: .dotCom),
@@ -493,7 +494,9 @@ private func makeGitHubRunner(
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
         sshWaitInterval: 0.001,
         hostDisk: hostDisk,
-        observer: observer
+        observer: observer,
+        parking: ending.parking,
+        parkEndsRun: ending.parkEndsRun
     )
     return RunnerFixture(runner: runner, commands: commands, logPath: logPath)
 }
@@ -569,9 +572,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         }
         let fixture = try makeGitHubRunner(host: host, api: api, registration: .jit)
 
-        await #expect(throws: ProcessRunnerError.self) {
-            try await fixture.runner.run()
-        }
+        #expect(await firstFailure(fixture.runner) == "run.sh: exit 255 before Listening for Jobs")
 
         let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
         let name = try #require(try jitConfigBody(request)["name"] as? String)

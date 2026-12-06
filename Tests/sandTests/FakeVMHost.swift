@@ -424,14 +424,26 @@ func sshFailure(exitCode: Int32) -> ProcessRunnerError {
     .failed(exitCode: exitCode, stdout: "", stderr: "", command: ["ssh"])
 }
 
-func earlyEndReason(_ runner: Runner) async -> RestartReason? {
+// For a loop with a stopAfter that a test runs for one VM: its first failed VM parks it until a reload, which ends it
+// as when every loop sand serves is bounded.
+func firstFailureParking(_ vm: String, stopAfter: Int?) -> (parking: WarmParking?, parkEndsRun: Bool) {
+    guard stopAfter != nil else {
+        return (nil, false)
+    }
+    let unit = ParkUnit.runner(vm)
+    let parks = TypeParks(rules: [unit: ParkRule(after: 1, duration: nil)], file: nil, logger: Logger(label: "test", minimumLevel: .critical))
+    return (WarmParking(parks: parks, unit: unit), true)
+}
+
+// What the VM that ended a loop of firstFailureParking failed with, as its park records it.
+func firstFailure(_ runner: Runner, sourceLocation: SourceLocation = #_sourceLocation) async -> String? {
     do {
         try await runner.run()
-        Issue.record("expected the run to end early")
-    } catch Runner.RunnerError.iterationFailed(let reason) {
-        return reason
+        Issue.record("expected the run to end at its first failed VM", sourceLocation: sourceLocation)
+    } catch is BoundedRunParked {
+        return await runner.parking?.parks.all().values.first?.lastError
     } catch {
-        Issue.record("expected Runner.RunnerError.iterationFailed, got \(error)")
+        Issue.record("expected BoundedRunParked, got \(error)", sourceLocation: sourceLocation)
     }
     return nil
 }
@@ -480,6 +492,7 @@ func makeRunner(
         stopAfter: stopAfter,
         healthCheck: healthCheck
     )
+    let ending = firstFailureParking(host.vmName, stopAfter: stopAfter)
     return Runner(
         tart: tart,
         github: github,
@@ -496,6 +509,8 @@ func makeRunner(
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: healthCheckProbeTimeout,
-        guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart"))
+        guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
+        parking: ending.parking,
+        parkEndsRun: ending.parkEndsRun
     )
 }

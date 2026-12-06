@@ -14,9 +14,9 @@ struct HostKeyMismatchTests {
         harness.guest.presentImpostor()
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(verify)))
 
-        let reason = await earlyEndReason(harness.runner(config))
+        let failure = await firstFailure(harness.runner(config))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         #expect(harness.guest.sshCalls.count == 1)
         #expect(hostKeyErrors(harness).count == 1)
         #expect(harness.guest.events.suffix(2) == ["tart stop", "tart delete"])
@@ -27,11 +27,7 @@ struct HostKeyMismatchTests {
         harness.guest.presentImpostor(fromConnection: 2)
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.auto)))
 
-        let error = await #expect(throws: ProcessRunnerError.self) {
-            try await harness.runner(config).run()
-        }
-
-        #expect(error.map(Runner.isHostKeyRejected) == true)
+        #expect(await firstFailure(harness.runner(config)) == "preRun: exit 255: Host key verification failed.")
         #expect(harness.guest.events.filter { $0 == "ssh echo pre" }.count == 1)
         #expect(!harness.guest.events.contains("ssh start run.sh"))
         #expect(hostKeyErrors(harness).count == 1)

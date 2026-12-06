@@ -57,7 +57,6 @@ struct CLIExitCodeTests {
 
     @Test func runtimeErrorsPrintOneLineAndExitOne() {
         let cases: [(Error, String)] = [
-            (Runner.RunnerError.iterationFailed(.ipNotReady), "Error: run did not complete: ip not ready"),
             (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "boom\n", command: ["tart", "pull"]), "Error: tart exited with code 1: boom"),
             (ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "first\n  second\n\n", command: ["tart", "pull"]), "Error: tart exited with code 1: first; second"),
             (GitHubAppKeyError.notAKey(subject: "/k.pem", reason: "no PEM BEGIN line found"), "Error: /k.pem is not an RSA private key: no PEM BEGIN line found"),

@@ -694,7 +694,7 @@ struct ToolCacheDiskTests {
         host.endTartRun(stderr: "Error: something else") { _ in true }
         let runner = makeRunner(host: host, provisionerRun: "./job.sh", logLevel: .debug, logSink: h.lines.sink, toolCache: .handMade(h.image))
 
-        #expect(await earlyEndReason(runner) == .ipNotReady)
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.ipNotReady)")
         #expect(host.runCount("slot") == 2)
         #expect(!h.exists(h.clone("slot")))
         #expect(!ToolCacheRefusals.shared.contains(h.image, stamp: try #require(ToolCacheDisk.stamp(of: h.image))))
@@ -705,7 +705,7 @@ struct ToolCacheDiskTests {
         let host = FakeVMHost(vmName: "slot")
         host.endTartRun(stderr: "Error: something else") { _ in true }
 
-        #expect(await earlyEndReason(makeRunner(host: host, provisionerRun: "./job.sh")) == .ipNotReady)
+        #expect(await firstFailure(makeRunner(host: host, provisionerRun: "./job.sh")) == "boot: \(OnDemandRunnerError.ipNotReady)")
         #expect(host.runCount("slot") == 1)
     }
 
@@ -785,7 +785,7 @@ struct ToolCacheDiskTests {
             toolCache: .handMade(h.image)
         )
 
-        #expect(await earlyEndReason(runner) == .sshNotReady)
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.sshNotReady)")
         #expect(cloned.withLock { $0 })
         #expect(!h.exists(h.clone("slot")))
     }

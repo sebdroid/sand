@@ -74,7 +74,8 @@ struct VerifyHarness {
     }
 
     func runner(_ config: Config.RunnerConfig, restartBackoff: RestartBackoffPolicy = RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1)) -> Runner {
-        Runner(
+        let ending = firstFailureParking(vm, stopAfter: config.stopAfter)
+        return Runner(
             tart: tart,
             github: nil,
             provisioner: GitHubProvisioner(),
@@ -90,7 +91,9 @@ struct VerifyHarness {
             sshRetryDelays: [0.001, 0.001],
             sshWaitInterval: 0.001,
             restartBackoff: restartBackoff,
-            sshFiles: store
+            sshFiles: store,
+            parking: ending.parking,
+            parkEndsRun: ending.parkEndsRun
         )
     }
 
