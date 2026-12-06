@@ -331,6 +331,8 @@ healthCheck:
 
 Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
 
+A runner type whose VMs fail three times in a row is parked until the config is reloaded or sand restarts, and `sand doctor` shows it. [How sand works](docs/how-sand-works.md#parked-runner-types) says what counts and how `parkAfter` and `parkFor` change it.
+
 ### Agents of other CI systems
 
 A `script` entry keeps fresh VMs of a runner type running your own command over SSH in place of an Actions runner. When the command exits, sand throws the VM away and boots a new one. With an agent that takes one job and exits, such as Buildkite's, sand becomes a pool of clean VMs for that CI system:

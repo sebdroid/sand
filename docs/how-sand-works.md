@@ -43,6 +43,8 @@ Any other change reloads sand, even one that only moves an entry, changes a cap,
 
 Adding a comment to the config therefore does not restart sand. To force a reload, send SIGHUP, which drains and restarts sand whatever the file holds. A key or a `script` entry's secret rotated at the same path needs no restart: change the config file, for example with a comment, and sand takes the new key or value in place. If the file changes again while a reload that a file change started waits for jobs, and the new content serves what runs, sand calls the reload off and runs the new file, and the idle runners that the drain removed boot again.
 
+A change that sand runs without a reload keeps a [parked](#parked-runner-types) runner type parked, because the type would meet the same failure. The one exception is a `script` entry whose secret gets a new value, which boots again at once. SIGHUP clears every park.
+
 ### The check before a reload
 
 sand checks the new config the way a start would. That includes running `sand validate` with the program it will restart, and loading each GitHub App key and each secret of a `script` entry that the new config needs. If the check fails, sand logs the problems once, with the texts `sand validate` prints, and looks again when the file changes or it gets SIGHUP. A problem that can clear by itself, such as a missing tool, a key it cannot read or another `sand run` holding the state file, is checked again every minute.
@@ -153,7 +155,7 @@ Each on-demand VM registers a just-in-time runner at the scope of the job it was
 
 ### Backoffs
 
-Some queued jobs cannot start yet, for example the held legs of a matrix with `max-parallel`. A VM booted for such a job is removed idle, and each such boot delays the next boot for the same labels on that route by one minute, doubling up to ten minutes, until a runner of that route finishes a job. A type whose VMs fail to boot, or whose registration fails at a scope, backs off from 10 seconds, doubling up to five minutes, while the slot goes to the next route.
+Some queued jobs cannot start yet, for example the held legs of a matrix with `max-parallel`. A VM booted for such a job is removed idle, and each such boot delays the next boot for the same labels on that route by one minute, doubling up to ten minutes, until a runner of that route finishes a job. A type whose VMs fail to boot, or whose registration fails at a scope, backs off from 10 seconds, doubling up to five minutes, while the slot goes to the next route. A type that keeps failing is [parked](#parked-runner-types).
 
 ### The state file
 
@@ -173,6 +175,19 @@ sand records each warm runner in `~/.local/state/sand/warm/` before it registers
 
 A drain to a stop waits for such a job as for any other, with no time limit, and a reload leaves the VM to the restarted sand. A stop now stops it like any other VM and exits as for a job it cut off, since sand cannot tell that runner to stop. Each VM name's records belong to the `sand run` that uses the name, so two warm-only `sand run` processes on one Mac still work if their VM names differ. Records of a name that the config no longer uses are settled by the next `sand run` whose config names their App. `sand destroy` keeps a warm VM whose runner is busy, and a warm VM that a running `sand run` holds from before its first clone, names each one it keeps, and exits 1.
 
+## Parked runner types
+
+A runner type whose own VMs fail three times in a row, with none of them listening in between, is parked: it boots nothing more, warm or on demand, until the config is reloaded with `pkill -HUP -x sand` or sand restarts. Its warm VMs give back their macOS slots and the memory, cores and disk they held, so other types can use them, and its jobs wait in GitHub's queue with the reason in the log. `sand doctor` lists what is parked. If a VM that was already booting listens after all, the park ends at once.
+
+Only a failure from the clone on counts, such as no IP address, SSH that never becomes ready, a failed `preRun` or a runner that cannot be downloaded. A failed image pull, a refused registration, a host limit that does not fit, a drain or a stop never counts, so an outage of the registry or of GitHub keeps its backoff and never parks a type. Nothing a VM does after it listened counts either. A runner whose `run.sh` ends before it prints `Listening for Jobs` counts toward its type on that server only, so one server cannot park the type on another. An on-demand runner that sand removes idle without that line only backs off.
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `parkAfter` | How many failed VMs in a row park the type, or `never`. | `3` |
+| `parkFor` | How long a park lasts: `reload`, or an interval such as `30m`, after which the type boots again and its next failure parks it again. | `reload` |
+
+Both go in `defaults` or on a runner type. A server or an `overrides` line takes neither, since a type counts once on this Mac. A `runners` entry is parked on its own and takes both keys, and a `script` entry is parked on its own by its runner type's. `sand validate` warns that they do nothing next to `stopAfter`, whose first failed run already ends sand.
+
 ## Script entries
 
 The README's [Agents of other CI systems](../README.md#agents-of-other-ci-systems) section shows a `script` entry. This section says what sand does with one.
@@ -186,6 +201,8 @@ Every Mac with the same config gives its VMs the same names, so an agent named o
 ### Failures and backoff
 
 A command that exits non-zero, or a `preRun` or `postRun` that fails, replaces the VM after a backoff that starts at 1 second and doubles up to 60 seconds while the same failure repeats. A clean run resets it. A command that exits 0 is replaced at once, so an agent that exits at once every time loops as fast as sand can clone and boot a VM. Keep an agent's idle timeout, such as Buildkite's `--disconnect-after-idle-timeout`, at a few minutes or more, or leave it out. Whether a failed CI job makes the agent exit non-zero depends on the agent.
+
+A script entry is [parked](#parked-runner-types) on its own by its runner type's `parkAfter` and `parkFor`, and its VM counts as working once its command exits 0 or the type's health check passes while it runs.
 
 ### Secrets
 
