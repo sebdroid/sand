@@ -42,7 +42,8 @@ struct RunnerRetryTests {
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-            restartBackoff: RestartBackoffPolicy(baseDelay: 0.01, maxDelay: 300, multiplier: 30_000)
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.01, maxDelay: 300, multiplier: 30_000),
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
         let task = Task { try await runner.run() }
         try await waitUntil("a second clone") { fake.clones >= 2 }

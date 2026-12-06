@@ -1,4 +1,4 @@
-# Every key of host, runnerTypes, github, script and defaults, and the keys runners entries gained for on-demand VMs.
+# Every key of host, toolCaches, defaults, runnerTypes, github and script.
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -28,11 +28,17 @@ host:
 toolCaches:
   github:
     from: github@5f2c1d0
-    tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"] } }
+    tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"], go: ["*"] } }
     actions: { add: ["actions/setup-go@v5"], remove: ["github/codeql-action"] }
     script: echo "runs last in the builder VM"
-    refresh: never
+    refresh: 7d          # or never
     buildTimeout: 2h
+  legacy:                # a cache of your own starts empty and holds what you add
+    tools: { add: { node: ["18.*"] } }
+    env:
+      LEGACY_TOOLS: ${volume}/hostedtoolcache
+    commands:
+      node18: ${volume}/hostedtoolcache/node/18.20.8/arm64/bin/node
   dotnet:                # for a tool GitHub publishes no build for: its setup action, run in the builder
     steps:
       - uses: actions/setup-dotnet@v4
@@ -79,13 +85,21 @@ runnerTypes:
   - name: macos-26
     runnerName: mac-1-macos-26   # its GitHub runners are named this, - and 5 hex characters (default: the name)
     vm:
-      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
-      guest: macos
-      hardware: { ramGb: 12, cpuCores: 6 }
+      source:
+        type: oci
+        image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+        refresh: 1d      # how often sand pulls the image again: an interval, always or never (default 1h)
+      guest: macos       # macos or linux, when the image does not tell
+      hardware:
+        ramGb: 12
+        cpuCores: 6
+        display: { width: 1920, height: 1200, unit: px, refit: true }
+        audio: false
       mounts:
         - { host: ~/.cache/sand/gha-cache, name: gha-cache, mode: ro }
-      run: { noGraphics: true }
+      run: { noGraphics: true, noClipboard: true, nested: false, rootDiskOpts: "caching=cached" }
       diskSizeGb: 120
+      toolCaches: [github, dotnet, legacy]
     preRun: echo "macos-26 only"
     postRun: echo "macos-26 done"
     healthCheck:
@@ -101,6 +115,8 @@ runnerTypes:
       guest: linux
       runnerCache: copy
       toolCaches: []     # Linux guests get no tool cache yet; this only says so
+      # softnet isolates the guest's network; softnetBlockHost (default: on with softnet) keeps it off this Mac.
+      run: { softnet: true, softnetAllow: ["out proto tcp @host port 8080"], softnetBlock: ["10.0.0.0/8"], softnetBlockHost: false }
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
     parkFor: 30m
   - name: ubuntu-agent   # for the script entry below, so a server offers it only when its offers lists it
@@ -108,6 +124,7 @@ runnerTypes:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
       guest: linux
       toolCaches: []
+      ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 60, verify: required, agentTimeout: 3m }
     healthCheck: { command: echo healthcheck }   # the defaults check looks for an Actions runner, and the command's exit ends the VM anyway
     stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
 
@@ -159,18 +176,3 @@ script:
     # finds nothing to stop.
     drain: pkill -TERM -f '^buildkite-agent start'
 
-# Today's entries keep working unchanged. warm: 0 moves one to on demand for its one target.
-runners:
-  - name: mac-burst
-    vm:
-      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
-    provisioner:
-      type: github
-      config:
-        appId: 7
-        organization: other-org
-        privateKeyPath: ~/.config/sand/other.pem
-        runnerName: mac-burst
-    warm: 1          # 1 is today's behaviour, 0 boots only when a job needs it
-    maxRunners: 2    # one warm VM and one more on demand
-    idleTimeout: 5m

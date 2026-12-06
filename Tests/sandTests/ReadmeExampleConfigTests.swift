@@ -118,10 +118,9 @@ struct ReadmeExampleConfigTests {
         #expect(Self.blocks(quickStart).suffix(2).map { $0.filter { !$0.isEmpty } } == [["sand validate"], ["sand run"]])
     }
 
-    // The README describes only runner types, github entries and script entries; the older form lives on a page of its
-    // own that only how-sand-works links, where it says how a config is read, and the README links only the page that
-    // moves a config off it. stopAfter appears only where it is set on a runner type, so the older stopAfter of an entry
-    // stays out.
+    // The README describes only runner types, github entries and script entries, and links the page that moves a config
+    // off the older form once, as how-sand-works does where it says how a config is read. stopAfter appears only where
+    // it is set on a runner type, so the older stopAfter of an entry stays out.
     @Test func theREADMEShowsNoRunnersEntries() throws {
         let readme = try Self.readme()
         let agents = try Self.subsection("Agents of other CI systems")
@@ -134,24 +133,10 @@ struct ReadmeExampleConfigTests {
         #expect(outside.count < readme.count && !outside.contains("stopAfter"))
         #expect(agents.contains("Set `stopAfter: 50` on the runner type"))
         #expect(!Self.yamlBlocks(agents).joined().contains("stopAfter"))
-        #expect(!readme.contains("runners-entries.md"))
         #expect(readme.components(separatedBy: "](docs/moving-from-runners.md)").count == 2)
-        #expect(try Self.page("docs/runners-entries.md").contains("](moving-from-runners.md)"))
         let finding = try #require(try Self.page("docs/how-sand-works.md").components(separatedBy: "\n## Finding the config\n").dropFirst().first?.components(separatedBy: "\n## ").first)
-        #expect(try Self.page("docs/how-sand-works.md").components(separatedBy: "](runners-entries.md)").count == 2)
-        #expect(finding.contains("](runners-entries.md)"))
-    }
-
-    // The provisioner block exists only in runners entries, so the page has to say that they are the older form, that a
-    // new config keeps the VM and the registration apart, and, once, where a new config runs its own commands.
-    @Test func theRunnersEntriesPageSaysItIsTheFormFromBeforeRunnerTypes() throws {
-        let intro = try #require(try Self.page("docs/runners-entries.md").components(separatedBy: "\n## ").first)
-
-        #expect(intro.hasPrefix("# Runners entries, the form from before runner types\n\nThis page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`"))
-        #expect(intro.contains("which keep the VM and the GitHub registration apart"))
-        #expect(intro.contains("A new config runs its own commands with a top-level `script` entry in place of the `script` provisioner, and sets `stopAfter` on a runner type, as _How sand works_ describes under Script entries."))
-        #expect(try Self.page("docs/runners-entries.md").components(separatedBy: "Script entries").count == 2)
-        #expect(try Self.page("docs/how-sand-works.md").contains("\n## Script entries\n"))
+        #expect(finding.contains("](moving-from-runners.md)"))
+        #expect(!FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("docs/runners-entries.md").path))
     }
 
     // The page states the drain command's timings and what a job can read, so they must match the code.
@@ -223,10 +208,10 @@ struct ReadmeExampleConfigTests {
         let keys = try #require(try Yams.load(yaml: block) as? [String: Any], "\(block)")
         if keys.keys.allSatisfy({ ConfigKeys.topLevel.contains($0) || $0.hasPrefix("x-") }) {
             var text = block
-            if keys["runnerTypes"] == nil && keys["runners"] == nil {
+            if keys["runnerTypes"] == nil {
                 text += try Yams.dump(object: ["runnerTypes": [exampleType]])
             }
-            if keys["github"] == nil && keys["runners"] == nil && keys["script"] == nil {
+            if keys["github"] == nil && keys["script"] == nil {
                 text += try Yams.dump(object: ["github": [exampleServer]])
             }
             return text
@@ -251,14 +236,13 @@ struct ReadmeExampleConfigTests {
         return try Yams.dump(object: ["runnerTypes": [type], "github": [server]])
     }
 
-    @Test(arguments: ["README.md", "docs/runners-entries.md"])
-    func everyYAMLExampleLoadsAndValidates(_ path: String) throws {
-        let blocks = Self.yamlBlocks(try Self.page(path))
+    @Test func everyYAMLExampleLoadsAndValidates() throws {
+        let blocks = Self.yamlBlocks(try Self.readme())
 
         #expect(blocks.count >= 3)
         for block in blocks {
             let config = try Self.loadWithKeys(yaml: try Self.completed(block))
-            #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty, "\(path): \(block)\n\(ConfigValidator().validate(config).map(\.message))")
+            #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty, "\(block)\n\(ConfigValidator().validate(config).map(\.message))")
         }
     }
 

@@ -112,7 +112,7 @@ extension Config {
             let type = types[typeIndex]
             let provisioner = Provisioner(
                 type: .script,
-                script: .init(run: entry.run, secretNames: entry.secretNames, drain: entry.drain, pipesInput: true),
+                script: .init(run: entry.run, secretNames: entry.secretNames, drain: entry.drain),
                 github: nil
             )
             for number in 1...entry.resolvedWarm {

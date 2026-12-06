@@ -266,16 +266,15 @@ struct CLIExitCodeTests {
 
     @Test func doctorAcceptsValidConfig() async throws {
         // The memory check reads this Mac's images and memory, which this test leaves alone.
-        let path = try writeTempFile(contents: """
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
-            host: { memory: unlimited }
-
-            """).path
+        let path = try writeTempFile(contents: ConfigYAML.script() + "host: { memory: unlimited }\n").path
         let doctor = try Doctor.parse(["--config", path])
-        #expect(await doctor.checkConfig(.given(path)) == [.runnersSection])
+        #expect(await doctor.checkConfig(.given(path)) == [])
+    }
+
+    @Test func doctorGivesOnlyTheOneErrorForARunnersSection() async throws {
+        let path = try writeTempFile(contents: SandExitCodeTests.runnersConfig).path
+        let doctor = try Doctor.parse(["--config", path])
+        #expect(await doctor.checkConfig(.given(path)) == [.init(severity: .error, message: "\(path): \(RunnersSectionRemoved.message)")])
     }
 
     @Test func doctorReportsKeyPathForLoadErrors() async throws {
@@ -309,6 +308,14 @@ struct CLIExitCodeTests {
 
     static let invalidConfig = ConfigYAML.script("\"\"")
 
+    // A file with the section sand no longer reads, beside a valid newer part.
+    static let runnersConfig = """
+        runners:
+          - name: slot
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+        """ + "\n" + ConfigYAML.script("other")
+
     static func stderr(_ result: ExitTest.Result?) -> String {
         result.map { String(decoding: $0.standardErrorContent, as: UTF8.self) } ?? ""
     }
@@ -325,6 +332,32 @@ struct CLIExitCodeTests {
         #expect(output.hasPrefix("Error: /"))
         #expect(output.hasSuffix("/sand.yml: script[0]: name must not be empty.\n"))
         #expect(!output.contains("Usage:"))
+    }
+
+    @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"], ["destroy"]])
+    func aRunnersSectionExitsConfigWithTheOneLine(_ command: [String]) async {
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.runnersConfig)
+            await Sand.main(command + ["--config", path])
+        }
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: /"))
+        #expect(output.hasSuffix("/sand.yml: \(RunnersSectionRemoved.message)\n"))
+        #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test func validateExitsOneWithTheOneLineForARunnersSection() async {
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardOutputContent, \.standardErrorContent]) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.runnersConfig, tools: [])
+            await Sand.main(["validate", "--config", path])
+        }
+        #expect(result?.standardOutputContent.isEmpty == true)
+        let output = Self.stderr(result)
+        #expect(output.hasPrefix("Error: /"))
+        #expect(output.hasSuffix("/sand.yml: \(RunnersSectionRemoved.message)\n"))
+        #expect(output.split(separator: "\n").count == 1)
     }
 
     @Test(arguments: [["run"], ["prepare"], ["run", "--dry-run"], ["destroy"]])
@@ -374,7 +407,7 @@ struct CLIExitCodeTests {
             await Sand.main(command + ["--config", path, "--only", "nope"])
         }
         let output = Self.stderr(result)
-        #expect(output.hasPrefix("Error: --only: unknown runner type, runners entry or script entry 'nope'; known: box, slot.\n"))
+        #expect(output.hasPrefix("Error: --only: unknown runner type or script entry 'nope'; known: box, slot.\n"))
         #expect(output.contains("Usage:"))
     }
 
@@ -394,7 +427,7 @@ struct CLIExitCodeTests {
         }
         let output = Self.stderr(result)
         #expect(output.hasPrefix("Error: /"))
-        #expect(output.hasSuffix("/sand.yml: Nothing to serve: no github entry offers box, and this config has no runners entries. sand validate shows how the config resolves.\n"))
+        #expect(output.hasSuffix("/sand.yml: Nothing to serve: no github entry offers box. sand validate shows how the config resolves.\n"))
         #expect(!output.contains("Usage:"))
     }
 
@@ -417,6 +450,18 @@ struct CLIExitCodeTests {
         let output = Self.stderr(result)
         #expect(output.hasPrefix("Error: config file not found: /"))
         #expect(output.split(separator: "\n").count == 1)
+    }
+
+    @Test func doctorExitsOneWithTheOneLineForARunnersSection() async {
+        let host = TemporaryFolders.path("host").path
+        let result = await #expect(processExitsWith: .exitCode(EXIT_FAILURE), observing: [\.standardErrorContent]) { [host = host as String] in
+            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.runnersConfig, tools: [])
+            await Sand.main(["doctor", "--config", path])
+        }
+        let lines = Self.stderr(result).split(separator: "\n").filter { $0.contains(RunnersSectionRemoved.message) }
+        #expect(lines.count == 1, "\(Self.stderr(result))")
+        #expect(lines.first?.hasSuffix("/sand.yml: \(RunnersSectionRemoved.message)") == true)
+        #expect(lines.first?.hasPrefix("- [error] /") == true)
     }
 
     @Test func doctorExitsOneWhenConfigIsMissing() async {

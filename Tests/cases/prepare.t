@@ -12,8 +12,8 @@ config="$workdir/config.yml"
 register_e2e_artifacts "$config"
 
 cat >"$config" <<EOF_CONFIG
-runners:
-  - name: ${runner}
+runnerTypes:
+  - name: ${runner}-vm
     stopAfter: 1
     vm:
       source:
@@ -25,11 +25,11 @@ runners:
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e prepare ${runner}"
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      echo "e2e prepare ${runner}"
 EOF_CONFIG
 
 cleanup() {
@@ -39,5 +39,5 @@ trap cleanup EXIT
 
 run_with_timeout "$SAND_E2E_TIMEOUT_SEC" "$SAND_BIN" prepare --config "$config"
 
-state=$(tart_vm_state "$runner")
+state=$(tart_vm_state "${runner}-1")
 assert_eq "missing" "$state"

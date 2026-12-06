@@ -1,8 +1,8 @@
 # Moving from runners entries to runner types
 
-A `runners` entry describes a VM and its registration in one place. The newer form keeps them apart: `runnerTypes` describes each kind of VM, `github` each GitHub server and App, and `script` each command of your own that runs in VMs of a type. A `runners` section keeps working, so you can move at your own pace. This page shows each kind of entry in the newer form, what you will notice after the move, and how to switch a Mac that is serving jobs.
+Older versions of sand read a `runners` section, where each entry describes a VM and its registration in one place. sand no longer reads it: every command that reads the config stops with one error that names this page, whatever else the file holds. The newer form keeps the two apart: `runnerTypes` describes each kind of VM, `github` each GitHub server and App, and `script` each command of your own that runs in VMs of a type. This page shows each kind of entry in the newer form, what you will notice after the move, and how to switch a Mac that is serving jobs.
 
-The folder [fixtures/moving-from-runners](../fixtures/moving-from-runners) holds every kind of entry in both forms, and the tests check that each newer file serves the same runners as the older one. A file that ends in `.refused.yml` is one that `sand validate` refuses, written the way the older form allowed.
+The folder [fixtures/moving-from-runners](../fixtures/moving-from-runners) holds every kind of entry in both forms. The tests check that each newer file serves what the older one did, and that each older file gets that error. A file that ends in `.refused.yml` is one that `sand validate` refuses, written the way the older form allowed.
 
 ## Where each setting goes
 
@@ -155,18 +155,32 @@ script:
 - **One target, two runner groups.** Two `overrides` lines for one type cannot cover the same organization or repository, so the same VM in two runner groups, or with two sets of labels or registrations, needs two types with a line each, as `22-two-runner-groups.new.yml` shows.
 - **An organization and one of its repositories.** When they get different VMs, use two `github` entries with a `name` and `offers` each, as `17-org-and-repository.new.yml` does. Two entries on one server always need a `name` each.
 - **A registration token beside on-demand VMs.** Set `registration: token` on the `overrides` line that keeps the VMs warm, as `18-token-beside-on-demand.new.yml` does.
-- **Two Apps on one organization.** Two `github` entries can list the same target as long as each only keeps warm runners there, as `16-two-apps-one-org.new.yml` does. When one of them boots VMs on demand for it, another entry may list it only with the same App, because sand reads each App's queue on its own, and an organization in one entry counts as listing each of its repositories that an entry of another App lists. Give each such target one App. The same goes for a `runners` entry beside a `github` entry with another App on one target, which `sand validate` does not check.
+- **Two Apps on one organization.** Two `github` entries can list the same target as long as each only keeps warm runners there, as `16-two-apps-one-org.new.yml` does. When one of them boots VMs on demand for it, another entry may list it only with the same App, because sand reads each App's queue on its own, and an organization in one entry counts as listing each of its repositories that an entry of another App lists. Give each such target one App.
 - **Script commands.** A `script` entry's command gets `SAND_VM_NAME` and reads its secrets from standard input, where a script provisioner's command shared sand's standard input.
 - **Names and keys.** A type's or script entry's name, and a type's `runnerName`, take only letters, digits, `-`, `_` and `.`, so an entry whose `runnerName` has a space or another character needs a new one. A key sand does not know in those sections is an error rather than a warning.
 - **`--only`.** `sand run --only` and `sand prepare --only` take a type's or script entry's name, so a launch agent or script that passes an entry's name needs the new one.
 
 ## Switching a Mac over
 
-The sand you run now reads both forms, so a reload can move a Mac without stopping it:
+### With a reload
 
-1. Write the new config to another file and check it with `sand validate --config <new file>`.
-2. Put it in place of the old file. With `--watch-config`, sand reloads by itself. Otherwise `pkill -HUP -x sand` reloads it. A reload keeps the arguments sand started with, so if they include `--only`, switch with sand stopped instead and give it the new names.
+Before you upgrade, while the sand you run still reads both forms, a reload can move a Mac without stopping it. The upstream project and fork builds without runner types or reloads cannot do this, so switch those [with sand stopped](#with-sand-stopped).
+
+1. Write the new config to another file and check it with `sand validate --config <new file>`, run from the new sand binary where you downloaded it, before you install it.
+2. Put it in place of the old file. With `--watch-config`, sand reloads by itself. Otherwise `pkill -HUP -x sand` reloads it. A reload keeps the arguments sand started with, so if they include `--only`, switch [with sand stopped](#with-sand-stopped) instead and give it the new names.
+3. Upgrade sand once the reload has taken the new file.
 
 The reload checks the new file first and keeps serving the old one if the check fails. Once it passes, sand lets running jobs finish, removes the old warm VMs and boots the new ones.
 
-To switch with sand stopped instead, drain it to a stop with `pkill -USR1 -x sand`, run `sand destroy --config <old file>` to remove any VM left under an entry's name, then start sand with the new file. Under launchd, delete the request the drain left first, as the README's [Draining to a stop](../README.md#draining-to-a-stop) section says, or the new sand serves nothing. `sand destroy` with the new file does not know the old names.
+### With sand stopped
+
+1. Drain sand to a stop with `pkill -USR1 -x sand`.
+2. While the older sand is still installed, run `sand destroy --config <old file>` to remove any VM left under an entry's name. `sand destroy` with the new file does not know the old names.
+3. Upgrade sand and put the new file in place of the old one.
+4. Under launchd, delete the request the drain left, as the README's [Draining to a stop](../README.md#draining-to-a-stop) section says, or the new sand serves nothing. Then start sand again.
+
+### After upgrading
+
+sand refuses the old file at start, so write the new one before you start it again. Under launchd, sand starts again every 30 seconds and logs the same error each time until the file is replaced. A running sand checks each reload with the binary it would restart into, so after the binary is replaced it keeps serving the old file rather than take one that the new binary refuses.
+
+A sand of this project that recorded its warm runners lets the next `sand run` whose config names the same App remove the runners an old GitHub entry left, and their VMs. Anything else named after an old entry stays, such as a script entry's VM, or a VM that the upstream sand left after it was killed or the Mac lost power. `tart list` shows them, `tart delete <name>` removes each one, and a GitHub runner they registered is removed in the runner settings of its organization or repository. A leftover macOS VM that is still running takes one of the Mac's two macOS VM slots until you delete it.

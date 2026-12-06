@@ -89,11 +89,11 @@ struct RunnerTypesValidatorTests {
         script:
           - { name: LINT, runnerType: lint, run: "true" }
         """)
-        #expect(found.contains("script LINT: name is also used by runnerType lint; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
+        #expect(found.contains("script LINT: name is also used by runnerType lint; names must be unique across script entries and runnerTypes, ignoring case, so that --only names one of them."))
         #expect(found.contains("runnerType big mac: name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
         #expect(found.contains("runnerType team/mac:27: name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
         #expect(!found.contains { $0.hasPrefix("runnerType macos-27_xcode.2: name") })
-        #expect(found.contains("runnerType big-mac: name is also used by runnerType BIG-MAC; names must be unique across runnerTypes and runners, ignoring case."))
+        #expect(found.contains("runnerType big-mac: name is also used by runnerType BIG-MAC; names must be unique across runnerTypes, ignoring case."))
         #expect(found.contains("runnerType MACOS: name is the label macOS, which sand gives runners itself, so a job cannot ask for this type by its name; rename it."))
         #expect(found.contains("github github.com: name is also used by github[0]; give each github entry its own name, ignoring case. Two entries on one host need a name each."))
     }

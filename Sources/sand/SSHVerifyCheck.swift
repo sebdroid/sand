@@ -9,9 +9,6 @@ enum SSHVerifyCheck {
     /// The entries that use the guest agent, by mode, named the way validation names them.
     static func entries(in config: Config) -> [Config.SSH.Verify: [String]] {
         var found: [Config.SSH.Verify: [String]] = [:]
-        for runner in config.runners {
-            found[runner.vm.ssh.resolvedVerify, default: []].append("runner \(runner.name)")
-        }
         for type in config.resolvedRunnerTypes {
             guard let vm = type.vm else {
                 continue

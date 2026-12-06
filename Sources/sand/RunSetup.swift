@@ -17,15 +17,10 @@ struct RunPlan {
     let servesOnDemand: Bool
     let sources: [Config.VMSource]
 
-    // Warm runners entries keep their order and come first, and script entries come last, so a config that works
-    // today reserves the same slots.
+    // Script entries come last, so adding one never takes a slot from a warm route.
     init(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) {
-        let routes = config.routes(guest: guest)
-        let served = routes.enumerated().filter { Config.serves($0.element.name, only: only) }
-        let entries = config.runners.enumerated().filter { $0.element.resolvedWarm > 0 && Config.serves($0.element.name, only: only) }
-        warm = entries.map { index, runner in
-            Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) }, parkUnit: .runner(runner.name))
-        } + config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
+        let served = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }
+        warm = config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
             Warm(
                 config: $0.config, routeIndex: $0.routeIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.route.name,
                 parkUnit: .runnerType(named: $0.route.name), listenUnit: .route(typeNamed: $0.route.name, server: $0.route.server)
@@ -36,29 +31,20 @@ struct RunPlan {
                 parkUnit: .script(config.script[$0.entryIndex].name)
             )
         }
-        let onDemand = served.filter(\.element.isOnDemand)
+        let onDemand = served.filter(\.isOnDemand)
         servesOnDemand = !onDemand.isEmpty
         let types = config.resolvedRunnerTypes
-        sources = warm.map(\.config.vm.source) + onDemand.compactMap { _, route in
-            switch route.source {
-            case let .runnerType(type, _, _):
-                return types[type].vm?.source
-            case let .runner(index):
-                return config.runners[index].vm.source
-            }
-        }
+        sources = warm.map(\.config.vm.source) + onDemand.compactMap { types[$0.source.type].vm?.source }
     }
 
-    // Every served runners entry as today, then each served type's image once.
+    // Each served type's image once.
     static func preparedSources(config: Config, only: [String]) -> [(label: String, source: Config.VMSource)] {
-        var sources = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }.map { index, runner in
-            (label: runner.name.isEmpty ? "runner\(index + 1)" : runner.name, source: runner.vm.source)
-        }
-        var seen = Set(sources.map { $0.source.resolvedSource })
+        var sources: [(label: String, source: Config.VMSource)] = []
+        var seen = Set<String>()
         let types = config.resolvedRunnerTypes
         for route in config.routes() where Config.serves(route.name, only: only) {
-            guard case let .runnerType(type, _, _) = route.source, let source = types[type].vm?.source,
-                  seen.insert(source.resolvedSource).inserted else {
+            let type = route.source.type
+            guard let source = types[type].vm?.source, seen.insert(source.resolvedSource).inserted else {
                 continue
             }
             sources.append((label: types[type].name, source: source))
@@ -187,7 +173,7 @@ struct RunSetup: Sendable {
         })
         if plan.servesOnDemand {
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
-            sources.formUnion(try demandCredentials(config: config, routes: routes, guest: guest).compactMap { $0.1.keySource })
+            sources.formUnion(try demandCredentials(config: config, routes: routes, guest: guest).compactMap { $0.1.privateKeySource })
         }
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
@@ -203,14 +189,14 @@ struct RunSetup: Sendable {
     }
 
     // Each demand client's key and credential, for the clients that serve an on-demand route.
-    private static func demandCredentials(config: Config, routes: [ScheduledRoute], guest: @Sendable (Config.VM) -> GuestOS?) throws -> [(DemandClientKey, DemandCredential)] {
+    private static func demandCredentials(config: Config, routes: [ScheduledRoute], guest: @Sendable (Config.VM) -> GuestOS?) throws -> [(DemandClientKey, Config.GitHubServer)] {
         let onDemand = Set(routes.filter { $0.served && $0.onDemand }.map(\.index))
         return try GitHubDemandClient.clientKeys(config: config).compactMap { key in
-            let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, runners: key.runnerEntries, guest: guest)
-            guard keyRoutes.contains(where: { onDemand.contains($0.index) }), let credential = GitHubDemandClient.credential(for: key, config: config) else {
+            let keyRoutes = DemandRoute.routes(config: config, entries: key.githubEntries, guest: guest)
+            guard keyRoutes.contains(where: { onDemand.contains($0.index) }) else {
                 return nil
             }
-            return (key, credential)
+            return (key, GitHubDemandClient.credential(for: key, config: config))
         }
     }
 
@@ -368,11 +354,10 @@ struct RunSetup: Sendable {
             let schedulerLogger = makeLogger("sand.scheduler")
             var clients: [JobDemandSource] = []
             for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
-                let name = key.githubEntries.first.map(config.githubLabel) ?? key.runnerEntries.first.map { "runner \(config.runners[$0].name)" } ?? "?"
+                let name = config.githubLabel(key.githubEntries[0])
                 clients.append(try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
-                    runnerEntries: key.runnerEntries,
                     session: session,
                     auth: try DoctorJobs.appAuth(credential, keys: keys),
                     guest: guest,
@@ -436,7 +421,7 @@ struct RunSetup: Sendable {
         for (index, warm) in plan.warm.enumerated() {
             let runnerConfig = warm.config
             let runnerIndex = index + 1
-            let logLabel = runnerConfig.name.isEmpty ? "runner\(runnerIndex)" : runnerConfig.name
+            let logLabel = runnerConfig.name
             let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"), pullGate: hostDisk)
             let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
             let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles, runnerTrees: runnerCache.trees), logger: shutdownLogger)
@@ -448,7 +433,6 @@ struct RunSetup: Sendable {
                 logger.info("\(logLabel): GitHub host \(github.host)")
             }
             let registrations = try githubService(for: runnerConfig.provisioner, credentials: credentials, keys: keys, holds: holds, cachePolicy: .reloadIgnoringLocalCacheData, log: log).map(WarmRegistrations.init)
-            let carried = carriedRuns[logLabel] ?? 0
             let leftovers = WarmLeftovers(
                 vm: runnerConfig.name,
                 lock: warmStart.lock(runnerConfig.name),
@@ -468,7 +452,6 @@ struct RunSetup: Sendable {
                 control: control,
                 registrations: registrations,
                 registrationScope: registrations?.scope,
-                completedRuns: carried,
                 leftovers: leftovers,
                 logger: makeLogger("host.\(logLabel)")
             )
@@ -496,7 +479,6 @@ struct RunSetup: Sendable {
                 drain: handle,
                 leftovers: leftovers,
                 registrations: registrations,
-                carriedRuns: carried,
                 sshFiles: sshFiles,
                 scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
                 budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] },

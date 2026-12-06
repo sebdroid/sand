@@ -2,9 +2,10 @@ import Foundation
 
 // One type on one GitHub server for some of its targets, with its own labels, group and caps.
 struct RunnerRoute: Sendable, Equatable {
-    enum Source: Sendable, Equatable {
-        case runnerType(type: Int, server: Int, override: Int?)
-        case runner(Int)
+    struct Source: Sendable, Equatable {
+        let type: Int
+        let server: Int
+        let override: Int?
     }
 
     let source: Source
@@ -58,7 +59,7 @@ private struct TypeOffer {
         let warm = line?.warm ?? 0
         let extras = [type.name] + type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? [])
         return RunnerRoute(
-            source: .runnerType(type: typeIndex, server: serverIndex, override: override),
+            source: .init(type: typeIndex, server: serverIndex, override: override),
             label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
             name: type.name,
             server: serverName,
@@ -104,29 +105,6 @@ extension Config {
                     routes.append(offer.route(organizations: targets.organizations, repositories: targets.repositories, override: line))
                 }
             }
-        }
-        for (index, runner) in runners.enumerated() {
-            guard runner.provisioner.type == .github, let github = runner.provisioner.github else {
-                continue
-            }
-            let runnerGuest = guest(runner.vm)
-            let repository = github.repository.map { "\(github.organization)/\($0)" }
-            routes.append(RunnerRoute(
-                source: .runner(index),
-                label: "runner \(runner.name)",
-                name: runner.name,
-                server: Config.githubHostName(serverUrl: github.serverUrl) ?? github.serverUrl ?? "github.com",
-                organizations: repository == nil ? [github.organization] : [],
-                repositories: repository.map { [$0] } ?? [],
-                runnerGroup: github.runnerGroup,
-                labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(runnerGuest), extraLabels: github.extraLabels),
-                guest: runnerGuest,
-                warm: runner.resolvedWarm,
-                maxRunners: runner.resolvedMaxRunners,
-                typeMaxRunners: nil,
-                serverMaxRunners: nil,
-                idleTimeout: runner.idleTimeout ?? Config.defaultIdleTimeout
-            ))
         }
         return routes
     }
@@ -185,7 +163,7 @@ extension Config {
                 let viaOrganization = shared.kind == .organization || through.contains(entry)
                 let name = viaOrganization ? JobRouting.owner(of: lowered) : lowered
                 return routes.contains { route in
-                    guard case let .runnerType(_, server, _) = route.source, server == entry, route.isOnDemand else {
+                    guard route.source.server == entry, route.isOnDemand else {
                         return false
                     }
                     return (viaOrganization ? route.organizations : route.repositories).contains { $0.lowercased() == name }
@@ -196,8 +174,8 @@ extension Config {
     }
 }
 
-// A warm VM of a runner-type route, run by the loop a runners entry uses. Its VM is <type>-warm<n>, numbered
-// from 1 per type over the whole file, so --only never renumbers it.
+// A warm VM of a runner-type route. Its VM is <type>-warm<n>, numbered from 1 per type over the whole file, so --only
+// never renumbers it.
 struct WarmRouteRunner: Sendable {
     let routeIndex: Int
     let route: RunnerRoute
@@ -214,7 +192,8 @@ extension Config {
         var numbers: [Int: Int] = [:]
         var runners: [WarmRouteRunner] = []
         for (index, route) in routes(guest: guest).enumerated() {
-            guard case let .runnerType(typeIndex, serverIndex, override) = route.source, route.warm > 0 else {
+            let (typeIndex, serverIndex, override) = (route.source.type, route.source.server, route.source.override)
+            guard route.warm > 0 else {
                 continue
             }
             let first = numbers[typeIndex, default: 0] + 1

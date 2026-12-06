@@ -192,7 +192,7 @@ sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that st
 
 ## Configuration
 
-The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. A config written before runner types keeps working, and [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it to them.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. sand no longer reads a runners section, the form from before runner types; [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it.
 
 ### VM source
 

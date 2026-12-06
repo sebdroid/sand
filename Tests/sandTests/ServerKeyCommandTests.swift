@@ -42,7 +42,7 @@ struct ServerKeyCommandTests {
         #expect(failure.map(Config.describeLoadError)?.hasPrefix("github[0].privateKeyCommand: must be a list (the program, then each argument)") == true)
     }
 
-    @Test func aServerSetsExactlyOneSourceWithTheMessagesOfARunnersEntry() throws {
+    @Test func aServerSetsExactlyOneSource() throws {
         let key = try writeTempFile(contents: testKeyPEM, suffix: ".pem").path
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key)
         func messages(_ keyLines: String) throws -> [String] {

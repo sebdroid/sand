@@ -33,7 +33,7 @@ struct HostKeyPinningTests {
             "tart exec login key",
             "ssh true",
             "ssh echo pre",
-            "ssh start run.sh",
+            "ssh start \(VerifyHarness.escaped(harness.scriptCommand))",
             "ssh echo post",
             "tart stop",
             "tart delete",
@@ -114,11 +114,11 @@ struct HostKeyPinningTests {
         #expect(harness.guest.execCalls.isEmpty)
         let events = harness.guest.events
         let boot = try #require(events.firstIndex(of: "tart run"))
-        #expect(Array(events[boot...]) == ["tart run", "tart ip", "ssh true", "ssh echo pre", "ssh start run.sh", "ssh echo post", "tart stop", "tart delete"])
+        #expect(Array(events[boot...]) == ["tart run", "tart ip", "ssh true", "ssh echo pre", "ssh start \(VerifyHarness.escaped(harness.scriptCommand))", "ssh echo post", "tart stop", "tart delete"])
         let expected = [
             ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", "/bin/bash -lc 'true'"],
             ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", "/bin/bash -lc 'echo pre'"],
-            ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", "/bin/bash -lc 'run.sh'"],
+            ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", VerifyHarness.remote(harness.scriptCommand)],
             ["ssh"] + SSHClient.connectionOptions + ["-p", "22", "admin@10.0.0.2", "/bin/bash -lc 'echo post'"],
         ]
         #expect(harness.guest.sshCalls.map { [$0.executable] + $0.arguments } == expected)

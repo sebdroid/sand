@@ -203,8 +203,8 @@ struct ScriptEntryConfigTests {
           - { name: "a b", runnerType: agent, run: x }
           - { name: golden, runnerType: agent, run: x }
         """)
-        #expect(found.contains("script AGENT: name is also used by runnerType agent; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
-        #expect(found.contains("script POOL: name is also used by script pool; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
+        #expect(found.contains("script AGENT: name is also used by runnerType agent; names must be unique across script entries and runnerTypes, ignoring case, so that --only names one of them."))
+        #expect(found.contains("script POOL: name is also used by script pool; names must be unique across script entries and runnerTypes, ignoring case, so that --only names one of them."))
         #expect(found.contains("script[3]: name must not be empty."))
         #expect(found.contains("script a b: name may only contain letters, digits, '-', '_' and '.', since it becomes part of VM names."))
         #expect(found.contains("script golden: name must differ from every local vm.source.name."))

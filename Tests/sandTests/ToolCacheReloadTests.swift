@@ -33,16 +33,14 @@ private final class Reload: Sendable {
     }
 }
 
-/// Warm runners that take the rig's github image, one VM each, booting the image the builder boots from.
+/// Script entries that take the rig's github image, one VM each on a type of its own, booting the image the builder
+/// boots from.
 private func config(_ rig: CycleRig, warm: Int, source: String = "golden", toolCaches: String = "", stopAfter: Bool = false) -> String {
-    let runners = (1...warm).map { index in
-        """
-          - name: r\(index)
-            vm: { source: { type: local, name: \(source) }, guest: macos, toolCaches: [github] }
-            provisioner: { type: script, config: { run: ./job.sh } }\(stopAfter && index == 1 ? "\n    stopAfter: 3" : "")
-        """
+    let types = (1...warm).map { index in
+        "  - { name: r\(index)-vm, vm: { source: { type: local, name: \(source) }, guest: macos, toolCaches: [github] }\(stopAfter && index == 1 ? ", stopAfter: 3" : "") }"
     }
-    return "\(rig.hostCaches)\n\(toolCaches)runners:\n\(runners.joined(separator: "\n"))\n"
+    let entries = (1...warm).map { "  - { name: r\($0), runnerType: r\($0)-vm, run: ./job.sh }" }
+    return "\(rig.hostCaches)\n\(toolCaches)runnerTypes:\n\(types.joined(separator: "\n"))\nscript:\n\(entries.joined(separator: "\n"))\n"
 }
 
 private func job(_ id: Int) -> QueuedJob {

@@ -29,7 +29,7 @@ struct HostKeyMismatchTests {
 
         #expect(await firstFailure(harness.runner(config)) == "preRun: exit 255: Host key verification failed.")
         #expect(harness.guest.events.filter { $0 == "ssh echo pre" }.count == 1)
-        #expect(!harness.guest.events.contains("ssh start run.sh"))
+        #expect(!harness.guest.events.contains("ssh start \(VerifyHarness.escaped(harness.scriptCommand))"))
         #expect(hostKeyErrors(harness).count == 1)
     }
 

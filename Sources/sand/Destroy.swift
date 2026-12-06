@@ -92,7 +92,7 @@ struct Destroy: AsyncParsableCommand {
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
-        let warmNames = validationErrors.isEmpty ? config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) + config.scriptRunners().map(\.vmName) : []
+        let warmNames = validationErrors.isEmpty ? config.warmRouteRunners().map(\.vmName) + config.scriptRunners().map(\.vmName) : []
         let warmDirectory = WarmRecords.directory(stateDirectory: stateDirectory)
         let warmScan = WarmRecords.scan(directory: warmDirectory, vms: Set(warmNames))
         let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)

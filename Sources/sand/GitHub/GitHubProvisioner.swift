@@ -1,6 +1,6 @@
 import Foundation
 
-struct GitHubProvisionerConfig: Decodable, Equatable, Sendable {
+struct GitHubProvisionerConfig: Equatable, Sendable {
     enum Registration: String, ConfigEnum, Sendable {
         case jit
         case token
@@ -10,8 +10,8 @@ struct GitHubProvisionerConfig: Decodable, Equatable, Sendable {
     let clientId: String?
     let organization: String
     let repository: String?
-    var privateKeyPath: String?
-    var privateKeyCommand: [String]?
+    let privateKeyPath: String?
+    let privateKeyCommand: [String]?
     let runnerName: String
     let extraLabels: [String]?
     let runnerGroup: String?
@@ -50,28 +50,6 @@ struct GitHubProvisionerConfig: Decodable, Equatable, Sendable {
         self.runnerGroup = runnerGroup
         self.serverUrl = serverUrl
         self.registration = registration
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            appId: try container.decodeIfPresent(Int.self, forKey: .appId),
-            clientId: try container.decodeIfPresent(String.self, forKey: .clientId),
-            organization: try container.decode(String.self, forKey: .organization),
-            repository: try container.decodeIfPresent(String.self, forKey: .repository),
-            privateKeyPath: try container.decodeIfPresent(String.self, forKey: .privateKeyPath),
-            privateKeyCommand: try GitHubAppKeySource.decodeCommand(container, forKey: .privateKeyCommand),
-            runnerName: try container.decode(String.self, forKey: .runnerName),
-            extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
-            runnerGroup: try container.decodeIfPresent(String.self, forKey: .runnerGroup),
-            serverUrl: try container.decodeIfPresent(String.self, forKey: .serverUrl),
-            registration: try container.decodeIfPresent(Registration.self, forKey: .registration)
-        )
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case appId, clientId, organization, repository, privateKeyPath, privateKeyCommand
-        case runnerName, extraLabels, runnerGroup, serverUrl, registration
     }
 
     var privateKeySource: GitHubAppKeySource? {

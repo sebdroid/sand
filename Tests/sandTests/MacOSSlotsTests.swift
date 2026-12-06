@@ -122,7 +122,8 @@ final class MacOSSlotsTests {
             sshRetryDelays: [],
             sshWaitInterval: 0.001,
             macOSSlots: slots,
-            guestDetector: detector
+            guestDetector: detector,
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
     }
 

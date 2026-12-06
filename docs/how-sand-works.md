@@ -8,7 +8,7 @@ Without `--config`, every command uses `./sand.yml` when that file exists, and o
 
 When sand finds the file this way, `run`, `prepare` and `destroy` log its full path, `validate` names it in its first line, and `doctor` lists it with its checks. If neither file exists, the error names both places. A path given with `--config` is used as it is, and sand never looks elsewhere when that file is missing. A reload keeps the file sand started with, because sand adds `--config` with the full path of a config it found without one, so the restarted sand runs the same file.
 
-sand still reads `runners` entries, the form from before runner types, and [docs/runners-entries.md](runners-entries.md) covers a config that has them.
+A config that still has a `runners` section, the form from before runner types, gets one error that links [docs/moving-from-runners.md](moving-from-runners.md).
 
 ## Exit codes and error messages
 
@@ -189,7 +189,7 @@ Only a failure from the clone on counts, such as no IP address, SSH that never b
 | `parkAfter` | How many failed VMs in a row park the type, or `never`. | `3` |
 | `parkFor` | How long a park lasts: `reload`, or an interval such as `30m`, after which the type boots again and its next failure parks it again. | `reload` |
 
-Both go in `defaults` or on a runner type. A server or an `overrides` line takes neither, since the keys belong to the type and apply on every server that offers it. A `runners` entry is parked on its own and takes both keys, and a `script` entry is parked on its own by its runner type's. They apply to a loop with `stopAfter` as to any other, and [Stopping after a number of runs](#stopping-after-a-number-of-runs) says when sand exits instead of waiting for a reload.
+Both go in `defaults` or on a runner type. A server or an `overrides` line takes neither, since the keys belong to the type and apply on every server that offers it. A `script` entry is parked on its own by its runner type's. They apply to a loop with `stopAfter` as to any other, and [Stopping after a number of runs](#stopping-after-a-number-of-runs) says when sand exits instead of waiting for a reload.
 
 ## Script entries
 
@@ -332,7 +332,7 @@ When `softnetBlockHost` is on, sand puts its built-in rules in front of your `so
 
 ## The tool cache disk
 
-The README's [Tool cache disk](../README.md#tool-cache-disk) section gives the setting. Each cache is an entry of the top-level `toolCaches` map, keyed by its name, and `vm.toolCaches` in `defaults.vm`, a runner type's `vm` or a `runners` entry lists the caches its VMs take, at most 4. Like every other `vm` key, a list replaces the defaults one as a whole, and `[]` takes none. `github` is built in: GitHub's own list, which every runner type takes unless its list names others, and `github: false` turns it off. A VM attaches every cache it takes, in its list's order. sand builds each cache's image at `<host.caches.tools>/<name>/macos-arm64.img`, and at `<name>/linux-arm64-ubuntu<version>.img` for each Ubuntu version, as the section [Building the image](#building-the-image) says, and a cache with `image` set is used as it is.
+The README's [Tool cache disk](../README.md#tool-cache-disk) section gives the setting. Each cache is an entry of the top-level `toolCaches` map, keyed by its name, and `vm.toolCaches` in `defaults.vm` or a runner type's `vm` lists the caches its VMs take, at most 4. Like every other `vm` key, a list replaces the defaults one as a whole, and `[]` takes none. `github` is built in: GitHub's own list, which every runner type takes unless its list names others, and `github: false` turns it off. A VM attaches every cache it takes, in its list's order. sand builds each cache's image at `<host.caches.tools>/<name>/macos-arm64.img`, and at `<name>/linux-arm64-ubuntu<version>.img` for each Ubuntu version, as the section [Building the image](#building-the-image) says, and a cache with `image` set is used as it is.
 
 `sand validate` refuses an empty image path, a path with a `:` in it, a directory, an image inside a writable `vm.mounts` folder of any VM, an unknown or repeated name in a list, and a cache that holds nothing. A hand-made image that does not exist yet is only a warning. `sand doctor` says for each image whether it exists and whether it can be cloned to where the clones go, and warns when an image, or the template a build clones, cannot be a raw disk image with a partition map, from its size and the start of its GPT header. For a Linux image it checks the ext4 superblock's magic number instead. sand reads the guest's system from the VM's own Tart config, and treats a VM whose system it cannot tell as macOS.
 

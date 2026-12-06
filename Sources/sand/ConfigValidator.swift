@@ -19,7 +19,7 @@ struct ConfigValidationIssue: Equatable, Sendable {
 
 final class ConfigValidator {
     static let macOSGuestsPerHost = 2
-    static let runnersSectionWarning = "runners is the older form and keeps working; docs/moving-from-runners.md shows each entry as runnerTypes, github and script."
+    static let servesNothing = "the config serves nothing: define runnerTypes, and the github or script entries that use them."
 
     let detector: GuestOSDetector?
 
@@ -34,18 +34,12 @@ final class ConfigValidator {
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
         var issues = config.keyIssues + Self.hostIssues(config) + Self.runnerCacheFolderIssues(config)
-        if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
-            issues.append(.init(severity: .error, message: "runners must not be empty."))
+        if config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
+            issues.append(.init(severity: .error, message: Self.servesNothing))
             return issues
         }
-        if !config.runners.isEmpty {
-            issues.append(.init(severity: .warning, message: Self.runnersSectionWarning))
-        }
         let types = config.resolvedRunnerTypes
-        issues.append(contentsOf: validateRunners(config, types: types))
-        issues.append(contentsOf: validateSharedImageRefresh(
-            config.runners.map { ($0.name, $0.vm) } + types.compactMap { type in type.vm.map { (type.name, $0) } }
-        ))
+        issues.append(contentsOf: validateSharedImageRefresh(types.compactMap { type in type.vm.map { (type.name, $0) } }))
         issues.append(contentsOf: validateRunnerTypes(config, types: types))
         issues.append(contentsOf: validateAppNames(config))
         issues.append(contentsOf: validateToolCaches(config, types: types))
@@ -138,11 +132,6 @@ final class ConfigValidator {
         for (index, server) in config.github.enumerated() {
             add(config.githubLabel(index), serverUrl: server.serverUrl, app: server.app)
         }
-        for runner in config.runners {
-            if runner.provisioner.type == .github, let github = runner.provisioner.github {
-                add("runner \(runner.name)", serverUrl: github.serverUrl, app: github.app)
-            }
-        }
         return servers.compactMap { server in
             guard let numbers = byNumber[server], let clientIds = byClientId[server] else {
                 return nil
@@ -151,22 +140,21 @@ final class ConfigValidator {
         }
     }
 
-    // Each runner's VM is named after the runner and deleted before every clone,
-    // so it must never share a name with a local source image. Tart VMs are directories,
+    // Every warm VM is deleted before each clone under its name, so no VM name may be a local source image's name. Tart VMs are directories,
     // and macOS volumes are case-insensitive by default, so names are compared lowercased.
     static func localSourceNames(_ vms: [Config.VM]) -> Set<String> {
         Set(vms.compactMap { $0.source.type == .local ? $0.source.name?.lowercased() : nil })
     }
 
-    static func toolCacheBuildImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
+    static func toolCacheBuildImages(types: [Config.ResolvedRunnerType]) -> [String] {
         var seen = Set<String>()
-        return (runners.map(\.vm) + types.compactMap(\.vm)).flatMap(\.resolvedToolCaches).filter(\.builds).map(\.image)
+        return types.compactMap(\.vm).flatMap(\.resolvedToolCaches).filter(\.builds).map(\.image)
             .filter { seen.insert($0).inserted }
     }
 
-    static func toolCacheImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
+    static func toolCacheImages(types: [Config.ResolvedRunnerType]) -> [String] {
         var seen = Set<String>()
-        let images = (runners.map(\.vm) + types.compactMap(\.vm)).flatMap(\.resolvedToolCaches).map(\.image)
+        let images = types.compactMap(\.vm).flatMap(\.resolvedToolCaches).map(\.image)
         return images.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
     }
 
@@ -207,95 +195,6 @@ final class ConfigValidator {
         return issues
     }
 
-    private func validateRunners(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
-        let runners = config.runners
-        var issues: [ConfigValidationIssue] = []
-        var seenNames = Set<String>()
-        let runnerCacheDirs = Self.runnerCacheDirs(config, types: types)
-        let toolCacheImages = Self.toolCacheImages(runners: runners, types: types)
-        let toolCacheBuildImages = Self.toolCacheBuildImages(runners: runners, types: types)
-        let localSourceNames = Self.localSourceNames(runners.map(\.vm) + types.compactMap(\.vm))
-
-        for runner in runners {
-            let trimmedName = runner.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = trimmedName.isEmpty ? "runner <unnamed>" : "runner \(trimmedName)"
-            if trimmedName.isEmpty {
-                issues.append(.init(severity: .error, message: "runner name must not be empty."))
-            } else if !seenNames.insert(trimmedName.lowercased()).inserted {
-                issues.append(.init(severity: .error, message: "runner name must be unique: \(trimmedName)."))
-            }
-            if let stopAfter = runner.stopAfter, stopAfter <= 0 {
-                issues.append(.init(
-                    severity: .warning,
-                    message: "\(label): stopAfter is \(stopAfter); sand will exit immediately."
-                ))
-            }
-            var runnerIssues: [ConfigValidationIssue] = []
-            if let preRun = runner.preRun, preRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                runnerIssues.append(.init(severity: .error, message: "preRun must not be empty when provided."))
-            }
-            if let postRun = runner.postRun, postRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                runnerIssues.append(.init(severity: .error, message: "postRun must not be empty when provided."))
-            }
-            if localSourceNames.contains(runner.name.lowercased()) {
-                runnerIssues.append(.init(severity: .error, message: "runner name must differ from every local vm.source.name."))
-            }
-            validateCapacity(runner, issues: &runnerIssues)
-            runnerIssues += Self.parkIssues(after: runner.parkAfter, for: runner.parkFor, resolvedAfter: runner.parkAfter, stopAfter: runner.stopAfter != nil)
-            validateVM(runner.vm, issues: &runnerIssues)
-            validateProvisioner(runner.provisioner, issues: &runnerIssues)
-            if let healthCheck = runner.healthCheck {
-                validateHealthCheck(healthCheck, issues: &runnerIssues)
-            }
-            if runner.provisioner.type != .github, runner.vm.cache != nil {
-                runnerIssues.append(.init(severity: .warning, message: "vm.cache is set but provisioner is not github; cache will be ignored."))
-            }
-            validateRunnerCache(runner.vm, github: runner.provisioner.type == .github, issues: &runnerIssues)
-            validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
-            validateMountsAvoidToolCache(runner.vm.mounts, images: toolCacheImages, buildImages: toolCacheBuildImages, issues: &runnerIssues)
-            validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
-            issues.append(contentsOf: runnerIssues.map {
-                ConfigValidationIssue(
-                    severity: $0.severity,
-                    message: "\(label): \($0.message)"
-                )
-            })
-        }
-        return issues
-    }
-
-    private func validateCapacity(_ runner: Config.RunnerConfig, issues: inout [ConfigValidationIssue]) {
-        if let warm = runner.warm, warm != 0, warm != 1 {
-            issues.append(.init(severity: .error, message: "warm must be 0 or 1, not \(warm)."))
-        }
-        if let maxRunners = runner.maxRunners {
-            if maxRunners <= 0 {
-                issues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
-            } else if maxRunners < runner.resolvedWarm {
-                issues.append(.init(severity: .error, message: "maxRunners (\(maxRunners)) must not be below warm (\(runner.resolvedWarm))."))
-            }
-        }
-        Self.checkDuration(runner.idleTimeout, key: "idleTimeout", label: nil, issues: &issues)
-        guard runner.isOnDemand else {
-            if runner.idleTimeout != nil {
-                issues.append(.init(severity: .warning, message: "idleTimeout has no effect, since this entry keeps \(runner.resolvedWarm) warm and boots none on demand."))
-            }
-            return
-        }
-        let capacity = "warm: \(runner.resolvedWarm), maxRunners: \(runner.resolvedMaxRunners)"
-        if runner.stopAfter != nil {
-            issues.append(.init(severity: .error, message: "stopAfter cannot be combined with on-demand VMs (\(capacity)); remove one of them."))
-        }
-        switch runner.provisioner.type {
-        case .script:
-            issues.append(.init(severity: .error, message: "on-demand VMs (\(capacity)) need a github provisioner; a script runner has no job queue to read."))
-        case .github:
-            if runner.provisioner.github?.resolvedRegistration == .token {
-                issues.append(.init(severity: .error, message: "on-demand VMs (\(capacity)) need provisioner.config.registration: jit."))
-            }
-        }
-    }
-
     // A warm VM whose guest is not known yet counts as macOS, as MacOSSlots counts it, but only a known macOS guest
     // makes an error, since an image pulled later may still turn out to be Linux.
     func validateMacOSGuests(_ config: Config, only: [String] = []) -> [ConfigValidationIssue] {
@@ -305,8 +204,6 @@ final class ConfigValidator {
             let guest: GuestOS?
         }
         let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
-        let runners = config.runners.filter { Config.serves($0.name, only: only) && $0.resolvedWarm > 0 }
-        let typeRoutes = routes.filter { if case .runnerType = $0.source { return true } else { return false } }
         let types = config.resolvedRunnerTypes
         let scripts: [Warm] = config.script.compactMap { entry in
             guard entry.resolvedWarm > 0, Config.serves(entry.name, only: only), let type = config.scriptRunnerType(entry), let vm = types[type].vm else {
@@ -314,9 +211,7 @@ final class ConfigValidator {
             }
             return Warm(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
         }
-        let warm = (runners.map { Warm(name: "runner \($0.name)", count: $0.resolvedWarm, guest: guest(for: $0.vm)) }
-            + typeRoutes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) }
-            + scripts)
+        let warm = routes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) } + scripts
         let known = warm.filter { $0.guest == .macos }
         let unknown = warm.filter { $0.guest == nil }
         let knownTotal = known.reduce(0) { $0 + $1.count }
@@ -527,71 +422,21 @@ final class ConfigValidator {
         }
     }
 
-    private func validateProvisioner(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        switch provisioner.type {
-        case .script:
-            let script = provisioner.script?.run.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if script.isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.run must not be empty for script provisioner."))
-            }
-        case .github:
-            guard let github = provisioner.github else {
-                issues.append(.init(severity: .error, message: "provisioner.config is required for github provisioner."))
-                return
-            }
-            for message in Self.appIssues(appId: github.appId, clientId: github.clientId, prefix: "provisioner.config.") {
-                issues.append(.init(severity: .error, message: message))
-            }
-            if github.organization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.organization must not be empty."))
-            }
-            if github.runnerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
-            }
-            validatePrivateKeySource(path: github.privateKeyPath, command: github.privateKeyCommand, prefix: "provisioner.config", issues: &issues)
-            do {
-                let host = try GitHubHost(serverUrl: github.serverUrl)
-                if host.webURL.hasPrefix("http://") {
-                    issues.append(.init(severity: .warning, message: "provisioner.config.serverUrl uses http; the GitHub App token and the runner registration token are sent unencrypted."))
-                }
-            } catch {
-                issues.append(.init(severity: .error, message: "provisioner.config.serverUrl \(error)"))
-            }
-            if let repository = github.repository, repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .warning, message: "provisioner.config.repository is set but empty."))
-            }
-            if let runnerGroup = github.runnerGroup {
-                if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup must not be empty when set."))
-                }
-                if github.repository != nil {
-                    issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."))
-                }
-            }
-            if github.resolvedRegistration == .token {
-                issues.append(.init(severity: .warning, message: "provisioner.config.registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
-            }
-        }
-    }
-
-    // One entry's key source, whose settings sit under `prefix`, such as provisioner.config. Returns the key file when
-    // it is the source and can be read.
+    // A github entry's key source. Returns the key file when it is the source and can be read.
     @discardableResult
-    func validatePrivateKeySource(path: String?, command: [String]?, prefix: String?, issues: inout [ConfigValidationIssue]) -> String? {
+    func validatePrivateKeySource(path: String?, command: [String]?, issues: inout [ConfigValidationIssue]) -> String? {
         func error(_ message: String) {
             issues.append(.init(severity: .error, message: message))
         }
-        let entry = prefix.map { "\($0) " } ?? ""
-        let key = { (name: String) in prefix.map { "\($0).\(name)" } ?? name }
         switch (path, command) {
         case (.some, .some):
-            error("\(entry)sets both privateKeyPath and privateKeyCommand; set exactly one.")
+            error("sets both privateKeyPath and privateKeyCommand; set exactly one.")
         case (nil, nil):
-            error("\(entry)needs one of privateKeyPath or privateKeyCommand.")
+            error("needs one of privateKeyPath or privateKeyCommand.")
         case let (path?, nil):
             let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
             if keyPath.isEmpty {
-                error("\(key("privateKeyPath")) must not be empty.")
+                error("privateKeyPath must not be empty.")
             } else if let problem = Self.privateKeyProblem(keyPath) {
                 error(problem)
             } else {
@@ -599,9 +444,9 @@ final class ConfigValidator {
             }
         case let (nil, command?):
             if command.isEmpty {
-                error("\(key("privateKeyCommand")) must not be empty.")
+                error("privateKeyCommand must not be empty.")
             } else if command[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                error("\(key("privateKeyCommand"))[0] (the program) must not be empty.")
+                error("privateKeyCommand[0] (the program) must not be empty.")
             }
         }
         return nil
@@ -701,13 +546,6 @@ final class ConfigValidator {
             existing.deleteLastPathComponent()
         }
         return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
-    }
-
-    private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        guard provisioner.type == .github, let github = provisioner.github, case let .file(path)? = github.privateKeySource else {
-            return
-        }
-        validatePrivateKeyPermissions(path, key: "provisioner.config.privateKeyPath", issues: &issues)
     }
 
     static func privateKeyProblem(_ keyPath: String) -> String? {

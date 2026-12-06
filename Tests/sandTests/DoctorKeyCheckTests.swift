@@ -50,11 +50,16 @@ import Testing
               - { name: good, appId: 1, privateKeyCommand: [/bin/cat, \(pem.path)], organizations: [acme] }
               - { name: bad, serverUrl: https://example.ghe.com, appId: 2, privateKeyCommand: [/usr/bin/false], organizations: [acme] }
             """)
-        let checked = try await Doctor.parse([]).checkAppKeys(config, validationIssues: []) { _ in }
+        let lines = Lines()
+        let checked = try await Doctor.parse([]).checkAppKeys(config, validationIssues: []) { lines.all.append($0) }
+        #expect(lines.all == [
+            "- GitHub App key for github good from privateKeyCommand (/bin/cat)",
+            "- GitHub App key for github bad from privateKeyCommand (/usr/bin/false)",
+        ])
         #expect(checked.issues.map(\.message) == ["github bad: privateKeyCommand: /usr/bin/false exited with status 1 (it wrote nothing to standard error)"])
         #expect(checked.keys.holder(for: config.github[0].privateKeySource) != nil)
         #expect(checked.keys.holder(for: config.github[1].privateKeySource) == nil)
-        #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: checked.keys).app == .appId(1))
+        #expect(try DoctorJobs.appAuth(config.github[0], keys: checked.keys).app == .appId(1))
     }
 
     private func serverConfig(_ servers: String) throws -> Config {
@@ -64,22 +69,6 @@ import Testing
             github:
 
             """ + servers).path)
-    }
-
-    @Test func aServerKeyIsCheckedLikeARunnersEntrysKey() async throws {
-        let pem = try writeTempFile(contents: testKeyPEM, suffix: ".pem")
-        let config = try serverConfig("""
-              - { name: work, appId: 1, privateKeyCommand: [cat, \(pem.path)], organizations: [acme] }
-              - { name: other, serverUrl: https://example.ghe.com, appId: 2, privateKeyCommand: [/bin/sh, -c, "echo sentinel-err >&2; exit 5"], organizations: [acme] }
-            """)
-        let lines = Lines()
-        let checked = try await Doctor.parse([]).checkAppKeys(config, validationIssues: []) { lines.all.append($0) }
-        #expect(lines.all == [
-            "- GitHub App key for github work from privateKeyCommand (\(try PrivateKeyCommand.resolve("cat")))",
-            "- GitHub App key for github other from privateKeyCommand (/bin/sh)",
-        ])
-        #expect(checked.issues == [.init(severity: .error, message: "github other: privateKeyCommand: /bin/sh exited with status 5 (it wrote 13 bytes to standard error, not shown)")])
-        #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: checked.keys).app == .appId(1))
     }
 
     @Test func aServerWithAValidationErrorIsNotChecked() async throws {

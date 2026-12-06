@@ -226,11 +226,6 @@ struct RunnerCacheConfigTests {
     @Test func theFixturesUseTheNewKeys() throws {
         let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("fixtures")
-        let full = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
-        #expect(full.keyIssues == [])
-        #expect(full.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")
-        #expect(full.runners.allSatisfy { $0.vm.runnerCache == .linked })
-        #expect(full.runners.allSatisfy { $0.vm.cache == nil })
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
         #expect(types.keyIssues == [])
         #expect(types.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")

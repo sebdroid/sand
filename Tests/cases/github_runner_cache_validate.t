@@ -22,22 +22,21 @@ cat >"$config" <<EOF_CONFIG
 host:
   caches:
     runner: ${cache_dir}
-runners:
+runnerTypes:
   - name: ${runner}
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
-    provisioner:
-      type: github
-      config:
-        appId: 1
-        organization: acme
-        repository: null
-        privateKeyPath: ${key_file}
-        runnerName: ${runner}
+      guest: linux
+      hardware: { ramGb: 2 }
+    maxRunners: 1
+github:
+  - appId: 1
+    privateKeyPath: ${key_file}
+    organizations: [acme]
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
-assert_match "runners is the older form" "$output"
-assert_eq "1" "$(printf '%s\n' "$output" | grep -c '^- \[')"
+assert_match "Runner cache: ${cache_dir}" "$output"
+assert_eq "0" "$(printf '%s\n' "$output" | grep -c '^- \[')"

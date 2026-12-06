@@ -250,7 +250,8 @@ final class WarmLeftoverFixture: Sendable {
             sshWaitInterval: 0.001,
             macOSSlots: slots,
             drain: drain,
-            leftovers: leftovers
+            leftovers: leftovers,
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
     }
 

@@ -85,7 +85,7 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
         imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil,
-        parking: ending.parking, parkEndsRun: ending.parkEndsRun
+        budget: RunBudget(limit: 1), parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
     #expect(await firstFailure(slot)?.hasPrefix("clone: ") == true)
     return await fake.calls

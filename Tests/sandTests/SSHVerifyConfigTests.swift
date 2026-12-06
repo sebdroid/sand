@@ -93,15 +93,13 @@ struct SSHVerifyConfigTests {
         #expect(config.resolvedRunnerTypes[0].vm?.ssh.resolvedAgentTimeout == 300)
     }
 
-    @Test func theFullFixturesSetBothKeys() throws {
+    @Test func theFullFixtureSetsBothKeys() throws {
         let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("fixtures")
-        let full = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
-        #expect(full.runners.map(\.vm.ssh.verify) == [.auto, .required])
-        #expect(full.runners.map(\.vm.ssh.resolvedAgentTimeout) == [120, 180])
-        #expect(full.keyIssues.isEmpty)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
         #expect(types.defaults?.vm?.ssh?.verify == .auto)
         #expect(types.defaults?.vm?.ssh?.agentTimeout == "2m")
+        #expect(types.resolvedRunnerTypes.map { $0.vm?.ssh.verify } == [.auto, .auto, .required])
+        #expect(types.resolvedRunnerTypes.map { $0.vm?.ssh.resolvedAgentTimeout } == [120, 120, 180])
         #expect(types.keyIssues.isEmpty)
     }
 }

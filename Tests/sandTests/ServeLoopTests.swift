@@ -1077,7 +1077,7 @@ struct ServeLoopTests {
 
     @Test func aValidateThatExitsOneAlsoNamesItsUnknownKeys() async {
         let runner = FakeValidate { _ in
-            throw ProcessRunnerError.failed(exitCode: 1, stdout: "sand validate found issues:\n- [warning] unknown key 'pollIntervall'; did you mean 'pollInterval'?\n- [error] runners must not be empty.\n", stderr: "", command: ["sand"])
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "sand validate found issues:\n- [warning] unknown key 'pollIntervall'; did you mean 'pollInterval'?\n- [error] the config serves nothing: define runnerTypes, and the github or script entries that use them.\n", stderr: "", command: ["sand"])
         }
         let verdict = await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first))
         guard case .invalid(.content, let problems) = verdict else {
@@ -1085,7 +1085,7 @@ struct ServeLoopTests {
             return
         }
         #expect(problems == [
-            "[error] runners must not be empty.",
+            "[error] the config serves nothing: define runnerTypes, and the github or script entries that use them.",
             "[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key /usr/local/bin/sand, the program sand restarts with, does not know)",
         ])
     }

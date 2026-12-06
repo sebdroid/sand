@@ -195,11 +195,11 @@ struct RunnerTypesConfigTests {
         github:
           - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
         """)
-        #expect(!ConfigValidator().validate(typesOnly).contains { $0.message == "runners must not be empty." })
+        #expect(!ConfigValidator().validate(typesOnly).contains { $0.message == ConfigValidator.servesNothing })
 
         for yaml in ["pollInterval: 1m\n", "script: []\n"] {
             let config = try load(yaml)
-            #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "runners must not be empty.")])
+            #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "the config serves nothing: define runnerTypes, and the github or script entries that use them.")])
         }
     }
 

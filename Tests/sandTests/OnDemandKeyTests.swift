@@ -98,7 +98,7 @@ struct OnDemandKeyTests {
         let source = config.github[0].privateKeySource
         let holder = try #require(keys.holder(for: source))
         #expect(setup.appKeys.holder(for: source) === holder)
-        let auth = try #require(try DoctorJobs.appAuth(.server(config.github[0]), keys: setup.appKeys) as? GitHubAuth)
+        let auth = try #require(try DoctorJobs.appAuth(config.github[0], keys: setup.appKeys) as? GitHubAuth)
         #expect(auth.key === holder)
         setup.close()
     }
@@ -115,12 +115,12 @@ struct OnDemandKeyTests {
         let config = try ConfigYAML.load(ConfigYAML.githubOnDemand("burst", key: "privateKeyCommand: \(command)"))
         let server = config.github[0]
         let keys = try await loadAppKeys(config)
-        let auth = try #require(try DoctorJobs.appAuth(.server(server), keys: keys) as? GitHubAuth)
+        let auth = try #require(try DoctorJobs.appAuth(server, keys: keys) as? GitHubAuth)
         #expect(auth.key === keys.holder(for: server.privateKeySource))
         #expect(try jwtVerifies(try auth.token(now: Date()), with: try #require(SecKeyCopyPublicKey(auth.key.current))))
         #expect(try runs(counter) == 1)
         #expect(throws: GitHubAppKeys.NotLoaded.self) {
-            _ = try DoctorJobs.appAuth(.server(server), keys: GitHubAppKeys())
+            _ = try DoctorJobs.appAuth(server, keys: GitHubAppKeys())
         }
     }
 

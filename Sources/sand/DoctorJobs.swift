@@ -16,7 +16,7 @@ enum DoctorJobs {
         config: Config?,
         issues configIssues: [ConfigValidationIssue],
         session: URLSessionProtocol,
-        auth: (DemandCredential) throws -> GitHubAuthenticating,
+        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         stateDirectory: URL? = nil,
@@ -31,7 +31,7 @@ enum DoctorJobs {
     static func run(
         config: Config,
         session: URLSessionProtocol,
-        auth: (DemandCredential) throws -> GitHubAuthenticating,
+        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         stateDirectory: URL? = nil,
@@ -55,7 +55,7 @@ enum DoctorJobs {
     private static func checkJobs(
         config: Config,
         session: URLSessionProtocol,
-        auth: (DemandCredential) throws -> GitHubAuthenticating,
+        auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         saved: SavedState?,
@@ -71,7 +71,7 @@ enum DoctorJobs {
             return
         }
         guard !keys.isEmpty else {
-            report.line("- github jobs: the config has no github entries and no runners with a github provisioner, so there is nothing to read")
+            report.line("- github jobs: the config has no github entries, so there is nothing to read")
             return
         }
         let routes = config.routes(guest: guest)
@@ -87,19 +87,15 @@ enum DoctorJobs {
         }
         report.line("- github jobs:")
         for key in keys {
-            guard let credential = GitHubDemandClient.credential(for: key, config: config) else {
-                continue
-            }
-            let name = key.githubEntries.first.map { config.github[$0].resolvedName ?? "github[\($0)]" }
-                ?? key.runnerEntries.first.map { "runner \(config.runners[$0].name)" } ?? "?"
+            let entry = key.githubEntries[0]
+            let name = config.github[entry].resolvedName ?? "github[\(entry)]"
             let client: GitHubDemandClient
             do {
                 client = try GitHubDemandClient(
                     config: config,
                     entries: key.githubEntries,
-                    runnerEntries: key.runnerEntries,
                     session: session,
-                    auth: try auth(credential),
+                    auth: try auth(GitHubDemandClient.credential(for: key, config: config)),
                     guest: guest,
                     credentials: GitHubCredentialCache(now: clock.date),
                     holds: GitHubHolds(clock: clock),
@@ -114,8 +110,8 @@ enum DoctorJobs {
         }
     }
 
-    static func appAuth(_ credential: DemandCredential, keys: GitHubAppKeys) throws -> GitHubAuthenticating {
-        try keys.auth(app: credential.app ?? .appId(0), source: credential.keySource)
+    static func appAuth(_ server: Config.GitHubServer, keys: GitHubAppKeys) throws -> GitHubAuthenticating {
+        try keys.auth(app: server.app ?? .appId(0), source: server.privateKeySource)
     }
 
     private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, parked: (DemandJob) -> String, report: inout Report) async {

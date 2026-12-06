@@ -465,6 +465,7 @@ private func makeGitHubRunner(
         sshWaitInterval: 0.001,
         hostDisk: hostDisk,
         observer: observer,
+        budget: config.stopAfter.map { RunBudget(limit: $0) },
         parking: ending.parking,
         parkEndsRun: ending.parkEndsRun
     )

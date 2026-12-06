@@ -219,7 +219,7 @@ struct SSHAskpassTests {
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .warning, logSink: sink
+            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .warning, logSink: sink, budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
         let task = Task { try await runner.run() }
         var log = ""

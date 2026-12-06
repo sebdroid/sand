@@ -6,9 +6,9 @@ struct ScheduledRoute: Sendable {
     let label: String
     let title: String
     let typeName: String
-    let serverName: String?
+    let serverName: String
     let type: TypeKey
-    let server: Int?
+    let server: Int
     let apiURL: String
     let app: GitHubApp
     let served: Bool
@@ -36,92 +36,60 @@ struct ScheduledRoute: Sendable {
         return try config.routes(guest: guest).enumerated().compactMap { index, route in
             let served = Config.serves(route.name, only: only)
             let idleTimeout = Duration.seconds(ConfigDuration(route.idleTimeout)?.seconds ?? ConfigDuration(Config.defaultIdleTimeout)?.seconds ?? 300)
-            switch route.source {
-            case let .runnerType(typeIndex, serverIndex, override):
-                let type = types[typeIndex]
-                let server = config.github[serverIndex]
-                guard let vm = type.vm else {
-                    return nil
-                }
-                // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first.
-                let extraLabels = Array(route.labels.dropFirst(4))
-                let github = GitHubProvisionerConfig(
-                    appId: server.appId,
-                    clientId: server.clientId,
-                    organization: route.organizations.first ?? route.repositories.first.map(JobRouting.owner(of:)) ?? "",
-                    repository: nil,
-                    privateKeyPath: server.privateKeyPath,
-                    privateKeyCommand: server.privateKeyCommand,
-                    runnerName: type.runnerName,
-                    extraLabels: extraLabels,
-                    runnerGroup: route.runnerGroup,
-                    serverUrl: server.serverUrl,
-                    registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
-                )
-                return ScheduledRoute(
-                    index: index,
-                    label: route.label,
-                    title: route.title,
-                    typeName: type.name,
-                    serverName: route.server,
-                    type: .runnerType(typeIndex),
-                    server: serverIndex,
-                    apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL,
-                    app: server.app ?? .appId(0),
-                    served: served,
-                    onDemand: route.isOnDemand,
-                    warm: served ? route.warm : 0,
-                    maxRunners: route.maxRunners,
-                    typeMaxRunners: route.typeMaxRunners,
-                    serverMaxRunners: route.serverMaxRunners,
-                    idleTimeout: idleTimeout,
-                    runnerConfig: Config.RunnerConfig(
-                        name: type.name,
-                        vm: vm,
-                        provisioner: .init(type: .github, script: nil, github: github),
-                        preRun: type.preRun,
-                        postRun: type.postRun,
-                        stopAfter: nil,
-                        healthCheck: type.healthCheck,
-                        parkAfter: type.parkAfter,
-                        parkFor: type.parkFor
-                    ),
-                    runnerGroup: route.runnerGroup,
-                    nameBase: type.runnerName,
-                    extraLabels: extraLabels,
-                    parkUnit: .runnerType(named: type.name),
-                    listenUnit: .route(typeNamed: type.name, server: route.server)
-                )
-            case let .runner(runnerIndex):
-                let runner = config.runners[runnerIndex]
-                guard let github = runner.provisioner.github else {
-                    return nil
-                }
-                return ScheduledRoute(
-                    index: index,
-                    label: route.label,
-                    title: route.title,
-                    typeName: runner.name,
-                    serverName: nil,
-                    type: .runner(runnerIndex),
-                    server: nil,
-                    apiURL: try GitHubHost(serverUrl: github.serverUrl).apiURL,
-                    app: github.app ?? .appId(0),
-                    served: served,
-                    onDemand: route.isOnDemand,
-                    warm: served ? route.warm : 0,
-                    maxRunners: route.maxRunners,
-                    typeMaxRunners: nil,
-                    serverMaxRunners: nil,
-                    idleTimeout: idleTimeout,
-                    runnerConfig: runner,
-                    runnerGroup: github.runnerGroup,
-                    nameBase: github.runnerName,
-                    extraLabels: github.extraLabels ?? [],
-                    parkUnit: .runner(runner.name),
-                    listenUnit: .runner(runner.name)
-                )
+            let type = types[route.source.type]
+            let server = config.github[route.source.server]
+            guard let vm = type.vm else {
+                return nil
             }
+            // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first.
+            let extraLabels = Array(route.labels.dropFirst(4))
+            let github = GitHubProvisionerConfig(
+                appId: server.appId,
+                clientId: server.clientId,
+                organization: route.organizations.first ?? route.repositories.first.map(JobRouting.owner(of:)) ?? "",
+                repository: nil,
+                privateKeyPath: server.privateKeyPath,
+                privateKeyCommand: server.privateKeyCommand,
+                runnerName: type.runnerName,
+                extraLabels: extraLabels,
+                runnerGroup: route.runnerGroup,
+                serverUrl: server.serverUrl,
+                registration: route.source.override.flatMap { server.overrides[$0].registration } ?? server.registration
+            )
+            return ScheduledRoute(
+                index: index,
+                label: route.label,
+                title: route.title,
+                typeName: type.name,
+                serverName: route.server,
+                type: .runnerType(route.source.type),
+                server: route.source.server,
+                apiURL: try GitHubHost(serverUrl: server.serverUrl).apiURL,
+                app: server.app ?? .appId(0),
+                served: served,
+                onDemand: route.isOnDemand,
+                warm: served ? route.warm : 0,
+                maxRunners: route.maxRunners,
+                typeMaxRunners: route.typeMaxRunners,
+                serverMaxRunners: route.serverMaxRunners,
+                idleTimeout: idleTimeout,
+                runnerConfig: Config.RunnerConfig(
+                    name: type.name,
+                    vm: vm,
+                    provisioner: .init(type: .github, script: nil, github: github),
+                    preRun: type.preRun,
+                    postRun: type.postRun,
+                    stopAfter: nil,
+                    healthCheck: type.healthCheck,
+                    parkAfter: type.parkAfter,
+                    parkFor: type.parkFor
+                ),
+                runnerGroup: route.runnerGroup,
+                nameBase: type.runnerName,
+                extraLabels: extraLabels,
+                parkUnit: .runnerType(named: type.name),
+                listenUnit: .route(typeNamed: type.name, server: route.server)
+            )
         }
     }
 }

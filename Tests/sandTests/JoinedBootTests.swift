@@ -287,6 +287,7 @@ private struct JoinedHarness {
             drain: drain,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
             sshFiles: store,
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking,
             parkEndsRun: ending.parkEndsRun
         )
@@ -965,7 +966,8 @@ struct JoinedBootTests {
             sshWaitInterval: 0.001,
             guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
             leftovers: leftovers,
-            sshFiles: sshFiles
+            sshFiles: sshFiles,
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
     }
 }

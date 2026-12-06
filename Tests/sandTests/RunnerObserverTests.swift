@@ -84,6 +84,7 @@ struct RunnerObserverTests {
             sshWaitInterval: 0.001,
             macOSSlots: slots,
             observer: observer,
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking,
             parkEndsRun: ending.parkEndsRun
         )
