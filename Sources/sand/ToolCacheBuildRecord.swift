@@ -2,11 +2,18 @@ import Darwin
 import Foundation
 import Synchronization
 
+// Which command fills an image: sand run, or sand prepare, a kill of which is no failed build.
+enum ToolCacheWriter: String, Codable, Sendable {
+    case run
+    case prepare
+}
+
 // <stem>.build.json beside the image: the build that fills a .new- image, written at each step boundary. Tart holds
 // no lock on a builder's disk, so the record is the claim on that image while no sand process holds its guard, and a
 // build stopped part way is picked up from it.
 struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
     var fingerprint: String
+    var writer: ToolCacheWriter? = nil
     // What the image holds; a build is picked up only onto an image filled with the same list.
     var contentKey: String
     var builderVM: String

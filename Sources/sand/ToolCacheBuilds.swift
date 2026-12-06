@@ -45,6 +45,13 @@ actor ToolCacheBuilds {
         case otherProcess(Int32)
     }
 
+    // sand run decides on a timer and does each due image's host work as soon as it may; sand prepare decides and
+    // prepares one image when it asks, and a backoff or a park does not hold it back, since the operator asked for it.
+    enum Mode: Sendable, Equatable {
+        case serve
+        case prepare
+    }
+
     // How often a process that waits for another one's build looks again, and tries to take the guard over.
     static let defaultElsewherePoll: TimeInterval = 60
     // How often an image in place is looked at again for a macOS version served since its build, which may add versions.
@@ -77,6 +84,7 @@ actor ToolCacheBuilds {
     private let environment: ToolCacheBuildEnvironment
     private let root: URL
     private let status: ToolCacheBuildStatus
+    private let mode: Mode
     private var onReady: @Sendable () -> Void = {}
     private var prepareTask: Task<Void, Never>?
     private var timer: Task<Void, Never>?
@@ -102,8 +110,9 @@ actor ToolCacheBuilds {
         targets: [ToolCacheBuildTarget], environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared,
         elsewherePoll: TimeInterval = ToolCacheBuilds.defaultElsewherePoll, majorsPoll: TimeInterval = ToolCacheBuilds.defaultMajorsPoll,
         factsPoll: TimeInterval = ToolCacheBuilds.defaultFactsPoll, unbuildable: @escaping @Sendable () -> [Unbuildable] = { [] },
-        unbuildableRepeat: TimeInterval = ToolCacheBuilds.defaultUnbuildableRepeat
+        unbuildableRepeat: TimeInterval = ToolCacheBuilds.defaultUnbuildableRepeat, mode: Mode = .serve
     ) {
+        self.mode = mode
         self.elsewherePoll = elsewherePoll
         self.majorsPoll = majorsPoll
         self.factsPoll = factsPoll
@@ -318,7 +327,7 @@ actor ToolCacheBuilds {
 
     // A failure of this config waits out its backoff; four at one step for one content key wait for either to change.
     private func backoff(_ image: String, fingerprint: String, now: Date) -> Phase? {
-        guard let attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .failed, attempt.fingerprint == fingerprint else {
+        guard mode == .serve, let attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .failed, attempt.fingerprint == fingerprint else {
             return nil
         }
         if let retryAt = attempt.retryAt, retryAt > now {
@@ -376,7 +385,7 @@ actor ToolCacheBuilds {
     // MARK: Preparing, one target at a time
 
     private func kickPrepare() {
-        guard prepareTask == nil, !draining else {
+        guard mode == .serve, prepareTask == nil, !draining else {
             return
         }
         guard let image = order.first(where: { image in
@@ -450,12 +459,13 @@ actor ToolCacheBuilds {
         attempt.reason = nil
         attempt.newImage = nil
         attempt.newInode = nil
+        attempt.writer = environment.writer
         try? attempt.write(directory(image))
         let previous: ToolCacheLock? = if case .lock(let lock) = lock(image) { lock } else { nil }
         let cycle = cycle(state.target)
         do {
             let prepared = try await cycle.prepare(previous: previous)
-            if wasParked, prepared.contentKey == parkedKey {
+            if mode == .serve, wasParked, prepared.contentKey == parkedKey {
                 cycle.discard(prepared)
                 restoreParked(image)
                 return
@@ -732,6 +742,7 @@ actor ToolCacheBuilds {
         attempt.step = step
         attempt.reason = reason
         attempt.contentKey = contentKey ?? attempt.contentKey
+        attempt.writer = environment.writer
         attempt.newImage = nil
         attempt.newInode = nil
         attempt.parked = sameFailure && contentKey != nil && attempt.failures >= ToolCacheAttempt.parkAfter
@@ -772,6 +783,40 @@ actor ToolCacheBuilds {
         if let reason {
             log(.info, "cancelled for \(reason); it starts again after the restart if still due")
         }
+    }
+
+    // MARK: sand prepare
+
+    // What a start of sand run cleans: every image's leftovers, a record of this config's build kept for the pick-up.
+    func cleanForPrepare() async {
+        started = true
+        let fingerprints = targets.mapValues(\.target.spec.fingerprint)
+        await leftovers.cleanAll(listed: nil) { fingerprints[$0].map { .matching($0) } ?? .nothing }
+    }
+
+    // Decides one image from disk and, when it is due, does its host work at once. Returns the phase it ends in:
+    // ready to build, in place, or failed.
+    func prepareNow(_ image: String) async -> Phase? {
+        guard mode == .prepare, targets[image] != nil else {
+            return nil
+        }
+        targets[image]?.phase = .idle(nextCheck: nil)
+        await decide(image)
+        if case .due = targets[image]?.phase {
+            targets[image]?.basis = Self.basis(image)
+            await prepare(image)
+        }
+        return targets[image]?.phase
+    }
+
+    // The served images a build of this image draws its macOS versions from whose version sand does not know.
+    func unknownSources(_ image: String) -> [Config.VMSource] {
+        targets[image]?.target.majors(facts: environment.facts, detector: environment.guestDetector).filter { $0.major == nil }.map(\.source) ?? []
+    }
+
+    // A prepared image that prepare does not build after all: its share goes, and its attempt is cancelled.
+    func abandon(_ image: String) {
+        cancelled(image, reason: nil)
     }
 
     // MARK: Draining and stopping
@@ -821,7 +866,7 @@ actor ToolCacheBuilds {
     private func scheduleTimer() {
         timer?.cancel()
         timer = nil
-        guard !draining else {
+        guard mode == .serve, !draining else {
             return
         }
         let now = environment.now()

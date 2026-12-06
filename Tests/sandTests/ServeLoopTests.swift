@@ -52,7 +52,8 @@ private final class LoopFixture: Sendable {
         exits: Bool = true,
         keys: GitHubAppKeys = GitHubAppKeys(),
         secrets: ScriptInputs = ScriptInputs(),
-        parks: TypeParks? = nil
+        parks: TypeParks? = nil,
+        serveLock: Int32? = nil
     ) -> ServeLoop {
         ServeLoop(
             controller: controller,
@@ -77,6 +78,7 @@ private final class LoopFixture: Sendable {
             arguments: ["/usr/local/bin/sand", "run", "--config", ReloadSamples.path],
             environment: ["PATH": "/usr/bin:/bin"],
             stateDirectory: directory,
+            serveLock: serveLock,
             sleep: { _ in
                 if !stopHangs {
                     try await Task.sleep(for: .seconds(3_600))
@@ -120,6 +122,24 @@ private final class LoopFixture: Sendable {
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ServeLoopTests {
+    // The new image takes serve.lock over by its number, so no sand prepare can start between the two images.
+    @Test func aRestartPassesServeLockOnByItsDescriptor() async throws {
+        let f = try LoopFixture()
+        f.file.set(ReloadSamples.second)
+        let loop = f.loop(serveLock: 7)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        try await f.reload()
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+
+        let call = try #require(f.replacer.all.first)
+        #expect(call.inheriting == [7])
+        let carry = try #require(call.environment[ReloadCarry.variable].flatMap { try? JSONDecoder().decode(ReloadCarry.self, from: Data($0.utf8)) })
+        #expect(carry.serveLock == 7)
+        f.setup(2)?.finished.open()
+        try await running.value
+    }
+
     @Test func aRestartStopsThenClosesThenReplacesAndAFailedReplaceStartsAgainHere() async throws {
         let f = try LoopFixture()
         f.file.set(ReloadSamples.second)

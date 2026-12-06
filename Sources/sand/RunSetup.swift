@@ -537,7 +537,8 @@ struct RunSetup: Sendable {
         keys: GitHubAppKeys,
         credentials: GitHubCredentialCache,
         environment: ToolCacheBuildEnvironment,
-        stateDirectory: URL
+        stateDirectory: URL,
+        mode: ToolCacheBuilds.Mode = .serve
     ) -> ToolCacheBuilds? {
         let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
         let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
@@ -556,7 +557,7 @@ struct RunSetup: Sendable {
         let detector = environment.guestDetector
         return ToolCacheBuilds(targets: targets, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {
             ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: facts, detector: detector, now: environment.now())
-        })
+        }, mode: mode)
     }
 
     // After the runners are stopped, so the state file was flushed under the lock.

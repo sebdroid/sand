@@ -354,7 +354,7 @@ struct PrepareProcessTests {
     }
 
     // Scripts written for the upstream project call sand run --dry-run, which still works and says what replaced it.
-    @Test(arguments: [(["prepare"], false), (["run", "--dry-run"], true)])
+    @Test(arguments: [(["prepare", "--no-tool-caches"], false), (["run", "--dry-run"], true)])
     func theDryRunIsPrepareAndSaysSo(_ command: [String], noticed: Bool) async throws {
         let directory = try TemporaryFolders.make("prepare-alias")
         let bin = try fakeTart(in: directory, pidFile: directory.appendingPathComponent("pull.pid"))

@@ -457,7 +457,7 @@ struct RunTests {
                 provisioner: { type: script, config: { run: "true" } }
             """)
 
-        try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger)
+        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger) == 0)
 
         #expect(s.log.count("tart pull ghcr.io/acme/mac:latest") == 1)
         #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
@@ -466,7 +466,7 @@ struct RunTests {
         #expect(s.lines.count("prepare: image ghcr.io/acme/tool:latest for lint") == 1)
     }
 
-    @Test func preparePullsAScriptEntrysImageOnlyWhenTheDiskKeepsItsReserve() async throws {
+    @Test func prepareLeavesOutAPullPastTheReserveSaysWhichAndWhyAndPullsTheRest() async throws {
         let s = try Setup()
         let config = try load("""
             runnerTypes:
@@ -477,15 +477,14 @@ struct RunTests {
         let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes)
         let gate = HostDisk(limit: DiskLimit(), reading: reading, tartHome: s.root.appendingPathComponent("tart"))
 
-        await #expect(throws: PullRefused.self) {
-            try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate)
-        }
+        #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == 1)
         #expect(s.log.count("tart pull") == 0)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent left out: not pulling ghcr.io/acme/agent:latest yet: ") == 1)
 
         reading.set(freeBytes: 50_000_000_000)
-        try await Prepare.pull(config: config, only: ["pool"], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate)
+        #expect(try await Prepare.pull(config: config, only: ["pool"], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate) == 0)
         #expect(s.log.count("tart pull ghcr.io/acme/agent:latest") == 1)
-        #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent") == 2)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent") == 3)
     }
 
     @Test func theImageCoordinatorCoversTheSourcesOfServedTypes() throws {

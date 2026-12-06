@@ -198,6 +198,8 @@ struct ToolCacheAttempt: Codable, Sendable, Equatable {
     // Set just before the rename, so a kill between the lock file and the rename can be finished at the next start.
     var newImage: String?
     var newInode: UInt64?
+    // None in a file written before prepare built, which was sand run's.
+    var writer: ToolCacheWriter? = nil
 
     static let fileName = "attempt.json"
 
