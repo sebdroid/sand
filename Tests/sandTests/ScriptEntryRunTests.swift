@@ -126,7 +126,7 @@ final class ScriptLoop: Sendable {
             drain: handle,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
             scriptInput: self.secrets,
-            budget: budget,
+            budget: budget ?? stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking,
             parkEndsRun: ending.parkEndsRun
         )
@@ -633,24 +633,21 @@ struct ScriptEntryPlanTests {
       - { name: agent, vm: { source: { type: oci, image: example/agent:1 }, guest: linux } }
     github:
       - { appId: 1, privateKeyPath: /dev/null, organizations: [acme], offers: [mac], overrides: [{ runnerType: mac, warm: 1, maxRunners: 1 }] }
-    runners:
-      - { name: slot, vm: { source: { type: oci, image: example/slot:1 } }, provisioner: { type: script, config: { run: x } } }
     script:
       - { name: pool, runnerType: agent, run: x, warm: 2 }
       - { name: other, runnerType: agent, run: y }
       - { name: idle, runnerType: mac, run: z, warm: 0 }
     """
 
-    @Test func scriptVMsComeAfterRunnersEntriesAndWarmRoutes() throws {
+    @Test func scriptVMsComeAfterWarmRoutes() throws {
         let config = try load(mixed)
         let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
 
-        #expect(plan.warm.map(\.config.name) == ["slot", "mac-warm1", "pool-1", "pool-2", "other-1"])
+        #expect(plan.warm.map(\.config.name) == ["mac-warm1", "pool-1", "pool-2", "other-1"])
         #expect(plan.warm.map(\.routeIndex).suffix(3) == [nil, nil, nil])
-        #expect(plan.warm.map(\.scriptEntry) == [nil, nil, 0, 0, 1])
+        #expect(plan.warm.map(\.scriptEntry) == [nil, 0, 0, 1])
         let script = try #require(plan.warm.last?.config.provisioner.script)
         #expect(script.run == "y" && script.pipesInput)
-        #expect(!(plan.warm.first?.config.provisioner.script?.pipesInput ?? true))
         #expect(!plan.servesOnDemand)
     }
 
@@ -662,14 +659,14 @@ struct ScriptEntryPlanTests {
         #expect(RunPlan(config: config, only: ["agent"], guest: { $0.guestOverride }).warm.isEmpty)
         #expect(ConfigValidator().validateOnly(["pool", "agent"], config: config).isEmpty)
         #expect(ConfigValidator().validateOnly(["nope"], config: config).map(\.message) == [
-            "--only: unknown runner type, runners entry or script entry 'nope'; known: mac, agent, slot, pool, other, idle."
+            "--only: unknown runner type, runners entry or script entry 'nope'; known: mac, agent, pool, other, idle."
         ])
     }
 
     @Test func theTypeImageIsPreparedOnce() throws {
         let config = try load(mixed)
 
-        #expect(RunPlan.preparedSources(config: config, only: []).map(\.source.resolvedSource) == ["example/slot:1", "example/mac:1", "example/agent:1"])
+        #expect(RunPlan.preparedSources(config: config, only: []).map(\.source.resolvedSource) == ["example/mac:1", "example/agent:1"])
         #expect(RunPlan.preparedSources(config: config, only: ["pool", "other"]).map(\.label) == ["agent"])
         #expect(RunPlan.preparedSources(config: config, only: ["idle"]).isEmpty)
     }

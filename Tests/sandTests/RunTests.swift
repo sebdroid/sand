@@ -26,22 +26,14 @@ struct RunTests {
             organizations: [ios, platform]
         """
 
-    private static let warmOnly = """
-        runners:
-          - name: plain
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: plain } }
-        """
+    private static let warmOnly = ConfigYAML.githubWarm("plain", key: "privateKeyPath: KEY", lineKeys: ["maxRunners: 1"])
 
     private static let mixed = """
-        runners:
-          - name: plain
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: plain } }
-          - name: burst
-            vm: { source: { type: oci, image: ghcr.io/acme/burst:latest } }
-            warm: 0
-            provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: burst } }
+        runnerTypes:
+          - { name: plain, vm: { source: { type: local, name: golden } } }
+          - { name: burst, vm: { source: { type: oci, image: ghcr.io/acme/burst:latest } }, maxRunners: 1 }
+        github:
+          - { appId: 1, privateKeyPath: KEY, organizations: [acme], overrides: [{ runnerType: plain, warm: 1, maxRunners: 1 }] }
         """
 
     // A temporary state folder, Tart home and log for one sand run, with Tart answered by a fake host.
@@ -166,7 +158,7 @@ struct RunTests {
 
         let failure = #expect(throws: CommandFailure.self) { try Run.check(config, path: "/x/sand.yml", only: ["nope"], validator: ConfigValidator(detector: s.detector)) }
 
-        #expect(failure?.problems == ["/x/sand.yml: runner plain: Private key not found at /nonexistent/key.pem."])
+        #expect(failure?.problems == ["/x/sand.yml: github github.com: Private key not found at /nonexistent/key.pem."])
     }
 
     @Test func aWarmZeroEntryBuildsNoRunnerAndAddsTheScheduler() async throws {
@@ -174,7 +166,7 @@ struct RunTests {
 
         let setup = try await s.make(try s.config(Self.mixed))
 
-        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.runners.map(\.vmName) == ["plain-warm1"])
         #expect(setup.scheduler != nil && setup.servesOnDemand)
         #expect(setup.runners.allSatisfy { $0.observer != nil })
         #expect(FileManager.default.fileExists(atPath: OnDemandStateStore.lockURL(directory: s.stateDirectory).path))
@@ -186,28 +178,28 @@ struct RunTests {
         try FileManager.default.createDirectory(at: golden, withIntermediateDirectories: true)
         try Data(#"{"os":"darwin"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
         let setup = try await s.make(try s.config("""
-            runners:
-              - name: lin-1
-                vm: { source: { type: oci, image: ghcr.io/acme/ubuntu:latest } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: lin } }
-              - name: mac-1
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: mac } }
-              - name: mac-2
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: mac } }
+            runnerTypes:
+              - { name: lin, vm: { source: { type: oci, image: ghcr.io/acme/ubuntu:latest } } }
+              - { name: mac, vm: { source: { type: local, name: golden } } }
+            github:
+              - appId: 1
+                privateKeyPath: KEY
+                organizations: [acme]
+                overrides:
+                  - { runnerType: lin, warm: 1, maxRunners: 1 }
+                  - { runnerType: mac, warm: 2, maxRunners: 2 }
             """))
         let slots = try #require(setup.runners.first?.macOSSlots)
         let quiet = Logger(label: "test", minimumLevel: .critical)
 
-        // If lin-1 held a reservation, mac-2 would wait for it and the suite's time limit would end the test.
-        let first = Task { try await slots.acquireWarm("mac-1", guest: .macos, logger: quiet) }
-        let second = Task { try await slots.acquireWarm("mac-2", guest: .macos, logger: quiet) }
+        // If lin-warm1 held a reservation, mac-warm2 would wait for it and the suite's time limit would end the test.
+        let first = Task { try await slots.acquireWarm("mac-warm1", guest: .macos, logger: quiet) }
+        let second = Task { try await slots.acquireWarm("mac-warm2", guest: .macos, logger: quiet) }
         #expect(try await first.value)
         #expect(try await second.value)
 
-        #expect(Set(await slots.holders()) == [.warm("mac-1"), .warm("mac-2")])
-        #expect(try await slots.acquireWarm("lin-1", guest: .linux, logger: quiet) == false)
+        #expect(Set(await slots.holders()) == [.warm("mac-warm1"), .warm("mac-warm2")])
+        #expect(try await slots.acquireWarm("lin-warm1", guest: .linux, logger: quiet) == false)
     }
 
     @Test func aWarmOnlyConfigWithNoStateFileCreatesNoSchedulerAndNoFile() async throws {
@@ -215,7 +207,7 @@ struct RunTests {
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.runners.map(\.vmName) == ["plain-warm1"])
         #expect(setup.scheduler == nil && !setup.servesOnDemand)
         #expect(setup.runners.allSatisfy { $0.observer == nil })
         #expect(!FileManager.default.fileExists(atPath: s.stateDirectory.deletingLastPathComponent().path))
@@ -229,7 +221,7 @@ struct RunTests {
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.runners.map(\.vmName) == ["plain-warm1"])
         #expect(setup.scheduler == nil)
         #expect(s.lines.count("on-demand runners on this Mac belong to sand run (pid \(getpid())); leaving them to it") == 1)
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.stateDirectory)?.runners.count == 1)
@@ -245,7 +237,7 @@ struct RunTests {
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(setup.runners.map(\.vmName) == ["plain"])
+        #expect(setup.runners.map(\.vmName) == ["plain-warm1"])
         #expect(setup.scheduler != nil && !setup.servesOnDemand)
         #expect(s.log.count("tart list") == 1)
     }
@@ -256,25 +248,25 @@ struct RunTests {
 
     @Test func aRunningMacOSLeftoverWithARecordHoldsItsSlotBeforeAnyRunnerStarts() async throws {
         let s = try Setup()
-        s.host.place("plain", running: true)
-        try writeWarmRecord(record("plain"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+        s.host.place("plain-warm1", running: true)
+        try writeWarmRecord(record("plain-warm1"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
         let slots = try #require(setup.runners.first?.macOSSlots)
-        #expect(await slots.holders() == [.warm("plain")])
+        #expect(await slots.holders() == [.warm("plain-warm1")])
         #expect(setup.recordRegistrations == nil && setup.scheduler == nil)
         #expect(setup.orphans.isEmpty)
         #expect(s.log.count("tart list") == 1)
-        #expect(setup.warmLocks.contains { $0.vm == "plain" && $0.isHeld })
+        #expect(setup.warmLocks.contains { $0.vm == "plain-warm1" && $0.isHeld })
         setup.close()
         #expect(setup.warmLocks.allSatisfy { !$0.isHeld })
     }
 
     @Test func aRunningLinuxLeftoverWithARecordHoldsNoMacOSSlot() async throws {
         let s = try Setup()
-        s.host.place("plain", running: true)
-        try writeWarmRecord(warmRecord(vm: "plain", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+        s.host.place("plain-warm1", running: true)
+        try writeWarmRecord(warmRecord(vm: "plain-warm1", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
@@ -289,7 +281,7 @@ struct RunTests {
         let plain = try await s.make(try s.config(Self.mixed))
         let memory = try #require(plain.runners.first?.memory)
         #expect(memory.budgetMb == 24576)
-        #expect(await memory.view().holders == [.init(name: "plain", mb: 8602, kind: .reserved)])
+        #expect(await memory.view().holders == [.init(name: "plain-warm1", mb: 8602, kind: .reserved)])
         plain.close()
 
         let reserved = try await s.make(try s.config(Self.mixed + "\nhost: { memory: { reserve: 6GB } }\n"))
@@ -305,13 +297,13 @@ struct RunTests {
 
     @Test func aRunningLinuxLeftoverTakesItsEntrysMemoryAtItsOwnSize() async throws {
         let s = try Setup()
-        s.host.place("plain", running: true)
-        try s.writeMemorySize(vm: "plain", mb: 4096)
-        try writeWarmRecord(warmRecord(vm: "plain", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+        s.host.place("plain-warm1", running: true)
+        try s.writeMemorySize(vm: "plain-warm1", mb: 4096)
+        try writeWarmRecord(warmRecord(vm: "plain-warm1", name: "plain-0a1b2", scope: .organization("acme"), guest: "linux"), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(await setup.runners.first?.memory?.view().holders == [.init(name: "plain", mb: 4301, kind: .warm)])
+        #expect(await setup.runners.first?.memory?.view().holders == [.init(name: "plain-warm1", mb: 4301, kind: .warm)])
         setup.close()
     }
 
@@ -339,7 +331,7 @@ struct RunTests {
 
     @Test func aRecordOfAnotherScopeIsRemovedThroughTheRegistrationsOfEveryApp() async throws {
         let s = try Setup()
-        try writeWarmRecord(record("plain", scope: .repository("acme/tool")), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
+        try writeWarmRecord(record("plain-warm1", scope: .repository("acme/tool")), in: WarmRecords.directory(stateDirectory: s.stateDirectory))
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
@@ -370,24 +362,14 @@ struct RunTests {
     @Test func aScriptSlotSettlesRecordsOfItsVMToo() async throws {
         let s = try Setup()
 
-        let setup = try await s.make(try s.config("""
-            runners:
-              - name: lint
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
-            """))
+        let setup = try await s.make(try s.config(ConfigYAML.script("lint")))
 
-        #expect(setup.runners.map { $0.leftovers?.vm } == ["lint"])
+        #expect(setup.runners.map { $0.leftovers?.vm } == ["lint-1"])
     }
 
     @Test func everyWarmSlotsRegistrationsShareOneViewOfGitHubsLimits() async throws {
         let s = try Setup()
-        let setup = try await s.make(try s.config(Self.warmOnly + """
-
-              - name: second
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: KEY, runnerName: second } }
-            """))
+        let setup = try await s.make(try s.config(ConfigYAML.githubWarm("plain", warm: 2, key: "privateKeyPath: KEY", lineKeys: ["maxRunners: 2"])))
 
         let holds = setup.runners.compactMap { $0.stopRegistrations?.service.holds }
         #expect(holds.count == 2)
@@ -435,7 +417,7 @@ struct RunTests {
         #expect(failure?.problems.count == 1)
         #expect(failure?.problems.first?.hasPrefix("sand run cannot tell which on-demand VMs and runners are its own: ") == true)
         #expect(failure?.problems.first?.hasSuffix(recovery) == true)
-        #expect(warm.runners.map(\.vmName) == ["plain"] && warm.scheduler == nil)
+        #expect(warm.runners.map(\.vmName) == ["plain-warm1"] && warm.scheduler == nil)
         #expect(s.lines.count(recovery) == 1)
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "not json")
     }
@@ -451,10 +433,9 @@ struct RunTests {
             github:
               - { name: one, appId: 1, privateKeyPath: /dev/null, organizations: [acme] }
               - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /dev/null, organizations: [ios] }
-            runners:
-              - name: lint
-                vm: { source: { type: oci, image: ghcr.io/acme/tool:latest } }
-                provisioner: { type: script, config: { run: "true" } }
+              - { name: linter, vm: { source: { type: oci, image: ghcr.io/acme/tool:latest } } }
+            script:
+              - { name: lint, runnerType: linter, run: "true" }
             """)
 
         #expect(try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger) == .init())
@@ -463,7 +444,7 @@ struct RunTests {
         #expect(s.log.count("tart pull ghcr.io/acme/tool:latest") == 1)
         #expect(s.log.count("tart pull") == 2)
         #expect(s.lines.count("prepare: local source golden for box; skipping registry pull") == 1)
-        #expect(s.lines.count("prepare: image ghcr.io/acme/tool:latest for lint") == 1)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/tool:latest for tool") == 1)
     }
 
     @Test func prepareLeavesOutAPullPastTheReserveSaysWhichAndWhyAndPullsTheRest() async throws {
@@ -721,18 +702,14 @@ struct RunTests {
               - { name: work, appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], offers: [Mac], overrides: [{ runnerType: Mac, warm: 1, maxRunners: 1 }] }
             script:
               - { name: buildkite, runnerType: agent, run: agent start }
-            runners:
-              - name: box
-                vm: { source: { type: local, name: golden }, guest: linux }
-                provisioner: { type: script, config: { run: "true" } }
             """)
 
         let setup = try await s.make(config)
         let parks = try #require(setup.parks)
 
-        #expect(setup.runners.map(\.vmName) == ["box", "Mac-warm1", "buildkite-1"])
-        #expect(setup.runners.map(\.parking?.unit) == [.runner("box"), .runnerType("mac"), .script("buildkite")])
-        #expect(setup.runners.map(\.parking?.listenUnit) == [nil, .route(type: "mac", server: "work"), nil])
+        #expect(setup.runners.map(\.vmName) == ["Mac-warm1", "buildkite-1"])
+        #expect(setup.runners.map(\.parking?.unit) == [.runnerType("mac"), .script("buildkite")])
+        #expect(setup.runners.map(\.parking?.listenUnit) == [.route(type: "mac", server: "work"), nil])
         #expect(setup.runners.allSatisfy { $0.parking?.parks === parks })
         #expect(Set(config.parkRules(only: []).keys).isSuperset(of: setup.runners.flatMap { $0.parking?.units ?? [] }))
     }
@@ -749,10 +726,6 @@ struct RunTests {
               - { appId: 1, privateKeyPath: /k.pem, organizations: [acme], offers: [macos-27, Ubuntu] }
             script:
               - { name: buildkite, runnerType: agent, run: agent start }
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
             """)
 
         #expect(config.parkRules(only: []) == [
@@ -761,12 +734,11 @@ struct RunTests {
             .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
             .route(type: "ubuntu", server: "github.com"): ParkRule(after: 4, duration: nil),
             .script("buildkite"): ParkRule(after: nil, duration: nil),
-            .runner("mac"): .standard,
         ])
-        #expect(config.parkRules(only: ["ubuntu", "mac"]) == [
+        #expect(config.parkRules(only: ["ubuntu", "buildkite"]) == [
             .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
             .route(type: "ubuntu", server: "github.com"): ParkRule(after: 4, duration: nil),
-            .runner("mac"): .standard,
+            .script("buildkite"): ParkRule(after: nil, duration: nil),
         ])
     }
 }

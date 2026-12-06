@@ -136,7 +136,7 @@ struct TypeParksTests {
 
     @Test func aUnitWithoutARuleIsNeverCounted() async throws {
         let parks = book()
-        let other = ParkUnit.runner("mac")
+        let other = ParkUnit.script("mac")
 
         for number in 1...5 {
             #expect(await parks.failed(other, vm: "mac-\(number)", error: "boot: the VM got no IP address") == nil)
@@ -250,7 +250,7 @@ struct TypeParksTests {
     @Test func parkFileFollowsTheParks() async throws {
         let directory = try TemporaryFolders.make("state")
         let file = ParkFile(stateDirectory: directory, pid: 4242)
-        let timed = ParkUnit.runner("mac")
+        let timed = ParkUnit.script("mac")
         let parks = book([Self.type: .standard, timed: ParkRule(after: 3, duration: .seconds(1_800))], file: file)
         func live() -> [ParkFile.Contents] {
             ParkFile.readLive(directory: file.directory) { $0 == 4242 }
@@ -270,12 +270,12 @@ struct TypeParksTests {
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         let parked = try #require(live().first)
         #expect(parked.pid == 4242 && parked.version == 1)
-        #expect(parked.parks.map(\.unit) == [.runner("mac"), Self.type])
+        #expect(parked.parks.map(\.unit) == [Self.type, .script("mac")])
         #expect(parked.parks.map(\.failures) == [3, 3])
-        #expect(parked.parks.map(\.lastVM) == ["mac", "macos-26-od3"])
-        #expect(parked.parks.map(\.lastError) == ["preRun: exit 1: missing", "boot: the VM got no IP address"])
+        #expect(parked.parks.map(\.lastVM) == ["macos-26-od3", "mac"])
+        #expect(parked.parks.map(\.lastError) == ["boot: the VM got no IP address", "preRun: exit 1: missing"])
         #expect(parked.parks.map(\.since) == [Self.date, Self.date])
-        #expect(parked.parks.map(\.until) == [Self.date.addingTimeInterval(1_800), nil])
+        #expect(parked.parks.map(\.until) == [nil, Self.date.addingTimeInterval(1_800)])
         #expect(try String(contentsOf: file.url, encoding: .utf8).contains(#""until":null"#))
 
         await parks.succeeded(Self.type, vm: "macos-26-od4", how: "took a job")
@@ -296,8 +296,8 @@ struct TypeParksTests {
         let live = ParkFile(stateDirectory: directory, pid: 100)
         let dead = ParkFile(stateDirectory: directory, pid: 200)
         let park = Park(failures: 3, lastVM: "mac", lastError: "boot: x", since: Self.date, until: nil, untilDate: nil)
-        try live.write([.runner("mac"): park])
-        try dead.write([.runner("mac"): park])
+        try live.write([.script("mac"): park])
+        try dead.write([.script("mac"): park])
         try Data("{}".utf8).write(to: live.directory.appendingPathComponent("200.json.tmp"))
         try Data("{}".utf8).write(to: live.directory.appendingPathComponent("notes.json"))
 

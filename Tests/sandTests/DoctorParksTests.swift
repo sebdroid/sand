@@ -19,14 +19,7 @@ private final class Reported: Sendable {
 struct DoctorParksTests {
     // A warm-only config, so sand run keeps no on-demand state for it. Memory is unlimited, so the check leaves this
     // Mac's memory alone.
-    static let yaml = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
-        host: { memory: unlimited }
-
-        """
+    static let yaml = ConfigYAML.script() + "host: { memory: unlimited }\n"
 
     // 08:00Z, plus minutes.
     private func at(_ minutes: Double) -> Date {
@@ -68,7 +61,6 @@ struct DoctorParksTests {
             "    runner type ubuntu on work: since 08:05Z after 4 failed VMs in a row, until the config is reloaded or sand restarts; last ubuntu-warm1, run.sh: exit 1 before Listening for Jobs",
         ])
         #expect(issues == [
-            .runnersSection,
             .init(severity: .warning, message: "runner type macos-26 is parked by sand run pid 4242 after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
             .init(severity: .warning, message: "script entry buildkite is parked by sand run pid 4242 until 08:40Z after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
             .init(severity: .warning, message: "runner type ubuntu on work is parked by sand run pid 4343 after 4 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
@@ -86,19 +78,24 @@ struct DoctorParksTests {
 
         #expect(lines.first == "- parked runner types: none")
         #expect(!lines.contains { $0.contains("parked runner types,") || $0.contains("macos-26") })
-        #expect(issues == [.runnersSection])
+        #expect(issues.isEmpty)
         #expect(FileManager.default.fileExists(atPath: dead.url.path))
     }
 
+    // The park of a runners entry, as the file of an older sand run that still runs records it.
     @Test func doctorShowsParksForAWarmOnlyConfig() async throws {
         let directory = stateDirectory()
-        try ParkFile(stateDirectory: directory, pid: 4242).write([.runner("slot"): park("slot", "preRun: exit 1: missing tool", since: 0)])
+        let folder = ParkFile.directory(stateDirectory: directory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("""
+            {"version":1,"pid":4242,"parks":[{"kind":"runner","name":"slot","failures":3,"lastVM":"slot","lastError":"preRun: exit 1: missing tool","since":"2027-01-15T08:00:00Z","until":null}]}
+            """.utf8).write(to: folder.appendingPathComponent("4242.json"))
 
         let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 
         #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
         #expect(lines.contains("    runners entry slot: since 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
-        #expect(issues.map(\.severity) == [.warning, .warning])
+        #expect(issues.map(\.severity) == [.warning])
         #expect(issues.last?.message.hasPrefix("runners entry slot is parked by sand run pid 4242 after 3 failed VMs") == true)
     }
 
@@ -106,13 +103,13 @@ struct DoctorParksTests {
     @Test func doctorNamesTheDateOfATimeOnAnotherDay() async throws {
         let directory = stateDirectory()
         try ParkFile(stateDirectory: directory, pid: 4242).write([
-            .runner("slot"): park("slot", "preRun: exit 1: missing tool", since: -3 * 24 * 60),
+            .script("slot"): park("slot-1", "preRun: exit 1: missing tool", since: -3 * 24 * 60),
             .script("buildkite"): park("buildkite-1", "script: exit 1: token rejected", since: 10, until: 10 + 24 * 60),
         ])
 
         let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 
-        #expect(lines.contains("    runners entry slot: since 2027-01-12 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
+        #expect(lines.contains("    script entry slot: since 2027-01-12 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot-1, preRun: exit 1: missing tool"))
         #expect(lines.contains("    script entry buildkite: since 08:10Z after 3 failed VMs in a row, until 2027-01-16 08:10Z; last buildkite-1, script: exit 1: token rejected"))
         #expect(issues.contains(.init(severity: .warning, message: "script entry buildkite is parked by sand run pid 4242 until 2027-01-16 08:10Z after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again.")))
     }
@@ -121,6 +118,6 @@ struct DoctorParksTests {
         let (lines, issues) = try await check(DoctorParks(stateDirectory: stateDirectory()))
 
         #expect(lines.first == "- parked runner types: none")
-        #expect(issues == [.runnersSection])
+        #expect(issues.isEmpty)
     }
 }
