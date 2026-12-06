@@ -435,7 +435,9 @@ private struct RunnerFixture {
 private func makeGitHubRunner(
     host: FakeVMHost,
     api: RecordingGitHubAPI,
-    registration: GitHubProvisionerConfig.Registration?
+    registration: GitHubProvisionerConfig.Registration?,
+    hostDisk: HostDisk? = nil,
+    observer: RunnerObserver? = nil
 ) throws -> RunnerFixture {
     let directory = try TemporaryFolders.make("runner")
     let tarball = directory.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
@@ -490,7 +492,9 @@ private func makeGitHubRunner(
         logLevel: .debug,
         logSink: sink,
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
-        sshWaitInterval: 0.001
+        sshWaitInterval: 0.001,
+        hostDisk: hostDisk,
+        observer: observer
     )
     return RunnerFixture(runner: runner, commands: commands, logPath: logPath)
 }
@@ -530,6 +534,19 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(body["runner_group_id"] as? Int == 1)
         #expect((body["name"] as? String)?.wholeMatch(of: /slot-[0-9a-f]{5}/) != nil)
         #expect(!api.urls.contains { $0.hasSuffix("/registration-token") })
+    }
+
+    @Test func aWarmVMGivesItsDiskAllowanceBackOnceItsRunnerStartsAndIsForgottenOnceItEnds() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        let free = 50 << 30
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: TemporaryFolders.path("tart"))
+        let observer = DiskObserver(disk: disk)
+        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: nil, hostDisk: disk, observer: observer)
+
+        try await fixture.runner.run()
+
+        #expect(observer.seen.entries.filter { !$0.hasPrefix("listening") && !$0.hasPrefix("busy") } == ["booting \(free - (1 << 30))", "started \(free)", "finished \(free)"])
     }
 
     @Test func jitConfigNeverReachesTheLog() async throws {
@@ -590,5 +607,26 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!api.urls.contains { $0.contains("/runner-groups") || $0.hasSuffix("/generate-jitconfig") })
         let log = try String(contentsOfFile: fixture.logPath, encoding: .utf8)
         #expect(!log.contains("registration-secret"))
+    }
+}
+
+/// Notes the free disk a HostDisk shows as each warm phase begins.
+private final class DiskObserver: RunnerObserver {
+    let disk: HostDisk
+    let seen = EventLog()
+
+    init(disk: HostDisk) {
+        self.disk = disk
+    }
+
+    func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {
+        let name = switch phase {
+        case .booting: "booting"
+        case .started: "started"
+        case .listening: "listening"
+        case .busy: "busy"
+        case .finished: "finished"
+        }
+        seen.append("\(name) \(await disk.view().freeBytes)")
     }
 }

@@ -466,6 +466,28 @@ struct RunTests {
         #expect(s.lines.count("prepare: image ghcr.io/acme/tool:latest for lint") == 1)
     }
 
+    @Test func preparePullsAScriptEntrysImageOnlyWhenTheDiskKeepsItsReserve() async throws {
+        let s = try Setup()
+        let config = try load("""
+            runnerTypes:
+              - { name: agent, vm: { source: { type: oci, image: ghcr.io/acme/agent:latest }, guest: linux } }
+            script:
+              - { name: pool, runnerType: agent, run: x }
+            """)
+        let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes)
+        let gate = HostDisk(limit: DiskLimit(), reading: reading, tartHome: s.root.appendingPathComponent("tart"))
+
+        await #expect(throws: PullRefused.self) {
+            try await Prepare.pull(config: config, only: [], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate)
+        }
+        #expect(s.log.count("tart pull") == 0)
+
+        reading.set(freeBytes: 50_000_000_000)
+        try await Prepare.pull(config: config, only: ["pool"], processRunner: s.host, level: .critical, logSink: nil, logger: s.logger, pullGate: gate)
+        #expect(s.log.count("tart pull ghcr.io/acme/agent:latest") == 1)
+        #expect(s.lines.count("prepare: image ghcr.io/acme/agent:latest for agent") == 2)
+    }
+
     @Test func theImageCoordinatorCoversTheSourcesOfServedTypes() throws {
         let config = try load("""
             runnerTypes:

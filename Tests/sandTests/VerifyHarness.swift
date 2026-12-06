@@ -157,6 +157,7 @@ final class RecordedEvents: OnDemandRunnerEvents, @unchecked Sendable {
         lock.withLock { failures.append("\(stage): \(error)") }
     }
     func refused(_ refusal: TartSizeRefusal) async {}
+    func pullRefused(_ refusal: PullRefused) async {}
     func healthCheckFailed(_ message: String) async {}
     func registering(name: String) async -> Bool { true }
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext {

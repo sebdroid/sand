@@ -65,8 +65,10 @@ struct Prepare: AsyncParsableCommand {
         }
         let config = start.config
         let processRunner = SystemProcessRunner()
+        let detector = GuestOSDetector()
+        let pullGate = HostDisk.make(config: config, only: only, guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)
         // A pull runs in its own process group, so only a cancel stops it.
-        guard let work = await current.start({ try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger) }) else {
+        guard let work = await current.start({ try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate) }) else {
             await signalHandler.waitForShutdown()
             return
         }
@@ -75,9 +77,10 @@ struct Prepare: AsyncParsableCommand {
         try result.get()
     }
 
-    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger) async throws {
+    // A pull that would leave less than host.disk.reserve free stops prepare with the line sand run waits on.
+    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk? = nil) async throws {
         for (label, source) in RunPlan.preparedSources(config: config, only: only) {
-            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink))
+            let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink), pullGate: pullGate)
             if source.type == .oci {
                 logger.info("prepare: image \(source.resolvedSource) for \(label)")
                 try await tart.prepare(source: source.resolvedSource)

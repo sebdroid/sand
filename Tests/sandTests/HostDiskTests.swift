@@ -126,10 +126,50 @@ struct HostDiskTests {
         let wait = Task { try await disk.waitForBoot("a", runnerCache: nil, logger: logger) }
 
         try await waitUntil("the wait line") { lines.count("waiting for disk: /System/Volumes/Data has 5 GB free and host.disk.reserve 5 GB stays free") == 1 }
+        let reads = reading.freeReads
+        try await waitUntil("three more readings") { reading.freeReads >= reads + 3 }
+        #expect(lines.count("waiting for disk") == 1)
         reading.set(freeBytes: 20 * gib)
         try await wait.value
         #expect(lines.count("waiting for disk") == 1)
         #expect(lines.count("disk is free again after") == 1)
+    }
+
+    @Test func aPullUnderWayHoldsWhatItWasAdmittedForUntilItEnds() async throws {
+        let (disk, _) = disk(free: DiskLimit.defaultReserveBytes + gib * 3 / 2)
+
+        #expect(await disk.beginPull("ghcr.io/acme/a:latest") == nil)
+        #expect(await disk.view().freeBytes == DiskLimit.defaultReserveBytes + gib / 2)
+        #expect(await disk.beginPull("ghcr.io/acme/b:latest") != nil)
+        #expect(await disk.admitBoot("a", warm: false) != .fits)
+
+        await disk.endPull("ghcr.io/acme/a:latest")
+        #expect(await disk.beginPull("ghcr.io/acme/b:latest") == nil)
+    }
+
+    @Test func tartHoldsThePullsRoomWhileItPullsAndGivesItBackAfter() async throws {
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "a", log: log)
+        let (disk, _) = disk(free: 20 * gib)
+        let seen = EventLog()
+        host.onTart("pull") { _ in seen.append("free \(await disk.view().freeBytes)") }
+        host.cacheOCI([])
+
+        try await Tart(processRunner: host, logger: quiet, pullGate: disk).pull(source: "ghcr.io/acme/a:latest")
+
+        #expect(seen.entries == ["free \(19 * gib)"])
+        #expect(await disk.view().freeBytes == 20 * gib)
+    }
+
+    @Test func aVMWithoutACacheKeyCountsTheDefaultRunnerFolder() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden }, guest: linux }
+                provisioner: { type: script, config: { run: "true" } }
+            """).path)
+
+        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(Config.Cache.defaultHostPath))])
     }
 
     @Test func aRefusedPullThroughTartStartsNoTartPull() async throws {

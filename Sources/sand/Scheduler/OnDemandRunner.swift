@@ -12,6 +12,7 @@ protocol OnDemandRunnerEvents: Sendable {
     func booting() async
     func failed(stage: String, error: String) async
     func refused(_ refusal: TartSizeRefusal) async
+    func pullRefused(_ refusal: PullRefused) async
     func healthCheckFailed(_ message: String) async
     func registering(name: String) async -> Bool
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext
@@ -109,6 +110,8 @@ struct OnDemandRunner: Sendable {
             await events.sessionEnded(exitCode: exitCode)
         } catch let refusal as TartSizeRefusal {
             await events.refused(refusal)
+        } catch let refusal as PullRefused {
+            await events.pullRefused(refusal)
         } catch {
             healthCheck?.cancel()
             await events.failed(stage: stage, error: error.localizedDescription)

@@ -433,7 +433,7 @@ struct WarmDiskTests {
         lines = try LogLines()
     }
 
-    private func runner(_ host: FakeVMHost, disk: HostDisk, source: Config.VMSource = .init(type: .local, image: nil, name: "golden")) -> Runner {
+    private func runner(_ host: FakeVMHost, disk: HostDisk, source: Config.VMSource = .init(type: .local, image: nil, name: "golden"), stopAfter: Int? = 1) -> Runner {
         let tart = Tart(processRunner: host, logger: quiet, pullGate: disk)
         let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
         let config = Config.RunnerConfig(
@@ -442,7 +442,7 @@ struct WarmDiskTests {
             provisioner: .init(type: .script, script: .init(run: "run-\(host.vmName)"), github: nil),
             preRun: nil,
             postRun: nil,
-            stopAfter: 1,
+            stopAfter: stopAfter,
             healthCheck: nil
         )
         return Runner(
@@ -472,6 +472,9 @@ struct WarmDiskTests {
         let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), disk: disk)] in try await runner.run() }
 
         try await waitUntil("the wait") { lines.count("waiting for disk: /System/Volumes/Data has 4.3 GB free and host.disk.reserve 5 GB stays free") == 1 }
+        let reads = reading.freeReads
+        try await waitUntil("three more readings") { reading.freeReads >= reads + 3 }
+        #expect(lines.count("waiting for disk") == 1)
         #expect(log.count("tart clone") == 0)
 
         reading.set(freeBytes: 50 * gib)
@@ -491,12 +494,42 @@ struct WarmDiskTests {
         let work = Task { [runner = runner(host, disk: disk, source: .init(type: .oci, image: image, name: nil))] in try await runner.run() }
 
         try await waitUntil("the refusal") { lines.count("not pulling \(image) yet") == 1 }
+        let reads = reading.freeReads
+        try await waitUntil("three more readings") { reading.freeReads >= reads + 3 }
+        #expect(lines.count("not pulling") == 1)
         #expect(log.count("tart pull") == 0)
 
         reading.set(freeBytes: 50 * gib)
         try await waitUntil("the pull and the boot") { log.count("tart pull") == 1 && log.count("tart clone") == 1 }
         _ = try await work.value
         #expect(lines.count("not pulling") == 1)
+    }
+
+    @Test func aWarmScriptRunnerSettlesItsAllowanceOnceItsScriptStarts() async throws {
+        let reading = FakeDiskReading(freeBytes: 50 * gib)
+        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome)
+        let host = FakeVMHost(vmName: "a")
+        let seen = EventLog()
+        // The teardown stops the VM after the script, while the runner still holds what it took.
+        host.onTart("stop") { _ in seen.append("free \(await disk.view().freeBytes)") }
+
+        try await runner(host, disk: disk).run()
+
+        #expect(seen.count("free \(50 * gib)") >= 1)
+        #expect(seen.count("free \(49 * gib)") == 0)
+    }
+
+    @Test func aWarmBootThatFailsGivesItsAllowanceBackBeforeItsRestartBackoff() async throws {
+        let reading = FakeDiskReading(freeBytes: 50 * gib)
+        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome)
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "a", log: log)
+        host.failTart("clone", times: 100)
+        let work = Task { [runner = runner(host, disk: disk, stopAfter: nil)] in try await runner.run() }
+        defer { work.cancel() }
+
+        try await waitUntil("the failed clone") { log.count("tart clone") >= 1 }
+        try await waitUntil("the allowance to come back") { await disk.view().freeBytes == 50 * gib }
     }
 }
 

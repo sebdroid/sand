@@ -7,6 +7,8 @@ enum RunnerReport: Sendable, Equatable {
     case typeFailed(String)
     // tart refused a size in the route's config: the route boots nothing more until a reload or a restart.
     case refused(TartSizeRefusal)
+    // The image had to be pulled and host.disk.reserve left no room: no failure of the type.
+    case pullRefused(String)
     // Listening for Jobs, which clears the type backoff.
     case markerSeen
     case listeningWithoutMarker
@@ -174,6 +176,15 @@ actor TrackedRunner: OnDemandRunnerEvents {
             return
         }
         await report(.refused(refusal))
+        await destroy()
+    }
+
+    // The scheduler logs the refusal once for its image, so the runner logs nothing and only goes.
+    func pullRefused(_ refusal: PullRefused) async {
+        guard phase == .cloning, !stopWanted, !shuttingDown else {
+            return
+        }
+        await report(.pullRefused(refusal.line))
         await destroy()
     }
 
