@@ -242,13 +242,18 @@ extension ConfigValidator {
             }
             serverIssues.append(contentsOf: validateOverrides(config, server: server, knownTypes: knownTypes))
 
-            let onDemand = routes.filter { if case .runnerType(_, index, _) = $0.source { return $0.isOnDemand } else { return false } }
+            let onDemand = routes.filter { route in
+                guard case let .runnerType(_, routeServer, override) = route.source, routeServer == index else {
+                    return false
+                }
+                return route.isOnDemand && override.flatMap { server.overrides[$0].registration } == nil
+            }
             if server.resolvedRegistration == .token {
                 if onDemand.isEmpty {
                     serverIssues.append(.init(severity: .warning, message: "registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
                 } else {
                     let names = Self.unique(onDemand.map(\.name))
-                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit.")
+                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for \(names.count == 1 ? "it" : "each").")
                 }
             }
             issues.append(contentsOf: serverIssues.map { $0.labelled(label) })
@@ -308,8 +313,15 @@ extension ConfigValidator {
                     error("maxRunners (\(maxRunners)) must not be below warm (\(warm)).")
                 }
             }
+            if line.registration == .token {
+                if !line.keepsEveryVMWarm {
+                    error("registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit.")
+                } else if server.resolvedRegistration != .token {
+                    issues.append(.init(severity: .warning, message: "\(label): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
+                }
+            }
             Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
-            if line.idleTimeout != nil, warm > 0, (line.maxRunners ?? warm) <= warm {
+            if line.idleTimeout != nil, line.keepsEveryVMWarm {
                 issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this line keeps \(warm) warm and boots none on demand."))
             }
             if let typeIndex {

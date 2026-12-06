@@ -331,6 +331,7 @@ import Yams
                 warm: 1
                 maxRunners: 2
                 idleTimeout: 15m
+                registration: jit
           - name: work
             serverUrl: https://example.ghe.com
             appId: 42

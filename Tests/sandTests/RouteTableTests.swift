@@ -83,6 +83,7 @@ struct RouteTableTests {
         #expect(line.warm == 1)
         #expect(line.maxRunners == 2)
         #expect(line.idleTimeout == "15m")
+        #expect(line.registration == .jit)
 
         let runner = config.runners[0]
         #expect(runner.warm == 1)

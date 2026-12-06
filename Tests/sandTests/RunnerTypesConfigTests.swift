@@ -232,4 +232,23 @@ struct RunnerTypesConfigTests {
         #expect(scheduled.map { $0.runnerConfig.provisioner.github?.runnerName } == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
         #expect(config.routes().allSatisfy { $0.labels.contains($0.name) && !$0.labels.contains("ec2-1-mac") })
     }
+
+    @Test func aLinesRegistrationReplacesTheEntrysForItsVMs() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other } } }
+        github:
+          - appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios, platform]
+            overrides:
+              - { runnerType: mac, organizations: [ios], warm: 1, registration: token }
+              - { runnerType: mac, organizations: [platform], warm: 1 }
+              - { runnerType: box, registration: jit }
+        """)
+
+        #expect(config.warmRouteRunners().map { $0.config.provisioner.github?.registration } == [.token, nil])
+        #expect(try ScheduledRoute.routes(config: config).map { $0.runnerConfig.provisioner.github?.registration } == [.token, nil, .jit])
+    }
 }

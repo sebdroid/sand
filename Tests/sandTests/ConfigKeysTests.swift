@@ -122,6 +122,20 @@ struct ConfigKeysTests {
         ])
     }
 
+    @Test func anOverridesLinesRegistrationIsAKnownKey() throws {
+        let yaml = """
+        github:
+          - name: work
+            appId: 42
+            overrides:
+              - { runnerType: mac, warm: 1, registration: token }
+              - { runnerType: box, warm: 1, registraton: token }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "github work: overrides[1] (box): unknown key 'registraton'; did you mean 'registration'?"),
+        ])
+    }
+
     @Test func mergedAnchorKeysCountAsWritten() throws {
         let yaml = runner + """
 

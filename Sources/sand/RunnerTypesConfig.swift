@@ -91,6 +91,7 @@ extension Config {
             let warm: Int?
             let maxRunners: Int?
             let idleTimeout: String?
+            let registration: GitHubProvisionerConfig.Registration?
 
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -102,10 +103,16 @@ extension Config {
                 warm = try container.decodeIfPresent(Int.self, forKey: .warm)
                 maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
                 idleTimeout = try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+                registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
             }
 
             private enum CodingKeys: String, CodingKey {
-                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout
+                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout, registration
+            }
+
+            var keepsEveryVMWarm: Bool {
+                let warm = warm ?? 0
+                return warm > 0 && (maxRunners ?? warm) <= warm
             }
 
             // Setting either target list narrows the line to what it names; leaving both out covers the server's.
