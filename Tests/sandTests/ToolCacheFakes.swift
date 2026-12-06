@@ -255,16 +255,22 @@ final class FakeDiskutil: ProcessRunning, @unchecked Sendable {
 }
 
 /// Holds an flock on a file as an attached disk image might, until released.
-final class HeldLock: @unchecked Sendable {
-    private let descriptor: Int32
+final class HeldLock: Sendable {
+    private let descriptor: Mutex<Int32?>
 
     init(_ path: String) {
-        descriptor = open(path, O_RDONLY)
-        flock(descriptor, LOCK_EX)
+        let opened = open(path, O_RDONLY | O_CLOEXEC)
+        flock(opened, LOCK_EX)
+        descriptor = Mutex(opened >= 0 ? opened : nil)
     }
 
+    // Only the first release closes: the number is free again after it, and a second close would close a file that
+    // another test running at the same time has just opened under it.
     func release() {
-        flock(descriptor, LOCK_UN)
-        close(descriptor)
+        guard let opened = descriptor.withLock({ held in defer { held = nil }; return held }) else {
+            return
+        }
+        flock(opened, LOCK_UN)
+        close(opened)
     }
 }

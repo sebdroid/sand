@@ -70,6 +70,10 @@ private func elapsed(since start: ContinuousClock.Instant) -> Duration {
     ContinuousClock.now - start
 }
 
+// A window no machine runs out of while the step it bounds takes its expected path, so a test that ends sooner than
+// half of it ended by that path, however busy the machine is.
+private let longWindow = Duration.seconds(3_600)
+
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct RunnerControlTests {
     @Test func aRunnerWithoutAJobIsNotTold() async throws {
@@ -112,7 +116,7 @@ struct RunnerControlTests {
         _ = try await started(control, host: host)
         #expect(await control.holdForStop())
 
-        #expect(await control.endJob(by: .now + .seconds(20)) == .reported)
+        #expect(await control.endJob(by: .now + longWindow) == .reported)
         #expect(!listener.terminated)
         let tell = try #require(host.execArguments.first)
         let start = try #require(host.startArguments.first)
@@ -154,13 +158,13 @@ struct RunnerControlTests {
         #expect(await control.holdForStop())
 
         let start = ContinuousClock.now
-        #expect(await control.endJob(by: .now + .seconds(40)) == .notTold)
-        #expect(elapsed(since: start) < .seconds(20))
+        #expect(await control.endJob(by: .now + longWindow) == .notTold)
+        #expect(elapsed(since: start) < longWindow / 2)
         #expect(lines.count("cannot tell the runner on slot to stop: \(reason); stopping the VM anyway") == 1)
     }
 
     // An exec that never answers is cut at its own bound, or at the deadline when that comes first.
-    @Test(arguments: [(0.2, Duration.seconds(40)), (30, .milliseconds(200))])
+    @Test(arguments: [(0.2, longWindow), (longWindow / .seconds(1), .milliseconds(200))])
     func aTellThatHangsIsBounded(tellLimit: TimeInterval, window: Duration) async throws {
         let listener = FakeListener(log: EventLog())
         let host = TellHost(session: { listener.handle($0) }, answer: {
@@ -173,7 +177,7 @@ struct RunnerControlTests {
 
         let start = ContinuousClock.now
         #expect(await control.endJob(by: .now + window) == .notTold)
-        #expect(elapsed(since: start) < .seconds(20))
+        #expect(elapsed(since: start) < longWindow / 2)
     }
 
     // pkill exits 1 when nothing matched: a listener that has just exited ends its session at once, and otherwise
@@ -188,8 +192,8 @@ struct RunnerControlTests {
         #expect(await control.holdForStop())
 
         let start = ContinuousClock.now
-        #expect(await control.endJob(by: .now + .seconds(40)) == .notTold)
-        #expect(elapsed(since: start) < .seconds(20))
+        #expect(await control.endJob(by: .now + longWindow) == .notTold)
+        #expect(elapsed(since: start) < longWindow / 2)
         #expect(lines.count("no Runner.Listener process found on slot; stopping the VM anyway") == 1)
 
         let ending = FakeListener(log: EventLog())
@@ -199,7 +203,7 @@ struct RunnerControlTests {
         ending.print(jobEndedLine)
         ending.end(exitCode: 0)
         #expect(await other.holdForStop())
-        #expect(await other.endJob(by: .now + .seconds(20)) == .reported)
+        #expect(await other.endJob(by: .now + longWindow) == .reported)
     }
 
     // run-helper.sh exits 0 for most of the listener's codes, so only the listener's own line counts.
@@ -217,7 +221,7 @@ struct RunnerControlTests {
         _ = try await started(control, host: host)
         #expect(await control.holdForStop())
 
-        #expect(await control.endJob(by: .now + .seconds(20)) == .notReported)
+        #expect(await control.endJob(by: .now + longWindow) == .notReported)
     }
 
     @Test func aHeldSessionThatTheLoopLetGoOfIsStillTold() async throws {
@@ -232,7 +236,7 @@ struct RunnerControlTests {
         #expect(await control.holdForStop())
         await control.clearProvisioningHandle(handle)
 
-        #expect(await control.endJob(by: .now + .seconds(20)) == .reported)
+        #expect(await control.endJob(by: .now + longWindow) == .reported)
         #expect(host.execArguments.count == 1)
     }
 

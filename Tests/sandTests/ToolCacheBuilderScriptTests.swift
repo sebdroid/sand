@@ -103,22 +103,18 @@ private final class BuilderTree {
     }
 
     /// A tarball in the share made from a folder of files, each path relative to the tarball's root.
-    func tarball(_ name: String, _ files: [String: String]) throws {
+    func tarball(_ name: String, _ files: [String: String]) async throws {
         let source = try TemporaryFolders.make("tarball")
         for (path, contents) in files {
             try file(source.appendingPathComponent(path), contents, executable: path.hasSuffix(".sh") || path.contains("/bin/"))
         }
         let destination = share.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = ["-czf", destination.path, "-C", source.path] + files.keys.sorted()
-        try process.run()
-        process.waitUntilExit()
+        _ = try await runChild("/usr/bin/tar", ["-czf", destination.path, "-C", source.path] + files.keys.sorted())
     }
 
-    func nodeTarball(_ version: String = "24.23.0", setup: String? = nil) throws {
-        try tarball("node-\(version)-darwin-arm64.tar.gz", ["setup.sh": setup ?? """
+    func nodeTarball(_ version: String = "24.23.0", setup: String? = nil) async throws {
+        try await tarball("node-\(version)-darwin-arm64.tar.gz", ["setup.sh": setup ?? """
             #!/bin/bash
             d="$RUNNER_TOOL_CACHE/node/\(version)/arm64"
             mkdir -p "$d/bin"
@@ -131,9 +127,9 @@ private final class BuilderTree {
 
     /// Like the pkg's setup.sh: other patches of the minor lose their arm64 folder, the framework goes into
     /// /Library/Frameworks, and the entry links to it absolutely.
-    func pythonTarball(_ version: String = "3.12.10", python3: String = BuilderTree.workingPython) throws {
+    func pythonTarball(_ version: String = "3.12.10", python3: String = BuilderTree.workingPython) async throws {
         let minor = version.split(separator: ".").prefix(2).joined(separator: ".")
-        try tarball("python-\(version)-darwin-arm64.tar.gz", ["setup.sh": """
+        try await tarball("python-\(version)-darwin-arm64.tar.gz", ["setup.sh": """
             #!/bin/bash
             [ -d "$RUNNER_TOOL_CACHE/Python" ] && find "$RUNNER_TOOL_CACHE/Python" -name '\(minor).*' | while read v; do rm -rf "$v/arm64"; done
             fw="$SAND_TCB_ROOT/Library/Frameworks/Python.framework/Versions/\(minor)"
@@ -160,7 +156,7 @@ private final class BuilderTree {
 
     /// A Ruby that loads only from /Users/runner/hostedtoolcache, as GitHub's builds do. Each file of `loads` holds
     /// the paths it loads between NUL bytes, as a Mach-O file's load commands do, and `bin/ruby` holds them in a comment.
-    func rubyTarball(_ version: String = "3.4.7", ruby: String? = nil, gem: String = "#!/bin/bash\necho 3.6.9", loads: [String: [String]] = BuilderTree.currentBuild) throws {
+    func rubyTarball(_ version: String = "3.4.7", ruby: String? = nil, gem: String = "#!/bin/bash\necho 3.6.9", loads: [String: [String]] = BuilderTree.currentBuild) async throws {
         let script = ruby ?? """
             #!/bin/bash
             case "$0" in
@@ -174,7 +170,7 @@ private final class BuilderTree {
         }
         let comment = (loads["bin/ruby"] ?? []).map { "# \($0)\n" }.joined()
         files["arm64/bin/ruby"] = script.replacingOccurrences(of: "#!/bin/bash\n", with: "#!/bin/bash\n" + comment)
-        try tarball("ruby-\(version)-darwin-arm64.tar.gz", files)
+        try await tarball("ruby-\(version)-darwin-arm64.tar.gz", files)
         plan.append("ruby\tRuby\t\(version)\truby-\(version)-darwin-arm64.tar.gz\tRuby")
     }
 
@@ -203,7 +199,7 @@ private final class BuilderTree {
     }
 
     @discardableResult
-    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], afterResizeKB: String = "99999999") throws -> Result {
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], afterResizeKB: String = "99999999") async throws -> Result {
         if writesShare {
             try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
             try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
@@ -255,34 +251,17 @@ private final class BuilderTree {
             environment["SAND_TCB_LINE"] = String(line)
         }
         environment.merge(extraEnvironment) { $1 }
-        let stdout = root.appendingPathComponent("stdout")
-        let stderr = root.appendingPathComponent("stderr")
-        FileManager.default.createFile(atPath: stdout.path, contents: nil)
-        FileManager.default.createFile(atPath: stderr.path, contents: nil)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path]
-        process.currentDirectoryURL = root
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = try FileHandle(forWritingTo: stdout)
-        process.standardError = try FileHandle(forWritingTo: stderr)
-        try process.run()
-        process.waitUntilExit()
-        return Result(exitCode: process.terminationStatus, stdout: read(stdout) ?? "", stderr: read(stderr) ?? "")
+        let run = try await runChild("/usr/bin/env", ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path], in: root)
+        return Result(exitCode: run.status, stdout: run.stdout, stderr: run.stderr)
     }
 }
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ToolCacheBuilderScriptTests {
-    @Test func theScriptIsValidBash() throws {
+    @Test func theScriptIsValidBash() async throws {
         let file = try TemporaryFolders.make("script").appendingPathComponent("builder.sh")
         try Data(ToolCacheBuilderGuest.script.utf8).write(to: file)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-n", file.path]
-        try process.run()
-        process.waitUntilExit()
-        #expect(process.terminationStatus == 0)
+        #expect(try await runChild("/bin/bash", ["-n", file.path]).status == 0)
     }
 
     @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
@@ -292,9 +271,9 @@ struct ToolCacheBuilderScriptTests {
 
     // MARK: prepare
 
-    @Test func prepareTakesTheVolumeTurnsSpotlightOffAndReportsTheGuest() throws {
+    @Test func prepareTakesTheVolumeTurnsSpotlightOffAndReportsTheGuest() async throws {
         let t = try BuilderTree()
-        let result = try t.run("prepare")
+        let result = try await t.run("prepare")
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.recordedCalls.contains("sudo -n chown \(getuid()):\(getgid()) \(t.volume.path)"))
@@ -307,47 +286,47 @@ struct ToolCacheBuilderScriptTests {
         #expect(!t.recordedCalls.contains { $0.contains("resizeContainer") })
     }
 
-    @Test func withoutSudoTheBuildStopsWith13() throws {
+    @Test func withoutSudoTheBuildStopsWith13() async throws {
         let t = try BuilderTree()
-        #expect(try t.run("prepare", sudo: .refused).exitCode == 13)
+        await #expect(try t.run("prepare", sudo: .refused).exitCode == 13)
     }
 
-    @Test func aMissingShareStopsWith7() throws {
+    @Test func aMissingShareStopsWith7() async throws {
         let t = try BuilderTree()
         t.writesShare = false
-        #expect(try t.run("prepare").exitCode == 7)
+        await #expect(try t.run("prepare").exitCode == 7)
     }
 
-    @Test func aVolumeThatDoesNotMountStopsWith3AfterDiskutilTried() throws {
+    @Test func aVolumeThatDoesNotMountStopsWith3AfterDiskutilTried() async throws {
         let t = try BuilderTree(mounted: false)
-        let result = try t.run("prepare", diskutil: #"[ "$1" = mount ] && exit 1; exit 0"#)
+        let result = try await t.run("prepare", diskutil: #"[ "$1" = mount ] && exit 1; exit 0"#)
         #expect(result.exitCode == 3)
         #expect(t.recordedCalls.contains("diskutil mount SandToolCache"))
         #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil mount SandToolCache"))
     }
 
-    @Test func aVolumeThatDiskutilMountsIsUsed() throws {
+    @Test func aVolumeThatDiskutilMountsIsUsed() async throws {
         let t = try BuilderTree(mounted: false)
-        let result = try t.run("prepare", diskutil: #"[ "$1" = mount ] && touch '\#(t.mountedFlag.path)'; exit 0"#)
+        let result = try await t.run("prepare", diskutil: #"[ "$1" = mount ] && touch '\#(t.mountedFlag.path)'; exit 0"#)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(result.has("SAND_TCB volume mounted=diskutil waited=0s"))
     }
 
-    @Test func aVolumeThatAlreadyHoldsACacheStopsWith4() throws {
+    @Test func aVolumeThatAlreadyHoldsACacheStopsWith4() async throws {
         let t = try BuilderTree()
         try t.file(t.volume.appendingPathComponent(".sand-tool-cache"), "1\n")
-        #expect(try t.run("prepare").exitCode == 4)
+        await #expect(try t.run("prepare").exitCode == 4)
     }
 
-    @Test func aChownThatDoesNotTakeStopsWith5() throws {
+    @Test func aChownThatDoesNotTakeStopsWith5() async throws {
         let t = try BuilderTree()
-        #expect(try t.run("prepare", statUID: "0").exitCode == 5)
+        await #expect(try t.run("prepare", statUID: "0").exitCode == 5)
     }
 
-    @Test func aShortBuilderDiskIsRepairedThenGrown() throws {
+    @Test func aShortBuilderDiskIsRepairedThenGrown() async throws {
         let t = try BuilderTree()
         try t.file(t.freeFile, "10")
-        let result = try t.run("prepare")
+        let result = try await t.run("prepare")
         #expect(result.exitCode == 0, "\(result.stderr)")
         let calls = t.recordedCalls
         let repair = try #require(calls.firstIndex(of: "sudo -n \(t.root.path)/stubs/diskutil repairDisk disk0"))
@@ -356,18 +335,18 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB grew disk0s2"))
     }
 
-    @Test func aDiskThatStaysShortStopsWith6() throws {
+    @Test func aDiskThatStaysShortStopsWith6() async throws {
         let t = try BuilderTree()
         try t.file(t.freeFile, "10")
-        let result = try t.run("prepare", afterResizeKB: "20")
+        let result = try await t.run("prepare", afterResizeKB: "20")
         #expect(result.exitCode == 6)
         #expect(result.stderr.contains("the builder's own disk has 0 MB free"))
     }
 
-    @Test func aContainerThatIsNotTheLastPartitionIsNotGrown() throws {
+    @Test func aContainerThatIsNotTheLastPartitionIsNotGrown() async throws {
         let t = try BuilderTree()
         try t.file(t.freeFile, "10")
-        let result = try t.run("prepare", partitions: ["disk0s1", "disk0s2", "disk0s3"])
+        let result = try await t.run("prepare", partitions: ["disk0s1", "disk0s2", "disk0s3"])
         #expect(result.exitCode == 6)
         #expect(result.stderr.contains("disk0s3 follows its APFS container disk0s2"))
         #expect(!t.recordedCalls.contains { $0.contains("repairDisk") })
@@ -375,10 +354,10 @@ struct ToolCacheBuilderScriptTests {
 
     // MARK: tools
 
-    @Test func nodeIsInstalledBySetupShOntoTheVolumeAndChecked() throws {
+    @Test func nodeIsInstalledBySetupShOntoTheVolumeAndChecked() async throws {
         let t = try BuilderTree()
-        try t.nodeTarball()
-        let result = try t.run("tool", line: 1)
+        try await t.nodeTarball()
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.exists(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete")))
         #expect(result.stdout.contains("SAND_TCB installed Node 24.23.0 "))
@@ -386,42 +365,42 @@ struct ToolCacheBuilderScriptTests {
         #expect(leftover.isEmpty)
     }
 
-    @Test func aFailingSetupShStopsWith8NamingTheTool() throws {
+    @Test func aFailingSetupShStopsWith8NamingTheTool() async throws {
         let t = try BuilderTree()
-        try t.nodeTarball(setup: "#!/bin/bash\necho starting\necho 'curl: (6) could not resolve host'\nexit 1")
-        let result = try t.run("tool", line: 1)
+        try await t.nodeTarball(setup: "#!/bin/bash\necho starting\necho 'curl: (6) could not resolve host'\nexit 1")
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 8)
         #expect(result.stderr.contains("Node 24.23.0: setup.sh failed: curl: (6) could not resolve host"))
     }
 
-    @Test func aFailingPythonSetupSaysThatTheBuilderNeedsPyPI() throws {
+    @Test func aFailingPythonSetupSaysThatTheBuilderNeedsPyPI() async throws {
         let t = try BuilderTree()
-        try t.tarball("python-3.12.10-darwin-arm64.tar.gz", ["setup.sh": "#!/bin/bash\necho 'ERROR: Could not find a version that satisfies the requirement pip'\nexit 1"])
+        try await t.tarball("python-3.12.10-darwin-arm64.tar.gz", ["setup.sh": "#!/bin/bash\necho 'ERROR: Could not find a version that satisfies the requirement pip'\nexit 1"])
         t.plan.append("setup\tPython\t3.12.10\tpython-3.12.10-darwin-arm64.tar.gz\tPython")
-        let result = try t.run("tool", line: 1)
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 8)
         #expect(result.stderr.contains("so the builder needs HTTPS to pypi.org and files.pythonhosted.org"))
     }
 
-    @Test func aNodeThatPrintsAnotherVersionStopsWith8() throws {
+    @Test func aNodeThatPrintsAnotherVersionStopsWith8() async throws {
         let t = try BuilderTree()
-        try t.nodeTarball(setup: """
+        try await t.nodeTarball(setup: """
             #!/bin/bash
             d="$RUNNER_TOOL_CACHE/node/24.23.0/arm64"; mkdir -p "$d/bin"
             printf '#!/bin/bash\\necho v1.0.0\\n' > "$d/bin/node"; chmod +x "$d/bin/node"
             touch "$RUNNER_TOOL_CACHE/node/24.23.0/arm64.complete"
             """)
-        let result = try t.run("tool", line: 1)
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 8)
         #expect(result.stderr.contains("node --version printed v1.0.0"))
     }
 
     // MARK: Ruby
 
-    @Test func aBuildThatLoadsGmpOpenSSL4AndLibyamlIsKeptWhenAllThreeExist() throws {
+    @Test func aBuildThatLoadsGmpOpenSSL4AndLibyamlIsKeptWhenAllThreeExist() async throws {
         let t = try BuilderTree()
-        try t.rubyTarball()
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball()
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
         #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
@@ -430,40 +409,40 @@ struct ToolCacheBuilderScriptTests {
     }
 
     @Test(arguments: [("gmp", [BuilderTree.libyaml] + BuilderTree.openSSL4), ("libyaml", [BuilderTree.gmp] + BuilderTree.openSSL4), ("openssl@4", [BuilderTree.gmp, BuilderTree.libyaml, BuilderTree.openSSL4[0]])])
-    func aBuildIsSkippedNamingTheFormulaThatIsMissing(missing: String, homebrew: [String]) throws {
+    func aBuildIsSkippedNamingTheFormulaThatIsMissing(missing: String, homebrew: [String]) async throws {
         let t = try BuilderTree(homebrew: homebrew)
-        try t.rubyTarball()
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball()
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
         #expect(result.has("SAND_TCB skipped Ruby 3.4.7 needs Homebrew \(missing), which this builder does not have"))
         #expect(!t.recordedCalls.contains { $0.contains("mkdir") })
     }
 
-    @Test func everyMissingFormulaIsNamed() throws {
+    @Test func everyMissingFormulaIsNamed() async throws {
         let t = try BuilderTree(homebrew: [BuilderTree.libyaml])
-        try t.rubyTarball()
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball()
+        let result = try await t.run("tool", line: 1)
         #expect(result.has("SAND_TCB skipped Ruby 3.4.7 needs Homebrew gmp and openssl@4, which this builder does not have"))
     }
 
-    @Test func aBuildThatLoadsOpenSSL3AndReadlineIsNotGatedOnGmp() throws {
+    @Test func aBuildThatLoadsOpenSSL3AndReadlineIsNotGatedOnGmp() async throws {
         let t = try BuilderTree(homebrew: [BuilderTree.libyaml, BuilderTree.readline] + BuilderTree.openSSL3)
-        try t.rubyTarball("3.2.11", loads: BuilderTree.olderBuild)
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball("3.2.11", loads: BuilderTree.olderBuild)
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.2.11/arm64.complete")))
         #expect(result.has("SAND_TCB needs Ruby 3.2.11 libyaml openssl@3 readline"))
     }
 
-    @Test func withoutUsersRunnerTheFolderIsMadeWithSudoAndGivenToTheUser() throws {
+    @Test func withoutUsersRunnerTheFolderIsMadeWithSudoAndGivenToTheUser() async throws {
         let t = try BuilderTree(runnerHome: false)
         let users = t.root.appendingPathComponent("Users")
         try FileManager.default.createDirectory(at: users, withIntermediateDirectories: true)
         chmod(users.path, 0o555)
         defer { chmod(users.path, 0o755) }
-        try t.rubyTarball()
-        let result = try t.run("tool", line: 1, sudo: .asRoot)
+        try await t.rubyTarball()
+        let result = try await t.run("tool", line: 1, sudo: .asRoot)
         #expect(result.exitCode == 0, "\(result.stderr)")
         let folder = t.runnerToolCache.appendingPathComponent("Ruby").path
         #expect(t.recordedCalls.contains("sudo -n mkdir -p \(folder)"))
@@ -471,46 +450,46 @@ struct ToolCacheBuilderScriptTests {
         #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
     }
 
-    @Test func aUsersRunnerTheBuilderCannotWriteGetsTheFolderWithSudo() throws {
+    @Test func aUsersRunnerTheBuilderCannotWriteGetsTheFolderWithSudo() async throws {
         let t = try BuilderTree()
         let runner = t.root.appendingPathComponent("Users/runner")
         chmod(runner.path, 0o555)
         defer { chmod(runner.path, 0o755) }
-        try t.rubyTarball()
-        let result = try t.run("tool", line: 1, sudo: .asRoot)
+        try await t.rubyTarball()
+        let result = try await t.run("tool", line: 1, sudo: .asRoot)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.recordedCalls.contains("sudo -n mkdir -p \(t.runnerToolCache.path)/Ruby"))
         #expect(t.exists(t.toolCache.appendingPathComponent("Ruby/3.4.7/arm64.complete")))
     }
 
-    @Test func withoutUsersRunnerOrSudoRubyIsSkippedAndTheNextToolInstalls() throws {
+    @Test func withoutUsersRunnerOrSudoRubyIsSkippedAndTheNextToolInstalls() async throws {
         let t = try BuilderTree(runnerHome: false)
         let users = t.root.appendingPathComponent("Users")
         try FileManager.default.createDirectory(at: users, withIntermediateDirectories: true)
         chmod(users.path, 0o555)
         defer { chmod(users.path, 0o755) }
-        try t.rubyTarball()
-        try t.nodeTarball()
-        let ruby = try t.run("tool", line: 1, sudo: .refused)
+        try await t.rubyTarball()
+        try await t.nodeTarball()
+        let ruby = try await t.run("tool", line: 1, sudo: .refused)
         #expect(ruby.exitCode == 0, "\(ruby.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
         #expect(ruby.has("SAND_TCB skipped Ruby 3.4.7 cannot make /Users/runner/hostedtoolcache/Ruby, even with sudo -n, and GitHub's Ruby builds run only from there"))
-        let node = try t.run("tool", line: 2, sudo: .refused)
+        let node = try await t.run("tool", line: 2, sudo: .refused)
         #expect(node.exitCode == 0, "\(node.stderr)")
         #expect(t.exists(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete")))
     }
 
     @Test(arguments: ["openssl", "psych", "zlib"])
-    func aRubyWhoseExtensionCannotLoadIsRemovedAndSkippedWithTheFirstLineOfTheError(_ library: String) throws {
+    func aRubyWhoseExtensionCannotLoadIsRemovedAndSkippedWithTheFirstLineOfTheError(_ library: String) async throws {
         let t = try BuilderTree()
-        try t.rubyTarball(ruby: """
+        try await t.rubyTarball(ruby: """
             #!/bin/bash
             case " $* " in
               *" -r\(library) "*) echo "<internal:require>:136:in 'require': cannot load such file -- \(library) (LoadError)" >&2; echo "\tfrom -e:1" >&2; exit 1 ;;
             esac
             printf 3.4.7
             """)
-        let result = try t.run("tool", line: 1)
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
         #expect(t.target(t.runnerToolCache.appendingPathComponent("Ruby/3.4.7")) == nil)
@@ -518,35 +497,35 @@ struct ToolCacheBuilderScriptTests {
         #expect(!result.stdout.contains("from -e:1"))
     }
 
-    @Test func aGemThatDoesNotRunThroughItsFirstLineSkipsTheVersion() throws {
+    @Test func aGemThatDoesNotRunThroughItsFirstLineSkipsTheVersion() async throws {
         let t = try BuilderTree()
-        try t.rubyTarball(gem: "#!/bin/bash\necho 'bad interpreter: no such file' >&2\nexit 126")
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball(gem: "#!/bin/bash\necho 'bad interpreter: no such file' >&2\nexit 126")
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!t.exists(t.toolCache.appendingPathComponent("Ruby")))
         #expect(result.has("SAND_TCB skipped Ruby 3.4.7 gem --version does not run: bad interpreter: no such file"))
     }
 
-    @Test func aRubyThatDoesNotRunIsSkipped() throws {
+    @Test func aRubyThatDoesNotRunIsSkipped() async throws {
         let t = try BuilderTree()
-        try t.rubyTarball(ruby: "#!/bin/bash\necho 'dyld: missing symbol' >&2\nexit 1")
-        let result = try t.run("tool", line: 1)
+        try await t.rubyTarball(ruby: "#!/bin/bash\necho 'dyld: missing symbol' >&2\nexit 1")
+        let result = try await t.run("tool", line: 1)
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(result.has("SAND_TCB skipped Ruby 3.4.7 does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: dyld: missing symbol"))
     }
 
     // MARK: Python
 
-    @Test func theBuildersOwnFrameworkGoesAsideAndEveryBuiltVersionIsCopiedAndChecked() throws {
+    @Test func theBuildersOwnFrameworkGoesAsideAndEveryBuiltVersionIsCopiedAndChecked() async throws {
         let t = try BuilderTree()
         try t.file(t.frameworks.appendingPathComponent("Python.framework/Versions/3.12/bin/python3"), "the base image's python")
-        try t.pythonTarball("3.12.10")
-        try t.pythonTarball("3.13.5")
-        #expect(try t.run("tool", line: 1).exitCode == 0)
-        #expect(try t.run("tool", line: 2).exitCode == 0)
+        try await t.pythonTarball("3.12.10")
+        try await t.pythonTarball("3.13.5")
+        await #expect(try t.run("tool", line: 1).exitCode == 0)
+        await #expect(try t.run("tool", line: 2).exitCode == 0)
         #expect(t.read(t.frameworks.appendingPathComponent("Python.framework.sand-aside/Versions/3.12/bin/python3")) == "the base image's python")
 
-        let result = try t.run("python")
+        let result = try await t.run("python")
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         let volumeFramework = t.volume.appendingPathComponent("Library/Frameworks/Python.framework")
@@ -559,23 +538,23 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB python 3.13.5 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15"))
     }
 
-    @Test func aPythonThatDoesNotRunFromTheVolumeStopsWith9() throws {
+    @Test func aPythonThatDoesNotRunFromTheVolumeStopsWith9() async throws {
         let t = try BuilderTree()
-        try t.pythonTarball(python3: "#!/bin/bash\necho 'ModuleNotFoundError: No module named _ssl' >&2\nexit 1")
-        #expect(try t.run("tool", line: 1).exitCode == 0)
-        let result = try t.run("python")
+        try await t.pythonTarball(python3: "#!/bin/bash\necho 'ModuleNotFoundError: No module named _ssl' >&2\nexit 1")
+        await #expect(try t.run("tool", line: 1).exitCode == 0)
+        let result = try await t.run("python")
         #expect(result.exitCode == 9)
         #expect(result.stderr.contains("Python 3.12.10 does not run from the volume: ModuleNotFoundError: No module named _ssl"))
     }
 
     // MARK: Action archives
 
-    @Test func theReleaseIsUnpackedRemovalsIgnoreCaseAndAdditionsAreCopied() throws {
+    @Test func theReleaseIsUnpackedRemovalsIgnoreCaseAndAdditionsAreCopied() async throws {
         let t = try BuilderTree()
-        try t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a", "actions_cache/bbb.tar.gz": "b", "github_codeql-action/ccc.tar.gz": "c"])
-        try t.tarball("actions/ruby_setup-ruby-ddd.tar.gz", ["setup-ruby/action.yml": "name: x"])
+        try await t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a", "actions_cache/bbb.tar.gz": "b", "github_codeql-action/ccc.tar.gz": "c"])
+        try await t.tarball("actions/ruby_setup-ruby-ddd.tar.gz", ["setup-ruby/action.yml": "name: x"])
         t.actions = ["release\taction-versions.tar.gz", "remove\tgithub_codeql-action", "add\truby_setup-ruby\tddd\tactions/ruby_setup-ruby-ddd.tar.gz", "expect\t3"]
-        let result = try t.run("actions")
+        let result = try await t.run("actions")
         #expect(result.exitCode == 0, "\(result.stderr)")
         let archives = t.volume.appendingPathComponent("actionarchivecache")
         #expect(t.exists(archives.appendingPathComponent("actions_checkout/aaa.tar.gz")))
@@ -584,19 +563,19 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB actions repositories=3 archives=3"))
     }
 
-    @Test func fewerArchivesThanExpectedStopsWith10() throws {
+    @Test func fewerArchivesThanExpectedStopsWith10() async throws {
         let t = try BuilderTree()
-        try t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a"])
+        try await t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a"])
         t.actions = ["release\taction-versions.tar.gz", "expect\t5"]
-        #expect(try t.run("actions").exitCode == 10)
+        await #expect(try t.run("actions").exitCode == 10)
     }
 
     // MARK: finish
 
-    @Test func finishWritesTheMarkerLastWithTheUIDAndUnmounts() throws {
+    @Test func finishWritesTheMarkerLastWithTheUIDAndUnmounts() async throws {
         let t = try BuilderTree()
         try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete"))
-        let result = try t.run("finish")
+        let result = try await t.run("finish")
         #expect(result.exitCode == 0, "\(result.stderr)")
         let marker = try #require(t.read(t.volume.appendingPathComponent(".sand-tool-cache")))
         #expect(marker.hasPrefix("1\nuid=\(getuid())\nbuilt="))
@@ -606,9 +585,9 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB foreign 0"))
     }
 
-    @Test func aVolumeThatStaysMountedStopsWith12() throws {
+    @Test func aVolumeThatStaysMountedStopsWith12() async throws {
         let t = try BuilderTree()
-        let result = try t.run("finish", diskutil: #"[ "$1" = unmount ] && touch '\#(t.mountedFlag.path)'; exit 1"#)
+        let result = try await t.run("finish", diskutil: #"[ "$1" = unmount ] && touch '\#(t.mountedFlag.path)'; exit 1"#)
         #expect(result.exitCode == 12)
     }
 

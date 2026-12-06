@@ -4,17 +4,25 @@ import Synchronization
 import Testing
 @testable import sand
 
-/// The limit only catches a hang: it is far beyond what any wait here needs, so a busy machine makes a passing test
-/// slower, never a failure.
+/// The limit only catches a hang, so a busy machine must make a passing test slower, never a failure. The suite starts
+/// every test at once, and a loaded run lasts longer than any fixed limit, so the limit counts only the time the waiter
+/// had: its checks and the pauses it asked for, but not how late a pause ended. A process too busy to wake the waiter
+/// on time is too busy to run the awaited work on time either.
 func eventually(within limit: Duration = .seconds(30), every interval: Duration = .milliseconds(2), _ condition: () async throws -> Bool) async throws -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while !(try await condition()) {
-        guard ContinuousClock.now < deadline else {
+    let clock = ContinuousClock()
+    var had = Duration.zero
+    while true {
+        let checked = clock.now
+        if try await condition() {
+            return true
+        }
+        had += clock.now - checked
+        guard had < limit else {
             return false
         }
         try await Task.sleep(for: interval)
+        had += interval
     }
-    return true
 }
 
 func waitUntil(

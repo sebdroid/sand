@@ -477,7 +477,7 @@ private struct BusySlot {
         host.onTart("stop") { [listener] arguments in
             let timeout = arguments.firstIndex(of: "--timeout").map { arguments[$0 + 1] } ?? "none"
             if stopWaitsForDeregistration {
-                let deregistered = (try? await eventually(within: .seconds(5)) { log.count("DELETE \(name)") > 0 }) ?? false
+                let deregistered = (try? await eventually { log.count("DELETE \(name)") > 0 }) ?? false
                 log.append("tart stop \(name) deregistered first: \(deregistered)")
             }
             log.append("tart stop \(arguments.dropFirst().first ?? "") after the session \(listener.ended ? "ended" : "still ran") with timeout \(timeout)")

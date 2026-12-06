@@ -127,27 +127,38 @@ struct BoundedOutputTests {
         #expect(result?.stdout.utf8.count == total)
     }
 
-    // A blocking write would hold a cooperative thread until the drain's handler reads, so the end is non-blocking.
     @Test func drainStaysBoundedWhileReading() async throws {
         let pipe = Pipe()
         let drain = PipeDrain(pipe: pipe, limit: 1000)
         let total = 4 << 20
         let writer = pipe.fileHandleForWriting.fileDescriptor
         try #require(fcntl(writer, F_SETFL, fcntl(writer, F_GETFL) | O_NONBLOCK) == 0)
-        let chunk = [UInt8](repeating: UInt8(ascii: "q"), count: 64 << 10)
-        var written = 0
-        var largestBuffer = 0
-        try await waitUntil("the drain to read \(total) bytes", every: .milliseconds(1)) {
-            while written < total {
-                let count = chunk.withUnsafeBytes { Darwin.write(writer, $0.baseAddress, min($0.count, total - written)) }
-                guard count > 0 else {
-                    break
+        // The writer has a thread of its own and waits on the pipe, so the copy goes at the drain's pace, and a drain that
+        // stops reading for a whole minute or closes the pipe ends it early. The end is non-blocking because poll only
+        // promises room for some of a chunk.
+        let (written, largestBuffer) = await withCheckedContinuation { continuation in
+            Thread {
+                let chunk = [UInt8](repeating: UInt8(ascii: "q"), count: 64 << 10)
+                var written = 0
+                var largest = 0
+                while written < total {
+                    var room = pollfd(fd: writer, events: Int16(POLLOUT), revents: 0)
+                    guard poll(&room, 1, 60_000) > 0 else {
+                        break
+                    }
+                    let count = chunk.withUnsafeBytes { Darwin.write(writer, $0.baseAddress, min($0.count, total - written)) }
+                    guard count >= 0 || errno == EAGAIN || errno == EINTR else {
+                        break
+                    }
+                    if count > 0 {
+                        written += count
+                        largest = max(largest, drain.bufferedByteCount)
+                    }
                 }
-                written += count
-                largestBuffer = max(largestBuffer, drain.bufferedByteCount)
-            }
-            return written == total
+                continuation.resume(returning: (written, largest))
+            }.start()
         }
+        #expect(written == total)
         #expect(largestBuffer <= 2000)
         try pipe.fileHandleForWriting.close()
         #expect(drain.finish() == droppedNote(total - 1000) + String(repeating: "q", count: 1000))

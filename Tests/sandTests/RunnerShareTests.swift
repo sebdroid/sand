@@ -116,20 +116,9 @@ struct RunnerShareTests {
         let stderr: String
     }
 
-    private func runScript(_ script: String, environment: [String: String]) throws -> ScriptRun {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", script]
-        process.environment = environment
-        let output = Pipe()
-        let errors = Pipe()
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        return ScriptRun(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+    private func runScript(_ script: String, environment: [String: String]) async throws -> ScriptRun {
+        let run = try await runChild("/bin/bash", ["-c", script], environment: environment)
+        return ScriptRun(status: run.status, stdout: run.stdout, stderr: run.stderr)
     }
 
     private func home() throws -> URL {
@@ -192,7 +181,7 @@ struct RunnerShareTests {
             path = tools.path + ":" + path
         }
 
-        let run = try runScript(RunnerShare.assembleCommand(guest: .macos, attachment: .defaultTag, sharePath: share, waitSeconds: 0), environment: ["HOME": home.path, "PATH": path])
+        let run = try await runScript(RunnerShare.assembleCommand(guest: .macos, attachment: .defaultTag, sharePath: share, waitSeconds: 0), environment: ["HOME": home.path, "PATH": path])
 
         #expect(run.status == 0, "\(run.stderr)")
         #expect(run.stdout == "Runner assembled from the share after 0s\n")
@@ -225,22 +214,22 @@ struct RunnerShareTests {
         ((try? String(contentsOf: tools.appendingPathComponent("calls"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
     }
 
-    private func runOwnTag(_ tools: URL, share: String, mountPoint: String) throws -> ScriptRun {
+    private func runOwnTag(_ tools: URL, share: String, mountPoint: String) async throws -> ScriptRun {
         let path = tools.path + ":/usr/bin:/bin"
-        return try runScript(
+        return try await runScript(
             RunnerShare.assembleCommand(guest: .macos, sharePath: mountPoint, path: path),
             environment: ["HOME": try home().path, "PATH": path, "TREE": share]
         )
     }
 
-    @Test func theOwnTagScriptMountsTheTagReadOnlyWithoutRootAndLinksTheRunner() throws {
+    @Test func theOwnTagScriptMountsTheTagReadOnlyWithoutRootAndLinksTheRunner() async throws {
         let share = try makeShareTree()
         let mountPoint = TemporaryFolders.path("mount").appendingPathComponent("runner-cache").path
         let tools = try standIns(mountVirtiofs: "cp -pR \"$TREE/.\" \"$3\"")
 
         let path = tools.path + ":/usr/bin:/bin"
         let home = try home()
-        let run = try runScript(RunnerShare.assembleCommand(guest: .macos, sharePath: mountPoint, path: path), environment: ["HOME": home.path, "PATH": path, "TREE": share])
+        let run = try await runScript(RunnerShare.assembleCommand(guest: .macos, sharePath: mountPoint, path: path), environment: ["HOME": home.path, "PATH": path, "TREE": share])
 
         #expect(run.status == 0, "\(run.stderr)")
         #expect(run.stdout == "Runner assembled from the share\n")
@@ -248,46 +237,46 @@ struct RunnerShareTests {
         try expectLinkedRunner(home.appendingPathComponent("actions-runner").path, share: mountPoint)
     }
 
-    @Test func aMountedShareIsNotMountedAgain() throws {
+    @Test func aMountedShareIsNotMountedAgain() async throws {
         let share = try makeShareTree()
         let tools = try standIns(mounted: share, mountVirtiofs: "exit 1")
 
-        let run = try runOwnTag(tools, share: share, mountPoint: share)
+        let run = try await runOwnTag(tools, share: share, mountPoint: share)
 
         #expect(run.status == 0, "\(run.stderr)")
         #expect(calls(tools) == [])
     }
 
-    @Test func aTagThatIsNotAttachedExitsSeven() throws {
+    @Test func aTagThatIsNotAttachedExitsSeven() async throws {
         let share = try makeShareTree()
         let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: fs_tag sand-actions-runner not found\"; exit 1", sudo: "shift; exec \"$@\"")
 
         let mountPoint = TemporaryFolders.path("mount").path
 
-        let run = try runOwnTag(tools, share: share, mountPoint: mountPoint)
+        let run = try await runOwnTag(tools, share: share, mountPoint: mountPoint)
 
         #expect(run.status == 7)
         #expect(run.stderr == "mount_virtiofs: fs_tag sand-actions-runner not found\n")
         #expect(calls(tools) == ["mount_virtiofs -r sand-actions-runner \(mountPoint)"])
     }
 
-    @Test func aMountThatNeedsRootWithoutPasswordlessSudoExitsEight() throws {
+    @Test func aMountThatNeedsRootWithoutPasswordlessSudoExitsEight() async throws {
         let share = try makeShareTree()
         let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: Operation not permitted\"; exit 1")
 
-        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+        let run = try await runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
 
         #expect(run.status == 8)
         #expect(run.stderr == "mount_virtiofs: Operation not permitted\n")
         #expect(calls(tools).map { $0.split(separator: " ").prefix(2).joined(separator: " ") } == ["mount_virtiofs -r", "sudo -n"])
     }
 
-    @Test func aMountThatNeedsRootIsMountedWithSudo() throws {
+    @Test func aMountThatNeedsRootIsMountedWithSudo() async throws {
         let share = try makeShareTree()
         let mountPoint = TemporaryFolders.path("mount").appendingPathComponent("runner-cache").path
         let tools = try standIns(mountVirtiofs: "[ -n \"$AS_ROOT\" ] || { echo \"mount_virtiofs: Operation not permitted\"; exit 1; }; cp -pR \"$TREE/.\" \"$3\"", sudo: "shift; AS_ROOT=1 exec \"$@\"")
 
-        let run = try runOwnTag(tools, share: share, mountPoint: mountPoint)
+        let run = try await runOwnTag(tools, share: share, mountPoint: mountPoint)
 
         #expect(run.status == 0, "\(run.stderr)")
         #expect(calls(tools) == [
@@ -298,20 +287,20 @@ struct RunnerShareTests {
         ])
     }
 
-    @Test func aMountThatFailsAsRootExitsSix() throws {
+    @Test func aMountThatFailsAsRootExitsSix() async throws {
         let share = try makeShareTree()
         let tools = try standIns(mountVirtiofs: "echo \"mount_virtiofs: Invalid argument\"; exit 1", sudo: "shift; exec \"$@\"")
 
-        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+        let run = try await runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
 
         #expect(run.status == 6)
     }
 
-    @Test func aGuestWithoutMountVirtiofsExits127() throws {
+    @Test func aGuestWithoutMountVirtiofsExits127() async throws {
         let share = try makeShareTree()
         let tools = try standIns(mountVirtiofs: nil)
 
-        let run = try runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
+        let run = try await runOwnTag(tools, share: share, mountPoint: TemporaryFolders.path("mount").path)
 
         #expect(run.status == 127)
         #expect(run.stderr == "mount_virtiofs: command not found\n")
