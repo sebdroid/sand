@@ -84,8 +84,7 @@ struct ConfigChange: Equatable, Sendable {
         change.script = compare(old.script, new.script) { entry, index in
             entry.name.isEmpty ? "script[\(index)]" : entry.name
         }
-        let caches = { (config: Config) in config.toolCaches.entries.sorted { $0.key < $1.key }.map { ToolCacheChange(name: $0.key, entry: $0.value) } }
-        change.toolCaches = compare(caches(old), caches(new)) { cache, _ in cache.name }
+        change.toolCaches = compare(served(old.toolCaches), served(new.toolCaches)) { cache, _ in cache.name }
         change.pollInterval = old.pollInterval != new.pollInterval
         change.host = (old.host ?? HostConfig()) != (new.host ?? HostConfig())
         return change
@@ -95,6 +94,22 @@ struct ConfigChange: Equatable, Sendable {
     private struct ToolCacheChange: Equatable {
         let name: String
         let entry: Config.ToolCacheEntry
+    }
+
+    // Every config has the built-in cache, as it is when the map leaves it out, so an entry for it changes its
+    // definition, and only false takes it away.
+    private static func served(_ map: ToolCacheMap) -> [ToolCacheChange] {
+        var entries = map.entries
+        let builtIn = Config.ToolCacheCatalog.builtIn
+        switch entries[builtIn] {
+        case .off?:
+            entries[builtIn] = nil
+        case nil:
+            entries[builtIn] = .empty
+        default:
+            break
+        }
+        return entries.sorted { $0.key < $1.key }.map { ToolCacheChange(name: $0.key, entry: $0.value) }
     }
 
     // Entries keep the order of the new config; one whose key repeats is told apart by its position.

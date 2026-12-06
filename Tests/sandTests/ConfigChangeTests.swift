@@ -206,7 +206,22 @@ import Yams
         #expect(found.toolCaches == ConfigChange.Group(changed: ["legacy"]))
         #expect(found.runnerTypes == ConfigChange.Group(changed: ["mac"]))
         #expect(change(old, old.replacingOccurrences(of: "3.10.*", with: "3.11.*")).summary == "runner types changed mac. tool caches changed legacy.")
-        #expect(change(old, old.replacingOccurrences(of: "  github: false\n", with: "")).summary == "tool caches removed github.")
+    }
+
+    // The built-in github is in every config: an entry for it changes it, false takes it away, and only a cache of the
+    // operator's own is added or removed by its entry.
+    @Test(arguments: [
+        ("", "toolCaches:\n  github: { tools: { add: { python: [\"3.12.*\"] } } }\n", "tool caches changed github."),
+        ("toolCaches:\n  github: { tools: { add: { python: [\"3.12.*\"] } } }\n", "", "tool caches changed github."),
+        ("", "toolCaches:\n  github: {}\n", "no change to what sand serves"),
+        ("", "toolCaches:\n  github: false\n", "tool caches removed github."),
+        ("toolCaches:\n  github: false\n", "", "tool caches added github."),
+        ("toolCaches:\n  github: false\n", "toolCaches:\n  github: { tools: { add: { python: [\"3.12.*\"] } } }\n", "tool caches added github."),
+        ("", "toolCaches:\n  legacy: { image: /tmp/legacy.img }\n", "tool caches added legacy."),
+        ("toolCaches:\n  legacy: { image: /tmp/legacy.img }\n", "", "tool caches removed legacy."),
+    ])
+    func theBuiltInCacheIsChangedOrTurnedOffAndAnOwnCacheIsAddedOrRemoved(old: String, new: String, summary: String) {
+        #expect(change("pollInterval: 1m\n" + old, "pollInterval: 1m\n" + new).summary == summary)
     }
 
     @Test func aConfigThatDoesNotLoadIsAChange() {
