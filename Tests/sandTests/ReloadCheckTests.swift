@@ -7,12 +7,7 @@ import Testing
         TemporaryFolders.path("reload-check")
     }
 
-    private static let script = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
-        """
+    private static let script = ConfigYAML.script()
 
     private func onDemand(_ root: URL) throws -> String {
         let key = root.appendingPathComponent("app.pem")
@@ -48,7 +43,7 @@ import Testing
             Issue.record("expected the candidate to pass")
             return
         }
-        #expect(config.runners.map(\.name) == ["slot"])
+        #expect(config.script.map(\.name) == ["slot"])
     }
 
     @Test func aTypeLargerThanThisMacsMemoryStillPasses() async throws {
@@ -103,7 +98,7 @@ import Testing
     }
 
     @Test func validatorErrorsComeBackAsTheTextsValidatePrints() async {
-        let verdict = await checker().check(snapshot(Self.script + "\n    preRun: \" \""), holdsStateLock: false)
+        let verdict = await checker().check(snapshot(ConfigYAML.script(typeKeys: ["preRun: \" \""])), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
@@ -113,7 +108,7 @@ import Testing
     }
 
     @Test func anUnknownTopLevelKeyIsAContentProblemNamingTheKey() async {
-        let verdict = await checker().check(snapshot(Self.script + "\npollIntervall: 30s\n"), holdsStateLock: false)
+        let verdict = await checker().check(snapshot(Self.script + "pollIntervall: 30s\n"), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
@@ -122,7 +117,7 @@ import Testing
     }
 
     @Test func theMemoryKeysTheHostSectionReplacedAreUnknownKeysThatARunningSandRefuses() async {
-        let verdict = await checker().check(snapshot(Self.script + "\nhostMemoryReserveGb: 4\nmemoryCheck: false\nhost: { memory: { reserve: 4GB } }\n"), holdsStateLock: false)
+        let verdict = await checker().check(snapshot(Self.script + "hostMemoryReserveGb: 4\nmemoryCheck: false\nhost: { memory: { reserve: 4GB } }\n"), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
@@ -130,36 +125,36 @@ import Testing
         #expect(problems == ["hostMemoryReserveGb", "memoryCheck"].map { "[warning] unknown key '\($0)'. (a reload refuses a config with a key sand does not know)" })
     }
 
-    @Test func anUnknownKeyInARunnersEntryIsAContentProblemNamingTheEntry() async {
-        let verdict = await checker().check(snapshot(Self.script + "\n    stopafter: 3\n"), holdsStateLock: false)
+    @Test func anUnknownKeyInARunnerTypeIsAContentProblemNamingTheType() async {
+        let verdict = await checker().check(snapshot(ConfigYAML.script(typeKeys: ["stopafter: 3"])), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
         }
-        #expect(problems == ["[warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'? (a reload refuses a config with a key sand does not know)"])
+        #expect(problems == ["[error] runnerType box: unknown key 'stopafter'; did you mean 'stopAfter'?"])
     }
 
-    @Test func anUnknownKeyBelowARunnersEntryIsAContentProblemNamingItsPath() async {
-        let yaml = Self.script.replacingOccurrences(of: "{ run: \"true\" }", with: "{ run: \"true\", rnu: x }")
+    @Test func anUnknownKeyBelowARunnerTypeIsAContentProblemNamingItsPath() async {
+        let yaml = ConfigYAML.script(vm: "{ source: { type: local, name: golden, nmae: x } }")
         let verdict = await checker().check(snapshot(yaml), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return
         }
-        #expect(problems == ["[warning] runner slot: unknown key 'provisioner.config.rnu'; did you mean 'provisioner.config.run'? (a reload refuses a config with a key sand does not know)"])
+        #expect(problems == ["[error] runnerType box: unknown key 'vm.source.nmae'; did you mean 'vm.source.name'?"])
     }
 
     @Test func aTopLevelKeyThatStartsWithXDashIsNoProblem() async {
-        let yaml = "x-golden: &golden { source: { type: local, name: golden } }\n" + Self.script.replacingOccurrences(of: "{ source: { type: local, name: golden } }", with: "*golden")
+        let yaml = "x-golden: &golden { source: { type: local, name: golden } }\n" + ConfigYAML.script(vm: "*golden")
         guard case .valid(let config, _, _) = await checker().check(snapshot(yaml), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }
-        #expect(config.runners.first?.vm.source.name == "golden")
+        #expect(config.runnerTypes.first?.vm?.source?.name == "golden")
     }
 
     @Test func anUnparseableFileComesBackWithTheLoadText() async {
-        let verdict = await checker().check(snapshot("runners: [\n"), holdsStateLock: false)
+        let verdict = await checker().check(snapshot("runnerTypes: [\n"), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {
             Issue.record("expected a content problem, got \(verdict)")
             return

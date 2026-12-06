@@ -74,7 +74,7 @@ struct ConfigWatchTests {
 
         #expect(await f.drain.events == ["begin"])
         #expect(f.lines.count("config change in \(ReloadSamples.path)") == 1)
-        #expect(f.lines.count("runners entries changed slot.") == 1)
+        #expect(f.lines.count("runner types changed box.") == 1)
         #expect(f.checker.checks.count == 1)
     }
 
@@ -92,7 +92,7 @@ struct ConfigWatchTests {
 
     @Test func anInvalidChangeIsLoggedOnceForItsContent() async throws {
         let f = try await WatchFixture()
-        f.checker.answer(ReloadSamples.second, .invalid(.content, ["[error] runners[0]: bad"]))
+        f.checker.answer(ReloadSamples.second, .invalid(.content, ["[error] script[0]: bad"]))
         f.reads.play(ReloadSamples.second)
         await f.tick()
         await f.tick()
@@ -103,7 +103,7 @@ struct ConfigWatchTests {
 
         #expect(await f.drain.events.isEmpty)
         #expect(f.checker.checks.count == 1)
-        #expect(f.lines.count("not applied: [error] runners[0]: bad") == 1)
+        #expect(f.lines.count("not applied: [error] script[0]: bad") == 1)
         #expect(f.lines.count("reload refused") == 0)
     }
 

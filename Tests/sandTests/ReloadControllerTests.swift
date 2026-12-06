@@ -109,12 +109,12 @@ struct ReloadControllerTests {
     @Test func aSIGHUPOnAnInvalidFileIsRefusedEachTimeAndDrainsNothing() async throws {
         let f = try await ControllerFixture()
         f.file.set(ReloadSamples.second)
-        f.checker.answer(ReloadSamples.second, .invalid(.content, ["[error] runners[0]: bad"]))
+        f.checker.answer(ReloadSamples.second, .invalid(.content, ["[error] script[0]: bad"]))
         _ = await f.hangup()
         _ = await f.hangup()
 
         #expect(await f.drainEvents.isEmpty)
-        #expect(f.lines.count("not applied: [error] runners[0]: bad") == 2)
+        #expect(f.lines.count("not applied: [error] script[0]: bad") == 2)
         #expect(f.lines.count("reload refused: \(ReloadSamples.path)") == 2)
         #expect(f.lines.count("stays unapplied until it changes again or sand gets SIGHUP") == 2)
     }
@@ -264,7 +264,7 @@ struct ReloadControllerTests {
         await f.drain.set(DrainStatus())
         let target = restartTarget(await f.tick())
         #expect(target?.snapshot == ReloadSamples.snapshot(ReloadSamples.second))
-        #expect(target?.config.runners.first?.stopAfter == 3)
+        #expect(target?.config.runnerTypes.first?.stopAfter == 3)
         #expect(f.checker.checks.count == 2)
         #expect(f.lines.count("reload: no job is running; restarting on \(ReloadSamples.path) (sha256 \(ReloadSamples.snapshot(ReloadSamples.second).shortSHA)) with /usr/local/bin/sand") == 1)
     }
@@ -464,7 +464,7 @@ struct ReloadControllerTests {
     // The content a start found rejected was logged then, so a drain to stop right after the start does not call it a
     // change.
     @Test func aDrainToStopRightAfterAStartDoesNotCallTheRejectedFileAChange() async throws {
-        let rejected = ReloadRejection(snapshot: ReloadSamples.snapshot(ReloadSamples.second), kind: .content, problems: ["runners[0].vm: bad"])
+        let rejected = ReloadRejection(snapshot: ReloadSamples.snapshot(ReloadSamples.second), kind: .content, problems: ["runnerTypes[0].vm: bad"])
         let f = try await ControllerFixture(watch: true, rejected: rejected)
         f.file.set(ReloadSamples.second)
         await f.drain.set(DrainStatus(warmJobs: 1))

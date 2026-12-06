@@ -400,7 +400,7 @@ struct ReloadBuildTests {
             $0.warm = 1
         }
         await f.change()
-        f.checker.answer(ReloadSamples.third, .invalid(.content, ["[error] runners[0]: bad"]))
+        f.checker.answer(ReloadSamples.third, .invalid(.content, ["[error] script[0]: bad"]))
         await f.change(to: ReloadSamples.third)
 
         #expect(f.builds.events == ["hold", "releaseHold"])

@@ -61,7 +61,7 @@ private final class LoopFixture: Sendable {
             makeSetup: { [self] config, runs in
                 if makeFails {
                     log.append("make failed")
-                    throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
+                    throw CommandFailure(problems: ["github github.com: privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
                     let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets, parks: parks,
@@ -97,7 +97,7 @@ private final class LoopFixture: Sendable {
     // The file a run writes once a unit is parked until a reload.
     func parkedFile() throws -> ParkFile {
         let file = ParkFile(stateDirectory: directory, pid: 4242)
-        try file.write([.runner("slot"): Park(failures: 1, lastVM: "slot", lastError: "provisioner failed", since: Date(), until: nil, untilDate: nil)])
+        try file.write([.script("slot"): Park(failures: 1, lastVM: "slot-1", lastError: "provisioner failed", since: Date(), until: nil, untilDate: nil)])
         #expect(FileManager.default.fileExists(atPath: file.url.path))
         return file
     }
@@ -157,7 +157,7 @@ struct ServeLoopTests {
         let loop = f.loop()
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil }
-        await f.setup(1)?.fakeDrain.setRuns(["slot": 1])
+        await f.setup(1)?.fakeDrain.setRuns([RunBudget.key(runnerType: "box"): 1])
         try await f.reload()
 
         try await f.waitFor("the second setup") { f.setup(2) != nil }
@@ -170,12 +170,12 @@ struct ServeLoopTests {
         #expect(call.arguments == ["/usr/local/bin/sand", "run", "--config", ReloadSamples.path])
         #expect(call.environment["PATH"] == "/usr/bin:/bin")
         let carry = try #require(call.environment[ReloadCarry.variable].flatMap { try? JSONDecoder().decode(ReloadCarry.self, from: Data($0.utf8)) })
-        #expect(carry.runs == ["slot": 1])
+        #expect(carry.runs == [RunBudget.key(runnerType: "box"): 1])
         #expect(carry.sha256 == ReloadSamples.snapshot(ReloadSamples.second).sha256)
         #expect(!FileManager.default.fileExists(atPath: carry.file))
 
-        #expect(f.setup(2)?.carriedRuns == ["slot": 1])
-        #expect(f.setup(2)?.config.runners.first?.stopAfter == 3)
+        #expect(f.setup(2)?.carriedRuns == [RunBudget.key(runnerType: "box"): 1])
+        #expect(f.setup(2)?.config.runnerTypes.first?.stopAfter == 3)
         #expect(f.starts.withLock { $0 } == [ReloadSamples.snapshot(ReloadSamples.second)])
         #expect(f.lines.count("cannot restart with /usr/local/bin/sand: no such file or directory") == 1)
         #expect(f.lines.count("reload: started again in this process; /usr/local/bin/sand was not run") == 1)
@@ -217,7 +217,7 @@ struct ServeLoopTests {
         let loop = f.loop(keys: keys, secrets: values, parks: parks)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
-        await f.setup(1)?.fakeDrain.setRuns(["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        await f.setup(1)?.fakeDrain.setRuns([RunBudget.key(runnerType: "box"): 2, RunBudget.key(runnerType: "agent"): 4])
         f.file.set(commented)
         f.ticks.fire()
         try await f.waitFor("the change") { await f.controller.running == ReloadSamples.snapshot(commented) }
@@ -231,12 +231,12 @@ struct ServeLoopTests {
         #expect(f.lines.count("loaded a new value from secrets.TOKEN.path of script pool") == 1)
         #expect(await parks.park(of: .script("pool")) == nil)
 
-        // The runs counted before it, of a runners entry and of a runner type, still reach the next restart.
+        // The runs counted before it, of each runner type, still reach the next restart.
         f.file.set(ReloadSamples.second)
         try await f.waitFor("the tick to be taken") { f.ticks.waiting > 0 }
         f.ticks.fire()
         try await f.waitFor("the second setup") { f.setup(2) != nil }
-        #expect(f.setup(2)?.carriedRuns == ["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        #expect(f.setup(2)?.carriedRuns == [RunBudget.key(runnerType: "box"): 2, RunBudget.key(runnerType: "agent"): 4])
         f.setup(2)?.finished.open()
         try await running.value
     }
@@ -847,16 +847,16 @@ struct ServeLoopTests {
     }
 
     @Test func aProcessStartedByAReloadServesTheCarriedConfigWhenTheFileFailsItsChecks() throws {
-        let path = try writeTempFile(contents: "runners: [\n").path
+        let path = try writeTempFile(contents: "runnerTypes: [\n").path
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: logger)
         #expect(start.snapshot.path == path)
         #expect(start.snapshot.sha256 == ConfigFile.sha256(Data(ReloadSamples.second.utf8)))
-        #expect(start.config.runners.first?.stopAfter == 3)
+        #expect(start.config.runnerTypes.first?.stopAfter == 3)
     }
 
     @Test func theFallbackLogsTheFileAsTheReloadDoesAndHandsItOn() throws {
         let lines = try LogLines()
-        let bad = "runners: [\n"
+        let bad = "runnerTypes: [\n"
         let path = try writeTempFile(contents: bad).path
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink))
         let sha = ConfigFile.sha256(Data(bad.utf8))
@@ -876,7 +876,7 @@ struct ServeLoopTests {
     // The file can gain an unknown key after the reload's last check, while sand stops its VMs before the restart.
     @Test func aProcessStartedByAReloadServesTheCarriedConfigWhenTheFileGainedAnUnknownKey() throws {
         let lines = try LogLines()
-        let yaml = ReloadSamples.third + "\npollIntervall: 30s\n"
+        let yaml = ReloadSamples.third + "pollIntervall: 30s\n"
         let path = try writeTempFile(contents: yaml).path
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(ReloadSamples.second), logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink))
         #expect(start.snapshot.sha256 == ConfigFile.sha256(Data(ReloadSamples.second.utf8)))
@@ -888,26 +888,26 @@ struct ServeLoopTests {
 
     // A reload never carries a file with an unknown key, but a sand from before reloads refused one could.
     @Test func aProcessStartedByAReloadOfTheSameFileServesItDespiteAnUnknownKey() throws {
-        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let yaml = ReloadSamples.first + "pollIntervall: 30s\n"
         let path = try writeTempFile(contents: yaml).path
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(yaml), logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?", ConfigValidator.runnersSectionWarning])
+        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?"])
     }
 
     @Test func aStartOnAFileWithAnUnknownKeyServesItWithAWarning() throws {
-        let yaml = ReloadSamples.first + "\npollIntervall: 30s\n"
+        let yaml = ReloadSamples.first + "pollIntervall: 30s\n"
         let path = try writeTempFile(contents: yaml).path
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?"), .runnersSection])
+        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?")])
         #expect(StartCheck(start.config, only: [], validator: validator).problems.isEmpty)
     }
 
     @Test func withoutACarryAnInvalidFileStillFailsTheStart() throws {
-        let path = try writeTempFile(contents: "runners: [\n").path
+        let path = try writeTempFile(contents: "runnerTypes: [\n").path
         #expect(throws: CommandFailure.self) { try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger) }
     }
 }
