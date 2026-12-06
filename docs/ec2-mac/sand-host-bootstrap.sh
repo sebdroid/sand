@@ -1214,12 +1214,13 @@ ssh_ready_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 ~ /^host\./ && /SSH ready after [0-9]/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
 }
 
-# Without a Routes table every runners entry keeps one VM warm; with one, a route row reads "  NAME  TARGETS  warm N  max ...".
+# Without a Routes table every runners entry keeps one VM warm; with one, a route row reads "  NAME  TARGETS  warm N  max ..."
+# and a script row "  NAME  TYPE  warm N".
 has_warm_runner() {
   local line
   [[ $'\n'$1 == *$'\n'Routes:* ]] || return 0
   for line in ${(f)1}; do
-    [[ $line != '  '*'  warm '<1->'  max '* ]] || return 0
+    [[ $line != '  '*'  warm '<1->(|'  max '*) ]] || return 0
   done
   return 1
 }
