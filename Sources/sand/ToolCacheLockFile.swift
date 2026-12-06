@@ -248,6 +248,8 @@ struct ToolCacheAttempt: Codable, Sendable, Equatable {
     var builderVM: String
     var step: String
     var reason: String?
+    // For a build stopped part way for a reason that may come again at every build: what the operator can do.
+    var hint: String? = nil
     var failures: Int = 0
     var retryAt: Date?
     // With 4 failures at one step for one content key, only a change of either tries again.

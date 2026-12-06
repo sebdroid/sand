@@ -43,6 +43,10 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
     var share: String?
     var shareCheck: String?
     var sharePath: String?
+    // The SHA-256 of the token the steps were given, never the token, and of the empty text when they got none: a
+    // builder resumed after sand restarted scans for the token only while host.caches.dotComTokenPath still holds
+    // that one.
+    var stepsTokenSHA256: String?
     var startedAt: Date
     var downloadSeconds: Double
     // From the empty image on, without time suspended.

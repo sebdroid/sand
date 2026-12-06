@@ -121,6 +121,9 @@ struct ToolCacheDoctor: Sendable {
             }
             lines.append(line)
         }
+        if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .cancelled, let hint = attempt.hint {
+            lines.append("\(prefix) the last build was stopped part way at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded"); \(hint)")
+        }
         if ToolCacheGuard.holder(directory) == nil {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
             let kept = record.flatMap { $0.fingerprint == spec.fingerprint && FileManager.default.fileExists(atPath: $0.newImage) ? $0 : nil }
@@ -131,7 +134,8 @@ struct ToolCacheDoctor: Sendable {
             if let suspended {
                 let since = suspended.suspendedAt.map { " since \(Self.date($0))" } ?? ""
                 let total = DoctorJobs.describe(.seconds(Int(suspended.suspendedSeconds)))
-                lines.append("\(prefix) the builder \(suspended.builderVM) is suspended at \(suspended.stepRunning ?? "a step boundary")\(since) (\(suspended.suspends) suspends, \(total) suspended in all), with \(URL(fileURLWithPath: suspended.newImage).lastPathComponent) and its saved state on disk; the next start resumes it")
+                let otherwise = spec.halfWritten.map { "; a build that cannot be resumed starts again from an empty image, because \($0)" } ?? ""
+                lines.append("\(prefix) the builder \(suspended.builderVM) is suspended at \(suspended.stepRunning ?? "a step boundary")\(since) (\(suspended.suspends) suspends, \(total) suspended in all), with \(URL(fileURLWithPath: suspended.newImage).lastPathComponent) and its saved state on disk; the next start resumes it\(otherwise)")
             } else if let kept {
                 let left = "\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent)"
                 if let halfWritten = spec.halfWritten {

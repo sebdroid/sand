@@ -117,6 +117,48 @@ struct ToolCacheSuspensionTests {
         #expect(rig.guest.elapsed >= .seconds(10) && rig.guest.elapsed < .seconds(12))
     }
 
+    enum Counted: String, CaseIterable, Sendable {
+        case none
+        case two
+        case failing
+        case noCount
+    }
+
+    @Test(arguments: [GuestOS.macos, .linux], Counted.allCases)
+    func theConnectionsOfAStoppedGroupAreReadInTheGuestAndAnythingButACountIsAConnectionHeld(platform: GuestOS, counted: Counted) async throws {
+        let rig = try OrderRig()
+        let command = ToolCacheSuspension.Scripts.connections(812, platform: platform)
+        rig.guest.answer(command) { _, _, _ in
+            switch counted {
+            case .none: succeeded("0\n")
+            case .two: succeeded("Last login: today\n2\n")
+            case .failing: throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "sudo: a password is required", command: ["ssh"])
+            case .noCount: succeeded("")
+            }
+        }
+
+        let found = await rig.order.connections(rig.builder(platform), pgid: 812)
+
+        let expected: ToolCacheSuspension.Connections = switch counted {
+        case .none: .none
+        case .two: .held(2)
+        case .failing: .unknown("sudo: a password is required")
+        case .noCount: .unknown("it printed nothing")
+        }
+        #expect(found == expected)
+        #expect(rig.guest.log == ["ssh 10.0.0.9 \(command)"])
+    }
+
+    @Test(arguments: [0, 1] as [Int32])
+    func aGroupIDOf0Or1IsNeverSentAndCountsAsAConnectionHeld(pgid: Int32) async throws {
+        let rig = try OrderRig()
+
+        let found = await rig.order.connections(rig.builder(), pgid: pgid)
+
+        #expect(found == .unknown(ToolCacheSuspension.Order.noGroup))
+        #expect(rig.guest.log.isEmpty)
+    }
+
     @Test func aSuspendWaitsAtMost120SecondsForSuspended() async throws {
         let rig = try OrderRig()
         rig.guest.suspendSaves = false

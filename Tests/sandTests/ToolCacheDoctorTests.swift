@@ -173,8 +173,9 @@ struct ToolCacheDoctorTests {
     }
 
     // A drain to stop or a stop leaves the builder suspended with its share, which the next start resumes.
-    @Test func aBuilderLeftSuspendedIsNamedAndItsShareIsNotLeftover() throws {
-        let rig = try CycleRig()
+    /// A build record of a builder left suspended at tool 2, with its share and its saved state.
+    @discardableResult
+    private func leaveSuspended(_ rig: CycleRig) throws -> (share: URL, state: URL) {
         let newImage = rig.files.newImage("x")
         try Data().write(to: URL(fileURLWithPath: newImage))
         let share = rig.files.folder.appendingPathComponent("\(rig.files.stem).share-x")
@@ -192,6 +193,12 @@ struct ToolCacheDoctorTests {
         let state = ToolCacheSuspension.Order.stateFile(tartHome: rig.tartHome, vm: rig.builderVM)
         try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("saved".utf8).write(to: state)
+        return (share, state)
+    }
+
+    @Test func aBuilderLeftSuspendedIsNamedAndItsShareIsNotLeftover() throws {
+        let rig = try CycleRig()
+        let (share, state) = try leaveSuspended(rig)
         #expect(rig.files.isShare(share.lastPathComponent))
 
         #expect(try report(rig).lines.last == "tool cache image \(rig.image): the builder \(rig.builderVM) is suspended at tool 2 since 1970-01-01T01:00:00Z (2 suspends, 1h 30m suspended in all), with \(rig.files.stem).new-x.img and its saved state on disk; the next start resumes it")
@@ -202,6 +209,13 @@ struct ToolCacheDoctorTests {
             "tool cache image \(rig.image): a build stopped part way at tool 2 left \(rig.files.stem).new-x.img with 1 steps done; the next build picks it up from its build record",
             "tool cache image \(rig.image): a stopped build left \(share.lastPathComponent); the next start removes them",
         ])
+    }
+
+    @Test func aSuspendedBuilderOfACacheWithAScriptSaysABuildThatCannotBeResumedStartsAgain() throws {
+        let rig = try CycleRig(toolCache: .init(script: "make tools"))
+        try leaveSuspended(rig)
+
+        #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): the builder \(rig.builderVM) is suspended at tool 2 since 1970-01-01T01:00:00Z (2 suspends, 1h 30m suspended in all), with \(rig.files.stem).new-x.img and its saved state on disk; the next start resumes it; a build that cannot be resumed starts again from an empty image, because github has a script, and sand cannot know what it had half written")
     }
 
     @Test func aRunningBuildWhoseBuilderIsSuspendedSaysSo() throws {
@@ -232,6 +246,17 @@ struct ToolCacheDoctorTests {
         )
         try record.write(to: rig.files.buildRecord)
         #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): a build stopped part way at script left \(rig.files.stem).new-x.img; the next build starts again from an empty image, because github has a script, and sand cannot know what it had half written, and keeps the downloads")
+    }
+
+    // A stop for a step that held a connection comes again whenever a job arrives during that step.
+    @Test func aBuildStoppedForAConnectionTheStepHeldPointsAtSandPrepare() throws {
+        let rig = try CycleRig(toolCache: .init(script: "make tools"))
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(
+            image: rig.image, state: .cancelled, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "script",
+            reason: "the script step still held a network connection 1m after sand first had to refuse to suspend it", hint: ToolCacheBuildCycle.prepareHint
+        ).write(rig.directory)
+        #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): the last build was stopped part way at script at 1970-01-01T00:00:00Z: the script step still held a network connection 1m after sand first had to refuse to suspend it; to build it with no job in the way, run sand prepare while sand is stopped")
     }
 
     @Test func aTokenFileOthersCanReadIsAWarning() throws {

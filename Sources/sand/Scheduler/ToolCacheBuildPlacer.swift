@@ -40,6 +40,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         var suspendedFor: Duration = .zero
         var asking = false
         var refused: (reason: String, at: ContinuousClock.Instant)?
+        // The last answer refused for a reason that comes and goes, so the next pass asks again without a line.
+        var notNow = false
         // How many limit refusals had been seen when the build was suspended.
         var refusalsSeen = 0
     }
@@ -200,7 +202,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         builds.suspension?.store.markUnavailable(platform: .macos, reason: Self.freesNoSlot, now: Date())
         for name in stopped {
-            logger.warning("tool cache build of \(name): its suspended builder kept a job's VM from starting at Apple's limit of running macOS VMs, so sand stopped the build part way and records \(Self.freesNoSlot); its new image and build record stay, so a later idle moment or sand prepare picks it up")
+            let next = await builds.startsAgain(name).map { "the next build starts again from an empty image, because \($0)" } ?? "its new image and build record stay, so a later idle moment or sand prepare picks it up"
+            logger.warning("tool cache build of \(name): its suspended builder kept a job's VM from starting at Apple's limit of running macOS VMs, so sand stopped the build part way and records \(Self.freesNoSlot); \(next)")
         }
     }
 
@@ -223,6 +226,10 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         guard !jobs.isEmpty, !build.asking else {
             if jobs.isEmpty {
                 jobLines = [:]
+                if build.notNow {
+                    underWay?.build?.notNow = false
+                    build.control?.noRequestWaits()
+                }
             }
             return
         }
@@ -232,7 +239,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         guard let reason = control.blocker ?? build.refused.flatMap({ now - $0.at < Self.waitingJobRepeat ? $0.reason : nil }) else {
             underWay?.build?.asking = true
-            for job in jobs {
+            for job in jobs where !build.notNow {
                 logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name) while sand suspends the build")
             }
             Task {
@@ -258,6 +265,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         case .refused(let reason):
             underWay?.build?.refused = (reason, now)
             sayJobsWaiting(jobs, build: build, reason: reason, now: now)
+        case .notNow(let reason):
+            underWay?.build?.notNow = true
+            sayJobsWaiting(jobs, build: build, reason: reason, now: now, notNow: true)
         case .stopped:
             break
         }
@@ -266,6 +276,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     private func suspended(_ vm: String, now: ContinuousClock.Instant) async {
         await slots.release(.builder(vm))
         await memory?.release(.onDemand(vm))
+        underWay?.build?.notNow = false
         underWay?.build?.suspendedAt = now
         underWay?.build?.refusalsSeen = limitRefusals.seen
         window = ToolCacheIdle.Window()
@@ -602,13 +613,19 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         logger.info("\(subject) waits: \(refusal.text)")
     }
 
-    // At once, then every 5 minutes, for each job that waits for the slot the build holds. The build is never ended for
-    // a job, so it runs at most what is left of its limit.
-    private func sayJobsWaiting(_ jobs: [QueuedJob], build: Build, reason: String, now: ContinuousClock.Instant) {
+    // At once, then every 5 minutes, for each job that waits for the slot the build holds. A build is ended for a job
+    // only when a refusal that comes and goes lasts the quiet window; otherwise it runs at most what is left of its
+    // limit.
+    private func sayJobsWaiting(_ jobs: [QueuedJob], build: Build, reason: String, now: ContinuousClock.Instant, notNow: Bool = false) {
         let running = build.control?.runningSeconds ?? ToolCacheBuildCycle.seconds(now - build.since - build.suspendedFor)
         let left = max(1, Int(((build.limit - running) / 60).rounded(.up)))
+        let window = DoctorJobs.describe(ToolCacheBuildCycle.quietWindow)
         sayEach(jobs, now: now) { job in
-            "a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name), which sand does not end for a job and cannot suspend now (\(reason)); it runs at most \(left)m more"
+            let subject = "a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name)"
+            if notNow {
+                return "\(subject), which cannot suspend now (\(reason)); sand asks again at its next polls, and stops the build part way when no moment to suspend it comes within \(window) of the first refusal"
+            }
+            return "\(subject), which sand does not end for a job and cannot suspend now (\(reason)); it runs at most \(left)m more"
         }
     }
 
