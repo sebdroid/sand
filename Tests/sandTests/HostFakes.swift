@@ -27,3 +27,65 @@ final class FakeHostReading: HostReading {
         state.withLock { $0.processes }
     }
 }
+
+// A disk whose free space the test sets. Paths under `otherVolume` sit on a second volume with its own free space.
+final class FakeDiskReading: DiskReading {
+    private struct State {
+        var freeBytes: Int
+        var totalBytes: Int
+        var otherVolume: (path: String, freeBytes: Int)?
+        var allocated: [String: Int] = [:]
+        var privateSizes: [String: Int] = [:]
+    }
+
+    private let state: Mutex<State>
+
+    init(freeBytes: Int, totalBytes: Int = 500_000_000_000) {
+        state = Mutex(State(freeBytes: freeBytes, totalBytes: totalBytes))
+    }
+
+    func set(freeBytes: Int) {
+        state.withLock { $0.freeBytes = freeBytes }
+    }
+
+    func setOtherVolume(_ path: String, freeBytes: Int) {
+        state.withLock { $0.otherVolume = (path, freeBytes) }
+    }
+
+    func setAllocated(_ bytes: Int, under url: URL) {
+        state.withLock { $0.allocated[url.standardizedFileURL.path] = bytes }
+    }
+
+    func setPrivate(_ bytes: Int, under url: URL) {
+        state.withLock { $0.privateSizes[url.standardizedFileURL.path] = bytes }
+    }
+
+    private func onOther(_ url: URL) -> (path: String, freeBytes: Int)? {
+        state.withLock { state in state.otherVolume.flatMap { url.path.hasPrefix($0.path) ? $0 : nil } }
+    }
+
+    func freeBytes(at url: URL) -> Int? {
+        onOther(url)?.freeBytes ?? state.withLock { $0.freeBytes }
+    }
+
+    func totalBytes(at url: URL) -> Int? {
+        state.withLock { $0.totalBytes }
+    }
+
+    func volumePath(of url: URL) -> String? {
+        onOther(url)?.path ?? "/System/Volumes/Data"
+    }
+
+    func device(of url: URL) -> Int? {
+        onOther(url) == nil ? 1 : 2
+    }
+
+    func allocatedBytes(under url: URL) -> Int {
+        let path = url.standardizedFileURL.path
+        return state.withLock { $0.allocated.filter { $0.key == path || $0.key.hasPrefix(path + "/") }.values.reduce(0, +) }
+    }
+
+    func privateBytes(under url: URL) -> Int {
+        state.withLock { $0.privateSizes[url.standardizedFileURL.path] ?? 0 }
+    }
+}

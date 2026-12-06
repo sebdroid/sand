@@ -366,6 +366,12 @@ struct ConfigValidatorTests {
         #expect(try messages("host: { memory: Unlimited }\n").isEmpty)
         #expect(try messages("host: {}\n").isEmpty)
         #expect(try messages("host: { memory: { liveCheck: sometimes } }\n") == error("host.memory.liveCheck must be all, onDemand or off; 'sometimes' is none of them."))
+        #expect(try messages("host: { disk: { reserve: 5 } }\n") == error("host.disk.reserve '5' has no unit; write it as a size such as 40GB or 1TB, or a share such as 50%."))
+        #expect(try messages("host: { disk: { use: 0% } }\n") == error("host.disk.use must be more than 0."))
+        #expect(try messages("host: { disk: full }\n") == error("host.disk must be a map of use and reserve, or unlimited; 'full' is neither."))
+        #expect(try messages("host: { disk: { keepFreeGb: 5 } }\n") == error("unknown key 'host.disk.keepFreeGb'."))
+        #expect(try messages("host: { disk: { use: 1TB, reserve: 0GB } }\n").isEmpty)
+        #expect(try messages("host: { disk: unlimited }\n").isEmpty)
         for value in ["all", "onDemand", "off"] {
             #expect(try messages("host: { memory: { liveCheck: \(value) } }\n").isEmpty)
         }

@@ -203,7 +203,8 @@ final class SchedulerFixture: Sendable {
         reportLimit: Duration = RunnerControl.reportLimit,
         sshFiles: SSHFileStore? = nil,
         memory: MemoryBudget? = nil,
-        hostLive: HostLive? = nil
+        hostLive: HostLive? = nil,
+        hostDisk: HostDisk? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -242,7 +243,7 @@ final class SchedulerFixture: Sendable {
             )
         }
         let environment = OnDemandEnvironment(
-            tart: Tart(processRunner: host, logger: quiet),
+            tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk),
             imageRefresh: nil,
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
@@ -263,6 +264,7 @@ final class SchedulerFixture: Sendable {
             slots: slots,
             memory: memory,
             hostLive: hostLive,
+            hostDisk: hostDisk,
             environment: environment,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,

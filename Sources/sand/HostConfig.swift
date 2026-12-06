@@ -25,10 +25,32 @@ struct HostConfig: Sendable, Equatable, Decodable {
         }
     }
 
-    var memory: HostResource<Memory>?
+    struct Disk: Sendable, Equatable, Decodable {
+        var use: String?
+        var reserve: String?
 
-    init(memory: HostResource<Memory>? = nil) {
+        init(use: String? = nil, reserve: String? = nil) {
+            self.use = use
+            self.reserve = reserve
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            use = try container.decodeHostText(.use)
+            reserve = try container.decodeHostText(.reserve)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case use, reserve
+        }
+    }
+
+    var memory: HostResource<Memory>?
+    var disk: HostResource<Disk>?
+
+    init(memory: HostResource<Memory>? = nil, disk: HostResource<Disk>? = nil) {
         self.memory = memory
+        self.disk = disk
     }
 }
 

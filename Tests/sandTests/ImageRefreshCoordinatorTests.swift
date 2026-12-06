@@ -390,3 +390,25 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
     let calls = await runCommands(source: local, imageRefresh: imageRefresh, cached: [])
     #expect(calls == [["list", "--format", "json"], ["delete", "slot"], ["clone", "golden", "slot"]])
 }
+
+@Test(.removesTemporaryFolders) func aRefreshWithoutRoomForASecondCopyKeepsTheCachedImageAndPullsNothing() async throws {
+    let lines = try LogLines()
+    let logger = Logger(label: "test", minimumLevel: .info, sink: lines.sink)
+    let fake = FakeTart(cached: [imageA])
+    let tartHome = TemporaryFolders.path("tart")
+    let cached = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/example/a/latest")
+    try FileManager.default.createDirectory(at: cached, withIntermediateDirectories: true)
+    let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes + 10_000_000_000)
+    reading.setAllocated(30_000_000_000, under: cached.resolvingSymlinksInPath())
+    let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome)
+    let refresh = try coordinator([oci(imageA, refresh: "always")])
+
+    try await refresh.prepare(tart: Tart(processRunner: fake, logger: quiet, pullGate: disk), source: imageA, logger: logger)
+
+    #expect(await fake.count("pull") == 0)
+    #expect(lines.count("refresh image \(imageA) failed: not pulling \(imageA) yet: a refresh needs 30 GB beside the cached copy, and /System/Volumes/Data has 10 GB free above host.disk.reserve 5 GB; using cached image") == 1)
+
+    reading.set(freeBytes: DiskLimit.defaultReserveBytes + 40_000_000_000)
+    try await refresh.prepare(tart: Tart(processRunner: fake, logger: quiet, pullGate: disk), source: imageA, logger: logger)
+    #expect(await fake.count("pull") == 1)
+}

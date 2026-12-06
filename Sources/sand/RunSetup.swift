@@ -214,6 +214,7 @@ struct RunSetup: Sendable {
         sshFiles: SSHFileStore? = nil,
         hostFacts: HostFacts = .thisMac,
         hostReading: HostReading = SystemHostReading(),
+        diskReading: DiskReading = SystemDiskReading(),
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -243,6 +244,12 @@ struct RunSetup: Sendable {
             }
         } else {
             logger.info(MemoryPlan.unlimitedLine)
+        }
+        let hostDisk = HostDisk.make(config: config, only: only, guest: guest, reading: diskReading, tartHome: guestDetector.tartHome)
+        if let hostDisk {
+            logger.info(await hostDisk.startLine())
+        } else {
+            logger.info(HostDisk.unlimitedLine)
         }
         // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
         let memory = memoryLimit.map { memoryLimit in MemoryBudget(
@@ -327,8 +334,9 @@ struct RunSetup: Sendable {
                 slots: slots,
                 memory: memory,
                 hostLive: hostLive,
+                hostDisk: hostDisk,
                 environment: OnDemandEnvironment(
-                    tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand")),
+                    tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"), pullGate: hostDisk),
                     imageRefresh: imageRefresh,
                     runnerVersionResolver: runnerVersionResolver,
                     runnerCache: runnerCache,
@@ -356,7 +364,7 @@ struct RunSetup: Sendable {
             let runnerConfig = warm.config
             let runnerIndex = index + 1
             let logLabel = runnerConfig.name.isEmpty ? "runner\(runnerIndex)" : runnerConfig.name
-            let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"))
+            let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"), pullGate: hostDisk)
             let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
             let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles), logger: shutdownLogger)
             let control = RunnerControl(vm: runnerConfig.name, logger: makeLogger("host.\(logLabel)"))
@@ -408,6 +416,7 @@ struct RunSetup: Sendable {
                 macOSSlots: slots,
                 memory: memory,
                 hostLive: hostLive,
+                hostDisk: hostDisk,
                 guestDetector: guestDetector,
                 observer: scheduler,
                 drain: handle,

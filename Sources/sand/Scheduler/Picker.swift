@@ -87,6 +87,8 @@ struct PickerRoute: Sendable, Equatable {
     // The memory a VM of this route is given, once known, or the config.json that does not say.
     var memoryMb: Int? = nil
     var memoryUnreadable: String? = nil
+    // The runner cache folder on this Mac, whose volume needs host.disk.reserve free too.
+    var runnerCache: String? = nil
 }
 
 struct PickerJob: Sendable, Equatable {
@@ -180,6 +182,8 @@ struct PickerInput: Sendable {
     let canRecord: Bool
     // nil while host.memory is unlimited.
     var memory: PickerMemory? = nil
+    // nil while host.disk is unlimited.
+    var disk: DiskView? = nil
 }
 
 // The memory ledger as one pass sees it, in MiB. The ledger already holds every running VM.
@@ -310,6 +314,8 @@ private enum Blocker {
     case memory(Int)
     case memoryBusy(Int)
     case behindMemory(Int)
+    case diskFloor(volume: String, freeBytes: Int, runnerCache: Bool)
+    case diskBudget
 }
 
 private struct PickerPass {
@@ -330,6 +336,9 @@ private struct PickerPass {
     var freeSlots: Int
     // What on-demand boots may still take, after this pass's boots.
     var freeMemory: Int
+    // What on-demand boots may still take on disk, after this pass's boots, and what sand takes.
+    var freeDisk: Int
+    var takenDisk: Int
     var memoryHead: (job: PickerJob, need: Int, title: String)?
     var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
     var imageWaits: [PickerDecision.ImageWait] = []
@@ -345,6 +354,8 @@ private struct PickerPass {
         busyNames = Set(input.busyRunnerNames.map { $0.lowercased() })
         freeSlots = max(0, input.freeMacOSSlots)
         freeMemory = input.memory.map { $0.freeMb - ($0.budgetMb - $0.ceilingMb) } ?? 0
+        freeDisk = input.disk?.freeBytes ?? 0
+        takenDisk = input.disk?.takenBytes ?? 0
         for route in input.routes where route.warm > 0 {
             count(route, by: route.warm)
         }
@@ -684,6 +695,8 @@ private struct PickerPass {
         if input.memory != nil {
             freeMemory -= route.memoryMb ?? 0
         }
+        freeDisk -= DiskLimit.bootAllowanceBytes
+        takenDisk += DiskLimit.bootAllowanceBytes
     }
 
     private var memoryDetail: String {
@@ -739,6 +752,9 @@ private struct PickerPass {
         if let memory = input.memory, route.imageReady {
             found += memoryBlockers(memory, job: job, route: route)
         }
+        if let disk = input.disk, route.imageReady {
+            found += diskBlockers(disk, route: route)
+        }
         if !route.imageReady {
             found.append(.image)
         }
@@ -780,6 +796,20 @@ private struct PickerPass {
         }
         if let head = memoryHead, (head.job.job.createdAt, head.job.job.id) < (job.job.createdAt, job.job.id) {
             found.append(.behindMemory(head.job.job.id))
+        }
+        return found
+    }
+
+    // Disk makes no head and stops nothing: every boot needs the same allowance, and jobs are already taken oldest first.
+    private func diskBlockers(_ disk: DiskView, route: PickerRoute) -> [Blocker] {
+        var found: [Blocker] = []
+        if freeDisk - DiskLimit.bootAllowanceBytes < disk.reserveBytes {
+            found.append(.diskFloor(volume: disk.volume, freeBytes: freeDisk, runnerCache: false))
+        } else if let cache = route.runnerCache, let short = disk.shortCacheVolumes[cache] {
+            found.append(.diskFloor(volume: short.volume, freeBytes: short.freeBytes, runnerCache: true))
+        }
+        if let use = disk.useBytes, takenDisk + DiskLimit.bootAllowanceBytes > use {
+            found.append(.diskBudget)
         }
         return found
     }
@@ -888,6 +918,14 @@ private struct PickerPass {
             let held = warm > 0 ? ", and \(MemoryText.describe(warm)) of it is held by VMs that stay" : ""
             let reserve = MemoryText.describe(memory?.reserveMb ?? 0)
             return "needs \(MemoryText.describe(need)) for \(route.title), but \(outside) is in use outside sand's guests on this Mac, which leaves \(MemoryText.describe(memory?.ceilingMb ?? 0)) for guests now with host.memory.reserve \(reserve) on top\(held); it waits until that drops"
+        case let .diskFloor(volume, free, runnerCache):
+            let what = runnerCache ? " for the runner cache" : ""
+            let reserve = DiskText.describe(input.disk?.reserveBytes ?? 0)
+            return "needs \(DiskText.describe(DiskLimit.bootAllowanceBytes)) of disk to boot \(route.title), but \(volume) has \(DiskText.describe(max(0, free))) free\(what) and host.disk.reserve \(reserve) stays free; sand deletes nothing, see sand doctor"
+        case .diskBudget:
+            let use = DiskText.describe(input.disk?.useBytes ?? 0)
+            let parts = input.disk?.holdings.parts ?? ""
+            return "needs \(DiskText.describe(DiskLimit.bootAllowanceBytes)) of disk for \(route.title), but sand takes \(DiskText.describe(takenDisk)) of the \(use) host.disk.use allows (\(parts))"
         case .behindMemory(let id):
             let need = memoryHead.map { " (\(MemoryText.describe($0.need)) for \($0.title))" } ?? ""
             return "waits behind job \(id), the oldest job waiting for memory\(need)"
@@ -904,6 +942,10 @@ private struct PickerPass {
             return "memory \(need) now, \(memory.holders.map(Self.describe).joined(separator: ", "))"
         case .memoryBusy(let need):
             return "memoryBusy \(need)"
+        case let .diskFloor(volume, _, runnerCache):
+            return "diskFloor \(volume) \(runnerCache)"
+        case .diskBudget:
+            return "diskBudget"
         default:
             return nil
         }

@@ -58,6 +58,15 @@ final class ConfigValidator {
         case .unlimited, nil:
             break
         }
+        switch host.disk {
+        case .invalid(let text):
+            messages.append("host.disk must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+        case .limited(let disk):
+            messages += amountIssues(disk.use, key: "host.disk.use", kind: .storage, mustBePositive: true)
+            messages += amountIssues(disk.reserve, key: "host.disk.reserve", kind: .storage, mustBePositive: false)
+        case .unlimited, nil:
+            break
+        }
         return messages.map { .init(severity: .error, message: $0) }
     }
 

@@ -96,6 +96,7 @@ struct RunTests {
                 carriedRuns: carriedRuns,
                 hostFacts: hostFacts,
                 hostReading: FakeHostReading(outsideMb: 0),
+                diskReading: FakeDiskReading(freeBytes: 200_000_000_000),
                 logger: logger
             )
         }

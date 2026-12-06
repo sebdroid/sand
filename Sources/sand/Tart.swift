@@ -14,6 +14,14 @@ enum TartError: LocalizedError {
     }
 }
 
+struct PullRefused: Error, CustomStringConvertible {
+    let line: String
+
+    var description: String {
+        line
+    }
+}
+
 struct Tart: Sendable {
     enum VMStatus {
         case missing
@@ -74,8 +82,11 @@ struct Tart: Sendable {
 
     let processRunner: ProcessRunning
     let logger: Logger
+    // Refuses a pull that would leave less free than host.disk.reserve.
+    var pullGate: HostDisk?
 
-    init(processRunner: ProcessRunning, logger: Logger) {
+    init(processRunner: ProcessRunning, logger: Logger, pullGate: HostDisk? = nil) {
+        self.pullGate = pullGate
         self.processRunner = processRunner
         self.logger = logger
     }
@@ -88,6 +99,9 @@ struct Tart: Sendable {
     }
 
     func pull(source: String) async throws {
+        if let pullGate, let refusal = await pullGate.admitPull(source) {
+            throw PullRefused(line: refusal)
+        }
         _ = try await run(arguments: ["pull", source], wait: true)
     }
 

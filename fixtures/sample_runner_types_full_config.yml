@@ -4,12 +4,16 @@
 pollInterval: 1m
 
 # What sand may take from this Mac. A job whose VM does not fit stays in GitHub's queue.
-# A memory GB is 1024 MiB, as in vm.hardware.ramGb. A share such as 85% is of the Mac's memory.
+# A memory GB is 1024 MiB, as in vm.hardware.ramGb; a disk GB is 1000 MB, as in vm.diskSizeGb and Finder.
+# A share such as 85% is of the Mac's memory, or of the volume that holds Tart's home.
 host:
   memory:
     use: 20GB      # the most memory sand's VMs are given together (default: no limit beyond the reserve)
     reserve: 4GB   # memory sand never gives its VMs, on top of what is in use outside them (default 2GB)
     liveCheck: all # which boots also leave what is in use outside sand's guests: all, onDemand or off (default all)
+  disk:
+    use: 40%       # the most disk sand takes: cached images, its VMs and caches, as measured (default: no limit)
+    reserve: 10GB  # sand boots and pulls nothing that would leave less free than this (default 5GB)
 
 # Type keys set once for every runner type. A type's own value replaces each of these, and each
 # vm key is replaced as a whole. extraLabels are added to the type's own instead.

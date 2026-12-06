@@ -84,6 +84,8 @@ struct VMLifecycle: Sendable {
                 } else {
                     try await tart.prepare(source: source)
                 }
+            } catch let refused as PullRefused {
+                throw refused
             } catch {
                 logger.error("prepare source \(source) failed: \(String(describing: error))")
                 throw error

@@ -269,7 +269,7 @@ struct ConfigTests {
         let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
 
-        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand"))))
-        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all"))))
+        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), disk: .limited(.init(use: "200GB", reserve: "5GB"))))
+        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), disk: .limited(.init(use: "40%", reserve: "10GB"))))
     }
 }

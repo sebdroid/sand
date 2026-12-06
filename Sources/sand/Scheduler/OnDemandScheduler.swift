@@ -28,6 +28,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     static let staleIntervals = 2.5
     static let shutdownDeleteLimit: Duration = .seconds(10)
     static let imageRetry: Duration = .seconds(60)
+    static let pullRecheck: Duration = .seconds(30)
     static let delayReloadLimit: Duration = .seconds(600)
     static let backoffReloadLimit: Duration = .seconds(300)
     static let listLimit: Duration = .seconds(30)
@@ -103,6 +104,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let memory: MemoryBudget?
     // nil while host.memory.liveCheck is off or host.memory is unlimited.
     private let hostLive: HostLive?
+    // nil while host.disk is unlimited.
+    private let hostDisk: HostDisk?
+    private var pullsRefused: Set<String> = []
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
@@ -164,6 +168,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         slots: MacOSSlots,
         memory: MemoryBudget? = nil,
         hostLive: HostLive? = nil,
+        hostDisk: HostDisk? = nil,
         environment: OnDemandEnvironment,
         topLevelPollInterval: Duration,
         clock: DemandClock = .system,
@@ -187,6 +192,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.slots = slots
         self.memory = memory
         self.hostLive = hostLive
+        self.hostDisk = hostDisk
         self.environment = environment
         self.topLevelPollInterval = topLevelPollInterval
         self.clock = clock
@@ -477,6 +483,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let holders = await slots.holders()
         let memoryView = await memory?.view()
         let live = memoryView == nil ? nil : await hostLive?.ceiling(warm: false)
+        if let hostDisk {
+            let booting = Set(runners.filter { [.chosen, .cloning, .booting, .registering, .starting].contains($0.value.view.phase) }.keys)
+            await hostDisk.syncOnDemand(booting: booting, alive: Set(runners.keys))
+        }
+        let diskView = await hostDisk?.view(runnerCaches: routes.filter(\.served).compactMap { $0.runnerConfig.vm.cache?.hostPath })
         let canRecord = await records.canRecord
         guard !shuttingDown else {
             return
@@ -538,7 +549,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 var memory = PickerMemory(view, ceilingMb: live?.mb, outsideMb: live?.outsideMb)
                 memory.reserveMb = hostLive?.limit.reserveMb ?? 0
                 return memory
-            }
+            },
+            disk: diskView
         )
         let decision = Picker.pick(input)
         imageWaits = decision.imageWaits
@@ -625,6 +637,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             idleTimeout: route.idleTimeout,
             refused: refusedRoutes[route.index]
         )
+        picked.runnerCache = route.runnerConfig.vm.cache?.hostPath
         switch size {
         case .known(let mb, _):
             picked.memoryMb = MemoryLimit.counted(mb)
@@ -807,6 +820,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 if boot.usesMacOSSlot {
                     await slots.release(.onDemand(vm))
                 }
+                continue
+            }
+            if let hostDisk, await hostDisk.admitBoot(vm, warm: false, runnerCache: route.runnerConfig.vm.cache?.hostPath) != .fits {
+                if boot.usesMacOSSlot {
+                    await slots.release(.onDemand(vm))
+                }
+                await memory?.release(.onDemand(vm))
                 continue
             }
             taken.insert(vm.lowercased())
@@ -1241,6 +1261,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             } else {
                 try await tart.prepare(source: image)
             }
+            pullsRefused.remove(key)
             imageReady.insert(key)
             imagesPrepared.insert(key)
             if case .every(let interval) = source.refreshPolicy {
@@ -1248,6 +1269,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             } else {
                 nextPrepare[key] = nil
             }
+        } catch let refused as PullRefused {
+            // Not a failure: the next try comes sooner and logs nothing new.
+            if pullsRefused.insert(key).inserted {
+                logger.info(refused.line)
+            }
+            nextPrepare[key] = clock.instant() + Self.pullRecheck
         } catch {
             guard !Task.isCancelled else {
                 return
