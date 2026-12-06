@@ -464,6 +464,39 @@ struct DoctorJobsTests {
         #expect(issues.map(\.severity) == [.warning])
     }
 
+    // Read from the park files of the running sand run processes, so the note comes without an on-demand state file.
+    @Test func doctorJobsNotesAParkedType() async throws {
+        let matched = #"      ios/app job 456 "build" [self-hosted, macos-27], group none shown, 1h old -> macos-27 on work (ios), organization ios"#
+        let cases: [(ParkUnit, String)] = [
+            (.runnerType(named: "macos-27"), matched + "; type macos-27 is parked since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.route(typeNamed: "macos-27", server: "work"), matched + "; type macos-27 on work is parked since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.route(typeNamed: "macos-27", server: "other"), matched),
+            (.runnerType(named: "ubuntu"), matched),
+        ]
+        for (unit, expected) in cases {
+            let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+            try ParkFile(stateDirectory: directory, pid: 4242).write([
+                unit: Park(failures: 3, lastVM: "macos-27-od2", lastError: "install runner: download failed", since: at(-2), until: nil, untilDate: nil),
+            ])
+
+            let (lines, issues) = await run(try organization(), state: directory, running: true)
+
+            #expect(lines.contains(expected), "\(unit): \(lines)")
+            #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
+            #expect(issues.isEmpty)
+        }
+
+        let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
+        try ParkFile(stateDirectory: directory, pid: 4242).write([
+            .runnerType(named: "macos-27"): Park(failures: 4, lastVM: "macos-27-od3", lastError: "boot: the VM got no IP address", since: at(-2), until: nil, untilDate: at(28)),
+        ])
+        let (timed, _) = await run(try organization(), state: directory, running: true)
+        #expect(timed.contains(matched + "; type macos-27 is parked since 07:58Z, until 08:28Z, after 4 failed VMs in a row: boot: the VM got no IP address"))
+        let (dead, _) = await run(try organization(), state: directory, running: false)
+        #expect(dead.contains(matched))
+    }
+
     @Test func aProcessIsRunningUnlessKillFindsNoSuchProcess() {
         #expect(DoctorJobs.isRunning(getpid()))
         #expect(!DoctorJobs.isRunning(0))

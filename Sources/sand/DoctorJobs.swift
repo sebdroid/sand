@@ -43,8 +43,9 @@ enum DoctorJobs {
         if let memory, let limit = config.memoryLimit(on: memory.host), case let .found(state, writerRunning: true) = saved {
             held = SavedMemory(config: config, state: state, limit: limit, detector: memory.detector, guest: guest)
         }
+        let parks = stateDirectory.map { DoctorParks(stateDirectory: $0, isRunning: isRunning) }
         var report = Report()
-        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, report: &report)
+        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, parks: parks, report: &report)
         if let saved, let stateDirectory {
             describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), memory: held, report: &report)
         }
@@ -59,6 +60,7 @@ enum DoctorJobs {
         clock: DemandClock,
         saved: SavedState?,
         memory: SavedMemory?,
+        parks: DoctorParks?,
         report: inout Report
     ) async {
         let keys: [DemandClientKey]
@@ -72,9 +74,16 @@ enum DoctorJobs {
             report.line("- github jobs: the config has no github entries and no runners with a github provisioner, so there is nothing to read")
             return
         }
+        let routes = config.routes(guest: guest)
         var pacing: Pacing?
         if case let .found(state, writerRunning: true) = saved {
-            pacing = Pacing(state: state, routes: config.routes(guest: guest), memory: memory)
+            pacing = Pacing(state: state, routes: routes, memory: memory)
+        }
+        let parked: (DemandJob) -> String = { job in
+            guard let parks, case let .matched(index, _) = job.match, routes.indices.contains(index) else {
+                return ""
+            }
+            return parks.note(for: routes[index])
         }
         report.line("- github jobs:")
         for key in keys {
@@ -101,7 +110,7 @@ enum DoctorJobs {
                 report.error("github \(name): the private key of App \(key.app?.description ?? "?") could not be read: \(error.localizedDescription)")
                 continue
             }
-            await check(client, clock: clock, pacing: pacing, report: &report)
+            await check(client, clock: clock, pacing: pacing, parked: parked, report: &report)
         }
     }
 
@@ -109,7 +118,7 @@ enum DoctorJobs {
         try keys.auth(app: credential.app ?? .appId(0), source: credential.keySource)
     }
 
-    private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, report: inout Report) async {
+    private static func check(_ client: GitHubDemandClient, clock: DemandClock, pacing: Pacing?, parked: (DemandJob) -> String, report: inout Report) async {
         report.line("  github \(client.server) (\(client.host.apiURL)), App \(client.app)")
         var snapshot = await client.poll(pollsLeft: 1)
         var reached: [Int: Int] = [:]
@@ -200,7 +209,7 @@ enum DoctorJobs {
             report.line("    queued jobs:")
             for job in snapshot.jobs {
                 let now = clock.date()
-                report.line("      " + describe(job, client: client, now: now) + (pacing?.notes(for: job, apiURL: client.host.apiURL, now: now) ?? ""))
+                report.line("      " + describe(job, client: client, now: now) + (pacing?.notes(for: job, apiURL: client.host.apiURL, now: now) ?? "") + parked(job))
             }
         }
     }

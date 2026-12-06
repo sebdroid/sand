@@ -155,6 +155,7 @@ extension Config {
 
 enum ParkText {
     static let reload = "the config is reloaded (pkill -HUP -x sand) or sand restarts"
+    static let untilReload = "until the config is reloaded or sand restarts"
 
     // The first line that is not empty, at most 200 characters.
     static func short(_ text: String) -> String {

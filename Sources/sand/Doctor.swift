@@ -54,13 +54,14 @@ struct Doctor: AsyncParsableCommand {
         if missing.isEmpty, let configPath = try? location.path() {
             issues += await SSHVerifyCheck.doctor(configPath: Config.expandPath(configPath), runner: SystemProcessRunner(), report: report)
         }
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let parks = DoctorParks(stateDirectory: stateDirectory)
         if jobs {
             let session = GitHubTransport.makeDemandSession()
-            let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
-            issues += await checkConfig(location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), report: report)
+            issues += await checkConfig(location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), parks: parks, report: report)
             session.finishTasksAndInvalidate()
         } else {
-            issues += await checkConfig(location, report: report)
+            issues += await checkConfig(location, parks: parks, report: report)
         }
         return issues
     }
@@ -85,10 +86,12 @@ struct Doctor: AsyncParsableCommand {
         _ location: ConfigLocation,
         jobs: JobCheck? = nil,
         toolCacheDisk: ToolCacheDisk = ToolCacheDisk(detector: GuestOSDetector()),
+        parks: DoctorParks? = nil,
         report: (String) -> Void = { _ in }
     ) async -> [ConfigValidationIssue] {
+        parks?.lines.forEach(report)
         let loaded = loadConfig(location)
-        var issues = loaded.issues
+        var issues = loaded.issues + (parks?.issues ?? [])
         var keys = GitHubAppKeys()
         if let config = loaded.config {
             await Self.hostLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)

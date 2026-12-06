@@ -452,7 +452,7 @@ private struct PickerPass {
                 continue
             }
             if let parked = route.parked {
-                let until = parked.until.map { "until \(time($0))" } ?? "until the config is reloaded or sand restarts"
+                let until = parked.until.map { "until \(time($0))" } ?? ParkText.untilReload
                 let reason = route.onDemand
                     ? "\(parked.subject) is parked \(until), after \(ParkText.failedVMs(parked.failures)): \(parked.lastError)"
                     : "route \(route.title) has no on-demand VMs, and \(parked.subject) is parked \(until): \(parked.lastError)"
