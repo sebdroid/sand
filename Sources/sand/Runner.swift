@@ -886,7 +886,7 @@ struct Runner: Sendable {
             return false
         }
         logger.warning("\(stage) failed, restarting VM")
-        await recordFailure(failureText(error))
+        await recordFailure(failureText(error), counts: (error as? RunnerDownloadError)?.isOutage == true ? .uncounted : nil)
         await scheduleRestart(reason: .stageFailed(stage))
         return true
     }
@@ -906,7 +906,7 @@ struct Runner: Sendable {
     }
 
     // A failure counts from the clone on, unless it is GitHub's answer or the VM had already worked. counts is given
-    // only for a health check, whose failure is the VM's own at any stage.
+    // only for a health check, whose failure is the VM's own at any stage, and for an outage outside the VM.
     private func recordFailure(_ text: String, counts: ParkCount? = nil) async {
         guard let ticket = attempt.ticket, !Task.isCancelled else {
             return

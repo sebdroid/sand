@@ -49,6 +49,12 @@ struct RunnerDownloadError: LocalizedError, Equatable {
     let exitCode: Int32
     let line: String
 
+    // The guest could not reach github.com or the transfer stalled: an outage outside the VM, like a failed pull, so
+    // it never counts toward a park. A digest that differs or an archive that does not unpack is the VM's own.
+    var isOutage: Bool {
+        exitCode == 20
+    }
+
     var errorDescription: String? {
         line
     }

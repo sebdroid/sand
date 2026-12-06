@@ -147,6 +147,7 @@ private final class WarmParkHarness: Sendable {
         source: Config.VMSource = local,
         cache: URL? = nil,
         runnerCache: RunnerCacheMode = .copy,
+        runnerRelease: GitHubRunnerVersionResolver = offlineRunnerVersionResolver(),
         ramGb: Int? = nil,
         preRun: String? = nil,
         postRun: String? = nil,
@@ -201,7 +202,7 @@ private final class WarmParkHarness: Sendable {
             tart: tart,
             github: github,
             provisioner: GitHubProvisioner(),
-            runnerVersionResolver: offlineRunnerVersionResolver(),
+            runnerVersionResolver: runnerRelease,
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
@@ -354,6 +355,32 @@ struct WarmParkTests {
 
         #expect(await h.parks.park(of: Self.route) == nil)
         #expect(h.lines.count("[warning] sand.park runner type t is parked after 3 failed VMs in a row (last t-warm1, install runner: ") == 1)
+    }
+
+    // With runnerCache false the guest downloads the runner: github.com out of its reach is an outage, as a failed pull
+    // is, while a file that does not match its digest is the VM's own failure.
+    @Test func warmGuestDownloadOutagesDoNotCountButADigestThatDiffersParks() async throws {
+        for (code, stderr) in [(Int32(20), "curl: (6) Could not resolve host: github.com"), (21, "digest \(String(repeating: "d", count: 64)), expected x")] {
+            let h = try WarmParkHarness(rules: [Self.type: .standard, Self.route: .standard])
+            let host = h.host("t-warm1")
+            host.onExec("curl -fsSL") { _ in
+                throw ProcessRunnerError.failed(exitCode: code, stdout: "", stderr: stderr + "\n", command: ["ssh"])
+            }
+
+            let task = h.start(h.runner(host, kind: .jit, unit: Self.type, listenUnit: Self.route, runnerCache: .off, runnerRelease: FixedRunnerRelease.resolver()))
+            if code == 20 {
+                try await waitUntil("five failed downloads") { host.callCount("curl -fsSL") >= 5 }
+                await h.stop(task)
+                #expect(await h.parks.all().isEmpty)
+                #expect(await h.parks.failed(Self.type, vm: "x", error: "e") == nil)
+                #expect(await h.parks.failed(Self.type, vm: "y", error: "e") == nil)
+            } else {
+                try await h.waitForPark(Self.type)
+                await h.stop(task)
+                #expect(await h.parks.park(of: Self.route) == nil)
+                #expect(h.lines.count("[warning] sand.park runner type t is parked after 3 failed VMs in a row (last t-warm1, install runner: runnerCache false: VM t-warm1 downloaded runner 2.330.0, but its SHA-256 is ") == 1)
+            }
+        }
     }
 
     @Test func warmListeningResetsTheCount() async throws {
