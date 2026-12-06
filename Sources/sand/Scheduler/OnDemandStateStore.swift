@@ -138,6 +138,17 @@ enum OnDemandStateError: LocalizedError, Equatable, CustomStringConvertible {
     }
 }
 
+enum StateFileError: LocalizedError, Equatable {
+    case notADirectory(path: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .notADirectory(path):
+            return "\(path) is not a directory"
+        }
+    }
+}
+
 // The calls that make a write durable, replaceable so a test can see their order.
 struct StateFileCalls: Sendable {
     var fullSync: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
@@ -209,21 +220,28 @@ enum StateFile {
         try syncDirectory(directory, calls: calls, failure: failure)
     }
 
-    // The parent too, since the folder sand creates for its state is private however it was reached.
+    // The parent too, since the folder sand creates for its state is private however it was reached. Two loops or
+    // two sand processes can make the same folder at once, so a folder that is already there is a success.
     static func prepare(_ directory: URL, privateParent: Bool = false) throws {
-        let manager = FileManager.default
         let parent = directory.deletingLastPathComponent()
         if privateParent {
             try prepare(parent)
         } else {
-            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        if !manager.fileExists(atPath: directory.path) {
-            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: directoryMode])
+        let path = directory.path
+        if mkdir(path, directoryMode) != 0, errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let mode = (try manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.uint16Value
-        if mode.map({ mode_t($0) & 0o777 }) != directoryMode {
-            try manager.setAttributes([.posixPermissions: directoryMode], ofItemAtPath: directory.path)
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR else {
+            throw StateFileError.notADirectory(path: path)
+        }
+        if info.st_mode & 0o777 != directoryMode, chmod(path, directoryMode) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
