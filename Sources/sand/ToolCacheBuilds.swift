@@ -89,15 +89,26 @@ actor ToolCacheBuilds {
     private var factsTried: [String: Date] = [:]
     private var factsAwaited: [String: Date] = [:]
     private var factsTask: Task<Void, Never>?
+    // The caches no build can reach while this config serves, said at start and again while it holds.
+    private let unbuildable: @Sendable () -> [Unbuildable]
+    private let unbuildableRepeat: TimeInterval
+    private var unbuildableTask: Task<Void, Never>?
+
+    static let defaultUnbuildableRepeat: TimeInterval = 21_600
+    // What a build writes beside a first image, before one has been measured.
+    static let firstImageBytes: Int64 = 20_000_000_000
 
     init(
         targets: [ToolCacheBuildTarget], environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared,
         elsewherePoll: TimeInterval = ToolCacheBuilds.defaultElsewherePoll, majorsPoll: TimeInterval = ToolCacheBuilds.defaultMajorsPoll,
-        factsPoll: TimeInterval = ToolCacheBuilds.defaultFactsPoll
+        factsPoll: TimeInterval = ToolCacheBuilds.defaultFactsPoll, unbuildable: @escaping @Sendable () -> [Unbuildable] = { [] },
+        unbuildableRepeat: TimeInterval = ToolCacheBuilds.defaultUnbuildableRepeat
     ) {
         self.elsewherePoll = elsewherePoll
         self.majorsPoll = majorsPoll
         self.factsPoll = factsPoll
+        self.unbuildable = unbuildable
+        self.unbuildableRepeat = unbuildableRepeat
         var map: [String: Target] = [:]
         for target in targets where map[target.image] == nil {
             map[target.image] = Target(target: target)
@@ -174,7 +185,30 @@ actor ToolCacheBuilds {
         started = true
         let fingerprints = targets.mapValues(\.target.spec.fingerprint)
         await leftovers.cleanAll(listed: nil) { fingerprints[$0].map { .matching($0) } ?? .nothing }
+        sayUnbuildable()
+        repeatUnbuildable()
         await decideAll()
+    }
+
+    private func repeatUnbuildable() {
+        let repeatEvery = unbuildableRepeat
+        unbuildableTask?.cancel()
+        unbuildableTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(repeatEvery))
+                guard !Task.isCancelled else {
+                    return
+                }
+                await self?.sayUnbuildable()
+            }
+        }
+    }
+
+    // Under launchd the log is the only place an operator reads this, so it is said again while it holds.
+    private func sayUnbuildable() {
+        for found in unbuildable() {
+            logger.log(found.isWarning ? .warning : .info, "\(found.text)")
+        }
     }
 
     private func decideAll() async {
@@ -598,6 +632,45 @@ actor ToolCacheBuilds {
     }
 
     // Never throws: a failed build is recorded and backs off, and the slot goes back to serving.
+    func spec(_ image: String) -> ToolCacheBuildSpec? {
+        targets[image]?.target.spec
+    }
+
+    nonisolated func isFirstBuild(_ image: String) -> Bool {
+        toolCacheFileIdentity(image) == nil
+    }
+
+    // What a build must find free on its image's volume before it starts: room for what it writes, which is the image
+    // it replaces, or 20 GB for a first one, and the builder's memory, which a suspend writes to disk; and above that 10
+    // GB, or host.disk.reserve when that is more. The downloads are on disk by now.
+    struct Space: Sendable, Equatable {
+        let holdBytes: Int64
+        let spareBytes: Int64
+        let freeBytes: Int64?
+        let volume: String
+
+        var needBytes: Int64 {
+            holdBytes + spareBytes
+        }
+
+        var fits: Bool {
+            freeBytes.map { $0 >= needBytes } ?? true
+        }
+    }
+
+    func space(_ image: String, builderMb: Int) -> Space {
+        var info = stat()
+        let written = stat(image, &info) == 0 ? Int64(info.st_blocks) * 512 : Self.firstImageBytes
+        let folder = ToolCacheFiles(image: image).folder
+        let volume = SystemDiskReading().volumePath(of: folder) ?? folder.path
+        return Space(
+            holdBytes: written + Int64(builderMb) * 1_048_576,
+            spareBytes: max(environment.limits.margin, environment.diskReserve),
+            freeBytes: environment.capacity(folder),
+            volume: volume
+        )
+    }
+
     func build(_ claim: Claim, base: Config.RunnerConfig, slot: String) async {
         guard targets[claim.image] != nil else {
             return
@@ -707,6 +780,8 @@ actor ToolCacheBuilds {
     func cancelAll(reason: String) async {
         draining = true
         factsTask?.cancel()
+        unbuildableTask?.cancel()
+        unbuildableTask = nil
         let preparing = prepareTask
         preparing?.cancel()
         var cancelledAny = preparing != nil
@@ -737,6 +812,7 @@ actor ToolCacheBuilds {
             return
         }
         draining = false
+        repeatUnbuildable()
         await decideAll()
     }
 
@@ -816,11 +892,11 @@ actor ToolCacheBuilds {
 
 extension ToolCacheBuilds {
     // One target for each image of every cache the given macOS VMs take, the implicit github included, with the GitHub
-    // hosts of their runners in config order. alsoServed are the other served VMs, whose images count toward what an
-    // image holds and may be a builder's base, but which make no target of their own.
+    // hosts of their runners in config order: the on-demand VMs first, then the warm ones. An image only warm VMs take
+    // is built only in a slot no warm runner is owed, like any other.
     static func targets(
         vms: [(vm: Config.VM, github: Config.Provisioner.GitHub?)],
-        alsoServed: [Config.VM] = [],
+        warm: [(vm: Config.VM, github: Config.Provisioner.GitHub?)] = [],
         guest: (Config.VM) -> GuestOS?,
         token: (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)?
     ) -> [ToolCacheBuildTarget] {
@@ -830,7 +906,7 @@ extension ToolCacheBuilds {
         var sources: [String: [Config.VMSource]] = [:]
         var onDemand: [String: Set<String>] = [:]
         var listed: [String: Set<String>] = [:]
-        for (vm, warm) in vms.map({ ($0.vm, false) }) + alsoServed.map({ ($0, true) }) where guest(vm) != .linux {
+        for (vm, warm) in vms.map({ ($0.vm, false) }) + warm.map({ ($0.vm, true) }) where guest(vm) != .linux {
             let source = vm.source.resolvedSource
             for cache in vm.resolvedToolCaches where cache.builds {
                 if !(sources[cache.image] ?? []).contains(where: { $0.resolvedSource == source }) {
@@ -844,7 +920,7 @@ extension ToolCacheBuilds {
                 }
             }
         }
-        for entry in vms where guest(entry.vm) != .linux {
+        for entry in vms + warm where guest(entry.vm) != .linux {
             for spec in entry.vm.resolvedToolCaches.compactMap(ToolCacheBuildSpec.init) {
                 if specs[spec.image] == nil {
                     specs[spec.image] = spec

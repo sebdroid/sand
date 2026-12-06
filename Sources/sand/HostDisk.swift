@@ -233,6 +233,23 @@ actor HostDisk {
         return .fits
     }
 
+    // A tool cache build counts against host.disk.reserve and host.disk.use as a boot does, beside what pending boots
+    // and pulls were admitted for: it needs `hold` for what it writes plus `spare` above it, and holds `hold` until
+    // forget, so a build and a boot are never let in on the same free space.
+    func admitBuild(_ name: String, holdBytes: Int, spareBytes: Int) -> DiskVerdict {
+        pending[name] = nil
+        let view = view()
+        if view.freeBytes - holdBytes < max(spareBytes, limit.reserveBytes) {
+            return .floor(volume: view.volume, freeBytes: view.freeBytes, runnerCache: false)
+        }
+        if let use = limit.useBytes, view.takenBytes + holdBytes > use {
+            return .budget(takenBytes: view.takenBytes, holdings: view.holdings)
+        }
+        pending[name] = (holdBytes, true)
+        vms[name] = true
+        return .fits
+    }
+
     // The runner started, so the VM's own size now shows in the free space and in its measured size.
     func settle(_ name: String) {
         pending[name] = nil

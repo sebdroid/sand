@@ -64,11 +64,13 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
 // The record of the build in progress, which its steps update and its end reads, whichever task ends it.
 final class ToolCacheBuildRecordWriter: Sendable {
     let path: String
+    private let clock: @Sendable () -> ContinuousClock.Instant
     private let state: Mutex<(record: ToolCacheBuildRecord?, since: ContinuousClock.Instant, before: Double)>
 
-    init(path: String) {
+    init(path: String, clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.path = path
-        state = Mutex((nil, .now, 0))
+        self.clock = clock
+        state = Mutex((nil, clock(), 0))
     }
 
     var record: ToolCacheBuildRecord? {
@@ -77,8 +79,9 @@ final class ToolCacheBuildRecordWriter: Sendable {
 
     // The clock of this run starts now, on top of the running time an earlier run of the record left.
     func begin(_ record: ToolCacheBuildRecord) throws {
+        let now = clock()
         try state.withLock {
-            $0 = (record, .now, record.runningSeconds)
+            $0 = (record, now, record.runningSeconds)
             try save(&$0)
         }
     }
@@ -102,11 +105,12 @@ final class ToolCacheBuildRecordWriter: Sendable {
 
     // Seconds from the empty image to now, as the lock file takes them.
     var runningSeconds: Double {
-        state.withLock { $0.before + ToolCacheBuildCycle.seconds(since: $0.since) }
+        let now = clock()
+        return state.withLock { $0.before + ToolCacheBuildCycle.seconds(now - $0.since) }
     }
 
     private func save(_ state: inout (record: ToolCacheBuildRecord?, since: ContinuousClock.Instant, before: Double)) throws {
-        state.record?.runningSeconds = state.before + ToolCacheBuildCycle.seconds(since: state.since)
+        state.record?.runningSeconds = state.before + ToolCacheBuildCycle.seconds(clock() - state.since)
         try state.record?.write(to: path)
     }
 }

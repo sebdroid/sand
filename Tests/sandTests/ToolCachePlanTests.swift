@@ -346,7 +346,7 @@ struct ToolCachePlanTests {
             \(SchedulerFixture.defaultGitHub)
             """, toolCacheBuilds: builds)
 
-        await f.scheduler.tick()
+        try await f.idle()
         try await waitUntil("the build") { FileManager.default.fileExists(atPath: rig.files.lockFile) }
 
         #expect(rig.lines.count("tool cache build: builder VM \(rig.builderVM) from golden in a free macOS slot") == 1)
@@ -478,7 +478,8 @@ struct ToolCachePlanTests {
 
         await f.scheduler.tick()
         try await waitUntil("the facts boot and then the host work") { await rig.phase(builds) == .ready }
-        await f.scheduler.tick()
+        #expect(rig.host.callCount("tart clone") == 1)
+        try await f.idle()
         try await waitUntil("the build") { FileManager.default.fileExists(atPath: rig.files.lockFile) }
 
         let facts = ImageFactsBoot.vmName(rig.golden)
@@ -548,7 +549,7 @@ struct ToolCachePlanTests {
         }
         let targets = ToolCacheBuilds.targets(
             vms: [(vm("golden", listed: nil), nil), (vm("listed", listed: ["github"]), nil), (vm("nosudo", listed: nil), nil)],
-            alsoServed: [vm("warm", listed: nil), vm("golden", listed: nil)],
+            warm: [(vm("warm", listed: nil), nil), (vm("golden", listed: nil), nil)],
             guest: { _ in .macos }, token: { _ in nil }
         )
         let target = try #require(targets.first)

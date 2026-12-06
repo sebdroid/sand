@@ -14,7 +14,7 @@ struct OnDemandEnvironment: Sendable {
     var healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     let logger: @Sendable (_ label: String) -> Logger
     var sshFiles: SSHFileStore? = nil
-    var toolCacheBuilds: ToolCacheBuilds? = nil
+    var toolCachePlacer: ToolCacheBuildPlacer? = nil
     var toolCacheAttachment: ToolCacheAttachment = .flockOnly
 }
 
@@ -165,7 +165,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var shutdownTask: Task<Void, Never>?
     private var lastForeignCheck: ContinuousClock.Instant?
     private var warnedForeignSizes: Set<String> = []
-    private var builderTask: Task<Void, Never>?
+    private var placerWoken = false
 
     init(
         routes: [ScheduledRoute],
@@ -598,130 +598,41 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         logWaiting(decision.waiting)
         await applyStops(decision.stops)
         await applyBoots(decision.boots, jobClients: jobClients)
-        if decision.boots.isEmpty, decision.waiting.allSatisfy(\.parked) {
-            await startToolCacheBuild()
-        }
+        await placeToolCacheBuild(decision, now: now)
     }
 
-    // Only in a pass that boots nothing while no job waits, other than for a parked type, and only in a slot nobody
-    // holds, so a build never keeps a job from a slot. A facts boot of an image a first build waits for comes first. A
-    // build's base is a served macOS route that takes the cache, of an image baseSources names, in the order it names
-    // them, then in config order.
-    private func startToolCacheBuild() async {
-        guard let builds = environment.toolCacheBuilds, builderTask == nil, !draining, !shuttingDown else {
+    // The placer starts a build or a facts boot only while the Mac is idle: no job a served on-demand macOS route could
+    // boot a VM for, as a poll of each of their servers no older than two poll intervals shows, no macOS VM coming up,
+    // and a slot nobody holds or is owed.
+    private func placeToolCacheBuild(_ decision: PickerDecision, now: ContinuousClock.Instant) async {
+        guard let placer = environment.toolCachePlacer, !draining, !shuttingDown else {
             return
         }
-        for source in await builds.factsWanted {
-            guard let route = await firstReady(routes.filter { $0.source.resolvedSource == source.resolvedSource }) else {
-                continue
-            }
-            let vm = ImageFactsBoot.vmName(source)
-            guard await takeBuilder(vm, route: route) else {
-                return
-            }
-            let base = route.runnerConfig
-            builderTask = Task {
-                await builds.factsBoot(base: base)
-                await self.builderFinished(vm)
-            }
-            return
-        }
-        for image in await builds.readyImages {
-            var chosen: ScheduledRoute?
-            for source in await builds.baseSources(image) {
-                let takers = routes.filter { route in
-                    route.source.resolvedSource == source && route.runnerConfig.vm.resolvedToolCaches.contains { $0.builds && $0.image == image }
-                }
-                if let route = await firstReady(takers) {
-                    chosen = route
-                    break
-                }
-            }
-            guard let route = chosen else {
-                continue
-            }
-            let vm = ToolCacheBuildSpec.builderVM(image: image)
-            guard await takeBuilder(vm, route: route) else {
-                return
-            }
-            guard let claim = await builds.claim(image: image, by: vm) else {
-                await releaseBuilderHolds(vm)
-                return
-            }
-            let base = route.runnerConfig
-            builderTask = Task {
-                await builds.build(claim, base: base, slot: "in a free macOS slot")
-                await self.builderFinished(vm)
-            }
-            return
-        }
-    }
-
-    // A builder or a facts boot pulls nothing inside the slot it takes. An on-demand route's image is ready once this
-    // scheduler has prepared it; a warm route's image, which its runner pulls, once Tart lists it.
-    private func firstReady(_ candidates: [ScheduledRoute]) async -> ScheduledRoute? {
-        for route in candidates where route.served && countsAsMacOS(route) {
-            if route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)) {
-                return route
-            }
-            if !route.onDemand, (try? await environment.tart.hasOCI(source: route.source.resolvedSource)) == true {
-                return route
+        if !placerWoken {
+            placerWoken = true
+            await placer.setWake { [weak self] in
+                self?.requestStep()
             }
         }
-        return nil
-    }
-
-    private func takeBuilder(_ vm: String, route: ScheduledRoute) async -> Bool {
-        guard await slots.takeBuilder(vm) else {
-            return false
-        }
-        guard await takeBuilderHolds(vm, route: route) else {
-            await slots.release(.builder(vm))
-            return false
-        }
-        return true
-    }
-
-    // The builder boots from the route's VM, so it takes what an on-demand boot of the route would: its memory and
-    // cores in the ledger, room beside what is in use outside sand's guests, and a boot allowance on disk, kept until
-    // the build ends: admitted as warm, since the pass drops the allowances of on-demand boots no longer booting.
-    private func takeBuilderHolds(_ vm: String, route: ScheduledRoute) async -> Bool {
-        if let memory {
-            var mb = 0
-            if memory.limitsMemory {
-                guard case .known(let size, _) = environment.guestDetector.memoryMb(for: route.runnerConfig.vm) else {
-                    return false
-                }
-                mb = MemoryLimit.counted(size)
-                if let live = await hostLive?.ceiling(warm: false), live.outsideMb != nil {
-                    let view = await memory.view()
-                    guard mb <= view.freeMb - (view.budgetMb - live.mb) else {
-                        return false
-                    }
-                }
-            }
-            let cores = memory.coreBudget == nil ? 0 : environment.guestDetector.cpuCount(for: route.runnerConfig.vm) ?? 0
-            guard await memory.takeOnDemand(vm, mb: mb, cores: cores) else {
+        let macOSRoutes = Set(routes.filter { $0.served && $0.onDemand && countsAsMacOS($0) }.map(\.index))
+        let stale = clients.first { client in
+            guard !client.routes.isDisjoint(with: macOSRoutes) else {
                 return false
             }
+            guard let last = client.snapshot?.lastSuccessfulPoll else {
+                return true
+            }
+            return now - last > client.source.pollInterval * 2
         }
-        if let hostDisk, await hostDisk.admitBoot(vm, warm: true) != .fits {
-            await memory?.release(.onDemand(vm))
-            return false
-        }
-        return true
-    }
-
-    private func releaseBuilderHolds(_ vm: String) async {
-        await slots.release(.builder(vm))
-        await memory?.release(.onDemand(vm))
-        await hostDisk?.forget(vm)
-    }
-
-    private func builderFinished(_ vm: String) async {
-        await releaseBuilderHolds(vm)
-        builderTask = nil
-        requestStep()
+        let comingUp: [RunnerPhase] = [.chosen, .cloning, .booting, .registering, .starting]
+        let booting = runners.filter { _, tracked in
+            comingUp.contains(tracked.view.phase) && tracked.routeIndex.flatMap { routesByIndex[$0] }.map(countsAsMacOS) ?? true
+        }.keys.sorted() + warmRunners.filter { _, warm in
+            (warm.phase == .booting || warm.phase == .starting) && routesByIndex[warm.info.routeIndex].map(countsAsMacOS) ?? true
+        }.keys.sorted()
+        await placer.pass(.init(
+            jobs: decision.wantMacOSSlot, waitingForSlot: decision.waitingForMacOSSlot, stalePoll: stale?.source.server, booting: booting, prepared: imageReady
+        ))
     }
 
     // The take is noted with the first view that shows busy, so no pass sees one without the other, unless a

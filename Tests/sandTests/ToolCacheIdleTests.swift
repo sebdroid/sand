@@ -1,0 +1,334 @@
+import Foundation
+import Testing
+@testable import sand
+
+/// A placer on its own over a rig's builds, on a manual clock the test moves between passes.
+private struct PlacerRig {
+    let rig: CycleRig
+    let builds: ToolCacheBuilds
+    let slots: MacOSSlots
+    let manual = ManualDemandClock()
+    let placer: ToolCacheBuildPlacer
+
+    init(_ rig: CycleRig, builds: ToolCacheBuilds? = nil, slots: MacOSSlots = MacOSSlots(warmReservations: []), memory: MemoryBudget? = nil, hostDisk: HostDisk? = nil) {
+        self.rig = rig
+        let builds = builds ?? rig.builds()
+        self.builds = builds
+        self.slots = slots
+        placer = ToolCacheBuildPlacer(
+            builds: builds, bases: [.init(config: rig.base, onDemand: false)], slots: slots, memory: memory, hostDisk: hostDisk,
+            tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)), guestDetector: GuestOSDetector(tartHome: rig.tartHome),
+            clock: manual.clock, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: rig.lines.sink)
+        )
+    }
+
+    func pass(after duration: Duration = .zero, _ demand: ToolCacheBuildPlacer.Demand = .init()) async {
+        manual.advance(by: duration)
+        await placer.pass(demand)
+    }
+
+    var building: Bool {
+        get async { await slots.holders().contains(.builder(rig.builderVM)) }
+    }
+}
+
+private func job(_ id: Int, repository: String = "ios/app") -> QueuedJob {
+    QueuedJob(
+        id: id, runId: id, runAttempt: 1, repository: repository, name: "build", workflowName: "ci", labels: ["self-hosted", "macos-27"],
+        runnerGroupId: nil, runnerGroupName: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000), htmlUrl: nil
+    )
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct ToolCacheIdleTests {
+    // MARK: The verdict
+
+    enum Break: String, CaseIterable, Sendable {
+        case job, stalePoll, booting, noPlace, underWay
+    }
+
+    @Test(arguments: Break.allCases)
+    func eachConditionBreaksIdleness(condition: Break) {
+        var snapshot = ToolCacheIdle.Snapshot(freePlaces: 1)
+        #expect(ToolCacheIdle.reason(snapshot) == nil)
+        let expected: ToolCacheIdle.Reason
+        switch condition {
+        case .job:
+            snapshot.jobs = ["ios/app (self-hosted, macos-27)"]
+            expected = .job("ios/app (self-hosted, macos-27)")
+        case .stalePoll:
+            snapshot.stalePoll = "work"
+            expected = .stalePoll("work")
+        case .booting:
+            snapshot.booting = ["macos-27-od1"]
+            expected = .booting("macos-27-od1")
+        case .noPlace:
+            snapshot.freePlaces = 0
+            expected = .noPlace
+        case .underWay:
+            snapshot.underWay = "the tool cache build of github"
+            expected = .underWay("the tool cache build of github")
+        }
+        #expect(ToolCacheIdle.reason(snapshot) == expected)
+        var window = ToolCacheIdle.Window()
+        #expect(window.verdict(snapshot: snapshot, now: .now) == .busy(expected))
+    }
+
+    @Test func theWindowRestartsOnABreak() {
+        let start = ContinuousClock.now
+        let idle = ToolCacheIdle.Snapshot(freePlaces: 1)
+        var window = ToolCacheIdle.Window()
+        #expect(window.verdict(snapshot: idle, now: start) == .settling(since: start))
+        #expect(window.verdict(snapshot: idle, now: start + .seconds(299)) == .settling(since: start))
+        #expect(window.verdict(snapshot: ToolCacheIdle.Snapshot(booting: ["macos-27-od1"], freePlaces: 1), now: start + .seconds(299)) == .busy(.booting("macos-27-od1")))
+        #expect(window.verdict(snapshot: idle, now: start + .seconds(300)) == .settling(since: start + .seconds(300)))
+        #expect(window.verdict(snapshot: idle, now: start + .seconds(599)) == .settling(since: start + .seconds(300)))
+        #expect(window.verdict(snapshot: idle, now: start + .seconds(600)) == .idle)
+    }
+
+    // Without a proven suspend, a job could wait a whole build for a first build that started without the window.
+    @Test func aFirstBuildSkipsTheWindowOnlyOnceSuspendingIsProvenAndAFactsBootNeverWaitsForIt() {
+        let settling = ToolCacheIdle.Verdict.settling(since: .now)
+        #expect(!ToolCacheIdle.allowsBuild(settling, firstBuild: true, suspensionProven: false))
+        #expect(ToolCacheIdle.allowsBuild(settling, firstBuild: true, suspensionProven: true))
+        #expect(!ToolCacheIdle.allowsBuild(settling, firstBuild: false, suspensionProven: true))
+        #expect(ToolCacheIdle.allowsBuild(.idle, firstBuild: false, suspensionProven: false))
+        #expect(!ToolCacheIdle.allowsBuild(.busy(.noPlace), firstBuild: true, suspensionProven: true))
+        #expect(ToolCacheIdle.allowsFactsBoot(settling))
+        #expect(!ToolCacheIdle.allowsFactsBoot(.busy(.noPlace)))
+    }
+
+    // MARK: The placer
+
+    @Test func aBuildStartsOnlyOnceTheMacHasBeenIdleForTheWholeWindow() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let placed = PlacerRig(rig)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.pass()
+        await placed.pass(after: .seconds(299))
+        #expect(await !placed.building)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: the Mac has to stay idle for 5m first") == 1)
+
+        await placed.pass(after: .seconds(1))
+        try await waitUntil("the build in the free slot") { reached.get }
+        #expect(await placed.building)
+        #expect(await placed.slots.freeForOnDemand() == 1)
+        gate.set(true)
+        try await waitUntil("the build to end and give its slot back") { await placed.slots.holders().isEmpty }
+        #expect(FileManager.default.fileExists(atPath: rig.files.lockFile))
+    }
+
+    // A job that comes and goes, a VM coming up and a poll too old each start the window again.
+    @Test func aBreakDuringTheWindowStartsItAgainAndSaysWhy() async throws {
+        let rig = try CycleRig()
+        let placed = PlacerRig(rig)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.pass()
+        await placed.pass(after: .seconds(200), .init(jobs: [job(1)]))
+        await placed.pass(after: .seconds(10))
+        await placed.pass(after: .seconds(290))
+        await placed.pass(after: .seconds(5), .init(booting: ["macos-27-od1"]))
+        await placed.pass(after: .seconds(5), .init(stalePoll: "work"))
+        await placed.pass(after: .seconds(1))
+        await placed.pass(after: .seconds(299))
+        #expect(await !placed.building)
+        #expect(rig.lines.count("tool cache build of github waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+        #expect(rig.lines.count("tool cache build of github waits: VM macos-27-od1 is coming up") == 1)
+        #expect(rig.lines.count("tool cache build of github waits: the last poll of work is too old to tell that no job waits") == 1)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: the Mac has to stay idle for 5m first") == 3)
+
+        await placed.pass(after: .seconds(1))
+        try await waitUntil("the build") { await placed.building }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    enum WarmState: String, CaseIterable, Sendable {
+        case reserved, booting, registering, betweenVMs
+    }
+
+    // Both slots are owed to warm runners, whatever each one is doing, so no build is placed, first build or refresh.
+    @Test(arguments: WarmState.allCases, [true, false])
+    func noBuildIsEverPlacedInASlotOwedToAWarmRunner(state: WarmState, firstBuild: Bool) async throws {
+        let rig = try CycleRig()
+        if !firstBuild {
+            try await rig.built(contentKey: "an older list", checkedAt: Date(timeIntervalSince1970: 0))
+        }
+        let slots = MacOSSlots(warmReservations: ["w1", "w2"])
+        let quiet = Logger(label: "test", minimumLevel: .critical)
+        let placed = PlacerRig(rig, slots: slots)
+        if state != .reserved {
+            #expect(try await slots.acquireWarm("w1", guest: .macos, logger: quiet))
+            #expect(try await slots.acquireWarm("w2", guest: .macos, logger: quiet))
+        }
+        switch state {
+        case .booting:
+            await placed.placer.warmRunner("w1", didEnter: .booting)
+        case .registering:
+            await placed.placer.warmRunner("w1", didEnter: .started(runnerName: "w1-abc"))
+        case .reserved, .betweenVMs:
+            break
+        }
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        for _ in 0..<4 {
+            await placed.pass(after: .seconds(300))
+        }
+
+        #expect(await !placed.building)
+        #expect(await placed.slots.holders().allSatisfy { if case .warm = $0 { true } else { false } })
+        #expect(rig.host.callCount("tart clone") == 0)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // With no on-demand route, the placer watches the warm runners' phases itself: one coming up breaks idleness, and
+    // the build goes in the slot no warm runner is owed once it listens and the window has passed.
+    @Test func onItsOwnTheBuildWaitsForAWarmRunnerComingUpAndTakesOnlyTheSlotNotOwed() async throws {
+        let rig = try CycleRig()
+        let slots = MacOSSlots(warmReservations: ["w1"])
+        #expect(try await slots.acquireWarm("w1", guest: .macos, logger: Logger(label: "test", minimumLevel: .critical)))
+        let placed = PlacerRig(rig, slots: slots)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.placer.warmRunner("w1", didEnter: .booting)
+        await placed.pass()
+        await placed.pass(after: .seconds(600))
+        #expect(await !placed.building)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: VM w1 is coming up") == 1)
+
+        await placed.placer.warmRunner("w1", didEnter: .listening)
+        await placed.pass(after: .seconds(1))
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the build") { await placed.building }
+        #expect(Set(await slots.holders()) == [.warm("w1"), .builder(rig.builderVM)])
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // The place is what MacOSSlots.freeForOnDemand counts, so a VM sand did not start takes it like any other.
+    @Test func thePlaceIsWhatFreeForOnDemandCounts() async throws {
+        let rig = try CycleRig()
+        let slots = MacOSSlots(warmReservations: ["w1"])
+        await slots.setForeign(["someone-elses"])
+        let placed = PlacerRig(rig, slots: slots)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.pass()
+        await placed.pass(after: .seconds(600))
+        #expect(await !placed.building)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: no macOS slot is free of VMs and of what warm runners are owed") == 1)
+
+        await slots.setForeign([])
+        await placed.pass(after: .seconds(1))
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the build in the slot the foreign VM left") { await placed.building }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // One build at a time: a second cache waits for the one under way, and its window starts once that one ends.
+    @Test func aBuildUnderWayHoldsBackEveryOtherBuild() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let other = URL(fileURLWithPath: rig.toolsRoot).appendingPathComponent("other/macos-arm64.img").path
+        let otherTarget = ToolCacheBuildTarget(spec: ToolCacheBuildSpec(.built(other, name: "other", definition: .init(tools: .init(add: ["node": ["24.*"]]))))!, sources: rig.sources.get)
+        let builds = ToolCacheBuilds(targets: [rig.target, otherTarget], environment: rig.environment(), root: rig.root)
+        let placed = PlacerRig(rig, builds: builds)
+        await builds.start()
+        try await waitUntil("the host work of both") { await builds.readyImages.count == 2 }
+
+        await placed.pass()
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the first build") { reached.get }
+        await placed.pass(after: .seconds(600))
+        #expect(await placed.slots.holders() == [.builder(rig.builderVM)])
+
+        gate.set(true)
+        try await waitUntil("the first build to end") { await !placed.building }
+        await placed.pass(after: .seconds(1))
+        #expect(await placed.slots.holders().isEmpty)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of other waits: the Mac has to stay idle for 5m first") == 1)
+        #expect(rig.lines.count("tool cache build of other waits: the tool cache build of github runs") == 0)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    // A first build takes a facts boot first; the boot needs a pass in which the Mac is idle, but not the window.
+    @Test func aFactsBootNeedsAnIdlePassButNotTheWindow() async throws {
+        let rig = try CycleRig()
+        try rig.serve(rig.golden, macOS: nil)
+        rig.host.onExec("os=%s") { _ in succeeded("os=Darwin\nversion=26.1\nsudo=yes\n") }
+        let placed = PlacerRig(rig)
+        await placed.builds.start()
+        #expect(await placed.builds.factsWanted.map(\.resolvedSource) == ["golden"])
+
+        await placed.pass(.init(jobs: [job(1)]))
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.lines.count("facts boot of image golden waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+
+        await placed.pass()
+        try await waitUntil("the facts boot") { rig.lines.count("facts boot of image golden: macOS 26.1, sudo yes (") == 1 }
+        try await waitUntil("its slot back") { await placed.slots.holders().isEmpty }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // MARK: What the builder takes
+
+    @Test func aBuildThatTheDiskCannotHoldWaitsAndSaysSoOnceAnHour() async throws {
+        let rig = try CycleRig()
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: 30_000_000_000), tartHome: rig.tartHome)
+        let placed = PlacerRig(rig, hostDisk: disk)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.pass()
+        await placed.pass(after: .seconds(300))
+        await placed.pass(after: .seconds(1_800))
+        #expect(await !placed.building)
+        let line = "tool cache build of github waits: 30.0 GB free on /System/Volumes/Data, and it needs 34.3 GB"
+        #expect(rig.lines.count("[info] sand.tool-cache \(line)") == 1)
+        await placed.pass(after: .seconds(1_800))
+        #expect(rig.lines.count("[info] sand.tool-cache \(line)") == 2)
+        #expect(await disk.view().freeBytes == 30_000_000_000)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // The build counts against host.disk.reserve beside what a boot was admitted for, and holds what it writes, so a
+    // build and a boot are never let in on the same free space.
+    @Test func aBuildAndABootAreNeverLetInOnTheSameFreeSpace() async throws {
+        let rig = try CycleRig()
+        let disk = HostDisk(limit: DiskLimit(reserveBytes: 10_000_000_000), reading: FakeDiskReading(freeBytes: 35_000_000_000), tartHome: rig.tartHome)
+        let placed = PlacerRig(rig, hostDisk: disk)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+        #expect(await disk.admitBoot("macos-27-od1", warm: false) == .fits)
+
+        await placed.pass()
+        await placed.pass(after: .seconds(300))
+        #expect(await !placed.building)
+        #expect(rig.lines.count("tool cache build of github waits: 33.9 GB free on /System/Volumes/Data, and it needs 34.3 GB") == 1)
+
+        await disk.forget("macos-27-od1")
+        await placed.pass(after: .seconds(1))
+        try await waitUntil("the build") { await placed.building }
+        #expect(await disk.view().freeBytes == 35_000_000_000 - 20_000_000_000 - 4_096 * 1_048_576)
+        #expect(await disk.admitBoot("macos-27-od2", warm: false) != .fits)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+}
+
+// Lets the build run until the gate opens, at its last guest step.
+func holdAtFinish(_ rig: CycleRig) -> (reached: Box<Bool>, gate: Box<Bool>) {
+    let gate = Box(false)
+    let reached = Box(false)
+    rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
+        reached.set(true)
+        while !gate.get { try await Task.sleep(for: .milliseconds(5)) }
+        return succeeded("SAND_TCB unmounted\n")
+    } }
+    return (reached, gate)
+}

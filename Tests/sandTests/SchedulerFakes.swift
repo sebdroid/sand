@@ -186,6 +186,7 @@ final class SchedulerFixture: Sendable {
     let routes: [ScheduledRoute]
     let clients: [ScriptedDemand]
     let parks: TypeParks?
+    let placer: ToolCacheBuildPlacer?
     let scheduler: OnDemandScheduler
 
     var demand: ScriptedDemand {
@@ -247,6 +248,15 @@ final class SchedulerFixture: Sendable {
                 clock: manual.clock
             )
         }
+        let (routes, slots, host, lines) = (routes, slots, host, lines)
+        let placer = toolCacheBuilds.map { builds in
+            ToolCacheBuildPlacer(
+                builds: builds, bases: ToolCacheBuildPlacer.bases(routes: routes), slots: slots, memory: memory, hostLive: hostLive, hostDisk: hostDisk,
+                tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk), guestDetector: GuestOSDetector(tartHome: tartHome), clock: manual.clock,
+                logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: lines.sink)
+            )
+        }
+        self.placer = placer
         let environment = OnDemandEnvironment(
             tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk),
             imageRefresh: imageRefresh,
@@ -259,7 +269,7 @@ final class SchedulerFixture: Sendable {
             healthCheckProbeTimeout: 5,
             logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) },
             sshFiles: sshFiles,
-            toolCacheBuilds: toolCacheBuilds
+            toolCachePlacer: placer
         )
         let parks = parking ? TypeParks(rules: config.parkRules(only: []), clock: manual.clock, file: nil, logger: Logger(label: "sand.park", minimumLevel: .debug, sink: lines.sink)) : nil
         self.parks = parks
@@ -302,6 +312,16 @@ final class SchedulerFixture: Sendable {
         manual.advance(by: duration)
         await scheduler.tick()
         try await settlePolls()
+    }
+
+    /// Ticks in steps of one poll interval, so each step polls and the polls stay fresh, by default through the idle
+    /// window and the first poll it needs.
+    func idle(for duration: Duration = ToolCacheIdle.window + .seconds(30)) async throws {
+        var passed = Duration.zero
+        while passed < duration {
+            try await advance(.seconds(30))
+            passed += .seconds(30)
+        }
     }
 
     /// A tick during a pass only asks for another pass, so this also waits for the passes to finish.

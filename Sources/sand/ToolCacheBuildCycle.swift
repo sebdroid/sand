@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 // One image sand builds, with every VM that clones it agreeing on what goes on it.
 struct ToolCacheBuildTarget: Sendable {
@@ -68,7 +69,6 @@ struct ToolCacheLimits: Sendable {
     var diskutil: TimeInterval = ToolCacheImageMaker.timeout
     var tool: TimeInterval = 900
     var guestStep: TimeInterval = 900
-    var script: TimeInterval = 1_800
     var shutdown: TimeInterval = 180
     var monitorInterval: TimeInterval = 15
     // A detached step is polled this often, each SSH command to start, poll or read it gets this long, and this many
@@ -81,8 +81,6 @@ struct ToolCacheLimits: Sendable {
     var margin: Int64 = 10_000_000_000
     // An added action whose size nothing announces is counted as this much until it is downloaded.
     var unknownSize: Int64 = 150_000_000
-    // Everything from the empty image to the rename, so a build that hangs never keeps a slot.
-    var whole: TimeInterval = 5_400
 }
 
 struct ToolCacheBuildEnvironment: Sendable {
@@ -496,31 +494,39 @@ struct ToolCacheBuildCycle: Sendable {
     // H6 to H13. A failure leaves no builder VM, no new image, no build record and no share, and the image in place
     // stays as it was. A stop leaves the new image and its record, from which the next build picks it up.
     func build(_ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String) async throws -> ToolCacheLock {
-        let started = ContinuousClock.now
         let files = target.files
         let logger = self.logger
         let tart = environment.tart
         let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger, sshFiles: environment.sshFiles), logger: logger)
-        let writer = ToolCacheBuildRecordWriter(path: files.buildRecord)
+        let writer = ToolCacheBuildRecordWriter(path: files.buildRecord, clock: environment.clock)
+        let current = CurrentStep()
+        var cycle = self
+        let outer = step
+        cycle.step = { name in
+            current.set(name)
+            await outer(name)
+        }
+        let name = target.spec.name
+        let limit = target.spec.buildTimeout
+        let limitText = ToolCacheBuildSpec.durationText(limit)
         do {
-            let limit = environment.limits.whole
-            let lock: ToolCacheLock
-            do {
-                lock = try await runWithTimeout(limit) {
-                    let pickup = pickable(prepared)
-                    do {
-                        return try await run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: pickup)
-                    } catch let refused as PickupRefused {
-                        log(.warning, "the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(refused.reason)); the build starts again from an empty image")
-                        await coordinator.cleanup(reason: "tool cache build starts again from an empty image")
-                        discard(writer)
-                        return try await run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: nil)
-                    }
+            let lock = try await withinLimit(limit, writer: writer, step: { current.name }) { [cycle] in
+                let pickup = cycle.pickable(prepared)
+                do {
+                    return try await cycle.run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: pickup)
+                } catch let refused as PickupRefused {
+                    cycle.log(.warning, "the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(refused.reason)); the build starts again from an empty image")
+                    await coordinator.cleanup(reason: "tool cache build starts again from an empty image")
+                    cycle.discard(writer)
+                    return try await cycle.run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: nil)
                 }
-            } catch is TimeoutError {
-                throw ToolCacheBuildFailure(step: "build", reason: "the build did not finish within \(DoctorJobs.describe(.seconds(limit)))")
             }
-            log(.info, "done in \(DoctorJobs.describe(ContinuousClock.now - started)): \(target.image) (\(Self.gigabytes((lock.sizes?.hostedtoolcache ?? 0) * 1024 + (lock.sizes?.frameworks ?? 0) * 1024 + (lock.sizes?.actionarchivecache ?? 0) * 1024)) used); VMs that boot from now on get it")
+            let running = DoctorJobs.describe(.seconds(Int(lock.runningSeconds ?? 0)))
+            log(.info, "downloads took \(DoctorJobs.describe(.seconds(Int(lock.downloadSeconds ?? 0)))) before the build took its place")
+            log(.info, "done in \(running) of its \(limitText) limit: \(name) \(files.stem) (\(Self.gigabytes((lock.sizes?.hostedtoolcache ?? 0) * 1024 + (lock.sizes?.frameworks ?? 0) * 1024 + (lock.sizes?.actionarchivecache ?? 0) * 1024)) used); VMs that boot from now on get it")
+            if (lock.runningSeconds ?? 0) > limit * 0.75 {
+                logger.warning("tool cache build of \(name) took \(running) of its \(limitText) limit; raise toolCaches.\(name).buildTimeout before a slower build reaches it")
+            }
             return lock
         } catch {
             await coordinator.cleanup(reason: "tool cache build stopped")
@@ -612,7 +618,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
         var record = pickup ?? ToolCacheBuildRecord(
             fingerprint: target.spec.fingerprint, contentKey: prepared.contentKey, builderVM: target.builderVM, base: "", platform: ToolCacheBuildSpec.platform,
-            majors: plan.majors, newImage: newImage, startedAt: prepared.startedAt, downloadSeconds: 0, buildTimeout: Int(environment.limits.whole)
+            majors: plan.majors, newImage: newImage, startedAt: prepared.startedAt, downloadSeconds: 0, buildTimeout: Int(target.spec.buildTimeout)
         )
         record.downloadSeconds += prepared.downloadSeconds
         record.base = base.vm.source.resolvedSource
@@ -622,7 +628,7 @@ struct ToolCacheBuildCycle: Sendable {
         record.stepPid = nil
         record.stepOwnGroup = nil
         record.guestAddress = nil
-        record.buildTimeout = Int(environment.limits.whole)
+        record.buildTimeout = Int(target.spec.buildTimeout)
         record.hostOSBuild = ToolCacheDisk.systemOSBuild
         record.tartVersion = await SSHVerifyCheck.tartVersion(environment.processRunner)
         try note { try writer.begin(record) }
@@ -753,6 +759,43 @@ struct ToolCacheBuildCycle: Sendable {
         }
     }
 
+    // buildTimeout counts the builder's running time from the empty image on, on the environment's clock and across a
+    // pick-up, so a build that hangs never keeps its place.
+    private func withinLimit<T: Sendable>(
+        _ limit: TimeInterval, writer: ToolCacheBuildRecordWriter, step: @escaping @Sendable () -> String, _ work: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let poll = environment.limits.poll
+        let name = target.spec.name
+        let stem = target.files.stem
+        let logger = self.logger
+        return try await withThrowingTaskGroup(of: T?.self) { group in
+            group.addTask {
+                try await work()
+            }
+            group.addTask {
+                while true {
+                    try await Task.sleep(for: .seconds(poll))
+                    guard writer.record != nil, writer.runningSeconds >= limit else {
+                        continue
+                    }
+                    let text = ToolCacheBuildSpec.durationText(limit)
+                    let at = step()
+                    logger.warning("tool cache build of \(name) (\(stem)) passed its \(text) limit at \(at) and was ended; raise toolCaches.\(name).buildTimeout if the build is healthy but slow")
+                    throw ToolCacheBuildFailure(step: at, reason: "passed its \(text) limit")
+                }
+            }
+            defer {
+                group.cancelAll()
+            }
+            while let result = try await group.next() {
+                if let result {
+                    return result
+                }
+            }
+            throw CancellationError()
+        }
+    }
+
     // The builder is stopped once the host's disk runs low, since a full disk shows in the guest only as write errors.
     private func watchingSpace<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
         let capacity = environment.capacity
@@ -845,7 +888,8 @@ struct ToolCacheBuildCycle: Sendable {
         }
         if let script = target.spec.script {
             let scriptStarted = ContinuousClock.now
-            let run = try await detached("script", as: "script", ToolCacheBuilderGuest.userScript(script, name: name), ssh: ssh, limit: limits.script, writer: writer)
+            // The script has no limit of its own beyond what is left of buildTimeout.
+            let run = try await detached("script", as: "script", ToolCacheBuilderGuest.userScript(script, name: name), ssh: ssh, limit: target.spec.buildTimeout, writer: writer)
             guard run.status == 0 else {
                 let last = Self.lastLine(run.stderr)
                 throw ToolCacheBuildFailure(step: "script", reason: "the script exited with \(run.status)" + (last.isEmpty ? "" : " (\(last))"))
@@ -973,8 +1017,11 @@ struct ToolCacheBuildCycle: Sendable {
     }
 
     static func seconds(since start: ContinuousClock.Instant) -> Double {
-        let elapsed = ContinuousClock.now - start
-        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        seconds(ContinuousClock.now - start)
+    }
+
+    static func seconds(_ elapsed: Duration) -> Double {
+        Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     }
 
     private func makeLock(
@@ -1054,8 +1101,21 @@ struct ToolCacheBuildCycle: Sendable {
             suspendedSeconds: record?.suspendedSeconds ?? 0,
             suspends: record?.suspends ?? 0,
             addressChanges: record?.addressChanges ?? 0,
-            buildTimeout: record?.buildTimeout ?? Int(environment.limits.whole)
+            buildTimeout: record?.buildTimeout ?? Int(target.spec.buildTimeout)
         )
+    }
+}
+
+// The step a build is at, which the line of a build that passes its limit names.
+private final class CurrentStep: Sendable {
+    private let value = Mutex("free space")
+
+    var name: String {
+        value.withLock { $0 }
+    }
+
+    func set(_ name: String) {
+        value.withLock { $0 = name }
     }
 }
 
