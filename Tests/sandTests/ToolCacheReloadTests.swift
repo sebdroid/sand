@@ -129,14 +129,9 @@ struct ToolCacheReloadTests {
         let detector = GuestOSDetector(tartHome: rig.tartHome)
         let builds = ToolCacheReloadBuilds(builds: rig.builds(), only: [], guest: { $0.guestOverride }, detector: detector, facts: rig.facts, host: HostFacts(physicalMb: 65_536, cores: 16))
         func linux(warm: Int) throws -> Config {
-            let runners = (1...warm).map { index in
-                """
-                  - name: u\(index)
-                    vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
-                    provisioner: { type: script, config: { run: ./job.sh } }
-                """
-            }
-            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunners:\n\(runners.joined(separator: "\n"))\n".utf8))
+            let types = (1...warm).map { "  - { name: u\($0)-vm, vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] } }" }
+            let entries = (1...warm).map { "  - { name: u\($0), runnerType: u\($0)-vm, run: ./job.sh }" }
+            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunnerTypes:\n\(types.joined(separator: "\n"))\nscript:\n\(entries.joined(separator: "\n"))\n".utf8))
         }
         var build = ToolCacheBuilds.InSlot(
             image: rig.ubuntuImage, name: "github", fingerprint: rig.ubuntuSpec.fingerprint, base: "noble", running: 0, limit: 5_400, suspended: false, suspending: false,
@@ -170,14 +165,9 @@ struct ToolCacheReloadTests {
             builds: all, only: [], guest: { $0.guestOverride }, detector: GuestOSDetector(tartHome: rig.tartHome), facts: rig.facts, host: HostFacts(physicalMb: 65_536, cores: 16)
         )
         func linux(warm: Int) throws -> Config {
-            let runners = (1...warm).map { index in
-                """
-                  - name: u\(index)
-                    vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
-                    provisioner: { type: script, config: { run: ./job.sh } }
-                """
-            }
-            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunners:\n\(runners.joined(separator: "\n"))\n".utf8))
+            let types = (1...warm).map { "  - { name: u\($0)-vm, vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] } }" }
+            let entries = (1...warm).map { "  - { name: u\($0), runnerType: u\($0)-vm, run: ./job.sh }" }
+            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunnerTypes:\n\(types.joined(separator: "\n"))\nscript:\n\(entries.joined(separator: "\n"))\n".utf8))
         }
 
         #expect(await builds.stopSuspended(leavingNoPlace: try linux(warm: 1)).isEmpty)

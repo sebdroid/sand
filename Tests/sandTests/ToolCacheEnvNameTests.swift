@@ -17,10 +17,10 @@ struct ToolCacheEnvNameTests {
         let config = try load("""
             toolCaches:
               \(cache): \(body)
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [\(cache)] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [\(cache)] } }
+            script:
+              - { name: slot, runnerType: box, run: ./job.sh }
             """)
         return ConfigValidator().validate(config).filter { $0.message.hasPrefix("toolCaches.\(cache).env:") }
     }

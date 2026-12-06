@@ -19,13 +19,8 @@ struct HostDiskTests {
         #expect(DiskLimit(nil, totalBytes: 500_000_000_000) == DiskLimit(useBytes: nil, reserveBytes: 5_000_000_000))
         #expect(DiskLimit(.init(use: "40GB", reserve: "10 gb"), totalBytes: 500_000_000_000) == DiskLimit(useBytes: 40_000_000_000, reserveBytes: 10_000_000_000))
         #expect(DiskLimit(.init(use: "50%", reserve: "1GiB"), totalBytes: 500_000_000_000) == DiskLimit(useBytes: 250_000_000_000, reserveBytes: gib))
-        let runner = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
-        """
-        let unlimited = try Config.load(path: writeTempFile(contents: runner + "\nhost: { disk: unlimited }\n").path)
+        let runner = ConfigYAML.script()
+        let unlimited = try Config.load(path: writeTempFile(contents: runner + "host: { disk: unlimited }\n").path)
         #expect(unlimited.diskLimit(totalBytes: 1) == nil)
         #expect(try Config.load(path: writeTempFile(contents: runner).path).diskLimit(totalBytes: 1) == DiskLimit())
     }
@@ -211,12 +206,7 @@ struct HostDiskTests {
     }
 
     @Test func aVMWithoutACacheKeyCountsTheDefaultRunnerFolder() throws {
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, guest: linux }
-                provisioner: { type: script, config: { run: "true" } }
-            """).path)
+        let config = try Config.load(path: writeTempFile(contents: ConfigYAML.script(vm: "{ source: { type: local, name: golden }, guest: linux }")).path)
 
         #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(HostConfig.Caches.defaultRunner))])
     }
@@ -230,12 +220,11 @@ struct HostDiskTests {
             runnerTypes:
               - name: agent
                 vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
+              - name: box
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [hand] }
             script:
               - { name: pool, runnerType: agent, run: ./agent.sh }
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [hand] }
-                provisioner: { type: script, config: { run: "true" } }
+              - { name: slot, runnerType: box, run: "true" }
             """).path)
 
         #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }).map(\.path) == [

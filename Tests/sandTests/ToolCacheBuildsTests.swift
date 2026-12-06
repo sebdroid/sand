@@ -48,15 +48,11 @@ struct ToolCacheBuildsTests {
 
     // MARK: Linux targets
 
-    private func linuxConfig(_ rig: CycleRig, _ runners: [(name: String, source: String, guest: String)], caches: String = "", takes: String = "") throws -> Config {
-        let entries = runners.map { runner in
-            """
-              - name: \(runner.name)
-                vm: { source: { type: local, name: \(runner.source) }, guest: \(runner.guest)\(takes) }
-                provisioner: { type: script, config: { run: ./job.sh } }
-            """
-        }
-        return try Config.load(data: Data("\(rig.hostCaches)\n\(caches)runners:\n\(entries.joined(separator: "\n"))\n".utf8))
+    // Script entries that each keep one VM warm, on a type of their own named <entry>-vm.
+    private func linuxConfig(_ rig: CycleRig, _ entries: [(name: String, source: String, guest: String)], caches: String = "", takes: String = "") throws -> Config {
+        let types = entries.map { "  - { name: \($0.name)-vm, vm: { source: { type: local, name: \($0.source) }, guest: \($0.guest)\(takes) } }" }
+        let scripts = entries.map { "  - { name: \($0.name), runnerType: \($0.name)-vm, run: ./job.sh }" }
+        return try Config.load(data: Data("\(rig.hostCaches)\n\(caches)runnerTypes:\n\(types.joined(separator: "\n"))\nscript:\n\(scripts.joined(separator: "\n"))\n".utf8))
     }
 
     private func images(_ rig: CycleRig, _ config: Config) -> [String] {
