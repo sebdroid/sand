@@ -119,6 +119,31 @@ struct OnDemandMemoryTests {
         try await f.waitFor("the boot") { await f.phase("linux-od1") != nil }
     }
 
+    @Test func aJobHeldByVMsThatEndWhileTheOutsideFigureDriftsLogsOnceAtInfo() async throws {
+        let reading = FakeHostReading(outsideMb: 1000)
+        let quiet = Logger(label: "test", minimumLevel: .critical)
+        let live = HostLive(limit: MemoryLimit(physicalMb: 10240), reading: reading, tartHome: URL(fileURLWithPath: "/nowhere"), logger: quiet, lifetime: .zero)
+        let f = try await SchedulerFixture(
+            yaml: Self.linuxTypes + "\n" + SchedulerFixture.defaultGitHub,
+            memory: MemoryBudget(budgetMb: 8192, warmReservations: []),
+            hostLive: live
+        )
+        try f.writeMemorySize(vm: "golden", mb: 4096, os: "linux")
+        f.demand.setJobs([f.job(7001, queuedFor: 60, labels: Self.linuxLabels), f.job(7002, queuedFor: 30, labels: Self.linuxLabels)])
+
+        await f.scheduler.step()
+        try await f.waitFor("the first boot") { f.sessions.count == 1 }
+        try await f.settlePolls()
+        await f.scheduler.step()
+        reading.set(outsideMb: 1300)
+        await f.scheduler.step()
+
+        let waiting = f.lines.lines.filter { $0.contains("job 7002: needs 4.2 GB for linux on work (ios), but ") && $0.contains("in use outside sand's guests; linux-od1 4.2 GB)") }
+        #expect(waiting.filter { $0.contains("[info]") }.count == 1)
+        #expect(waiting.contains { $0.contains("[debug]") && $0.contains("but 2.5 GB of the 6.7 GB for guests now is free") })
+        #expect(f.lines.count("in use outside sand's guests on this Mac") == 0)
+    }
+
     @Test func aForeignVMWithoutAReadableSizeCountsAsZeroWithOneWarning() async throws {
         let f = try await linuxFixture(budgetMb: 8192)
         f.host.place("dev-vm", running: true)

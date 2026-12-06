@@ -369,6 +369,8 @@ struct WarmLiveMemoryTests {
         let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, live: live(reading))] in try await runner.run() }
 
         try await waitUntil("the wait") { lines.count("waiting before boot") == 1 }
+        let reads = reading.readCount
+        try await waitUntil("three more readings") { reading.readCount >= reads + 3 }
         let held = await memory.view().holders
         #expect(lines.count("waiting before boot: 16 GB is in use outside sand's guests, which leaves 6 GB for guests with host.memory.reserve 2 GB, and a (8.4 GB) does not fit beside the 0 GB already held") == 1)
         #expect(log.count("tart clone") == 0)

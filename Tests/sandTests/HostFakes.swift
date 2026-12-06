@@ -5,9 +5,15 @@ import Synchronization
 // A Mac whose memory in use outside sand's guests is whatever the test sets, or unreadable while it is nil.
 final class FakeHostReading: HostReading {
     private let state: Mutex<(outsideMb: Int?, processes: [VMProcess])>
+    private let reads = Mutex(0)
 
     init(outsideMb: Int?, processes: [VMProcess] = []) {
         state = Mutex((outsideMb, processes))
+    }
+
+    // How many times the statistics were read, so a test can let a wait read several times before it checks.
+    var readCount: Int {
+        reads.withLock { $0 }
     }
 
     func set(outsideMb: Int?) {
@@ -15,6 +21,7 @@ final class FakeHostReading: HostReading {
     }
 
     func pages() -> HostPages? {
+        reads.withLock { $0 += 1 }
         let (outsideMb, processes) = state.withLock { ($0.outsideMb, $0.processes) }
         guard let outsideMb else {
             return nil
@@ -25,6 +32,44 @@ final class FakeHostReading: HostReading {
 
     func vmProcesses(tartHome: URL) -> [VMProcess] {
         state.withLock { $0.processes }
+    }
+}
+
+// A process table whose VM processes the test sets.
+final class FakeProcessTable: VMProcessTable {
+    private struct Entry {
+        var start: ProcessStart
+        var paths: [String]?
+        var footprintBytes: UInt64
+    }
+
+    private let state = Mutex<(entries: [Int32: Entry], openPathReads: Int)>(([:], 0))
+
+    func set(pid: Int32, start: UInt64, paths: [String]?, footprintMb: UInt64) {
+        state.withLock { $0.entries[pid] = Entry(start: ProcessStart(seconds: start, microseconds: 0), paths: paths, footprintBytes: footprintMb << 20) }
+    }
+
+    var openPathReads: Int {
+        state.withLock { $0.openPathReads }
+    }
+
+    func vmPids() -> [Int32] {
+        state.withLock { $0.entries.keys.sorted() }
+    }
+
+    func startTime(_ pid: Int32) -> ProcessStart? {
+        state.withLock { $0.entries[pid]?.start }
+    }
+
+    func footprint(_ pid: Int32) -> UInt64? {
+        state.withLock { $0.entries[pid]?.footprintBytes }
+    }
+
+    func openPaths(_ pid: Int32) -> [String]? {
+        state.withLock { state in
+            state.openPathReads += 1
+            return state.entries[pid]?.paths
+        }
     }
 }
 
