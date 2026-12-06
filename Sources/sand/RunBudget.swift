@@ -37,3 +37,30 @@ actor RunBudget {
         }
     }
 }
+
+// A warm loop with a stopAfter that stopped short at a park only a reload would end.
+struct BoundedRunParked: Error {
+    let unit: String
+    let line: String
+    let budget: RunBudget
+
+    // Once every warm loop has ended: nil when the other loops of each parked unit used up its runs anyway.
+    static func exit(_ parked: [BoundedRunParked]) async -> CommandFailure? {
+        var short: [BoundedRunParked] = []
+        for run in parked where !short.contains(where: { $0.unit == run.unit }) {
+            if await run.budget.hasRoom {
+                short.append(run)
+            }
+        }
+        guard !short.isEmpty else {
+            return nil
+        }
+        let units = short.map(\.unit)
+        let reasons = short.map(\.line).joined(separator: "; ")
+        let verb = units.count == 1 ? "is" : "are"
+        return CommandFailure(
+            problems: ["stopAfter: \(ConfigValidator.prose(units)) \(verb) parked until a reload, and every other run has ended, so sand exits 1: \(reasons)"],
+            exitCode: EXIT_FAILURE
+        )
+    }
+}

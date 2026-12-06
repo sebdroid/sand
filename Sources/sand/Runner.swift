@@ -59,6 +59,9 @@ struct Runner: Sendable {
     let scriptInput: ScriptInputHolder
     let budget: RunBudget?
     let parking: WarmParking?
+    // Set when every warm loop has a stopAfter and nothing boots on demand. Once the other loops used up their runs,
+    // sand would sit with nothing left to run, so a park ends the loop, and sand exits once the others have ended too.
+    let parkEndsRun: Bool
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
     private let attempt = WarmAttempt()
@@ -142,9 +145,11 @@ struct Runner: Sendable {
         budget: RunBudget? = nil,
         toolCacheAttachment: ToolCacheAttachment = .flockOnly,
         parking: WarmParking? = nil,
-        limitRefusals: MacOSLimitRefusals = .shared
+        limitRefusals: MacOSLimitRefusals = .shared,
+        parkEndsRun: Bool = false
     ) {
         self.parking = parking
+        self.parkEndsRun = parkEndsRun
         self.tart = tart
         self.scriptInput = scriptInput
         self.budget = budget ?? config.stopAfter.map { RunBudget(limit: $0, finished: carriedRuns) }
@@ -820,6 +825,9 @@ struct Runner: Sendable {
         await reportFinished()
         await drain?.iterationFinished(counted: false)
         await releaseHolds()
+        if let budget, parkEndsRun {
+            throw BoundedRunParked(unit: parking?.unit.label ?? vmName, line: line, budget: budget)
+        }
         while true {
             try await Task.sleep(for: .seconds(3_600))
         }

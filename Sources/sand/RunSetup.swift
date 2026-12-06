@@ -429,6 +429,7 @@ struct RunSetup: Sendable {
         }
         // With no on-demand route served, the placer watches the warm runners' phases itself.
         let warmObserver: RunnerObserver? = if plan.servesOnDemand { scheduler } else if let toolCachePlacer { toolCachePlacer } else { scheduler }
+        let parkEndsRun = !plan.servesOnDemand && plan.warm.allSatisfy { $0.config.stopAfter != nil }
         var runners: [Runner] = []
         var warmSlots: [WarmSlot] = []
         var handles: [WarmDrainHandle] = []
@@ -500,7 +501,8 @@ struct RunSetup: Sendable {
                 scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
                 budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] },
                 toolCacheAttachment: toolCacheAttachment,
-                parking: warm.parkUnit.map { WarmParking(parks: parks, unit: $0, listenUnit: warm.listenUnit) }
+                parking: warm.parkUnit.map { WarmParking(parks: parks, unit: $0, listenUnit: warm.listenUnit) },
+                parkEndsRun: parkEndsRun
             ))
         }
         let orphans = warmStart.orphanLocks.map { vm, lock in
@@ -581,7 +583,8 @@ struct RunSetup: Sendable {
         }
     }
 
-    // Without an on-demand route this is today's group, which waits for every entry before it throws. With one,
+    // Without an on-demand route this is today's group, which waits for every entry before it throws, and fails when
+    // a loop with a stopAfter stopped short at a park while the others ended. With one,
     // the scheduler never ends on its own, so the first failed entry ends the group as a signal would, and the
     // scheduler stops its runners through the stop rule.
     // Records of VM names no slot here uses are settled and asked about beside the slots, and left for the next
@@ -644,7 +647,25 @@ struct RunSetup: Sendable {
                 }
             }
             guard servesOnDemand else {
-                try await group.waitForAll()
+                var failure: Error?
+                var parked: [BoundedRunParked] = []
+                while let result = await group.nextResult() {
+                    guard case let .failure(error) = result else {
+                        continue
+                    }
+                    if let run = error as? BoundedRunParked {
+                        parked.append(run)
+                    } else if failure == nil {
+                        failure = error
+                    }
+                }
+                if let failure {
+                    throw failure
+                }
+                if let exit = await BoundedRunParked.exit(parked) {
+                    stopLogger?.error(exit.problems.joined())
+                    throw exit
+                }
                 return
             }
             while try await group.next() != nil {}

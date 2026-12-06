@@ -547,6 +547,34 @@ struct RunTests {
         #expect(await setup.drain.completedRuns()["runnerType agent"] == 3)
     }
 
+    @Test func aParkEndsAWarmLoopOnlyWhenEveryLoopHasStopAfterAndNothingBootsOnDemand() async throws {
+        let s = try Setup()
+        let key = try s.key("app")
+        let bounded = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 3 }
+              - { name: other, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 1 }
+              - { name: free, vm: { source: { type: local, name: golden }, guest: linux }, maxRunners: 1 }
+            script:
+              - { name: pool, runnerType: agent, run: x, warm: 2 }
+              - { name: more, runnerType: other, run: x }
+
+            """
+        func ends(_ yaml: String, only: [String] = []) async throws -> [Bool] {
+            let setup = try await s.make(try load(yaml), only: only)
+            defer { setup.close() }
+            return setup.runners.map(\.parkEndsRun)
+        }
+
+        #expect(try await ends(bounded) == [true, true, true])
+        #expect(try await ends(bounded + "  - { name: open, runnerType: free, run: x }\n") == [false, false, false, false])
+        #expect(try await ends(bounded + "  - { name: open, runnerType: free, run: x }\n", only: ["pool", "more"]) == [true, true, true])
+        #expect(try await ends(bounded + """
+            github:
+              - { appId: 1, privateKeyPath: \(key), organizations: [acme], offers: [free] }
+            """) == [false, false, false])
+    }
+
     @Test func aWarmRouteOfTheTypeCountsTowardTheSameBudgetAsItsScriptEntries() async throws {
         let s = try Setup()
         let config = try load("""
