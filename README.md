@@ -366,23 +366,27 @@ sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a sec
 
 While sand keeps a VM, warm or on demand, because GitHub calls its runner busy or cannot be reached, it logs how long it has waited every 10 minutes, and from 6 hours on, GitHub's default job timeout, it also warns once an hour and names `tart delete <vm>`.
 
-### Memory
+### Host limits
 
-sand adds up the memory each of its VMs is given, from `vm.hardware.ramGb` or the image's own size, and boots a VM only while the sum stays within the Mac's memory less a reserve. A job whose VM does not fit waits in GitHub's queue, and a warm VM that does not fit waits for the ones before it.
+sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs included. A job that does not fit waits in GitHub's queue, and the log names the limit.
 
 ```yaml
 host:
-  memory:
-    use: 20GB
-    reserve: 2GB
+  memory: { use: 20GB, reserve: 2GB, liveCheck: all }
+  cores: { reserve: 2 }
+  disk: { reserve: 5GB }
 ```
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `host.memory.use` | The most memory sand's VMs are given together, as a size such as `20GB` or a share of the Mac such as `85%`. | No limit beyond the reserve |
-| `host.memory.reserve` | Memory sand never gives its VMs. | `2GB` |
+| `host.memory.use` | The most memory sand's VMs are given together, as a size such as `20GB` or a share such as `85%`. | None |
+| `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `2GB` |
+| `host.memory.liveCheck` | Which boots check what macOS and other apps use now: `all`, `onDemand` or `off`. | `all` |
+| `host.cores.use`, `host.cores.reserve` | The same for cores, as whole numbers or shares. | None |
+| `host.disk.use` | The most disk sand's images, VMs and caches take. | None |
+| `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `5GB` |
 
-A memory GB is 1024 MiB, as in `ramGb`, and `host.memory: unlimited` turns the limit off. [Sizing runners and hosts](docs/sizing.md#memory) helps you choose the limits.
+A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`. `host.memory: unlimited` turns the limit off, and `unlimited` does the same for cores and disk. With the defaults, a 24 GB Mac runs two macOS guests of 8 GB but not a 4 GB Linux guest beside them, and a 16 GB Mac runs one. `sand doctor` shows how many of each type fit. To choose the limits, read [Sizing runners and hosts](docs/sizing.md#host-limits).
 
 ### Checking the job queue
 

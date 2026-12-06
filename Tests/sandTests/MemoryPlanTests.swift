@@ -279,8 +279,20 @@ struct MemoryPlanTests {
         let sizing = try String(contentsOf: root.appendingPathComponent("docs/sizing.md"), encoding: .utf8)
         let reserve = "\(MemoryLimit.defaultReserveMb / 1024)GB"
 
-        #expect(readme.contains("| `host.memory.reserve` | Memory sand never gives its VMs. | `\(reserve)` |"))
+        #expect(readme.contains("| `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `\(reserve)` |"))
         #expect(readme.contains("`host.memory: unlimited` turns the limit off"))
         #expect(sizing.contains("and defaults to \(reserve)."))
+        #expect(readme.contains("| `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `\(DiskLimit.defaultReserveBytes / 1_000_000_000)GB` |"))
+        #expect(readme.contains("all`, `onDemand` or `off`. | `\(MemoryLimit(physicalMb: 1).liveCheck.rawValue)` |"))
+        #expect(readme.contains("A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`."))
+        #expect(sizing.contains("times \(MemoryLimit.vmFactor). A macOS guest took within about 35 MiB of its size in testing"))
+        let typical = Double(MemoryLimit.typicalOutsideMb) / 1024
+        #expect(sizing.contains("about \(typical) GB on an idle Mac in testing"))
+        let mac24 = MemoryLimit(physicalMb: 24576).ceilingMb(outsideMb: MemoryLimit.typicalOutsideMb)
+        let mac16 = MemoryLimit(physicalMb: 16384).ceilingMb(outsideMb: MemoryLimit.typicalOutsideMb)
+        #expect(sizing.contains("a 24 GB Mac gives its guests about \(MemoryText.describe(mac24)) with the defaults"))
+        #expect(sizing.contains("On a 16 GB Mac, guests get about \(MemoryText.describe(mac16)) and only one macOS guest of 8 GB runs; give them `ramGb: 5` to run two"))
+        #expect(2 * MemoryLimit.counted(5 * 1024) <= mac16 && 2 * MemoryLimit.counted(6 * 1024) > mac16)
+        #expect(2 * MemoryLimit.counted(8192) <= mac24 && 2 * MemoryLimit.counted(8192) + MemoryLimit.counted(4096) > mac24)
     }
 }
