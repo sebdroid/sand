@@ -97,7 +97,7 @@ script:
   - name: buildkite                  # the VMs are buildkite-1, buildkite-2 and so on; sand run --only buildkite
     runnerType: ubuntu-agent         # the type's vm, preRun, postRun and healthCheck apply, not its labels or caps
     warm: 1                          # how many VMs run the command at once (default 1)
-    secrets:                         # read on this Mac at start and at each reload, never written to the config
+    secrets:                         # read on this Mac at start and at each config check, never written to the config
       BUILDKITE_AGENT_TOKEN:
         path: ~/.config/sand/buildkite-token
       CACHE_TOKEN:                   # or a program and its arguments, run without a shell, that print the value

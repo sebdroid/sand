@@ -167,7 +167,7 @@ SIGHUP makes sand reload once, even when the file has not changed, which is how 
 
 sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
 
-When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. Changing a runner type, a `github` or `script` entry or `pollInterval`, even only moving an entry, changes what sand serves. A change that serves the same, such as a new comment, applies at once without a restart, unless a newer sand is installed at the same path. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
+When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. Changing a runner type, a `github` or `script` entry or `pollInterval`, even only moving an entry, changes what sand serves. A change that serves the same, such as a new comment, applies at once without a restart, unless a newer sand is installed at the same path, and sand takes in place any GitHub App key or `script` secret that its check read anew. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
 
 ## Draining to a stop
 

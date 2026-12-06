@@ -30,8 +30,10 @@ struct LeftBehind: Sendable, Equatable {
 protocol RunningSetup: Sendable {
     var reloadDrain: ReloadDrain { get }
     var holdsStateLock: Bool { get }
-    // The keys the setup signs with, which a config change that needs no reload replaces in place.
+    // The keys the setup signs with and the values its script entries' VMs get, which a config change that needs no
+    // reload replaces in place.
     var appKeys: GitHubAppKeys { get }
+    var scriptInputs: ScriptInputs { get }
     func run() async throws
     // True when the stop cut off a job, or work that may have been one.
     func stop(_ work: Task<Void, Error>) async -> Bool
@@ -209,7 +211,7 @@ struct ServeLoop: Sendable {
             }
             let work = Task { try await setup.run() }
             await current.set { await setup.stop(work) }
-            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, keys: setup.appKeys, work: work) {
+            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, keys: setup.appKeys, secrets: setup.scriptInputs, work: work) {
             case .ended:
                 let result = await work.result
                 await waitForShutdown()

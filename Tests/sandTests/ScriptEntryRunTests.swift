@@ -14,6 +14,7 @@ final class ScriptLoop: Sendable {
     let runner: Runner
     let control = RunnerControl()
     let drainCommand = DrainCommandFake()
+    let secrets: ScriptInputHolder
 
     init(
         drain: String? = "stop-agent",
@@ -26,11 +27,23 @@ final class ScriptLoop: Sendable {
         ends: ProcessResult? = nil,
         budget: RunBudget? = nil,
         slots: MacOSSlots? = nil,
-        vmName: String = "pool-1"
+        vmName: String = "pool-1",
+        command: (@Sendable (_ number: Int) async throws -> ProcessResult)? = nil
     ) throws {
         lines = try LogLines()
+        self.secrets = ScriptInputHolder(ScriptInput(secrets: secrets))
         host = FakeVMHost(vmName: vmName, log: log)
         sessions = Sessions(log: log)
+        if let command {
+            let started = Mutex(0)
+            host.onStart("agent start") { _ in
+                let number = started.withLock { count in
+                    count += 1
+                    return count
+                }
+                return ProcessHandle(waitAsync: { try await command(number) }, terminate: {})
+            }
+        }
         if let ends {
             host.onStart("agent start") { _ in
                 ProcessHandle(
@@ -106,7 +119,7 @@ final class ScriptLoop: Sendable {
             macOSSlots: slots,
             drain: handle,
             restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1),
-            scriptInput: ScriptInput(secrets: secrets),
+            scriptInput: self.secrets,
             budget: budget
         )
     }
@@ -262,6 +275,30 @@ struct ScriptEntryRunTests {
         #expect(!loop.lines.lines.contains { $0.contains("alpha-secret") })
         task.cancel()
         _ = await task.result
+    }
+
+    // A config change that needs no reload puts new values in the holder: a command already running keeps the ones it
+    // started with, down to what its log hides, and the next VM gets the new ones.
+    @Test func newValuesReachTheNextVMWhileTheRunningCommandKeepsItsOwn() async throws {
+        let swapped = Latch()
+        let loop = try ScriptLoop(secrets: [.init(name: "TOKEN", value: "old-secret")], command: { number in
+            if number == 1 {
+                await swapped.wait()
+            }
+            let value = number == 1 ? "old-secret" : "new-secret"
+            throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "rejected \(value)\n", command: ["ssh", "agent start"])
+        })
+        let task = loop.start()
+        try await waitUntil("the first command") { loop.host.standardInputs.count == 1 }
+        #expect(loop.secrets.adopt(ScriptInput(secrets: [.init(name: "TOKEN", value: "new-secret")])) == ["TOKEN"])
+        swapped.open()
+        // The third command starts once the second one's failure is logged.
+        try await waitUntil("a third command") { loop.host.standardInputs.count >= 3 }
+        task.cancel()
+        _ = await task.result
+
+        #expect(loop.host.standardInputs.prefix(2).map(\.data) == [Data("old-secret\n".utf8), Data("new-secret\n".utf8)])
+        #expect(!loop.lines.lines.contains { $0.contains("old-secret") || $0.contains("new-secret") })
     }
 
     // With stopAfter, the failure ends sand, and its error, which holds the command's standard error, is logged and printed.

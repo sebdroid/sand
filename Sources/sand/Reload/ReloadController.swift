@@ -139,9 +139,9 @@ struct ReloadRejection: Sendable {
 // Decides when sand reloads its config. Serving, a SIGHUP or a valid change to what sand serves starts a drain; once
 // no job runs and the file passes a last check, serve returns the config to restart on. A valid change that leaves
 // what sand serves alone, with the program at the launch path still the one that runs, becomes the running config at
-// once, with the keys its check loaded. A change back to the running config, or to an invalid one, calls the drain
-// off and sand serves on as before. SIGUSR1 or the first SIGINT starts a drain to stop at once, which takes over a
-// reload under way, cannot be called off, and ends with serve returning `.stop` once no job runs.
+// once, with the keys and script secrets its check loaded. A change back to the running config, or to an invalid one,
+// calls the drain off and sand serves on as before. SIGUSR1 or the first SIGINT starts a drain to stop at once, which
+// takes over a reload under way, cannot be called off, and ends with serve returning `.stop` once no job runs.
 actor ReloadController {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -315,6 +315,7 @@ actor ReloadController {
     private var drain: ReloadDrain?
     private var holdsStateLock = false
     private var runningKeys = GitHubAppKeys()
+    private var runningSecrets = ScriptInputs()
     private var lastSeen: String
     private var contentRejected: Set<String> = []
     private var environmentRejection: EnvironmentRejection?
@@ -416,8 +417,8 @@ actor ReloadController {
 
     // MARK: Serving
 
-    func serve(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), work: Task<Void, Error>) async -> Outcome {
-        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys)
+    func serve(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs(), work: Task<Void, Error>) async -> Outcome {
+        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys, secrets: secrets)
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         let pending = events.attach(continuation)
         if let signal = pending.stop {
@@ -457,10 +458,11 @@ actor ReloadController {
         return .ended
     }
 
-    func attach(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys()) {
+    func attach(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs()) {
         self.drain = drain
         self.holdsStateLock = holdsStateLock
         runningKeys = keys
+        runningSecrets = secrets
         state = .serving
         events.attach(drain)
     }
@@ -664,13 +666,13 @@ actor ReloadController {
             if isDraining {
                 await callOff("\(path) is no longer valid")
             }
-        case .valid(let config, let keys):
+        case .valid(let config, let keys, let secrets):
             if environmentRejection?.snapshot.sha256 == candidate.sha256 {
                 environmentRejection = nil
             }
             let change = change(to: config)
             if trigger == .fileChanged, change.isEmpty, !forced {
-                if await ranInPlace(candidate, change, keys: keys) {
+                if await ranInPlace(candidate, change, keys: keys, secrets: secrets) {
                     return
                 }
             } else {
@@ -704,7 +706,7 @@ actor ReloadController {
     }
 
     // False when a newer sand at the launch path, or one sand cannot read, takes the full reload all the same.
-    private func ranInPlace(_ candidate: ConfigSnapshot, _ change: ConfigChange, keys: GitHubAppKeys) async -> Bool {
+    private func ranInPlace(_ candidate: ConfigSnapshot, _ change: ConfigChange, keys: GitHubAppKeys, secrets: ScriptInputs) async -> Bool {
         if let replaced = program?.replaced() {
             logChange(to: candidate, change)
             logger.info("reload: \(replaced), so sand reloads all the same")
@@ -714,17 +716,20 @@ actor ReloadController {
         if isDraining {
             await callOff("\(path) no longer changes what sand serves")
         }
-        runInPlace(candidate, keys: keys)
+        runInPlace(candidate, keys: keys, secrets: secrets)
         return true
     }
 
     // The setup serves on untouched, so the stopAfter counts and what a restart would carry stay as they are. A request
     // signed with an old key that GitHub rejects is sent again with the new one, and installation tokens already
-    // minted are used until they are due for renewal.
-    private func runInPlace(_ candidate: ConfigSnapshot, keys loaded: GitHubAppKeys) {
+    // minted are used until they are due for renewal. A script command already running keeps the values it got.
+    private func runInPlace(_ candidate: ConfigSnapshot, keys loaded: GitHubAppKeys, secrets: ScriptInputs) {
         running = candidate
         for key in runningKeys.adopt(loaded) {
             logger.info("loaded a new key from \(key); sand signs App tokens with it from now on")
+        }
+        for secret in runningSecrets.adopt(secrets) {
+            logger.info("loaded a new value from \(secret); the VMs that entry starts from now on get it")
         }
         adopted(candidate)
     }
@@ -799,11 +804,11 @@ actor ReloadController {
             reject(candidate, kind: kind, problems: problems, trigger: reason, retry: false)
             await callOff("the last check before the restart failed")
             return nil
-        case .valid(let config, let keys):
+        case .valid(let config, let keys, let secrets):
             if candidate.sha256 != target.snapshot.sha256 {
                 let change = change(to: config)
                 if reason == .fileChanged, change.isEmpty {
-                    if await ranInPlace(candidate, change, keys: keys) {
+                    if await ranInPlace(candidate, change, keys: keys, secrets: secrets) {
                         return nil
                     }
                 } else {

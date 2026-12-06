@@ -50,7 +50,8 @@ private final class LoopFixture: Sendable {
         launchPath: String? = "/usr/local/bin/sand",
         makeFails: Bool = false,
         exits: Bool = true,
-        keys: GitHubAppKeys = GitHubAppKeys()
+        keys: GitHubAppKeys = GitHubAppKeys(),
+        secrets: ScriptInputs = ScriptInputs()
     ) -> ServeLoop {
         ServeLoop(
             controller: controller,
@@ -60,7 +61,7 @@ private final class LoopFixture: Sendable {
                     throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
-                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys)
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets)
                     all.append(setup)
                     return setup
                 }
@@ -152,7 +153,7 @@ struct ServeLoopTests {
         #expect(f.shutdownWaits.withLock { $0 } == 1)
     }
 
-    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeys() async throws {
+    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeysAndSecrets() async throws {
         let directory = try TemporaryFolders.make("loop-key")
         let path = directory.appendingPathComponent("app.pem").path
         let use = GitHubAppKeys.Use(source: .file(path), owners: [.server("github work")])
@@ -160,13 +161,25 @@ struct ServeLoopTests {
             try Data(key.pem.utf8).write(to: URL(fileURLWithPath: path))
             return try await GitHubAppKeys.load([use])
         }
+        let token = directory.appendingPathComponent("token")
+        let scripted = ReloadSamples.config("""
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } }, stopAfter: 9 }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: \(token.path) } } }
+            """)
+        func secrets(_ value: String) async throws -> ScriptInputs {
+            try Data(value.utf8).write(to: token)
+            return try await ScriptInputs.load(config: scripted, only: [])
+        }
         let first = try generateRSAKey()
         let second = try generateRSAKey()
         let keys = try await load(first)
+        let values = try await secrets("token-1")
         let commented = "# the slot runner\n" + ReloadSamples.first
         let f = try LoopFixture(watch: true)
-        f.checker.answer(commented, .valid(ReloadSamples.config(commented), keys: try await load(second)))
-        let loop = f.loop(keys: keys)
+        f.checker.answer(commented, .valid(ReloadSamples.config(commented), keys: try await load(second), secrets: try await secrets("token-2")))
+        let loop = f.loop(keys: keys, secrets: values)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
         await f.setup(1)?.fakeDrain.setRuns(["slot": 2, RunBudget.key(runnerType: "agent"): 4])
@@ -179,6 +192,8 @@ struct ServeLoopTests {
         #expect(f.lines.count("running it without a reload") == 1)
         let current = keys.holder(for: .file(path)).flatMap { SecKeyCopyPublicKey($0.current) }.flatMap { SecKeyCopyExternalRepresentation($0, nil) as Data? }
         #expect(current == SecKeyCopyExternalRepresentation(second.publicKey, nil) as Data?)
+        #expect(values.holder(for: "pool")?.current.values == ["token-2"])
+        #expect(f.lines.count("loaded a new value from secrets.TOKEN.path of script pool") == 1)
 
         // The runs counted before it, of a runners entry and of a runner type, still reach the next restart.
         f.file.set(ReloadSamples.second)

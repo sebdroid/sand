@@ -473,9 +473,10 @@ struct RunTests {
         let setup = try await s.make(config)
 
         #expect(setup.runners.map(\.vmName) == ["mac-burst", "macos-26-warm1", "buildkite-1"])
-        #expect(setup.runners.last?.scriptInput.secrets.map(\.name) == ["BUILDKITE_AGENT_TOKEN", "CACHE_TOKEN"])
-        #expect(setup.runners.last?.scriptInput.secrets.last?.value == "cache-token")
-        #expect(setup.runners.first?.scriptInput.secrets.isEmpty == true)
+        #expect(setup.runners.last?.scriptInput.current.secrets.map(\.name) == ["BUILDKITE_AGENT_TOKEN", "CACHE_TOKEN"])
+        #expect(setup.runners.last?.scriptInput.current.secrets.last?.value == "cache-token")
+        #expect(setup.runners.last?.scriptInput === setup.scriptInputs.holder(for: "buildkite"))
+        #expect(setup.runners.first?.scriptInput.current.secrets.isEmpty == true)
         #expect(setup.scheduler != nil && setup.servesOnDemand)
         #expect(setup.runners.allSatisfy { $0.observer != nil })
     }

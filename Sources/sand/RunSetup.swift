@@ -137,17 +137,17 @@ struct RunSetup: Sendable {
     var warmLocks: [WarmVMLock] = []
     var recordRegistrations: GitHubRegistrations? = nil
     let keys: GitHubAppKeys
+    var scriptInputs = ScriptInputs()
 
     var holdsStateLock: Bool {
         store != nil
     }
 
-    // The parts of make that can throw, with no side effect but a lock taken and given back and each secret loaded and
-    // dropped: what a reload checks before it gives up any runner. A process that holds the state file cannot take its
-    // lock a second time. The keys and secrets come last, since loading one can run a command, and the keys are
-    // returned for a change that needs no reload.
+    // The parts of make that can throw, with no side effect but a lock taken and given back: what a reload checks
+    // before it gives up any runner. A process that holds the state file cannot take its lock a second time. The keys
+    // and secrets come last, since loading one can run a command, and are returned for a change that needs no reload.
     @discardableResult
-    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws -> GitHubAppKeys {
+    static func preflight(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, stateDirectory: URL, holdsStateLock: Bool, logger: Logger) async throws -> (keys: GitHubAppKeys, secrets: ScriptInputs) {
         let plan = RunPlan(config: config, only: only, guest: guest)
         let uses = try keyUses(config: config, only: only, guest: guest)
         for warm in plan.warm where warm.config.provisioner.type == .github {
@@ -161,8 +161,7 @@ struct RunSetup: Sendable {
             }
         }
         let keys = try await loadKeys(uses)
-        _ = try await ScriptSecretLoader.loadAll(config: config, only: only)
-        return keys
+        return (keys, try await ScriptInputs.load(config: config, only: only))
     }
 
     // The keys of the warm runners and of the demand clients that serve an on-demand route, each named once with
@@ -217,7 +216,7 @@ struct RunSetup: Sendable {
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
         let plan = RunPlan(config: config, only: only, guest: guest)
-        let scriptInputs = try await ScriptSecretLoader.loadAll(config: config, only: only)
+        let scriptInputs = try await ScriptInputs.load(config: config, only: only)
         let opened: (store: OnDemandStateStore, state: OnDemandState)?
         do {
             opened = try RunState.open(directory: stateDirectory, servesOnDemand: plan.servesOnDemand, logger: logger)
@@ -382,7 +381,7 @@ struct RunSetup: Sendable {
                 registrations: registrations,
                 carriedRuns: carried,
                 sshFiles: sshFiles,
-                scriptInput: warm.scriptEntry.flatMap { scriptInputs[config.script[$0].name] } ?? ScriptInput(),
+                scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
                 budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] }
             ))
         }
@@ -411,7 +410,8 @@ struct RunSetup: Sendable {
             orphans: orphans,
             warmLocks: Array(warmStart.locks.values) + Array(warmStart.orphanLocks.values),
             recordRegistrations: shared,
-            keys: keys
+            keys: keys,
+            scriptInputs: scriptInputs
         )
     }
 

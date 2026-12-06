@@ -41,7 +41,7 @@ With `--watch-config`, touching the file does nothing, and a file that is missin
 
 Any other change reloads sand, even one that only moves an entry, changes a cap, an interval, `stopAfter`, a key's path or where a secret is read from, or touches any key of a `script` entry. Entries that `--only` leaves out count too, `script` entries among them, because sand compares the whole file: it matches each job against every route in it. A newer sand installed at the path sand started from also reloads sand when the file changes, even if the config would serve the same. sand compares that program's content with the program it started from, not its path or date.
 
-Adding a comment to the config therefore does not restart sand. To force a reload, send SIGHUP, which drains and restarts sand whatever the file holds. A key rotated at the same path needs no restart: change the config file, for example with a comment, and sand takes the new key in place. If the file changes again while a reload that a file change started waits for jobs, and the new content serves what runs, sand calls the reload off and runs the new file, and the idle runners that the drain removed boot again.
+Adding a comment to the config therefore does not restart sand. To force a reload, send SIGHUP, which drains and restarts sand whatever the file holds. A key or a `script` entry's secret rotated at the same path needs no restart: change the config file, for example with a comment, and sand takes the new key or value in place. If the file changes again while a reload that a file change started waits for jobs, and the new content serves what runs, sand calls the reload off and runs the new file, and the idle runners that the drain removed boot again.
 
 ### The check before a reload
 
@@ -173,7 +173,9 @@ A command that exits non-zero, or a `preRun` or `postRun` that fails, replaces t
 
 ### Secrets
 
-Each secret is read on the Mac when sand starts and again at each reload's check, so a SIGHUP picks up a rotated token. A `command` runs as `privateKeyCommand` does, without a shell and with the same time limit. Trailing line ends are dropped, and a value that is then empty or still holds a line break stops the start with 78, or refuses the reload.
+Each secret is read on the Mac when sand starts and again each time sand checks a config, after the file changes or on SIGHUP, so either picks up a rotated token. A `command` runs as `privateKeyCommand` does, without a shell and with the same time limit. Trailing line ends are dropped, and a value that is then empty or still holds a line break stops the start with 78, or refuses the reload.
+
+A changed config that needs no reload puts the values its check read in place of the ones in use, and logs `loaded a new value from` with the secret's setting and its entry, never the value, for each one that changed. The next VM of the entry gets the new value, and a command that already runs keeps the one it started with. A secret that can no longer be read refuses the change as it refuses a reload, and sand serves on with the values it has.
 
 sand writes the values to the standard input of `ssh`, one per line, and a few lines that it puts before `run` read them into exported variables, so no value appears in a command line on the Mac or in the guest. The command finds its standard input at its end. sand redacts the values in the output and errors of the command that it logs, and `sand doctor` prints only each value's length.
 

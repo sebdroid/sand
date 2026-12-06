@@ -42,7 +42,7 @@ struct Runner: Sendable {
     let drain: WarmDrainHandle?
     let leftovers: WarmLeftovers?
     let stopRegistrations: WarmRegistrations?
-    let scriptInput: ScriptInput
+    let scriptInput: ScriptInputHolder
     let budget: RunBudget?
     private let guestDetector: GuestOSDetector
     private let iteration = WarmIteration()
@@ -119,7 +119,7 @@ struct Runner: Sendable {
         carriedRuns: Int = 0,
         restartBackoff: RestartBackoffPolicy = .standard,
         sshFiles: SSHFileStore? = nil,
-        scriptInput: ScriptInput = ScriptInput(),
+        scriptInput: ScriptInputHolder = ScriptInputHolder(),
         budget: RunBudget? = nil
     ) {
         self.tart = tart
@@ -431,8 +431,9 @@ struct Runner: Sendable {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not starting the script")
                 }
                 logger.info("run script provisioner")
-                let input = script.pipesInput ? scriptInput.commandInput(vm: name, names: script.secretNames) : nil
-                let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: scriptInput.values, input: input, healthCheckWait: .endsCommand)
+                let values = scriptInput.current
+                let input = script.pipesInput ? values.commandInput(vm: name, names: script.secretNames) : nil
+                let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: values.values, input: input, healthCheckWait: .endsCommand)
                 if let drain, await drain.settleScriptDrain() {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): the script exited after its drain command")
                 }

@@ -29,8 +29,9 @@ enum ReloadProblemKind: Sendable, Equatable {
 }
 
 enum ReloadVerdict: Sendable {
-    // The keys are the ones the check loaded, which a change that needs no reload puts in place of the running ones.
-    case valid(Config, keys: GitHubAppKeys = GitHubAppKeys())
+    // The keys and secrets are the ones the check loaded, which a change that needs no reload puts in place of the
+    // running ones.
+    case valid(Config, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs())
     case invalid(ReloadProblemKind, [String])
 
     var problems: [String] {
@@ -53,7 +54,7 @@ struct ReloadCheck: Sendable {
     func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
         let config: Config
         switch Self.fileChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
-        case .valid(let checked, _):
+        case .valid(let checked, _, _):
             config = checked
         case let invalid:
             return invalid
@@ -63,13 +64,13 @@ struct ReloadCheck: Sendable {
             return .invalid(.environment, [DependencyChecker.missingMessage(missing)])
         }
         let detector = guestDetector
-        let keys: GitHubAppKeys
+        let loaded: (keys: GitHubAppKeys, secrets: ScriptInputs)
         do {
-            keys = try await RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
+            loaded = try await RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
         } catch {
             return .invalid(.environment, Self.describe(error))
         }
-        return .valid(config, keys: keys)
+        return .valid(config, keys: loaded.keys, secrets: loaded.secrets)
     }
 
     // The checks of the file itself: it loads, the validator, --only and nothing to serve pass, and it has no key sand

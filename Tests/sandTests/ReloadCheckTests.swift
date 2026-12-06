@@ -44,7 +44,7 @@ import Testing
     }
 
     @Test func aValidCandidatePasses() async {
-        guard case .valid(let config, _) = await checker().check(snapshot(Self.script), holdsStateLock: false) else {
+        guard case .valid(let config, _, _) = await checker().check(snapshot(Self.script), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }
@@ -131,7 +131,7 @@ import Testing
 
     @Test func aTopLevelKeyThatStartsWithXDashIsNoProblem() async {
         let yaml = "x-golden: &golden { source: { type: local, name: golden } }\n" + Self.script.replacingOccurrences(of: "{ source: { type: local, name: golden } }", with: "*golden")
-        guard case .valid(let config, _) = await checker().check(snapshot(yaml), holdsStateLock: false) else {
+        guard case .valid(let config, _, _) = await checker().check(snapshot(yaml), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }
