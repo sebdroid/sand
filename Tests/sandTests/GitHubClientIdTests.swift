@@ -45,12 +45,11 @@ struct GitHubClientIdTests {
 
     """
 
-    private static func runner(_ name: String, _ app: String, serverUrl: String? = nil) -> String {
-        let server = serverUrl.map { ", serverUrl: \($0)" } ?? ""
-        return """
+    private static func runner(_ name: String, _ app: String) -> String {
+        """
           - name: \(name)
             vm: { source: { type: local, name: golden } }
-            provisioner: { type: github, config: { \(app), organization: acme, privateKeyPath: KEY, runnerName: \(name)\(server) } }
+            provisioner: { type: github, config: { \(app), organization: acme, privateKeyPath: KEY, runnerName: \(name) } }
 
         """
     }
@@ -89,27 +88,19 @@ struct GitHubClientIdTests {
         let config = try load(Self.types + """
         github:
           - { clientId: \(Self.clientId), privateKeyPath: KEY, organizations: [ios] }
-        runners:
-        \(Self.runner("mac", "clientId: \(Self.clientId)"))
         """)
-        let github = try #require(config.runners[0].provisioner.github)
-        let keys = try await GitHubAppKeys.load(GitHubAppKeys.uses(in: config))
+        let keys = try await loadAppKeys(config)
 
         #expect(try DoctorJobs.appAuth(.server(config.github[0]), keys: keys).app == .clientId(Self.clientId))
-        #expect(try DoctorJobs.appAuth(.runner(github), keys: keys).app == .clientId(Self.clientId))
     }
 
     @Test func anEntryThatNamesNoAppGivesNoAppToCleanUpWith() throws {
         let config = try load(Self.types + """
         github:
           - { privateKeyPath: KEY, organizations: [ios] }
-        runners:
-        \(Self.runner("mac", "repository: tools"))
         """)
-        let github = try #require(config.runners[0].provisioner.github)
 
         #expect(config.github[0].app == nil)
-        #expect(github.app == nil)
         #expect(try GitHubDemandClient.clientKeys(config: config).map(\.app) == [nil])
         #expect(RecordCleanup.apps(config: config).isEmpty)
     }
@@ -157,13 +148,10 @@ struct GitHubClientIdTests {
         github:
           - { name: work, appId: 42, privateKeyPath: KEY, organizations: [ios] }
           - { name: other, clientId: \(Self.clientId), privateKeyPath: KEY, organizations: [web] }
-        runners:
-        \(Self.runner("mac", "clientId: \(Self.clientId)"))
         """)
 
         #expect(found == [
-            ConfigValidator.runnersSectionWarning,
-            "on https://github.com, the App of github work is named by appId and the App of github other, runner mac by clientId. sand cannot tell whether these are the same App, so they share no token and no rate-limit hold; if they are, name it the same way everywhere."
+            "on https://github.com, the App of github work is named by appId and the App of github other by clientId. sand cannot tell whether these are the same App, so they share no token and no rate-limit hold; if they are, name it the same way everywhere."
         ])
     }
 
@@ -172,12 +160,9 @@ struct GitHubClientIdTests {
         github:
           - { name: work, appId: 42, privateKeyPath: KEY, organizations: [ios] }
           - { name: ghe, serverUrl: https://example.ghe.com, clientId: \(Self.clientId), privateKeyPath: KEY, organizations: [web] }
-        runners:
-        \(Self.runner("mac", "appId: 42"))
-        \(Self.runner("ghe-mac", "clientId: \(Self.clientId)", serverUrl: "https://example.ghe.com"))
         """)
 
-        #expect(found == [ConfigValidator.runnersSectionWarning])
+        #expect(found.isEmpty)
     }
 
     @Test func theRoutesTablePrintsTheClientId() throws {

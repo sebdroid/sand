@@ -4,28 +4,24 @@ import Testing
 
 @Suite(.removesTemporaryFolders)
 struct PrivateKeyCommandConfigTests {
-    private func load(keyLines: String) throws -> GitHubProvisionerConfig {
+    private func load(keyLines: String) throws -> Config.GitHubServer {
         let yaml = """
-        runners:
-          - name: mac-1
-            vm:
-              source:
-                type: oci
-                image: ghcr.io/acme/vm:latest
-            provisioner:
-              type: github
-              config:
-                appId: 42
-                organization: acme
-                runnerName: mac-1
+        runnerTypes:
+          - { name: box, vm: \(ConfigYAML.golden) }
+        github:
+          - appId: 42
+            organizations: [acme]
 
-        """ + keyLines.split(separator: "\n").map { "        " + $0 }.joined(separator: "\n") + "\n"
-        let config = try Config.load(path: writeTempFile(contents: yaml).path)
-        return try #require(config.runners.first?.provisioner.github)
+        """ + keyLines.split(separator: "\n").map { "    " + $0 }.joined(separator: "\n") + "\n"
+        return try #require(try ConfigYAML.load(yaml).github.first)
     }
 
-    private func issues(path: String? = nil, command: [String]? = nil) -> [ConfigValidationIssue] {
-        ConfigValidator().validate(Config(runners: [githubRunner(name: "mac-1", privateKeyPath: path, privateKeyCommand: command)])).withoutRunnersSectionWarning
+    private func issues(key: String) throws -> [ConfigValidationIssue] {
+        ConfigValidator().validate(try ConfigYAML.load(ConfigYAML.githubWarm(key: key)))
+    }
+
+    private func issues(command: [String]) throws -> [ConfigValidationIssue] {
+        try issues(key: "privateKeyCommand: \(ConfigYAML.list(command))")
     }
 
     @Test func blockListDecodes() throws {
@@ -55,7 +51,7 @@ struct PrivateKeyCommandConfigTests {
             _ = try load(keyLines: #"privateKeyCommand: "/usr/bin/security find-generic-password -w""#)
             Issue.record("expected the string form to fail")
         } catch {
-            #expect(Config.describeLoadError(error) == "runners[0].provisioner.config.privateKeyCommand: must be a list (the program, then each argument), for example [/usr/bin/security, find-generic-password, -s, sand-github-app, -w]. To use a shell, write [/bin/zsh, -c, \"...\"].")
+            #expect(Config.describeLoadError(error) == "github[0].privateKeyCommand: must be a list (the program, then each argument), for example [/usr/bin/security, find-generic-password, -s, sand-github-app, -w]. To use a shell, write [/bin/zsh, -c, \"...\"].")
         }
     }
 
@@ -77,24 +73,24 @@ struct PrivateKeyCommandConfigTests {
     @Test func bothSourcesAreAnError() throws {
         let key = try writeTempFile(contents: "key", suffix: ".pem")
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: key.path)
-        let result = issues(path: key.path, command: ["/bin/echo"])
-        #expect(result == [.init(severity: .error, message: "runner mac-1: provisioner.config sets both privateKeyPath and privateKeyCommand; set exactly one.")])
+        let result = try issues(key: "privateKeyPath: \(key.path), privateKeyCommand: [/bin/echo]")
+        #expect(result == [.init(severity: .error, message: "github github.com: sets both privateKeyPath and privateKeyCommand; set exactly one.")])
     }
 
-    @Test func neitherSourceIsAnError() {
-        #expect(issues() == [.init(severity: .error, message: "runner mac-1: provisioner.config needs one of privateKeyPath or privateKeyCommand.")])
+    @Test func neitherSourceIsAnError() throws {
+        #expect(try issues(key: "privateKeyPath: null") == [.init(severity: .error, message: "github github.com: needs one of privateKeyPath or privateKeyCommand.")])
     }
 
-    @Test func emptyCommandIsAnError() {
-        #expect(issues(command: []) == [.init(severity: .error, message: "runner mac-1: provisioner.config.privateKeyCommand must not be empty.")])
+    @Test func emptyCommandIsAnError() throws {
+        #expect(try issues(command: []) == [.init(severity: .error, message: "github github.com: privateKeyCommand must not be empty.")])
     }
 
-    @Test func blankProgramIsAnError() {
-        #expect(issues(command: [" ", "-w"]) == [.init(severity: .error, message: "runner mac-1: provisioner.config.privateKeyCommand[0] (the program) must not be empty.")])
+    @Test func blankProgramIsAnError() throws {
+        #expect(try issues(command: [" ", "-w"]) == [.init(severity: .error, message: "github github.com: privateKeyCommand[0] (the program) must not be empty.")])
     }
 
-    @Test func commandIsNotRunOrLookedUpByValidation() {
-        #expect(issues(command: ["definitely-not-a-real-program-4b1d", "arg"]).isEmpty)
+    @Test func commandIsNotRunOrLookedUpByValidation() throws {
+        #expect(try issues(command: ["definitely-not-a-real-program-4b1d", "arg"]).isEmpty)
     }
 
     @Test func fixtureWithCommandsValidates() throws {
@@ -107,19 +103,19 @@ struct PrivateKeyCommandConfigTests {
 
 @Suite(.removesTemporaryFolders)
 struct ConfigFileSafetyTests {
-    private func config(command: [String]?) -> Config {
-        Config(runners: [githubRunner(name: "mac-1", privateKeyPath: command == nil ? "/dev/null" : nil, privateKeyCommand: command)])
+    private func config(command: [String]?) throws -> Config {
+        try ConfigYAML.load(ConfigYAML.githubWarm(key: command.map { "privateKeyCommand: \(ConfigYAML.list($0))" } ?? "privateKeyPath: /dev/null"))
     }
 
     private func configFile(mode: Int) throws -> String {
-        let path = try writeTempFile(contents: "runners: []\n", suffix: ".yml").path
+        let path = try writeTempFile(contents: "github: []\n", suffix: ".yml").path
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
         return path
     }
 
     @Test func writableByOthersWarnsWhenACommandIsSet() throws {
         let path = try configFile(mode: 0o664)
-        let result = ConfigFileSafety.issues(for: config(command: ["/bin/echo"]), at: path)
+        let result = ConfigFileSafety.issues(for: try config(command: ["/bin/echo"]), at: path)
         #expect(result.count == 1)
         #expect(result.first?.severity == .warning)
         #expect(result.first?.message.hasPrefix("\(path) can be changed by other users (mode 664) and sets privateKeyCommand, which sand runs as ") == true)
@@ -127,11 +123,11 @@ struct ConfigFileSafetyTests {
     }
 
     @Test func ownerOnlyConfigDoesNotWarn() throws {
-        #expect(ConfigFileSafety.issues(for: config(command: ["/bin/echo"]), at: try configFile(mode: 0o600)).isEmpty)
-        #expect(ConfigFileSafety.issues(for: config(command: ["/bin/echo"]), at: try configFile(mode: 0o644)).isEmpty)
+        #expect(ConfigFileSafety.issues(for: try config(command: ["/bin/echo"]), at: try configFile(mode: 0o600)).isEmpty)
+        #expect(ConfigFileSafety.issues(for: try config(command: ["/bin/echo"]), at: try configFile(mode: 0o644)).isEmpty)
     }
 
     @Test func pathOnlyConfigDoesNotWarn() throws {
-        #expect(ConfigFileSafety.issues(for: config(command: nil), at: try configFile(mode: 0o666)).isEmpty)
+        #expect(ConfigFileSafety.issues(for: try config(command: nil), at: try configFile(mode: 0o666)).isEmpty)
     }
 }

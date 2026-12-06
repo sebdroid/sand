@@ -1,3 +1,6 @@
+import Foundation
+@testable import sand
+
 // Each argument is flow YAML text, such as "stopAfter: 1", placed inside the matching { ... }.
 enum ConfigYAML {
     static let golden = "{ source: { type: local, name: golden } }"
@@ -56,6 +59,31 @@ enum ConfigYAML {
           - \(flow(["appId: 1", key, "organizations: [acme]"] + serverKeys))
 
         """
+    }
+
+    // Two github entries on two hosts, github work and github other, that name the App's key with the same text.
+    static func githubPair(key: String) -> String {
+        """
+        runnerTypes:
+          - \(flow(["name: box", "vm: \(golden)"]))
+        github:
+          - \(flow(["name: work", "appId: 1", key, "organizations: [acme]"]))
+          - \(flow(["name: other", "serverUrl: https://example.ghe.com", "appId: 1", key, "organizations: [acme]"]))
+
+        """
+    }
+
+    static func quoted(_ text: String) -> String {
+        "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    // A flow list of double-quoted strings, such as a privateKeyCommand.
+    static func list(_ items: [String]) -> String {
+        "[" + items.map(quoted).joined(separator: ", ") + "]"
+    }
+
+    static func load(_ yaml: String) throws -> Config {
+        try Config.load(data: Data(yaml.utf8))
     }
 
     private static func flow(_ keys: [String]) -> String {

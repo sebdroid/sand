@@ -291,34 +291,6 @@ func jwtVerifies(_ token: String, with publicKey: SecKey) throws -> Bool {
     )
 }
 
-func githubRunner(name: String, privateKeyPath: String? = nil, privateKeyCommand: [String]? = nil) -> Config.RunnerConfig {
-    let github = GitHubProvisionerConfig(
-        appId: 1,
-        organization: "acme",
-        repository: nil,
-        privateKeyPath: privateKeyPath,
-        privateKeyCommand: privateKeyCommand,
-        runnerName: name,
-        extraLabels: nil
-    )
-    return Config.RunnerConfig(
-        name: name,
-        vm: Config.VM(
-            source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
-            hardware: nil,
-            mounts: [],
-            run: .default,
-            diskSizeGb: nil,
-            ssh: .standard
-        ),
-        provisioner: Config.Provisioner(type: .github, script: nil, github: github),
-        preRun: nil,
-        postRun: nil,
-        stopAfter: nil,
-        healthCheck: nil
-    )
-}
-
 // One real key for the whole run, for tests whose key files sand now loads.
 let testKeyPEM: String = {
     do {
@@ -328,8 +300,8 @@ let testKeyPEM: String = {
     }
 }()
 
-func loadAppKeys(_ runners: [Config.RunnerConfig]) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
-    try await GitHubAppKeys.load(GitHubAppKeys.uses(in: Config(runners: runners)))
+func loadAppKeys(_ config: Config) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
+    try await GitHubAppKeys.load(GitHubAppKeys.uses(in: config))
 }
 
 extension Config.VM {

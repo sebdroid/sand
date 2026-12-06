@@ -58,22 +58,25 @@ struct OnDemandKeyTests {
         try String(contentsOf: counter, encoding: .utf8).split(separator: "\n").count
     }
 
+    // Type mac is warm on github one, and type burst boots on demand on github two.
+    private func warmAndOnDemand(oneKey: String, twoKey: String, warmLine: String = "warm: 1") -> String {
+        """
+        runnerTypes:
+          - { name: mac, vm: \(ConfigYAML.golden) }
+          - { name: burst, vm: \(ConfigYAML.golden), maxRunners: 1 }
+        github:
+          - { name: one, appId: 1, \(oneKey), organizations: [acme], offers: [mac], overrides: [{ runnerType: mac, \(warmLine) }] }
+          - { name: two, appId: 2, \(twoKey), organizations: [other], offers: [burst] }
+        """
+    }
+
     @Test func anOnDemandSetupLoadsAKeyFromItsCommandOnceForEveryClient() async throws {
         let (command, _, counter) = try countingCommand()
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                maxRunners: 2
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyCommand: \(command), runnerName: mac } }
-              - name: burst
-                vm: { source: { type: local, name: golden } }
-                warm: 0
-                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: \(command), runnerName: burst } }
-            """).path)
+        let key = "privateKeyCommand: \(command)"
+        let config = try ConfigYAML.load(warmAndOnDemand(oneKey: key, twoKey: key, warmLine: "warm: 1, maxRunners: 2"))
         let detector = GuestOSDetector(tartHome: root.appendingPathComponent("tart"))
         let uses = try RunSetup.keyUses(config: config, only: [], guest: { detector.guest(for: $0) })
-        #expect(uses.map(\.names) == [["mac", "burst"]])
+        #expect(uses.map(\.names) == [["github one", "github two"]])
 
         let keys = try await RunSetup.loadKeys(uses)
         let setup = try await RunSetup.make(
@@ -90,58 +93,40 @@ struct OnDemandKeyTests {
         )
 
         #expect(setup.scheduler != nil)
-        #expect(setup.runners.map(\.vmName) == ["mac"])
+        #expect(setup.runners.map(\.vmName) == ["mac-warm1"])
         #expect(try runs(counter) == 1)
-        let github = try #require(config.runners.first?.provisioner.github)
-        let holder = try #require(keys.holder(for: github))
-        #expect(setup.appKeys.holder(for: github) === holder)
-        let auth = try #require(try DoctorJobs.appAuth(.runner(github), keys: setup.appKeys) as? GitHubAuth)
+        let source = config.github[0].privateKeySource
+        let holder = try #require(keys.holder(for: source))
+        #expect(setup.appKeys.holder(for: source) === holder)
+        let auth = try #require(try DoctorJobs.appAuth(.server(config.github[0]), keys: setup.appKeys) as? GitHubAuth)
         #expect(auth.key === holder)
         setup.close()
     }
 
     @Test func onlyTheServedEntriesKeysAreLoaded() throws {
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: one
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyCommand: [/bin/echo, one], runnerName: one } }
-              - name: two
-                vm: { source: { type: local, name: golden } }
-                warm: 0
-                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: [/bin/echo, two], runnerName: two } }
-            """).path)
+        let config = try ConfigYAML.load(warmAndOnDemand(oneKey: "privateKeyCommand: [/bin/echo, one]", twoKey: "privateKeyCommand: [/bin/echo, two]"))
         let guest: @Sendable (Config.VM) -> GuestOS? = { $0.guestOverride }
-        #expect(try RunSetup.keyUses(config: config, only: ["one"], guest: guest).map(\.source) == [.command(["/bin/echo", "one"])])
-        #expect(try RunSetup.keyUses(config: config, only: ["two"], guest: guest).map(\.source) == [.command(["/bin/echo", "two"])])
+        #expect(try RunSetup.keyUses(config: config, only: ["mac"], guest: guest).map(\.source) == [.command(["/bin/echo", "one"])])
+        #expect(try RunSetup.keyUses(config: config, only: ["burst"], guest: guest).map(\.source) == [.command(["/bin/echo", "two"])])
     }
 
     @Test func theDemandAuthSignsWithTheLoadedKey() async throws {
-        let (_, command, counter) = try countingCommand()
-        let runner = githubRunner(name: "burst", privateKeyCommand: command)
-        let github = try #require(runner.provisioner.github)
-        let keys = try await loadAppKeys([runner])
-        let auth = try #require(try DoctorJobs.appAuth(.runner(github), keys: keys) as? GitHubAuth)
-        #expect(auth.key === keys.holder(for: github))
+        let (command, _, counter) = try countingCommand()
+        let config = try ConfigYAML.load(ConfigYAML.githubOnDemand("burst", key: "privateKeyCommand: \(command)"))
+        let server = config.github[0]
+        let keys = try await loadAppKeys(config)
+        let auth = try #require(try DoctorJobs.appAuth(.server(server), keys: keys) as? GitHubAuth)
+        #expect(auth.key === keys.holder(for: server.privateKeySource))
         #expect(try jwtVerifies(try auth.token(now: Date()), with: try #require(SecKeyCopyPublicKey(auth.key.current))))
         #expect(try runs(counter) == 1)
         #expect(throws: GitHubAppKeys.NotLoaded.self) {
-            _ = try DoctorJobs.appAuth(.runner(github), keys: GitHubAppKeys())
+            _ = try DoctorJobs.appAuth(.server(server), keys: GitHubAppKeys())
         }
     }
 
     @Test func anAppNothingServesGetsItsKeyForTheRunnersRecordedForIt() async throws {
         let (command, _, counter) = try countingCommand()
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(root.appendingPathComponent("app.pem").path), runnerName: mac } }
-              - name: burst
-                vm: { source: { type: local, name: golden } }
-                warm: 0
-                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: \(command), runnerName: burst } }
-            """).path)
+        let config = try ConfigYAML.load(warmAndOnDemand(oneKey: "privateKeyPath: \(root.appendingPathComponent("app.pem").path)", twoKey: "privateKeyCommand: \(command)"))
         let keys = try await RunSetup.loadKeys(try RunSetup.keyUses(config: config, only: ["mac"], guest: { $0.guestOverride }))
         #expect(try runs(counter) == 0)
 
@@ -153,16 +138,7 @@ struct OnDemandKeyTests {
 
     @Test func onlyTheKeysOfTheAppsAskedForAreLoaded() async throws {
         let (command, _, counter) = try countingCommand()
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: mac
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(root.appendingPathComponent("app.pem").path), runnerName: mac } }
-              - name: burst
-                vm: { source: { type: local, name: golden } }
-                warm: 0
-                provisioner: { type: github, config: { appId: 2, organization: acme, privateKeyCommand: \(command), runnerName: burst } }
-            """).path)
+        let config = try ConfigYAML.load(warmAndOnDemand(oneKey: "privateKeyPath: \(root.appendingPathComponent("app.pem").path)", twoKey: "privateKeyCommand: \(command)"))
 
         let apps = await RecordCleanup.registrationApps(config: config, loaded: GitHubAppKeys(), only: [AppIdentity(apiURL: "https://api.github.com", app: .appId(1))], logger: Logger(label: "test", minimumLevel: .critical))
 
@@ -176,10 +152,10 @@ struct OnDemandKeyTests {
         // The memory check reads this Mac's images and memory, which this test leaves alone.
         try Data("""
             host: { memory: unlimited }
-            runners:
-              - name: mac
-                vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
-                provisioner: { type: github, config: { serverUrl: https://example.ghe.com, appId: 1, organization: ios, privateKeyCommand: \(command), runnerName: mac } }
+            runnerTypes:
+              - { name: mac, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } } }
+            github:
+              - { serverUrl: https://example.ghe.com, appId: 1, privateKeyCommand: \(command), organizations: [ios], overrides: [{ runnerType: mac, warm: 1 }] }
             """.utf8).write(to: path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         let fixture = try DemandFixture(demandConfig())
@@ -196,7 +172,7 @@ struct OnDemandKeyTests {
             report: { lines.append($0) }
         )
 
-        #expect(issues == [.runnersSection])
+        #expect(issues.isEmpty)
         #expect(lines.all.contains("    organization ios: installation 1234, reachable"))
         #expect(fixture.sent("POST /app/installations/1234/access_tokens").count == 1)
         #expect(try runs(counter) == 1)
