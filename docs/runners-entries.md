@@ -101,9 +101,11 @@ A running `script` command counts as a running job when sand stops now, so sand 
 
 ## Stopping after a number of runs
 
-Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
+Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: the entry ends and sand exits 1. With on-demand routes, sand stops its other runners at once, as a shutdown would. Without them, it first lets the other entries end, so those with `stopAfter` finish their runs, and an entry without `stopAfter` keeps sand running. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
 
 Once every `stopAfter` entry has finished and nothing else is served, sand exits 0. The launch agent of _Running sand when you sign in_ then leaves it stopped until your next sign-in or Start, and `launchctl kickstart gui/$(id -u)/dev.sand.agent` starts it again.
+
+When every warm entry has `stopAfter`, nothing boots on demand, and an entry's VM can never fit on this Mac, sand exits 1 once the others have finished, with one line that names the entry. The launch agent then starts sand again, at most once every 30 seconds, and each start runs the other entries' runs over again from 0 before the entry parks again, until the config changes.
 
 ## Warm and on-demand entries
 
