@@ -1,0 +1,8 @@
+runners:
+  - name: off
+    stopAfter: 0
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner: { type: script, config: { run: "true" } }
+  - name: on
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner: { type: script, config: { run: ./agent start } }

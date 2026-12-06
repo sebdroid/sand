@@ -192,7 +192,7 @@ sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that st
 
 ## Configuration
 
-The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. A config written before runner types keeps working, and [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it to them.
 
 ### VM source
 
@@ -563,6 +563,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
+| `fixtures/moving-from-runners/` | Each kind of entry of the older form beside the same setup in runner types | `docs/moving-from-runners.md` |
 | `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
 | `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | `docs/headless-mac.md` |
 | `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |

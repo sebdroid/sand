@@ -1,0 +1,20 @@
+runnerTypes:
+  - name: sandrunner
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest }
+      guest: macos
+      hardware: { ramGb: 4 }
+      run: { noGraphics: true }
+      mounts:
+        - { host: ~/ci-cache, name: gha-cache, mode: rw }
+    extraLabels: [macos]
+    healthCheck: { command: "pgrep -fl Runner.Listener", interval: 30, delay: 360 }
+host:
+  caches: { runner: ~/.cache/sand/actions-runner }
+github:
+  - appId: 2686837
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    overrides:
+      - runnerType: sandrunner
+        warm: 2

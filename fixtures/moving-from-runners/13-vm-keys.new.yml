@@ -1,0 +1,17 @@
+toolCaches:
+  extra: { tools: { add: { node: ["20.*"] } } }
+runnerTypes:
+  - name: mac
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe, refresh: 1d }
+      guest: macos
+      runnerCache: false
+      toolCaches: [github, extra]
+      run: { softnet: true, softnetBlock: ["192.168.0.0/16"] }
+      ssh: { verify: required, password: "" }
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    overrides:
+      - { runnerType: mac, warm: 1 }
