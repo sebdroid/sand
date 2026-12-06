@@ -419,7 +419,7 @@ vm:
   runnerCache: linked   # linked (the default) or copy
 ```
 
-With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets the copy. Whenever the share cannot be used, sand copies the runner in and logs a warning that starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
+With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. If a guest cannot mount the runner cache, sand uses the shared folder on the default tag or copies the runner in, and remembers that for the image until the image changes. A VM with a writable `vm.mounts` folder gets the copy rather than the default tag. Each such line in the log starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes the mount, the fallback and what testing measured.
 
 ### SSH host keys and logins
 

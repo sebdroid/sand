@@ -161,6 +161,7 @@ struct VMTeardown: Sendable {
     let tart: Tart
     let logger: Logger
     var sshFiles: SSHFileStore? = nil
+    var runnerTrees: RunnerTreeFiles? = nil
 
     // VMDestroyer can fail silently between its stop and delete, so only a list without the name proves the VM is gone.
     // A VM that is not listed, such as one whose clone failed, gets no stop or delete.
@@ -169,10 +170,11 @@ struct VMTeardown: Sendable {
             sshFiles?.remove(vm: name)
         }
         if let listed = try? await tart.list(), !listed.contains(where: { $0.name == name }) {
+            runnerTrees?.remove(vm: name)
             return true
         }
         do {
-            try await VMDestroyer(tart: tart, logger: logger).destroy(name: name, stopTimeout: stopTimeout)
+            try await VMDestroyer(tart: tart, logger: logger, runnerTrees: runnerTrees).destroy(name: name, stopTimeout: stopTimeout)
         } catch {
             logger.warning("teardown of VM \(name) failed: \(String(describing: error))")
         }

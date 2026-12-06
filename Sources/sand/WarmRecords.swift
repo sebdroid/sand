@@ -351,6 +351,7 @@ actor WarmLeftovers {
     private let directory: URL
     private let registrations: WarmRecordRegistrations
     private let tart: Tart
+    private let runnerTrees: RunnerTreeFiles?
     private let coordinator: VMShutdownCoordinator?
     private let slots: MacOSSlots?
     private let memory: MemoryBudget?
@@ -380,6 +381,7 @@ actor WarmLeftovers {
         directory: URL,
         registrations: WarmRecordRegistrations,
         tart: Tart,
+        runnerTrees: RunnerTreeFiles? = nil,
         coordinator: VMShutdownCoordinator?,
         slots: MacOSSlots?,
         adopted: MacOSSlots.Holder? = nil,
@@ -398,6 +400,7 @@ actor WarmLeftovers {
         self.directory = directory
         self.registrations = registrations
         self.tart = tart
+        self.runnerTrees = runnerTrees
         self.coordinator = coordinator
         self.slots = slots
         self.adopted = adopted
@@ -618,7 +621,7 @@ actor WarmLeftovers {
             slots: nil,
             records: store,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: logger),
+            teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: runnerTrees),
             control: RunnerControl(),
             delegate: SilentRunnerDelegate(),
             clock: clock,
@@ -701,7 +704,7 @@ actor WarmLeftovers {
             return false
         }
         if listed?.contains(where: { $0.name == vm }) ?? true {
-            guard await VMTeardown(tart: tart, logger: logger).destroy(vm) else {
+            guard await VMTeardown(tart: tart, logger: logger, runnerTrees: runnerTrees).destroy(vm) else {
                 return false
             }
         }

@@ -305,7 +305,10 @@ struct RunSetup: Sendable {
         let imageRefresh = ImageRefreshCoordinator(sources: plan.sources)
         let provisioner = GitHubProvisioner()
         let runnerVersionResolver = GitHubRunnerVersionResolver()
-        let runnerCache = RunnerCache()
+        let runnerCache = RunnerCache(
+            trees: .standard(stateDirectory: stateDirectory, tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"))),
+            facts: .standard(stateDirectory: stateDirectory)
+        )
         let credentials = GitHubCredentialCache()
         let holds = GitHubHolds()
         let apps = RecordCleanup.apps(config: config)
@@ -408,7 +411,7 @@ struct RunSetup: Sendable {
             let logLabel = runnerConfig.name.isEmpty ? "runner\(runnerIndex)" : runnerConfig.name
             let tart = Tart(processRunner: processRunner, logger: makeLogger("tart.\(logLabel)"), pullGate: hostDisk)
             let shutdownLogger = makeLogger("sand.shutdown.\(runnerIndex)")
-            let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles), logger: shutdownLogger)
+            let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: shutdownLogger, sshFiles: sshFiles, runnerTrees: runnerCache.trees), logger: shutdownLogger)
             let control = RunnerControl(vm: runnerConfig.name, logger: makeLogger("host.\(logLabel)"))
             warmSlots.append(WarmSlot(control: control, coordinator: coordinator))
             let log: @Sendable (LogLevel, String) -> Void = { level, message in logger.log(level, "runner \(logLabel): \(message)") }
@@ -424,6 +427,7 @@ struct RunSetup: Sendable {
                 directory: warmStart.directory,
                 registrations: WarmRecordRegistrations(own: registrations, others: shared, apps: apps),
                 tart: tart,
+                runnerTrees: runnerCache.trees,
                 coordinator: coordinator,
                 slots: slots,
                 adopted: adopted[runnerConfig.name],
@@ -480,6 +484,7 @@ struct RunSetup: Sendable {
                 directory: warmStart.directory,
                 registrations: WarmRecordRegistrations(own: nil, others: shared, apps: apps),
                 tart: Tart(processRunner: processRunner, logger: makeLogger("tart.\(vm)")),
+                runnerTrees: runnerCache.trees,
                 coordinator: nil,
                 slots: slots,
                 adopted: adopted[vm],

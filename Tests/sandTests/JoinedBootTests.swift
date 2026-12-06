@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import sand
 
@@ -727,11 +728,11 @@ struct JoinedBootTests {
         #expect(host.tartRunArguments == [[
             "run", "slot", "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
-            "--dir", "sand-actions-runner:\(s.tree):ro",
+            "--dir", "\(s.tree):ro,tag=sand-actions-runner",
             "--disk", "\(clone):sync=none",
         ]])
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
-        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'"))
     }
 
     @Test func anOnDemandVMGetsTheShareAfterItsMountsAndTheCloneInOneTartRun() async throws {
@@ -755,11 +756,11 @@ struct JoinedBootTests {
         #expect(f.host.tartRunArguments == [[
             "run", OnDemandFixture.vm, "--no-graphics",
             "--dir", "data:\(s.data.path):ro",
-            "--dir", "sand-actions-runner:\(s.tree):ro",
+            "--dir", "\(s.tree):ro,tag=sand-actions-runner",
             "--disk", "\(clone):sync=none",
         ]])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
-        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'"))
     }
 
     @Test func aWarmVMWhoseDiskTartRefusesGetsItsMountsAndTheShareAgainWithoutTheClone() async throws {
@@ -772,10 +773,10 @@ struct JoinedBootTests {
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
         let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", image: s.image)
-        let shares = ["run", "slot", "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
+        let shares = ["run", "slot", "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "\(s.tree):ro,tag=sand-actions-runner"]
         #expect(host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
-        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
+        #expect(host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'"))
     }
 
     // MARK: a leftover warm VM
@@ -841,10 +842,80 @@ struct JoinedBootTests {
 
         let vm = OnDemandFixture.vm
         let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: vm, image: s.image)
-        let shares = ["run", vm, "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "sand-actions-runner:\(s.tree):ro"]
+        let shares = ["run", vm, "--no-graphics", "--dir", "data:\(s.data.path):ro", "--dir", "\(s.tree):ro,tag=sand-actions-runner"]
         #expect(f.host.tartRunArguments == [shares + ["--disk", "\(clone):sync=none"], shares])
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
-        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: .links))'"))
+        #expect(f.host.remoteCommands.contains("/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'"))
+    }
+
+    // MARK: the runner tree and the park count of a boot
+
+    private func trees(_ host: @escaping @Sendable () -> FakeVMHost?) throws -> RunnerTreeFiles {
+        RunnerTreeFiles(directory: try TemporaryFolders.make("runner-trees")) {
+            guard let host = host() else {
+                return nil
+            }
+            return (try? await Tart(processRunner: host, logger: Logger(label: "test", minimumLevel: .critical)).list()).map { Set($0.map(\.name)) }
+        }
+    }
+
+    // Tart refusing the disk is no fault of the VM's, so a VM that comes up without the disk counts nothing toward a
+    // park, and its runner tree is the one it was cloned with until it goes.
+    @Test func anOnDemandVMThatComesUpWithoutTheDiskCountsNothingAndKeepsItsTreeUntilItGoes() async throws {
+        let s = try await shareAndImage()
+        let host = Mutex<FakeVMHost?>(nil)
+        let trees = try trees { host.withLock { $0 } }
+        let f = try await OnDemandFixture(cache: s.cache, runnerCache: .linked, guest: "macos", uname: Self.macOS, tartHome: s.tartHome, toolCache: Config.ToolCache(image: s.image), trees: trees)
+        host.withLock { $0 = f.host }
+        f.host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
+        let file = trees.directory.appendingPathComponent("\(OnDemandFixture.vm).json")
+
+        let task = await f.start()
+        try await f.waitFor("run.sh") { [log = f.log] in log.count("run.sh started") == 1 }
+
+        #expect(f.host.runCount(OnDemandFixture.vm) == 2)
+        #expect(f.host.tartRunArguments.allSatisfy { $0.contains("\(s.tree):ro,tag=sand-actions-runner") })
+        #expect(try JSONDecoder().decode(RunnerTreeFiles.Record.self, from: Data(contentsOf: file)).tree == (s.tree as NSString).lastPathComponent)
+        #expect(!f.reports.all.contains { if case .typeFailed = $0 { true } else { false } })
+        f.listener.end(exitCode: 0)
+        await task.value
+        try await f.waitFor("the tree file to go with the VM") { !FileManager.default.fileExists(atPath: file.path) }
+    }
+
+    enum BootFailure: String, CaseIterable, Sendable {
+        case endsEarly
+        case untrusted
+    }
+
+    // A boot that fails before SSH is ready is the VM's own failure: it counts, and the VM's runner tree is neither
+    // reserved nor named by a file once the VM is gone. A VM Tart does not report as running ends untrusted, as here.
+    @Test(arguments: BootFailure.allCases)
+    func aVMWhoseBootFailsCountsAndLeavesNoTreeBehind(failure: BootFailure) async throws {
+        let s = try await shareAndImage()
+        let host = Mutex<FakeVMHost?>(nil)
+        let trees = try trees { host.withLock { $0 } }
+        let f = try await OnDemandFixture(cache: s.cache, runnerCache: .linked, guest: "macos", uname: Self.macOS, trees: trees)
+        host.withLock { $0 = f.host }
+        let expected: String
+        switch failure {
+        case .endsEarly:
+            f.host.endTartRun(stderr: "Error: no network") { _ in true }
+            expected = "boot: \(OnDemandRunnerError.ipNotReady)"
+        case .untrusted:
+            f.host.onExec("-lc 'true'") { _ in
+                throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "Host key verification failed.", command: ["ssh"])
+            }
+            expected = "boot: \(OnDemandRunnerError.untrusted(VMLifecycle.hostKeyRejection))"
+        }
+        let file = trees.directory.appendingPathComponent("\(OnDemandFixture.vm).json")
+
+        await f.start().value
+
+        #expect(f.reports.all.contains(.typeFailed(expected, counts: .vm)))
+        try await f.waitFor("the VM to go") { !f.host.isListed(OnDemandFixture.vm) }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(await trees.inUse().isEmpty)
+        #expect(f.log.count("run.sh started") == 0)
     }
 
     private func warmRunner(host: FakeVMHost, cache: URL, data: URL, image: String, leftovers: WarmLeftovers? = nil, sshFiles: SSHFileStore? = nil) -> Runner {
