@@ -20,6 +20,25 @@ struct RunBudgetTests {
         #expect(RunBudget.key(runnerType: "agent") == "runnerType agent")
     }
 
+    @Test func aWaitForTheLastRunEndsWhenItIsClaimedAndOnAStop() async throws {
+        let budget = RunBudget(limit: 2, finished: 1)
+        let spent = Latch()
+        let waiter = Task {
+            try await budget.waitUntilSpent()
+            spent.open()
+        }
+        let stopped = Task { try await budget.waitUntilSpent() }
+        stopped.cancel()
+        await #expect(throws: CancellationError.self) { try await stopped.value }
+        #expect(!spent.isOpen)
+
+        #expect(await budget.claim())
+        try await waiter.value
+        #expect(spent.isOpen)
+        await budget.finish(counted: true)
+        try await budget.waitUntilSpent()
+    }
+
     @Test func twoLoopsSharingABudgetOfFiveStartExactlyFiveRuns() async throws {
         let budget = RunBudget(limit: 5)
         let first = try ScriptLoop(stopAfter: 5, ends: Self.exitsZero, budget: budget, vmName: "pool-1")

@@ -778,6 +778,72 @@ struct BoundedRunFailureTests {
         #expect(await h.parks.all().isEmpty)
     }
 
+    // Two script entries of one runner type: each parks on its own and both draw on the type's count.
+    private func heldPool(_ h: WarmParkHarness, budget: RunBudget, parkedRuns: Int) -> (parked: FakeVMHost, holding: FakeVMHost, held: Latch, runners: [Runner]) {
+        let parked = h.host("a-1")
+        let holding = h.host("b-1")
+        let runs = Counter()
+        parked.onStart("run-agent") { _ in Self.exits(runs.next() <= parkedRuns ? 1 : 0) }
+        let held = Latch()
+        let holdingRuns = Counter()
+        holding.onStart("run-agent") { _ in
+            guard holdingRuns.next() == 1 else {
+                return Self.exits(0)
+            }
+            return ProcessHandle(waitAsync: { await held.wait(); return succeeded() }, terminate: {})
+        }
+        let runners = [
+            bounded(h, parked, unit: .script("a"), stopAfter: 2, budget: budget),
+            bounded(h, holding, unit: .script("b"), stopAfter: 2, budget: budget),
+        ]
+        return (parked, holding, held, runners)
+    }
+
+    @Test func aLoopParkedForATimeEndsOnceTheOtherLoopsTakeTheLastRun() async throws {
+        let rule = ParkRule(after: 3, duration: .seconds(1_800))
+        let h = try WarmParkHarness(rules: [.script("a"): rule, .script("b"): rule])
+        let budget = RunBudget(limit: 2)
+        let pool = heldPool(h, budget: budget, parkedRuns: .max)
+        let exited = Latch()
+        let task = Task {
+            defer { exited.open() }
+            try await setup(pool.runners).run()
+        }
+        try await h.waitForPark(.script("a"))
+        try await waitUntil("the other loop's first run") { pool.holding.callCount("run-agent") == 1 }
+
+        pool.held.open()
+        let exitedDuringThePark = try await eventually { exited.isOpen }
+        task.cancel()
+        let result = await task.result
+
+        #expect(exitedDuringThePark)
+        #expect(throws: Never.self) { try result.get() }
+        #expect(await h.parks.park(of: .script("a")) != nil)
+        #expect(pool.parked.callCount("run-agent") == 3)
+        #expect(pool.holding.callCount("run-agent") == 2)
+        #expect(await budget.finished == 2)
+    }
+
+    @Test func aParkThatEndsBeforeTheRunsAreTakenLetsTheParkedLoopRunAgain() async throws {
+        let rule = ParkRule(after: 3, duration: .seconds(1_800))
+        let h = try WarmParkHarness(rules: [.script("a"): rule, .script("b"): rule])
+        let budget = RunBudget(limit: 2)
+        let pool = heldPool(h, budget: budget, parkedRuns: 3)
+        let task = Task { try await setup(pool.runners).run() }
+        try await h.waitForPark(.script("a"))
+        try await waitUntil("the other loop's first run") { pool.holding.callCount("run-agent") == 1 }
+
+        h.timers.endOldest()
+        try await waitUntil("the parked loop's next run") { pool.parked.callCount("run-agent") == 4 }
+        pool.held.open()
+        try await task.value
+
+        #expect(pool.holding.callCount("run-agent") == 1)
+        #expect(await budget.finished == 2)
+        #expect(await h.parks.all().isEmpty)
+    }
+
     @Test func anImagePullOutageDoesNotCountTowardThePark() async throws {
         let unit = ParkUnit.script("pool")
         let h = try WarmParkHarness(rules: [unit: .standard])

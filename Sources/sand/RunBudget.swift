@@ -7,6 +7,7 @@ actor RunBudget {
     let limit: Int
     private(set) var finished: Int
     private var inFlight = 0
+    private var spentWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
     init(limit: Int, finished: Int = 0) {
         self.limit = limit
@@ -27,6 +28,7 @@ actor RunBudget {
             return false
         }
         inFlight += 1
+        resumeIfSpent()
         return true
     }
 
@@ -34,6 +36,38 @@ actor RunBudget {
         inFlight = max(0, inFlight - 1)
         if counted {
             finished += 1
+        }
+        resumeIfSpent()
+    }
+
+    // Returns once the loops have claimed or finished every run; throws CancellationError on a stop.
+    func waitUntilSpent() async throws {
+        guard hasRoom else {
+            return
+        }
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                spentWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelSpentWaiter(id) }
+        }
+    }
+
+    private func cancelSpentWaiter(_ id: UUID) {
+        spentWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+
+    private func resumeIfSpent() {
+        guard !hasRoom else {
+            return
+        }
+        let waiters = spentWaiters
+        spentWaiters = [:]
+        for waiter in waiters.values {
+            waiter.resume()
         }
     }
 }
