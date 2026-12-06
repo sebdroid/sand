@@ -81,8 +81,9 @@ struct WarmBusyHealthCheckTests {
             try await f.waitForWait()
             f.sleeps.release()
         }
-        try await f.waitFor("the 21st answer") { f.count(Self.delete) == 21 }
+        try await f.waitForWait()
 
+        #expect(f.count(Self.delete) == 21)
         let name = try #require(f.records.first?.runnerName)
         #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner \(name) is busy: Runner slot is currently running a job and cannot be deleted.") == 1)
         #expect(f.lines.count("[debug] host.slot keeping VM slot while GitHub says runner \(name) is busy:") == 20)
