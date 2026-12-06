@@ -92,6 +92,7 @@ struct VerifyHarness {
             sshWaitInterval: 0.001,
             restartBackoff: restartBackoff,
             sshFiles: store,
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking,
             parkEndsRun: ending.parkEndsRun
         )

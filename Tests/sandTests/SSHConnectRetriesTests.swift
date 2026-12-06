@@ -8,8 +8,8 @@ private let sshCheck = "-lc 'true'"
 struct SSHConnectRetriesTests {
     private func loadSSH(_ sshBlock: String) throws -> Config.SSH {
         let yaml = """
-        runners:
-          - name: runner-1
+        runnerTypes:
+          - name: box
             vm:
               source:
                 type: local
@@ -18,14 +18,12 @@ struct SSHConnectRetriesTests {
                 user: admin
                 password: admin
         \(sshBlock)
-            provisioner:
-              type: script
-              config:
-                run: "true"
+        script:
+          - { name: slot, runnerType: box, run: "true" }
         """
         let url = try writeTempFile(contents: yaml)
         let config = try Config.load(path: url.path)
-        return try #require(config.runners.first?.vm.ssh)
+        return try #require(config.resolvedRunnerTypes.first?.vm?.ssh)
     }
 
     @Test func unsetConnectMaxRetriesIsCapped() throws {

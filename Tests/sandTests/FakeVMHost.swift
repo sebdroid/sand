@@ -426,7 +426,7 @@ func firstFailureParking(_ vm: String, stopAfter: Int?) -> (parking: WarmParking
     guard stopAfter != nil else {
         return (nil, false)
     }
-    let unit = ParkUnit.runner(vm)
+    let unit = ParkUnit.script(vm)
     let parks = TypeParks(rules: [unit: ParkRule(after: 1, duration: nil)], file: nil, logger: Logger(label: "test", minimumLevel: .critical))
     return (WarmParking(parks: parks, unit: unit), true)
 }
@@ -506,6 +506,7 @@ func makeRunner(
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: healthCheckProbeTimeout,
         guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
+        budget: stopAfter.map { RunBudget(limit: $0) },
         parking: ending.parking,
         parkEndsRun: ending.parkEndsRun
     )
