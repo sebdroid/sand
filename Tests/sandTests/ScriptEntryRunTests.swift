@@ -482,8 +482,10 @@ struct ScriptEntryRunTests {
         await loop.handle.drain()
         try await waitUntil("a drain command") { loop.host.execCommands.contains { $0.contains("stop-agent") } }
         await loop.handle.callOff()
-        // Well inside the drain command's own 30-second limit, which would also end it.
-        try await waitUntil("the drain command to be cut short", within: .seconds(5)) { loop.drainCommand.cancelled }
+        try await waitUntil("the drain command to be cut short") { loop.warnings("drain command failed") == 1 }
+        #expect(loop.drainCommand.cancelled)
+        // The drain command's own 30-second limit would also cut it, and its warning would say so.
+        #expect(loop.lines.count("timed out after") == 0)
 
         script.end(exitCode: 0)
         try await waitUntil("a second VM") { loop.sessions.count >= 2 }

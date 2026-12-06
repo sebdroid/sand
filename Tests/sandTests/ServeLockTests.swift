@@ -19,26 +19,6 @@ private func isBusy(_ outcome: ServeLock.Outcome) -> Bool {
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ServeLockTests {
-    @Test func runsShareTheLockAndPrepareGetsItOnlyWhenNoRunHoldsIt() throws {
-        let root = try TemporaryFolders.make("serve")
-        let first = try #require(held(ServeLock.shared(root: root)))
-        let second = try #require(held(ServeLock.shared(root: root)))
-        #expect(isBusy(ServeLock.exclusive(root: root)))
-        first.release()
-        #expect(isBusy(ServeLock.exclusive(root: root)))
-        second.release()
-
-        let prepare = try #require(held(ServeLock.exclusive(root: root, now: Date(timeIntervalSince1970: 1_000_000))))
-        guard case .busy(let record) = ServeLock.shared(root: root) else {
-            Issue.record("a run took the lock prepare holds")
-            return
-        }
-        #expect(record?.pid == getpid() && record?.since == Date(timeIntervalSince1970: 1_000_000))
-        prepare.release()
-        #expect(ServeLock.holder(root: root) == nil)
-        #expect(held(ServeLock.shared(root: root)) != nil)
-    }
-
     // No tart or ssh child inherits it; only a reload's replacement does, by name.
     @Test func theDescriptorClosesOnExecAndAnAdoptedOneIsSetToCloseAgain() throws {
         let root = try TemporaryFolders.make("serve")
@@ -82,7 +62,11 @@ struct ServeLockTests {
             try await ticks.wait()
         }, logger: Logger(label: "sand", minimumLevel: .debug, sink: lines.sink))
 
-        let taking = Task { try await wait.take(carried: nil) }
+        let served = Latch()
+        let taking = Task {
+            defer { served.open() }
+            return try await wait.take(carried: nil)
+        }
         try await waitUntil("the run to wait") { ticks.waiting == 1 }
         #expect(lines.count("sand prepare (pid \(getpid())) is building tool caches on this Mac; this run waits for the build it is running, then prepare stops") == 1)
         #expect(ServeLock.runWaits(root: root))
@@ -93,18 +77,81 @@ struct ServeLockTests {
         #expect(lines.count("still waiting for sand prepare (pid \(getpid())): building github macos-arm64, python, 2m") == 1)
         #expect(lines.count(" of its 90m limit") == 1)
 
+        // A child spawned beside this test can keep a released lock for a moment, so the run may wait once more.
         prepare.release()
-        ticks.fire()
+        repeat {
+            ticks.fire()
+            try await waitUntil("the run to serve or wait again") { served.isOpen || ticks.waiting == 1 }
+        } while !served.isOpen
         let lock = try await taking.value
         #expect(lock != nil)
         #expect(lines.count("sand prepare has stopped; this run serves") == 1)
-        #expect(!ServeLock.runWaits(root: root))
         #expect(isBusy(ServeLock.exclusive(root: root)))
         lock?.release()
     }
 }
 
+// A child that another test spawns holds a copy of each of this process's descriptors, O_CLOEXEC ones too, until its
+// exec closes them, and the lock goes only with the last copy. So a test that needs a released lock free at once takes
+// it in a process of its own, which spawns nothing.
 @Suite(.removesTemporaryFolders) struct ServeLockExecTests {
+    @Test func runsShareTheLockAndPrepareGetsItOnlyWhenNoRunHoldsIt() async throws {
+        let root = try TemporaryFolders.make("serve").path
+        await #expect(processExitsWith: .exitCode(0)) { [root = root as String] in
+            let root = URL(fileURLWithPath: root)
+            guard let first = held(ServeLock.shared(root: root)), let second = held(ServeLock.shared(root: root)) else {
+                exit(11)
+            }
+            guard isBusy(ServeLock.exclusive(root: root)) else {
+                exit(12)
+            }
+            first.release()
+            guard isBusy(ServeLock.exclusive(root: root)) else {
+                exit(13)
+            }
+            second.release()
+            guard let prepare = held(ServeLock.exclusive(root: root, now: Date(timeIntervalSince1970: 1_000_000))) else {
+                exit(14)
+            }
+            guard case .busy(let record) = ServeLock.shared(root: root), record?.pid == getpid(), record?.since == Date(timeIntervalSince1970: 1_000_000) else {
+                exit(15)
+            }
+            prepare.release()
+            guard ServeLock.holder(root: root) == nil, held(ServeLock.shared(root: root)) != nil else {
+                exit(16)
+            }
+            exit(0)
+        }
+    }
+
+    // prepare reads serve.want as a run that still waits, so a run lets it go before it serves.
+    @Test func aRunLetsServeWantGoBeforeItServes() async throws {
+        let root = try TemporaryFolders.make("serve").path
+        await #expect(processExitsWith: .exitCode(0)) { [root = root as String] in
+            let root = URL(fileURLWithPath: root)
+            guard let prepare = held(ServeLock.exclusive(root: root)) else {
+                exit(11)
+            }
+            let wait = ServeWait(root: root, clock: ManualDemandClock().clock, sleep: { _ in
+                guard ServeLock.runWaits(root: root) else {
+                    exit(12)
+                }
+                prepare.release()
+            }, logger: Logger(label: "sand", minimumLevel: .critical))
+            guard let lock = try? await wait.take(carried: nil) else {
+                exit(13)
+            }
+            guard !ServeLock.runWaits(root: root) else {
+                exit(14)
+            }
+            guard isBusy(ServeLock.exclusive(root: root)) else {
+                exit(15)
+            }
+            lock.release()
+            exit(0)
+        }
+    }
+
     // The shell the replacement starts still has the lock's descriptor open, so the lock survives the exec, and a
     // descriptor that is not named is closed.
     @Test func theLockSurvivesAReloadsReplacementThroughTheInheritAction() async throws {

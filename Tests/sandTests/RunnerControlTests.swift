@@ -259,7 +259,15 @@ struct RunnerControlTests {
     @Test(arguments: [true, false])
     func aCancelledWaitEndsTheSessionUnlessAStopHoldsIt(held: Bool) async throws {
         let child = try SystemProcessRunner().start(executable: "sleep", arguments: ["30"])
-        let host = TellHost(session: { _ in child }, answer: { succeeded() })
+        let waiting = Latch()
+        let watched = ProcessHandle(
+            waitAsync: {
+                waiting.open()
+                return try await child.waitAsync(terminateOnCancel: false)
+            },
+            terminate: { Task { await child.terminate() } }
+        )
+        let host = TellHost(session: { _ in watched }, answer: { succeeded() })
         let control = RunnerControl()
         let (session, handle) = try await started(control, host: host)
         let ended = Ended()
@@ -267,6 +275,8 @@ struct RunnerControlTests {
             _ = try? await control.waitForSession(handle)
             ended.set()
         }
+        // A cancel that reaches the wait only after endJob let the session go would end it while the test says held.
+        try await waitUntil("the wait for the session") { waiting.isOpen }
         if held {
             session.sawJob()
             #expect(await control.holdForStop())
