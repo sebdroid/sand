@@ -5,20 +5,23 @@ struct HostConfig: Sendable, Equatable, Decodable {
     struct Memory: Sendable, Equatable, Decodable {
         var use: String?
         var reserve: String?
+        var liveCheck: String?
 
-        init(use: String? = nil, reserve: String? = nil) {
+        init(use: String? = nil, reserve: String? = nil, liveCheck: String? = nil) {
             self.use = use
             self.reserve = reserve
+            self.liveCheck = liveCheck
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             use = try container.decodeHostText(.use)
             reserve = try container.decodeHostText(.reserve)
+            liveCheck = try container.decodeHostText(.liveCheck)
         }
 
         private enum CodingKeys: String, CodingKey {
-            case use, reserve
+            case use, reserve, liveCheck
         }
     }
 

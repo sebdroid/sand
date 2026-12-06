@@ -132,6 +132,16 @@ actor MemoryBudget {
         return true
     }
 
+    // Whether the warm entry fits beside what is held and reserved before it, at a ceiling below the budget. Its own
+    // reservation is left out, so nothing is counted twice.
+    func fitsNow(_ name: String, mb: Int, ceilingMb: Int) -> Bool {
+        heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name) + mb <= ceilingMb
+    }
+
+    func heldBy(othersThan name: String) -> Int {
+        heldTotal - (heldMb(of: .warm(name)) ?? 0) + reservedBefore(name)
+    }
+
     func takeOnDemand(_ name: String, mb: Int) -> Bool {
         if held.contains(where: { $0.holder == .onDemand(name) }) {
             return true

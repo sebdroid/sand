@@ -202,7 +202,8 @@ final class SchedulerFixture: Sendable {
         listLimit: Duration = OnDemandScheduler.listLimit,
         reportLimit: Duration = RunnerControl.reportLimit,
         sshFiles: SSHFileStore? = nil,
-        memory: MemoryBudget? = nil
+        memory: MemoryBudget? = nil,
+        hostLive: HostLive? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -261,6 +262,7 @@ final class SchedulerFixture: Sendable {
             records: records,
             slots: slots,
             memory: memory,
+            hostLive: hostLive,
             environment: environment,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,

@@ -306,3 +306,117 @@ struct WarmMemoryTests {
         #expect(await holders(memory) == [])
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
+struct WarmLiveMemoryTests {
+    private let lines: LogLines
+    private let tartHome = TemporaryFolders.path("tart")
+
+    init() throws {
+        lines = try LogLines()
+    }
+
+    private func runner(_ host: FakeVMHost, memory: MemoryBudget, live: HostLive, stopAfter: Int = 1) -> Runner {
+        let tart = Tart(processRunner: host, logger: quiet)
+        let vm = Config.VM(
+            source: .init(type: .local, image: nil, name: "golden"),
+            hardware: Config.Hardware(ramGb: 8, cpuCores: nil, display: nil, audio: nil),
+            mounts: [],
+            cache: nil,
+            run: .default,
+            diskSizeGb: nil,
+            ssh: .standard,
+            guest: "linux"
+        )
+        let config = Config.RunnerConfig(
+            name: host.vmName,
+            vm: vm,
+            provisioner: .init(type: .script, script: .init(run: "run-\(host.vmName)"), github: nil),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: stopAfter,
+            healthCheck: nil
+        )
+        return Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: RunnerCache(),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
+            control: RunnerControl(),
+            vmName: host.vmName,
+            logLabel: host.vmName,
+            logLevel: .info,
+            logSink: lines.sink,
+            sshRetryDelays: [],
+            sshWaitInterval: 0.001,
+            memory: memory,
+            hostLive: live,
+            guestDetector: GuestOSDetector(tartHome: tartHome)
+        )
+    }
+
+    private func live(_ reading: FakeHostReading, check: LiveCheck = .all) -> HostLive {
+        HostLive(limit: MemoryLimit(physicalMb: 24576, liveCheck: check), reading: reading, tartHome: tartHome, logger: quiet, recheck: .milliseconds(20), lifetime: .zero)
+    }
+
+    @Test func aWarmBootWaitsWhileOutsideUseLeavesTooLittleAndBootsOnceItDropsWithTheLedgerUnchanged() async throws {
+        let reading = FakeHostReading(outsideMb: 16384)
+        let memory = MemoryBudget(budgetMb: 22528, warmReservations: [("a", 8602)])
+        let log = EventLog()
+        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, live: live(reading))] in try await runner.run() }
+
+        try await waitUntil("the wait") { lines.count("waiting before boot") == 1 }
+        let held = await memory.view().holders
+        #expect(lines.count("waiting before boot: 16 GB is in use outside sand's guests, which leaves 6 GB for guests with host.memory.reserve 2 GB, and a (8.4 GB) does not fit beside the 0 GB already held") == 1)
+        #expect(log.count("tart clone") == 0)
+
+        reading.set(outsideMb: 4096)
+        try await waitUntil("the boot") { log.count("tart clone") == 1 }
+        #expect(await memory.view().holders == held)
+        #expect(lines.count("waiting before boot") == 1)
+        #expect(lines.count("memory in use outside sand's guests dropped; a boots after") == 1)
+        _ = try await work.value
+    }
+
+    @Test func aReplacementVMWaitsTheSameWay() async throws {
+        let reading = FakeHostReading(outsideMb: 0)
+        let memory = MemoryBudget(budgetMb: 22528, warmReservations: [("a", 8602)])
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "a", log: log)
+        host.onTart("delete") { _ in reading.set(outsideMb: 16384) }
+        let work = Task { [runner = runner(host, memory: memory, live: live(reading), stopAfter: 2)] in try await runner.run() }
+
+        try await waitUntil("the replacement to wait") { lines.count("waiting before boot") == 1 }
+        #expect(log.count("tart clone") == 1)
+
+        reading.set(outsideMb: 0)
+        try await waitUntil("the replacement") { log.count("tart clone") == 2 }
+        _ = try await work.value
+    }
+
+    @Test func liveCheckOnDemandLetsAWarmEntryBootWithoutReadingOutsideUse() async throws {
+        let reading = FakeHostReading(outsideMb: 20000)
+        let memory = MemoryBudget(budgetMb: 22528, warmReservations: [("a", 8602)])
+        let log = EventLog()
+
+        try await runner(FakeVMHost(vmName: "a", log: log), memory: memory, live: live(reading, check: .onDemand)).run()
+
+        #expect(log.count("tart clone") == 1)
+        #expect(lines.count("waiting before boot") == 0)
+    }
+
+    @Test func aWaitingWarmEntryEndsWhenItIsCancelled() async throws {
+        let memory = MemoryBudget(budgetMb: 22528, warmReservations: [("a", 8602)])
+        let log = EventLog()
+        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, live: live(FakeHostReading(outsideMb: 20000)))] in try await runner.run() }
+
+        try await waitUntil("the wait") { lines.count("waiting before boot") == 1 }
+        work.cancel()
+        _ = await work.result
+
+        #expect(log.count("tart clone") == 0)
+    }
+}

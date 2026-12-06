@@ -48,10 +48,13 @@ final class ConfigValidator {
         var messages: [String] = []
         switch host.memory {
         case .invalid(let text):
-            messages.append("host.memory must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+            messages.append("host.memory must be a map of use, reserve and liveCheck, or unlimited; '\(text)' is neither.")
         case .limited(let memory):
             messages += amountIssues(memory.use, key: "host.memory.use", kind: .memory, mustBePositive: true)
             messages += amountIssues(memory.reserve, key: "host.memory.reserve", kind: .memory, mustBePositive: false)
+            if let liveCheck = memory.liveCheck, LiveCheck(rawValue: liveCheck) == nil {
+                messages.append("host.memory.liveCheck must be all, onDemand or off; '\(liveCheck)' is none of them.")
+            }
         case .unlimited, nil:
             break
         }

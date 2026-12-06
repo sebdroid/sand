@@ -49,7 +49,7 @@ indirect enum ConfigKeys: Sendable {
 
     // Each resource is a map of its limits or the word unlimited. Keys for more than limits can sit beside them.
     static let host = ConfigKeys.map([
-        "memory": .map(["use": .value, "reserve": .value]),
+        "memory": .map(["use": .value, "reserve": .value, "liveCheck": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])

@@ -190,20 +190,30 @@ struct PickerMemory: Sendable {
     let foreignMb: Int
     let holders: [MemoryView.Holding]
     let warmSizeUnknown: [String]
+    // The memory for guests now, below the budget while something is in use outside sand's guests, and that use.
+    var ceilingMb: Int
+    var outsideMb: Int?
+    var reserveMb = 0
     var holdsForOldest = Picker.holdsMemoryForOldest
     var waitsForWarmSize = Picker.waitsForUnknownWarmSize
 
-    init(budgetMb: Int, freeMb: Int, warmMb: Int = 0, foreignMb: Int = 0, holders: [MemoryView.Holding] = [], warmSizeUnknown: [String] = []) {
+    init(budgetMb: Int, freeMb: Int, warmMb: Int = 0, foreignMb: Int = 0, holders: [MemoryView.Holding] = [], warmSizeUnknown: [String] = [], ceilingMb: Int? = nil, outsideMb: Int? = nil) {
         self.budgetMb = budgetMb
         self.freeMb = freeMb
         self.warmMb = warmMb
         self.foreignMb = foreignMb
         self.holders = holders
         self.warmSizeUnknown = warmSizeUnknown
+        self.ceilingMb = min(ceilingMb ?? budgetMb, budgetMb)
+        self.outsideMb = outsideMb
     }
 
-    init(_ view: MemoryView) {
-        self.init(budgetMb: view.budgetMb, freeMb: view.freeMb, warmMb: view.warmMb, foreignMb: view.foreignMb, holders: view.holders, warmSizeUnknown: view.warmSizeUnknown)
+    init(_ view: MemoryView, ceilingMb: Int? = nil, outsideMb: Int? = nil) {
+        self.init(budgetMb: view.budgetMb, freeMb: view.freeMb, warmMb: view.warmMb, foreignMb: view.foreignMb, holders: view.holders, warmSizeUnknown: view.warmSizeUnknown, ceilingMb: ceilingMb, outsideMb: outsideMb)
+    }
+
+    var limitedNow: Bool {
+        ceilingMb < budgetMb
     }
 }
 
@@ -231,6 +241,8 @@ struct PickerDecision: Sendable, Equatable {
     struct Waiting: Sendable, Equatable {
         let jobID: Int
         let reason: String
+        // What the reason is about when its figures can drift from pass to pass; the reason itself otherwise.
+        var key: String? = nil
     }
 
     // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, named with the
@@ -296,6 +308,7 @@ private enum Blocker {
     case warmSizeUnknown([String])
     case memoryNever(Int)
     case memory(Int)
+    case memoryBusy(Int)
     case behindMemory(Int)
 }
 
@@ -331,7 +344,7 @@ private struct PickerPass {
         )
         busyNames = Set(input.busyRunnerNames.map { $0.lowercased() })
         freeSlots = max(0, input.freeMacOSSlots)
-        freeMemory = input.memory?.freeMb ?? 0
+        freeMemory = input.memory.map { $0.freeMb - ($0.budgetMb - $0.ceilingMb) } ?? 0
         for route in input.routes where route.warm > 0 {
             count(route, by: route.warm)
         }
@@ -469,7 +482,7 @@ private struct PickerPass {
         }
         for (job, route) in unmet {
             let found = blockers(job, route)
-            guard found.count == 1, case let .memory(need) = found[0], need <= memory.budgetMb - memory.warmMb - memory.foreignMb else {
+            guard found.count == 1, case let .memory(need) = found[0], need <= memory.ceilingMb - memory.warmMb - memory.foreignMb else {
                 continue
             }
             memoryHead = (job, need, route.title)
@@ -483,7 +496,7 @@ private struct PickerPass {
         for (job, route) in unmet {
             let found = blockers(job, route)
             if let first = found.first {
-                waiting.append(.init(jobID: job.job.id, reason: describe(first, job: job, route: route)))
+                waiting.append(.init(jobID: job.job.id, reason: describe(first, job: job, route: route), key: key(of: first)))
             }
             let limits = found.compactMap { limit($0, of: route) }
             let waitsForImage = found.contains { if case .image = $0 { true } else { false } }
@@ -759,6 +772,9 @@ private struct PickerPass {
         }
         if need > memory.budgetMb - memory.warmMb {
             found.append(.memoryNever(need))
+        } else if memory.limitedNow, need > memory.ceilingMb - memory.warmMb - memory.foreignMb, need <= memory.budgetMb - memory.warmMb - memory.foreignMb {
+            // Only less use outside sand's guests lets it fit, so it holds nobody back and stops nothing.
+            found.append(.memoryBusy(need))
         } else if need > freeMemory {
             found.append(.memory(need))
         }
@@ -859,11 +875,37 @@ private struct PickerPass {
             return "\(route.title) needs \(MemoryText.describe(need)), but \(held); it boots nothing beside them until the config changes"
         case .memory(let need):
             let holders = (input.memory?.holders ?? []).map(Self.describe)
-            let list = holders.isEmpty ? "" : " (\(holders.joined(separator: ", ")))"
-            return "needs \(MemoryText.describe(need)) for \(route.title), but \(MemoryText.free(freeMemory, of: input.memory?.budgetMb ?? 0)) for guests is free\(list)"
+            guard let memory = input.memory, memory.limitedNow, let outside = memory.outsideMb else {
+                let list = holders.isEmpty ? "" : " (\(holders.joined(separator: ", ")))"
+                return "needs \(MemoryText.describe(need)) for \(route.title), but \(MemoryText.free(freeMemory, of: input.memory?.budgetMb ?? 0)) for guests is free\(list)"
+            }
+            let list = (["\(MemoryText.describe(outside)) in use outside sand's guests"] + holders).joined(separator: "; ")
+            return "needs \(MemoryText.describe(need)) for \(route.title), but \(MemoryText.free(freeMemory, of: memory.ceilingMb)) for guests now is free (\(list))"
+        case .memoryBusy(let need):
+            let memory = input.memory
+            let outside = MemoryText.describe(memory?.outsideMb ?? 0)
+            let warm = memory.map { $0.warmMb + $0.foreignMb } ?? 0
+            let held = warm > 0 ? ", and \(MemoryText.describe(warm)) of it is held by VMs that stay" : ""
+            let reserve = MemoryText.describe(memory?.reserveMb ?? 0)
+            return "needs \(MemoryText.describe(need)) for \(route.title), but \(outside) is in use outside sand's guests on this Mac, which leaves \(MemoryText.describe(memory?.ceilingMb ?? 0)) for guests now with host.memory.reserve \(reserve) on top\(held); it waits until that drops"
         case .behindMemory(let id):
             let need = memoryHead.map { " (\(MemoryText.describe($0.need)) for \($0.title))" } ?? ""
             return "waits behind job \(id), the oldest job waiting for memory\(need)"
+        }
+    }
+
+    // A reason that prints a live figure keeps its identity while the figure drifts, so it is logged once at info.
+    private func key(of blocker: Blocker) -> String? {
+        switch blocker {
+        case .memory(let need):
+            guard let memory = input.memory, memory.limitedNow else {
+                return nil
+            }
+            return "memory \(need) now, \(memory.holders.map(Self.describe).joined(separator: ", "))"
+        case .memoryBusy(let need):
+            return "memoryBusy \(need)"
+        default:
+            return nil
         }
     }
 

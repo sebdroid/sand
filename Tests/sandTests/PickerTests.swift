@@ -1311,3 +1311,73 @@ struct PickerMemoryTests {
         #expect(reason(decision, job: 3) == "type1 on work (route 1) cap 1 reached")
     }
 }
+
+private func live(budget: Int = 22528, free: Int, warm: Int = 0, holders: [MemoryView.Holding] = [], outside: Int?, physical: Int = 24576, reserve: Int = 2048) -> PickerMemory {
+    let limit = MemoryLimit(physicalMb: physical, reserveMb: reserve)
+    var memory = PickerMemory(budgetMb: budget, freeMb: free, warmMb: warm, holders: holders, ceilingMb: limit.ceilingMb(outsideMb: outside), outsideMb: outside)
+    memory.reserveMb = reserve
+    return memory
+}
+
+struct PickerLiveMemoryTests {
+    @Test func useOutsideSandsGuestsAndTheReserveTogetherLowerWhatOnDemandBootsMayTake() {
+        let od1 = MemoryView.Holding(name: "ubuntu-od1", mb: 8192, kind: .onDemand)
+        let decision = pick(routes: [linux(0, memoryMb: 4301)], jobs: [linuxJob(1, route: 0, age: 60)], memory: live(free: 22528 - 8192, holders: [od1], outside: 10240))
+
+        #expect(decision.boots.isEmpty)
+        #expect(reason(decision, job: 1) == "needs 4.2 GB for ubuntu on work (route 0), but 4 GB of the 12 GB for guests now is free (10 GB in use outside sand's guests; ubuntu-od1 8 GB)")
+
+        let quiet = pick(routes: [linux(0, memoryMb: 4301)], jobs: [linuxJob(1, route: 0, age: 60)], memory: live(free: 22528 - 8192, holders: [od1], outside: 9000))
+        #expect(quiet.boots.map(\.job.id) == [1])
+    }
+
+    @Test func aJobThatOnlyLessOutsideUseCanFitHoldsNobodyBackAndAYoungerJobThatFitsBoots() {
+        let decision = pick(
+            routes: [macOS(0, memoryMb: 8602), linux(1, memoryMb: 4301)],
+            jobs: [job(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30)],
+            memory: live(free: 22528, outside: 17408)
+        )
+
+        #expect(decision.boots.map(\.job.id) == [2])
+        #expect(reason(decision, job: 1) == "needs 8.4 GB for macos-26 on work (route 0), but 17 GB is in use outside sand's guests on this Mac, which leaves 5 GB for guests now with host.memory.reserve 2 GB on top; it waits until that drops")
+        #expect(decision.stops.isEmpty)
+    }
+
+    @Test func warmVMsAreNamedInTheBusyReason() {
+        let decision = pick(routes: [macOS(0, warm: 1, memoryMb: 8602)], jobs: [job(1, route: 0, age: 60)], free: 1, memory: live(free: 22528 - 8602, warm: 8602, holders: [.init(name: "macos-warm1", mb: 8602, kind: .warm)], outside: 8192))
+
+        #expect(reason(decision, job: 1) == "needs 8.4 GB for macos-26 on work (route 0), but 8 GB is in use outside sand's guests on this Mac, which leaves 14 GB for guests now with host.memory.reserve 2 GB on top, and 8.4 GB of it is held by VMs that stay; it waits until that drops")
+    }
+
+    @Test func littleOutsideUseDecidesAsTheBudgetAloneWhenEverythingFits() {
+        let routes = [macOS(0, memoryMb: 8602), linux(1, memoryMb: 4301)]
+        let jobs = [job(1, route: 0, age: 240), linuxJob(2, route: 1, age: 30), linuxJob(3, route: 1, age: 20)]
+        let without = pick(routes: routes, jobs: jobs, memory: memory(budget: 22528, free: 22528))
+        let with = pick(routes: routes, jobs: jobs, memory: live(free: 22528, outside: 0))
+
+        #expect(with.boots.map(\.job.id) == without.boots.map(\.job.id))
+        #expect(with.boots.map(\.job.id) == [1, 2, 3])
+    }
+
+    @Test func twoBootsInOnePassNeverShareTheMemoryForGuestsNow() {
+        let decision = pick(routes: [linux(0, memoryMb: 4301)], jobs: [linuxJob(1, route: 0, age: 60), linuxJob(2, route: 0, age: 30)], memory: live(free: 22528, outside: 14336))
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(decision.boots.first?.reason.hasSuffix("; 3.8 GB of 22 GB for guests left") == true)
+        #expect(reason(decision, job: 2) == "needs 4.2 GB for ubuntu on work (route 0), but 3.8 GB of the 8 GB for guests now is free (14 GB in use outside sand's guests)")
+    }
+
+    @Test func aDriftingFigureKeepsTheSameReasonIdentity() {
+        let routes = [macOS(0, memoryMb: 8602)]
+        let jobs = [job(1, route: 0, age: 60)]
+        let first = pick(routes: routes, jobs: jobs, memory: live(free: 22528, outside: 17408))
+        let second = pick(routes: routes, jobs: jobs, memory: live(free: 22528, outside: 17500))
+        let firstWait = first.waiting.first { $0.jobID == 1 }
+        let secondWait = second.waiting.first { $0.jobID == 1 }
+
+        #expect(firstWait?.reason != secondWait?.reason)
+        #expect(firstWait?.key == secondWait?.key)
+        #expect(firstWait?.key != nil)
+        #expect(pick(routes: routes, jobs: jobs, memory: memory(free: 0)).waiting.first?.key == nil)
+    }
+}
