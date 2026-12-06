@@ -54,7 +54,7 @@ struct Validate: ParsableCommand {
 
     func issues(_ config: Config, path: String, detector: GuestOSDetector) -> [ConfigValidationIssue] {
         let validator = ConfigValidator(detector: detector)
-        let host = hostMemoryGb.map { HostMemory(physicalMb: HostMemory.mb(gb: $0)) } ?? .thisMac
+        let host = hostMemoryGb.map { HostFacts(physicalMb: HostFacts.mb(gb: $0)) } ?? .thisMac
         return validator.validate(config)
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)

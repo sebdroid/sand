@@ -102,7 +102,7 @@ import Testing
     @Test func checkConfigRunsTheKeyCheck() async throws {
         // The memory check reads this Mac's images and memory, which this test leaves alone.
         let yaml = """
-        memoryCheck: false
+        host: { memory: unlimited }
         runners:
           - name: mac-1
             vm:

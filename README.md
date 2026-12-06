@@ -167,7 +167,7 @@ SIGHUP makes sand reload once, even when the file has not changed, which is how 
 
 sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
 
-When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. Changing a runner type, a `github` or `script` entry or `pollInterval`, even only moving an entry, changes what sand serves. A change that serves the same, such as a new comment, applies at once without a restart, unless a newer sand is installed at the same path, and sand takes in place any GitHub App key or `script` secret that its check read anew. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
+When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. Changing a runner type, a `github` or `script` entry, `pollInterval` or the `host` section, even only moving an entry, changes what sand serves. A change that serves the same, such as a new comment, applies at once without a restart, unless a newer sand is installed at the same path, and sand takes in place any GitHub App key or `script` secret that its check read anew. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
 
 ## Draining to a stop
 
@@ -371,15 +371,18 @@ While sand keeps a VM, warm or on demand, because GitHub calls its runner busy o
 sand adds up the memory each of its VMs is given, from `vm.hardware.ramGb` or the image's own size, and boots a VM only while the sum stays within the Mac's memory less a reserve. A job whose VM does not fit waits in GitHub's queue, and a warm VM that does not fit waits for the ones before it.
 
 ```yaml
-hostMemoryReserveGb: 4
+host:
+  memory:
+    use: 20GB
+    reserve: 2GB
 ```
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `hostMemoryReserveGb` | Memory in GB kept back for macOS itself; sand's VMs together are given at most the Mac's memory less this. | `0` |
-| `memoryCheck` | Whether sand limits the memory its VMs are given together. | `true` |
+| `host.memory.use` | The most memory sand's VMs are given together, as a size such as `20GB` or a share of the Mac such as `85%`. | No limit beyond the reserve |
+| `host.memory.reserve` | Memory sand never gives its VMs. | `2GB` |
 
-`sand validate` and `sand doctor` warn when the most your config can run at once leaves macOS less than 4 GB. [Sizing runners and hosts](docs/sizing.md#memory) helps you choose the reserve.
+A memory GB is 1024 MiB, as in `ramGb`, and `host.memory: unlimited` turns the limit off. [Sizing runners and hosts](docs/sizing.md#memory) helps you choose the limits.
 
 ### Checking the job queue
 

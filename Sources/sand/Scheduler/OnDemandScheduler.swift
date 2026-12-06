@@ -99,7 +99,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let apps: Set<AppIdentity>
     private let typeNames: [TypeKey: String]
     private let slots: MacOSSlots
-    // nil while memoryCheck is off.
+    // nil while host.memory is unlimited.
     private let memory: MemoryBudget?
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations

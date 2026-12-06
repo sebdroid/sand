@@ -352,10 +352,18 @@ struct ConfigValidatorTests {
             ConfigValidator().validate(try Config.load(path: writeTempFile(contents: runner + extra).path))
         }
 
-        #expect(try messages("hostMemoryReserveGb: -1\n") == [.init(severity: .error, message: "hostMemoryReserveGb must be 0 or more.")])
-        #expect(try messages("hostMemoryReserveGb: 4\nmemoryCheck: false\n") == [.init(severity: .warning, message: "hostMemoryReserveGb has no effect while memoryCheck is false.")])
-        #expect(try messages("hostMemoryReserveGb: 4\n").isEmpty)
-        #expect(try messages("memoryCheck: false\n").isEmpty)
-        #expect(try messages("hostMemoryReserveGb: 0\n").isEmpty)
+        let error = { (message: String) in [ConfigValidationIssue(severity: .error, message: message)] }
+        #expect(try messages("host: { memory: { use: 15 } }\n") == error("host.memory.use '15' has no unit; write it as a size such as 16GB or 512MB, or a share such as 85%."))
+        #expect(try messages("host: { memory: { reserve: -2GB } }\n") == error("host.memory.reserve '-2GB' is not an amount; write it as a size such as 16GB or 512MB, or a share such as 85%."))
+        #expect(try messages("host: { memory: { use: 0GB } }\n") == error("host.memory.use must be more than 0."))
+        #expect(try messages("host: { memory: { use: 0% } }\n") == error("host.memory.use must be more than 0."))
+        #expect(try messages("host: { memory: { use: 101% } }\n") == error("host.memory.use '101%' is not a share from 0% to 100% in whole numbers."))
+        #expect(try messages("host: { memory: lots }\n") == error("host.memory must be a map of use and reserve, or unlimited; 'lots' is neither."))
+        #expect(try messages("host: { memory: { reserveGb: 2 } }\n") == error("unknown key 'host.memory.reserveGb'; did you mean 'host.memory.reserve'?"))
+        #expect(try messages("host: { memroy: { reserve: 2GB } }\n") == error("unknown key 'host.memroy'; did you mean 'host.memory'?"))
+        #expect(try messages("host: { memory: { reserve: 0GB } }\n").isEmpty)
+        #expect(try messages("host: { memory: { use: 1%, reserve: 100% } }\n").isEmpty)
+        #expect(try messages("host: { memory: Unlimited }\n").isEmpty)
+        #expect(try messages("host: {}\n").isEmpty)
     }
 }

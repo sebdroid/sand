@@ -121,6 +121,15 @@ import Testing
         #expect(problems == ["[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)"])
     }
 
+    @Test func theMemoryKeysTheHostSectionReplacedAreUnknownKeysThatARunningSandRefuses() async {
+        let verdict = await checker().check(snapshot(Self.script + "\nhostMemoryReserveGb: 4\nmemoryCheck: false\nhost: { memory: { reserve: 4GB } }\n"), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["hostMemoryReserveGb", "memoryCheck"].map { "[warning] unknown key '\($0)'. (a reload refuses a config with a key sand does not know)" })
+    }
+
     @Test func anUnknownKeyInARunnersEntryIsAContentProblemNamingTheEntry() async {
         let verdict = await checker().check(snapshot(Self.script + "\n    stopafter: 3\n"), holdsStateLock: false)
         guard case .invalid(.content, let problems) = verdict else {

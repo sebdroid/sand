@@ -1,25 +1,78 @@
 import Foundation
 
-// The Mac's memory and what sand may give its guests out of it, in whole MiB.
-struct HostMemory: Sendable, Equatable {
-    static let defaultReserveGb = 0
-    // About what the host used on its own in testing, at most.
-    static let recommendedHeadroomMb = 4096
-
+// What sand reads of the Mac it runs on, in whole MiB.
+struct HostFacts: Sendable, Equatable {
     let physicalMb: Int
 
-    static var thisMac: HostMemory {
-        HostMemory(physicalMb: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576))
-    }
-
-    func budgetMb(reserveGb: Int?) -> Int {
-        max(0, physicalMb - Self.mb(gb: reserveGb ?? Self.defaultReserveGb))
+    static var thisMac: HostFacts {
+        HostFacts(physicalMb: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576))
     }
 
     // Clamped far beyond any Mac, so a mistyped size in a config cannot overflow a sum.
     static func mb(gb: Int) -> Int {
         let limit = 1 << 40
         return max(-limit, min(gb, limit)) * 1024
+    }
+}
+
+// host.memory resolved for one Mac, in whole MiB: the most sand's guests may be given together.
+struct MemoryLimit: Sendable, Equatable {
+    static let defaultReserveMb = 2048
+
+    let physicalMb: Int
+    let useMb: Int?
+    let reserveMb: Int
+
+    init(physicalMb: Int, useMb: Int? = nil, reserveMb: Int = MemoryLimit.defaultReserveMb) {
+        self.physicalMb = physicalMb
+        self.useMb = useMb
+        self.reserveMb = reserveMb
+    }
+
+    // A value the validator refuses counts as not written.
+    init(_ memory: HostConfig.Memory?, on mac: HostFacts) {
+        let amount = { (text: String?) in text.flatMap { try? HostAmount.parse($0, as: .memory).get() } }
+        self.init(
+            physicalMb: mac.physicalMb,
+            useMb: amount(memory?.use).map { $0.resolved(unit: 1 << 20, of: mac.physicalMb) },
+            reserveMb: amount(memory?.reserve).map { $0.resolved(unit: 1 << 20, of: mac.physicalMb) } ?? Self.defaultReserveMb
+        )
+    }
+
+    var budgetMb: Int {
+        max(0, min(useMb ?? Int.max, physicalMb - reserveMb))
+    }
+
+    var usesLimit: Bool {
+        useMb.map { $0 < physicalMb - reserveMb } ?? false
+    }
+
+    var reserveText: String {
+        "host.memory.reserve \(MemoryText.describe(reserveMb))"
+    }
+
+    // 22 GB (24 GB on this Mac less host.memory.reserve 2 GB), or 15 GB (host.memory.use).
+    var budgetText: String {
+        "\(MemoryText.describe(budgetMb)) (\(usesLimit ? "host.memory.use" : "\(MemoryText.describe(physicalMb)) on this Mac less \(reserveText)"))"
+    }
+
+    // Why the memory for guests is what it is: (24 GB less host.memory.reserve 2 GB), or (host.memory.use).
+    var source: String {
+        usesLimit ? "(host.memory.use)" : "(\(MemoryText.describe(physicalMb)) less \(reserveText))"
+    }
+}
+
+extension Config {
+    // nil while host.memory is unlimited.
+    func memoryLimit(on mac: HostFacts) -> MemoryLimit? {
+        if case .unlimited = host?.memory {
+            return nil
+        }
+        return MemoryLimit(host?.memory?.limits, on: mac)
+    }
+
+    var limitsMemory: Bool {
+        host?.memory != .unlimited
     }
 }
 
@@ -56,14 +109,12 @@ struct MemoryPlan {
         var count: Int
     }
 
-    let host: HostMemory
-    let reserveGb: Int
+    let limit: MemoryLimit
     let warm: [Entry]
     let onDemand: [Entry]
 
-    init(config: Config, detector: GuestOSDetector, host: HostMemory, only: [String] = []) {
-        self.host = host
-        reserveGb = config.resolvedHostMemoryReserveGb
+    init(config: Config, detector: GuestOSDetector, limit: MemoryLimit, only: [String] = []) {
+        self.limit = limit
         let guest = { (vm: Config.VM) in detector.guest(for: vm) }
         let routes = config.routes(guest: guest)
         let types = config.resolvedRunnerTypes
@@ -106,7 +157,7 @@ struct MemoryPlan {
         // The largest first, as an upper bound on what the caps and the two macOS slots let run at once. A route that
         // never fits beside the warm VMs runs nothing.
         var slotsLeft = ConfigValidator.macOSGuestsPerHost - warm.filter(\.macOS).count
-        let room = host.budgetMb(reserveGb: reserveGb) - warm.compactMap(\.size.mb).reduce(0, +)
+        let room = limit.budgetMb - warm.compactMap(\.size.mb).reduce(0, +)
         for position in entries.indices.sorted(by: { (entries[$0].entry.size.mb ?? 0) > (entries[$1].entry.size.mb ?? 0) }) {
             let (index, entry) = entries[position]
             if let mb = entry.size.mb, mb > room {
@@ -134,7 +185,7 @@ struct MemoryPlan {
     }
 
     var budgetMb: Int {
-        host.budgetMb(reserveGb: reserveGb)
+        limit.budgetMb
     }
 
     static func vm(of route: RunnerRoute, config: Config) -> Config.VM? {
@@ -156,24 +207,9 @@ struct MemoryPlan {
         warmMb + onDemand.map { ($0.size.mb ?? 0) * $0.count }.reduce(0, +)
     }
 
-    var budgetText: String {
-        "\(MemoryText.describe(budgetMb)) (\(MemoryText.describe(host.physicalMb)) on this Mac less hostMemoryReserveGb \(reserveGb))"
-    }
-
-    // nil when what the config can give its guests leaves the host enough.
-    var headroomWarning: String? {
-        let most = min(mostAtOnce, budgetMb)
-        guard host.physicalMb - most < HostMemory.recommendedHeadroomMb else {
-            return nil
-        }
-        let headroom = MemoryText.describe(HostMemory.recommendedHeadroomMb)
-        let stops = mostAtOnce > budgetMb ? "; it stops at \(MemoryText.describe(budgetMb)) (hostMemoryReserveGb \(reserveGb))" : ""
-        return "sand can give its guests up to \(MemoryText.describe(mostAtOnce)) at once, which leaves less than \(headroom) of this Mac's \(MemoryText.describe(host.physicalMb)) for macOS itself\(stops). Set hostMemoryReserveGb: \(HostMemory.recommendedHeadroomMb / 1024) to keep \(headroom) back."
-    }
-
     // The lines sand run logs at start.
     var startLines: [(level: LogLevel, text: String)] {
-        var line = "memory for guests: \(budgetText)"
+        var line = "memory for guests: \(limit.budgetText)"
         if !warm.isEmpty {
             line += "; warm VMs hold \(MemoryText.describe(warmMb)), \(MemoryText.describe(max(0, budgetMb - warmMb))) left for on-demand VMs"
         }
@@ -181,13 +217,10 @@ struct MemoryPlan {
         for entry in warm where entry.size == .notPulled {
             lines.append((.info, "the size of warm VM \(entry.name) is known once its image is pulled; on-demand VMs wait until then, or set vm.hardware.ramGb on it to count it from the start"))
         }
-        if let headroomWarning {
-            lines.append((.warning, headroomWarning))
-        }
         return lines
     }
 
-    static let checkOffLine = "memoryCheck is off, so sand does not add up the memory of its VMs"
+    static let unlimitedLine = "host.memory is unlimited, so sand does not add up the memory of its VMs"
 
     // Warnings only, since the Mac that checks may not be the host.
     var issues: [ConfigValidationIssue] {
@@ -206,7 +239,7 @@ struct MemoryPlan {
                 }
             }
             let verb = waiting.count == 1 ? "waits" : "wait"
-            messages.append("warm VMs (\(warmKnown.map(\.name).joined(separator: ", "))) are given \(MemoryText.describe(warmMb)), more than the \(budget) for guests on this Mac (\(MemoryText.describe(host.physicalMb)) less hostMemoryReserveGb \(reserveGb)); sand run boots them in config order while they fit, and \(ConfigValidator.list(waiting)) \(verb) for memory.")
+            messages.append("warm VMs (\(warmKnown.map(\.name).joined(separator: ", "))) are given \(MemoryText.describe(warmMb)), more than the \(budget) for guests on this Mac \(limit.source); sand run boots them in config order while they fit, and \(ConfigValidator.list(waiting)) \(verb) for memory.")
         }
         var seen = Set<String>()
         let routes = onDemand.filter { seen.insert($0.label).inserted }
@@ -232,18 +265,15 @@ struct MemoryPlan {
             case .notPulled:
                 messages.append("the memory size of \(entry.label) is known only once \(entry.image) is pulled; set vm.hardware.ramGb to count it from the start.")
             case .unreadable(let path):
-                messages.append("cannot read the memory size of \(entry.label) from Tart's config.json (\(path)); set vm.hardware.ramGb on it, or memoryCheck: false.")
+                messages.append("cannot read the memory size of \(entry.label) from Tart's config.json (\(path)); set vm.hardware.ramGb on it, or host.memory: unlimited.")
             }
-        }
-        if let headroomWarning {
-            messages.append(headroomWarning)
         }
         return messages.map { .init(severity: .warning, message: $0) }
     }
 
     // sand doctor's memory block.
     var doctorLines: [String] {
-        var lines = ["- memory: \(MemoryText.describe(host.physicalMb)) on this Mac, hostMemoryReserveGb \(reserveGb), \(budget) for guests"]
+        var lines = ["- memory: \(MemoryText.describe(limit.physicalMb)) on this Mac, \(limit.usesLimit ? "host.memory.use" : limit.reserveText), \(budget) for guests"]
         var names: [String] = []
         var rows: [String: (size: MemorySize, image: String, warm: Int, onDemand: Int)] = [:]
         for entry in warm.map({ ($0, true) }) + onDemand.map({ ($0, false) }) {

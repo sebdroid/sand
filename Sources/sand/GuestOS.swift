@@ -45,7 +45,7 @@ struct GuestOSDetector: Sendable {
     // What `tart set --memory` gives the clone when ramGb is set, and otherwise the size the clone keeps from its image.
     func memoryMb(for vm: Config.VM) -> MemorySize {
         if let ramGb = vm.hardware?.ramGb {
-            return .known(HostMemory.mb(gb: ramGb), from: .ramGb)
+            return .known(HostFacts.mb(gb: ramGb), from: .ramGb)
         }
         guard let url = configURL(for: vm.source) else {
             return .unreadable(vm.source.resolvedSource)

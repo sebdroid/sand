@@ -178,7 +178,7 @@ struct PickerInput: Sendable {
     let notBefore: [Int: (until: ContinuousClock.Instant, reason: String)]
     let busyRunnerNames: Set<String>
     let canRecord: Bool
-    // nil while memoryCheck is off.
+    // nil while host.memory is unlimited.
     var memory: PickerMemory? = nil
 }
 
@@ -218,7 +218,7 @@ struct PickerDecision: Sendable, Equatable {
         let scope: RunnerScope
         let usesMacOSSlot: Bool
         let reason: String
-        // What the boot takes from the ledger, while memoryCheck is on.
+        // What the boot takes from the ledger, while host.memory has a limit.
         var memoryMb: Int? = nil
     }
 
@@ -842,7 +842,7 @@ private struct PickerPass {
             return "recheck answered \(answer); waits for the next poll"
         case .memoryUnreadable(let path):
             let entry = if case .runner = route.type { "runners entry \(route.typeName)" } else { "type \(route.typeName)" }
-            return "cannot read the memory size of \(route.image) from Tart's config.json (\(path)); set vm.hardware.ramGb on \(entry), or memoryCheck: false"
+            return "cannot read the memory size of \(route.image) from Tart's config.json (\(path)); set vm.hardware.ramGb on \(entry), or host.memory: unlimited"
         case .warmSizeUnknown(let names):
             return names.count == 1
                 ? "waits until the memory size of warm VM \(names[0]) is known, once its image is pulled; set vm.hardware.ramGb on it to count it from the start"

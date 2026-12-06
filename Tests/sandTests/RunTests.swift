@@ -81,7 +81,7 @@ struct RunTests {
             try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: try key("app"))).path)
         }
 
-        func make(_ config: Config, only: [String] = [], carriedRuns: [String: Int] = [:], hostMemory: HostMemory = HostMemory(physicalMb: 24576)) async throws -> RunSetup {
+        func make(_ config: Config, only: [String] = [], carriedRuns: [String: Int] = [:], hostFacts: HostFacts = HostFacts(physicalMb: 24576 + 2048)) async throws -> RunSetup {
             let detector = detector
             return try await RunSetup.make(
                 config: config,
@@ -94,7 +94,7 @@ struct RunTests {
                 keys: try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: only, guest: { detector.guest(for: $0) })),
                 demandSession: FakeGitHubSession(),
                 carriedRuns: carriedRuns,
-                hostMemory: hostMemory,
+                hostFacts: hostFacts,
                 logger: logger
             )
         }
@@ -280,7 +280,7 @@ struct RunTests {
         setup.close()
     }
 
-    @Test func aConfigThatSetsNeitherMemoryKeyGetsALedgerOfTheMacsMemoryAndMemoryCheckFalseGetsNone() async throws {
+    @Test func aConfigWithoutAHostSectionGetsALedgerOfTheMacsMemoryLessTheReserveAndMemoryUnlimitedGetsNone() async throws {
         let s = try Setup()
         try s.writeMemorySize(vm: "golden", mb: 8192)
 
@@ -290,14 +290,14 @@ struct RunTests {
         #expect(await memory.view().holders == [.init(name: "plain", mb: 8192, kind: .reserved)])
         plain.close()
 
-        let reserved = try await s.make(try s.config(Self.mixed + "\nhostMemoryReserveGb: 4\n"))
+        let reserved = try await s.make(try s.config(Self.mixed + "\nhost: { memory: { reserve: 6GB } }\n"))
         #expect(reserved.runners.first?.memory?.budgetMb == 20480)
         reserved.close()
 
-        let off = try await s.make(try s.config(Self.mixed + "\nmemoryCheck: false\n"))
+        let off = try await s.make(try s.config(Self.mixed + "\nhost: { memory: unlimited }\n"))
         #expect(off.runners.allSatisfy { $0.memory == nil })
         #expect(s.lines.count("memory for guests") == 2)
-        #expect(s.lines.count("memoryCheck is off, so sand does not add up the memory of its VMs") == 1)
+        #expect(s.lines.count("host.memory is unlimited, so sand does not add up the memory of its VMs") == 1)
         off.close()
     }
 

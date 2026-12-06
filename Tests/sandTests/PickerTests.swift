@@ -169,7 +169,7 @@ private func pick(
         ))
     }
     let decision = decide(routes, memory)
-    // memoryCheck: false is what every table without memory runs, and a check whose VMs all fit decides the same.
+    // host.memory: unlimited is what every table without memory runs, and a check whose VMs all fit decides the same.
     if memory == nil {
         let sized = routes.map { route in
             var route = route
@@ -1234,7 +1234,7 @@ struct PickerMemoryTests {
         let unreadable = pick(routes: [route(0, title: "ubuntu on work (route 0)", macOS: false, maxRunners: 2, memoryUnreadable: path)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(free: 24576))
 
         #expect(unreadable.boots.isEmpty)
-        #expect(reason(unreadable, job: 1) == "cannot read the memory size of ghcr.io/acme/type0:latest from Tart's config.json (\(path)); set vm.hardware.ramGb on type type0, or memoryCheck: false")
+        #expect(reason(unreadable, job: 1) == "cannot read the memory size of ghcr.io/acme/type0:latest from Tart's config.json (\(path)); set vm.hardware.ramGb on type type0, or host.memory: unlimited")
     }
 
     @Test func idleRunnersOfAnotherRouteStopOneAPassUntilTheirMemoryCoversTheOldestWaiter() {

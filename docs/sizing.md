@@ -5,7 +5,7 @@ Use this page to choose `hardware`, `diskSizeGb` and `maxRunners` for each runne
 ## Rules
 
 1. **At most two macOS VMs run on a Mac at once,** because Apple's licence for macOS allows two. Warm and on-demand macOS VMs share the two slots, and a guest whose operating system sand cannot tell counts as macOS, as the README's [VM source](../README.md#vm-source) section describes. A job that finds both slots taken waits, and sand logs `no free macOS slot (held by ...)` until one of the two VMs stops.
-2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand adds up the memory each of its VMs is given and boots a VM only when the sum stays within the Mac's memory less `hostMemoryReserveGb`; a job whose VM does not fit waits in GitHub's queue.
+2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand adds up the memory each of its VMs is given and boots a VM only when the sum stays within the Mac's memory less `host.memory.reserve`; a job whose VM does not fit waits in GitHub's queue.
 3. **Disk is the cached images plus the full disk of every guest that can run at once.** A new clone costs the host about 1 GB, but a guest can fill its whole disk.
 4. **Set `maxRunners` on every Linux runner type.** Without a cap, a burst of jobs would boot one VM for each job, so `sand validate` refuses an on-demand Linux route that has no cap anywhere. A macOS route needs no cap of its own, because the two slots already bound it.
 5. **Cores can add up to more than the host has, but busy guests then slow each other down.** Two busy macOS guests that shared all of the host's cores each took about twice as long to write a file as one guest alone.
@@ -22,9 +22,9 @@ A route boots only when every cap that applies to it has room.
 
 sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest. Warm VMs count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 8 GB for macos-26 on work, but 4 GB of the 24 GB for guests is free`. The oldest job that waits only for memory goes first, so younger jobs wait behind it.
 
-Two top-level keys set the limit. `hostMemoryReserveGb` keeps memory back for macOS itself and for VMs sand cannot see, such as another user's, and defaults to 0, so guests may be given all of the Mac's memory. `memoryCheck: false` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
+The `host` section sets the limit. `host.memory.reserve` keeps memory back for macOS itself and for VMs sand cannot see, such as another user's, and defaults to 2GB. `host.memory.use` caps what guests are given together, as a size or a share of the Mac. `host.memory: unlimited` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
 
-Leave about 4 GB for macOS itself with `hostMemoryReserveGb: 4`; `sand validate` warns when the most your config can run at once leaves less. Set `ramGb` on warm VMs too, since on-demand VMs wait until sand knows a warm VM's size, which without `ramGb` is only once its image is pulled. [How sand works](how-sand-works.md#memory) says what counts and when.
+On a 16 GB Mac, two macOS guests of 8 GB no longer run side by side with the default reserve; give them `ramGb: 7`, or set a smaller reserve. Set `ramGb` on warm VMs too, since on-demand VMs wait until sand knows a warm VM's size, which without `ramGb` is only once its image is pulled. [How sand works](how-sand-works.md#memory) says what counts and when.
 
 ## What a guest takes
 

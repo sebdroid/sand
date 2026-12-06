@@ -186,7 +186,7 @@ final class GuestOSDetectorTests {
     }
 
     @Test func aHugeRamGbIsClampedInsteadOfOverflowing() {
-        #expect(detector.memoryMb(for: vm(oci("ghcr.io/cirruslabs/ubuntu:latest"), ramGb: Int.max)).mb == HostMemory.mb(gb: 1 << 40))
+        #expect(detector.memoryMb(for: vm(oci("ghcr.io/cirruslabs/ubuntu:latest"), ramGb: Int.max)).mb == HostFacts.mb(gb: 1 << 40))
     }
 
     @Test func aNewPullThatChangesTheSizeIsReadAgain() throws {

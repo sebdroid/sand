@@ -389,7 +389,7 @@ struct DoctorJobsTests {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
         }
-        func lines(memory: (host: HostMemory, detector: GuestOSDetector)?) async -> [String] {
+        func lines(memory: (host: HostFacts, detector: GuestOSDetector)?) async -> [String] {
             await DoctorJobs.run(
                 config: fixture.config,
                 session: fixture.session,
@@ -402,12 +402,12 @@ struct DoctorJobsTests {
             ).lines
         }
 
-        let found = await lines(memory: (HostMemory(physicalMb: 16384), GuestOSDetector(tartHome: tartHome)))
+        let found = await lines(memory: (HostFacts(physicalMb: 16384 + 2048), GuestOSDetector(tartHome: tartHome)))
 
         #expect(found.contains("    memory: sand run holds 12 of the 16 GB for guests (warm 0 GB; macos-27-od1 12 GB)"))
         #expect(found.contains { $0.contains("-> macos-27 on work (ios), organization ios") && $0.hasSuffix("; needs 8 GB, 4 GB of 16 GB for guests free now") })
 
-        let roomy = await lines(memory: (HostMemory(physicalMb: 32768), GuestOSDetector(tartHome: tartHome)))
+        let roomy = await lines(memory: (HostFacts(physicalMb: 32768 + 2048), GuestOSDetector(tartHome: tartHome)))
         #expect(!roomy.contains { $0.contains("for guests free now") })
         #expect(await lines(memory: nil).allSatisfy { !$0.contains("memory") })
     }

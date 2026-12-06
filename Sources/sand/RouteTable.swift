@@ -7,9 +7,9 @@ enum RouteTable {
         !config.runnerTypes.isEmpty || !config.script.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
     }
 
-    // Each route's memory as the table shows it, or nil while memoryCheck is off.
+    // Each route's memory as the table shows it, or nil while host.memory is unlimited.
     static func memory(_ config: Config, detector: GuestOSDetector) -> ((RunnerRoute) -> String)? {
-        guard config.resolvedMemoryCheck else {
+        guard config.limitsMemory else {
             return nil
         }
         return { route in

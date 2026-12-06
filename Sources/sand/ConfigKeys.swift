@@ -2,8 +2,9 @@ import Foundation
 import Yams
 
 // Decoding ignores keys it does not know, so a mistyped key would silently fall back to its default.
-// This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types,
-// and warnings at the top level and anywhere in runners entries, so files that load today keep loading.
+// This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types and in host,
+// where a typo would turn a limit off, and warnings at the top level and anywhere in runners entries, so files that
+// load today keep loading.
 indirect enum ConfigKeys: Sendable {
     case map([String: ConfigKeys])
     // A map whose keys are the operator's own names, such as environment variables, each value checked against one schema.
@@ -11,7 +12,7 @@ indirect enum ConfigKeys: Sendable {
     case list(ConfigKeys)
     case value
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "hostMemoryReserveGb", "memoryCheck"]
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -44,6 +45,11 @@ indirect enum ConfigKeys: Sendable {
             "agentTimeout": .value,
         ]),
         "toolCache": .map(["image": .value, "enabled": .value]),
+    ])
+
+    // Each resource is a map of its limits or the word unlimited. Keys for more than limits can sit beside them.
+    static let host = ConfigKeys.map([
+        "memory": .map(["use": .value, "reserve": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
@@ -165,6 +171,8 @@ indirect enum ConfigKeys: Sendable {
                 }
             case "defaults":
                 issues += check(value, defaults, label: "defaults", severity: .error)
+            case "host":
+                issues += check(value, host, label: nil, severity: .error, path: "host")
             case "runnerTypes":
                 for (index, node) in items(value).enumerated() {
                     let label = scalar(node, "name").map { "runnerType \($0)" } ?? "runnerTypes[\(index)]"
@@ -193,7 +201,7 @@ indirect enum ConfigKeys: Sendable {
         return issues
     }
 
-    private static func check(_ node: Node, _ schema: ConfigKeys, label: String, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
+    private static func check(_ node: Node, _ schema: ConfigKeys, label: String?, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
         switch schema {
         case .value:
             return []
