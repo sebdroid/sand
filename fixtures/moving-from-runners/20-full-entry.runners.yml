@@ -1,0 +1,25 @@
+runners:
+  - name: sandrunner-1
+    vm:
+      source:
+        type: oci
+        image: ghcr.io/cirruslabs/macos-runner:tahoe
+      hardware:
+        ramGb: 6
+      cache:
+        host: ~/.cache/sand/actions-runner
+        name: sand-cache
+      mounts:
+        - host: ~/ci-cache
+    provisioner:
+      type: github
+      config:
+        appId: 2614375
+        organization: my-org
+        repository: my-repo
+        privateKeyPath: ~/.config/sand/github-app.pem
+        runnerName: sandrunner-1
+    healthCheck:
+      command: "pgrep -fl /Users/admin/actions-runner/run.sh"
+      interval: 30
+      delay: 60

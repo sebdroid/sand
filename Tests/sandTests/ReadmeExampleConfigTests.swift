@@ -119,8 +119,9 @@ struct ReadmeExampleConfigTests {
     }
 
     // The README describes only runner types, github entries and script entries; the older form lives on a page of its
-    // own that only how-sand-works links, where it says how a config is read. stopAfter appears only where it is set on a
-    // runner type, so the older stopAfter of an entry stays out.
+    // own that only how-sand-works links, where it says how a config is read, and the README links only the page that
+    // moves a config off it. stopAfter appears only where it is set on a runner type, so the older stopAfter of an entry
+    // stays out.
     @Test func theREADMEShowsNoRunnersEntries() throws {
         let readme = try Self.readme()
         let agents = try Self.subsection("Agents of other CI systems")
@@ -134,6 +135,8 @@ struct ReadmeExampleConfigTests {
         #expect(agents.contains("Set `stopAfter: 50` on the runner type"))
         #expect(!Self.yamlBlocks(agents).joined().contains("stopAfter"))
         #expect(!readme.contains("runners-entries.md"))
+        #expect(readme.components(separatedBy: "](docs/moving-from-runners.md)").count == 2)
+        #expect(try Self.page("docs/runners-entries.md").contains("](moving-from-runners.md)"))
         let finding = try #require(try Self.page("docs/how-sand-works.md").components(separatedBy: "\n## Finding the config\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         #expect(try Self.page("docs/how-sand-works.md").components(separatedBy: "](runners-entries.md)").count == 2)
         #expect(finding.contains("](runners-entries.md)"))

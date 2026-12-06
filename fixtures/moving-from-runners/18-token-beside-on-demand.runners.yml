@@ -1,0 +1,10 @@
+x-app: &app { clientId: Iv23liExampleClient0, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem }
+runners:
+  - name: mac
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner: { type: github, config: { <<: *app, runnerName: mac, registration: token } }
+  - name: lin
+    warm: 0
+    maxRunners: 2
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner: { type: github, config: { <<: *app, runnerName: lin } }

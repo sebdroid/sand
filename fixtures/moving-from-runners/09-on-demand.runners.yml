@@ -1,0 +1,9 @@
+runners:
+  - name: mac
+    warm: 0
+    maxRunners: 2
+    idleTimeout: 10m
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner:
+      type: github
+      config: { clientId: Iv23liExampleClient0, organization: my-org, repository: app, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: mac }

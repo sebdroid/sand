@@ -1,0 +1,5 @@
+runnerTypes:
+  - name: agent-vm
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+script:
+  - { name: agent, runnerType: agent-vm, run: ./agent start }

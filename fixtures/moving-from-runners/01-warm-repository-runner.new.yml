@@ -1,0 +1,20 @@
+runnerTypes:
+  - name: sandrunner-1
+    runnerName: mac-runner
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }
+      guest: macos
+      hardware: { ramGb: 6 }
+    extraLabels: [xcode]
+    healthCheck:
+      command: "pgrep -fl /Users/admin/actions-runner/run.sh"
+      interval: 30
+      delay: 60
+github:
+  - appId: 2614375
+    privateKeyPath: ~/.config/sand/github-app.pem
+    repositories: [my-org/my-repo]
+    registration: token
+    overrides:
+      - runnerType: sandrunner-1
+        warm: 1

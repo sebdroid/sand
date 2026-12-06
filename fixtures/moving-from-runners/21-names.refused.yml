@@ -1,0 +1,6 @@
+runnerTypes:
+  - name: "@RUNNER_PREFIX@ mac"
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    typo: 1
+script:
+  - { name: "@RUNNER_PREFIX@-agent", runnerType: "@RUNNER_PREFIX@ mac", run: ./agent start }
