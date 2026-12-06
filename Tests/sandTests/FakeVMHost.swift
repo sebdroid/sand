@@ -407,7 +407,6 @@ func makeRunner(
         source: .init(type: .local, image: nil, name: "golden"),
         hardware: nil,
         mounts: [],
-        cache: nil,
         run: .default,
         diskSizeGb: diskSizeGb,
         ssh: ssh,

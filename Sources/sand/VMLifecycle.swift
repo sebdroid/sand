@@ -453,15 +453,15 @@ struct VMLifecycle: Sendable {
     // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
     // failure here means no share and today's copy, never a VM without a runner.
     func prepareRunnerShare(name: String) async throws -> RunnerShare? {
-        guard config.provisioner.type == .github, let cache = config.vm.cache, cache.sharesRunner else {
+        guard config.provisioner.type == .github, config.vm.runnerCache == .linked else {
             return nil
         }
         guard let guest = guestDetector.guest(for: config.vm) else {
-            logger.warning("vm.cache.share: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
+            logger.warning("runner cache: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
             return nil
         }
         if guest == .macos, let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
-            logger.warning("vm.cache.share: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
+            logger.warning("runner cache: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
             return nil
         }
         let platform = RunnerRoute.platform(guest)
@@ -470,13 +470,13 @@ struct VMLifecycle: Sendable {
             let tarball = try await resolveVerifiedTarball(platform: platform)
             let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
             try Task.checkCancellation()
-            let layout = cache.runnerShareLayout
+            let layout = RunnerShare.Layout.links
             logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
             return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
         } catch where error is CancellationError || Task.isCancelled {
             throw CancellationError()
         } catch {
-            logger.warning("vm.cache.share: \(error.localizedDescription); copying the runner into \(name) instead")
+            logger.warning("runner cache: \(error.localizedDescription); copying the runner into \(name) instead")
             return nil
         }
     }
@@ -485,7 +485,7 @@ struct VMLifecycle: Sendable {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
         if let share {
             if share.platform != platform {
-                logger.warning("vm.cache.share: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
+                logger.warning("runner cache: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
             } else if try await assembleFromShare(share, ssh: ssh) {
                 return RunnerInstall(platform: platform, assembled: true)
             }
@@ -534,7 +534,7 @@ struct VMLifecycle: Sendable {
             logger.info("runner \(share.version) put together from the read-only share")
             return true
         } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
-            logger.warning("vm.cache.share: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
+            logger.warning("runner cache: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
             return false
         }
     }

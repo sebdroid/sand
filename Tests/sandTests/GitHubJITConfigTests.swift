@@ -331,7 +331,6 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
                 source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
                 hardware: nil,
                 mounts: [],
-                cache: nil,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -465,7 +464,7 @@ private func makeGitHubRunner(
             source: .init(type: .local, image: nil, name: "golden"),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: directory.path, name: nil),
+            runnerCache: .copy, runnerCacheFolder: directory.path,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard

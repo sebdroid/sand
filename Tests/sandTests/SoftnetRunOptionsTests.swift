@@ -39,7 +39,6 @@ struct SoftnetRunOptionsTests {
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: run,
             diskSizeGb: nil,
             ssh: .standard

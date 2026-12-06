@@ -247,7 +247,7 @@ private struct JoinedHarness {
             source: .init(type: .local, image: nil, name: "golden-image"),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: harness.cache.path, name: nil),
+            runnerCache: .copy, runnerCacheFolder: harness.cache.path,
             run: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: false),
             diskSizeGb: nil,
             ssh: harness.ssh(verify, agentTimeout: agentTimeout),
@@ -738,7 +738,7 @@ struct JoinedBootTests {
         let s = try await shareAndImage()
         let f = try await OnDemandFixture(
             cache: s.cache,
-            share: true,
+            runnerCache: .linked,
             guest: "macos",
             mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
             uname: Self.macOS,
@@ -825,7 +825,7 @@ struct JoinedBootTests {
         let s = try await shareAndImage()
         let f = try await OnDemandFixture(
             cache: s.cache,
-            share: true,
+            runnerCache: .linked,
             guest: "macos",
             mounts: [.init(hostPath: s.data.path, name: "data", mode: .ro)],
             uname: Self.macOS,
@@ -861,7 +861,7 @@ struct JoinedBootTests {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [.init(hostPath: data.path, name: "data", mode: .ro)],
-                cache: Config.Cache(hostPath: cache.path, name: nil, share: true),
+                runnerCache: .linked, runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,

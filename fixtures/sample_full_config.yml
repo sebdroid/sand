@@ -59,10 +59,7 @@ runners:
         type: oci
         image: "ghcr.io/cirruslabs/ubuntu:latest"
         refresh: 1d
-      cache:
-        host: ~/.cache/sand/actions-runner
-        share: false
-        shareLayout: null
+      runnerCache: linked      # linked (default) shares the runner read-only; copy copies it in; false downloads it in each VM
       toolCache:
         image: ~/.cache/sand/tool-cache.img   # optional with build: true; defaults to ~/.cache/sand/tool-cache/macos-arm64.img
         enabled: true
@@ -115,3 +112,5 @@ host:
   disk:
     use: 200GB
     reserve: 5GB
+  caches:
+    runner: ~/.cache/sand/actions-runner

@@ -97,7 +97,7 @@ runners:
       command: "true"
 ```
 
-A running `script` command counts as a running job when sand stops now, so sand exits 128 + N. sand sends the command no signal before it stops the VM. `sand validate` refuses `vm.cache.share` on such an entry, because it installs no Actions runner.
+A running `script` command counts as a running job when sand stops now, so sand exits 128 + N. sand sends the command no signal before it stops the VM.
 
 ## Stopping after a number of runs
 

@@ -152,7 +152,7 @@ private func makeCoordinator(_ fake: some ProcessRunning) -> VMShutdownCoordinat
 
 private func makeSlot(_ fake: FakeTart) -> Runner {
     let tart = Tart(processRunner: fake, logger: quietLogger)
-    let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
     return Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
@@ -408,7 +408,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         let control = RunnerControl()
         let config = Config.RunnerConfig(
             name: "slot",
-            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
             provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
             preRun: nil,
             postRun: nil,
@@ -488,7 +488,7 @@ private struct BusySlot {
         control = RunnerControl(vm: name, logger: hostLogger)
         let config = Config.RunnerConfig(
             name: name,
-            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
             provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: name, extraLabels: nil)),
             preRun: nil,
             postRun: nil,

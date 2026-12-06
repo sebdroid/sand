@@ -64,7 +64,7 @@ github:
 
 This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softnetBlockHost` rules were tested with Linux and macOS guests, as the [notes on guest and host isolation](notes/guest-host-isolation.md#what-testing-showed) describe. The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS, and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) says how to pick sizes and `maxRunners` for your instance.
 
-To give the VMs the unpacked runner from a read-only share rather than copying it into each one, add `cache: { host: ~/.cache/sand/actions-runner, share: true }` under `vm` in a `defaults` block. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section has the layouts, and `links` is the default.
+The VMs get the unpacked runner from a read-only share by default, rather than a copy in each one. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section has the details.
 
 ## 2. Store the config and the key
 

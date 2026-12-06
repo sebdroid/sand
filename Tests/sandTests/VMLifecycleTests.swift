@@ -21,7 +21,6 @@ func makeLifecycle(
         source: .init(type: .local, image: nil, name: "golden"),
         hardware: nil,
         mounts: [],
-        cache: nil,
         run: run,
         diskSizeGb: nil,
         ssh: .standard,

@@ -242,7 +242,8 @@ import Yams
         guest: macos
         hardware: { ramGb: 8, cpuCores: 4, display: { width: 1280, height: 720, unit: px, refit: true }, audio: false }
         mounts: [{ host: /tmp/gha-cache, name: gha-cache, mode: ro }]
-        cache: { host: /tmp/actions-runner, name: runner, share: true, shareLayout: links }
+        cache: { host: /tmp/actions-runner, name: runner }
+        runnerCache: copy
         run: { noGraphics: true, noClipboard: false, nested: false, rootDiskOpts: sync=none, softnet: true, softnetAllow: [10.0.0.0/8], softnetBlock: [192.168.0.0/16], softnetBlockHost: true }
         diskSizeGb: 100
         ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 10, verify: auto, agentTimeout: 2m }
@@ -269,6 +270,7 @@ import Yams
           memory: { use: 20GB, reserve: 2GB, liveCheck: onDemand }
           cores: { use: 6, reserve: 2 }
           disk: { use: 40%, reserve: 5GB }
+          caches: { runner: /tmp/actions-runner }
         defaults:
           vm:
         \(vm(indent: 4))
@@ -382,6 +384,8 @@ import Yams
         switch schema {
         case .value:
             return [prefix]
+        case .retired:
+            return []
         case .list(let element):
             return leaves(element, prefix + [.index(0)])
         case .dictionary(let element):
@@ -543,7 +547,7 @@ import Yams
     static let enumWords = Config.VMSource.SourceType.allCases.map(\.rawValue) + Config.Display.Unit.allCases.map(\.rawValue)
         + Config.DirectoryMount.Mode.allCases.map(\.rawValue) + Config.SSH.Verify.allCases.map(\.rawValue)
         + Config.Provisioner.ProvisionerType.allCases.map(\.rawValue) + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
-        + RunnerShare.Layout.allCases.map(\.rawValue) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
+        + RunnerShare.Layout.allCases.map(\.rawValue) + RunnerCacheMode.allCases.map(\.configText) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
         + ["7", "true", "false", "x", "45s"]
 
     @Test func theWalkCoversEveryTopLevelKey() {
@@ -581,9 +585,10 @@ import Yams
         #expect(host == HostConfig(
             memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand")),
             cores: .limited(.init(use: "6", reserve: "2")),
-            disk: .limited(.init(use: "40%", reserve: "5GB"))
+            disk: .limited(.init(use: "40%", reserve: "5GB")),
+            caches: .init(runner: "/tmp/actions-runner")
         ))
-        #expect(Self.sections["host"]?.count == 10)
+        #expect(Self.sections["host"]?.count == 11)
     }
 
     @Test(arguments: ConfigChangeCompletenessTests.hostResources)

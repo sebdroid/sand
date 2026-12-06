@@ -269,8 +269,8 @@ struct ConfigTests {
         let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
 
-        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB"))))
-        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB"))))
+        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB")), caches: .init(runner: "\(FileManager.default.homeDirectoryForCurrentUser.path)/.cache/sand/actions-runner")))
+        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB")), caches: .init(runner: "\(FileManager.default.homeDirectoryForCurrentUser.path)/.cache/sand/actions-runner")))
         #expect(types.coreLimit(on: HostFacts(physicalMb: 24576, cores: 8))?.budget == 6)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let plan = MemoryPlan(config: types, detector: detector, limit: try #require(types.memoryLimit(on: HostFacts(physicalMb: 24576))))

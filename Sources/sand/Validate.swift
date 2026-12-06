@@ -52,6 +52,13 @@ struct Validate: ParsableCommand {
                 table.forEach { print($0) }
             }
         }
+        if !failed {
+            let caches = RouteTable.runnerCacheLines(config, only: only)
+            if !caches.isEmpty {
+                print("")
+                caches.forEach { print($0) }
+            }
+        }
         if failed {
             throw ExitCode(1)
         }

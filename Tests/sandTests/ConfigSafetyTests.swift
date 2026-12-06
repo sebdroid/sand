@@ -5,14 +5,13 @@ import Yams
 
 @Suite(.removesTemporaryFolders)
 struct ConfigSafetyTests {
-    private func runner(mounts: [Config.DirectoryMount], cache: Config.Cache? = nil) -> Config.RunnerConfig {
+    private func runner(mounts: [Config.DirectoryMount]) -> Config.RunnerConfig {
         Config.RunnerConfig(
             name: "runner-1",
             vm: Config.VM(
                 source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
                 hardware: nil,
                 mounts: mounts,
-                cache: cache,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -94,7 +93,8 @@ extension ConfigSafetyTests {
                 source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
                 hardware: nil,
                 mounts: mounts,
-                cache: cacheHost.map { Config.Cache(hostPath: $0, name: nil) },
+                runnerCache: .copy,
+                runnerCacheFolder: cacheHost ?? Config.expandPath(HostConfig.Caches.defaultRunner),
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -120,7 +120,7 @@ extension ConfigSafetyTests {
     }
 
     @Test func writableMountOverDefaultCacheWarns() {
-        let cache = Config.expandPath(Config.Cache.defaultHostPath)
+        let cache = Config.expandPath(HostConfig.Caches.defaultRunner)
         let config = Config(runners: [githubRunner(
             name: "gh",
             mounts: [.init(hostPath: cache, name: "c", mode: .rw)],

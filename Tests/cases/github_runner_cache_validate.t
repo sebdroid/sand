@@ -19,14 +19,15 @@ chmod 600 "$key_file"
 mkdir -p "$cache_dir"
 
 cat >"$config" <<EOF_CONFIG
+host:
+  caches:
+    runner: ${cache_dir}
 runners:
   - name: ${runner}
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
-      cache:
-        host: ${cache_dir}
     provisioner:
       type: github
       config:

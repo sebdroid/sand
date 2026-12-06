@@ -36,18 +36,19 @@ struct RunnerTypesValidatorTests {
         #expect(try issues(yaml) == [])
     }
 
-    @Test func shareLayoutNeedsTheShareOnARunnerType() throws {
+    @Test func theRetiredShareKeysAreErrorsOnRunnerTypesAndDefaults() throws {
         let found = try messages("""
         defaults:
-          vm: { cache: { host: /tmp/sand-cache, shareLayout: copy } }
+          vm: { cache: { shareLayout: copy } }
         runnerTypes:
           - { name: macos-27, vm: { source: { type: local, name: m27 }, guest: macos } }
-          - { name: ubuntu, vm: { source: { type: local, name: u }, guest: linux, cache: { host: /tmp/sand-cache, share: true, shareLayout: links } } }
+          - { name: ubuntu, vm: { source: { type: local, name: u }, guest: linux, cache: { share: true } } }
         github:
           - { appId: 42, privateKeyPath: KEY, organizations: [ios], offers: [macos-27, ubuntu] }
         """)
-        #expect(found.filter { $0.contains("shareLayout") } == [
-            "runnerType macos-27: vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together."
+        #expect(found.filter { $0.contains("vm.cache") } == [
+            "defaults: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed",
+            "runnerType ubuntu: vm.cache.share is now vm.runnerCache: linked (the default) or copy",
         ])
     }
 

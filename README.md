@@ -120,7 +120,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
 | Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, and the tool cache build locks and failed attempts | `~/.local/state/sand/` |
-| Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `vm.cache.host` names |
+| Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `host.caches.runner` names |
 | The tool cache image that sand builds, its `.lock.json` and its downloads | `~/.cache/sand/tool-cache/`, or the folder of `vm.toolCache.image` |
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
@@ -279,7 +279,6 @@ Define each kind of VM once under `runnerTypes` and each GitHub server once unde
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
-    cache: { host: ~/.cache/sand/actions-runner }
   healthCheck:
     command: pgrep -fl /Users/admin/actions-runner/run.sh
 
@@ -401,24 +400,26 @@ A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSiz
 
 ### Runner download and cache
 
-sand downloads the Actions runner on the Mac, checks it against the SHA-256 digest that GitHub publishes for the release, and copies it into each VM over `scp`, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
+sand downloads the Actions runner on the Mac and checks it against the SHA-256 digest that GitHub publishes for the release, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
 
-The cache is `vm.cache.host`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached.
+The cache is one folder for the whole Mac, `host.caches.runner`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached. For one release, `vm.cache.host` still names it, with a warning, as long as every VM gives the same folder.
+
+```yaml
+host:
+  caches:
+    runner: ~/.cache/sand/actions-runner
+```
 
 #### Sharing the unpacked runner
 
-With `vm.cache.share`, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder, instead of copying the archive in and unpacking it there:
+By default, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder, instead of copying the archive in and unpacking it there, so the runner starts listening sooner. `vm.runnerCache` sets it for a runner type:
 
 ```yaml
 vm:
-  guest: macos
-  cache:
-    host: ~/.cache/sand/actions-runner
-    share: true
-    shareLayout: links   # links (the default), mixed or copy
+  runnerCache: linked   # linked (the default) or copy
 ```
 
-The runner then starts listening sooner, most of all with the default `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
+With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets the copy. Whenever the share cannot be used, sand copies the runner in and logs a warning that starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
 
 ### SSH host keys and logins
 
@@ -497,7 +498,7 @@ github:
   - { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem, organizations: [my-org] }
 ```
 
-In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use. With `vm.cache.share` on, that is an error, and so is a writable mount inside the cache.
+In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `host.caches.runner`, because a job could then replace the runner that later VMs use. With `vm.runnerCache: linked`, the default, that is an error, and so is a writable mount inside the cache.
 
 ### Caching
 

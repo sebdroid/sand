@@ -244,7 +244,6 @@ func githubRunner(name: String, privateKeyPath: String? = nil, privateKeyCommand
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard

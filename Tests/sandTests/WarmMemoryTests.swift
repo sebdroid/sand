@@ -54,7 +54,6 @@ struct WarmMemoryTests {
             source: source,
             hardware: ramGb.map { Config.Hardware(ramGb: $0, cpuCores: nil, display: nil, audio: nil) },
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard,
@@ -322,7 +321,6 @@ struct WarmLiveMemoryTests {
             source: .init(type: .local, image: nil, name: "golden"),
             hardware: Config.Hardware(ramGb: 8, cpuCores: nil, display: nil, audio: nil),
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard,
@@ -435,7 +433,7 @@ struct WarmDiskTests {
 
     private func runner(_ host: FakeVMHost, disk: HostDisk, source: Config.VMSource = .init(type: .local, image: nil, name: "golden"), stopAfter: Int? = 1) -> Runner {
         let tart = Tart(processRunner: host, logger: quiet, pullGate: disk)
-        let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
         let config = Config.RunnerConfig(
             name: host.vmName,
             vm: vm,
@@ -545,7 +543,7 @@ struct WarmCoresTests {
         let log = EventLog()
         let host = FakeVMHost(vmName: "a", log: log)
         let tart = Tart(processRunner: host, logger: quiet)
-        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: Config.Hardware(ramGb: 4, cpuCores: 8, display: nil, audio: nil), mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: Config.Hardware(ramGb: 4, cpuCores: 8, display: nil, audio: nil), mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
         let config = Config.RunnerConfig(name: "a", vm: vm, provisioner: .init(type: .script, script: .init(run: "run-a"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
         let runner = Runner(
             tart: tart,

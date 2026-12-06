@@ -65,14 +65,27 @@ struct HostConfig: Sendable, Equatable, Decodable {
         }
     }
 
+    // Where sand keeps its caches on this Mac, once for every VM.
+    struct Caches: Sendable, Equatable, Decodable {
+        static let defaultRunner = "~/.cache/sand/actions-runner"
+
+        var runner: String?
+
+        init(runner: String? = nil) {
+            self.runner = runner
+        }
+    }
+
     var memory: HostResource<Memory>?
     var cores: HostResource<Cores>?
     var disk: HostResource<Disk>?
+    var caches: Caches?
 
-    init(memory: HostResource<Memory>? = nil, cores: HostResource<Cores>? = nil, disk: HostResource<Disk>? = nil) {
+    init(memory: HostResource<Memory>? = nil, cores: HostResource<Cores>? = nil, disk: HostResource<Disk>? = nil, caches: Caches? = nil) {
         self.memory = memory
         self.cores = cores
         self.disk = disk
+        self.caches = caches
     }
 }
 

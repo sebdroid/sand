@@ -490,7 +490,6 @@ struct ToolCacheBuildCycle: Sendable {
             source: base.vm.source,
             hardware: base.vm.hardware,
             mounts: [],
-            cache: nil,
             run: base.vm.run,
             diskSizeGb: base.vm.diskSizeGb,
             ssh: base.vm.ssh,

@@ -181,10 +181,10 @@ struct Doctor: AsyncParsableCommand {
 
     static func checkRunnerShare(_ config: Config, tar: String = "/usr/bin/tar") -> [ConfigValidationIssue] {
         let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
-        guard vms.contains(where: { $0.cache?.sharesRunner == true }), !FileManager.default.isExecutableFile(atPath: tar) else {
+        guard vms.contains(where: { $0.runnerCache == .linked }), !FileManager.default.isExecutableFile(atPath: tar) else {
             return []
         }
-        return [.init(severity: .error, message: "vm.cache.share unpacks the runner on this Mac with \(tar), which is missing or not executable.")]
+        return [.init(severity: .error, message: "vm.runnerCache: linked unpacks the runner on this Mac with \(tar), which is missing or not executable.")]
     }
 
     // Loads each key the way `sand run` does, so a key store problem shows up before the daemon starts. The keys are
@@ -236,9 +236,8 @@ struct Doctor: AsyncParsableCommand {
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let fileManager = FileManager.default
-        for runner in config.runners where runner.provisioner.type == .github {
-            guard let cache = runner.vm.cache else { continue }
-            let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        for hostPath in ConfigValidator.unique(vms.map { $0.runnerCacheFolder.trimmingCharacters(in: .whitespacesAndNewlines) }) {
             guard !hostPath.isEmpty else { continue }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: hostPath, isDirectory: &isDirectory), isDirectory.boolValue else {
