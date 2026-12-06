@@ -4,7 +4,7 @@ import Testing
 
 /// A build of sand run that may be suspended: the rig's builder answers the order of a suspend and a resume, the
 /// order's pauses move a clock of their own, and the build's running time is counted on a clock the test moves.
-private final class SuspendBuild: Sendable {
+final class SuspendBuild: Sendable {
     static let epoch: Double = 1_800_000_000
     static let proven = ToolCacheSuspension.Proven(
         cycles: 2, suspendSeconds: [12], resumeSeconds: [6], answeredSeconds: [5], clockSetSeconds: [40], addressChanged: false, fallbackRenewal: false, shareRemounted: false
@@ -476,7 +476,7 @@ struct ToolCacheSuspendBuildTests {
 
     // MARK: The placer
 
-    private struct Placed {
+    struct Placed {
         let builds: ToolCacheBuilds
         let placer: ToolCacheBuildPlacer
         let slots = MacOSSlots(warmReservations: [])
@@ -484,7 +484,7 @@ struct ToolCacheSuspendBuildTests {
         let manual = ManualDemandClock()
         let refusals = MacOSLimitRefusals()
 
-        init(_ build: SuspendBuild) throws {
+        init(_ build: SuspendBuild, environment: ToolCacheBuildEnvironment? = nil) throws {
             let rig = build.rig
             // The ledger counts the builder's memory, which the base's hardware gives.
             let base = Config.RunnerConfig(
@@ -495,7 +495,7 @@ struct ToolCacheSuspendBuildTests {
                 ),
                 provisioner: rig.base.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
             )
-            builds = ToolCacheBuilds(targets: [rig.target], environment: build.environment(), root: rig.root)
+            builds = ToolCacheBuilds(targets: [rig.target], environment: environment ?? build.environment(), root: rig.root)
             placer = ToolCacheBuildPlacer(
                 builds: builds, bases: [.init(config: base, onDemand: false)], slots: slots, memory: memory,
                 tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)), guestDetector: GuestOSDetector(tartHome: rig.tartHome),
@@ -561,10 +561,12 @@ struct ToolCacheSuspendBuildTests {
         await placed.pass()
         await placed.pass(after: .seconds(300))
         try await waitUntil("the step runs") { reached.get }
+        // The builder has run 40 of its 90 minutes, which the build counts and the placer's own clock does not see.
+        build.ahead.set(.seconds(2_400))
 
         await placed.pass(.init(jobs: [job(1)], waitingForSlot: [job(1)]))
 
-        #expect(rig.lines.count("a queued job of ios/app (self-hosted, macos-27) waits for the macOS slot of the tool cache build of github, which sand does not end for a job and cannot suspend now (suspension is unavailable on this Mac for macOS builders on NAT: a suspend failed: SuspendFailed); it runs at most 90m more") == 1)
+        #expect(rig.lines.count("a queued job of ios/app (self-hosted, macos-27) waits for the macOS slot of the tool cache build of github, which sand does not end for a job and cannot suspend now (suspension is unavailable on this Mac for macOS builders on NAT: a suspend failed: SuspendFailed); it runs at most 50m more") == 1)
         #expect(!rig.host.isSuspended(rig.builderVM))
         gate.set(true)
         try await waitUntil("the build to end") { await placed.slots.holders().isEmpty }

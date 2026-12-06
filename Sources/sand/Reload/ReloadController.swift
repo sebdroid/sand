@@ -142,6 +142,10 @@ struct ReloadRejection: Sendable {
 // once, with the keys and script secrets its check loaded. A change back to the running config, or to an invalid one,
 // calls the drain off and sand serves on as before. SIGUSR1 or the first SIGINT starts a drain to stop at once, which
 // takes over a reload under way, cannot be called off, and ends with serve returning `.stop` once no job runs.
+// A tool cache build that holds a place when a reload comes is settled first: one the new config does not want as it
+// is is cancelled; one it wants is stopped part way when the new config's warm runners need its slot, suspended or not,
+// and otherwise suspended when it can be now, for the new process to resume, or else waited for while the running
+// config serves on.
 actor ReloadController {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -152,6 +156,7 @@ actor ReloadController {
 
     enum State: Sendable {
         case serving
+        case waitingForBuild(ReloadTarget, Reason)
         case draining(ReloadTarget, Reason)
         case restarting
         case drainingToStop
@@ -178,6 +183,8 @@ actor ReloadController {
     static let environmentRetry: Duration = .seconds(60)
     static let missingWait = 10
     static let stoppedReminder: Duration = .seconds(3_600)
+    // A build that refused a suspend for a reason that comes and goes is not asked again sooner.
+    static let suspendRetry: Duration = .seconds(300)
 
     // The drain to stop is a flag as well as an event: an event sent between two serve calls would be lost, and the
     // serve loop reads the flag before it restarts. The SIGINT handler reads the rest without waiting for the actor.
@@ -291,6 +298,15 @@ actor ReloadController {
         }
     }
 
+    // The build a reload waits for, and whether it has asked it to suspend.
+    private struct BuildWait {
+        let image: String
+        let name: String
+        var suspending = false
+        var refused: (reason: String, at: ContinuousClock.Instant)?
+        var announced = false
+    }
+
     private struct EnvironmentRejection {
         let snapshot: ConfigSnapshot
         let problems: [String]
@@ -313,6 +329,8 @@ actor ReloadController {
     private(set) var running: ConfigSnapshot
     private(set) var state: State = .serving
     private var drain: ReloadDrain?
+    private var builds: ReloadBuilds?
+    private var buildWait: BuildWait?
     private var holdsStateLock = false
     private var runningKeys = GitHubAppKeys()
     private var runningSecrets = ScriptInputs()
@@ -361,6 +379,13 @@ actor ReloadController {
 
     var isDraining: Bool {
         if case .draining = state {
+            return true
+        }
+        return false
+    }
+
+    var isWaitingForBuild: Bool {
+        if case .waitingForBuild = state {
             return true
         }
         return false
@@ -424,9 +449,10 @@ actor ReloadController {
         keys: GitHubAppKeys = GitHubAppKeys(),
         secrets: ScriptInputs = ScriptInputs(),
         parks: TypeParks? = nil,
+        builds: ReloadBuilds? = nil,
         work: Task<Void, Error>
     ) async -> Outcome {
-        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys, secrets: secrets, parks: parks)
+        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys, secrets: secrets, parks: parks, builds: builds)
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         let pending = events.attach(continuation)
         if let signal = pending.stop {
@@ -466,8 +492,13 @@ actor ReloadController {
         return .ended
     }
 
-    func attach(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs(), parks: TypeParks? = nil) {
+    func attach(
+        drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs(), parks: TypeParks? = nil,
+        builds: ReloadBuilds? = nil
+    ) {
         self.drain = drain
+        self.builds = builds
+        buildWait = nil
         self.holdsStateLock = holdsStateLock
         runningKeys = keys
         runningSecrets = secrets
@@ -503,7 +534,7 @@ actor ReloadController {
                 state = .stopped
                 return .stop(workEnded: true)
             }
-            if isDraining {
+            if isDraining || isWaitingForBuild {
                 logger.info("reload dropped: the runners finished on their own")
             }
             return .ended
@@ -535,6 +566,8 @@ actor ReloadController {
         switch state {
         case .serving:
             await retryEnvironment()
+        case .waitingForBuild(let target, let reason):
+            await settleBuild(target, reason: reason)
         case .draining(let target, let reason):
             guard let drain else {
                 return nil
@@ -594,6 +627,12 @@ actor ReloadController {
             let jobs = await drain?.status().runningJobs ?? 0
             logger.info("SIGHUP: already reloading; \(jobs) running jobs left")
             state = .draining(target, .signal)
+        case .waitingForBuild(let target, _):
+            if let wait = buildWait {
+                logger.info("reload: cancelling the tool cache build of \(wait.name): SIGHUP during the wait")
+            }
+            await builds?.stop(discard: false)
+            await startDrain(target, reason: .signal)
         case .serving:
             break
         }
@@ -602,7 +641,7 @@ actor ReloadController {
         case .read(let snapshot):
             candidate = snapshot
         case .failed(let problem):
-            if isDraining {
+            if isDraining || isWaitingForBuild {
                 logger.warning("SIGHUP: \(problem); the reload under way goes on")
             } else {
                 logger.warning("reload refused: \(problem)")
@@ -653,10 +692,12 @@ actor ReloadController {
             return
         case .serving where candidate.sha256 == running.sha256 && trigger == .fileChanged:
             return
-        case .draining(_, .fileChanged) where candidate.sha256 == running.sha256 && trigger == .fileChanged:
+        case .draining(_, .fileChanged) where candidate.sha256 == running.sha256 && trigger == .fileChanged,
+             .waitingForBuild(_, .fileChanged) where candidate.sha256 == running.sha256 && trigger == .fileChanged:
             await callOff("\(path) is back to the running config")
             return
-        case .draining(let target, _) where target.snapshot.sha256 == candidate.sha256:
+        case .draining(let target, _) where target.snapshot.sha256 == candidate.sha256,
+             .waitingForBuild(let target, _) where target.snapshot.sha256 == candidate.sha256:
             return
         default:
             break
@@ -672,7 +713,7 @@ actor ReloadController {
         switch verdict {
         case .invalid(let kind, let problems):
             reject(candidate, kind: kind, problems: problems, trigger: trigger, retry: retry)
-            if isDraining {
+            if isDraining || isWaitingForBuild {
                 await callOff("\(path) is no longer valid")
             }
         case .valid(let config, let keys, let secrets):
@@ -690,7 +731,9 @@ actor ReloadController {
             let target = ReloadTarget(snapshot: candidate, config: config)
             switch state {
             case .serving:
-                await startDrain(target, reason: trigger)
+                await beginReload(target, reason: trigger)
+            case .waitingForBuild(_, let reason):
+                await retarget(target, reason: trigger == .signal ? .signal : reason)
             case .draining(_, let reason):
                 state = .draining(target, trigger == .signal ? .signal : reason)
             case .restarting, .drainingToStop, .stopped:
@@ -701,10 +744,12 @@ actor ReloadController {
 
     // A drain a SIGHUP started or joined stays a full reload whatever the file says.
     private var forced: Bool {
-        if case .draining(_, .signal) = state {
+        switch state {
+        case .draining(_, .signal), .waitingForBuild(_, .signal):
             return true
+        default:
+            return false
         }
-        return false
     }
 
     private func change(to config: Config) -> ConfigChange {
@@ -722,7 +767,7 @@ actor ReloadController {
             return false
         }
         logChange(to: candidate, change, inPlace: true)
-        if isDraining {
+        if isDraining || isWaitingForBuild {
             await callOff("\(path) no longer changes what sand serves")
         }
         await runInPlace(candidate, keys: keys, secrets: secrets)
@@ -767,6 +812,7 @@ actor ReloadController {
 
     private func startDrain(_ target: ReloadTarget, reason: Reason) async {
         state = .draining(target, reason)
+        buildWait = nil
         await drain?.begin(.reload)
         let jobs = await drain?.status().runningJobs ?? 0
         logger.info("draining for reload: no new jobs; \(jobs) running jobs finish first")
@@ -774,9 +820,144 @@ actor ReloadController {
     }
 
     private func callOff(_ reason: String) async {
+        let waited = isWaitingForBuild
         state = .serving
-        await drain?.callOff()
+        buildWait = nil
+        if waited {
+            await builds?.releaseHold()
+        } else {
+            await drain?.callOff()
+        }
         logger.info("reload called off: \(reason)")
+    }
+
+    // MARK: A tool cache build when a reload comes
+
+    private func beginReload(_ target: ReloadTarget, reason: Reason) async {
+        guard let builds else {
+            await startDrain(target, reason: reason)
+            return
+        }
+        guard let build = await builds.inSlot() else {
+            if needsEverySlot(target) {
+                for name in await builds.stopSuspended() {
+                    logStopForWarm(name)
+                }
+            }
+            await startDrain(target, reason: reason)
+            return
+        }
+        if let unwanted = builds.unwanted(build, by: target.config) {
+            logger.info("reload: cancelling the tool cache build of \(build.name): \(unwanted)")
+            await builds.stop(discard: true)
+            await startDrain(target, reason: reason)
+            return
+        }
+        state = .waitingForBuild(target, reason)
+        buildWait = BuildWait(image: build.image, name: build.name)
+        await builds.hold()
+        await settleBuild(target, reason: reason)
+    }
+
+    // A change while the reload waits for a build is weighed again: the wait goes on only while the build is still
+    // wanted as it is.
+    private func retarget(_ target: ReloadTarget, reason: Reason) async {
+        state = .waitingForBuild(target, reason)
+        if let builds, let build = await builds.inSlot(), let unwanted = builds.unwanted(build, by: target.config) {
+            logger.info("reload: cancelling the tool cache build of \(build.name): \(unwanted)")
+            await builds.stop(discard: true)
+            await startDrain(target, reason: reason)
+            return
+        }
+        await settleBuild(target, reason: reason)
+    }
+
+    // When the reload comes and at every tick of the wait: a build that has ended, or is suspended, no longer holds the
+    // drain back. One the new config's warm runners need the slot of is stopped part way, suspended or not, since the
+    // new process could never resume it while it serves, and a suspend under way is let finish first, as one cut short
+    // could leave Tart writing the saved state of a builder being deleted. Otherwise a suspended one is left for the new
+    // process, one that can be suspended now is, and one that cannot is waited for.
+    private func settleBuild(_ target: ReloadTarget, reason: Reason) async {
+        guard let builds, let wait = buildWait else {
+            await startDrain(target, reason: reason)
+            return
+        }
+        guard let build = await builds.inSlot(), build.image == wait.image else {
+            let ended = await builds.ended(wait.image)
+            logger.info("reload: the tool cache build of \(wait.name) ended (\(ended)); draining for reload")
+            await startDrain(target, reason: reason)
+            return
+        }
+        if build.suspended {
+            if needsEverySlot(target) {
+                logStopForWarm(build.name)
+                await builds.stop(discard: false)
+            } else if !wait.suspending {
+                logger.info("reload: the tool cache build of \(build.name) is suspended, and the new config still wants it as it is; the new process resumes it")
+            }
+            await startDrain(target, reason: reason)
+            return
+        }
+        guard !wait.suspending, !build.suspending else {
+            return
+        }
+        if needsEverySlot(target) {
+            logStopForWarm(build.name)
+            await builds.stop(discard: false)
+            await startDrain(target, reason: reason)
+            return
+        }
+        let now = clock.instant()
+        let refused = wait.refused.flatMap { now - $0.at < Self.suspendRetry ? $0.reason : nil }
+        if build.blocker == nil, refused == nil {
+            logger.info("reload: suspending the tool cache build of \(build.name), which the new config still wants as it is; the new process resumes it")
+            buildWait?.suspending = true
+            Task {
+                let answer = await builds.suspend()
+                await self.suspendAnswered(answer, image: build.image)
+            }
+            return
+        }
+        let left = max(1, Int(((build.limit - build.running) / 60).rounded(.up)))
+        let times = "running \(Int(build.running / 60))m, at most \(left)m more"
+        if !wait.announced {
+            buildWait?.announced = true
+            lastWaitingLine = now
+            logger.info("reload: waiting for the tool cache build of \(build.name), which the new config still wants as it is; the running config serves until it ends (\(times)), then the drain begins; send SIGHUP to cancel the build and drain now")
+        } else if lastWaitingLine.map({ now - $0 >= Self.waitingInterval }) ?? true {
+            lastWaitingLine = now
+            logger.info("reload: still waiting for the tool cache build of \(build.name) (\(times))")
+        }
+    }
+
+    private func needsEverySlot(_ target: ReloadTarget) -> Bool {
+        (builds?.warmMacOSVMs(target.config) ?? 0) >= MacOSSlots.capacity
+    }
+
+    private func logStopForWarm(_ name: String) {
+        logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners need its macOS slot; its new image and build record stay, so sand prepare or a later idle moment picks it up")
+    }
+
+    private func suspendAnswered(_ answer: ToolCacheSuspendControl.Answer, image: String) async {
+        guard case .waitingForBuild(let target, let reason) = state, buildWait?.image == image else {
+            return
+        }
+        buildWait?.suspending = false
+        switch answer {
+        case .suspended:
+            // A change while the suspend was under way that needs every slot: the next tick stops the build, so a tick
+            // already stopping it does not stop it twice.
+            guard !needsEverySlot(target) else {
+                return
+            }
+            await startDrain(target, reason: reason)
+        case .refused(let why):
+            buildWait?.refused = (why, clock.instant())
+            await settleBuild(target, reason: reason)
+        case .stopped:
+            logger.info("reload: the tool cache build of \(buildWait?.name ?? image) ended (stopped part way); draining for reload")
+            await startDrain(target, reason: reason)
+        }
     }
 
     private func logWaiting(_ status: DrainStatus, purpose: DrainPurpose = .reload) {
@@ -797,6 +978,9 @@ actor ReloadController {
         }
         if status.leftBehind > 0 {
             line += "; \(status.leftBehind) recorded runners stay for the next start"
+        }
+        if status.suspendingBuilds > 0 {
+            line += "; a tool cache build is being suspended"
         }
         logger.info(line)
     }
@@ -844,8 +1028,9 @@ actor ReloadController {
     private func receivedDrainToStop(_ signal: StopSignal) async -> Bool {
         var began = false
         switch state {
-        case .serving, .draining:
-            let duringReload = isDraining
+        case .serving, .waitingForBuild, .draining:
+            let duringReload = isDraining || isWaitingForBuild
+            buildWait = nil
             state = .drainingToStop
             began = true
             await drain?.begin(.stop)

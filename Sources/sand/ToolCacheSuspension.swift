@@ -876,6 +876,7 @@ final class ToolCacheSuspendControl: Sendable {
         var granted = false
         var suspended = false
         var ended = false
+        var running: (@Sendable () -> Double)?
     }
 
     private let state = Mutex(State())
@@ -883,6 +884,15 @@ final class ToolCacheSuspendControl: Sendable {
     // Why the build cannot be suspended now, or nil when a request may be served.
     var blocker: String? {
         state.withLock { $0.ended ? "the build has ended" : $0.blocker }
+    }
+
+    // How long the builder has run, without the time it was suspended, once the build counts it.
+    var runningSeconds: Double? {
+        state.withLock { $0.running }?()
+    }
+
+    func countRunning(_ seconds: @escaping @Sendable () -> Double) {
+        state.withLock { $0.running = seconds }
     }
 
     func setBlocker(_ reason: String?) {
@@ -893,23 +903,38 @@ final class ToolCacheSuspendControl: Sendable {
         state.withLock { $0.suspended }
     }
 
+    // A request whose task is cancelled is withdrawn; a suspend the build has begun for it still goes on.
     func requestSuspend() async -> Answer {
-        await withCheckedContinuation { continuation in
-            let refusal: Answer? = state.withLock { current in
-                if current.ended {
-                    return .refused("the build has ended")
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let refusal: Answer? = state.withLock { current in
+                    if current.ended {
+                        return .refused("the build has ended")
+                    }
+                    if current.request != nil || current.suspended {
+                        return .refused(Self.underWay)
+                    }
+                    if Task.isCancelled {
+                        return .refused(Self.withdrawn)
+                    }
+                    current.request = continuation
+                    return nil
                 }
-                if current.request != nil || current.suspended {
-                    return .refused("a suspend is already under way")
+                if let refusal {
+                    continuation.resume(returning: refusal)
                 }
-                current.request = continuation
-                return nil
             }
-            if let refusal {
-                continuation.resume(returning: refusal)
+        } onCancel: {
+            let waiting = state.withLock { current -> CheckedContinuation<Answer, Never>? in
+                defer { current.request = nil }
+                return current.request
             }
+            waiting?.resume(returning: .refused(Self.withdrawn))
         }
     }
+
+    static let withdrawn = "the request was withdrawn"
+    static let underWay = "a suspend is already under way"
 
     var hasRequest: Bool {
         state.withLock { $0.request != nil }
@@ -919,6 +944,7 @@ final class ToolCacheSuspendControl: Sendable {
         let waiting = state.withLock { current -> CheckedContinuation<Answer, Never>? in
             if case .suspended = answer {
                 current.suspended = true
+                current.granted = false
             }
             defer { current.request = nil }
             return current.request
@@ -926,20 +952,25 @@ final class ToolCacheSuspendControl: Sendable {
         waiting?.resume(returning: answer)
     }
 
+    // The build is no longer suspended for anyone from the grant on, though it takes the grant only at its next look:
+    // a pass meanwhile must not take it for a suspend it did not ask for and free the place it was just given.
     func grantResume() {
-        state.withLock { $0.granted = true }
+        state.withLock { current in
+            current.granted = current.suspended
+            current.suspended = false
+        }
     }
 
     // The build takes the grant when it resumes.
     func takeGrant() -> Bool {
         state.withLock { current in
-            guard current.granted else {
-                return false
-            }
-            current.granted = false
-            current.suspended = false
-            return true
+            defer { current.granted = false }
+            return current.granted
         }
+    }
+
+    var hasEnded: Bool {
+        state.withLock { $0.ended }
     }
 
     // A request waiting while the build cannot serve it is refused at once, rather than at the build's end.
@@ -977,6 +1008,7 @@ final class ToolCacheSuspendControl: Sendable {
         let waiting = state.withLock { current -> CheckedContinuation<Answer, Never>? in
             current.ended = true
             current.suspended = false
+            current.granted = false
             defer { current.request = nil }
             return current.request
         }
