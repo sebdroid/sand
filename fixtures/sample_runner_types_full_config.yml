@@ -26,8 +26,9 @@ defaults:
     cache: { host: ~/.cache/sand/actions-runner }
     # verify: auto pins a fresh host key and installs a login key of its own in each VM through the Tart guest agent,
     # turning password login off inside the VM, and falls back to password login without a host key check, with a
-    # warning, when the agent does not answer within agentTimeout; required fails the VM then, and off never uses the
-    # agent. password is only used by off and the auto fallback, so it may be empty with required.
+    # warning, when the agent does not answer within agentTimeout on a VM that Tart reports running; required fails the
+    # VM then, and off never uses the agent. password is only used by off and the auto fallback, so it may be empty
+    # with required.
     ssh: { user: admin, password: admin, verify: auto, agentTimeout: 2m }
     # A disk image of tools and action archives. Every macOS VM gets its own copy-on-write clone of it. With build:
     # true sand makes it and keeps it current; VMs that boot before it exists run without it. enabled: false turns
