@@ -1134,9 +1134,13 @@ actor ToolCacheBuilds {
         targets[image]?.control?.noRequestWaits()
     }
 
-    // Why a build of this cache stopped part way starts again from an empty image, or nil when it is picked up.
+    // Why a build of this cache stopped part way now starts again from an empty image, or nil when it is picked up:
+    // once the builder that ran the steps or the script ended, only the sealing is left.
     func startsAgain(_ name: String) -> String? {
-        targets.values.first { $0.target.spec.name == name }?.target.spec.halfWritten
+        guard let (image, state) = targets.first(where: { $0.value.target.spec.name == name }), let reason = state.target.spec.halfWritten else {
+            return nil
+        }
+        return ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord)?.sealerVM == nil ? reason : nil
     }
 
     func releaseHold() {

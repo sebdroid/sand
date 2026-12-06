@@ -409,7 +409,9 @@ actor HostDisk {
             let held = Self.heldBeforeBoots(caches: caches, reading: reading, tartHome: tartHome)
             measured = (now, held.imagesBytes, held.cachesBytes)
         }
-        let vmsBytes = vms.keys.map { reading.privateBytes(under: vmsFolder.appendingPathComponent($0, isDirectory: true)) }.reduce(0, +)
+        // A build's sealing builder runs in the place of its first builder, under a name of its own.
+        let names = vms.keys.flatMap { buildHolds[$0] == nil ? [$0] : [$0, ToolCacheBuildSpec.sealerVM(builder: $0)] }
+        let vmsBytes = names.map { reading.privateBytes(under: vmsFolder.appendingPathComponent($0, isDirectory: true)) }.reduce(0, +)
         let building = buildHolds.values.map(written).reduce(0, +)
         return DiskHoldings(imagesBytes: measured?.imagesBytes ?? 0, vmsBytes: vmsBytes, cachesBytes: (measured?.cachesBytes ?? 0) + building)
     }

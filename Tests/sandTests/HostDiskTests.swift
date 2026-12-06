@@ -182,6 +182,21 @@ struct HostDiskTests {
         #expect(await disk.view().freeBytes == 28_000_000_000 - DiskLimit.bootAllowanceBytes)
     }
 
+    // The sealing builder of a cache with steps or a script runs in its build's place, under a name of its own.
+    @Test func aBuildCountsWhatItsSealingBuilderWrites() async throws {
+        let (disk, reading) = disk(free: 100 * gib, use: 200 * gib, lifetime: .zero)
+        let folder = try TemporaryFolders.make("github")
+        let builder = "sand-tool-cache-0123456789ab"
+        #expect(await disk.admitBuild(builder, memoryBytes: gib, imageBytes: gib, folder: folder, newImagePrefix: "macos-arm64.new-", spareBytes: gib) == .fits)
+        #expect(await disk.view().holdings.vmsBytes == 0)
+
+        reading.setPrivate(2 * gib, under: tartHome.appendingPathComponent("vms/\(ToolCacheBuildSpec.sealerVM(builder: builder))"))
+
+        #expect(await disk.view().holdings.vmsBytes == 2 * gib)
+        await disk.forget(builder)
+        #expect(await disk.view().holdings.vmsBytes == 0)
+    }
+
     // The image goes on the volume of host.caches.tools, which is checked on its own when it is not Tart's.
     @Test func aBuildWhoseImageIsOnAnotherVolumeNeedsRoomThere() async throws {
         let (disk, reading) = disk(free: 100_000_000_000)

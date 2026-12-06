@@ -29,6 +29,10 @@ struct ToolCacheBuildTarget: Sendable {
         ToolCacheBuildSpec.builderVM(image: spec.image)
     }
 
+    var sealerVM: String {
+        ToolCacheBuildSpec.sealerVM(builder: builderVM)
+    }
+
     struct Served: Sendable {
         let source: Config.VMSource
         let major: Int?
@@ -62,6 +66,7 @@ struct ToolCacheBuildTarget: Sendable {
 struct ToolCacheBuildStopped: Error, Equatable {
     let reason: String
     var line: String? = nil
+    var level: LogLevel = .warning
     // What the operator can do about a stop that may come again at every build, which sand doctor repeats.
     var hint: String? = nil
 }
@@ -383,7 +388,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
         let steps = try await prepareSteps(plan, verified: verified, previous: previous, hasToken: dotComToken != nil)
         await step("share")
-        let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+        let token = Self.shareToken()
         let share = target.files.share(token)
         let shareCheck = Self.randomHex()
         let lists: ToolCacheBuilderGuest.ListSums
@@ -497,16 +502,21 @@ struct ToolCacheBuildCycle: Sendable {
         return nil
     }
 
+    static func shareToken() -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+    }
+
     static func randomHex() -> String {
         (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
     // Besides the downloads: plan.tsv and actions.tsv say what to install, archives.sha256 what the archive folder must
     // hold, files.sha256 every file of the share, which the builder checks its copy against, and share-check the value a
-    // resumed builder must read in the share.
+    // resumed builder must read in the share. The share of a sealing builder, given the paths the steps asked for as
+    // candidates, holds only what the archive step and the checks read.
     private func writeShare(
         _ share: URL, plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], archives: [String: String], steps: ToolCachePreparedSteps?,
-        shareCheck: String
+        shareCheck: String, candidates: [String]? = nil
     ) throws -> ToolCacheBuilderGuest.ListSums {
         let manager = FileManager.default
         try manager.createDirectory(at: share, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -525,7 +535,7 @@ struct ToolCacheBuildCycle: Sendable {
             files[name] = ToolCacheBuildSpec.sha256Hex(data)
         }
         var planLines: [String] = []
-        for tool in plan.tools {
+        for tool in plan.tools where candidates == nil {
             guard let file = verified[tool.url] else {
                 continue
             }
@@ -569,12 +579,17 @@ struct ToolCacheBuildCycle: Sendable {
             try write([input], "\(folder)/\(ToolCacheStepsDriver.inputName)")
         }
         try write(Self.checksLines(target.spec), ToolCacheBuilderGuest.checksList)
-        try write(planLines, "plan.tsv")
+        if let candidates {
+            try write(candidates, ToolCacheBuilderGuest.candidatesList)
+        } else {
+            try write(planLines, "plan.tsv")
+        }
         try write(actions, ToolCacheBuilderGuest.actionsList)
         try write(Self.sumLines(archives), ToolCacheBuilderGuest.archivesList)
         try write([shareCheck], ToolCacheBuilderGuest.shareCheck)
-        try Data(Self.sumLines(files).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent(ToolCacheBuilderGuest.filesList))
-        return .init(actions: files[ToolCacheBuilderGuest.actionsList] ?? "", archives: files[ToolCacheBuilderGuest.archivesList] ?? "")
+        let sums = Data(Self.sumLines(files).map { $0 + "\n" }.joined().utf8)
+        try sums.write(to: share.appendingPathComponent(ToolCacheBuilderGuest.filesList))
+        return .init(actions: files[ToolCacheBuilderGuest.actionsList] ?? "", archives: files[ToolCacheBuilderGuest.archivesList] ?? "", files: ToolCacheBuildSpec.sha256Hex(sums))
     }
 
     // Each command and ${volume} env value, as an id, its path after ${volume} in base64, and whether to list the
@@ -591,6 +606,18 @@ struct ToolCacheBuildCycle: Sendable {
             spec.env[name].flatMap { $0.hasPrefix(ToolCacheEnvNames.volume) ? line("env.\(name)", $0) : nil }
         }
         return commands + env
+    }
+
+    // Each absolute path the steps asked for, as an id, the path in base64, and whether to list the executables in it.
+    // The report comes from the builder the steps ran in, so an id that could break the line is left out.
+    static func candidateLines(_ report: ToolCacheStepReport?) -> [String] {
+        (report?.candidates ?? []).compactMap { candidate in
+            guard !candidate.id.isEmpty, candidate.id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), candidate.value.hasPrefix("/"),
+                  ["env", "path"].contains(candidate.kind) else {
+                return nil
+            }
+            return "\(candidate.id) \(Data(candidate.value.utf8).base64EncodedString()) \(candidate.kind == "path" ? 1 : 0)"
+        }
     }
 
     // shasum's form, two spaces between the sum and the path, in path order.
@@ -630,6 +657,10 @@ struct ToolCacheBuildCycle: Sendable {
         var report = ToolCacheBuilderGuest.Report(stdout: "")
         var steps: ToolCacheStepReport?
         var checks = ToolCacheChecks()
+        // What the steps that fill the image printed for the lock file, and the token the setup steps were given,
+        // which the scan at the end looks for.
+        var stdout = ""
+        var delivered: String?
     }
 
     // The build cannot go on from what it has, such as a half-built image a fresh builder found damaged, and starts again
@@ -707,7 +738,7 @@ struct ToolCacheBuildCycle: Sendable {
             if let stopped = error as? ToolCacheBuildStopped {
                 try? writer.update { _ in }
                 if let line = stopped.line {
-                    logger.warning("\(line)")
+                    logger.log(stopped.level, "\(line)")
                 } else if !suspended {
                     log(.info, "stopped part way at \(record?.stepRunning ?? "a step boundary"); \(record?.newImage ?? "its image") and its build record stay, so the next build picks it up")
                 }
@@ -761,7 +792,7 @@ struct ToolCacheBuildCycle: Sendable {
 
     // A record of this config on its own half-built image is picked up when what the image would hold has not changed
     // since. A cache with steps or a script starts again from an empty image, unless its builder is suspended and so
-    // never stopped.
+    // never stopped, or the builder that ran them had ended and only the sealing is left.
     private func pickable(_ prepared: ToolCachePrepared) -> ToolCacheBuildRecord? {
         let files = target.files
         guard let record = ToolCacheBuildRecord.read(files.buildRecord) else {
@@ -774,7 +805,7 @@ struct ToolCacheBuildCycle: Sendable {
             reason = "the config changed"
         } else if record.contentKey != prepared.contentKey {
             reason = "what the image would hold changed"
-        } else if let halfWritten = target.spec.halfWritten, !record.suspended {
+        } else if let halfWritten = target.spec.halfWritten, !record.suspended, record.sealerVM == nil {
             reason = halfWritten
         } else if !ownImage || !FileManager.default.fileExists(atPath: record.newImage) {
             reason = "its image is gone"
@@ -850,10 +881,13 @@ struct ToolCacheBuildCycle: Sendable {
             }
         }
 
+        let sealPickup = pickup?.sealerVM != nil
         let newImage: String
         if let pickup {
             newImage = pickup.newImage
-            if !resuming {
+            if sealPickup {
+                log(.info, "picks up the build stopped part way at \(pickup.stepRunning ?? "a step boundary") on \(newImage), after the builder that ran \(target.spec.operatorSteps) ended; a fresh builder seals it without running \(target.spec.operatorSteps) again")
+            } else if !resuming {
                 log(.info, "picks up the build stopped part way at \(pickup.stepRunning ?? "a step boundary") on \(newImage); the \(pickup.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps it finished stay done")
             }
         } else {
@@ -891,86 +925,55 @@ struct ToolCacheBuildCycle: Sendable {
             record.shareCheck = prepared.shareCheck
             record.sharePath = nil
             record.guestInterface = nil
-            record.stepsTokenSHA256 = nil
         }
         record.buildTimeout = Int(target.spec.buildTimeout)
         record.hostOSBuild = ToolCacheDisk.systemOSBuild
         record.tartVersion = await SSHVerifyCheck.tartVersion(environment.processRunner)
         try note { try writer.begin(record) }
 
-        let vm = target.builderVM
-        let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator)
-        let blocker = suspendBlocker(base: base, key: key)
-        let session: BuilderSession
-        if resuming, let key, let resumed = pickup {
-            session = try await resumeAfterRestart(resumed, base: base, key: key, lifecycle: lifecycle, coordinator: coordinator, writer: writer)
+        var facts: GuestFacts
+        if sealPickup, let pickup {
+            try await endFirstBuilder(pickup.builderVM)
+            facts = try keptFacts(prepared, writer: writer)
         } else {
-            await step("clone")
-            var attachments: BootAttachments
-            do {
-                try await lifecycle.prepareSource(refresh: false)
-                attachments = try await lifecycle.cloneFresh(name: vm, deleteLeftover: true)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let refused as PullRefused {
-                throw ToolCacheBuildFailure(step: "pull", reason: refused.line)
-            } catch {
-                throw ToolCacheBuildFailure(step: "clone", reason: String(describing: error))
+            let vm = target.builderVM
+            let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator)
+            let blocker = suspendBlocker(base: base, key: key)
+            let session: BuilderSession
+            if resuming, let key, let resumed = pickup {
+                session = try await resumeAfterRestart(resumed, base: base, key: key, lifecycle: lifecycle, coordinator: coordinator, writer: writer)
+            } else {
+                var attachments = try await clone(vm, lifecycle: lifecycle, step: "clone")
+                log(.info, "builder VM \(vm) from \(base.vm.source.resolvedSource) \(slot)")
+                // One share on the default tag: with two or more tags a restore fails about half the time on Tart 2.42.
+                attachments.mounts = [Tart.DirectoryMount(hostPath: prepared.share.path, name: ToolCacheBuilderGuest.shareName, readOnly: true)]
+                attachments.builderDisk = newImage
+                attachments.suspendable = key != nil && blocker == nil
+                session = try await boot(vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: key, blocker: blocker, writer: writer, step: "boot")
             }
-            log(.info, "builder VM \(vm) from \(base.vm.source.resolvedSource) \(slot)")
-            // One share on the default tag: with two or more tags a restore fails about half the time on Tart 2.42.
-            attachments.mounts = [Tart.DirectoryMount(hostPath: prepared.share.path, name: ToolCacheBuilderGuest.shareName, readOnly: true)]
-            attachments.builderDisk = newImage
-            attachments.suspendable = key != nil && blocker == nil
+            refreshBlocker(session, writer: writer)
 
-            await step("boot")
-            switch try await lifecycle.boot(name: vm, attachments: attachments) {
-            case let .ready(handle, ip, readySSH):
-                session = BuilderSession(vm: vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: key, blocker: blocker, tartRun: handle, ssh: readySSH)
-                try note { try writer.update { $0.guestAddress = ip } }
-            case .ipNotReady, .refusedBesideSuspendedBuilder:
-                throw ToolCacheBuildFailure(step: "boot", reason: "the builder did not come up: tart run ended before it was ready, or it got no IP address (Tart may have refused the new image)")
-            case .sshNotReady:
-                throw ToolCacheBuildFailure(step: "boot", reason: "SSH to the builder did not answer")
-            case .untrusted(let reason):
-                throw ToolCacheBuildFailure(step: "boot", reason: reason)
+            let mode: StepsMode = resuming ? .resumed : pickup != nil ? .pickup : .fresh
+            let kept = mode == .fresh ? nil : writer.record?.stepReports["actions"]
+            let sealsApart = target.spec.hasStepsOrScript
+            facts = try await watchingSpace {
+                let filled = try await guestSteps(prepared, session: session, writer: writer, mode: mode)
+                return sealsApart ? filled : try await endSteps(prepared, session: session, writer: writer, facts: filled, lists: prepared.lists, keptActions: kept)
+            }
+            try await shutDown(session, step: "shutdown", sealerFollows: sealsApart)
+            if sealsApart {
+                try note {
+                    try writer.update { record in
+                        record.sealerVM = target.sealerVM
+                        record.stepRunning = nil
+                        record.stepPid = nil
+                        record.stepOwnGroup = nil
+                    }
+                }
             }
         }
-        refreshBlocker(session, writer: writer)
-
-        let mode: StepsMode = resuming ? .resumed : pickup != nil ? .pickup : .fresh
-        let facts = try await watchingSpace {
-            try await guestSteps(prepared, session: session, writer: writer, mode: mode)
-        }
-
-        control?.setBlocker("it is shutting down")
-        control?.refuseWaiting()
-        await step("shutdown")
-        let ssh = session.ssh
-        _ = try? await runWithTimeout(30) {
-            try await ssh.exec(command: "sudo -n /sbin/shutdown -h now")
-        }
-        let limit = environment.limits.shutdown
-        let tartRun = session.tartRun
-        let exit: ProcessResult
-        do {
-            exit = try await runWithTimeout(limit) {
-                try await tartRun.waitAsync(terminateOnCancel: false)
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw ToolCacheBuildFailure(step: "shutdown", reason: "the guest did not shut down cleanly (\(error.localizedDescription))")
-        }
-        guard exit.exitCode == 0 else {
-            throw ToolCacheBuildFailure(step: "shutdown", reason: "the guest did not shut down cleanly (tart run exited with \(exit.exitCode))")
-        }
-        await coordinator.deactivate()
-        do {
-            try await VMDestroyer(tart: environment.tart, logger: logger, sshFiles: environment.sshFiles).destroy(name: vm, stop: false)
-            log(.info, "guest shut down cleanly; builder VM deleted")
-        } catch {
-            log(.warning, "guest shut down cleanly, but the builder VM \(vm) could not be deleted (\(String(describing: error))); the next start tries again")
+        if target.spec.hasStepsOrScript {
+            facts = try await seal(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, facts: facts, pickup: sealPickup)
         }
 
         await step("seal")
@@ -1050,6 +1053,11 @@ struct ToolCacheBuildCycle: Sendable {
         guard let control else {
             return
         }
+        // A request to a sealing builder stops the build, which frees the place at once.
+        if session.seals {
+            control.setBlocker(nil)
+            return
+        }
         if let blocker = session.blocker ?? verdictBlocker(session) {
             control.setBlocker(blocker)
             control.refuseWaiting()
@@ -1096,6 +1104,9 @@ struct ToolCacheBuildCycle: Sendable {
     // and resume. Returns how long the builder was suspended, which no limit counts, or nil when it was not.
     private func serveSuspend(_ session: BuilderSession, writer: ToolCacheBuildRecordWriter, pid: Int32?, step: String, control: ToolCacheSuspendControl) async throws -> Duration? {
         let name = target.spec.name
+        if session.seals {
+            throw stopSealing(control, at: step)
+        }
         guard let suspension = environment.suspension, let key = session.key else {
             control.answer(.refused("sand prepare never suspends a builder"))
             return nil
@@ -1440,10 +1451,10 @@ struct ToolCacheBuildCycle: Sendable {
         case resumed
     }
 
-    // The order is tools, Python's frameworks, the steps, the script, then sand's own archive step, the end-of-build
-    // checks and the finish. On an image a stopped build left, a step that finished keeps what it reported, except that
-    // Python versions install again until the framework step has copied them: their frameworks were on the stopped
-    // builder's own disk.
+    // The steps that fill the image: tools, Python's frameworks, the setup steps and the script, before sand's own
+    // archive step, the end-of-build checks and the finish. On an image a stopped build left, a step that finished keeps
+    // what it reported, except that Python versions install again until the framework step has copied them: their
+    // frameworks were on the stopped builder's own disk.
     private func guestSteps(_ prepared: ToolCachePrepared, session: BuilderSession, writer: ToolCacheBuildRecordWriter, mode: StepsMode) async throws -> GuestFacts {
         let name = target.spec.name
         let limits = environment.limits
@@ -1570,20 +1581,35 @@ struct ToolCacheBuildCycle: Sendable {
             }
             log(.info, "script finished (\(DoctorJobs.describe(ContinuousClock.now - scriptStarted)))")
         }
-        if let report = kept["actions"] {
-            stdout += report
+        facts.stdout = stdout
+        facts.delivered = delivered
+        return facts
+    }
+
+    // sand's own archive step, the end-of-build checks and the finish, which read and follow what is on the volume and
+    // run nothing from it. An archive step that a stopped build of only tools and actions finished keeps its report.
+    private func endSteps(
+        _ prepared: ToolCachePrepared, session: BuilderSession, writer: ToolCacheBuildRecordWriter, facts: GuestFacts, lists: ToolCacheBuilderGuest.ListSums,
+        keptActions: String?
+    ) async throws -> GuestFacts {
+        let name = target.spec.name
+        let limits = environment.limits
+        var facts = facts
+        if let report = keptActions {
+            facts.stdout += report
         } else {
-            let actions = try checked(try await detached("actions", as: "actions", ToolCacheBuilderGuest.command(.actions, name: name, lists: prepared.lists), session: session, limit: limits.guestStep, writer: writer), step: "actions")
-            stdout += actions
+            let actions = try checked(try await detached("actions", as: "actions", ToolCacheBuilderGuest.command(.actions, name: name, lists: lists), session: session, limit: limits.guestStep, writer: writer), step: "actions")
+            facts.stdout += actions
             let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
             log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
         }
-        if let delivered {
+        if let delivered = facts.delivered {
             try await secret(ToolCacheBuilderGuest.scanFile, Self.tokenPatterns(delivered), ssh: session.ssh, step: "checks")
         }
-        let python = tools.filter { $0.tool == .python }.map(\.version)
+        let python = prepared.plan.tools.filter { $0.tool == .python }.map(\.version)
         let checks = try await detached(
-            "checks", as: "checks", ToolCacheBuilderGuest.command(.checks, name: name, scan: delivered != nil, python: python), session: session, limit: limits.guestStep, writer: writer
+            "checks", as: "checks", ToolCacheBuilderGuest.command(.checks, name: name, scan: facts.delivered != nil, python: python), session: session, limit: limits.guestStep,
+            writer: writer
         )
         let found = StepText.escaped(Self.lastLine(checks.stderr))
         switch checks.status {
@@ -1596,9 +1622,203 @@ struct ToolCacheBuildCycle: Sendable {
         default:
             facts.checks = ToolCacheChecks(report: ToolCacheBuilderGuest.Report(stdout: try checked(checks, step: "checks")))
         }
-        stdout += try checked(try await detached("finish", as: "finish", ToolCacheBuilderGuest.command(.finish, name: name), session: session, limit: limits.guestStep, writer: writer), step: "finish")
-        facts.report = ToolCacheBuilderGuest.Report(stdout: stdout)
+        facts.stdout += try checked(try await detached("finish", as: "finish", ToolCacheBuilderGuest.command(.finish, name: name), session: session, limit: limits.guestStep, writer: writer), step: "finish")
+        facts.report = ToolCacheBuilderGuest.Report(stdout: facts.stdout)
         return facts
+    }
+
+    // MARK: The sealing builder
+
+    // The steps and the script ran the operator's code in the first builder, as a user with sudo, and what they started
+    // may run on there out of their process group, as root or as a launch daemon. So that builder is gone before this
+    // one boots: a fresh clone of the same base, with the half-built image and a share sand writes again from its own
+    // files on the Mac, where only sand's own steps run.
+    private func seal(
+        _ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String, coordinator: VMShutdownCoordinator, writer: ToolCacheBuildRecordWriter, facts: GuestFacts,
+        pickup: Bool
+    ) async throws -> GuestFacts {
+        let name = target.spec.name
+        let vm = target.sealerVM
+        guard let newImage = writer.record?.newImage else {
+            throw ToolCacheBuildFailure(step: "sealer share", reason: "the build record is gone")
+        }
+        control?.seals()
+        try stopForARequest(at: "the change of builder")
+        await step("sealer share")
+        let share = target.files.share(Self.shareToken())
+        let shareCheck = Self.randomHex()
+        let lists: ToolCacheBuilderGuest.ListSums
+        do {
+            lists = try writeShare(
+                share, plan: prepared.plan, verified: prepared.verified, archives: prepared.archives, steps: nil, shareCheck: shareCheck,
+                candidates: Self.candidateLines(facts.steps)
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: share)
+            throw ToolCacheBuildFailure(step: "sealer share", reason: "cannot make \(share.path): \(fileErrorReason(error))")
+        }
+        try note {
+            try writer.update { record in
+                record.share = share.path
+                record.shareCheck = shareCheck
+                record.sharePath = nil
+                record.guestAddress = nil
+                record.guestInterface = nil
+            }
+        }
+
+        let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator)
+        var attachments = try await clone(vm, lifecycle: lifecycle, step: "sealer clone")
+        try stopForARequest(at: "sealer clone")
+        log(.info, "sealing builder VM \(vm) from \(base.vm.source.resolvedSource) \(slot), with \(URL(fileURLWithPath: newImage).lastPathComponent) and a share sand wrote again; nothing \(target.spec.operatorSteps) started runs in it")
+        attachments.mounts = [Tart.DirectoryMount(hostPath: share.path, name: ToolCacheBuilderGuest.shareName, readOnly: true)]
+        attachments.builderDisk = newImage
+        attachments.suspendable = false
+        let session = try await boot(vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: nil, blocker: nil, writer: writer, step: "sealer boot", seals: true)
+        try stopForARequest(at: "sealer boot")
+        let limits = environment.limits
+        let sealed = try await watchingSpace {
+            // On a half-built image prepare may run diskutil verifyVolume twice, each with a wait of its own.
+            let limit = limits.guestStep + (pickup ? 2 * ToolCacheBuilderGuest.verifyWait : 0)
+            let run = try await detached(
+                "sealer prepare", as: "sealer prepare", ToolCacheBuilderGuest.command(.prepare, name: name, pickup: pickup, seal: true, filesSum: lists.files), session: session, limit: limit,
+                writer: writer
+            )
+            if pickup, run.status == ToolCacheBuilderGuest.Exit.unverified.rawValue {
+                throw StartAgain(line: "tool cache build: the half-built image \(newImage) did not pass diskutil verifyVolume (\(Self.lastLine(run.stderr))); the build starts again from an empty image")
+            }
+            _ = try checked(run, step: "sealer prepare")
+            return try await endSteps(prepared, session: session, writer: writer, facts: facts, lists: lists, keptActions: nil)
+        }
+        try await shutDown(session, step: "sealer shutdown", sealerFollows: false)
+        return sealed
+    }
+
+    static let sealingStop = "a sealing builder is never suspended"
+
+    // Its steps are short and are done again from the build record, so a sealing builder gives its place up by a stop.
+    private func stopSealing(_ control: ToolCacheSuspendControl, at step: String) -> ToolCacheBuildStopped {
+        control.answer(.stopped(Self.sealingStop))
+        return ToolCacheBuildStopped(
+            reason: Self.sealingStop,
+            line: "tool cache build of \(target.spec.name): \(Self.sealingStop), so sand stops the build part way at \(step) to free its place; the next build seals the image again in a fresh builder",
+            level: .info
+        )
+    }
+
+    // Between the sealing builder's own steps, where no poll would see a request: a clone and a boot can take minutes.
+    private func stopForARequest(at step: String) throws {
+        if let control, control.hasRequest {
+            throw stopSealing(control, at: step)
+        }
+    }
+
+    // The builder that ran the steps and the script must be gone before the sealing builder boots. The leftover cleanup
+    // deletes what a stopped build left, so this finds it gone unless that delete failed.
+    private func endFirstBuilder(_ vm: String) async throws {
+        guard (try? await environment.tart.status(name: vm)) != .missing else {
+            return
+        }
+        do {
+            try await VMDestroyer(tart: environment.tart, logger: logger, sshFiles: environment.sshFiles).destroy(name: vm)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ToolCacheBuildFailure(step: "sealer clone", reason: "the builder VM \(vm) that ran \(target.spec.operatorSteps) could not be deleted (\(String(describing: error))), and the sealing builder boots only once it is gone")
+        }
+    }
+
+    // What the first builder of a build stopped after it ended reported, from the build record, and the token its steps
+    // were given, which the token file must still hold.
+    private func keptFacts(_ prepared: ToolCachePrepared, writer: ToolCacheBuildRecordWriter) throws -> GuestFacts {
+        let kept = writer.record?.stepReports ?? [:]
+        var facts = GuestFacts()
+        facts.stdout = kept[ToolCacheBuildRecord.prepare] ?? ""
+        for index in prepared.plan.tools.indices {
+            facts.stdout += kept["tool \(index + 1)"] ?? ""
+        }
+        facts.stdout += kept["python"] ?? ""
+        if prepared.steps != nil {
+            facts.steps = ToolCacheStepReport.decode(kept["steps"].flatMap { ToolCacheBuilderGuest.Report(stdout: $0).first(ToolCacheStepReport.reportKey) })
+            facts.delivered = try givenToken(writer)
+        }
+        return facts
+    }
+
+    // MARK: Booting and ending a builder
+
+    private func clone(_ vm: String, lifecycle: VMLifecycle, step name: String) async throws -> BootAttachments {
+        await step(name)
+        do {
+            try await lifecycle.prepareSource(refresh: false)
+            return try await lifecycle.cloneFresh(name: vm, deleteLeftover: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let refused as PullRefused {
+            throw ToolCacheBuildFailure(step: "pull", reason: refused.line)
+        } catch {
+            throw ToolCacheBuildFailure(step: name, reason: String(describing: error))
+        }
+    }
+
+    private func boot(
+        _ vm: String, base: Config.RunnerConfig, lifecycle: VMLifecycle, coordinator: VMShutdownCoordinator, attachments: BootAttachments, key: ToolCacheSuspension.Key?,
+        blocker: String?, writer: ToolCacheBuildRecordWriter, step name: String, seals: Bool = false
+    ) async throws -> BuilderSession {
+        await step(name)
+        switch try await lifecycle.boot(name: vm, attachments: attachments) {
+        case let .ready(handle, ip, readySSH):
+            try note { try writer.update { $0.guestAddress = ip } }
+            return BuilderSession(
+                vm: vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: key, blocker: blocker, tartRun: handle, ssh: readySSH, seals: seals
+            )
+        case .ipNotReady, .refusedBesideSuspendedBuilder:
+            throw ToolCacheBuildFailure(step: name, reason: "the builder did not come up: tart run ended before it was ready, or it got no IP address (Tart may have refused the new image)")
+        case .sshNotReady:
+            throw ToolCacheBuildFailure(step: name, reason: "SSH to the builder did not answer")
+        case .untrusted(let reason):
+            throw ToolCacheBuildFailure(step: name, reason: reason)
+        }
+    }
+
+    // The guest shuts down from inside, so everything reaches the image, and the builder VM goes. One whose image a
+    // sealing builder takes next must be gone first, and a request that waits is left for the change of builder to
+    // answer at once, rather than refused for a reason the placer would hold on to through the sealing.
+    private func shutDown(_ session: BuilderSession, step name: String, sealerFollows: Bool) async throws {
+        control?.setBlocker("it is shutting down")
+        if !sealerFollows {
+            control?.refuseWaiting()
+        }
+        await step(name)
+        let ssh = session.ssh
+        _ = try? await runWithTimeout(30) {
+            try await ssh.exec(command: "sudo -n /sbin/shutdown -h now")
+        }
+        let limit = environment.limits.shutdown
+        let tartRun = session.tartRun
+        let exit: ProcessResult
+        do {
+            exit = try await runWithTimeout(limit) {
+                try await tartRun.waitAsync(terminateOnCancel: false)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ToolCacheBuildFailure(step: name, reason: "the guest did not shut down cleanly (\(error.localizedDescription))")
+        }
+        guard exit.exitCode == 0 else {
+            throw ToolCacheBuildFailure(step: name, reason: "the guest did not shut down cleanly (tart run exited with \(exit.exitCode))")
+        }
+        await session.coordinator.deactivate()
+        do {
+            try await VMDestroyer(tart: environment.tart, logger: logger, sshFiles: environment.sshFiles).destroy(name: session.vm, stop: false)
+            log(.info, "guest shut down cleanly; builder VM \(session.vm) deleted")
+        } catch {
+            if sealerFollows {
+                throw ToolCacheBuildFailure(step: name, reason: "the guest shut down cleanly, but the builder VM \(session.vm) could not be deleted (\(String(describing: error))), and the sealing builder boots only once it is gone")
+            }
+            log(.warning, "guest shut down cleanly, but the builder VM \(session.vm) could not be deleted (\(String(describing: error))); the next start tries again")
+        }
     }
 
     // What the token scan looks for: the token, and its base64 at each of the three offsets it can start at inside a
@@ -1642,7 +1862,7 @@ struct ToolCacheBuildCycle: Sendable {
         ToolCacheBuildSpec.sha256Hex(Data((token ?? "").utf8))
     }
 
-    // The token an earlier sand gave the steps, which the scan must look for: the file must still hold it.
+    // The token an earlier builder's steps were given, which the scan must look for: the file must still hold it.
     private func givenToken(_ writer: ToolCacheBuildRecordWriter) throws -> String? {
         let given = writer.record?.stepsTokenSHA256
         if given == Self.tokenDigest(nil) {
@@ -2004,6 +2224,8 @@ private final class BuilderSession: Sendable {
     let key: ToolCacheSuspension.Key?
     // Why this builder may never be suspended, or nil.
     let blocker: String?
+    // The builder that seals an image whose steps or script ran in another, which is never suspended.
+    let seals: Bool
     private let state: Mutex<(tartRun: ProcessHandle, ssh: SSHClient)>
     // The step an earlier sand suspended this builder in, until the build attaches to its first step.
     private let pausedStep: Mutex<String?>
@@ -2011,9 +2233,10 @@ private final class BuilderSession: Sendable {
 
     init(
         vm: String, base: Config.RunnerConfig, lifecycle: VMLifecycle, coordinator: VMShutdownCoordinator, attachments: BootAttachments,
-        key: ToolCacheSuspension.Key?, blocker: String?, tartRun: ProcessHandle, ssh: SSHClient, pausedStep: String? = nil
+        key: ToolCacheSuspension.Key?, blocker: String?, tartRun: ProcessHandle, ssh: SSHClient, pausedStep: String? = nil, seals: Bool = false
     ) {
         self.vm = vm
+        self.seals = seals
         self.base = base
         self.lifecycle = lifecycle
         self.coordinator = coordinator

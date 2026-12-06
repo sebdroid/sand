@@ -151,7 +151,7 @@ final class ToolCacheGuard: @unchecked Sendable {
     }
 }
 
-// What a stopped build leaves: its builder VM, the image it was filling, its build record and the folder it shared.
+// What a stopped build leaves: its builder VMs, the image it was filling, its build record and the folder it shared.
 // Cleaned only by a process that holds the image's guard, at start and before every build, so a running build is never
 // touched.
 struct ToolCacheLeftovers: Sendable {
@@ -204,6 +204,19 @@ struct ToolCacheLeftovers: Sendable {
                 removed.append("VM \(vm)")
             } catch {
                 logger.warning("tool cache build: cannot delete the builder VM \(vm) a stopped build left: \(String(describing: error)); the next start tries again")
+            }
+        }
+        // A sealing builder is never suspended, so whatever is left of one goes.
+        let sealer = ToolCacheBuildSpec.sealerVM(builder: vm)
+        if let left = listed?.first(where: { $0.name == sealer }) {
+            if left.running {
+                try? await tart.stop(name: sealer, timeout: 0)
+            }
+            do {
+                try await tart.delete(name: sealer)
+                removed.append("VM \(sealer)")
+            } catch {
+                logger.warning("tool cache build: cannot delete the sealing builder VM \(sealer) a stopped build left: \(String(describing: error)); the next start tries again")
             }
         }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
@@ -286,19 +299,20 @@ struct ToolCacheLeftovers: Sendable {
         var cleaned = Set<String>()
         var busy: [ToolCacheGuard.Record] = []
         for (directory, image) in ToolCacheGuard.knownImages(root: root) {
+            let builder = ToolCacheBuildSpec.builderVM(image: image)
             guard case .held(let held) = ToolCacheGuard.acquire(root: root, image: image) else {
-                cleaned.insert(ToolCacheBuildSpec.builderVM(image: image))
+                cleaned.formUnion([builder, ToolCacheBuildSpec.sealerVM(builder: builder)])
                 if let record = ToolCacheGuard.read(directory) {
                     busy.append(record)
                 }
                 continue
             }
             await clean(image: image, listed: listed, keep: keep(image))
-            cleaned.insert(ToolCacheBuildSpec.builderVM(image: image))
+            cleaned.formUnion([builder, ToolCacheBuildSpec.sealerVM(builder: builder)])
             held.release()
         }
         for vm in listed ?? [] where vm.name.hasPrefix(ToolCacheBuildSpec.builderPrefix) && !cleaned.contains(vm.name) {
-            let directory = root.appendingPathComponent(String(vm.name.dropFirst(ToolCacheBuildSpec.builderPrefix.count)), isDirectory: true)
+            let directory = root.appendingPathComponent(String(ToolCacheBuildSpec.placeName(of: vm.name).dropFirst(ToolCacheBuildSpec.builderPrefix.count)), isDirectory: true)
             guard ToolCacheGuard.holder(directory) == nil else {
                 continue
             }

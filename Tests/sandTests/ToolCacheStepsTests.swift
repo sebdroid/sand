@@ -487,7 +487,7 @@ struct ToolCacheStepsTests {
 
         _ = try await build.build(try await build.cycle.prepare(previous: nil))
 
-        #expect(build.rig.stepNames == ["prepare", "tool1", "steps", "script", "actions", "checks", "finish"])
+        #expect(build.rig.stepNames == ["prepare", "tool1", "steps", "script", "prepare", "actions", "checks", "finish"])
         let script = try #require(build.rig.guest.texts.first { $0.contains("widget --version") })
         #expect(script.contains(". \"$HOME/.sand-tcb/work/script.env\""))
         #expect(build.rig.guest.texts.contains { $0.contains("SAND_TCB_STEP=checks") && $0.contains("SAND_TCB_PYTHON=") == false })
@@ -725,7 +725,7 @@ struct ToolCacheStepsTests {
 
         let lock = try await build.build(prepared)
 
-        #expect(build.rig.stepNames == ["prepare", "steps", "script", "actions", "checks", "finish"])
+        #expect(build.rig.stepNames == ["prepare", "steps", "script", "prepare", "actions", "checks", "finish"])
         let lines = build.rig.lines.lines
         #expect(lines.contains { $0.hasSuffix("toolCaches.widget: the steps asked to add 1 PATH entries and 1 variables; jobs get none of them, only toolCaches.widget.env and .commands. Read each line before you copy it, because it applies to every job of every type that takes this cache.") })
         #expect(lines.contains { $0.hasSuffix("  not suggested: \"DOTNET_ROOT\" (step 1): env already sets DOTNET_ROOT to ${volume}/dotnet") })
@@ -1087,7 +1087,7 @@ struct ToolCacheStepsTests {
 
         func run(checks: [String] = [], candidates: [String] = [], scan: String? = nil, python: [String] = []) async throws -> ChildRun {
             try Data(checks.map { $0 + "\n" }.joined().utf8).write(to: input.appendingPathComponent(ToolCacheBuilderGuest.checksList))
-            try Data(candidates.map { $0 + "\n" }.joined().utf8).write(to: root.appendingPathComponent(".sand-tcb/work/candidates"))
+            try Data(candidates.map { $0 + "\n" }.joined().utf8).write(to: input.appendingPathComponent(ToolCacheBuilderGuest.candidatesList))
             if let scan {
                 try Data(scan.utf8).write(to: root.appendingPathComponent(".sand-tcb/scan"))
             }

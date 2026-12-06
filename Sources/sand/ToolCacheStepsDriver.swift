@@ -427,7 +427,6 @@ function main(args, masker) {
   report.kept = report.kept.map((k) => ({ step: k.step, name: masker.apply(k.name) }));
   report.notes = report.notes.map((n) => ({ step: n.step, kind: n.kind, text: masker.apply(n.text) }));
   let id = 0;
-  const candidates = [];
   for (const step of config.steps) {
     const record = maskRecord(records[step.number], masker);
     for (const [name, inputValue] of Object.entries(step.inputs)) {
@@ -439,19 +438,16 @@ function main(args, masker) {
       if (value.startsWith('/')) {
         id += 1;
         report.candidates.push({ id: 'c' + id, step: step.number, kind: 'env', name: name, value: value });
-        candidates.push('c' + id + ' ' + Buffer.from(value).toString('base64') + ' 0');
       }
     }
     for (const value of record.additions.path) {
       if (value.startsWith('/')) {
         id += 1;
         report.candidates.push({ id: 'c' + id, step: step.number, kind: 'path', value: value });
-        candidates.push('c' + id + ' ' + Buffer.from(value).toString('base64') + ' 1');
       }
     }
     report.steps.push(record);
   }
-  fs.writeFileSync(path.join(work, 'candidates'), candidates.map((l) => l + '\n').join(''));
   process.stdout.write('SAND_TCB stepsreport ' + Buffer.from(JSON.stringify(report)).toString('base64') + '\n');
   if (failed !== null) {
     process.stderr.write(masker.apply(failed) + '\n');

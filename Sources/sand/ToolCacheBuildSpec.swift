@@ -245,7 +245,13 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         script != nil || !steps.isEmpty
     }
 
-    // Why a build of this cache stopped part way starts again from an empty image, or nil when it is picked up.
+    // What runs the operator's code in the builder, in words.
+    var operatorSteps: String {
+        steps.isEmpty ? "the script" : script == nil ? "the steps" : "the steps and the script"
+    }
+
+    // Why a build of this cache stopped before the builder that ran its steps or script ended starts again from an
+    // empty image, or nil for a cache with neither.
     var halfWritten: String? {
         switch (steps.isEmpty, script == nil) {
         case (false, false):
@@ -317,6 +323,18 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
 
     static func builderVM(image: String) -> String {
         builderPrefix + id(image: image)
+    }
+
+    // A cache with steps or a script is sealed in a second builder, which runs in the place its first builder took.
+    static let sealerSuffix = "-seal"
+
+    static func sealerVM(builder: String) -> String {
+        builder + sealerSuffix
+    }
+
+    // The builder whose place a VM of this name runs in: a sealing builder's first builder, or the VM itself.
+    static func placeName(of vm: String) -> String {
+        vm.hasPrefix(builderPrefix) && vm.hasSuffix(sealerSuffix) ? String(vm.dropLast(sealerSuffix.count)) : vm
     }
 }
 
