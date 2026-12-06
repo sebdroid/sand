@@ -916,6 +916,7 @@ struct Runner: Sendable {
 
     // Like waitForConfigChange, until the park ends: the slot, the memory and the disk allowance go back first, so the
     // scheduler pass that the report starts can boot an on-demand VM in them, and a drain counts the loop as quiet.
+    // A loop with a stopAfter stops waiting once the other loops have taken its last run, and finds none left.
     private func sitOutPark(_ unit: ParkUnit) async throws {
         guard let parks = parking?.parks else {
             return
@@ -927,11 +928,37 @@ struct Runner: Sendable {
         slotSettled.clear()
         var parked: ParkUnit? = unit
         while let unit = parked {
-            if let budget, parkEndsRun, let park = await parks.park(of: unit), park.until == nil {
+            guard let budget else {
+                try await parks.waitUntilClear(unit)
+                parked = await parkedUnit()
+                continue
+            }
+            if parkEndsRun, let park = await parks.park(of: unit), park.until == nil {
                 throw BoundedRunParked(unit: unit.label, line: "\(unit.label) is parked \(ParkText.cause(park))", budget: budget)
             }
-            try await parks.waitUntilClear(unit)
+            guard try await Self.waitUntilClear(unit, parks: parks, orSpent: budget) else {
+                return
+            }
             parked = await parkedUnit()
+        }
+    }
+
+    // False when the budget was spent first.
+    private static func waitUntilClear(_ unit: ParkUnit, parks: TypeParks, orSpent budget: RunBudget) async throws -> Bool {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try await parks.waitUntilClear(unit)
+                return true
+            }
+            group.addTask {
+                try await budget.waitUntilSpent()
+                return false
+            }
+            defer { group.cancelAll() }
+            guard let cleared = try await group.next() else {
+                throw CancellationError()
+            }
+            return cleared
         }
     }
 
