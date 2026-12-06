@@ -1063,8 +1063,10 @@ private struct PickerPass {
     private static func describe(_ holding: MemoryView.Holding) -> String {
         let size = "\(holding.name) \(MemoryText.describe(holding.mb))"
         switch holding.kind {
-        case .warm, .onDemand:
+        case .warm:
             return size
+        case .onDemand:
+            return holding.name.hasPrefix(ToolCacheBuildSpec.builderPrefix) ? "\(size), a tool cache build" : size
         case .reserved:
             return "\(size) reserved"
         case .kept:

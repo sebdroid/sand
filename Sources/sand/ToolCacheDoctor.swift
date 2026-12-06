@@ -7,6 +7,8 @@ struct ToolCacheDoctor: Sendable {
     let stateDirectory: URL
     var now: @Sendable () -> Date = { Date() }
     var capacity: @Sendable (URL) -> Int64? = ToolCacheBuildEnvironment.freeBytes
+    // host.disk.reserve, which a build keeps free when it is more than the build's own margin.
+    var diskReserve: Int64 = 0
 
     static func date(_ date: Date) -> String {
         date.formatted(.iso8601)
@@ -100,9 +102,11 @@ struct ToolCacheDoctor: Sendable {
         }
         if let lock = lockFile, let sizes = lock.sizes, let free = capacity(files.folder) {
             let used = ((sizes.hostedtoolcache ?? 0) + (sizes.frameworks ?? 0) + (sizes.actionarchivecache ?? 0)) * 1_024
-            let wanted = used + 10_000_000_000
+            let margin = ToolCacheLimits().margin
+            let kept = diskReserve > margin ? "host.disk.reserve \(ToolCacheBuildCycle.gigabytes(diskReserve))" : "10 GB"
+            let wanted = used + max(margin, diskReserve)
             if free < wanted {
-                issues.append(.init(severity: .warning, message: "\(prefix) its volume has \(ToolCacheBuildCycle.gigabytes(free)) free, less than the last build used plus 10 GB (\(ToolCacheBuildCycle.gigabytes(wanted))); the next build may fail for space."))
+                issues.append(.init(severity: .warning, message: "\(prefix) its volume has \(ToolCacheBuildCycle.gigabytes(free)) free, less than the last build used plus \(kept) (\(ToolCacheBuildCycle.gigabytes(wanted))); the next build may fail for space."))
             }
         }
         return (lines, issues)

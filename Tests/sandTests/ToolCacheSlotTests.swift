@@ -108,7 +108,7 @@ struct ToolCacheSlotTests {
 
     // MARK: The on-demand scheduler
 
-    private static func yaml(image: String) -> String {
+    private static func yaml(image: String, sized: Bool = false) -> String {
         """
         runnerTypes:
           - name: macos-27
@@ -116,6 +116,7 @@ struct ToolCacheSlotTests {
               source: { type: local, name: golden }
               cache: { host: CACHE }
               toolCache: { image: \(image), build: true }
+              \(sized ? "hardware: { ramGb: 8, cpuCores: 4 }" : "")
             healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
         \(SchedulerFixture.defaultGitHub)
         """
@@ -221,6 +222,87 @@ struct ToolCacheSlotTests {
         await f.scheduler.shutdown()
     }
 
+    // MARK: The host limits
+
+    private static let builderMb = MemoryLimit.counted(8192)
+
+    // Lets the build run until the gate opens, at its last guest step.
+    private func holdAtFinish(_ rig: CycleRig) -> (reached: Box<Bool>, gate: Box<Bool>) {
+        let gate = Box(false)
+        let reached = Box(false)
+        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
+            reached.set(true)
+            while !gate.get { try await Task.sleep(for: .milliseconds(5)) }
+            return succeeded("SAND_TCB unmounted\n")
+        } }
+        return (reached, gate)
+    }
+
+    @Test func aBuildInAFreeSlotHoldsItsMemoryCoresAndDiskAllowanceUntilItEndsAndAJobSaysSo() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let (reached, gate) = holdAtFinish(rig)
+        let memory = MemoryBudget(budgetMb: 16_000, coreBudget: 8, warmReservations: [])
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: 50_000_000_000), tartHome: rig.tartHome)
+        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image, sized: true), memory: memory, hostDisk: disk, toolCacheBuilds: builds)
+
+        await f.scheduler.tick()
+        try await waitUntil("the build in a free slot") { reached.get }
+        #expect(await memory.view().holders == [.init(name: rig.builderVM, mb: Self.builderMb, kind: .onDemand, cores: 4)])
+        #expect(await disk.view().freeBytes == 50_000_000_000 - DiskLimit.bootAllowanceBytes)
+
+        f.demand.setJobs([f.job(1)])
+        try await f.advance(.seconds(31))
+        try await f.waitFor("the job to wait for the builder's memory") { f.lines.count("(\(rig.builderVM) 8.4 GB, a tool cache build)") > 0 }
+        #expect(await !f.slots.holders().contains(.onDemand("macos-27-od1")))
+
+        gate.set(true)
+        try await f.waitFor("the job's VM in what the build gave back") { await f.slots.holders() == [.onDemand("macos-27-od1")] }
+        #expect(await memory.view().holders.map(\.name) == ["macos-27-od1"])
+        #expect(await disk.view().freeBytes == 50_000_000_000 - DiskLimit.bootAllowanceBytes)
+        await f.scheduler.shutdown()
+    }
+
+    enum Short: String, CaseIterable, Sendable {
+        case memory, cores, liveMemory, disk
+    }
+
+    @Test(arguments: Short.allCases)
+    func noBuildStartsInAFreeSlotWhenTheBuilderDoesNotFitTheHostLimits(short: Short) async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        var memory: MemoryBudget?
+        var hostLive: HostLive?
+        var free = 50_000_000_000
+        switch short {
+        case .memory:
+            memory = MemoryBudget(budgetMb: Self.builderMb - 1, warmReservations: [])
+        case .cores:
+            memory = MemoryBudget(budgetMb: nil, coreBudget: 3, warmReservations: [])
+        case .liveMemory:
+            let limit = MemoryLimit(physicalMb: 22_048, liveCheck: .all)
+            memory = MemoryBudget(budgetMb: limit.budgetMb, warmReservations: [])
+            hostLive = HostLive(limit: limit, reading: FakeHostReading(outsideMb: 15_000), tartHome: rig.tartHome, logger: Logger(label: "test", minimumLevel: .critical))
+        case .disk:
+            free = DiskLimit.defaultReserveBytes
+        }
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: rig.tartHome)
+        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image, sized: true), memory: memory, hostLive: hostLive, hostDisk: disk, toolCacheBuilds: builds)
+
+        await f.scheduler.tick()
+        try await f.settlePolls()
+        #expect(await f.slots.holders().isEmpty)
+        #expect(await memory?.view().holders.isEmpty ?? true)
+        #expect(await disk.view().freeBytes == free)
+        #expect(await rig.phase(builds) == .ready)
+        await builds.cancelAll(reason: "the stop")
+        await f.scheduler.shutdown()
+    }
+
     private func warmRunner(
         _ rig: CycleRig,
         builds: ToolCacheBuilds,
@@ -251,6 +333,91 @@ struct ToolCacheSlotTests {
             sshRetryDelays: [0.01], sshWaitInterval: 0.001, macOSSlots: slots, memory: memory, hostDisk: hostDisk,
             guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, leftovers: leftovers, budget: budget, toolCacheBuilds: builds
         )
+    }
+
+    private func sized(_ vm: Config.VM) -> Config.VM {
+        Config.VM(
+            source: vm.source, hardware: Config.Hardware(ramGb: 8, cpuCores: 4, display: nil, audio: nil), mounts: vm.mounts, cache: vm.cache,
+            run: vm.run, diskSizeGb: vm.diskSizeGb, ssh: vm.ssh, guest: vm.guest, toolCache: vm.toolCache
+        )
+    }
+
+    // The builder boots from the runner's own VM, so the memory, cores and disk allowance the runner holds for its next
+    // VM cover it, and the build takes nothing of its own. The build takes disk, so that VM asks for its room again.
+    @Test func aWarmRunnerBuildsUnderWhatItHoldsForItsVMAndAsksForDiskAgainBeforeIt() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        rig.host.onStart("./job.sh") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        let memory = MemoryBudget(budgetMb: 20_000, coreBudget: 8, warmReservations: [("slot", Self.builderMb)], warmCores: ["slot": 4])
+        let reading = FakeDiskReading(freeBytes: 50_000_000_000)
+        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: rig.tartHome, recheck: .milliseconds(10))
+        let during = Box<[String]>([])
+        let cloned = Box<[String]>([])
+        let builderVM = rig.builderVM
+        rig.host.onTart("clone") { arguments in
+            if arguments.contains(builderVM) {
+                let holders = await memory.view().holders.map { "\($0.name) \($0.mb) \($0.kind) \($0.cores)" }
+                during.set(holders + ["free \(await disk.view().freeBytes)"])
+            } else {
+                cloned.update { $0.append("slot") }
+            }
+        }
+        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
+            reading.set(freeBytes: DiskLimit.defaultReserveBytes)
+            return succeeded("SAND_TCB unmounted\n")
+        } }
+        let base = rig.base
+        let runner = try warmRunner(rig, builds: builds, config: Config.RunnerConfig(
+            name: "slot", vm: sized(base.vm), provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
+            preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil
+        ), memory: memory, hostDisk: disk)
+
+        let run = Task { try await runner.run() }
+        try await waitUntil("the build to end") { FileManager.default.fileExists(atPath: rig.files.lockFile) }
+        let reads = reading.freeReads
+        try await waitUntil("the VM to wait for disk") { reading.freeReads >= reads + 3 }
+        #expect(cloned.get.isEmpty)
+        reading.set(freeBytes: 50_000_000_000)
+        try await run.value
+
+        #expect(during.get == ["slot \(Self.builderMb) warm 4", "free \(50_000_000_000 - DiskLimit.bootAllowanceBytes)"])
+        #expect(cloned.get == ["slot"])
+        #expect(await memory.view().holders.isEmpty)
+    }
+
+    @Test func aWarmRunnerStoppedDuringItsBuildGivesTheBuildBackAndHoldsNothing() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let reached = Box(false)
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            reached.set(true)
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let slots = MacOSSlots(warmReservations: ["slot"])
+        let memory = MemoryBudget(budgetMb: 20_000, warmReservations: [("slot", Self.builderMb)])
+        let base = rig.base
+        let runner = try warmRunner(rig, builds: builds, config: Config.RunnerConfig(
+            name: "slot", vm: sized(base.vm), provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
+            preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
+        ), slots: slots, memory: memory)
+
+        let run = Task { try await runner.run() }
+        try await waitUntil("the build") { reached.get }
+        #expect(await rig.phase(builds) == .building("slot"))
+        run.cancel()
+        _ = try? await run.value
+
+        #expect(await slots.heldNames().isEmpty)
+        #expect(await memory.view().holders.isEmpty)
+        #expect(!rig.host.isListed(rig.builderVM))
+        try await waitUntil("the build to be ready for another slot") { await rig.phase(builds) == .ready }
+        #expect(await builds.claim(image: rig.image, by: "another") != nil)
+        await builds.cancelAll(reason: "the stop")
     }
 
     // MARK: Script entries

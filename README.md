@@ -373,7 +373,7 @@ While sand keeps a VM, warm or on demand, because GitHub calls its runner busy o
 
 ### Host limits
 
-sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs and `script` entries' VMs included. A job that does not fit waits in GitHub's queue, and the log names the limit.
+sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs, `script` entries' VMs and the tool cache builder included. A job that does not fit waits in GitHub's queue, and the log names the limit.
 
 ```yaml
 host:
@@ -535,7 +535,7 @@ defaults:
       refresh: 7d                                    # how often sand checks GitHub's list again, or never
 ```
 
-A build takes a macOS slot for a few minutes, a warm runner's own slot between its jobs or a free slot while no job waits. VMs that boot before the image exists run without it. Delete the image to have sand build it again. The builder needs HTTPS to pypi.org and files.pythonhosted.org for pip. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `script` or by hand, that some repository using the runners may not see. With the disk attached, the guest keeps its image's disk size, even when `diskSizeGb` is larger. Linux guests are not covered.
+A build takes a macOS slot for a few minutes, a warm runner's own slot between its jobs or a free slot while no job waits, and the host limits count the builder as a VM of that runner. VMs that boot before the image exists run without it. Delete the image to have sand build it again. The builder needs HTTPS to pypi.org and files.pythonhosted.org for pip. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `script` or by hand, that some repository using the runners may not see. With the disk attached, the guest keeps its image's disk size, even when `diskSizeGb` is larger. Linux guests are not covered.
 
 If you would rather make the image yourself, set `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
 

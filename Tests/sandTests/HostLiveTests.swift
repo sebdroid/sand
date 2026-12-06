@@ -146,6 +146,19 @@ struct HostLiveTests {
         #expect(SystemHostReading.home(paths: nil, tartHome: home) == .unknown)
     }
 
+    // A tool cache builder holds the new image and its share outside Tart's home beside its own disk under it, so it is
+    // one of sand's guests and the ledger counts it, not the reading of use outside them.
+    @Test func aToolCacheBuilderIsOneOfSandsGuestsAndNotUseOutsideThem() {
+        let paths = [
+            "/Users/ci/.tart/vms/sand-tool-cache-0123456789ab/disk.img",
+            "/Users/ci/.cache/sand/tool-cache/macos-arm64.new-1a2b3c4d.img",
+            "/Users/ci/.cache/sand/tool-cache/macos-arm64.share-1a2b3c4d/plan.tsv",
+        ]
+        #expect(SystemHostReading.home(paths: paths, tartHome: "/Users/ci/.tart/") == .tart)
+        let pages = HostPages(internalPages: 3 << 18, purgeablePages: 0, wiredPages: 0, compressorPages: 0, pageSize: 4096)
+        #expect(OutsideUse.mb(pages: pages, processes: [VMProcess(pid: 1, footprintBytes: 2 << 30, home: .tart)]) == 1024)
+    }
+
     @Test func aVMProcessThatReadsAsAnotherToolsBecomesTartsOnceItHoldsItsDisk() {
         let tartHome = URL(fileURLWithPath: "/nowhere/tart")
         let table = FakeProcessTable()

@@ -361,6 +361,48 @@ struct ToolCacheBuildCycleTests {
         #expect(!FileManager.default.fileExists(atPath: rig.files.downloads.path))
     }
 
+    // The estimate keeps the larger of the build's own margin and host.disk.reserve free, so one rule decides.
+    @Test func aHostDiskReserveLargerThanTheBuildsMarginIsKeptFreeToo() async throws {
+        let rig = try CycleRig()
+        rig.free.set(20_000_000_000)
+        var environment = rig.environment()
+        environment.diskReserve = 5_000_000_000
+        let prepared = try await ToolCacheBuildCycle(target: rig.target, environment: environment).prepare(previous: nil)
+        ToolCacheBuildCycle(target: rig.target, environment: environment).discard(prepared)
+
+        environment.diskReserve = 25_000_000_000
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await ToolCacheBuildCycle(target: rig.target, environment: environment).prepare(previous: nil)
+        }
+        #expect(failure?.step == "free space")
+        #expect(failure?.reason == "not enough free space for \(rig.files.folder.path): 20.0 GB free, the build needs about 27.4 GB")
+    }
+
+    @Test func theBuildersPullGoesThroughTheHostDisksPullGate() async throws {
+        let rig = try CycleRig()
+        var environment = rig.environment()
+        environment.pullGate = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes), tartHome: rig.tartHome)
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
+        let local = rig.base
+        let base = Config.RunnerConfig(
+            name: local.name,
+            vm: Config.VM(
+                source: .init(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil), hardware: nil, mounts: [], cache: nil, run: .default,
+                diskSizeGb: 80, ssh: local.vm.ssh, guest: "macos", toolCache: local.vm.toolCache
+            ),
+            provisioner: local.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
+        )
+        let prepared = try await cycle.prepare(previous: nil)
+
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: base, slot: "in the macOS slot of slot")
+        }
+        #expect(failure?.step == "pull")
+        #expect(failure?.reason.hasPrefix("not pulling ghcr.io/acme/macos:latest yet") == true)
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.leftovers.isEmpty)
+    }
+
     // MARK: Failures
 
     enum FailurePoint: String, CaseIterable, Sendable {

@@ -95,7 +95,13 @@ struct Doctor: AsyncParsableCommand {
             let toolCache = toolCacheDisk.doctorReport(config)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
-            let builds = ToolCacheDoctor(disk: toolCacheDisk, stateDirectory: jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)).report(config)
+            let detector = toolCacheDisk.detector
+            let reserve = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)?.limit.reserveBytes ?? 0
+            let builds = ToolCacheDoctor(
+                disk: toolCacheDisk,
+                stateDirectory: jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
+                diskReserve: Int64(reserve)
+            ).report(config)
             builds.lines.forEach { report("- \($0)") }
             issues += builds.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)

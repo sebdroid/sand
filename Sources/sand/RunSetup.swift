@@ -300,7 +300,8 @@ struct RunSetup: Sendable {
                 config: config, only: only, plan: plan, guest: guest, keys: keys, credentials: credentials,
                 environment: ToolCacheBuildEnvironment(
                     processRunner: processRunner, guestDetector: guestDetector, imageRefresh: imageRefresh, http: http,
-                    attachment: toolCacheAttachment, sshFiles: sshFiles, configPath: configPath, logger: makeLogger("sand.tool-cache")
+                    attachment: toolCacheAttachment, sshFiles: sshFiles, pullGate: hostDisk, diskReserve: Int64(hostDisk?.limit.reserveBytes ?? 0),
+                    configPath: configPath, logger: makeLogger("sand.tool-cache")
                 ),
                 stateDirectory: stateDirectory
             )
