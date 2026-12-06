@@ -547,6 +547,7 @@ struct ServeLoopTests {
         await f.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
         #expect(loop.interrupt())
         try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
+        try await f.waitFor("the drain's line") { f.lines.count("drain to stop: started by") == 1 }
 
         #expect(!loop.interrupt())
         #expect(f.lines.count("drain to stop: started by") == 1)
