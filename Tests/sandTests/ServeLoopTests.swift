@@ -51,7 +51,8 @@ private final class LoopFixture: Sendable {
         makeFails: Bool = false,
         exits: Bool = true,
         keys: GitHubAppKeys = GitHubAppKeys(),
-        secrets: ScriptInputs = ScriptInputs()
+        secrets: ScriptInputs = ScriptInputs(),
+        parks: TypeParks? = nil
     ) -> ServeLoop {
         ServeLoop(
             controller: controller,
@@ -61,7 +62,7 @@ private final class LoopFixture: Sendable {
                     throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
-                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets)
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets, parks: parks)
                     all.append(setup)
                     return setup
                 }
@@ -153,7 +154,7 @@ struct ServeLoopTests {
         #expect(f.shutdownWaits.withLock { $0 } == 1)
     }
 
-    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeysAndSecrets() async throws {
+    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeysAndSecretsAndLiftsTheirParks() async throws {
         let directory = try TemporaryFolders.make("loop-key")
         let path = directory.appendingPathComponent("app.pem").path
         let use = GitHubAppKeys.Use(source: .file(path), owners: [.server("github work")])
@@ -177,9 +178,11 @@ struct ServeLoopTests {
         let keys = try await load(first)
         let values = try await secrets("token-1")
         let commented = "# the slot runner\n" + ReloadSamples.first
+        let parks = TypeParks(rules: [.script("pool"): ParkRule(after: 1, duration: nil)], file: nil, logger: Logger(label: "sand.park", minimumLevel: .critical))
+        #expect(await parks.failed(.script("pool"), vm: "pool-1", error: "script: exit 1: token rejected") != nil)
         let f = try LoopFixture(watch: true)
         f.checker.answer(commented, .valid(ReloadSamples.config(commented), keys: try await load(second), secrets: try await secrets("token-2")))
-        let loop = f.loop(keys: keys, secrets: values)
+        let loop = f.loop(keys: keys, secrets: values, parks: parks)
         let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
         try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
         await f.setup(1)?.fakeDrain.setRuns(["slot": 2, RunBudget.key(runnerType: "agent"): 4])
@@ -194,6 +197,7 @@ struct ServeLoopTests {
         #expect(current == SecKeyCopyExternalRepresentation(second.publicKey, nil) as Data?)
         #expect(values.holder(for: "pool")?.current.values == ["token-2"])
         #expect(f.lines.count("loaded a new value from secrets.TOKEN.path of script pool") == 1)
+        #expect(await parks.park(of: .script("pool")) == nil)
 
         // The runs counted before it, of a runners entry and of a runner type, still reach the next restart.
         f.file.set(ReloadSamples.second)

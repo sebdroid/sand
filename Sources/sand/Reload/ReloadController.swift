@@ -316,6 +316,7 @@ actor ReloadController {
     private var holdsStateLock = false
     private var runningKeys = GitHubAppKeys()
     private var runningSecrets = ScriptInputs()
+    private var parks: TypeParks?
     private var lastSeen: String
     private var contentRejected: Set<String> = []
     private var environmentRejection: EnvironmentRejection?
@@ -417,8 +418,15 @@ actor ReloadController {
 
     // MARK: Serving
 
-    func serve(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs(), work: Task<Void, Error>) async -> Outcome {
-        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys, secrets: secrets)
+    func serve(
+        drain: ReloadDrain,
+        holdsStateLock: Bool,
+        keys: GitHubAppKeys = GitHubAppKeys(),
+        secrets: ScriptInputs = ScriptInputs(),
+        parks: TypeParks? = nil,
+        work: Task<Void, Error>
+    ) async -> Outcome {
+        attach(drain: drain, holdsStateLock: holdsStateLock, keys: keys, secrets: secrets, parks: parks)
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         let pending = events.attach(continuation)
         if let signal = pending.stop {
@@ -458,11 +466,12 @@ actor ReloadController {
         return .ended
     }
 
-    func attach(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs()) {
+    func attach(drain: ReloadDrain, holdsStateLock: Bool, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs(), parks: TypeParks? = nil) {
         self.drain = drain
         self.holdsStateLock = holdsStateLock
         runningKeys = keys
         runningSecrets = secrets
+        self.parks = parks
         state = .serving
         events.attach(drain)
     }
@@ -716,20 +725,28 @@ actor ReloadController {
         if isDraining {
             await callOff("\(path) no longer changes what sand serves")
         }
-        runInPlace(candidate, keys: keys, secrets: secrets)
+        await runInPlace(candidate, keys: keys, secrets: secrets)
         return true
     }
 
-    // The setup serves on untouched, so the stopAfter counts and what a restart would carry stay as they are. A request
-    // signed with an old key that GitHub rejects is sent again with the new one, and installation tokens already
-    // minted are used until they are due for renewal. A script command already running keeps the values it got.
-    private func runInPlace(_ candidate: ConfigSnapshot, keys loaded: GitHubAppKeys, secrets: ScriptInputs) {
+    // The setup serves on untouched, so the stopAfter counts, the parks and what a restart would carry stay as they
+    // are. A request signed with an old key that GitHub rejects is sent again with the new one, and installation tokens
+    // already minted are used until they are due for renewal. A script command already running keeps the values it
+    // got. A new secret value is what a script entry parked for a rejected token waits for, so it lifts that park; a
+    // new key lifts nothing, since GitHub refusing a key never counts toward a park.
+    private func runInPlace(_ candidate: ConfigSnapshot, keys loaded: GitHubAppKeys, secrets: ScriptInputs) async {
         running = candidate
         for key in runningKeys.adopt(loaded) {
             logger.info("loaded a new key from \(key); sand signs App tokens with it from now on")
         }
-        for secret in runningSecrets.adopt(secrets) {
-            logger.info("loaded a new value from \(secret); the VMs that entry starts from now on get it")
+        let changed = runningSecrets.adopt(secrets)
+        for secret in changed {
+            logger.info("loaded a new value from \(secret.setting); the VMs that entry starts from now on get it")
+        }
+        if let parks {
+            for (entry, secrets) in Dictionary(grouping: changed, by: \.entry).sorted(by: { $0.key < $1.key }) {
+                await parks.lift(.script(entry), reason: ParkText.secretsLoaded(secrets.map(\.secret)))
+            }
         }
         adopted(candidate)
     }

@@ -143,6 +143,13 @@ final class ScriptInputHolder: Sendable {
 
 // The values of each served script entry, by entry name, as sand runs with them or as a reload's check read them.
 struct ScriptInputs: Sendable {
+    struct Adopted: Sendable, Equatable {
+        let entry: String
+        let secret: String
+        // The setting that names the secret and its entry, never the value.
+        let setting: String
+    }
+
     private var held: [String: (entry: Config.ScriptEntry, holder: ScriptInputHolder)] = [:]
 
     static func load(config: Config, only: [String], runner: PrivateKeyCommand = PrivateKeyCommand()) async throws -> ScriptInputs {
@@ -160,16 +167,15 @@ struct ScriptInputs: Sendable {
         held[entry]?.holder
     }
 
-    // Takes the values `loaded` holds for each entry these hold too, and returns, for each secret whose value changed,
-    // the setting that names it and its entry, never the value.
-    func adopt(_ loaded: ScriptInputs) -> [String] {
-        held.values.flatMap { entry, holder -> [String] in
+    // Takes the values `loaded` holds for each entry these hold too, and returns each secret whose value changed.
+    func adopt(_ loaded: ScriptInputs) -> [Adopted] {
+        held.values.flatMap { entry, holder -> [Adopted] in
             guard let new = loaded.held[entry.name] else {
                 return []
             }
             return holder.adopt(new.holder.current).compactMap { name in
-                entry.secrets[name].map { "secrets.\(name).\($0.setting) of \(entry.label)" }
+                entry.secrets[name].map { Adopted(entry: entry.name, secret: name, setting: "secrets.\(name).\($0.setting) of \(entry.label)") }
             }
-        }.sorted()
+        }.sorted { $0.setting < $1.setting }
     }
 }

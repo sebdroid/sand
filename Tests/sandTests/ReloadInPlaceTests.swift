@@ -73,7 +73,8 @@ private final class InPlaceFixture: Sendable {
         checker: ReloadChecking? = nil,
         programAtStart: String? = "1111",
         keys: GitHubAppKeys = GitHubAppKeys(),
-        secrets: ScriptInputs = ScriptInputs()
+        secrets: ScriptInputs = ScriptInputs(),
+        parks: TypeParks? = nil
     ) async throws {
         file = FakeConfigFile(running)
         lines = try LogLines()
@@ -96,7 +97,7 @@ private final class InPlaceFixture: Sendable {
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
         programFile.set("1111")
-        await controller.attach(drain: drain, holdsStateLock: false, keys: keys, secrets: secrets)
+        await controller.attach(drain: drain, holdsStateLock: false, keys: keys, secrets: secrets, parks: parks)
     }
 
     func tick() async -> ReloadController.Outcome? {
@@ -490,6 +491,54 @@ struct ReloadInPlaceTests {
         #expect(f.lines.count("loaded a new value from secrets.CACHE.command of script pool; the VMs that entry starts from now on get it") == (rotated ? 1 : 0))
         #expect(f.lines.count("loaded a new value") == (rotated ? 2 : 0))
         #expect(!f.lines.lines.contains { $0.contains("token-") || $0.contains("cache-") })
+    }
+
+    enum Rotation: String, CaseIterable {
+        case none
+        case token
+        case both
+    }
+
+    // A parked script entry waits for a new token, which a change applied in place loads; a type it shares never
+    // counted the entry's failures, and nothing but its own VMs lifts its park.
+    @Test(arguments: Rotation.allCases)
+    func aSecretLoadedInPlaceLiftsTheScriptEntrysPark(_ rotation: Rotation) async throws {
+        let root = try TemporaryFolders.make("reload-secret-park")
+        let (yaml, token, cache) = try Self.scriptSecrets(root)
+        let running = try await ScriptInputs.load(config: ReloadSamples.config(yaml), only: [])
+        let parkLines = try LogLines()
+        let units: [ParkUnit] = [.script("pool"), .script("plain"), .runnerType("agent")]
+        let parks = TypeParks(
+            rules: Dictionary(uniqueKeysWithValues: units.map { ($0, ParkRule(after: 1, duration: nil)) }),
+            file: nil,
+            logger: Logger(label: "sand.park", minimumLevel: .debug, sink: parkLines.sink)
+        )
+        for unit in units {
+            #expect(await parks.failed(unit, vm: "vm", error: "script: exit 1: token rejected") != nil)
+        }
+        let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), secrets: running, parks: parks)
+
+        if rotation != .none {
+            try Data("token-2\n".utf8).write(to: token)
+        }
+        if rotation == .both {
+            try Data("cache-2\n".utf8).write(to: cache)
+        }
+        f.file.set(yaml + "# rotated\n")
+        _ = await f.tick()
+
+        #expect(f.adopted.list.count == 1)
+        #expect(await f.drain.events.isEmpty)
+        #expect(await (parks.park(of: .script("pool")) == nil) == (rotation != .none))
+        #expect(await parks.park(of: .script("plain")) != nil)
+        #expect(await parks.park(of: .runnerType("agent")) != nil)
+        let line = switch rotation {
+        case .none: "is no longer parked"
+        case .token: "script entry pool is no longer parked: a new value of secrets.TOKEN was loaded without a reload"
+        case .both: "script entry pool is no longer parked: new values of secrets.CACHE and secrets.TOKEN were loaded without a reload"
+        }
+        #expect(parkLines.count(line) == (rotation == .none ? 0 : 1), "\(parkLines.lines)")
+        #expect(parkLines.count("is no longer parked") == (rotation == .none ? 0 : 1))
     }
 
     enum Unreadable: String, CaseIterable {
