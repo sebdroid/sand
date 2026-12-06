@@ -178,4 +178,8 @@ enum MemorySize: Sendable, Equatable {
         }
         return nil
     }
+
+    var countedMb: Int? {
+        mb.map(MemoryLimit.counted)
+    }
 }

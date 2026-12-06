@@ -41,15 +41,15 @@ struct SizingExampleConfigTests {
         #expect(guide.contains("| All guests | \(memory.reduce(0, +)) MiB | \(cores.reduce(0, +)) | 180 GB |"))
     }
 
-    @Test func theExampleFitsA24GBMacWithTheDefaultReserveAndLeavesTheHostEightGB() throws {
+    @Test func theExampleFitsA24GBMacWithTheDefaultReserveAtOnePointZeroFiveTimesEachVM() throws {
         let config = try Config.load(path: Self.fixture.path)
         let limit = try #require(config.memoryLimit(on: HostFacts(physicalMb: 24576)))
         let plan = MemoryPlan(config: config, detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")), limit: limit)
 
         #expect(config.host == nil)
         #expect(plan.budgetMb == 22528)
-        #expect(plan.mostAtOnce == 16384)
-        #expect(limit.physicalMb - plan.mostAtOnce == 8192)
+        #expect(plan.mostAtOnce == 2 * 2151 + 2 * 6452)
+        #expect(plan.mostAtOnce <= plan.budgetMb)
         #expect(plan.issues.isEmpty)
     }
 }

@@ -18,6 +18,9 @@ struct HostFacts: Sendable, Equatable {
 // host.memory resolved for one Mac, in whole MiB: the most sand's guests may be given together.
 struct MemoryLimit: Sendable, Equatable {
     static let defaultReserveMb = 2048
+    // Every VM counts at this much of what it is given, a margin over the host memory a VM takes beyond its guest's:
+    // a macOS guest's process held within about 35 MiB of its size in testing.
+    static let vmFactor = 1.05
 
     let physicalMb: Int
     let useMb: Int?
@@ -41,6 +44,11 @@ struct MemoryLimit: Sendable, Equatable {
 
     var budgetMb: Int {
         max(0, min(useMb ?? Int.max, physicalMb - reserveMb))
+    }
+
+    // What a VM given `mb` counts as in every sum.
+    static func counted(_ mb: Int) -> Int {
+        Int((Double(max(0, mb)) * vmFactor).rounded(.up))
     }
 
     var usesLimit: Bool {
@@ -76,10 +84,11 @@ extension Config {
     }
 }
 
+// Memory in GB of 1024 MiB, as vm.hardware.ramGb counts it, to a tenth.
 enum MemoryText {
-    // 8 GB for a whole number of GB, 6113 MiB otherwise.
+    // 8 GB, 8.4 GB.
     static func describe(_ mb: Int) -> String {
-        mb % 1024 == 0 ? "\(mb / 1024) GB" : "\(mb) MiB"
+        "\(number(mb)) GB"
     }
 
     // 4 GB of the 24 GB, never below 0 GB.
@@ -87,9 +96,15 @@ enum MemoryText {
         "\(describe(max(0, mb))) of the \(describe(total))"
     }
 
-    // 16 of the 24 GB, or 6113 MiB of the 24 GB.
+    // 16 of the 24 GB, 16.8 of the 22 GB.
     static func part(_ mb: Int, of total: Int) -> String {
-        mb % 1024 == 0 && total % 1024 == 0 ? "\(mb / 1024) of the \(describe(total))" : "\(describe(mb)) of the \(describe(total))"
+        "\(number(mb)) of the \(describe(total))"
+    }
+
+    private static func number(_ mb: Int) -> String {
+        let tenths = (abs(mb) * 10 + 512) / 1024
+        let sign = mb < 0 && tenths > 0 ? "-" : ""
+        return tenths % 10 == 0 ? "\(sign)\(tenths / 10)" : "\(sign)\(tenths / 10).\(tenths % 10)"
     }
 }
 
@@ -157,10 +172,10 @@ struct MemoryPlan {
         // The largest first, as an upper bound on what the caps and the two macOS slots let run at once. A route that
         // never fits beside the warm VMs runs nothing.
         var slotsLeft = ConfigValidator.macOSGuestsPerHost - warm.filter(\.macOS).count
-        let room = limit.budgetMb - warm.compactMap(\.size.mb).reduce(0, +)
-        for position in entries.indices.sorted(by: { (entries[$0].entry.size.mb ?? 0) > (entries[$1].entry.size.mb ?? 0) }) {
+        let room = limit.budgetMb - warm.compactMap(\.size.countedMb).reduce(0, +)
+        for position in entries.indices.sorted(by: { (entries[$0].entry.size.countedMb ?? 0) > (entries[$1].entry.size.countedMb ?? 0) }) {
             let (index, entry) = entries[position]
-            if let mb = entry.size.mb, mb > room {
+            if let mb = entry.size.countedMb, mb > room {
                 continue
             }
             let route = routes[index]
@@ -198,13 +213,13 @@ struct MemoryPlan {
     }
 
     var warmMb: Int {
-        warm.compactMap(\.size.mb).reduce(0, +)
+        warm.compactMap(\.size.countedMb).reduce(0, +)
     }
 
     // An upper bound on the memory the config can give its guests at once: the warm VMs plus each on-demand route
     // at what its caps allow.
     var mostAtOnce: Int {
-        warmMb + onDemand.map { ($0.size.mb ?? 0) * $0.count }.reduce(0, +)
+        warmMb + onDemand.map { ($0.size.countedMb ?? 0) * $0.count }.reduce(0, +)
     }
 
     // The lines sand run logs at start.
@@ -231,7 +246,7 @@ struct MemoryPlan {
             var held = 0
             var waiting: [String] = []
             for entry in warmKnown {
-                let mb = entry.size.mb ?? 0
+                let mb = entry.size.countedMb ?? 0
                 if waiting.isEmpty, held + mb <= budgetMb {
                     held += mb
                 } else {
@@ -245,11 +260,11 @@ struct MemoryPlan {
         let routes = onDemand.filter { seen.insert($0.label).inserted }
         var crowded: [String] = []
         for entry in routes {
-            guard let mb = entry.size.mb else {
+            guard let mb = entry.size.countedMb else {
                 continue
             }
             if mb > budgetMb {
-                messages.append("\(entry.label) gives its guest \(MemoryText.describe(mb)), more than the \(budget) for guests on this Mac; its jobs stay queued.")
+                messages.append("\(entry.label) needs \(MemoryText.describe(mb)), more than the \(budget) for guests on this Mac; its jobs stay queued.")
             } else if mb > budgetMb - warmMb {
                 crowded.append("\(entry.name) (\(MemoryText.describe(mb)))")
             }
@@ -310,7 +325,7 @@ struct MemoryPlan {
         }
         let left = max(0, budgetMb - warmMb)
         let fits = onDemand.compactMap { entry -> String? in
-            guard let mb = entry.size.mb, mb > 0, entry.count > 0 else {
+            guard let mb = entry.size.countedMb, mb > 0, entry.count > 0 else {
                 return nil
             }
             return "\(min(entry.count, left / mb)) \(entry.name) at a time"

@@ -287,7 +287,7 @@ struct RunTests {
         let plain = try await s.make(try s.config(Self.mixed))
         let memory = try #require(plain.runners.first?.memory)
         #expect(memory.budgetMb == 24576)
-        #expect(await memory.view().holders == [.init(name: "plain", mb: 8192, kind: .reserved)])
+        #expect(await memory.view().holders == [.init(name: "plain", mb: 8602, kind: .reserved)])
         plain.close()
 
         let reserved = try await s.make(try s.config(Self.mixed + "\nhost: { memory: { reserve: 6GB } }\n"))
@@ -309,7 +309,7 @@ struct RunTests {
 
         let setup = try await s.make(try s.config(Self.warmOnly))
 
-        #expect(await setup.runners.first?.memory?.view().holders == [.init(name: "plain", mb: 4096, kind: .warm)])
+        #expect(await setup.runners.first?.memory?.view().holders == [.init(name: "plain", mb: 4301, kind: .warm)])
         setup.close()
     }
 
@@ -330,7 +330,7 @@ struct RunTests {
         let setup = try await s.make(try s.config(Self.warmOnly))
 
         let holders = await setup.runners.first?.memory?.view().holders ?? []
-        #expect(holders.contains(.init(name: "ubuntu-od1", mb: 2048, kind: .kept)))
+        #expect(holders.contains(.init(name: "ubuntu-od1", mb: 2151, kind: .kept)))
         #expect(await setup.runners.first?.macOSSlots?.holders() == [])
         setup.close()
     }

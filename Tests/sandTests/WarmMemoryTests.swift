@@ -91,7 +91,7 @@ struct WarmMemoryTests {
     }
 
     @Test func aWarmLinuxEntryWaitsForMemoryWithOneLineAndBootsOnceAnotherReleases() async throws {
-        let memory = MemoryBudget(budgetMb: 8192, warmReservations: [("a", 6144), ("b", 4096)])
+        let memory = MemoryBudget(budgetMb: 8192, warmReservations: [("a", 6452), ("b", 4301)])
         let log = EventLog()
         let gate = Gate()
         let first = FakeVMHost(vmName: "a", log: log)
@@ -102,7 +102,7 @@ struct WarmMemoryTests {
             defer { ended.append("a") }
             try await runner.run()
         }
-        try await waitUntil("a to hold its memory") { await holders(memory).first == "a 6144 warm" }
+        try await waitUntil("a to hold its memory") { await holders(memory).first == "a 6452 warm" }
         let b = Task { [runner = runner(second, memory: memory, ramGb: 4, log: true)] in
             defer { ended.append("b") }
             try await runner.run()
@@ -116,14 +116,14 @@ struct WarmMemoryTests {
         try await a.value
         try await b.value
 
-        #expect(lines.count("waiting for memory: b needs 4 GB; 2 GB of the 8 GB for guests is free (held by a 6 GB)") == 1)
+        #expect(lines.count("waiting for memory: b needs 4.2 GB; 1.7 GB of the 8 GB for guests is free (held by a 6.3 GB)") == 1)
         #expect(lines.count("got memory after") == 1)
         #expect(log.count("tart clone") == 2)
         #expect(await holders(memory) == [])
     }
 
     @Test func aReplacementVMKeepsItsMemoryAndAFinishedEntryGivesItBack() async throws {
-        let memory = MemoryBudget(budgetMb: 4096, warmReservations: [("a", 4096)])
+        let memory = MemoryBudget(budgetMb: 4301, warmReservations: [("a", 4301)])
         let host = FakeVMHost(vmName: "a")
         let seen = EventLog()
         host.onTart("clone") { _ in
@@ -134,10 +134,10 @@ struct WarmMemoryTests {
 
         try await runner(host, memory: memory, ramGb: 4, stopAfter: 3, log: true).run()
 
-        #expect(seen.entries == Array(repeating: #"["a 4096 warm"] false"#, count: 3))
+        #expect(seen.entries == Array(repeating: #"["a 4301 warm"] false"#, count: 3))
         #expect(lines.count("waiting for memory") == 0)
         #expect(await holders(memory) == [])
-        #expect(await memory.view().freeMb == 4096)
+        #expect(await memory.view().freeMb == 4301)
     }
 
     @Test func anEntryThatFitsRunsTheSameTartCallsAsWithoutTheCheck() async throws {
@@ -159,7 +159,7 @@ struct WarmMemoryTests {
         let log = EventLog()
         let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, ramGb: 32, log: true)] in try await runner.run() }
 
-        try await waitUntil("the parking line") { lines.count("a needs 32 GB, more than the 16 GB for guests on this Mac; it boots nothing until the config is reloaded or sand restarts") == 1 }
+        try await waitUntil("the parking line") { lines.count("a needs 33.6 GB, more than the 16 GB for guests on this Mac; it boots nothing until the config is reloaded or sand restarts") == 1 }
         try await waitUntil("its reservation to go") { await memory.view().holders.isEmpty }
 
         #expect(log.count("tart clone") == 0)
@@ -202,7 +202,7 @@ struct WarmMemoryTests {
         try await waitUntil("the slot wait") { lines.count("waiting for a macOS slot") == 1 }
 
         #expect(await memory.view().warmSizeUnknown == [])
-        #expect(await holders(memory) == ["a 8192 reserved"])
+        #expect(await holders(memory) == ["a 8602 reserved"])
         #expect(await memory.takeOnDemand("ubuntu-od1", mb: 4096))
         #expect(await !memory.takeOnDemand("ubuntu-od2", mb: 8192))
         work.cancel()

@@ -55,10 +55,10 @@ struct MemoryPlanTests {
         let plan = try plan(config)
 
         #expect(plan.budgetMb == 22528)
-        #expect(plan.warmMb == 16384)
-        #expect(plan.mostAtOnce == 16384 + 5 * 4096)
+        #expect(plan.warmMb == 2 * 8602)
+        #expect(plan.mostAtOnce == 2 * 8602 + 5 * 4301)
         #expect(plan.startLines.map(\.text) == [
-            "memory for guests: 22 GB (24 GB on this Mac less host.memory.reserve 2 GB); warm VMs hold 16 GB, 6 GB left for on-demand VMs",
+            "memory for guests: 22 GB (24 GB on this Mac less host.memory.reserve 2 GB); warm VMs hold 16.8 GB, 5.2 GB left for on-demand VMs",
         ])
         #expect(plan.startLines.map(\.level) == [.info])
         #expect(messages(config).isEmpty)
@@ -66,7 +66,7 @@ struct MemoryPlanTests {
             "- memory: 24 GB on this Mac, host.memory.reserve 2 GB, 22 GB for guests",
             "  macos-26: 8 GB (image), 2 warm",
             "  ubuntu: 4 GB (vm.hardware.ramGb), on demand up to 5",
-            "  warm VMs: 16 GB; 6 GB left for on-demand VMs, 1 ubuntu at a time",
+            "  warm VMs: 16.8 GB; 5.2 GB left for on-demand VMs, 1 ubuntu at a time",
         ])
     }
 
@@ -76,7 +76,7 @@ struct MemoryPlanTests {
 
         let used = try plan(try pool(top: "host: { memory: { use: 18GB } }"))
         #expect(used.budgetMb == 18432)
-        #expect(used.startLines.first?.text == "memory for guests: 18 GB (host.memory.use); warm VMs hold 16 GB, 2 GB left for on-demand VMs")
+        #expect(used.startLines.first?.text == "memory for guests: 18 GB (host.memory.use); warm VMs hold 16.8 GB, 1.2 GB left for on-demand VMs")
         #expect(used.doctorLines.first == "- memory: 24 GB on this Mac, host.memory.use, 18 GB for guests")
         #expect(try plan(try pool(top: "host: { memory: { use: 23GB } }")).budgetMb == 22528)
         #expect(try plan(try pool(top: "host: { memory: { use: 50% } }")).budgetMb == 12288)
@@ -91,13 +91,13 @@ struct MemoryPlanTests {
                 vm: { source: { type: oci, image: ghcr.io/acme/macos:latest }, guest: macos, hardware: { ramGb: 12 } }
             """)
 
-        let found = messages(config, host: HostFacts(physicalMb: 16384 + 4096 + 2048))
+        let found = messages(config, host: HostFacts(physicalMb: 2 * 8602 + 4301 + 2048))
 
-        #expect(found.contains("type macos-big gives its guest 32 GB, more than the 20 GB for guests on this Mac; its jobs stay queued."))
-        #expect(found.contains("warm VMs hold 16 of the 20 GB for guests on this Mac, so the on-demand runners of macos-12 (12 GB) never boot."))
+        #expect(found.contains("type macos-big needs 33.6 GB, more than the 21 GB for guests on this Mac; its jobs stay queued."))
+        #expect(found.contains("warm VMs hold 16.8 of the 21 GB for guests on this Mac, so the on-demand runners of macos-12 (12.6 GB) never boot."))
 
         let crowded = messages(config, host: HostFacts(physicalMb: 12288 + 2048))
-        #expect(crowded.contains("warm VMs (macos-26-warm1, macos-26-warm2) are given 16 GB, more than the 12 GB for guests on this Mac (14 GB less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and macos-26-warm2 waits for memory."))
+        #expect(crowded.contains("warm VMs (macos-26-warm1, macos-26-warm2) are given 16.8 GB, more than the 12 GB for guests on this Mac (14 GB less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and macos-26-warm2 waits for memory."))
         #expect(!crowded.contains { $0.hasPrefix("warm VMs hold") })
     }
 
@@ -108,16 +108,16 @@ struct MemoryPlanTests {
                 vm: { source: { type: oci, image: ghcr.io/acme/big:latest }, guest: macos }
             """)
 
-        #expect(try plan(config).mostAtOnce == 16384 + 4096)
+        #expect(try plan(config).mostAtOnce == 2 * 8602 + 4301)
     }
 
     @Test func warmMacOSVMsPastTheTwoSlotsAreNotCounted() throws {
         let config = try pool(warm: 3)
         let plan = try plan(config)
 
-        #expect(plan.warmMb == 16384)
+        #expect(plan.warmMb == 2 * 8602)
         #expect(!messages(config).contains { $0.contains("never boot") || $0.contains("are given") })
-        #expect(plan.doctorLines.last == "  warm VMs: 16 GB; 6 GB left for on-demand VMs, 1 ubuntu at a time")
+        #expect(plan.doctorLines.last == "  warm VMs: 16.8 GB; 5.2 GB left for on-demand VMs, 1 ubuntu at a time")
     }
 
     @Test func aHostValueThatIsAnErrorAddsNoMemoryWarnings() throws {
@@ -144,7 +144,7 @@ struct MemoryPlanTests {
     @Test func onlyNarrowsTheSums() throws {
         let config = try pool()
 
-        #expect(try plan(config, only: ["ubuntu"]).mostAtOnce == 5 * 4096)
+        #expect(try plan(config, only: ["ubuntu"]).mostAtOnce == 5 * 4301)
         #expect(messages(config, only: ["ubuntu"]).isEmpty)
     }
 
@@ -168,7 +168,7 @@ struct MemoryPlanTests {
         let command = try Validate.parse(["--host-memory-gb", "16"])
 
         #expect(command.hostMemoryGb == 16)
-        #expect(command.issues(config, path: path, detector: detector).map(\.message).contains("type big gives its guest 32 GB, more than the 14 GB for guests on this Mac; its jobs stay queued."))
+        #expect(command.issues(config, path: path, detector: detector).map(\.message).contains("type big needs 33.6 GB, more than the 14 GB for guests on this Mac; its jobs stay queued."))
         #expect(try Validate.parse([]).hostMemoryGb == nil)
         #expect(throws: (any Error).self) { try Validate.parse(["--host-memory-gb", "0"]) }
     }

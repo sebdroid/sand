@@ -618,7 +618,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         )
         switch size {
         case .known(let mb, _):
-            picked.memoryMb = mb
+            picked.memoryMb = MemoryLimit.counted(mb)
         case .notPulled:
             // Still missing after a pull of its own, so the file is not where Tart keeps it.
             if imageReady {
@@ -1103,7 +1103,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             var sizes: [String: Int] = [:]
             for vm in foreign {
                 if let mb = environment.guestDetector.memoryMb(vmNamed: vm.name) {
-                    sizes[vm.name] = mb
+                    sizes[vm.name] = MemoryLimit.counted(mb)
                 } else {
                     sizes[vm.name] = 0
                     if warnedForeignSizes.insert(vm.name).inserted {

@@ -241,7 +241,7 @@ struct RunSetup: Sendable {
         // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
         let memory = memoryLimit.map { memoryLimit in MemoryBudget(
             budgetMb: memoryLimit.budgetMb,
-            warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).mb) }
+            warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).countedMb) }
         ) }
         let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
         let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)

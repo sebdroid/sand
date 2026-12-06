@@ -512,10 +512,10 @@ private struct SavedMemory {
         budgetMb = plan.budgetMb
         warmMb = plan.warmMb
         recorded = state.runners.filter { $0.phase != "vmGone" }.sorted { $0.vm < $1.vm }.compactMap { record in
-            detector.memoryMb(vmNamed: record.vm).map { (record.vm, $0) }
+            detector.memoryMb(vmNamed: record.vm).map { (record.vm, MemoryLimit.counted($0)) }
         }
         routeSizes = config.routes(guest: guest).map { route in
-            MemoryPlan.vm(of: route, config: config).flatMap { detector.memoryMb(for: $0).mb }
+            MemoryPlan.vm(of: route, config: config).flatMap { detector.memoryMb(for: $0).countedMb }
         }
     }
 

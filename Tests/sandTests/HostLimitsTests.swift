@@ -24,12 +24,24 @@ struct HostLimitsTests {
         #expect(MemoryLimit(.init(use: "lots", reserve: "-1GB"), on: mac) == MemoryLimit(physicalMb: 24576))
     }
 
-    @Test func memoryReadsInGBWhenItIsAWholeNumberOfThem() {
+    @Test func everyVMCountsAtOnePointZeroFiveTimesWhatItIsGivenRoundedUp() {
+        #expect(MemoryLimit.vmFactor == 1.05)
+        #expect(MemoryLimit.counted(8192) == 8602)
+        #expect(MemoryLimit.counted(4096) == 4301)
+        #expect(MemoryLimit.counted(1000) == 1050)
+        #expect(MemoryLimit.counted(0) == 0)
+        #expect(MemorySize.known(8192, from: .image).countedMb == 8602)
+        #expect(MemorySize.notPulled.countedMb == nil)
+    }
+
+    @Test func memoryReadsInGBOf1024MiBToATenth() {
         #expect(MemoryText.describe(8192) == "8 GB")
         #expect(MemoryText.describe(0) == "0 GB")
-        #expect(MemoryText.describe(6113) == "6113 MiB")
+        #expect(MemoryText.describe(8602) == "8.4 GB")
+        #expect(MemoryText.describe(6113) == "6 GB")
+        #expect(MemoryText.describe(-512) == "-0.5 GB")
         #expect(MemoryText.part(16384, of: 24576) == "16 of the 24 GB")
-        #expect(MemoryText.part(6113, of: 24576) == "6113 MiB of the 24 GB")
+        #expect(MemoryText.part(17204, of: 22528) == "16.8 of the 22 GB")
         #expect(MemoryText.free(4096, of: 24576) == "4 GB of the 24 GB")
         #expect(MemoryText.free(-2048, of: 24576) == "0 GB of the 24 GB")
     }
