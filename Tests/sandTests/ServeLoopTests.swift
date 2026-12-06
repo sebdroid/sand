@@ -970,7 +970,7 @@ struct ServeLoopTests {
     // The running sand can be older than the program behind the launch path, and know fewer or other keys.
     @Test func aPassingValidateThatWarnsOfAnUnknownKeyIsAContentProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
         }
         let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
         guard case .invalid(.content, let problems) = verdict else {
@@ -983,14 +983,14 @@ struct ServeLoopTests {
 
     @Test func aPassingValidateWithAnotherWarningIsNoProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
         }
         #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
     }
 
     @Test func aWarningWhoseRunnerNameHoldsTheUnknownKeyTextIsNoProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
         }
         #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
     }

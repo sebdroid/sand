@@ -112,9 +112,14 @@ struct Validate: ParsableCommand {
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.
     static func heading(issues: [ConfigValidationIssue], location: ConfigLocation) -> String {
-        guard case .found(let path) = location else {
-            return issues.isEmpty ? "Config is valid." : "sand validate found issues:"
+        let path: String? = if case .found(let path) = location { path } else { nil }
+        let config = path.map { "Config \($0)" } ?? "Config"
+        if issues.isEmpty {
+            return "\(config) is valid."
         }
-        return issues.isEmpty ? "Config \(path) is valid." : "sand validate found issues in \(path):"
+        if let warnings = ConfigValidationIssue.warningsPhrase(ifValid: issues) {
+            return "\(config) is valid, \(warnings):"
+        }
+        return path.map { "sand validate found issues in \($0):" } ?? "sand validate found issues:"
     }
 }
