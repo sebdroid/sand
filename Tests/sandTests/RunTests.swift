@@ -684,12 +684,15 @@ struct RunTests {
 
         #expect(config.parkRules(only: []) == [
             .runnerType("macos-27"): ParkRule(after: 4, duration: .seconds(3_600)),
+            .route(type: "macos-27", server: "github.com"): ParkRule(after: 4, duration: .seconds(3_600)),
             .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
+            .route(type: "ubuntu", server: "github.com"): ParkRule(after: 4, duration: nil),
             .script("buildkite"): ParkRule(after: nil, duration: nil),
             .runner("mac"): .standard,
         ])
         #expect(config.parkRules(only: ["ubuntu", "mac"]) == [
             .runnerType("ubuntu"): ParkRule(after: 4, duration: nil),
+            .route(type: "ubuntu", server: "github.com"): ParkRule(after: 4, duration: nil),
             .runner("mac"): .standard,
         ])
     }

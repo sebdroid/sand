@@ -4,7 +4,8 @@ enum RunnerReport: Sendable, Equatable {
     case phase(RunnerPhase)
     // Any recheck answer but queued: the slot is already released.
     case rechecked(JobRecheck)
-    case typeFailed(String)
+    // counts says which park count the failure feeds, if any.
+    case typeFailed(String, counts: ParkCount)
     // tart refused a size in the route's config: the route boots nothing more until a reload or a restart.
     case refused(TartSizeRefusal)
     // The image had to be pulled and host.disk.reserve left no room: no failure of the type.
@@ -166,7 +167,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
             return
         }
         logger.warning("\(vm) failed during \(stage): \(error)")
-        await report(.typeFailed("\(stage): \(error)"))
+        // An image pull fails before the VM exists, which a registry outage would otherwise turn into a park.
+        await report(.typeFailed("\(stage): \(error)", counts: stage == "prepare" ? .uncounted : .vm))
         await destroy()
     }
 
@@ -195,12 +197,12 @@ actor TrackedRunner: OnDemandRunnerEvents {
         switch phase {
         case .cloning, .booting:
             logger.warning("health check of \(vm) failed: \(message)")
-            await report(.typeFailed("health check: \(message)"))
+            await report(.typeFailed("health check: \(message)", counts: .vm))
             await stopBooting()
         case .registering:
             logger.warning("health check of \(vm) failed: \(message); removing it when its registration answers")
             stopWanted = true
-            await report(.typeFailed("health check: \(message)"))
+            await report(.typeFailed("health check: \(message)", counts: .vm))
         case .starting, .listening, .busy:
             guard !record.registrationGone else {
                 return
@@ -324,12 +326,16 @@ actor TrackedRunner: OnDemandRunnerEvents {
         }
         switch phase {
         case .starting, .listening, .busy:
+            var listened = phase == .busy
+            if case .listening(_, true) = phase {
+                listened = true
+            }
             if jobSeen, exitCode == 0 {
                 await report(.finishedJob)
             } else if jobSeen {
                 logger.warning("run.sh on \(vm) ended (exit \(code)) after a job")
             } else {
-                await report(.typeFailed("run.sh ended (exit \(code)) without a job"))
+                await report(.typeFailed("run.sh ended (exit \(code)) without a job", counts: listened ? .uncounted : .listen))
             }
             if record.registrationGone {
                 await destroy()

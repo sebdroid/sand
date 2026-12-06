@@ -377,6 +377,7 @@ struct RunSetup: Sendable {
                     toolCacheBuilds: toolCacheBuilds,
                     toolCacheAttachment: toolCacheAttachment
                 ),
+                parks: parks,
                 topLevelPollInterval: .seconds(topLevel),
                 logger: schedulerLogger
             )

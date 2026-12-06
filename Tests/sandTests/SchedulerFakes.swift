@@ -185,6 +185,7 @@ final class SchedulerFixture: Sendable {
     let config: Config
     let routes: [ScheduledRoute]
     let clients: [ScriptedDemand]
+    let parks: TypeParks?
     let scheduler: OnDemandScheduler
 
     var demand: ScriptedDemand {
@@ -207,7 +208,8 @@ final class SchedulerFixture: Sendable {
         hostDisk: HostDisk? = nil,
         imageRefresh: ImageRefreshCoordinator? = nil,
         coreSource: String = "",
-        toolCacheBuilds: ToolCacheBuilds? = nil
+        toolCacheBuilds: ToolCacheBuilds? = nil,
+        parking: Bool = false
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -259,6 +261,8 @@ final class SchedulerFixture: Sendable {
             sshFiles: sshFiles,
             toolCacheBuilds: toolCacheBuilds
         )
+        let parks = parking ? TypeParks(rules: config.parkRules(only: []), clock: manual.clock, file: nil, logger: Logger(label: "sand.park", minimumLevel: .debug, sink: lines.sink)) : nil
+        self.parks = parks
         scheduler = OnDemandScheduler(
             routes: routes,
             clients: clients,
@@ -271,6 +275,7 @@ final class SchedulerFixture: Sendable {
             hostDisk: hostDisk,
             coreSource: coreSource,
             environment: environment,
+            parks: parks,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },

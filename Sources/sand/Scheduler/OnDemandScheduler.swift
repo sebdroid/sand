@@ -71,6 +71,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         // The memory and cores the runner's VM holds in the ledger.
         var memoryMb = 0
         var cores = 0
+        // Its reports to the park book; none for a runner a sand before this one started.
+        var ticket: ParkTicket?
     }
 
     private struct IdleStopCost {
@@ -115,6 +117,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
+    private let parks: TypeParks?
 
     nonisolated var sshFiles: SSHFileStore? {
         environment.sshFiles
@@ -177,6 +180,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         hostDisk: HostDisk? = nil,
         coreSource: String = "",
         environment: OnDemandEnvironment,
+        parks: TypeParks? = nil,
         topLevelPollInterval: Duration,
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
@@ -202,6 +206,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.hostDisk = hostDisk
         self.coreSource = coreSource
         self.environment = environment
+        self.parks = parks
         self.topLevelPollInterval = topLevelPollInterval
         self.clock = clock
         self.sleep = sleep
@@ -389,8 +394,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     clients[client].poked = true
                 }
             }
-            if phase == .busy, let cost, let route {
-                await refund(cost, route: route, vm: vm)
+            if phase == .busy {
+                await tracked.ticket?.succeeded("took a job")
+                if let cost, let route {
+                    await refund(cost, route: route, vm: vm)
+                }
             }
         case .rechecked(let answer):
             if let job = tracked.job, let client = tracked.client {
@@ -402,10 +410,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     holdScope(ScopeKey(apiURL: route.apiURL, scope: tracked.scope), hold)
                 }
             }
-        case .typeFailed(let error):
+        case let .typeFailed(error, counts):
             if let route {
                 await typeFailed(route.type, error: error)
             }
+            _ = await tracked.ticket?.failed(error, counts: counts)
         case .pullRefused(let line):
             // The image left Tart's cache and the disk has no room to pull it: the preparer tries again, and the
             // route's jobs wait for it as for a first pull.
@@ -427,6 +436,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             if let route {
                 await clearTypeBackoff(route.type, by: vm)
             }
+            await tracked.ticket?.succeeded("printed Listening for Jobs")
         case .listeningWithoutMarker:
             if let route, warnedWithoutMarker.insert(route.type).inserted {
                 logger.warning("run.sh on \(vm) printed no 'Listening for Jobs' within 2m; idle time counts from now")
@@ -524,13 +534,14 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let diskView = await hostDisk?.view(runnerCaches: routes.filter(\.served).map(\.runnerConfig.vm.runnerCacheFolder))
         let canRecord = await records.canRecord
+        let parked = await parks?.all() ?? [:]
         guard !shuttingDown else {
             return
         }
         let now = clock.instant()
         marks = marks.filter { !$0.value.pollSeen || $0.value.earliest > now }
         endedTakes.removeAll { $0.runner.take.map { $0.until < now } ?? true }
-        let pickerRoutes = routes.map(pickerRoute)
+        let pickerRoutes = routes.map { pickerRoute($0, parked: parked) }
         var jobs: [PickerJob] = []
         var jobClients: [Int: Int] = [:]
         var busyNames = Set<String>()
@@ -723,7 +734,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         return runner
     }
 
-    private func pickerRoute(_ route: ScheduledRoute) -> PickerRoute {
+    private func pickerRoute(_ route: ScheduledRoute, parked: [ParkUnit: Park]) -> PickerRoute {
         let key = Tart.normalizeOCI(route.source.resolvedSource)
         // Read in every pass, so a pull that changes an image's size is seen at once.
         let size = memory == nil ? nil : environment.guestDetector.memoryMb(for: route.runnerConfig.vm)
@@ -759,6 +770,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             refused: refusedRoutes[route.index]
         )
         picked.runnerCache = route.runnerConfig.vm.runnerCacheFolder
+        if let park = parked[route.parkUnit] {
+            picked.parked = PickerPark(subject: "type \(route.typeName)", failures: park.failures, lastError: park.lastError, until: park.until)
+        } else if let park = parked[route.listenUnit] {
+            let subject = "type \(route.typeName)" + (route.serverName.map { " on \($0)" } ?? "")
+            picked.parked = PickerPark(subject: subject, failures: park.failures, lastError: park.lastError, until: park.until)
+        }
         if memory?.coreBudget != nil {
             picked.cores = environment.guestDetector.cpuCount(for: route.runnerConfig.vm)
         }
@@ -1057,7 +1074,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             startedAt: clock.instant(),
             view: TrackedRunnerView(phase: .chosen, record: record),
             memoryMb: memory == nil ? 0 : boot.memoryMb ?? 0,
-            cores: memory == nil ? 0 : boot.cores ?? 0
+            cores: memory == nil ? 0 : boot.cores ?? 0,
+            ticket: parks.map { ParkTicket(parks: $0, unit: route.parkUnit, listenUnit: route.listenUnit, vm: vm) }
         )
         let task = Task { await runner.run() }
         await tracker.attach(task)
