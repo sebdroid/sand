@@ -112,6 +112,10 @@ Once every `stopAfter` entry has finished and nothing else is served, sand exits
 | `warm` | VMs the entry keeps booted and registered. `0` boots a VM only when a job for its one target is queued. | `1` |
 | `maxRunners` | The most VMs at once, warm ones included. A value above `warm` boots the rest on demand. | `1` |
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
+| `parkAfter` | How many failed VMs in a row park the entry, or `never`. | `3` |
+| `parkFor` | How long a park lasts: `reload`, or an interval such as `30m`. | `reload` |
+
+An entry whose VMs keep failing is parked like a runner type, as [How sand works](how-sand-works.md#parked-runner-types) describes, but it never takes `parkAfter` or `parkFor` from `defaults`.
 
 A warm entry's VM is named after the entry, and an on-demand one `<name>-od<n>`. `sand validate` refuses an entry whose name could clash with the VM names of a runner type, such as `macos-26-od1`.
 

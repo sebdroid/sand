@@ -62,6 +62,14 @@ struct EC2ExampleConfigTests {
             let run = try #require(type.vm?.run)
             #expect(run.softnet, "\(type.name)")
             #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: SoftnetHostBlock.allow, block: SoftnetHostBlock.block), "\(type.name)")
+            #expect(type.park == .standard, "\(type.name)")
         }
+
+        // The commented lines, uncommented, give every type a park of an hour.
+        let uncommented = yaml.replacingOccurrences(of: "# defaults:\n#   parkFor: 1h\n", with: "defaults:\n  parkFor: 1h\n")
+        #expect(uncommented != yaml)
+        let timed = try Config.load(data: Data(uncommented.replacingOccurrences(of: "~/.config/sand/github-app.pem", with: key.path).utf8))
+        #expect(ConfigValidator().validate(timed).isEmpty)
+        #expect(timed.resolvedRunnerTypes.map(\.park) == [ParkRule(after: 3, duration: .seconds(3_600)), ParkRule(after: 3, duration: .seconds(3_600))])
     }
 }

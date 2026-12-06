@@ -35,6 +35,12 @@ Runner types need no host prefix, because sand names each runner after its type 
 This config boots Linux and macOS runners on demand for one organization on github.com. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the client ID, the organization and the runner group with your own, and for GitHub Enterprise Server or GHE.com add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
 
 ```yaml
+# A fault of the host, such as the Mac's DHCP server running out of leases, fails every type's VMs and parks them
+# until sand reloads. Nobody may be there to reload it, so uncomment these lines to let a parked type try again after
+# an hour.
+# defaults:
+#   parkFor: 1h
+
 runnerTypes:
   - name: ubuntu
     vm:
@@ -380,6 +386,12 @@ To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route 
 This is the example config with the key read from Secrets Manager, kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml):
 
 ```yaml
+# A fault of the host, such as the Mac's DHCP server running out of leases, fails every type's VMs and parks them
+# until sand reloads. Nobody may be there to reload it, so uncomment these lines to let a parked type try again after
+# an hour.
+# defaults:
+#   parkFor: 1h
+
 runnerTypes:
   - name: ubuntu
     vm:
