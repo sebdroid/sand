@@ -133,6 +133,7 @@ github:
         warm: 1                      # VMs kept booted and registered; needs exactly one target
         maxRunners: 2                # warm VMs included; above warm, the route boots on demand
         idleTimeout: 15m
+        registration: jit            # this line's own; token is allowed only where every VM of the line is warm
   - name: work
     serverUrl: https://example.ghe.com
     appId: 42

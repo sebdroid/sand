@@ -37,7 +37,7 @@ struct ScheduledRoute: Sendable {
             let served = Config.serves(route.name, only: only)
             let idleTimeout = Duration.seconds(ConfigDuration(route.idleTimeout)?.seconds ?? ConfigDuration(Config.defaultIdleTimeout)?.seconds ?? 300)
             switch route.source {
-            case let .runnerType(typeIndex, serverIndex, _):
+            case let .runnerType(typeIndex, serverIndex, override):
                 let type = types[typeIndex]
                 let server = config.github[serverIndex]
                 guard let vm = type.vm else {
@@ -56,7 +56,7 @@ struct ScheduledRoute: Sendable {
                     extraLabels: extraLabels,
                     runnerGroup: route.runnerGroup,
                     serverUrl: server.serverUrl,
-                    registration: server.registration
+                    registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
                 )
                 return ScheduledRoute(
                     index: index,

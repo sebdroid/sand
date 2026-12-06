@@ -249,7 +249,7 @@ struct RunnerTypesValidatorTests {
         github:
           - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme], registration: token, offers: [macos-27] }
         """)
-        #expect(onDemand.contains("github work: registration: token needs every route here to be warm, but macos-27 boots on demand, which needs jit."))
+        #expect(onDemand.contains("github work: registration: token needs every route here to be warm, but macos-27 boots on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for it."))
         let warmOnly = try messages(types + """
         github:
           - name: work
@@ -261,6 +261,69 @@ struct RunnerTypesValidatorTests {
             overrides: [{ runnerType: macos-27, warm: 1 }]
         """)
         #expect(warmOnly.contains("github work: registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
+    }
+
+    @Test func aWarmLineRegistersWithATokenBesideAnOnDemandTypeOfTheSameEntry() throws {
+        let found = try issues(types + """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [acme]
+            offers: [macos-27, macos-26]
+            overrides: [{ runnerType: macos-27, warm: 1, registration: token }]
+        """)
+        #expect(found.filter { !$0.message.hasPrefix("runnerType macos-15") } == [
+            .init(severity: .warning, message: "github work: overrides[0] (macos-27): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."),
+        ])
+    }
+
+    @Test func aLineRegistersWithATokenOnlyWhenEveryVMOfItIsWarm() throws {
+        let found = try messages(types + """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [acme, other]
+            offers: [macos-27, macos-26]
+            overrides:
+              - { runnerType: macos-27, organizations: [acme], warm: 1, maxRunners: 2, registration: token }
+              - { runnerType: macos-26, organizations: [acme], registration: token }
+              - { runnerType: macos-27, organizations: [other], warm: 1, maxRunners: 1, registration: token }
+        """)
+        let refusal = "registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit."
+        #expect(found.filter { $0.contains("registration") } == [
+            "github work: overrides[0] (macos-27): \(refusal)",
+            "github work: overrides[1] (macos-26): \(refusal)",
+            "github work: overrides[2] (macos-27): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config.",
+        ])
+    }
+
+    @Test func anEntrysTokenCountsOnlyTheRoutesWhoseLineSetsNoRegistration() throws {
+        let jitLine = try messages(types + """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [acme]
+            registration: token
+            offers: [macos-27, macos-26]
+            overrides:
+              - { runnerType: macos-27, warm: 1 }
+              - { runnerType: macos-26, registration: jit }
+        """)
+        #expect(jitLine.filter { !$0.hasPrefix("runnerType macos-15") } == ["github work: registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."])
+        let plain = try messages(types + """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [acme]
+            registration: token
+            offers: [macos-27, macos-26]
+            overrides: [{ runnerType: macos-27, warm: 1, registration: token }]
+        """)
+        #expect(plain.contains("github work: registration: token needs every route here to be warm, but macos-26 boots on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for it."))
     }
 
     @Test func namesThatLookLikeOnDemandVMsAreRefused() throws {

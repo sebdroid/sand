@@ -185,6 +185,7 @@ indirect enum ConfigKeys: Sendable {
         "warm": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
+        "registration": .value,
     ])
 
     static func issues(yaml: String) -> [ConfigValidationIssue] {

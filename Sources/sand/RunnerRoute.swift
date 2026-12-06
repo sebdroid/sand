@@ -150,7 +150,7 @@ extension Config {
         var numbers: [Int: Int] = [:]
         var runners: [WarmRouteRunner] = []
         for (index, route) in routes(guest: guest).enumerated() {
-            guard case let .runnerType(typeIndex, serverIndex, _) = route.source, route.warm > 0 else {
+            guard case let .runnerType(typeIndex, serverIndex, override) = route.source, route.warm > 0 else {
                 continue
             }
             let first = numbers[typeIndex, default: 0] + 1
@@ -174,7 +174,7 @@ extension Config {
                 extraLabels: Array(route.labels.dropFirst(4)),
                 runnerGroup: route.runnerGroup,
                 serverUrl: server.serverUrl,
-                registration: server.registration
+                registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
             )
             for number in first..<(first + route.warm) {
                 runners.append(WarmRouteRunner(
