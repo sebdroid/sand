@@ -22,6 +22,7 @@ func demandRoute(
     index: Int,
     typeIndex: Int = 0,
     entry: Int = 0,
+    onDemand: Bool = true,
     labels: [String],
     organizations: Set<String> = ["ios"],
     repositories: Set<String> = [],
@@ -30,6 +31,7 @@ func demandRoute(
     DemandRoute(
         index: index,
         typeIndex: typeIndex,
+        onDemand: onDemand,
         entry: entry,
         runner: nil,
         title: "route \(index)",
@@ -150,6 +152,37 @@ struct JobRoutingTests {
         let second = demandRoute(index: 3, typeIndex: 1, entry: 1, labels: ["self-hosted", "macOS", "ARM64", "sand", "b"])
         let first = demandRoute(index: 2, typeIndex: 1, entry: 0, labels: ["self-hosted", "macOS", "ARM64", "sand", "b"])
         #expect(JobRouting.match(job, context: makeContext(routes: [second, first])) == .matched(routeIndex: 2, scope: .organization("ios")))
+    }
+
+    @Test(arguments: [false, true])
+    func aJobGoesToTheRouteThatBootsOnDemandWhenAnotherEntryKeepsTheSameTypeWarm(warmFirst: Bool) throws {
+        let warm = """
+          - name: warm-token
+            appId: 42
+            privateKeyPath: /tmp/work.pem
+            organizations: [ios]
+            registration: token
+            overrides: [{ runnerType: mac, warm: 1 }]
+
+        """
+        let onDemand = """
+          - { name: on-demand, appId: 42, privateKeyPath: /tmp/work.pem, organizations: [ios] }
+
+        """
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, maxRunners: 2, vm: { source: { type: local, name: golden }, guest: macos } }
+        github:
+
+        """ + (warmFirst ? warm + onDemand : onDemand + warm))
+        let context = makeContext(config: config, entries: [0, 1], repositories: [repositoryInfo("ios/app", id: 10)])
+        let booting = try #require(context.routes.first { $0.onDemand })
+        let kept = try #require(context.routes.first { !$0.onDemand })
+        #expect(booting.labels == kept.labels)
+
+        let job = queuedJob(["self-hosted", "macOS"])
+        #expect(JobRouting.match(job, context: context) == .matched(routeIndex: booting.index, scope: .organization("ios")))
+        #expect(JobRouting.servingRoutes(job, context: context) == [booting.index, kept.index])
     }
 
     @Test func aJobWithoutLabelsOrWithOtherLabelsIsNotMatched() {

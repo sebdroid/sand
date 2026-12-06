@@ -278,6 +278,29 @@ struct RouteTableTests {
         #expect(runner.config.stopAfter == nil)
     }
 
+    @Test func aTargetSeveralEntriesListIsShownWithTheEntryThatBootsForIt() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos } }
+          - { name: box, vm: { source: { type: local, name: other }, guest: macos } }
+        github:
+          - { name: burst, appId: 1, privateKeyPath: /k.pem, organizations: [ios, platform], offers: [box] }
+          - { name: steady, appId: 1, privateKeyPath: /k.pem, organizations: [IOS], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: other, appId: 1, privateKeyPath: /k.pem, organizations: [platform], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: night, appId: 3, privateKeyPath: /k3.pem, organizations: [tools], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: day, appId: 4, privateKeyPath: /k4.pem, organizations: [tools], offers: [box], overrides: [{ runnerType: box, warm: 1 }] }
+        """).path)
+
+        let lines = RouteTable.lines(config, routes: config.routes())
+        let start = try #require(lines.firstIndex(of: "shared targets"))
+        #expect(Array(lines[start...].prefix(4)) == [
+            "shared targets",
+            "  ios on github.com       burst boots VMs for its jobs; steady keeps warm runners only",
+            "  platform on github.com  burst boots VMs for its jobs; other keeps warm runners only",
+            "  tools on github.com     no entry boots VMs for its jobs; night and day keep warm runners only",
+        ])
+    }
+
     @Test func warmTypeVMsAreNumberedPerTypeOverTheWholeFile() throws {
         let config = try Config.load(path: writeTempFile(contents: """
         runnerTypes:

@@ -159,13 +159,85 @@ struct RunnerTypesValidatorTests {
         #expect(found.contains("github repos: organizations[1]: 'acme/app' is not an organization name; list repositories under repositories."))
         #expect(found.contains("github repos: repositories[0]: 'tool' must be owner/name."))
         #expect(found.contains("github repos: repository 'acme/web' belongs to the listed organization acme; its jobs get a repository runner."))
-        #expect(found.contains("github again: organization 'ACME' on https://github.com is also listed in github repos; a target belongs to one github entry."))
-        #expect(found.contains("github again: repository 'other/web' on https://github.com is also listed in github repos; a target belongs to one github entry."))
+        let bothBoot = "and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry."
+        #expect(found.contains("github again: organization 'ACME' on https://github.com is also listed in github repos, \(bothBoot)"))
+        #expect(found.contains("github again: repository 'other/web' on https://github.com is also listed in github repos, \(bothBoot)"))
         #expect(found.contains("github[3]: name must not be empty when set."))
         #expect(found.contains("github[3]: appId must be greater than 0."))
         #expect(found.contains("github[3]: runnerGroup must not be empty when set."))
         #expect(found.contains("github[3]: maxRunners must be greater than 0."))
         #expect(found.contains("github[3]: offers is empty, so this server offers no runner types; leave it out to offer every type."))
+    }
+
+    @Test func aSecondEntryWithTheSameAppMayKeepWarmRunnersOnATargetTheFirstBootsFor() throws {
+        let found = try messages(types + """
+        github:
+          - { name: burst, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+          - name: steady
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [ACME]
+            registration: token
+            offers: [macos-27]
+            overrides: [{ runnerType: macos-27, warm: 1 }]
+        """)
+        #expect(found == ["github steady: registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."])
+    }
+
+    @Test func entriesWithDifferentAppsMayShareATargetWhereNoneBootsOnDemand() throws {
+        let found = try messages(types + """
+        github:
+          - { name: one, appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [macos-27], overrides: [{ runnerType: macos-27, warm: 1 }] }
+          - { name: two, appId: 2, privateKeyPath: KEY, organizations: [acme], offers: [macos-26], overrides: [{ runnerType: macos-26, warm: 1 }] }
+        """)
+        #expect(found == ["runnerType macos-15: no github entry offers it."])
+    }
+
+    @Test func aTargetThatOneEntryBootsForTakesNoWarmRunnersOfAnotherApp() throws {
+        let found = try messages(types + """
+        github:
+          - { name: steady, appId: 2, privateKeyPath: KEY, organizations: [acme], offers: [macos-27], overrides: [{ runnerType: macos-27, warm: 1 }] }
+          - { name: burst, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+          - { name: more, appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [macos-15] }
+        """)
+        #expect(found == [
+            "github more: organization 'acme' on https://github.com is also listed in github burst, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry.",
+            "github steady: organization 'acme' on https://github.com is also listed in github burst, which boots VMs on demand for it with another App; sand reads each App's queue on its own and would not count this entry's warm runners for those jobs, so use the same App here, or list the target in one entry.",
+        ])
+    }
+
+    @Test func anOrganizationOfOneAppSharesItsRepositoriesThatAnotherAppLists() throws {
+        let otherAppWarm = try messages(types + """
+        github:
+          - { name: org, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+          - { name: repo, appId: 2, privateKeyPath: KEY, repositories: [acme/app], offers: [macos-27], overrides: [{ runnerType: macos-27, warm: 1 }] }
+        """)
+        #expect(otherAppWarm == [
+            "github repo: repository 'acme/app' on https://github.com is also served by github org through its organization, which boots VMs on demand for it with another App; sand reads each App's queue on its own and would not count this entry's warm runners for those jobs, so use the same App here, or list the target in one entry.",
+        ])
+
+        let bothBoot = try messages(types + """
+        github:
+          - { name: repo, appId: 2, privateKeyPath: KEY, repositories: [acme/app], offers: [macos-27] }
+          - { name: org, appId: 1, privateKeyPath: KEY, organizations: [ACME], offers: [macos-26, macos-15] }
+        """)
+        #expect(bothBoot == [
+            "github org: repository 'acme/app' on https://github.com, whose organization this entry lists, is also listed in github repo, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry.",
+        ])
+
+        let sameApp = try messages(types + """
+        github:
+          - { name: org, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+          - { name: repo, appId: 1, privateKeyPath: KEY, repositories: [acme/app], offers: [macos-27] }
+        """)
+        #expect(sameApp.isEmpty)
+
+        let warmOnly = try messages(types + """
+        github:
+          - { name: org, appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [macos-26], overrides: [{ runnerType: macos-26, warm: 1 }] }
+          - { name: repo, appId: 2, privateKeyPath: KEY, repositories: [acme/app], offers: [macos-27], overrides: [{ runnerType: macos-27, warm: 1 }] }
+        """)
+        #expect(warmOnly == ["runnerType macos-15: no github entry offers it."])
     }
 
     @Test func warmLinesNeedOneTargetAndRoomUnderEveryCap() throws {

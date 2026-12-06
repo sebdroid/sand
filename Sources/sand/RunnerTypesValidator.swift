@@ -150,7 +150,6 @@ extension ConfigValidator {
     private func validateServers(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var names: [String: String] = [:]
-        var targetOwners: [String: String] = [:]
         let knownTypes = Self.list(config.runnerTypes.map(\.name))
         for (index, server) in config.github.enumerated() {
             let label = config.githubLabel(index)
@@ -171,10 +170,8 @@ extension ConfigValidator {
             if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, prefix: nil, issues: &serverIssues) {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }
-            var host: GitHubHost?
             do {
-                host = try GitHubHost(serverUrl: server.serverUrl)
-                if host?.webURL.hasPrefix("http://") == true {
+                if try GitHubHost(serverUrl: server.serverUrl).webURL.hasPrefix("http://") {
                     serverIssues.append(.init(severity: .warning, message: "serverUrl uses http; the GitHub App token and the runner configs are sent unencrypted."))
                 }
             } catch {
@@ -199,18 +196,6 @@ extension ConfigValidator {
                 }
                 if organizations.contains(parts[0].lowercased()) {
                     serverIssues.append(.init(severity: .warning, message: "repository '\(repository)' belongs to the listed organization \(parts[0]); its jobs get a repository runner."))
-                }
-            }
-            if let host {
-                for (kind, targets) in [("organization", server.organizations), ("repository", server.repositories)] {
-                    for target in targets {
-                        let key = "\(host.webURL) \(kind) \(target.lowercased())"
-                        if let other = targetOwners[key] {
-                            error("\(kind) '\(target)' on \(host.webURL) is also listed in \(other); a target belongs to one github entry.")
-                        } else {
-                            targetOwners[key] = label
-                        }
-                    }
                 }
             }
             if let runnerGroup = server.runnerGroup {
@@ -257,6 +242,39 @@ extension ConfigValidator {
                 }
             }
             issues.append(contentsOf: serverIssues.map { $0.labelled(label) })
+        }
+        issues.append(contentsOf: validateSharedTargets(config, routes: routes))
+        return issues
+    }
+
+    // Two entries that boot VMs on demand for one target would both boot for its jobs. One App's demand client never
+    // reads another App's warm runners as supply, so beside an entry that boots on demand only the same App may stay.
+    private func validateSharedTargets(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        for shared in config.sharedTargets(routes: routes) {
+            guard let booting = shared.onDemand.first else {
+                continue
+            }
+            func place(_ index: Int) -> String {
+                let server = config.github[index]
+                let written = (shared.kind == .organization ? server.organizations : server.repositories).first { $0.lowercased() == shared.target.lowercased() }
+                let own = shared.throughOrganization.contains(index) ? ", whose organization this entry lists," : ""
+                let other = shared.throughOrganization.contains(booting) ? "served by \(config.githubLabel(booting)) through its organization" : "listed in \(config.githubLabel(booting))"
+                return "\(shared.kind.rawValue) '\(written ?? shared.target)' on \(shared.webURL)\(own) is also \(other)"
+            }
+            for index in shared.onDemand.dropFirst() {
+                issues.append(.init(
+                    severity: .error,
+                    message: "\(place(index)), and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry."
+                ).labelled(config.githubLabel(index)))
+            }
+            let app = config.github[booting].app
+            for index in shared.entries where !shared.onDemand.contains(index) && config.github[index].app != app {
+                issues.append(.init(
+                    severity: .error,
+                    message: "\(place(index)), which boots VMs on demand for it with another App; sand reads each App's queue on its own and would not count this entry's warm runners for those jobs, so use the same App here, or list the target in one entry."
+                ).labelled(config.githubLabel(index)))
+            }
         }
         return issues
     }
