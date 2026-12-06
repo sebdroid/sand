@@ -191,6 +191,7 @@ struct OnDemandSchedulerTests {
 
         f.manual.advance(by: .seconds(5))
         await f.scheduler.step()
+        try await f.settlePolls()
         #expect(await f.phase("linux-od2") == nil)
 
         f.demand.setJobs([])
@@ -1091,12 +1092,12 @@ struct OnDemandSchedulerTests {
 
         await f.scheduler.step()
         try await f.waitFor("one boot") { await f.phase(Self.od1) != nil }
-        try await f.settlePolls()
         await f.scheduler.step()
+        try await f.waitFor("job 7002 to wait for a slot") { f.lines.count("no free macOS slot (held by ") >= 1 }
+        try await f.settlePolls()
 
         #expect(await f.phase(Self.od2) == nil)
         #expect(await f.slots.holders().contains(.foreign("by-hand")))
-        #expect(f.lines.count("no free macOS slot (held by ") >= 1)
 
         try await Tart(processRunner: f.host, logger: Logger(label: "test", minimumLevel: .critical)).stop(name: "by-hand")
         try await f.advance(.seconds(5))

@@ -44,15 +44,14 @@ struct OnDemandMemoryTests {
         let second = f.job(7002, queuedFor: 30, labels: Self.linuxLabels)
         f.demand.setJobs([first, second])
 
+        let waiting = "job 7002: needs 4.2 GB for linux on work (ios), but 1.8 GB of the 6 GB for guests is free (linux-od1 4.2 GB)"
         await f.scheduler.step()
         try await f.waitFor("the first boot") { f.sessions.count == 1 }
-        try await f.settlePolls()
         await f.scheduler.step()
         await f.scheduler.step()
+        try await f.waitFor("a second pass on job 7002") { f.lines.lines.contains { $0.contains("[debug]") && $0.contains(waiting) } }
 
-        let waiting = "job 7002: needs 4.2 GB for linux on work (ios), but 1.8 GB of the 6 GB for guests is free (linux-od1 4.2 GB)"
         #expect(f.lines.lines.filter { $0.contains("[info]") && $0.contains(waiting) }.count == 1)
-        #expect(f.lines.lines.filter { $0.contains("[debug]") && $0.contains(waiting) }.count >= 1)
 
         f.sessions.session(1).print("√ Listening for Jobs")
         f.sessions.session(1).print("Running job: build")
@@ -100,16 +99,19 @@ struct OnDemandMemoryTests {
         try f.writeMemorySize(vm: "golden", mb: 4096, os: "linux")
         f.demand.setJobs([f.job(7001, labels: Self.linuxLabels)])
 
+        let lines = f.lines
+        let busyLines = { @Sendable in
+            lines.lines.filter { $0.contains("job 7001: needs 4.2 GB for linux on work (ios), but ") && $0.contains("in use outside sand's guests on this Mac") }
+        }
+
         await f.scheduler.step()
-        try await f.settlePolls()
-        await f.scheduler.step()
+        try await f.waitFor("job 7001 to wait") { busyLines().contains { $0.contains("but 5.9 GB is in use outside") } }
         reading.set(outsideMb: 6100)
         await f.scheduler.step()
+        try await f.waitFor("a pass that reads the drifted figure") { busyLines().contains { $0.contains("but 6 GB is in use outside") } }
 
-        let waiting = "job 7001: needs 4.2 GB for linux on work (ios), but "
-        let busy = f.lines.lines.filter { $0.contains(waiting) && $0.contains("in use outside sand's guests on this Mac") }
+        let busy = busyLines()
         #expect(busy.filter { $0.contains("[info]") }.count == 1)
-        #expect(busy.filter { $0.contains("[debug]") }.count >= 1)
         #expect(busy.first { $0.contains("[info]") }?.hasSuffix("job 7001: needs 4.2 GB for linux on work (ios), but 5.9 GB is in use outside sand's guests on this Mac, which leaves 2.1 GB for guests now with host.memory.reserve 2 GB on top; it waits until that drops") == true)
         #expect(busy.contains { $0.contains("[debug]") && $0.contains("but 6 GB is in use outside") })
         #expect(f.log.count("tart clone") == 0)
@@ -131,16 +133,20 @@ struct OnDemandMemoryTests {
         try f.writeMemorySize(vm: "golden", mb: 4096, os: "linux")
         f.demand.setJobs([f.job(7001, queuedFor: 60, labels: Self.linuxLabels), f.job(7002, queuedFor: 30, labels: Self.linuxLabels)])
 
+        let lines = f.lines
+        let waiting = { @Sendable in
+            lines.lines.filter { $0.contains("job 7002: needs 4.2 GB for linux on work (ios), but ") && $0.contains("in use outside sand's guests; linux-od1 4.2 GB)") }
+        }
+
         await f.scheduler.step()
-        try await f.waitFor("the first boot") { f.sessions.count == 1 }
-        try await f.settlePolls()
         await f.scheduler.step()
+        try await f.waitFor("job 7002 to wait beside linux-od1") { waiting().contains { $0.contains("but 2.8 GB of the 7 GB for guests now is free") } }
         reading.set(outsideMb: 1300)
         await f.scheduler.step()
+        try await f.waitFor("a pass that reads the drifted figure") { waiting().contains { $0.contains("but 2.5 GB of the 6.7 GB for guests now is free") } }
 
-        let waiting = f.lines.lines.filter { $0.contains("job 7002: needs 4.2 GB for linux on work (ios), but ") && $0.contains("in use outside sand's guests; linux-od1 4.2 GB)") }
-        #expect(waiting.filter { $0.contains("[info]") }.count == 1)
-        #expect(waiting.contains { $0.contains("[debug]") && $0.contains("but 2.5 GB of the 6.7 GB for guests now is free") })
+        #expect(waiting().filter { $0.contains("[info]") }.count == 1)
+        #expect(waiting().contains { $0.contains("[debug]") && $0.contains("but 2.5 GB of the 6.7 GB for guests now is free") })
         #expect(f.lines.count("in use outside sand's guests on this Mac") == 0)
     }
 
@@ -205,6 +211,8 @@ struct OnDemandMemoryTests {
         try await f.advance(.seconds(31))
         try await f.waitFor("both stops") { f.lines.count("stop linux-od") == 2 }
         #expect(f.lines.count("boot macos-27") == 0)
+        try await f.waitForVetoWindow("linux-od1")
+        try await f.waitForVetoWindow("linux-od2")
         try await f.advance(.seconds(11))
         try await f.waitFor("the macOS boot") { f.lines.count("boot macos-27 on work (ios) for job 7003") == 1 }
 

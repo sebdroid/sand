@@ -178,10 +178,9 @@ struct OnDemandCoresTests {
 
         await f.scheduler.step()
         try await f.waitFor("the first clone") { f.log.count("tart clone") == 1 }
-        try await f.settlePolls()
         await f.scheduler.step()
+        try await f.waitFor("job 7002 to wait for cores") { f.lines.count("job 7002: needs 4 cores for linux on work (ios), but 2 of the 6 cores for guests are free (linux-od1 4)") >= 1 }
 
-        #expect(f.lines.count("job 7002: needs 4 cores for linux on work (ios), but 2 of the 6 cores for guests are free (linux-od1 4)") >= 1)
         #expect(f.lines.count("for guests left") == 0)
         #expect(await memory.view().holders.map(\.cores) == [4])
     }
