@@ -38,6 +38,8 @@ final class CycleRig: Sendable {
     let free = Box<Int64>(1_000_000_000_000)
     let answers = Box<[String: FakeVMHost.ExecHandler]>([:])
     let guest: DetachedGuest
+    // Every tart command the fake host ran, in order, as `tart <subcommand> <vm>`.
+    let events = EventLog()
     let steps = Box<[String]>([])
     let renamings = Box<[String]>([])
     let facts: ImageFactsStore
@@ -50,6 +52,10 @@ final class CycleRig: Sendable {
 
     var builderVM: String {
         ToolCacheBuildSpec.builderVM(image: image)
+    }
+
+    var sealerVM: String {
+        ToolCacheBuildSpec.sealerVM(builder: builderVM)
     }
 
     // host.caches.tools, under which the built-in github's image is this rig's image.
@@ -73,7 +79,7 @@ final class CycleRig: Sendable {
         tartHome = try TemporaryFolders.make("tart")
         jobFolder = try TemporaryFolders.make("jobfolder")
         facts = ImageFactsStore(directory: try TemporaryFolders.make("images"), sandVersion: "test")
-        host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: tartHome)
+        host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: tartHome, log: events)
         diskutil = FakeDiskutil(next: host)
         data = GitHubToolData()
         data.answerDownloads()
@@ -104,7 +110,10 @@ final class CycleRig: Sendable {
             if let answer = answers.get["shutdown -h now"] {
                 return try await answer(call)
             }
-            host.place(ToolCacheBuildSpec.builderVM(image: image), running: false)
+            let builder = ToolCacheBuildSpec.builderVM(image: image)
+            for vm in [builder, ToolCacheBuildSpec.sealerVM(builder: builder)] where host.isRunning(vm) {
+                host.place(vm, running: false)
+            }
             return succeeded()
         }
         spec = ToolCacheBuildSpec(.built(image, definition: toolCache))!
@@ -283,7 +292,8 @@ struct ToolCacheBuildCycleTests {
         #expect(lock.python == .init(pip: "25.1", certifi: "2025.1.31"))
         #expect(lock.writer.config == "/etc/sand.yml")
         #expect(rig.lines.count("tool cache build: builder VM \(vm) from golden in the macOS slot of slot") == 1)
-        #expect(rig.lines.count("tool cache build: guest shut down cleanly; builder VM deleted") == 1)
+        #expect(rig.lines.count("tool cache build: guest shut down cleanly; builder VM \(vm) deleted") == 1)
+        #expect(!rig.events.entries.contains { $0.contains(rig.sealerVM) })
         #expect(rig.lines.count("tool cache build: done in ") == 1)
     }
 
@@ -345,7 +355,7 @@ struct ToolCacheBuildCycleTests {
     @Test func aScriptRunsAfterTheToolsAndBeforeTheArchiveStepWithTheVolumesFolders() async throws {
         let rig = try CycleRig(toolCache: .init(script: "brew install something"))
         _ = try await rig.build()
-        #expect(rig.stepNames.suffix(5) == ["python", "script", "actions", "checks", "finish"])
+        #expect(rig.stepNames.suffix(6) == ["python", "script", "prepare", "actions", "checks", "finish"])
         let script = try #require(rig.guest.texts.first { $0.contains("brew install something") })
         #expect(script.contains("export RUNNER_TOOL_CACHE="))
         #expect(script.contains("/Volumes/SandToolCache-github/hostedtoolcache"))

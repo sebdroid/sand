@@ -416,28 +416,47 @@ struct ToolCacheSuspendStepTests {
         case unrecorded
     }
 
-    // Left suspended during its steps, or after them at the archive step, and resumed by the next sand.
-    @Test(arguments: ["steps", "actions"], Token.allCases)
-    func aBuilderResumedAfterARestartScansForTheTokenItsStepsWereGivenOrStartsAgain(at step: String, token: Token) async throws {
+    enum Left: String, CaseIterable, Sendable {
+        // Suspended during its steps, and resumed by the next sand.
+        case suspendedInSteps
+        // Stopped for a job while its sealing builder lays the archive folder out, and sealed by the next build.
+        case stoppedInSealing
+    }
+
+    @Test(arguments: Left.allCases, Token.allCases)
+    func theNextBuildScansForTheTokenItsStepsWereGivenOrStartsAgain(left: Left, token: Token) async throws {
         let first = "ghp_firstTok3n"
         let widget = try await WidgetBuild(token: first)
         let rig = widget.rig
         _ = Connections(rig, count: 0)
+        let step = left == .suspendedInSteps ? "steps" : "actions"
         let (reached, gate) = hold(rig, "SAND_TCB_STEP=\(step)") {
             succeeded(step == "steps" ? stepsReport() : "SAND_TCB actions repositories=2 archives=2\n")
         }
         let control = ToolCacheSuspendControl()
         let task = widget.start(control)
-        try await waitUntil("the \(step) step runs and may be suspended") { reached.get && control.blocker == nil }
-        #expect(isSuspended(await control.requestSuspend()))
-        task.cancel()
-        _ = try? await task.value
+        try await waitUntil("the \(step) step runs and may be asked to give its place") { reached.get && control.blocker == nil }
+        switch left {
+        case .suspendedInSteps:
+            #expect(isSuspended(await control.requestSuspend()))
+            task.cancel()
+            _ = try? await task.value
+        case .stoppedInSealing:
+            #expect(await control.requestSuspend() == .stopped(ToolCacheBuildCycle.sealingStop))
+            gate.set(true)
+            await #expect(throws: ToolCacheBuildStopped.self) {
+                try await task.value
+            }
+        }
         gate.set(true)
         let record = try #require(widget.build.record)
-        #expect(record.suspended && record.stepRunning == step)
+        #expect(record.stepRunning == step)
+        #expect(record.suspended == (left == .suspendedInSteps))
+        #expect(record.sealerVM == (left == .stoppedInSealing ? rig.sealerVM : nil))
         #expect(record.stepsTokenSHA256 == ToolCacheBuildSpec.sha256Hex(Data(first.utf8)))
         #expect(try !String(contentsOfFile: rig.files.buildRecord, encoding: .utf8).contains(first))
         let share = try #require(record.share)
+        let clones = rig.host.callCount("tart clone")
 
         switch token {
         case .same:
@@ -457,13 +476,14 @@ struct ToolCacheSuspendStepTests {
         let steps = rig.guest.steps.filter { $0.id == "steps" }.count
         switch token {
         case .same:
-            #expect(rig.lines.count("tool cache build of widget resumed after ") == 1)
+            #expect(rig.lines.count("tool cache build of widget resumed after ") == (left == .suspendedInSteps ? 1 : 0))
             #expect(rig.lines.count("starts again from an empty image") == 0)
             #expect(widget.deliveries == 1)
             #expect(widget.scans == [ToolCacheBuildCycle.tokenPatterns(first)])
-            #expect(rig.host.callCount("tart clone") == 1)
+            // Only the sealing builder is cloned again.
+            #expect(rig.host.callCount("tart clone") == clones + 1)
             // A finished steps step is not run again; one the builder was suspended in is attached to again.
-            #expect(steps == (step == "steps" ? 2 : 1))
+            #expect(steps == (left == .suspendedInSteps ? 2 : 1))
         case .another, .none, .unrecorded:
             let held = switch token {
             case .another: "host.caches.dotComTokenPath has held another token since its steps ran"
@@ -471,7 +491,7 @@ struct ToolCacheSuspendStepTests {
             default: "host.caches.dotComTokenPath no longer holds the token its steps were given"
             }
             #expect(rig.lines.count("[warning] host.slot tool cache build of widget: \(held), so the token scan could not look for the right one; the build starts again from an empty image") == 1)
-            #expect(rig.host.callCount("tart clone") == 2)
+            #expect(rig.host.callCount("tart clone") == clones + 2)
             #expect(!FileManager.default.fileExists(atPath: share))
             #expect(widget.scans == (token == .another ? [ToolCacheBuildCycle.tokenPatterns("ghp_secondTok3n")] : []))
         }

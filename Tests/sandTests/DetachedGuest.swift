@@ -35,6 +35,8 @@ final class DetachedGuest: Sendable {
 
     static let pid: Int32 = 4242
     private let state = Mutex(State())
+    // Runs as sand ends what a step left in its process group, before the guest answers.
+    let groupStopping = Mutex<(@Sendable () async -> Void)?>(nil)
 
     init(host: FakeVMHost, answer: @escaping Answer) {
         host.onExecCommand("base64 -d > \"$d/$n.sh\"") { [self] remote, _ in
@@ -99,6 +101,9 @@ final class DetachedGuest: Sendable {
         host.onExecCommand("kill -TERM --") { [self] remote, _ in
             let pid = Self.command(remote).split(separator: "\n").first.flatMap { Int32($0.dropFirst("p=".count)) } ?? 0
             state.withLock { $0.groupStops.append(pid) }
+            if let stopping = groupStopping.withLock({ $0 }) {
+                await stopping()
+            }
             return succeeded()
         }
         for subcommand in ["stop", "delete"] {

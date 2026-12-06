@@ -927,6 +927,7 @@ final class ToolCacheSuspendControl: Sendable {
         var ended = false
         var running: (@Sendable () -> Double)?
         var notNowSince: ContinuousClock.Instant?
+        var sealing = false
     }
 
     private let state = Mutex(State())
@@ -947,6 +948,18 @@ final class ToolCacheSuspendControl: Sendable {
 
     func setBlocker(_ reason: String?) {
         state.withLock { $0.blocker = reason }
+    }
+
+    // The build moved on to its sealing builder, which a request stops part way rather than suspends.
+    func seals() {
+        state.withLock { current in
+            current.blocker = nil
+            current.sealing = true
+        }
+    }
+
+    var isSealing: Bool {
+        state.withLock { $0.sealing }
     }
 
     var isSuspended: Bool {

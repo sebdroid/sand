@@ -239,8 +239,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         guard let reason = control.blocker ?? build.refused.flatMap({ now - $0.at < Self.waitingJobRepeat ? $0.reason : nil }) else {
             underWay?.build?.asking = true
+            let what = control.isSealing ? "stops the sealing part way" : "suspends the build"
             for job in jobs where !build.notNow {
-                logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name) while sand suspends the build")
+                logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name) while sand \(what)")
             }
             Task {
                 let answer = await control.requestSuspend()

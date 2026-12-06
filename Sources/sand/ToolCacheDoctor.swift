@@ -80,7 +80,8 @@ struct ToolCacheDoctor: Sendable {
         let record = ToolCacheBuildRecord.read(files.buildRecord)
         if let holder, building {
             let suspended = record.flatMap { $0.suspended ? $0.suspendedAt : nil }.map { ", suspended since \(Self.date($0))" } ?? ""
-            lines.append("\(prefix) a build is running in pid \(holder.pid) (builder VM \(holder.builderVM), started \(Self.date(holder.since))\(suspended))")
+            let builder = record?.sealerVM.map { "sealing builder VM \($0)" } ?? "builder VM \(holder.builderVM)"
+            lines.append("\(prefix) a build is running in pid \(holder.pid) (\(builder), started \(Self.date(holder.since))\(suspended))")
         } else if let identity = toolCacheFileIdentity(image) {
             switch ToolCacheLock.read(files.lockFile) {
             case .missing:
@@ -138,7 +139,9 @@ struct ToolCacheDoctor: Sendable {
                 lines.append("\(prefix) the builder \(suspended.builderVM) is suspended at \(suspended.stepRunning ?? "a step boundary")\(since) (\(suspended.suspends) suspends, \(total) suspended in all), with \(URL(fileURLWithPath: suspended.newImage).lastPathComponent) and its saved state on disk; the next start resumes it\(otherwise)")
             } else if let kept {
                 let left = "\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent)"
-                if let halfWritten = spec.halfWritten {
+                if kept.sealerVM != nil {
+                    lines.append("\(left) after the builder that ran \(spec.operatorSteps) ended; the next build seals it in a fresh builder without running \(spec.operatorSteps) again")
+                } else if let halfWritten = spec.halfWritten {
                     lines.append("\(left); the next build starts again from an empty image, because \(halfWritten), and keeps the downloads")
                 } else {
                     lines.append("\(left) with \(kept.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps done; the next build picks it up from its build record")

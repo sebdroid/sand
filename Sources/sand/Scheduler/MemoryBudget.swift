@@ -232,7 +232,7 @@ actor MemoryBudget {
     // Running VMs sand did not start, with their sizes. They hold back on-demand boots only.
     func setForeign(_ sizes: [String: Int], cores: [String: Int] = [:]) {
         let heldNames = Set(held.map(\.holder.name))
-        foreign = sizes.filter { !heldNames.contains($0.key) }
+        foreign = sizes.filter { !heldNames.contains(ToolCacheBuildSpec.placeName(of: $0.key)) }
         foreignCores = cores.filter { foreign[$0.key] != nil }
     }
 

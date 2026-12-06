@@ -223,7 +223,7 @@ private final class BuilderTree {
 
     @discardableResult
     /// `changeCopy` runs once the copy of the share is in place, as a script that runs before the step could change it.
-    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999", mountVirtiofs: String = "exit 1", changeCopy: (BuilderTree) throws -> Void = { _ in }) async throws -> Result {
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999", mountVirtiofs: String = "exit 1", volumes: Int = 1, changeCopy: (BuilderTree) throws -> Void = { _ in }) async throws -> Result {
         if writesShare {
             try writeShare()
         }
@@ -246,12 +246,15 @@ private final class BuilderTree {
               "apfs resizeContainer") echo \(afterResizeKB) > '\(freeFile.path)' ;;
               "info -plist") echo store-plist ;;
               "list -plist") echo list-plist ;;
+              "apfs list") echo apfs-plist ;;
             esac
             \(diskutil)
             """)
         let plutilStub = try stub("plutil", """
             case "$2" in
               APFSPhysicalStores.0.APFSPhysicalStore) echo disk0s2 ;;
+              APFSContainerReference) echo disk5 ;;
+              Containers.0.Volumes) echo \(volumes) ;;
               AllDisksAndPartitions.0.Size) echo \(diskBytes) ;;
               AllDisksAndPartitions.0.Partitions) echo \(partitions.count) ;;
               AllDisksAndPartitions.0.Partitions.*.Size) echo 1000 ;;
@@ -316,6 +319,7 @@ struct ToolCacheBuilderScriptTests {
     @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
         #expect(ToolCacheBuilderGuest.command(.tool, name: "legacy", line: 3).hasPrefix("SAND_TCB_STEP=tool\nSAND_TCB_NAME=legacy\nSAND_TCB_LINE=3\nset -u\n"))
         #expect(ToolCacheBuilderGuest.command(.actions, name: "legacy", lists: .init(actions: "aa", archives: "bb")).hasPrefix("SAND_TCB_STEP=actions\nSAND_TCB_NAME=legacy\nSAND_TCB_ACTIONS_SHA=aa\nSAND_TCB_ARCHIVES_SHA=bb\nset -u\n"))
+        #expect(ToolCacheBuilderGuest.command(.prepare, name: "legacy", seal: true, filesSum: "ab12").hasPrefix("SAND_TCB_STEP=prepare\nSAND_TCB_NAME=legacy\nSAND_TCB_SEAL=1\nSAND_TCB_FILES_SHA=ab12\nset -u\n"))
         #expect(ToolCacheBuilderGuest.userScript("make tools", name: "legacy").hasSuffix("export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE='/Volumes/SandToolCache-legacy/actionarchivecache'\nmake tools"))
     }
 
@@ -493,6 +497,125 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.exitCode == 15)
         #expect(result.stderr == "SandToolCache-legacy did not pass diskutil verifyVolume: error: invalid extent\n")
         #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil verifyVolume SandToolCache-legacy"))
+    }
+
+    // MARK: The sealing builder
+
+    @Test func aSealingPrepareTakesTheVolumeTheStepsFilledAndChecksItOnlyAfterAStop() async throws {
+        let t = try BuilderTree()
+        try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete"))
+        try t.file(t.volume.appendingPathComponent(".sand-tool-cache"), "1\n")
+        t.extraEnvironment["SAND_TCB_SEAL"] = "1"
+        let sealing = try await t.run("prepare")
+        #expect(sealing.exitCode == 0, "\(sealing.stderr)")
+        #expect(!t.recordedCalls.contains { $0.contains("verifyVolume") })
+
+        t.extraEnvironment["SAND_TCB_PICKUP"] = "1"
+        let pickedUp = try await t.run("prepare")
+        #expect(pickedUp.exitCode == 0, "\(pickedUp.stderr)")
+        #expect(t.recordedCalls.contains("diskutil verifyVolume SandToolCache-legacy"))
+    }
+
+    // The volume the steps filled could hold a folder that mounts where the share would, so the sealing builder takes
+    // only the share whose files.sha256 sand wrote.
+    @Test func aSealingPrepareTakesOnlyTheShareWhoseListOfSumsSandWrote() async throws {
+        let t = try BuilderTree()
+        t.extraEnvironment["SAND_TCB_SEAL"] = "1"
+        t.extraEnvironment["SAND_TCB_FILES_SHA"] = String(repeating: "0", count: 64)
+        let other = try await t.run("prepare")
+        #expect(other.exitCode == ToolCacheBuilderGuest.Exit.copy.rawValue)
+        #expect(other.stderr == "the copy of the share does not match what sand wrote: its files.sha256 is not the one sand wrote\n")
+
+        t.extraEnvironment["SAND_TCB_FILES_SHA"] = try t.sha(t.share.appendingPathComponent(ToolCacheBuilderGuest.filesList))
+        let same = try await t.run("prepare")
+        #expect(same.exitCode == 0, "\(same.stderr)")
+    }
+
+    // A second volume would reach every job guest without the token scan.
+    @Test(arguments: [1, 2])
+    func aSealingPrepareRefusesAnImageWhoseContainerHoldsAnotherVolume(volumes: Int) async throws {
+        let t = try BuilderTree()
+        t.extraEnvironment["SAND_TCB_SEAL"] = "1"
+        let result = try await t.run("prepare", volumes: volumes)
+        #expect(t.recordedCalls.contains("diskutil info -plist SandToolCache-legacy"))
+        #expect(t.recordedCalls.contains("diskutil apfs list -plist disk5"))
+        if volumes == 1 {
+            #expect(result.exitCode == 0, "\(result.stderr)")
+        } else {
+            #expect(result.exitCode == ToolCacheBuilderGuest.Exit.volumes.rawValue)
+            #expect(result.stderr == "the APFS container disk5 of SandToolCache-legacy holds 2 volumes, and a cache image holds its own alone\n")
+        }
+    }
+
+    @Test func aFirstBuildersPrepareDoesNotLookAtTheContainer() async throws {
+        let t = try BuilderTree()
+        let result = try await t.run("prepare", volumes: 2)
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!t.recordedCalls.contains { $0.contains("apfs list") })
+    }
+
+    @Test func aPrepareWritesNothingThroughALinkAStepLeftOnTheVolume() async throws {
+        let t = try BuilderTree()
+        let outsideFolder = t.root.appendingPathComponent("outside-folder")
+        let outsideFile = t.root.appendingPathComponent("outside-file")
+        try FileManager.default.createDirectory(at: outsideFolder, withIntermediateDirectories: true)
+        try t.file(outsideFile, "kept")
+        try FileManager.default.createSymbolicLink(at: t.volume.appendingPathComponent(".fseventsd"), withDestinationURL: outsideFolder)
+        try FileManager.default.createSymbolicLink(at: t.volume.appendingPathComponent(".metadata_never_index"), withDestinationURL: outsideFile)
+        t.extraEnvironment["SAND_TCB_SEAL"] = "1"
+
+        let result = try await t.run("prepare")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outsideFolder.path).isEmpty)
+        #expect(t.read(outsideFile) == "kept")
+        #expect(t.target(t.volume.appendingPathComponent(".fseventsd")) == nil)
+        #expect(t.target(t.volume.appendingPathComponent(".metadata_never_index")) == nil)
+        #expect(t.exists(t.volume.appendingPathComponent(".fseventsd/no_log")))
+    }
+
+    // What the steps left on the volume is read and followed, never run: every command the end steps call that a step
+    // could have put on the volume would leave a mark, and the marker never goes through a link a step left.
+    @Test func theEndStepsRunNothingFromTheVolumeAndWriteTheMarkerIntoAFileOfItsOwn() async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
+        let marks = t.root.appendingPathComponent("marks")
+        let commands = [
+            "awk", "base64", "basename", "cat", "comm", "cp", "cut", "date", "dirname", "du", "find", "grep", "head", "id", "ls", "mkdir", "mv", "perl", "printf",
+            "readlink", "rm", "sed", "shasum", "sort", "sync", "tail", "tar", "touch", "tr", "wc",
+        ]
+        let folders = [t.volume.appendingPathComponent("bin"), t.toolCache.appendingPathComponent("Widget/1.0/arm64/bin"), t.volume]
+        for folder in folders {
+            for command in commands {
+                try t.file(folder.appendingPathComponent(command), "#!/bin/sh\necho \(command) >> '\(marks.path)'\n", executable: true)
+            }
+        }
+        try t.file(t.toolCache.appendingPathComponent("Widget/1.0/arm64.complete"))
+        let outside = t.root.appendingPathComponent("outside")
+        try t.file(outside, "kept")
+        try FileManager.default.createSymbolicLink(at: t.volume.appendingPathComponent(".sand-tool-cache.tmp"), withDestinationURL: outside)
+        try FileManager.default.createDirectory(at: t.volume.appendingPathComponent(".sand-tool-cache"), withIntermediateDirectories: true)
+        let bin = t.volume.appendingPathComponent("bin").path
+        try t.file(t.share.appendingPathComponent(ToolCacheBuilderGuest.checksList), "command.make \(Data("/bin/make".utf8).base64EncodedString()) 0\n")
+        try t.file(t.share.appendingPathComponent(ToolCacheBuilderGuest.candidatesList), "c1 \(Data(bin.utf8).base64EncodedString()) 1\n")
+        t.extraEnvironment["PATH"] = folders.map(\.path).joined(separator: ":")
+
+        for step in ["actions", "checks", "finish"] {
+            let result = try await t.run(step)
+            #expect(result.exitCode == 0, "\(step): \(result.stderr)")
+            if step == "checks" {
+                let found = ToolCacheChecks(report: ToolCacheBuilderGuest.Report(stdout: result.stdout))
+                #expect(found.executables["c1"]?.total == commands.count)
+                #expect(found.entries == ["Widget/1.0/arm64"])
+            }
+        }
+
+        #expect(!t.exists(marks))
+        #expect(t.read(outside) == "kept")
+        let marker = t.volume.appendingPathComponent(".sand-tool-cache")
+        #expect(t.target(marker) == nil)
+        #expect(t.read(marker)?.hasPrefix("1\nuid=") == true)
+        #expect(!t.exists(t.volume.appendingPathComponent(".sand-tool-cache.tmp")))
     }
 
     @Test func theCleanupRemovesWhatAnEarlierBuilderLeftOfTheVersionsThatInstallAgain() async throws {

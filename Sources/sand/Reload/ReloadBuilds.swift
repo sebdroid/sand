@@ -16,7 +16,7 @@ protocol ReloadBuilds: Sendable {
     func releaseHold() async
     // The reload that asked the build to suspend no longer waits for it.
     func noRequestWaits() async
-    // Why a build of the cache of this name stopped part way starts again from an empty image, or nil when it is
+    // Why a build of the cache of this name stopped part way now starts again from an empty image, or nil when it is
     // picked up.
     func startsAgain(_ name: String) async -> String?
     func ended(_ image: String) async -> String

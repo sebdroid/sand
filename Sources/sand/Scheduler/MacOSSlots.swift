@@ -123,9 +123,14 @@ actor MacOSSlots {
         return true
     }
 
-    // Every VM name a slot here stands for.
+    // Every VM name a slot here stands for, a build's sealing builder with its first builder.
     func heldNames() -> Set<String> {
-        Set(held.map(\.name))
+        Set(held.flatMap { holder -> [String] in
+            guard case .builder(let name) = holder else {
+                return [holder.name]
+            }
+            return [name, ToolCacheBuildSpec.sealerVM(builder: name)]
+        })
     }
 
     // A leftover VM of a warm entry that runs at start. It takes the entry's own warm slot when the entry's place in

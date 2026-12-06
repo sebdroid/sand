@@ -2,10 +2,11 @@ import Foundation
 
 // The guest half of a tool cache build: one fixed script per step, started detached so that a lost connection or a
 // stop of sand does not end it in the middle of writing. Nothing from the config goes into it; what to install and run
-// comes from the read-only share sand made (plan.tsv, actions.tsv, checks.list and the steps' steps.json), which the
-// prepare step copies onto the builder's own disk for every later step. Every outside effect comes from a variable with
-// a default, so a test can point the script at a folder of its own: SAND_TCB_ROOT prefixes every absolute path, and
-// sudo, diskutil, mdutil, plutil, mount, df, stat, mount_virtiofs, route and the waits can be replaced.
+// comes from the read-only share sand made (plan.tsv, actions.tsv, checks.list, the steps' steps.json and, for a
+// sealing builder, candidates), which the prepare step copies onto the builder's own disk for every later step. Every
+// outside effect comes from a variable with a default, so a test can point the script at a folder of its own:
+// SAND_TCB_ROOT prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df, stat, mount_virtiofs,
+// route and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
     // In the share: the SHA-256 of each of its files and of each file the archive step lays out, and that step's lines.
@@ -16,6 +17,8 @@ enum ToolCacheBuilderGuest {
     static let shareCheck = "share-check"
     // The commands and ${volume} env values the end-of-build checks resolve, each relative to the volume.
     static let checksList = "checks.list"
+    // In a sealing builder's share: the paths the steps asked for, which the checks resolve too.
+    static let candidatesList = "candidates"
 
     static func volume(for name: String) -> String {
         "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
@@ -49,14 +52,19 @@ enum ToolCacheBuilderGuest {
         case token = 17
         case steps = 18
         case scan = 19
+        case volumes = 20
+        case leftLink = 21
     }
 
     // The cache's name is checked by the config validator to letters, digits and -. pickup marks a prepare step on a
-    // half-built image, and lines are the plan lines the cleanup step clears before they install again. python names
+    // half-built image, seal one in the builder that seals an image the steps and the script filled, with filesSum the
+    // SHA-256 of the files.sha256 sand wrote for it, and lines are the plan lines the cleanup step clears before they
+    // install again. python names
     // the versions sand's own Python step installed, whose entries the checks judge by their own rule: the plan in the
     // builder's copy of the share is written by the same user the steps run as.
     static func command(
-        _ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, lists: ListSums? = nil, scan: Bool = false, python: [String] = []
+        _ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, seal: Bool = false, filesSum: String? = nil, lists: ListSums? = nil,
+        scan: Bool = false, python: [String] = []
     ) -> String {
         var command = "SAND_TCB_STEP=\(step.rawValue)\nSAND_TCB_NAME=\(name)\n"
         if scan {
@@ -78,14 +86,22 @@ enum ToolCacheBuilderGuest {
         if pickup {
             command += "SAND_TCB_PICKUP=1\n"
         }
+        if seal {
+            command += "SAND_TCB_SEAL=1\n"
+        }
+        if let filesSum, !filesSum.isEmpty, filesSum.allSatisfy(\.isHexDigit) {
+            command += "SAND_TCB_FILES_SHA=\(filesSum)\n"
+        }
         return command + script
     }
 
     // The SHA-256 of the two lists the archive step reads. The script runs after prepare checked the copy, as the same
-    // user, so the archive step checks them again against sums that come from sand in the step's own text.
+    // user, so the archive step checks them again against sums that come from sand in the step's own text. files is
+    // that of files.sha256, which ties a sealing builder's copy of the share to what sand wrote.
     struct ListSums: Sendable, Equatable {
         let actions: String
         let archives: String
+        var files = ""
     }
 
     // How long each of diskutil verifyVolume's two tries may take on a half-built image.
@@ -278,8 +294,21 @@ copy_share() {
   while [ ! -f "$S/files.sha256" ] && [ "$waited" -lt "$SHARE_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
   [ -f "$S/files.sha256" ] || stop 7 "the share sand-tool-cache-build did not appear within ${SHARE_WAIT}s"
   rm -rf "$IN" && mkdir -p "$IN" && cp -R "$S/." "$IN/" || stop 14 "cannot copy the share onto the builder's own disk"
+  # In a sealing builder the volume the steps filled could hold a folder that mounts where the share would.
+  if [ -n "${SAND_TCB_FILES_SHA:-}" ] && [ "$(shasum -a 256 "$IN/files.sha256" | cut -d ' ' -f 1)" != "$SAND_TCB_FILES_SHA" ]; then
+    stop 14 "the copy of the share does not match what sand wrote: its files.sha256 is not the one sand wrote"
+  fi
   out=$(cd "$IN" && shasum -a 256 -c files.sha256 2>&1) \
     || stop 14 "the copy of the share does not match what sand wrote: $(printf '%s\n' "$out" | grep -v ': OK$' | head -n 1)"
+}
+
+# A second volume in the image's container would reach every job guest without the token scan, and could mount over
+# the share's folder in a sealing builder, so a cache image holds its own volume alone.
+only_volume() {
+  c=$(limit 30 "$DISKUTIL" info -plist "$VOLUME_NAME" 2> /dev/null | "$PLUTIL" -extract APFSContainerReference raw - 2> /dev/null)
+  [ -n "$c" ] || stop 20 "the APFS container of $VOLUME_NAME cannot be found"
+  n=$(limit 30 "$DISKUTIL" apfs list -plist "$c" 2> /dev/null | "$PLUTIL" -extract Containers.0.Volumes raw - 2> /dev/null)
+  [ "$n" = 1 ] || stop 20 "the APFS container $c of $VOLUME_NAME holds ${n:-an unknown number of} volumes, and a cache image holds its own alone"
 }
 
 prepare() {
@@ -297,17 +326,24 @@ prepare() {
     fi
   fi
   mounted || stop 3 "$VOLUME_NAME did not mount within ${VOLUME_WAIT}s, and diskutil mount $VOLUME_NAME did not mount it"
+  [ "${SAND_TCB_SEAL:-}" = 1 ] && only_volume
   if [ "${SAND_TCB_PICKUP:-}" = 1 ]; then
     if ! out=$(limit "$VERIFY_WAIT" "$DISKUTIL" verifyVolume "$VOLUME_NAME" 2>&1) \
       && ! out=$(limit "$VERIFY_WAIT" "$SUDO" -n "$DISKUTIL" verifyVolume "$VOLUME_NAME" 2>&1); then
       stop 15 "$VOLUME_NAME did not pass diskutil verifyVolume: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)"
     fi
-  elif present "$V/.sand-tool-cache" || present "$TC"; then
+  elif [ "${SAND_TCB_SEAL:-}" != 1 ] && { present "$V/.sand-tool-cache" || present "$TC"; }; then
     stop 4 "$VOLUME_NAME already holds a tool cache, so it is not the empty image sand made"
   fi
   "$SUDO" -n chown "$(id -u):$(id -g)" "$V" > /dev/null 2>&1
   [ "$("$STAT" -f %u "$V")" = "$(id -u)" ] || stop 5 "chown of $V to $(id -un) did not take"
-  # .Spotlight-V100 holds the off setting, so it stays. .fseventsd belongs to root.
+  # .Spotlight-V100 holds the off setting, so it stays. .fseventsd belongs to root. A link a step left under one of
+  # the names written here goes first, so nothing is written through it.
+  for f in "$V/.metadata_never_index" "$V/.fseventsd" "$V/.fseventsd/no_log"; do
+    [ -L "$f" ] || continue
+    rm -f "$f" 2> /dev/null || "$SUDO" -n rm -f "$f" > /dev/null 2>&1
+    [ -L "$f" ] && stop 21 "cannot remove the link a step left at ${f#"$V"/}"
+  done
   "$SUDO" -n "$MDUTIL" -i off "$V" > /dev/null 2>&1
   spotlight=$("$MDUTIL" -s "$V" 2>&1 | tail -n 1 | tr -s ' \t' ' ' | sed 's/^ //')
   touch "$V/.metadata_never_index" 2> /dev/null
@@ -539,7 +575,8 @@ steps() {
 # Before the marker. No tool-cache entry may be a link, nor the folders that hold them: a link could lead out of the
 # volume into the guest's own files, and guests link entries by name without opening them. The one exception is a link
 # in an entry of a Python version sand's own step installed, into the framework that step copied. Every path sand or a
-# step named is resolved after following links. And the volume must hold no copy of the token, plain or in base64.
+# step named is resolved after following links, never run: candidates holds the paths the steps asked for, as sand
+# read them from the steps' report. And the volume must hold no copy of the token, plain or in base64.
 sand_python() { case " ${SAND_TCB_PYTHON:-} " in *" $1 "*) return 0 ;; esac; return 1; }
 into_framework() {
   case $1 in
@@ -569,7 +606,7 @@ checks() {
     a=${c%.complete}
     [ -f "$c" ] && [ -d "$a" ] && say "entry ${a#"$TC"/}"
   done
-  for list in "$IN/checks.list" "$HOME/.sand-tcb/work/candidates"; do
+  for list in "$IN/checks.list" "$IN/candidates"; do
     [ -f "$list" ] || continue
     while read -r id encoded listing; do
       [ -n "$id" ] || continue
@@ -617,7 +654,11 @@ finish() {
     say "size $d $(du -sk "$V/$d" 2> /dev/null | awk '{ print $1 }')"
   done
   say "foreign $(find "$V/hostedtoolcache" "$V/Library" "$V/actionarchivecache" ! -user "$(id -u)" 2> /dev/null | wc -l | tr -d ' ')"
-  # The marker goes last: a volume without it is never taken for a finished one. Line 1 is the layout version.
+  # The marker goes last: a volume without it is never taken for a finished one. Line 1 is the layout version. What a
+  # step left under its names goes first, so the marker is written into a file of its own, never through a link.
+  rm -rf "$V/.sand-tool-cache.tmp" "$V/.sand-tool-cache" 2> /dev/null \
+    || "$SUDO" -n rm -rf "$V/.sand-tool-cache.tmp" "$V/.sand-tool-cache" > /dev/null 2>&1
+  { present "$V/.sand-tool-cache.tmp" || present "$V/.sand-tool-cache"; } && stop 12 "cannot remove what a step left in place of the marker"
   printf '1\nuid=%s\nname=%s\nbuilt=%s\n' "$(id -u)" "$NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$V/.sand-tool-cache.tmp" \
     && mv "$V/.sand-tool-cache.tmp" "$V/.sand-tool-cache" || stop 12 "cannot write the marker"
   sync
@@ -711,6 +752,10 @@ exit 0
             reason = "a setup step failed"
         case .scan:
             reason = "the token scan could not read the whole volume"
+        case .volumes:
+            reason = "the image holds a volume besides the cache's own"
+        case .leftLink:
+            reason = "a step left a link where sand writes on the volume"
         case nil where exitCode == 255:
             reason = "SSH to the builder failed"
         case nil:

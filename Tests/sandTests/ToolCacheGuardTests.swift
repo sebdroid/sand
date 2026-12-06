@@ -129,6 +129,25 @@ struct ToolCacheGuardTests {
         #expect(!FileManager.default.fileExists(atPath: p.files.newImage("abc")))
     }
 
+    @Test func cleanupRemovesTheSealingBuilderAStoppedBuildLeftAndLeavesOneAnotherProcessHolds() async throws {
+        let p = try Place()
+        let sealer = ToolCacheBuildSpec.sealerVM(builder: ToolCacheBuildSpec.builderVM(image: p.image))
+        p.host.place(sealer, running: true)
+        let other = try p.held()
+
+        await p.leftovers.cleanAll(listed: nil)
+
+        #expect(p.host.isListed(sealer))
+        other.release()
+        let held = try p.held()
+        defer { held.release() }
+
+        let removed = await p.leftovers.clean(image: p.image, listed: nil, keep: .claims)
+
+        #expect(!p.host.isListed(sealer))
+        #expect(removed == ["VM \(sealer)"])
+    }
+
     @Test func aBuilderVMNoImageKnowsIsDeletedAtStart() async throws {
         let p = try Place()
         p.host.place("sand-tool-cache-0123456789ab", running: true)
