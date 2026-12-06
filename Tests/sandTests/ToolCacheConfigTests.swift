@@ -139,6 +139,19 @@ struct ToolCacheConfigTests {
         #expect(cache.image == image.path)
     }
 
+    @Test func twoCachesOnOneImageAreAnError() throws {
+        let image = try TemporaryFolders.make("images").appendingPathComponent("tools.img")
+        try Data("img".utf8).write(to: image)
+        let caches = "  a: { image: \(image.path) }\n  b: { image: \(image.deletingLastPathComponent().path)/./TOOLS.img }\n"
+
+        #expect(try messages(yaml(caches: caches, mac: "toolCaches: [b, a]")) == [
+            "toolCaches.a and toolCaches.b use the same image \(image.deletingLastPathComponent().path)/./TOOLS.img; each cache needs an image of its own, because a guest finds a cache's volume by the cache's name"
+        ])
+        #expect(try messages(yaml(caches: "  github: { image: \(tools)/legacy/macos-arm64.img }\n  legacy: { tools: { add: { node: [\"20.*\"] } } }\n", mac: "toolCaches: [legacy]")) == [
+            "toolCaches.github and toolCaches.legacy use the same image \(tools)/legacy/macos-arm64.img; each cache needs an image of its own, because a guest finds a cache's volume by the cache's name"
+        ])
+    }
+
     @Test func theEarlierFormsGiveTheirErrors() throws {
         let list = "runnerTypes: []\ntoolCaches:\n  - name: standard\n"
         #expect(ConfigKeys.issues(yaml: list).map(\.message) == ["toolCaches is now a map keyed by the cache's name: write <name>: { ... }"])
@@ -159,17 +172,16 @@ struct ToolCacheConfigTests {
         let caches = "  dotnet: { steps: [{ uses: actions/setup-dotnet@v4, with: { dotnet-version: 8.0.x } }] }\n"
         let config = try load(yaml(caches: caches, defaults: ", toolCaches: [github, dotnet]", mac: "toolCaches: [dotnet]", legacy: "toolCaches: []"))
         #expect(names(config) == [["dotnet"], [], ["github", "dotnet"]])
-        #expect(config.resolvedRunnerTypes[0].vm?.toolCache?.name == "dotnet")
-        #expect(config.resolvedRunnerTypes[1].vm?.toolCache == nil)
+        #expect(config.resolvedRunnerTypes[0].vm?.resolvedToolCaches.map(\.name) == ["dotnet"])
+        #expect(config.resolvedRunnerTypes[1].vm?.resolvedToolCaches.isEmpty == true)
     }
 
-    // Only a list a VM writes attaches and builds a cache for now; the implicit github waits for the safeguards that
-    // decide which images may take it.
-    @Test func theImplicitGithubIsResolvedButNotYetAttached() throws {
+    // The implicit github is a VM's like a written one; only whether it is written decides the safeguards it gets.
+    @Test func theImplicitGithubIsResolvedAndTold() throws {
         let config = try load(yaml())
         #expect(config.resolvedRunnerTypes[0].vm?.resolvedToolCaches.map(\.name) == ["github"])
-        #expect(config.resolvedRunnerTypes[0].vm?.toolCache == nil)
-        #expect(try load(yaml(mac: "toolCaches: [github]")).resolvedRunnerTypes[0].vm?.toolCache?.name == "github")
+        #expect(config.resolvedRunnerTypes[0].vm?.toolCaches == nil)
+        #expect(try load(yaml(mac: "toolCaches: [github]")).resolvedRunnerTypes[0].vm?.toolCaches == ["github"])
     }
 
     @Test func unknownRepeatedAndTooManyNamesAreErrors() throws {
@@ -261,9 +273,9 @@ struct ToolCacheConfigTests {
         #expect(try errors("dotComTokenPath: \" \"") == ["host.caches.dotComTokenPath must not be empty when set."])
     }
 
-    @Test func aDiskSizeBesideAListedCacheIsAWarningAndTheImplicitGithubGivesNone() throws {
-        let warning = "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCaches attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCaches: [] for this VM."
-        #expect(try messages(yaml(mac: "diskSizeGb: 120, toolCaches: [github]", legacy: "diskSizeGb: 120"), .warning) == ["runnerType mac: \(warning)"])
+    // With a cache disk attached, sand grows the guest's own disk in place of Tart's agent.
+    @Test func aDiskSizeBesideACacheIsNoWarning() throws {
+        #expect(try messages(yaml(mac: "diskSizeGb: 120, toolCaches: [github]", legacy: "diskSizeGb: 120"), .warning).isEmpty)
     }
 
     @Test func validatePrintsWhatEachTypeTakesAndEachCachesLimitEnvAndCommands() throws {
@@ -359,8 +371,8 @@ struct ToolCacheConfigTests {
             "toolCaches.both.steps are not run yet, so both is built without them",
             "toolCaches.dotnet.steps are not run yet, so sand builds no image for dotnet",
         ])
-        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[0].vm?.toolCache) == nil)
-        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[1].vm?.toolCache)?.add == [.node: ["20.*"]])
+        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[0].vm?.resolvedToolCaches.first) == nil)
+        #expect(ToolCacheBuildSpec(config.resolvedRunnerTypes[1].vm?.resolvedToolCaches.first)?.add == [.node: ["20.*"]])
         let targets = ToolCacheBuilds.targets(vms: config.resolvedRunnerTypes.compactMap(\.vm).map { ($0, nil) }, guest: { $0.guestOverride }, token: { _ in nil })
         #expect(targets.map(\.spec.name) == ["both"])
     }

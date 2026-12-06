@@ -459,13 +459,6 @@ final class ConfigValidator {
                 issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
             }
         }
-        if vm.toolCache != nil, vm.diskSizeGb != nil, guest(for: vm) != .linux {
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCaches attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCaches: [] for this VM."
-            ))
-        }
-
         for mount in vm.mounts {
             let hostPath = mount.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
             if hostPath.isEmpty {

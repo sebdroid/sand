@@ -6,7 +6,10 @@ import Foundation
 // prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df, stat and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
-    static let volume = "/Volumes/\(ToolCacheGuest.volumeName)"
+
+    static func volume(for name: String) -> String {
+        "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
+    }
 
     enum Step: String, Sendable {
         case prepare
@@ -29,8 +32,9 @@ enum ToolCacheBuilderGuest {
         case noSudo = 13
     }
 
-    static func command(_ step: Step, line: Int? = nil) -> String {
-        var command = "SAND_TCB_STEP=\(step.rawValue)\n"
+    // The cache's name is checked by the config validator to letters, digits and -.
+    static func command(_ step: Step, name: String, line: Int? = nil) -> String {
+        var command = "SAND_TCB_STEP=\(step.rawValue)\nSAND_TCB_NAME=\(name)\n"
         if let line {
             command += "SAND_TCB_LINE=\(line)\n"
         }
@@ -38,8 +42,9 @@ enum ToolCacheBuilderGuest {
     }
 
     // The configured script runs on its own, with the volume's folders in its environment.
-    static func userScript(_ text: String) -> String {
-        """
+    static func userScript(_ text: String, name: String) -> String {
+        let volume = volume(for: name)
+        return """
         export SAND_TOOL_CACHE_VOLUME='\(volume)'
         export RUNNER_TOOL_CACHE='\(volume)/hostedtoolcache'
         export AGENT_TOOLSDIRECTORY='\(volume)/hostedtoolcache'
@@ -54,6 +59,8 @@ umask 022
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 STEP=${SAND_TCB_STEP:?}
+NAME=${SAND_TCB_NAME:?}
+VOLUME_NAME=SandToolCache-$NAME
 R=${SAND_TCB_ROOT:-}
 SUDO=${SAND_TCB_SUDO:-sudo}
 DISKUTIL=${SAND_TCB_DISKUTIL:-diskutil}
@@ -66,7 +73,7 @@ SHARE_WAIT=${SAND_TCB_SHARE_WAIT:-30}
 VOLUME_WAIT=${SAND_TCB_VOLUME_WAIT:-180}
 MIN_FREE_KB=${SAND_TCB_MIN_FREE_KB:-3906250}
 S="$R/Volumes/My Shared Files/sand-tool-cache-build"
-V=$R/Volumes/SandToolCache
+V=$R/Volumes/$VOLUME_NAME
 TC=$V/hostedtoolcache
 FW=$R/Library/Frameworks
 RUNNER_TC=$R/Users/runner/hostedtoolcache
@@ -89,19 +96,7 @@ mk() {
 }
 \#(ToolCacheGuest.rubyFormulas)
 
-# What tart-guest-agent would have done had the second APFS disk not stopped it: repair the GPT of the disk that
-# holds /, then grow its APFS container, which must be the last partition.
-grow() {
-  store=$("$DISKUTIL" info -plist / 2> /dev/null | "$PLUTIL" -extract APFSPhysicalStores.0.APFSPhysicalStore raw - 2> /dev/null)
-  [ -n "$store" ] || stop 6 "the builder's own disk is short of space, and its APFS physical store cannot be found"
-  disk=${store%s*}
-  count=$("$DISKUTIL" list -plist "$disk" 2> /dev/null | "$PLUTIL" -extract AllDisksAndPartitions.0.Partitions raw - 2> /dev/null)
-  last=$("$DISKUTIL" list -plist "$disk" 2> /dev/null | "$PLUTIL" -extract "AllDisksAndPartitions.0.Partitions.$((${count:-1} - 1)).DeviceIdentifier" raw - 2> /dev/null)
-  [ "$last" = "$store" ] || stop 6 "the builder's own disk is short of space and cannot grow: $last follows its APFS container $store"
-  yes | limit 120 "$SUDO" -n "$DISKUTIL" repairDisk "$disk" > /dev/null 2>&1
-  limit 300 "$SUDO" -n "$DISKUTIL" apfs resizeContainer "$store" 0 > /dev/null 2>&1 || stop 6 "the builder's own disk is short of space, and diskutil apfs resizeContainer $store 0 failed"
-  say "grew $store"
-}
+\#(ToolCacheGuest.growRoot)
 
 prepare() {
   "$SUDO" -n true > /dev/null 2>&1 || stop 13 "sudo -n does not work for $(id -un)"
@@ -113,14 +108,14 @@ prepare() {
   how=by-itself
   if ! mounted; then
     how=diskutil
-    if ! limit 60 "$DISKUTIL" mount SandToolCache > /dev/null 2>&1; then
+    if ! limit 60 "$DISKUTIL" mount "$VOLUME_NAME" > /dev/null 2>&1; then
       how=sudo-diskutil
-      limit 60 "$SUDO" -n "$DISKUTIL" mount SandToolCache > /dev/null 2>&1
+      limit 60 "$SUDO" -n "$DISKUTIL" mount "$VOLUME_NAME" > /dev/null 2>&1
     fi
   fi
-  mounted || stop 3 "SandToolCache did not mount within ${VOLUME_WAIT}s, and diskutil mount SandToolCache did not mount it"
+  mounted || stop 3 "$VOLUME_NAME did not mount within ${VOLUME_WAIT}s, and diskutil mount $VOLUME_NAME did not mount it"
   if present "$V/.sand-tool-cache" || present "$TC"; then
-    stop 4 "SandToolCache already holds a tool cache, so it is not the empty image sand made"
+    stop 4 "$VOLUME_NAME already holds a tool cache, so it is not the empty image sand made"
   fi
   "$SUDO" -n chown "$(id -u):$(id -g)" "$V" > /dev/null 2>&1
   [ "$("$STAT" -f %u "$V")" = "$(id -u)" ] || stop 5 "chown of $V to $(id -un) did not take"
@@ -131,9 +126,9 @@ prepare() {
   "$SUDO" -n mkdir -p "$V/.fseventsd" > /dev/null 2>&1 && "$SUDO" -n touch "$V/.fseventsd/no_log" > /dev/null 2>&1
   free=$(free_kb /)
   if [ "${free:-0}" -lt "$MIN_FREE_KB" ]; then
-    grow
+    grow_root
     free=$(free_kb /)
-    [ "${free:-0}" -lt "$MIN_FREE_KB" ] && stop 6 "the builder's own disk has $((${free:-0} / 1024)) MB free, and the build needs $((MIN_FREE_KB / 1024)) MB"
+    [ "${free:-0}" -lt "$MIN_FREE_KB" ] && stop 6 "the builder's own disk has $((${free:-0} / 1024)) MB free, and the build needs $((MIN_FREE_KB / 1024)) MB${grow_note:+; it cannot grow: $grow_note}"
   fi
   mkdir -p "$STATE" || stop 6 "cannot make $STATE"
   say "volume mounted=$how waited=${waited}s"
@@ -206,7 +201,7 @@ EOF
         fi
         ln -s "$dest" "$link" || stop 8 "$title $version: cannot link $link"
         if ! out=$("$link/arm64/bin/ruby" -ropenssl -rpsych -rzlib -e 'print RUBY_VERSION' 2>&1); then
-          skip="does not run from /Users/runner/hostedtoolcache with openssl, psych and zlib: $out"
+          skip="does not load its extensions from /Users/runner/hostedtoolcache: $out"
         elif [ "$out" != "$version" ]; then
           skip="printed $out as its version"
         elif ! out=$("$link/arm64/bin/gem" --version 2>&1); then
@@ -294,13 +289,13 @@ finish() {
   done
   say "foreign $(find "$V/hostedtoolcache" "$V/Library" "$V/actionarchivecache" ! -user "$(id -u)" 2> /dev/null | wc -l | tr -d ' ')"
   # The marker goes last: a volume without it is never taken for a finished one. Line 1 is the layout version.
-  printf '1\nuid=%s\nbuilt=%s\n' "$(id -u)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$V/.sand-tool-cache.tmp" \
+  printf '1\nuid=%s\nname=%s\nbuilt=%s\n' "$(id -u)" "$NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$V/.sand-tool-cache.tmp" \
     && mv "$V/.sand-tool-cache.tmp" "$V/.sand-tool-cache" || stop 12 "cannot write the marker"
   sync
-  if ! limit 60 "$DISKUTIL" unmount SandToolCache > /dev/null 2>&1; then
-    limit 60 "$SUDO" -n "$DISKUTIL" unmount SandToolCache > /dev/null 2>&1
+  if ! limit 60 "$DISKUTIL" unmount "$VOLUME_NAME" > /dev/null 2>&1; then
+    limit 60 "$SUDO" -n "$DISKUTIL" unmount "$VOLUME_NAME" > /dev/null 2>&1
   fi
-  mounted && stop 12 "SandToolCache would not unmount"
+  mounted && stop 12 "$VOLUME_NAME would not unmount"
   say "unmounted"
 }
 
@@ -346,7 +341,7 @@ exit 0
         let reason: String
         switch Exit(rawValue: exitCode) {
         case .notMounted:
-            reason = "the volume \(ToolCacheGuest.volumeName) did not mount in the builder"
+            reason = "the cache's volume did not mount in the builder"
         case .notEmpty:
             reason = "the volume is not the empty image sand made"
         case .notOwned:

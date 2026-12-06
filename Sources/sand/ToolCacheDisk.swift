@@ -9,15 +9,28 @@ struct ToolCacheDisk: Sendable {
     typealias Clone = @Sendable (_ source: String, _ destination: String) -> Int32
     typealias Volume = @Sendable (_ path: String) -> dev_t?
 
-    // The clone attached to one VM, and the image it came from as the image was when it was cloned.
+    // The clone attached to one VM, the image it came from as the image was when it was cloned, and what the guest step
+    // gets about it.
     struct Attached: Sendable, Equatable {
         let path: String
         let image: String
         let stamp: Stamp
+        var cache: ToolCacheGuest.Cache
+
+        init(path: String, image: String, stamp: Stamp, cache: ToolCacheGuest.Cache = .init(name: "tools", entries: nil)) {
+            self.path = path
+            self.image = image
+            self.stamp = stamp
+            self.cache = cache
+        }
+
+        var name: String {
+            cache.name
+        }
     }
 
     // The file's identity is in it too, so an image replaced by another file with the same size and time is new.
-    struct Stamp: Sendable, Equatable {
+    struct Stamp: Sendable, Equatable, Codable {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
@@ -25,12 +38,16 @@ struct ToolCacheDisk: Sendable {
         var inode: UInt64 = 0
     }
 
+    static let platform = "macos-arm64"
+
     let detector: GuestOSDetector
     let clone: Clone
     let volume: Volume
     let refusals: ToolCacheRefusals
     let attachment: ToolCacheAttachment
     let building: ToolCacheBuildStatus
+    let tokenChecks: ToolCacheTokenChecks
+    let hostOSBuild: String
 
     init(
         detector: GuestOSDetector,
@@ -38,7 +55,9 @@ struct ToolCacheDisk: Sendable {
         volume: @escaping Volume = ToolCacheDisk.device,
         refusals: ToolCacheRefusals = .shared,
         attachment: ToolCacheAttachment = .flockOnly,
-        building: ToolCacheBuildStatus = .shared
+        building: ToolCacheBuildStatus = .shared,
+        tokenChecks: ToolCacheTokenChecks = .shared,
+        hostOSBuild: String = ToolCacheDisk.systemOSBuild
     ) {
         self.detector = detector
         self.clone = clone
@@ -46,7 +65,22 @@ struct ToolCacheDisk: Sendable {
         self.refusals = refusals
         self.attachment = attachment
         self.building = building
+        self.tokenChecks = tokenChecks
+        self.hostOSBuild = hostOSBuild
     }
+
+    // The Mac's macOS build, which a guest's failure to mount a cache volume is kept against.
+    static let systemOSBuild: String = {
+        var size = 0
+        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 0 else {
+            return "unknown"
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("kern.osversion", &buffer, &size, nil, 0) == 0 else {
+            return "unknown"
+        }
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+    }()
 
     static func stamp(of path: String) -> Stamp? {
         var info = stat()
@@ -62,10 +96,28 @@ struct ToolCacheDisk: Sendable {
         )
     }
 
-    // The clone keeps the image's extension, in case the Virtualization framework tells a format by its name.
-    static func cloneName(image: String) -> String {
+    // One clone per cache, named after it. The clone keeps the image's extension, in case the Virtualization framework
+    // tells a format by its name.
+    static func cloneName(name: String, image: String) -> String {
         let pathExtension = URL(fileURLWithPath: image).pathExtension
-        return pathExtension.isEmpty ? "sand-tool-cache" : "sand-tool-cache.\(pathExtension)"
+        return pathExtension.isEmpty ? "sand-tool-cache-\(name)" : "sand-tool-cache-\(name).\(pathExtension)"
+    }
+
+    // Whether Tart's output names the clone at path, and not only a longer one that starts with it, such as the clone of
+    // a cache a-b beside the extension-less clone of a cache a.
+    static func names(_ output: String, path: String) -> Bool {
+        var rest = output[...]
+        while let found = rest.range(of: path) {
+            let after = rest[found.upperBound...]
+            let next = after.first
+            let continues = next.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } ?? false
+                || (next == "." && after.dropFirst().first.map { $0.isLetter || $0.isNumber } == true)
+            if !continues {
+                return true
+            }
+            rest = rest[rest.index(after: found.lowerBound)...]
+        }
+        return false
     }
 
     // The device of the path, or of its nearest existing folder: clonefile works only within one.
@@ -95,28 +147,66 @@ struct ToolCacheDisk: Sendable {
     }
 
     // Absolute, because Tart tries a relative --disk path as a remote VM name first.
-    func clonePath(vm: String, image: String) -> String {
-        vmDirectory(vm).appendingPathComponent(Self.cloneName(image: image)).path
+    func clonePath(vm: String, name: String, image: String) -> String {
+        vmDirectory(vm).appendingPathComponent(Self.cloneName(name: name, image: image)).path
     }
 
-    // The clone to attach, or nil to boot without the cache. Every reason for nil but an opt-out or a Linux
-    // guest is one warning. A guest whose system cannot be told counts as macOS.
-    func prepare(vm: String, config: Config.VM, logger: Logger) -> Attached? {
-        guard let cache = config.toolCache, guest(of: vm, config: config) != .linux else {
+    // The clones to attach, one per cache the VM takes, in its order. Each cache left off is one line, and the others
+    // still attach. A guest whose system cannot be told counts as macOS. facts are what earlier boots of the VM's image
+    // showed, nil when none has booted yet.
+    func prepare(vm: String, config: Config.VM, facts: ImageFacts? = nil, logger: Logger) -> [Attached] {
+        guard !config.resolvedToolCaches.isEmpty, guest(of: vm, config: config) != .linux else {
+            return []
+        }
+        var attached: [Attached] = []
+        var suspectTaken = false
+        for cache in config.resolvedToolCaches {
+            let implicit = config.toolCaches == nil && cache.name == Config.ToolCacheCatalog.builtIn
+            if let disk = attach(vm: vm, cache: cache, implicit: implicit, config: config, facts: facts, suspectTaken: &suspectTaken, logger: logger) {
+                attached.append(disk)
+            }
+        }
+        return attached
+    }
+
+    private func attach(vm: String, cache: Config.ToolCache, implicit: Bool, config: Config.VM, facts: ImageFacts?, suspectTaken: inout Bool, logger: Logger) -> Attached? {
+        let image = cache.image
+        let source = config.source.resolvedSource
+        let skip = "VM \(vm) boots without the tool cache \(cache.name)"
+        if cache.builds, ToolCacheBuildSpec(cache) == nil {
+            logger.debug("\(skip): only its steps would fill it, and sand does not run steps yet")
             return nil
         }
-        let image = cache.image
-        let destination = clonePath(vm: vm, image: image)
-        let skip = "VM \(vm) boots without the tool cache"
-        guard let stamp = Self.stamp(of: image) else {
-            let why = if building.isBuilding(image) {
-                "the image is being built"
-            } else if cache.builds {
-                "sand has not built the image \(image) yet (sand doctor says why)"
-            } else {
-                "the image \(image) is not ready (it does not exist yet)"
+        // With a cache disk attached, Tart's agent no longer grows the guest's own disk and sand's grow step needs
+        // passwordless sudo, so the default takes only images known to grow, and never shrinks a VM's disk.
+        if implicit {
+            let without = "VM \(vm) boots without the default github tool cache"
+            guard let sudo = facts?.sudo else {
+                logger.debug("\(without): sand does not know yet whether image \(source) can grow its own disk with a cache attached; this boot finds out")
+                return nil
             }
-            logger.warning("\(skip): \(why)")
+            let note = sudo ? facts?.grow.flatMap { ToolCacheGuest.Grow.describesImage($0) ? $0 : nil } : "no passwordless sudo"
+            if let note {
+                logger.info("\(without): image \(source) cannot grow its own disk with a cache attached (\(note)), and the default never shrinks a VM's disk; list github in vm.toolCaches to take it anyway")
+                return nil
+            }
+        }
+        guard let stamp = Self.stamp(of: image) else {
+            if cache.builds {
+                let state = building.isBuilding(image) ? "is being built" : "is not built yet"
+                logger.log(implicit ? .info : .warning, "\(skip): its image for \(Self.platform) \(state)")
+            } else {
+                logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
+            }
+            return nil
+        }
+        guard stamp.size % 512 == 0 else {
+            logger.warning("\(skip): the image \(image) cannot be a raw disk: its size, \(stamp.size) bytes, is not a whole number of 512-byte sectors")
+            return nil
+        }
+        let held = tokenChecks.issues(for: cache)
+        if let issue = held.issues.first {
+            logger.log(held.first ? .warning : .debug, "\(skip): \(issue)")
             return nil
         }
         // An image attached on the host would give a clone the host is still writing to.
@@ -128,6 +218,16 @@ struct ToolCacheDisk: Sendable {
             logger.debug("\(skip): Tart refused \(image) as a disk, and the file has not changed since; sand tries it again an hour after the refusal")
             return nil
         }
+        let suspect = refusals.isSuspect(image, stamp: stamp)
+        guard !(suspect && suspectTaken) else {
+            logger.debug("\(skip): Tart did not start with it and other caches attached and did not say which it refused, so sand attaches one of those at a time")
+            return nil
+        }
+        if let failure = facts?.toolCacheMountFailure(image: image, stamp: stamp, hostOSBuild: hostOSBuild) {
+            logger.debug("\(skip): it did not mount in image \(source) (\(failure)), and neither that image, the cache nor this Mac's macOS has changed since")
+            return nil
+        }
+        let destination = clonePath(vm: vm, name: cache.name, image: image)
         guard !destination.contains(":") else {
             logger.warning("\(skip): the clone path \(destination) contains ':', which Tart reads as the start of disk options; move TART_HOME")
             return nil
@@ -148,8 +248,24 @@ struct ToolCacheDisk: Sendable {
             logger.warning("\(skip): cannot make the clone \(destination) writable: \(String(cString: strerror(writable)))")
             return nil
         }
-        logger.info("VM \(vm) tool cache: \(destination) cloned from \(image)")
-        return Attached(path: destination, image: image, stamp: stamp)
+        if suspect {
+            suspectTaken = true
+        }
+        logger.info("VM \(vm) tool cache \(cache.name): \(destination) cloned from \(image)")
+        return Attached(path: destination, image: image, stamp: stamp, cache: Self.guestCache(cache, stamp: stamp))
+    }
+
+    // An image whose lock file describes it gives the guest only the entries and Python frameworks that lock file
+    // records. Any other image is the operator's own, used as it is.
+    static func guestCache(_ cache: Config.ToolCache, stamp: Stamp) -> ToolCacheGuest.Cache {
+        var entries: [String]?
+        var frameworks: [String] = []
+        if cache.builds, case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: cache.image).lockFile), lock.image.inode == stamp.inode {
+            entries = lock.tools.map { "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)" }
+            let pythons = lock.tools.filter { $0.tool == .python }.map { $0.version.split(separator: ".").prefix(2).joined(separator: ".") }
+            frameworks = Array(Set(pythons)).sorted().map { "Python.framework/\($0)" }
+        }
+        return ToolCacheGuest.Cache(name: cache.name, entries: entries, frameworks: frameworks, env: cache.definition.env ?? [:], commands: cache.definition.commands ?? [:])
     }
 
     // tart clone has just written the VM's own config, which says its system even when the source's cannot be read.
@@ -219,8 +335,8 @@ struct ToolCacheDisk: Sendable {
         return header == Data("EFI PART".utf8) ? nil : noHeader
     }
 
-    static func notADiskImage(_ problem: String) -> String {
-        "\(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no SandToolCache volume on it"
+    static func notADiskImage(_ problem: String, name: String) -> String {
+        "\(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no \(ToolCacheGuest.volumeName(for: name)) volume on it"
     }
 
     // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
@@ -230,7 +346,7 @@ struct ToolCacheDisk: Sendable {
         var issues: [ConfigValidationIssue] = []
         let vms = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { detector.guest(for: $0) != .linux }
         var seen = Set<String>()
-        let caches = vms.compactMap(\.toolCache).filter { seen.insert($0.image).inserted }
+        let caches = vms.flatMap(\.resolvedToolCaches).filter { seen.insert($0.image).inserted }
         // An image sand builds and has not built yet gets its line from the builder's report.
         for cache in caches where !(cache.builds && !FileManager.default.fileExists(atPath: cache.image)) {
             let image = cache.image
@@ -243,7 +359,7 @@ struct ToolCacheDisk: Sendable {
                 let remedy = cache.builds
                     ? "delete it, and sand builds it again"
                     : "make it with diskutil image create blank --format RAW as How sand works describes"
-                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem)); \(remedy)."))
+                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem, name: cache.name)); \(remedy)."))
             }
         }
         return (lines, issues)
@@ -264,6 +380,8 @@ final class ToolCacheRefusals: Sendable {
     }
 
     private let refused = Mutex<[String: Refusal]>([:])
+    // Images that were attached together when Tart ended without naming one, until one boots or is found refused.
+    private let suspects = Mutex<[String: ToolCacheDisk.Stamp]>([:])
     private let lifetime: Duration
     private let now: @Sendable () -> ContinuousClock.Instant
 
@@ -280,6 +398,7 @@ final class ToolCacheRefusals: Sendable {
     // False when the image was already refused as it is now, within the hour.
     func record(_ disk: ToolCacheDisk.Attached) -> Bool {
         let now = now()
+        clearSuspects([disk])
         return refused.withLock { refused in
             let known = refused[disk.image].map { holds($0, stamp: disk.stamp, now: now) } ?? false
             refused[disk.image] = Refusal(stamp: disk.stamp, at: now)
@@ -287,7 +406,56 @@ final class ToolCacheRefusals: Sendable {
         }
     }
 
+    func suspect(_ disks: [ToolCacheDisk.Attached]) {
+        suspects.withLock { suspects in
+            for disk in disks {
+                suspects[disk.image] = disk.stamp
+            }
+        }
+    }
+
+    func isSuspect(_ image: String, stamp: ToolCacheDisk.Stamp) -> Bool {
+        suspects.withLock { $0[image] == stamp }
+    }
+
+    func clearSuspects(_ disks: [ToolCacheDisk.Attached]) {
+        suspects.withLock { suspects in
+            for disk in disks {
+                suspects[disk.image] = nil
+            }
+        }
+    }
+
     private func holds(_ refusal: Refusal, stamp: ToolCacheDisk.Stamp, now: ContinuousClock.Instant) -> Bool {
         refusal.stamp == stamp && now - refusal.at < lifetime
+    }
+}
+
+// Host preparation refuses an env that holds the token from host.caches.dotComTokenPath, but a hand-made image never
+// goes through it, and a change of env alone does not rebuild a cache of tools, so the same check is made before each
+// clone carries the env into a guest. The env and the token file can both change while sand runs, so nothing is kept
+// but which findings were already said.
+final class ToolCacheTokenChecks: Sendable {
+    static let shared = ToolCacheTokenChecks()
+
+    private let said = Mutex<Set<String>>([])
+    private let readToken: @Sendable (String) -> String?
+
+    init(readToken: @escaping @Sendable (String) -> String? = { try? String(contentsOfFile: $0, encoding: .utf8) }) {
+        self.readToken = readToken
+    }
+
+    // first is true the first time these issues are found for that cache and image.
+    func issues(for cache: Config.ToolCache) -> (issues: [String], first: Bool) {
+        let env = cache.definition.env ?? [:]
+        guard !env.isEmpty, let path = cache.dotComTokenPath else {
+            return ([], false)
+        }
+        let issues = readToken(path).map { ToolCacheEnvNames.tokenIssues(cache: cache.name, env: env, token: $0) } ?? []
+        guard !issues.isEmpty else {
+            return ([], false)
+        }
+        let key = ([cache.name, cache.image] + issues).joined(separator: "\u{0}")
+        return (issues, said.withLock { $0.insert(key).inserted })
     }
 }

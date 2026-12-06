@@ -118,13 +118,13 @@ struct ToolCacheImageMaker: Sendable {
     var clone: ToolCacheDisk.Clone = ToolCacheDisk.systemClone
     var timeout: TimeInterval = ToolCacheImageMaker.timeout
 
-    static func arguments(_ path: String) -> [String] {
-        ["image", "create", "blank", "--format", "RAW", "--size", String(bytes), "--volumeName", ToolCacheGuest.volumeName, path]
+    static func arguments(_ path: String, name: String) -> [String] {
+        ["image", "create", "blank", "--format", "RAW", "--size", String(bytes), "--volumeName", ToolCacheGuest.volumeName(for: name), path]
     }
 
     // What sand doctor and the log give an operator to run once in a terminal when diskutil fails where sand runs.
-    static func templateCommand(_ files: ToolCacheFiles) -> String {
-        "diskutil image create blank --format RAW --size \(bytes) --volumeName \(ToolCacheGuest.volumeName) '\(files.template)'"
+    static func templateCommand(_ files: ToolCacheFiles, name: String) -> String {
+        "diskutil image create blank --format RAW --size \(bytes) --volumeName \(ToolCacheGuest.volumeName(for: name)) '\(files.template)'"
     }
 
     // A file of exactly the size asked for, with a GPT header in its second sector.
@@ -147,15 +147,17 @@ struct ToolCacheImageMaker: Sendable {
         return nil
     }
 
-    func make(_ files: ToolCacheFiles, at path: String) async throws -> Made {
+    // name is the cache's, which names the volume the guests look for.
+    func make(_ files: ToolCacheFiles, name: String, at path: String) async throws -> Made {
         unlink(path)
+        let volume = ToolCacheGuest.volumeName(for: name)
         let template = files.template
         if FileManager.default.fileExists(atPath: template) {
             if attachment.isAttached(template) {
-                throw Failure(reason: "the template \(template) is attached on this Mac (opened in Finder?); eject the volume \(ToolCacheGuest.volumeName)", hint: nil)
+                throw Failure(reason: "the template \(template) is attached on this Mac (opened in Finder?); eject the volume \(volume)", hint: nil)
             }
             if let problem = Self.problem(template) {
-                throw Failure(reason: "the template is not an empty image sand can use: \(problem)", hint: Self.templateCommand(files))
+                throw Failure(reason: "the template is not an empty image sand can use: \(problem)", hint: Self.templateCommand(files, name: name))
             }
             let code = clone(template, path)
             guard code == 0 else {
@@ -165,7 +167,7 @@ struct ToolCacheImageMaker: Sendable {
         }
         let started = ContinuousClock.now
         let runner = processRunner
-        let arguments = Self.arguments(path)
+        let arguments = Self.arguments(path, name: name)
         do {
             _ = try await runWithTimeout(timeout) {
                 try await runner.run(executable: Self.diskutil, arguments: arguments, environment: [:], outputLimit: 64 * 1024, wait: true)
@@ -179,17 +181,17 @@ struct ToolCacheImageMaker: Sendable {
             } else {
                 detail = error.localizedDescription
             }
-            throw Failure(reason: "diskutil image create failed (\(detail))", hint: Self.templateCommand(files))
+            throw Failure(reason: "diskutil image create failed (\(detail))", hint: Self.templateCommand(files, name: name))
         } catch is TimeoutError {
             unlink(path)
-            throw Failure(reason: "diskutil image create did not finish within \(Int(timeout))s", hint: Self.templateCommand(files))
+            throw Failure(reason: "diskutil image create did not finish within \(Int(timeout))s", hint: Self.templateCommand(files, name: name))
         }
         if let problem = Self.problem(path) {
             unlink(path)
-            throw Failure(reason: "diskutil image create made no usable image: \(problem)", hint: Self.templateCommand(files))
+            throw Failure(reason: "diskutil image create made no usable image: \(problem)", hint: Self.templateCommand(files, name: name))
         }
         if attachment.isAttached(path) {
-            throw Failure(reason: "diskutil left \(path) attached on this Mac; eject the volume \(ToolCacheGuest.volumeName) in Finder or with diskutil eject", hint: nil)
+            throw Failure(reason: "diskutil left \(path) attached on this Mac; eject the volume \(volume) in Finder or with diskutil eject", hint: nil)
         }
         return .diskutil(seconds: (ContinuousClock.now - started).seconds)
     }

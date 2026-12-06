@@ -84,12 +84,28 @@ struct ImageFactsTests {
 
     @Test func theFileKeepsWhatItDoesNotChange() throws {
         let store = ImageFactsStore(directory: try TemporaryFolders.make("images"), sandVersion: "1")
-        _ = store.update("a") { $0.toolCacheMount = ["github/macos-arm64.img": "ok"] }
+        let mount = ImageFacts.ToolCacheMount(result: "ok", image: .init(size: 512, modifiedSeconds: 1, modifiedNanoseconds: 0), hostOSBuild: "25A1")
+        _ = store.update("a") { $0.toolCacheMount = ["/caches/github/macos-arm64.img": mount] }
 
         _ = store.update("a") { $0.read(stepOutput: "os=Darwin\nversion=26.6.2\nsudo=yes\n") }
 
-        #expect(store.load("a") == ImageFacts(macOS: "26.6.2", sudo: true, toolCacheMount: ["github/macos-arm64.img": "ok"]))
+        #expect(store.load("a") == ImageFacts(macOS: "26.6.2", sudo: true, toolCacheMount: ["/caches/github/macos-arm64.img": mount]))
         let text = try String(contentsOf: store.directory.appendingPathComponent("a.json"), encoding: .utf8)
         #expect(text.contains("\"macOS\" : \"26.6.2\""))
+    }
+
+    @Test func aCacheThatDidNotMountStaysOffUntilTheCacheImageOrThisMacsMacOSChanges() {
+        let stamp = ToolCacheDisk.Stamp(size: 512, modifiedSeconds: 1, modifiedNanoseconds: 0, device: 1, inode: 7)
+        let image = "/caches/github/macos-arm64.img"
+        let facts = ImageFacts(toolCacheMount: [image: .init(result: "Volume on disk4s1 failed to mount", image: stamp, hostOSBuild: "25A1")])
+
+        #expect(facts.toolCacheMountFailure(image: image, stamp: stamp, hostOSBuild: "25A1") == "Volume on disk4s1 failed to mount")
+        var rebuilt = stamp
+        rebuilt.inode = 8
+        #expect(facts.toolCacheMountFailure(image: image, stamp: rebuilt, hostOSBuild: "25A1") == nil)
+        #expect(facts.toolCacheMountFailure(image: image, stamp: stamp, hostOSBuild: "25B2") == nil)
+        #expect(facts.toolCacheMountFailure(image: "/caches/dotnet/macos-arm64.img", stamp: stamp, hostOSBuild: "25A1") == nil)
+        let mounted = ImageFacts(toolCacheMount: [image: .init(result: "ok", image: stamp, hostOSBuild: "25A1")])
+        #expect(mounted.toolCacheMountFailure(image: image, stamp: stamp, hostOSBuild: "25A1") == nil)
     }
 }

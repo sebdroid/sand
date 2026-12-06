@@ -550,14 +550,14 @@ struct ToolCacheSlotTests {
 
     @Test func anImageAttachedOnThisMacIsNotClonedAndTheVMBootsWithoutIt() throws {
         let rig = try CycleRig()
-        try Data("image".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try Data(count: 512).write(to: URL(fileURLWithPath: rig.image))
         let held = HeldLock(rig.image)
         defer { held.release() }
         try FileManager.default.createDirectory(at: rig.tartHome.appendingPathComponent("vms/slot"), withIntermediateDirectories: true)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome))
         let attached = disk.prepare(vm: "slot", config: rig.base.vm, logger: Logger(label: "host.slot", minimumLevel: .debug, sink: rig.lines.sink))
-        #expect(attached == nil)
-        #expect(rig.lines.count("VM slot boots without the tool cache: the image \(rig.image) is attached on this Mac (opened in Finder?); eject it") == 1)
+        #expect(attached.isEmpty)
+        #expect(rig.lines.count("VM slot boots without the tool cache github: the image \(rig.image) is attached on this Mac (opened in Finder?); eject it") == 1)
     }
 
     @Test func aMissingImageThatSandBuildsSaysWhetherItIsBeingBuilt() throws {
@@ -566,10 +566,10 @@ struct ToolCacheSlotTests {
         let status = ToolCacheBuildStatus()
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), building: status)
         let logger = Logger(label: "host.slot", minimumLevel: .debug, sink: rig.lines.sink)
-        #expect(disk.prepare(vm: "slot", config: rig.base.vm, logger: logger) == nil)
-        #expect(rig.lines.count("VM slot boots without the tool cache: sand has not built the image \(rig.image) yet (sand doctor says why)") == 1)
+        #expect(disk.prepare(vm: "slot", config: rig.base.vm, logger: logger).isEmpty)
+        #expect(rig.lines.count("[warning] host.slot VM slot boots without the tool cache github: its image for macos-arm64 is not built yet") == 1)
         status.set(rig.image, building: true)
-        #expect(disk.prepare(vm: "slot", config: rig.base.vm, logger: logger) == nil)
-        #expect(rig.lines.count("VM slot boots without the tool cache: the image is being built") == 1)
+        #expect(disk.prepare(vm: "slot", config: rig.base.vm, logger: logger).isEmpty)
+        #expect(rig.lines.count("[warning] host.slot VM slot boots without the tool cache github: its image for macos-arm64 is being built") == 1)
     }
 }

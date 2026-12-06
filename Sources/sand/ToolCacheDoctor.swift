@@ -20,8 +20,8 @@ struct ToolCacheDoctor: Sendable {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         let root = ToolCacheGuard.root(stateDirectory: stateDirectory)
-        for vm in vms {
-            guard let spec = ToolCacheBuildSpec(vm.toolCache), seen.insert(spec.image).inserted else {
+        for cache in vms.flatMap(\.resolvedToolCaches) {
+            guard let spec = ToolCacheBuildSpec(cache), seen.insert(spec.image).inserted else {
                 continue
             }
             let result = describe(spec, root: root)
@@ -68,7 +68,7 @@ struct ToolCacheDoctor: Sendable {
                 line += "; next try at \(Self.date(retryAt))"
             }
             if attempt.step == "empty image" {
-                line += "; make the empty image once with: \(ToolCacheImageMaker.templateCommand(files)); sand then clones it and never runs diskutil"
+                line += "; make the empty image once with: \(ToolCacheImageMaker.templateCommand(files, name: spec.name)); sand then clones it and never runs diskutil"
             }
             lines.append(line)
         }
@@ -80,7 +80,7 @@ struct ToolCacheDoctor: Sendable {
             }
         }
         if FileManager.default.fileExists(atPath: files.template), let problem = ToolCacheImageMaker.problem(files.template) {
-            issues.append(.init(severity: .warning, message: "\(prefix) the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(files))"))
+            issues.append(.init(severity: .warning, message: "\(prefix) the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(files, name: spec.name))"))
         }
         let vms = disk.vmsDirectory.path
         if let imageVolume = disk.volume(image), let vmsVolume = disk.volume(vms), imageVolume != vmsVolume {

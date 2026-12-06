@@ -21,14 +21,24 @@ struct ImageFacts: Codable, Equatable, Sendable {
         var defaultTagFailures: Int?
     }
 
+    // How a cache image's volume fared in a VM of this image: ok, or why it did not mount. A failure holds for the
+    // cache image and this Mac's macOS as they were then.
+    struct ToolCacheMount: Codable, Equatable, Sendable {
+        var result: String
+        var image: ToolCacheDisk.Stamp
+        var hostOSBuild: String
+    }
+
     var runnerCache: RunnerCache?
     var macOS: String?
     var os: String?
     var sudo: Bool?
+    // ok, or what keeps the guest's own disk from growing while a cache disk is attached.
     var grow: String?
-    var toolCacheMount: [String: String]?
+    // By cache image path.
+    var toolCacheMount: [String: ToolCacheMount]?
 
-    init(runnerCache: RunnerCache? = nil, macOS: String? = nil, os: String? = nil, sudo: Bool? = nil, grow: String? = nil, toolCacheMount: [String: String]? = nil) {
+    init(runnerCache: RunnerCache? = nil, macOS: String? = nil, os: String? = nil, sudo: Bool? = nil, grow: String? = nil, toolCacheMount: [String: ToolCacheMount]? = nil) {
         self.runnerCache = runnerCache
         self.macOS = macOS
         self.os = os
@@ -68,6 +78,14 @@ struct ImageFacts: Codable, Equatable, Sendable {
     }
 
     static let ownTagRetry: TimeInterval = 7 * 24 * 3_600
+
+    // Why the cache image did not mount in a VM of this image, while that still holds.
+    func toolCacheMountFailure(image: String, stamp: ToolCacheDisk.Stamp, hostOSBuild: String) -> String? {
+        guard let mount = toolCacheMount?[image], mount.result != "ok", mount.image == stamp, mount.hostOSBuild == hostOSBuild else {
+            return nil
+        }
+        return mount.result
+    }
 
     // A way the own tag was given up for holds until sand's version changes or a week has passed since; a new image
     // has another key, so it starts from the own tag too.

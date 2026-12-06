@@ -91,7 +91,7 @@ struct ToolCacheDoctorTests {
         try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "empty image",
                              reason: "diskutil image create failed (exit status 1)", failures: 1, retryAt: Date(timeIntervalSince1970: 600)).write(rig.directory)
         let lines = try report(rig).lines
-        #expect(lines.last == "tool cache image \(rig.image): last build failed at empty image at 1970-01-01T00:00:00Z: diskutil image create failed (exit status 1); next try at 1970-01-01T00:10:00Z; make the empty image once with: \(ToolCacheImageMaker.templateCommand(rig.files)); sand then clones it and never runs diskutil")
+        #expect(lines.last == "tool cache image \(rig.image): last build failed at empty image at 1970-01-01T00:00:00Z: diskutil image create failed (exit status 1); next try at 1970-01-01T00:10:00Z; make the empty image once with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil")
     }
 
     @Test func whatAStoppedBuildLeftIsNamed() throws {
@@ -116,7 +116,7 @@ struct ToolCacheDoctorTests {
         try Data(count: 4_096).write(to: URL(fileURLWithPath: rig.files.template))
         let problem = try #require(ToolCacheImageMaker.problem(rig.files.template))
         #expect(try report(rig).issues.map(\.message) == [
-            "tool cache image \(rig.image): the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(rig.files))",
+            "tool cache image \(rig.image): the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github"))",
         ])
         try FileManager.default.removeItem(atPath: rig.files.template)
         #expect(try report(rig).issues.isEmpty)

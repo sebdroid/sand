@@ -23,6 +23,7 @@ extension ConfigValidator {
             }
             issues += validateToolCacheEntry(name, config.toolCaches.entries[name] ?? .empty)
         }
+        issues += Self.sharedImageIssues(catalog)
         let takers = toolCacheTakers(config, types: types)
         for taker in takers {
             issues += validateVMToolCaches(taker, catalog: catalog)
@@ -46,6 +47,28 @@ extension ConfigValidator {
         }
         if let path = config.host?.caches?.dotComTokenPath, path.trimmingCharacters(in: .whitespaces).isEmpty {
             issues.append(.init(severity: .error, message: "host.caches.dotComTokenPath must not be empty when set."))
+        }
+        return issues
+    }
+
+    // A guest mounts each cache's volume by the cache's name, and what an image showed in a guest is kept per image file,
+    // so two caches on one file would answer for each other. macOS volumes usually ignore case, so paths do too.
+    static func sharedImageIssues(_ catalog: Config.ToolCacheCatalog) -> [ConfigValidationIssue] {
+        var owner: [String: String] = [:]
+        var issues: [ConfigValidationIssue] = []
+        for name in catalog.definedNames {
+            guard let image = catalog.resolve(name)?.image, !image.trimmingCharacters(in: .whitespaces).isEmpty else {
+                continue
+            }
+            let key = URL(fileURLWithPath: (image as NSString).standardizingPath).resolvingSymlinksInPath().path.lowercased()
+            if let first = owner[key] {
+                guard first.lowercased() != name.lowercased() else {
+                    continue
+                }
+                issues.append(.init(severity: .error, message: "toolCaches.\(first) and toolCaches.\(name) use the same image \(image); each cache needs an image of its own, because a guest finds a cache's volume by the cache's name"))
+            } else {
+                owner[key] = name
+            }
         }
         return issues
     }

@@ -282,7 +282,7 @@ struct ToolCacheBuildCycleTests {
         let actions = try #require(commands.firstIndex { $0.contains("SAND_TCB_STEP=actions") })
         #expect(actions < script && script < finish)
         #expect(commands[script].contains("export RUNNER_TOOL_CACHE="))
-        #expect(commands[script].contains("/Volumes/SandToolCache/hostedtoolcache"))
+        #expect(commands[script].contains("/Volumes/SandToolCache-github/hostedtoolcache"))
     }
 
     @Test func aRubyTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
@@ -402,7 +402,7 @@ struct ToolCacheBuildCycleTests {
             name: local.name,
             vm: Config.VM(
                 source: .init(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil), hardware: nil, mounts: [], run: .default,
-                diskSizeGb: 80, ssh: local.vm.ssh, guest: "macos", toolCache: local.vm.toolCache
+                diskSizeGb: 80, ssh: local.vm.ssh, guest: "macos", toolCaches: local.vm.toolCaches, resolvedToolCaches: local.vm.resolvedToolCaches
             ),
             provisioner: local.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
         )
@@ -484,7 +484,7 @@ struct ToolCacheBuildCycleTests {
             _ = try await rig.build()
         } catch let failure as ToolCacheBuildFailure {
             #expect(failure.reason == "diskutil image create failed (exit status 1: Operation not permitted)")
-            #expect(failure.hint == ToolCacheImageMaker.templateCommand(rig.files))
+            #expect(failure.hint == ToolCacheImageMaker.templateCommand(rig.files, name: "github"))
         }
     }
 

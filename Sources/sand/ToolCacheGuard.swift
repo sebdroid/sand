@@ -166,7 +166,7 @@ struct ToolCacheLeftovers: Sendable {
             let path = files.folder.appendingPathComponent(name).path
             if files.isNewImage(name) {
                 if attachment.isAttached(path) {
-                    logger.warning("tool cache build: \(path) is attached on this Mac; eject the volume \(ToolCacheGuest.volumeName) in Finder or with diskutil eject")
+                    logger.warning("tool cache build: \(path) is attached on this Mac; eject its volume in Finder or with diskutil eject")
                 }
                 if unlink(path) == 0 {
                     removed.append("file \(path)")
