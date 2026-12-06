@@ -41,7 +41,7 @@ The Virtualization framework also has its own limit on how many virtual machines
 
 A guest's memory is "a contiguous block of virtual memory that the host system reserves, but doesn't allocate immediately", and the guest takes pages from it as it needs them. Apple says on the same page that the guest's memory size changes only through a memory balloon device, and Tart 2.42.0 sets up none: it sets the guest's processor count and memory size and nothing else for either. So plan for a guest to keep whatever memory it has touched until it stops. Every macOS guest had touched all of its memory by the time its runner was listening, while idle Linux guests had touched less than they were given, except at 1 GB.
 
-sand adds up the memory each of its VMs is given and does not boot one that would take the sum past the Mac's memory less `hostMemoryReserveGb`. Tart checks a size only against the image's minimum.
+sand adds up the memory each of its VMs is given and does not boot one that would take the sum past the Mac's memory less `host.memory.reserve`. Tart checks a size only against the image's minimum.
 
 ### Processor cores
 

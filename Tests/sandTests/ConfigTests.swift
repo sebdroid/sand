@@ -209,26 +209,52 @@ struct ConfigTests {
         }
     }
 
-    @Test func theMemoryKeysParseWithTheirDefaultsAndExpandedKeepsThem() throws {
+    @Test func theHostSectionParsesWithItsDefaultsAndExpandedKeepsIt() throws {
         let runner = """
         runners:
           - name: slot
             vm: { source: { type: local, name: golden } }
             provisioner: { type: script, config: { run: "true" } }
         """
+        let mac = HostFacts(physicalMb: 24576)
         let plain = try Config.load(path: writeTempFile(contents: runner).path)
-        #expect(plain.hostMemoryReserveGb == nil && plain.memoryCheck == nil)
-        #expect(plain.resolvedHostMemoryReserveGb == HostMemory.defaultReserveGb && plain.resolvedMemoryCheck)
+        #expect(plain.host == nil)
+        #expect(plain.memoryLimit(on: mac) == MemoryLimit(physicalMb: 24576, useMb: nil, reserveMb: 2048))
+        #expect(plain.memoryLimit(on: mac)?.budgetMb == 22528)
 
-        let set = try Config.load(path: writeTempFile(contents: runner + "\nhostMemoryReserveGb: 4\nmemoryCheck: false\n").path)
-        #expect(set.hostMemoryReserveGb == 4 && set.memoryCheck == false)
-        #expect(set.resolvedHostMemoryReserveGb == 4 && !set.resolvedMemoryCheck)
+        let set = try Config.load(path: writeTempFile(contents: runner + "\nhost:\n  memory:\n    use: 15GB\n    reserve: 512 mb\n").path)
+        #expect(set.host == HostConfig(memory: .limited(.init(use: "15GB", reserve: "512 mb"))))
+        #expect(set.memoryLimit(on: mac) == MemoryLimit(physicalMb: 24576, useMb: 15360, reserveMb: 512))
         #expect(set.keyIssues.isEmpty)
 
-        #expect(throws: (any Error).self) { try Config.load(path: writeTempFile(contents: runner + "\nhostMemoryReserveGb: 2.5\n").path) }
+        let share = try Config.load(path: writeTempFile(contents: runner + "\nhost: { memory: { use: 85%, reserve: 0GB } }\n").path)
+        #expect(share.memoryLimit(on: mac) == MemoryLimit(physicalMb: 24576, useMb: 20889, reserveMb: 0))
+
+        let unlimited = try Config.load(path: writeTempFile(contents: runner + "\nhost: { memory: unlimited }\n").path)
+        #expect(unlimited.host?.memory == .unlimited)
+        #expect(unlimited.memoryLimit(on: mac) == nil && !unlimited.limitsMemory)
+
+        let numbers = try Config.load(path: writeTempFile(contents: runner + "\nhost: { memory: { use: 15, reserve: 2.5 } }\n").path)
+        #expect(numbers.host?.memory?.limits == .init(use: "15", reserve: "2.5"))
     }
 
-    @Test func theFullFixturesSetBothMemoryKeys() throws {
+    @Test func theOldMemoryKeysAreUnknownTopLevelKeys() throws {
+        let runner = """
+        runners:
+          - name: slot
+            vm: { source: { type: local, name: golden } }
+            provisioner: { type: script, config: { run: "true" } }
+        hostMemoryReserveGb: 4
+        memoryCheck: false
+        """
+        let config = try Config.load(path: writeTempFile(contents: runner).path)
+
+        #expect(config.keyIssues.map(\.message) == ["unknown key 'hostMemoryReserveGb'.", "unknown key 'memoryCheck'."])
+        #expect(config.keyIssues.allSatisfy { $0.severity == .warning })
+        #expect(config.memoryLimit(on: HostFacts(physicalMb: 16384))?.reserveMb == 2048)
+    }
+
+    @Test func theFullFixturesSetTheHostSection() throws {
         let fixtures = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -237,7 +263,7 @@ struct ConfigTests {
         let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
 
-        #expect(runners.hostMemoryReserveGb == 0 && runners.memoryCheck == true)
-        #expect(types.hostMemoryReserveGb == 4 && types.memoryCheck == true)
+        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB"))))
+        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB"))))
     }
 }

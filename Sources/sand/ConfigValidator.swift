@@ -25,7 +25,7 @@ final class ConfigValidator {
     }
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
-        var issues = config.keyIssues + Self.memoryKeyIssues(config)
+        var issues = config.keyIssues + Self.hostIssues(config)
         if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
@@ -41,17 +41,33 @@ final class ConfigValidator {
         return issues
     }
 
-    static func memoryKeyIssues(_ config: Config) -> [ConfigValidationIssue] {
-        guard let reserve = config.hostMemoryReserveGb else {
+    static func hostIssues(_ config: Config) -> [ConfigValidationIssue] {
+        guard let host = config.host else {
             return []
         }
-        if reserve < 0 {
-            return [.init(severity: .error, message: "hostMemoryReserveGb must be 0 or more.")]
+        var messages: [String] = []
+        switch host.memory {
+        case .invalid(let text):
+            messages.append("host.memory must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+        case .limited(let memory):
+            messages += amountIssues(memory.use, key: "host.memory.use", kind: .memory, mustBePositive: true)
+            messages += amountIssues(memory.reserve, key: "host.memory.reserve", kind: .memory, mustBePositive: false)
+        case .unlimited, nil:
+            break
         }
-        if !config.resolvedMemoryCheck {
-            return [.init(severity: .warning, message: "hostMemoryReserveGb has no effect while memoryCheck is false.")]
+        return messages.map { .init(severity: .error, message: $0) }
+    }
+
+    private static func amountIssues(_ text: String?, key: String, kind: HostAmount.Kind, mustBePositive: Bool) -> [String] {
+        guard let text else {
+            return []
         }
-        return []
+        switch HostAmount.parse(text, as: kind) {
+        case .failure(let error):
+            return ["\(key) \(error)."]
+        case .success(let amount):
+            return mustBePositive && [.bytes(0), .percent(0), .count(0)].contains(amount) ? ["\(key) must be more than 0."] : []
+        }
     }
 
     // GitHub does not document the format of a client ID, so it is only checked for being text without spaces.
@@ -266,13 +282,13 @@ final class ConfigValidator {
         return issues
     }
 
-    // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked with the check off or
-    // a reserve that is an error.
-    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostMemory = .thisMac, only: [String] = []) -> [ConfigValidationIssue] {
-        guard config.resolvedMemoryCheck, !Self.memoryKeyIssues(config).contains(where: { $0.severity == .error }) else {
+    // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked while host.memory is
+    // unlimited or a host value is an error.
+    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostFacts = .thisMac, only: [String] = []) -> [ConfigValidationIssue] {
+        guard let limit = config.memoryLimit(on: host), Self.hostIssues(config).isEmpty else {
             return []
         }
-        return MemoryPlan(config: config, detector: detector, host: host, only: only).issues
+        return MemoryPlan(config: config, detector: detector, limit: limit, only: only).issues
     }
 
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {

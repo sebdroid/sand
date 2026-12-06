@@ -212,7 +212,7 @@ struct RunSetup: Sendable {
         demandSession: @autoclosure () -> URLSessionProtocol = GitHubTransport.makeDemandSession(),
         carriedRuns: [String: Int] = [:],
         sshFiles: SSHFileStore? = nil,
-        hostMemory: HostMemory = .thisMac,
+        hostFacts: HostFacts = .thisMac,
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -230,18 +230,19 @@ struct RunSetup: Sendable {
         // Only a guest known to be macOS reserves at start. One known only after its pull, such as a Linux image not
         // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
-        if config.resolvedMemoryCheck {
-            for line in MemoryPlan(config: config, detector: guestDetector, host: hostMemory, only: only).startLines {
+        let memoryLimit = config.memoryLimit(on: hostFacts)
+        if let memoryLimit {
+            for line in MemoryPlan(config: config, detector: guestDetector, limit: memoryLimit, only: only).startLines {
                 logger.log(line.level, line.text)
             }
         } else {
-            logger.info(MemoryPlan.checkOffLine)
+            logger.info(MemoryPlan.unlimitedLine)
         }
         // A warm entry whose image is not pulled yet reserves nothing until its loop has pulled it.
-        let memory = config.resolvedMemoryCheck ? MemoryBudget(
-            budgetMb: hostMemory.budgetMb(reserveGb: config.hostMemoryReserveGb),
+        let memory = memoryLimit.map { memoryLimit in MemoryBudget(
+            budgetMb: memoryLimit.budgetMb,
             warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).mb) }
-        ) : nil
+        ) }
         let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
         let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)
         var listed: [Tart.ListedVM]?

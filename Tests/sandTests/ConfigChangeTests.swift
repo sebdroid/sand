@@ -81,11 +81,23 @@ import Yams
         #expect(found.summary == "pollInterval changed.")
     }
 
-    @Test func theMemoryKeysAreNoticed() {
-        let reserve = change("pollInterval: 30s\n", "pollInterval: 30s\nhostMemoryReserveGb: 4\n")
+    @Test func theHostSectionIsNoticed() {
+        let reserve = change("pollInterval: 30s\n", "pollInterval: 30s\nhost: { memory: { reserve: 4GB } }\n")
         #expect(!reserve.isEmpty)
-        #expect(reserve.summary == "hostMemoryReserveGb changed.")
-        #expect(change("hostMemoryReserveGb: 4\nmemoryCheck: true\n", "hostMemoryReserveGb: 2\nmemoryCheck: false\n").summary == "hostMemoryReserveGb and memoryCheck changed.")
+        #expect(reserve.summary == "host changed.")
+        #expect(change("host: { memory: { reserve: 4GB } }\n", "host: { memory: unlimited }\n").summary == "host changed.")
+        #expect(change("host: { memory: unlimited }\n", "host: { memory: unlimited }\n").isEmpty)
+    }
+
+    // The section holds each value as written, so a reload sees what the operator wrote, not the figure it gives.
+    @Test func aHostValueCountsAsWrittenAndOnlyLayoutQuotingOrTheCaseOfUnlimitedIsNoChange() {
+        #expect(change("pollInterval: 30s\n", "pollInterval: 30s\nhost: {}\n").isEmpty)
+        #expect(change("host: { memory: { reserve: 2GB } }\n", "host:\n  memory:\n    reserve: \"2GB\" # the default\n").isEmpty)
+        #expect(change("host: { memory: unlimited }\n", "host: { memory: Unlimited }\n").isEmpty)
+
+        #expect(change("host: { memory: { reserve: 2GB } }\n", "host: { memory: { reserve: 2048MB } }\n").summary == "host changed.")
+        #expect(change("host: { memory: { use: 8GB } }\n", "host: { memory: { use: 50% } }\n").summary == "host changed.")
+        #expect(change("host: { memory: {} }\n", "host: { memory: unlimited }\n").summary == "host changed.")
     }
 
     @Test func aCommentALayoutChangeOrAnXKeyIsNoChange() {
@@ -221,8 +233,8 @@ import Yams
 
     static let base = """
         pollInterval: 1m
-        hostMemoryReserveGb: 2
-        memoryCheck: true
+        host:
+          memory: { use: 20GB, reserve: 2GB }
         defaults:
           vm:
         \(vm(indent: 4))
@@ -347,9 +359,11 @@ import Yams
         "runners": leaves(ConfigKeys.runnerEntry(provisionerType: "github"), [.key("runners"), .index(0)])
             + leaves(ConfigKeys.runnerEntry(provisionerType: "script"), [.key("runners"), .index(1)]),
         "script": leaves(ConfigKeys.scriptEntry, [.key("script"), .index(0)]),
-        "hostMemoryReserveGb": [[.key("hostMemoryReserveGb")]],
-        "memoryCheck": [[.key("memoryCheck")]],
+        "host": leaves(ConfigKeys.host, [.key("host")]) + hostResources.map { [.key("host"), .key($0)] },
     ]
+
+    // Each can be the word unlimited in place of its map.
+    static let hostResources = ["memory"]
 
     static func node(at path: ArraySlice<Step>, in node: Node?) -> Node? {
         guard let step = path.first else {
@@ -481,7 +495,8 @@ import Yams
     static let enumWords = Config.VMSource.SourceType.allCases.map(\.rawValue) + Config.Display.Unit.allCases.map(\.rawValue)
         + Config.DirectoryMount.Mode.allCases.map(\.rawValue) + Config.SSH.Verify.allCases.map(\.rawValue)
         + Config.Provisioner.ProvisionerType.allCases.map(\.rawValue) + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
-        + RunnerShare.Layout.allCases.map(\.rawValue) + ["7", "true", "false", "x", "45s"]
+        + RunnerShare.Layout.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
+        + ["7", "true", "false", "x", "45s"]
 
     @Test func theWalkCoversEveryTopLevelKey() {
         #expect(Set(Self.sections.keys) == Set(ConfigKeys.topLevel))
@@ -490,6 +505,29 @@ import Yams
     @Test func theBaseLoadsWithNoUnknownKey() throws {
         #expect(ConfigKeys.issues(yaml: Self.base).isEmpty)
         _ = try Config.load(data: Data(Self.base.utf8))
+    }
+
+    @Test func theBaseSetsEveryKeyUnderHost() throws {
+        let host = try #require(try Config.load(data: Data(Self.base.utf8)).host)
+        #expect(host == HostConfig(
+            memory: .limited(.init(use: "20GB", reserve: "2GB"))
+        ))
+        #expect(Self.sections["host"]?.count == 3)
+    }
+
+    @Test(arguments: ConfigChangeCompletenessTests.hostResources)
+    func theWordUnlimitedCountsAsAChangeToEachHostResource(resource: String) throws {
+        let root = try #require(try Yams.compose(yaml: Self.base))
+        func config(_ word: String) throws -> Config {
+            let node = try #require(Self.setting(ArraySlice([.key("host"), .key(resource)]), to: Node(word), in: root))
+            return try Config.load(data: Data(try Yams.serialize(node: node).utf8))
+        }
+        let limited = try Config.load(data: Data(Self.base.utf8))
+        let unlimited = try config(HostResource<HostConfig.Memory>.unlimitedText)
+
+        #expect(ConfigChange.between(old: limited, new: unlimited).summary == "host changed.")
+        #expect(ConfigChange.between(old: unlimited, new: limited).summary == "host changed.")
+        #expect(ConfigChange.between(old: unlimited, new: try config("Unlimited")).isEmpty)
     }
 
     @Test(arguments: ConfigKeys.topLevel)

@@ -20,7 +20,7 @@ enum DoctorJobs {
         guest: @Sendable (Config.VM) -> GuestOS?,
         clock: DemandClock,
         stateDirectory: URL? = nil,
-        memory: (host: HostMemory, detector: GuestOSDetector)? = nil
+        memory: (host: HostFacts, detector: GuestOSDetector)? = nil
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         guard let config, !configIssues.contains(where: { $0.severity == .error }) else {
             return ([skippedLine], [])
@@ -36,12 +36,12 @@ enum DoctorJobs {
         clock: DemandClock,
         stateDirectory: URL? = nil,
         isRunning: (Int32) -> Bool = DoctorJobs.isRunning,
-        memory: (host: HostMemory, detector: GuestOSDetector)? = nil
+        memory: (host: HostFacts, detector: GuestOSDetector)? = nil
     ) async -> (lines: [String], issues: [ConfigValidationIssue]) {
         let saved = stateDirectory.map { SavedState.read(directory: $0, isRunning: isRunning) }
         var held: SavedMemory?
-        if let memory, config.resolvedMemoryCheck, case let .found(state, writerRunning: true) = saved {
-            held = SavedMemory(config: config, state: state, host: memory.host, detector: memory.detector, guest: guest)
+        if let memory, let limit = config.memoryLimit(on: memory.host), case let .found(state, writerRunning: true) = saved {
+            held = SavedMemory(config: config, state: state, limit: limit, detector: memory.detector, guest: guest)
         }
         var report = Report()
         await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, report: &report)
@@ -507,8 +507,8 @@ private struct SavedMemory {
     let recorded: [(vm: String, mb: Int)]
     let routeSizes: [Int?]
 
-    init(config: Config, state: OnDemandState, host: HostMemory, detector: GuestOSDetector, guest: (Config.VM) -> GuestOS?) {
-        let plan = MemoryPlan(config: config, detector: detector, host: host)
+    init(config: Config, state: OnDemandState, limit: MemoryLimit, detector: GuestOSDetector, guest: (Config.VM) -> GuestOS?) {
+        let plan = MemoryPlan(config: config, detector: detector, limit: limit)
         budgetMb = plan.budgetMb
         warmMb = plan.warmMb
         recorded = state.runners.filter { $0.phase != "vmGone" }.sorted { $0.vm < $1.vm }.compactMap { record in

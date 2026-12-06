@@ -301,7 +301,7 @@ struct CLIExitCodeTests {
 
     @Test func doctorAcceptsValidConfig() async throws {
         // The memory check reads this Mac's images and memory, which this test leaves alone.
-        let path = try writeTempFile(contents: runnerYAML() + "\nmemoryCheck: false\n").path
+        let path = try writeTempFile(contents: runnerYAML() + "\nhost: { memory: unlimited }\n").path
         let doctor = try Doctor.parse(["--config", path])
         #expect(await doctor.checkConfig(.given(path)).isEmpty)
     }

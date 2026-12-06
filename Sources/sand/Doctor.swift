@@ -118,11 +118,11 @@ struct Doctor: AsyncParsableCommand {
         return issues + checked.issues
     }
 
-    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostMemory) -> [String] {
-        guard config.resolvedMemoryCheck else {
-            return ["- memory: \(MemoryPlan.checkOffLine)"]
+    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostFacts) -> [String] {
+        guard let limit = config.memoryLimit(on: host) else {
+            return ["- memory: \(MemoryPlan.unlimitedLine)"]
         }
-        return MemoryPlan(config: config, detector: detector, host: host).doctorLines
+        return MemoryPlan(config: config, detector: detector, limit: limit).doctorLines
     }
 
     func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {

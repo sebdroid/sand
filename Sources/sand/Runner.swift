@@ -400,7 +400,7 @@ struct Runner: Sendable {
         case .unreadable(let path):
             unreadable = path
         }
-        throw WarmParked(line: "cannot read the memory size of \(config.vm.source.resolvedSource) from Tart's config.json (\(unreadable)); set vm.hardware.ramGb on \(vmName), or memoryCheck: false; \(vmName) boots no VM until the config is reloaded or sand restarts")
+        throw WarmParked(line: "cannot read the memory size of \(config.vm.source.resolvedSource) from Tart's config.json (\(unreadable)); set vm.hardware.ramGb on \(vmName), or host.memory: unlimited; \(vmName) boots no VM until the config is reloaded or sand restarts")
     }
 
     // A pull that keeps failing would otherwise hold every on-demand boot back for as long as it fails.

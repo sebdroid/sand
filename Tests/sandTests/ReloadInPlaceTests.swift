@@ -170,6 +170,25 @@ struct ReloadInPlaceTests {
         #expect(restartTarget(await f.tick()) == ReloadSamples.snapshot(ReloadSamples.second))
     }
 
+    // The budgets and the live reading belong to the setup, so a new host section takes a restart like any change.
+    @Test func aChangedHostSectionDrainsAndRestartsEvenForTheSameAmountWrittenAnotherWay() async throws {
+        let running = ReloadSamples.first + "\nhost: { memory: { reserve: 2GB } }\n"
+        let respelled = running.replacingOccurrences(of: "2GB", with: "2048MB")
+        let f = try await InPlaceFixture(running: running)
+        f.file.set(running.replacingOccurrences(of: "2GB", with: "\"2GB\""))
+        #expect(await f.tick() == nil)
+        #expect(f.adopted.list.count == 1)
+        #expect(await f.drain.events.isEmpty)
+
+        f.file.set(respelled)
+        let outcome = await f.tick()
+
+        #expect(await f.drain.events == ["begin"])
+        #expect(f.adopted.list.count == 1)
+        #expect(f.lines.count("(sha256 \(ReloadSamples.snapshot(respelled).shortSHA)): host changed.") == 1)
+        #expect(restartTarget(outcome) == ReloadSamples.snapshot(respelled))
+    }
+
     // sand-host-bootstrap.sh reads what runs and when the keys were loaded from the last such line, by these fields
     // and this pattern, and counts as a start, which replaces every VM, only a line whose fourth field is "running".
     @Test func theLineTheSetupScriptReadsComesWithTheNewChecksumAndIsNoStart() async throws {

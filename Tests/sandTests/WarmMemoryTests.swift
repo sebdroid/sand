@@ -176,7 +176,7 @@ struct WarmMemoryTests {
         let path = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/acme/ubuntu/latest/config.json").path
 
         try await waitUntil("the parking line") {
-            lines.count("cannot read the memory size of \(image) from Tart's config.json (\(path)); set vm.hardware.ramGb on a, or memoryCheck: false; a boots no VM until the config is reloaded or sand restarts") == 1
+            lines.count("cannot read the memory size of \(image) from Tart's config.json (\(path)); set vm.hardware.ramGb on a, or host.memory: unlimited; a boots no VM until the config is reloaded or sand restarts") == 1
         }
         try await waitUntil("its unknown size to stop holding on-demand boots") { await memory.view().warmSizeUnknown.isEmpty }
 

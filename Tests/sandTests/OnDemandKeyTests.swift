@@ -175,7 +175,7 @@ struct OnDemandKeyTests {
         let path = root.appendingPathComponent("sand.yml")
         // The memory check reads this Mac's images and memory, which this test leaves alone.
         try Data("""
-            memoryCheck: false
+            host: { memory: unlimited }
             runners:
               - name: mac
                 vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
