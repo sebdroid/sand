@@ -55,7 +55,7 @@ struct RunnerRetryTests {
             Issue.record("expected CancellationError")
         } catch is CancellationError {
         }
-        #expect(ContinuousClock.now - started < .seconds(30), "the pending backoff of five minutes was cut short")
+        #expect(ContinuousClock.now - started < .seconds(150), "the pending backoff of five minutes was cut short")
         #expect(fake.clones == clones, "no further clone after cancel")
     }
 

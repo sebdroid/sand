@@ -160,7 +160,7 @@ private final class GuestTree {
     }
 
     @discardableResult
-    func run(sudo: Sudo = .works, diskutil: Diskutil = .fails, login: LoginShell = .readsTheLoginFile) throws -> Result {
+    func run(sudo: Sudo = .works, diskutil: Diskutil = .fails, login: LoginShell = .readsTheLoginFile) async throws -> Result {
         let sudoStub = try stub("sudo", """
             printf 'sudo %s\\n' "$*" >> '\(calls.path)'
             \(Self.sudoBody(sudo))
@@ -186,20 +186,8 @@ private final class GuestTree {
             "SAND_TC_LOGIN_SHELL": loginStub,
         ]
         lastEnvironment = environment
-        let stdout = root.appendingPathComponent("stdout")
-        let stderr = root.appendingPathComponent("stderr")
-        FileManager.default.createFile(atPath: stdout.path, contents: nil)
-        FileManager.default.createFile(atPath: stderr.path, contents: nil)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path]
-        process.currentDirectoryURL = root
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = try FileHandle(forWritingTo: stdout)
-        process.standardError = try FileHandle(forWritingTo: stderr)
-        try process.run()
-        process.waitUntilExit()
-        return Result(exitCode: process.terminationStatus, stdout: read(stdout) ?? "", stderr: read(stderr) ?? "")
+        let run = try await runChild("/usr/bin/env", ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path], in: root)
+        return Result(exitCode: run.status, stdout: run.stdout, stderr: run.stderr)
     }
 }
 
@@ -207,22 +195,17 @@ private final class GuestTree {
 struct ToolCacheGuestScriptTests {
     private let checkout = "actions_checkout/\(GuestTree.checkoutSHA).tar.gz"
 
-    @Test func theScriptIsValidBash() throws {
+    @Test func theScriptIsValidBash() async throws {
         let file = try TemporaryFolders.make("script").appendingPathComponent("guest.sh")
         try Data(ToolCacheGuest.script.utf8).write(to: file)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-n", file.path]
-        try process.run()
-        process.waitUntilExit()
-        #expect(process.terminationStatus == 0)
+        #expect(try await runChild("/bin/bash", ["-n", file.path]).status == 0)
     }
 
-    @Test func aGuestWithNoCacheGetsEverythingLinkedAndTheExportsAppended() throws {
+    @Test func aGuestWithNoCacheGetsEverythingLinkedAndTheExportsAppended() async throws {
         let g = try GuestTree()
         try g.makeVolume()
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.target(g.toolCache.appendingPathComponent("node/24.23.0")) == g.volume.appendingPathComponent("hostedtoolcache/node/24.23.0").path)
@@ -247,11 +230,11 @@ struct ToolCacheGuestScriptTests {
             """)
     }
 
-    @Test func pythonsFrameworkIsLinkedWithSudoAndItsEntryGoesWhereSetupPythonLooks() throws {
+    @Test func pythonsFrameworkIsLinkedWithSudoAndItsEntryGoesWhereSetupPythonLooks() async throws {
         let g = try GuestTree()
         try g.makeVolume()
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         let framework = g.volume.appendingPathComponent("Library/Frameworks/Python.framework").path
@@ -261,31 +244,31 @@ struct ToolCacheGuestScriptTests {
         #expect(g.read(g.frameworks.appendingPathComponent("Python.framework/Versions/3.14/bin/python3.14")) == "python 3.14.10")
     }
 
-    @Test func aDiskBuiltByAnotherUIDGivesANote() throws {
+    @Test func aDiskBuiltByAnotherUIDGivesANote() async throws {
         let g = try GuestTree()
         try g.makeVolume(marker: "1\nuid=999\nbuilt=2026-12-05T10:00:00Z\n")
-        let result = try g.run()
+        let result = try await g.run()
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(result.stdout.contains("SAND_TC note the tool cache was built by uid 999 and this job runs as uid \(getuid())"))
     }
 
-    @Test func aMarkerWithoutAUIDOrWithTheJobsOwnGivesNoNote() throws {
+    @Test func aMarkerWithoutAUIDOrWithTheJobsOwnGivesNoNote() async throws {
         for marker in ["1\n", "1\nuid=\(getuid())\n"] {
             let g = try GuestTree()
             try g.makeVolume(marker: marker)
-            let result = try g.run()
+            let result = try await g.run()
             #expect(result.exitCode == 0, "\(result.stderr)")
             #expect(!result.stdout.contains("SAND_TC note the tool cache was built"))
         }
     }
 
-    @Test func theImagesOwnEntryWins() throws {
+    @Test func theImagesOwnEntryWins() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.toolCache.appendingPathComponent("node/24.23.0/arm64/bin/node"), "the image's node")
         try g.file(g.archives.appendingPathComponent(checkout), "the image's archive")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.toolCache.appendingPathComponent("node/24.23.0")))
@@ -294,13 +277,13 @@ struct ToolCacheGuestScriptTests {
         #expect(result.has("SAND_TC linked tools=0 python=1 frameworks=1 actions=0 kept=2 failed=0"))
     }
 
-    @Test func aSecondPatchVersionSitsNextToTheImagesFirst() throws {
+    @Test func aSecondPatchVersionSitsNextToTheImagesFirst() async throws {
         let g = try GuestTree()
         try g.makeVolume(node: ["24.23.0"])
         try g.file(g.toolCache.appendingPathComponent("node/24.22.0/arm64/bin/node"), "the image's node")
         try g.file(g.archives.appendingPathComponent("actions_checkout/0000000000000000000000000000000000000000.tar.gz"), "older")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.toolCache.appendingPathComponent("node/24.22.0")))
@@ -309,12 +292,12 @@ struct ToolCacheGuestScriptTests {
         #expect(g.target(g.archives.appendingPathComponent(checkout)) == g.volume.appendingPathComponent("actionarchivecache/\(checkout)").path)
     }
 
-    @Test func theImagesOwnPythonFrameworkVersionWinsAndTheDisksEntriesForItAreLeftOut() throws {
+    @Test func theImagesOwnPythonFrameworkVersionWinsAndTheDisksEntriesForItAreLeftOut() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.frameworks.appendingPathComponent("Python.framework/Versions/3.14/bin/python3.14"), "the image's python 3.14.7")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.frameworks.appendingPathComponent("Python.framework/Versions/3.14")))
@@ -323,12 +306,12 @@ struct ToolCacheGuestScriptTests {
         #expect(result.has("SAND_TC linked tools=1 python=0 frameworks=0 actions=1 kept=2 failed=0"))
     }
 
-    @Test func aFrameworkVersionTheImageLacksIsLinkedIntoItsOwnFramework() throws {
+    @Test func aFrameworkVersionTheImageLacksIsLinkedIntoItsOwnFramework() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.frameworks.appendingPathComponent("Python.framework/Versions/3.13/bin/python3.13"), "the image's python 3.13")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.frameworks.appendingPathComponent("Python.framework")))
@@ -337,11 +320,11 @@ struct ToolCacheGuestScriptTests {
         #expect(result.has("SAND_TC linked tools=1 python=1 frameworks=1 actions=1 kept=0 failed=0"))
     }
 
-    @Test func withoutPasswordlessSudoPythonIsLeftOutAndSaidSo() throws {
+    @Test func withoutPasswordlessSudoPythonIsLeftOutAndSaidSo() async throws {
         let g = try GuestTree()
         try g.makeVolume()
 
-        let result = try g.run(sudo: .refused)
+        let result = try await g.run(sudo: .refused)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!g.exists(g.frameworks.appendingPathComponent("Python.framework")))
@@ -351,11 +334,11 @@ struct ToolCacheGuestScriptTests {
         #expect(g.recordedCalls.filter { $0.hasPrefix("sudo ") } == ["sudo -n /usr/bin/id -u"])
     }
 
-    @Test func withoutUsersRunnerTheHomeFolderIsUsedAndPythonIsLeftOut() throws {
+    @Test func withoutUsersRunnerTheHomeFolderIsUsedAndPythonIsLeftOut() async throws {
         let g = try GuestTree(runnerLink: false)
         try g.makeVolume()
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.target(g.home.appendingPathComponent("hostedtoolcache/node/24.23.0")) != nil)
@@ -363,7 +346,7 @@ struct ToolCacheGuestScriptTests {
         #expect(!g.exists(g.frameworks))
     }
 
-    @Test func foldersTheImagesLoginShellNamesAreUsedAndNothingIsAppended() throws {
+    @Test func foldersTheImagesLoginShellNamesAreUsedAndNothingIsAppended() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         let tools = g.root.appendingPathComponent("opt/toolcache")
@@ -371,7 +354,7 @@ struct ToolCacheGuestScriptTests {
         let profile = "export RUNNER_TOOL_CACHE=\(tools.path)\nexport ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=\(actions.path)\n"
         try g.file(g.home.appendingPathComponent(".bash_profile"), profile)
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.target(tools.appendingPathComponent("node/24.23.0")) != nil)
@@ -381,12 +364,12 @@ struct ToolCacheGuestScriptTests {
         #expect(!result.stdout.contains("SAND_TC appended"))
     }
 
-    @Test func theLoginFileIsAppendedOnceAndNotTwice() throws {
+    @Test func theLoginFileIsAppendedOnceAndNotTwice() async throws {
         let g = try GuestTree()
         try g.makeVolume()
 
-        try g.run()
-        let second = try g.run()
+        try await g.run()
+        let second = try await g.run()
 
         #expect(second.exitCode == 0, "\(second.stderr)")
         #expect(g.read(g.home.appendingPathComponent(".bash_profile"))?.components(separatedBy: "# sand: tool cache disk").count == 2)
@@ -394,33 +377,33 @@ struct ToolCacheGuestScriptTests {
         #expect(!second.stdout.contains("SAND_TC appended"))
     }
 
-    @Test func theLoginFileIsAppendedOnceEvenWhenTheLoginShellReadsNothing() throws {
+    @Test func theLoginFileIsAppendedOnceEvenWhenTheLoginShellReadsNothing() async throws {
         let g = try GuestTree()
         try g.makeVolume()
 
-        try g.run(login: .readsNothing)
-        try g.run(login: .readsNothing)
+        try await g.run(login: .readsNothing)
+        try await g.run(login: .readsNothing)
 
         #expect(g.read(g.home.appendingPathComponent(".bash_profile"))?.components(separatedBy: "# sand: tool cache disk").count == 2)
     }
 
-    @Test func theExportsGoToTheLoginFileBashReadsAndNoNewOneShadowsIt() throws {
+    @Test func theExportsGoToTheLoginFileBashReadsAndNoNewOneShadowsIt() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.home.appendingPathComponent(".profile"), "export LANG=en_US.UTF-8\n")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.has("SAND_TC appended \(g.home.path)/.profile"))
         #expect(!g.exists(g.home.appendingPathComponent(".bash_profile")))
         #expect(g.read(g.home.appendingPathComponent(".profile"))?.contains("export RUNNER_TOOL_CACHE='\(g.toolCache.path)'") == true)
     }
 
-    @Test func aVolumeWithoutTheMarkerChangesNothing() throws {
+    @Test func aVolumeWithoutTheMarkerChangesNothing() async throws {
         let g = try GuestTree()
         try g.makeVolume(marker: nil)
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == ToolCacheGuest.Exit.noMarker.rawValue)
         #expect(result.stderr == "\(g.volume.path) has no .sand-tool-cache file\n")
@@ -430,10 +413,10 @@ struct ToolCacheGuestScriptTests {
         #expect(!g.exists(g.home.appendingPathComponent(".bash_profile")))
     }
 
-    @Test func aVolumeThatIsNotMountedIsMountedWithDiskutilThenWithSudoAndOtherwiseChangesNothing() throws {
+    @Test func aVolumeThatIsNotMountedIsMountedWithDiskutilThenWithSudoAndOtherwiseChangesNothing() async throws {
         let g = try GuestTree()
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == ToolCacheGuest.Exit.notMounted.rawValue)
         #expect(result.stderr == "SandToolCache did not appear within 0s, and diskutil mount SandToolCache did not mount it\n")
@@ -442,22 +425,22 @@ struct ToolCacheGuestScriptTests {
         #expect(!g.exists(g.toolCache) && !g.exists(g.home.appendingPathComponent(".bash_profile")))
     }
 
-    @Test func aVolumeThatDiskutilMountsIsUsed() throws {
+    @Test func aVolumeThatDiskutilMountsIsUsed() async throws {
         let g = try GuestTree()
         try g.makeVolume(at: g.staged)
 
-        let result = try g.run(diskutil: .mounts)
+        let result = try await g.run(diskutil: .mounts)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(result.has("SAND_TC volume mounted=diskutil waited=0s"))
         #expect(g.target(g.toolCache.appendingPathComponent("node/24.23.0")) != nil)
     }
 
-    @Test func aDiskForANewerLayoutIsNotRead() throws {
+    @Test func aDiskForANewerLayoutIsNotRead() async throws {
         let g = try GuestTree()
         try g.makeVolume(marker: "2\n")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == ToolCacheGuest.Exit.newerLayout.rawValue)
         #expect(!g.exists(g.toolCache))
@@ -465,14 +448,14 @@ struct ToolCacheGuestScriptTests {
 
     // MARK: Folders and the login file that cannot be written
 
-    @Test func aFolderTheImageHasButTheUserCannotWriteIsLeftToItsOwner() throws {
+    @Test func aFolderTheImageHasButTheUserCannotWriteIsLeftToItsOwner() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try FileManager.default.createDirectory(at: g.home.appendingPathComponent("hostedtoolcache"), withIntermediateDirectories: true)
         chmod(g.home.appendingPathComponent("hostedtoolcache").path, 0o555)
         defer { chmod(g.home.appendingPathComponent("hostedtoolcache").path, 0o755) }
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == ToolCacheGuest.Exit.noFolder.rawValue)
         #expect(result.stderr == "the folder \(g.toolCache.path) cannot be made or written to\n")
@@ -480,7 +463,7 @@ struct ToolCacheGuestScriptTests {
         #expect(!g.exists(g.home.appendingPathComponent(".bash_profile")))
     }
 
-    @Test func aFolderThatCannotBeMadeWithoutSudoStopsTheStepAndChangesNothing() throws {
+    @Test func aFolderThatCannotBeMadeWithoutSudoStopsTheStepAndChangesNothing() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         let profile = "export LANG=en_US.UTF-8\n"
@@ -488,7 +471,7 @@ struct ToolCacheGuestScriptTests {
         chmod(g.home.path, 0o555)
         defer { chmod(g.home.path, 0o755) }
 
-        let result = try g.run(sudo: .refused)
+        let result = try await g.run(sudo: .refused)
 
         #expect(result.exitCode == ToolCacheGuest.Exit.noFolder.rawValue)
         #expect(g.recordedCalls.contains("sudo -n mkdir -p \(g.toolCache.path)"))
@@ -496,14 +479,14 @@ struct ToolCacheGuestScriptTests {
         #expect(g.read(g.home.appendingPathComponent(".bash_profile")) == profile)
     }
 
-    @Test func aFolderOnlySudoCanMakeIsMadeAndGivenToTheUser() throws {
+    @Test func aFolderOnlySudoCanMakeIsMadeAndGivenToTheUser() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.home.appendingPathComponent(".bash_profile"))
         chmod(g.home.path, 0o555)
         defer { chmod(g.home.path, 0o755) }
 
-        let result = try g.run(sudo: .asRoot)
+        let result = try await g.run(sudo: .asRoot)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.home.appendingPathComponent("hostedtoolcache")))
@@ -512,25 +495,25 @@ struct ToolCacheGuestScriptTests {
         #expect(g.target(g.toolCache.appendingPathComponent("node/24.23.0")) != nil)
     }
 
-    @Test func aLoginFileThatCannotBeAppendedToStopsTheStepBeforeAnyLink() throws {
+    @Test func aLoginFileThatCannotBeAppendedToStopsTheStepBeforeAnyLink() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try FileManager.default.createDirectory(at: g.home.appendingPathComponent(".bash_profile"), withIntermediateDirectories: true)
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == ToolCacheGuest.Exit.loginFile.rawValue)
         #expect(result.stderr == "cannot append the exports to \(g.home.path)/.bash_profile\n")
         #expect(!g.exists(g.toolCache.appendingPathComponent("node")))
     }
 
-    @Test func noFrameworkButPythonsGoesOntoTheGuestsFrameworkPath() throws {
+    @Test func noFrameworkButPythonsGoesOntoTheGuestsFrameworkPath() async throws {
         let g = try GuestTree()
         try g.makeVolume()
         try g.file(g.volume.appendingPathComponent("Library/Frameworks/Other.framework/Versions/A/Other"), "other")
         try g.file(g.volume.appendingPathComponent("Library/Frameworks/PythonT.framework/Versions/3.14/bin/python3.14t"), "python 3.14.10t")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!g.exists(g.frameworks.appendingPathComponent("Other.framework")))
@@ -541,14 +524,14 @@ struct ToolCacheGuestScriptTests {
 
     // MARK: Ruby
 
-    @Test func rubyIsLinkedUnderUsersRunnerWhenTheRunnersToolCacheIsAnotherFolder() throws {
+    @Test func rubyIsLinkedUnderUsersRunnerWhenTheRunnersToolCacheIsAnotherFolder() async throws {
         let g = try GuestTree()
         try g.makeVolume(ruby: ["3.4.7"])
         try g.homebrew(["gmp", "libyaml", "openssl@4"])
         let tools = g.root.appendingPathComponent("opt/toolcache")
         try g.file(g.home.appendingPathComponent(".bash_profile"), "export RUNNER_TOOL_CACHE=\(tools.path)\n")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) == g.volume.appendingPathComponent("hostedtoolcache/Ruby/3.4.7").path)
@@ -559,24 +542,24 @@ struct ToolCacheGuestScriptTests {
         #expect(result.has("SAND_TC linked tools=2 python=1 frameworks=1 actions=1 kept=0 failed=0"))
     }
 
-    @Test func aFormulaTheGuestLacksGetsOneNoteAndTheVersionIsLinkedAnyway() throws {
+    @Test func aFormulaTheGuestLacksGetsOneNoteAndTheVersionIsLinkedAnyway() async throws {
         let g = try GuestTree()
         try g.makeVolume(ruby: ["3.4.7"])
         try g.homebrew(["gmp"])
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) != nil)
         #expect(result.stdout.split(separator: "\n").filter { $0.contains("note ruby") } == ["SAND_TC note ruby 3.4.7 needs Homebrew libyaml and openssl@4, which this guest does not have"])
     }
 
-    @Test func theImagesOwnRubyEntryWins() throws {
+    @Test func theImagesOwnRubyEntryWins() async throws {
         let g = try GuestTree()
         try g.makeVolume(ruby: ["3.4.7"])
         try g.file(g.toolCache.appendingPathComponent("Ruby/3.4.7/arm64/bin/ruby"), "the image's ruby")
 
-        let result = try g.run()
+        let result = try await g.run()
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.isRealDirectory(g.toolCache.appendingPathComponent("Ruby/3.4.7")))
@@ -585,14 +568,14 @@ struct ToolCacheGuestScriptTests {
         #expect(result.has("SAND_TC linked tools=1 python=1 frameworks=1 actions=1 kept=1 failed=0"))
     }
 
-    @Test func withoutUsersRunnerTheRubyFolderIsMadeWithSudoAndGivenToTheUser() throws {
+    @Test func withoutUsersRunnerTheRubyFolderIsMadeWithSudoAndGivenToTheUser() async throws {
         let g = try GuestTree(runnerLink: false)
         try g.makeVolume(python: false, ruby: ["3.4.7"])
         let users = g.root.appendingPathComponent("Users")
         chmod(users.path, 0o555)
         defer { chmod(users.path, 0o755) }
 
-        let result = try g.run(sudo: .asRoot)
+        let result = try await g.run(sudo: .asRoot)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.recordedCalls.contains("sudo -n mkdir -p \(g.toolCache.path)/Ruby"))
@@ -601,7 +584,7 @@ struct ToolCacheGuestScriptTests {
         #expect(g.target(g.home.appendingPathComponent("hostedtoolcache/node/24.23.0")) != nil)
     }
 
-    @Test func aHostedtoolcacheTheUserCannotWriteGetsItsRubyFolderWithSudo() throws {
+    @Test func aHostedtoolcacheTheUserCannotWriteGetsItsRubyFolderWithSudo() async throws {
         let g = try GuestTree()
         try g.makeVolume(python: false, ruby: ["3.4.7"])
         let tools = g.root.appendingPathComponent("opt/toolcache")
@@ -610,7 +593,7 @@ struct ToolCacheGuestScriptTests {
         chmod(g.toolCache.path, 0o555)
         defer { chmod(g.toolCache.path, 0o755) }
 
-        let result = try g.run(sudo: .asRoot)
+        let result = try await g.run(sudo: .asRoot)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(g.recordedCalls.contains("sudo -n mkdir -p \(g.toolCache.path)/Ruby"))
@@ -619,14 +602,14 @@ struct ToolCacheGuestScriptTests {
         #expect(!result.stdout.contains("note ruby skipped"))
     }
 
-    @Test func withoutUsersRunnerOrSudoRubyIsLeftOutWithOneNoteAndTheOtherToolsAreLinked() throws {
+    @Test func withoutUsersRunnerOrSudoRubyIsLeftOutWithOneNoteAndTheOtherToolsAreLinked() async throws {
         let g = try GuestTree(runnerLink: false)
         try g.makeVolume(python: false, ruby: ["3.4.7"])
         let users = g.root.appendingPathComponent("Users")
         chmod(users.path, 0o555)
         defer { chmod(users.path, 0o755) }
 
-        let result = try g.run(sudo: .refused)
+        let result = try await g.run(sudo: .refused)
 
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(!g.exists(g.runner))
@@ -666,7 +649,7 @@ struct ToolCacheGuestScriptTests {
 
     // Every path the script touches starts at SAND_TC_ROOT or HOME, its commands with outside effects are the stubs,
     // and the folders it links into come from the login shell, which is a stub too.
-    @Test func theScriptCannotReachOutsideTheFolderItIsGiven() throws {
+    @Test func theScriptCannotReachOutsideTheFolderItIsGiven() async throws {
         let script = ToolCacheGuest.script
         let allowed: Set<String> = ["/usr/bin/perl", "/usr/bin/id", "/dev/null", "/bin/bash"]
         for line in script.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
@@ -686,7 +669,7 @@ struct ToolCacheGuestScriptTests {
 
         let g = try GuestTree()
         try g.makeVolume(ruby: ["3.4.7"])
-        let result = try g.run()
+        let result = try await g.run()
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(Set(g.lastEnvironment.keys) == ["HOME", "SAND_TC_ROOT", "SAND_TC_SUDO", "SAND_TC_DISKUTIL", "SAND_TC_WAIT", "SAND_TC_LOGIN_SHELL"])
         #expect(g.lastEnvironment.values.allSatisfy { $0 == "0" || $0.hasPrefix(g.root.path) })

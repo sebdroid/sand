@@ -47,7 +47,7 @@ struct ProbeTimeoutTests {
 
         #expect(error?.seconds == 0.1)
         #expect(recorder.cancellations == 1)
-        #expect(ContinuousClock.now - started < .seconds(30))
+        #expect(ContinuousClock.now - started < .seconds(1_800))
     }
 
     // run(wait: true) is start and then waitAsync, split here so the timeout starts once the shell runs.

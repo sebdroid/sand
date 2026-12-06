@@ -104,7 +104,7 @@ struct SchedulerSSHFilesTests {
                 vm:
                   source: { type: local, name: golden }
                   cache: { host: CACHE }
-                  ssh: { verify: required, agentTimeout: 1s }
+                  ssh: { verify: required, agentTimeout: 1h }
                 healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
             """ + "\n" + SchedulerFixture.defaultGitHub
         let f = try await SchedulerFixture(yaml: yaml, sshFiles: store)

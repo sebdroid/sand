@@ -44,8 +44,8 @@ struct AgentSetupFilesTests {
 
     // MARK: The agent's definition
 
-    @Test func thePlistParses() throws {
-        let lint = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", Self.plistName], in: Self.directory)
+    @Test func thePlistParses() async throws {
+        let lint = try await HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", Self.plistName], in: Self.directory)
 
         #expect(lint.status == 0, "\(lint.output)")
     }
@@ -96,7 +96,7 @@ struct AgentSetupFilesTests {
     }
 
     // A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
-    @Test func theGuidesSedLineFillsThePlistAndPassesWatchConfigOnlyWhenSandHasIt() throws {
+    @Test func theGuidesSedLineFillsThePlistAndPassesWatchConfigOnlyWhenSandHasIt() async throws {
         let block = try Self.block(containing: "docs/signed-in-mac/dev.sand.agent.plist >")
         #expect(Self.inOrder(block, [
             "if \"$SAND\" run --help | grep -q -- --watch-config; then",
@@ -118,9 +118,9 @@ struct AgentSetupFilesTests {
         for (index, watch) in watches.enumerated() {
             let file = folder.appendingPathComponent("agent-\(index).plist")
             let script = "HOME='\(home)'\nCONFIG=\"$HOME/.config/sand/config.yml\"\nSAND=/usr/local/bin/sand\nWATCH='\(watch)'\n\(command) > '\(file.path)'\n"
-            let render = try HostSetupFilesTests.run("/bin/zsh", ["-f", "-c", script], in: Self.docs.deletingLastPathComponent())
+            let render = try await HostSetupFilesTests.run("/bin/zsh", ["-f", "-c", script], in: Self.docs.deletingLastPathComponent())
             #expect(render.status == 0, "\(render.output)")
-            let lint = try HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", file.path], in: folder)
+            let lint = try await HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", file.path], in: folder)
             let text = try String(contentsOf: file, encoding: .utf8)
             let plist = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
             let flag = watch.hasPrefix("s|") ? ["--watch-config"] : []

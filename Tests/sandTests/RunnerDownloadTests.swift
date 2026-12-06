@@ -59,21 +59,10 @@ struct RunnerDownloadTests {
         ((try? String(contentsOf: tools.appendingPathComponent("calls"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
     }
 
-    private func run(_ asset: RunnerAsset, tools: URL, home: URL) throws -> ScriptRun {
+    private func run(_ asset: RunnerAsset, tools: URL, home: URL) async throws -> ScriptRun {
         let path = tools.path + ":/usr/bin:/bin"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", RunnerDownload.command(asset: asset, digest: Self.digest, path: path)]
-        process.environment = ["HOME": home.path, "PATH": path]
-        let output = Pipe()
-        let errors = Pipe()
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        return ScriptRun(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+        let run = try await runChild("/bin/bash", ["-c", RunnerDownload.command(asset: asset, digest: Self.digest, path: path)], environment: ["HOME": home.path, "PATH": path])
+        return ScriptRun(status: run.status, stdout: run.stdout, stderr: run.stderr)
     }
 
     private func home() throws -> URL {
@@ -82,11 +71,11 @@ struct RunnerDownloadTests {
         return home
     }
 
-    @Test func theMacOSCommandDownloadsTheReleaseChecksItsDigestAndUnpacksIt() throws {
+    @Test func theMacOSCommandDownloadsTheReleaseChecksItsDigestAndUnpacksIt() async throws {
         let home = try home()
         let tools = try standIns(curl: Self.curlWrites, shasum: "echo \"\(Self.digest)  $3\"", tar: Self.tarUnpacks)
 
-        let run = try run(Self.macOSAsset, tools: tools, home: home)
+        let run = try await run(Self.macOSAsset, tools: tools, home: home)
 
         let file = home.appendingPathComponent(".sand/runner.tar.gz").path
         let runner = home.appendingPathComponent("actions-runner").path
@@ -101,11 +90,11 @@ struct RunnerDownloadTests {
         #expect(!FileManager.default.fileExists(atPath: file))
     }
 
-    @Test func theLinuxCommandFallsBackToSha256sum() throws {
+    @Test func theLinuxCommandFallsBackToSha256sum() async throws {
         let home = try home()
         let tools = try standIns(curl: Self.curlWrites, shasum: "exit 127", sha256sum: "echo \"\(Self.digest)  $1\"", tar: Self.tarUnpacks)
 
-        let run = try run(Self.linuxAsset, tools: tools, home: home)
+        let run = try await run(Self.linuxAsset, tools: tools, home: home)
 
         let file = home.appendingPathComponent(".sand/runner.tar.gz").path
         #expect(run.status == 0, "\(run.stderr)")
@@ -114,10 +103,10 @@ struct RunnerDownloadTests {
         #expect(FileManager.default.fileExists(atPath: home.appendingPathComponent("actions-runner/run.sh").path))
     }
 
-    @Test func aFailedDownloadExits20WithItsLine() throws {
+    @Test func aFailedDownloadExits20WithItsLine() async throws {
         let tools = try standIns(curl: "echo \"curl: (6) Could not resolve host: github.com\" >&2; exit 6", shasum: "exit 1", tar: "exit 1")
 
-        let run = try run(Self.macOSAsset, tools: tools, home: try home())
+        let run = try await run(Self.macOSAsset, tools: tools, home: try home())
 
         #expect(run.status == 20)
         #expect(calls(tools).count == 1)
@@ -126,10 +115,10 @@ struct RunnerDownloadTests {
     }
 
     // A transfer that stalls behind a live SSH link ends with curl's own limit rather than holding the boot.
-    @Test func aStalledDownloadEndsAtCurlsLimitAndExits20() throws {
+    @Test func aStalledDownloadEndsAtCurlsLimitAndExits20() async throws {
         let tools = try standIns(curl: "echo \"curl: (28) Operation too slow. Less than 10240 bytes/sec transferred the last 60 seconds\" >&2; exit 28", shasum: "exit 1", tar: "exit 1")
 
-        let run = try run(Self.macOSAsset, tools: tools, home: try home())
+        let run = try await run(Self.macOSAsset, tools: tools, home: try home())
 
         #expect(run.status == 20)
         let curl = try #require(calls(tools).first)
@@ -139,12 +128,12 @@ struct RunnerDownloadTests {
         #expect(failure.line == "runnerCache false: VM \(Self.vm) could not download runner 2.330.0 from github.com: curl: (28) Operation too slow. Less than 10240 bytes/sec transferred the last 60 seconds")
     }
 
-    @Test func aDigestThatDiffersExits21AndDeletesTheFile() throws {
+    @Test func aDigestThatDiffersExits21AndDeletesTheFile() async throws {
         let home = try home()
         let other = String(repeating: "d", count: 64)
         let tools = try standIns(curl: Self.curlWrites, shasum: "echo \"\(other)  $3\"", tar: Self.tarUnpacks)
 
-        let run = try run(Self.macOSAsset, tools: tools, home: home)
+        let run = try await run(Self.macOSAsset, tools: tools, home: home)
 
         #expect(run.status == 21)
         #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".sand/runner.tar.gz").path))
@@ -154,10 +143,10 @@ struct RunnerDownloadTests {
         #expect(failure.line == "runnerCache false: VM \(Self.vm) downloaded runner 2.330.0, but its SHA-256 is \(other), not the published \(Self.digest); the file was deleted")
     }
 
-    @Test func anArchiveThatDoesNotUnpackExits22WithItsLine() throws {
+    @Test func anArchiveThatDoesNotUnpackExits22WithItsLine() async throws {
         let tools = try standIns(curl: Self.curlWrites, shasum: "echo \"\(Self.digest)  $3\"", tar: "echo \"tar: Error opening archive: Unrecognized archive format\" >&2; exit 1")
 
-        let run = try run(Self.macOSAsset, tools: tools, home: try home())
+        let run = try await run(Self.macOSAsset, tools: tools, home: try home())
 
         #expect(run.status == 22)
         let failure = RunnerDownload.failure(vm: Self.vm, version: "2.330.0", digest: Self.digest, exitCode: run.status, stderr: run.stderr)
