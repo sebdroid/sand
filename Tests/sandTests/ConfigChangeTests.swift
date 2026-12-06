@@ -102,12 +102,14 @@ import Yams
     }
 
     @Test func aCommentALayoutChangeOrAnXKeyIsNoChange() {
-        let old = "runners:\n  - name: slot\n    vm: { source: { type: local, name: golden } }\n    provisioner: { type: script, config: { run: \"true\" } }\n"
+        let old = "runnerTypes:\n  - name: box\n    vm: { source: { type: local, name: golden } }\nscript:\n  - name: slot\n    runnerType: box\n    run: \"true\"\n"
         let new = """
             # the slot runner
             x-note: { anything: [1, 2] }
-            runners:
-              - { name: "slot", provisioner: { config: { run: "true" }, type: script }, vm: { source: { name: golden, type: local } } } # one run
+            runnerTypes:
+              - { vm: { source: { name: golden, type: local } }, name: "box" }
+            script:
+              - { run: "true", runnerType: box, name: "slot" } # one run
 
             """
         #expect(change(old, new).isEmpty)
@@ -225,8 +227,8 @@ import Yams
     }
 
     @Test func aConfigThatDoesNotLoadIsAChange() {
-        #expect(change("runners: [\n", "runners: []\n").summary == "the content changed")
-        #expect(!change("runners: [\n", "runners: []\n").isEmpty)
+        #expect(change("script: [\n", "script: []\n").summary == "the content changed")
+        #expect(!change("script: [\n", "script: []\n").isEmpty)
     }
 }
 

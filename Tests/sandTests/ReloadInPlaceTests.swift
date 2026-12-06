@@ -163,7 +163,7 @@ struct ReloadInPlaceTests {
         #expect(await f.drain.events == ["begin"])
         #expect(f.adopted.list.isEmpty)
         #expect(await f.controller.running == ReloadSamples.snapshot(ReloadSamples.first))
-        #expect(f.lines.count("runners entries changed slot.") == 1)
+        #expect(f.lines.count("runner types changed box.") == 1)
         #expect(f.lines.count("running it without a reload") == 0)
         #expect(await f.tick() == nil)
 
@@ -339,7 +339,7 @@ struct ReloadInPlaceTests {
         let f = try await InPlaceFixture(checker: realCheck(root))
         f.file.set(Self.commented + "pollIntervall: 30s\n")
         _ = await f.tick()
-        f.file.set(Self.commented + "    preRun: \" \"\n")
+        f.file.set(Self.commented.replacingOccurrences(of: "name: box,", with: "name: box, preRun: \" \","))
         _ = await f.tick()
 
         #expect(f.adopted.list.isEmpty)
@@ -396,15 +396,13 @@ struct ReloadInPlaceTests {
             try Data(key.pem.utf8).write(to: path)
             chmod(path.path, 0o600)
         }
-        let yaml = "runners:\n" + zip(names, paths).enumerated().map { index, entry in
-            """
-              - name: \(entry.0)
-                vm: { source: { type: local, name: golden } }
-                provisioner:
-                  type: github
-                  config: { appId: \(index + 1), organization: acme, privateKeyPath: \(entry.1.path), runnerName: \(entry.0) }
+        let yaml = """
+            runnerTypes:
+              - { name: box, vm: \(ConfigYAML.golden), maxRunners: 2 }
+            github:
 
-            """
+            """ + zip(names, paths).enumerated().map { index, entry in
+            "  - { name: \(entry.0), appId: \(index + 1), privateKeyPath: \(entry.1.path), organizations: [\(entry.0)] }\n"
         }.joined()
         let config = ReloadSamples.config(yaml)
         let keys = try await RunSetup.loadKeys(RunSetup.keyUses(config: config, only: [], guest: { _ in nil }))
@@ -425,21 +423,21 @@ struct ReloadInPlaceTests {
         #expect(holders.map { publicKey($0.current) } == expected.map { SecKeyCopyExternalRepresentation($0.publicKey, nil) as Data? })
         #expect(holders.map(\.currentGeneration) == generations.map { $0 + (rotated ? 1 : 0) })
         for name in names {
-            #expect(f.lines.count("loaded a new key from provisioner.config.privateKeyPath of runner \(name); sand signs App tokens with it from now on") == (rotated ? 1 : 0))
+            #expect(f.lines.count("loaded a new key from privateKeyPath of github \(name); sand signs App tokens with it from now on") == (rotated ? 1 : 0))
         }
     }
 
     // Entries that name the same key file share one key, so one line names them all.
     @Test func aKeySharedByEntriesIsNamedOnceWithEveryEntry() async throws {
         let path = try TemporaryFolders.make("reload-shared-key").appendingPathComponent("app.pem")
-        let uses = [GitHubAppKeys.Use(source: .file(path.path), owners: [.runner("slot"), .runner("burst"), .server("github ghe")])]
+        let uses = [GitHubAppKeys.Use(source: .file(path.path), owners: [.server("github work"), .server("github other"), .server("github ghe")])]
         try Data(try generateRSAKey().pem.utf8).write(to: path)
         chmod(path.path, 0o600)
         let running = try await GitHubAppKeys.load(uses)
         try Data(try generateRSAKey().pem.utf8).write(to: path)
         let loaded = try await GitHubAppKeys.load(uses)
 
-        #expect(running.adopt(loaded) == ["provisioner.config.privateKeyPath of runner slot (also used by burst, github ghe)"])
+        #expect(running.adopt(loaded) == ["privateKeyPath of github work (also used by github other, github ghe)"])
         #expect(running.adopt(loaded).isEmpty)
     }
 
