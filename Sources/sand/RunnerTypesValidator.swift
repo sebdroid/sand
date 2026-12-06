@@ -14,6 +14,9 @@ extension ConfigValidator {
         }
         Self.checkDuration(config.pollInterval, key: "pollInterval", label: nil, issues: &issues)
         Self.checkDuration(config.defaults?.idleTimeout, key: "idleTimeout", label: "defaults", issues: &issues)
+        if let defaults = config.defaults {
+            issues += Self.parkIssues(after: defaults.parkAfter, for: defaults.parkFor, resolvedAfter: defaults.parkAfter, stopAfter: false).map { $0.labelled("defaults") }
+        }
         let routes = config.routes(guest: guest(for:))
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
@@ -70,6 +73,7 @@ extension ConfigValidator {
                 typeIssues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
             }
             Self.checkDuration(type.idleTimeout, key: "idleTimeout", label: nil, issues: &typeIssues)
+            typeIssues += Self.parkIssues(after: type.parkAfter, for: type.parkFor, resolvedAfter: resolved.parkAfter, stopAfter: type.stopAfter != nil)
             if let vm = resolved.vm {
                 validateVM(vm, issues: &typeIssues)
                 validateRunnerCache(vm, github: true, issues: &typeIssues)
@@ -347,6 +351,24 @@ extension ConfigValidator {
                     ))
                 }
             }
+        }
+        return issues
+    }
+
+    // For the place that sets the keys; resolvedAfter is the parkAfter that applies there, its own or the one it takes.
+    static func parkIssues(after: String?, for duration: String?, resolvedAfter: String?, stopAfter: Bool) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        if let after, ParkRule(after: after, for: nil) == nil {
+            issues.append(.init(severity: .error, message: "parkAfter must be a whole number greater than 0 or never, not '\(after)'."))
+        }
+        if let duration, ParkRule(after: nil, for: duration) == nil {
+            issues.append(.init(severity: .error, message: "parkFor must be reload or an interval, not '\(duration)'. An interval is \(ConfigDuration.acceptedForms)"))
+        }
+        if duration != nil, let rule = ParkRule(after: resolvedAfter, for: nil), rule.after == nil {
+            issues.append(.init(severity: .warning, message: "parkFor has no effect, since parkAfter is never."))
+        }
+        if stopAfter, after != nil || duration != nil {
+            issues.append(.init(severity: .warning, message: "parkAfter and parkFor have no effect with stopAfter, whose first failed run already ends sand."))
         }
         return issues
     }

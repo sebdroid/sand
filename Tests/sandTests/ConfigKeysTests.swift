@@ -213,6 +213,41 @@ struct ConfigKeysTests {
             .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
         ])
     }
+
+    @Test func parkKeysAreKnownWhereAccepted() throws {
+        let found = try issues("""
+            defaults:
+              parkAfter: 3
+              parkFor: reload
+            runnerTypes:
+              - name: box
+                vm: { source: { type: local, name: golden } }
+                parkAfter: never
+                parkFor: 30m
+            github:
+              - name: work
+                appId: 1
+                privateKeyPath: /k.pem
+                organizations: [acme]
+                parkFor: 1h
+                overrides:
+                  - { runnerType: box, parkAfter: 2 }
+            script:
+              - { name: agent, runnerType: box, run: agent start, parkAfter: 5 }
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+                parkAfter: 4
+                parkFor: 2h
+            """)
+
+        #expect(found == [
+            .init(severity: .error, message: "github work: unknown key 'parkFor'."),
+            .init(severity: .error, message: "github work: overrides[0] (box): unknown key 'parkAfter'."),
+            .init(severity: .error, message: "script agent: unknown key 'parkAfter'."),
+        ])
+    }
 }
 
 @Suite(.removesTemporaryFolders)

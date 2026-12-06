@@ -210,6 +210,7 @@ final class ConfigValidator {
                 runnerIssues.append(.init(severity: .error, message: "runner name must differ from every local vm.source.name."))
             }
             validateCapacity(runner, issues: &runnerIssues)
+            runnerIssues += Self.parkIssues(after: runner.parkAfter, for: runner.parkFor, resolvedAfter: runner.parkAfter, stopAfter: runner.stopAfter != nil)
             validateVM(runner.vm, issues: &runnerIssues)
             validateProvisioner(runner.provisioner, issues: &runnerIssues)
             if let healthCheck = runner.healthCheck {

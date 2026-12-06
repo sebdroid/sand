@@ -98,6 +98,8 @@ indirect enum ConfigKeys: Sendable {
             "warm": .value,
             "maxRunners": .value,
             "idleTimeout": .value,
+            "parkAfter": .value,
+            "parkFor": .value,
         ])
     }
 
@@ -108,6 +110,8 @@ indirect enum ConfigKeys: Sendable {
         "healthCheck": healthCheck,
         "extraLabels": .value,
         "idleTimeout": .value,
+        "parkAfter": .value,
+        "parkFor": .value,
     ])
 
     static let runnerType = ConfigKeys.map([
@@ -120,6 +124,8 @@ indirect enum ConfigKeys: Sendable {
         "maxRunners": .value,
         "idleTimeout": .value,
         "stopAfter": .value,
+        "parkAfter": .value,
+        "parkFor": .value,
     ])
 
     static let scriptEntry = ConfigKeys.map([

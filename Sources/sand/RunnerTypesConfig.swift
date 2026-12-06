@@ -11,6 +11,8 @@ extension Config {
         let healthCheck: HealthCheck?
         let extraLabels: [String]?
         let idleTimeout: String?
+        let parkAfter: String?
+        let parkFor: String?
     }
 
     struct RunnerType: Decodable, Sendable {
@@ -23,6 +25,9 @@ extension Config {
         let maxRunners: Int?
         let idleTimeout: String?
         let stopAfter: Int?
+        // Kept as written, so parkAfter takes a number or the word never.
+        let parkAfter: String?
+        let parkFor: String?
 
         init(
             name: String,
@@ -33,7 +38,9 @@ extension Config {
             extraLabels: [String]? = nil,
             maxRunners: Int? = nil,
             idleTimeout: String? = nil,
-            stopAfter: Int? = nil
+            stopAfter: Int? = nil,
+            parkAfter: String? = nil,
+            parkFor: String? = nil
         ) {
             self.name = name
             self.vm = vm
@@ -44,6 +51,8 @@ extension Config {
             self.maxRunners = maxRunners
             self.idleTimeout = idleTimeout
             self.stopAfter = stopAfter
+            self.parkAfter = parkAfter
+            self.parkFor = parkFor
         }
 
         init(from decoder: Decoder) throws {
@@ -57,12 +66,14 @@ extension Config {
                 extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
                 maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
                 idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout),
-                stopAfter: try container.decodeIfPresent(Int.self, forKey: .stopAfter)
+                stopAfter: try container.decodeIfPresent(Int.self, forKey: .stopAfter),
+                parkAfter: try container.decodeIfPresent(String.self, forKey: .parkAfter),
+                parkFor: try container.decodeIfPresent(String.self, forKey: .parkFor)
             )
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter
+            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter, parkAfter, parkFor
         }
     }
 
@@ -169,6 +180,12 @@ extension Config {
         let maxRunners: Int?
         let idleTimeout: String
         let stopAfter: Int?
+        let parkAfter: String?
+        let parkFor: String?
+
+        var park: ParkRule? {
+            ParkRule(after: parkAfter, for: parkFor)
+        }
     }
 
     var resolvedRunnerTypes: [ResolvedRunnerType] {
@@ -182,7 +199,9 @@ extension Config {
                 extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
                 maxRunners: type.maxRunners,
                 idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout,
-                stopAfter: type.stopAfter
+                stopAfter: type.stopAfter,
+                parkAfter: type.parkAfter ?? defaults?.parkAfter,
+                parkFor: type.parkFor ?? defaults?.parkFor
             )
         }
     }

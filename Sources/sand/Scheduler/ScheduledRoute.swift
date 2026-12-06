@@ -79,7 +79,9 @@ struct ScheduledRoute: Sendable {
                         preRun: type.preRun,
                         postRun: type.postRun,
                         stopAfter: nil,
-                        healthCheck: type.healthCheck
+                        healthCheck: type.healthCheck,
+                        parkAfter: type.parkAfter,
+                        parkFor: type.parkFor
                     ),
                     runnerGroup: route.runnerGroup,
                     nameBase: type.name,

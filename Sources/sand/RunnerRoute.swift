@@ -187,7 +187,9 @@ extension Config {
                         preRun: type.preRun,
                         postRun: type.postRun,
                         stopAfter: type.stopAfter,
-                        healthCheck: type.healthCheck
+                        healthCheck: type.healthCheck,
+                        parkAfter: type.parkAfter,
+                        parkFor: type.parkFor
                     )
                 ))
             }

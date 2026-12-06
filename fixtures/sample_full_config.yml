@@ -1,6 +1,7 @@
 runners:
   - name: runner-1
     stopAfter: null
+    parkAfter: 5
     vm:
       source:
         type: oci

@@ -277,6 +277,8 @@ import Yams
           healthCheck: \(healthCheck)
           extraLabels: [office]
           idleTimeout: 5m
+          parkAfter: 4
+          parkFor: 1h
         runnerTypes:
           - name: macos
             vm:
@@ -288,6 +290,8 @@ import Yams
             maxRunners: 2
             idleTimeout: 10m
             stopAfter: 50
+            parkAfter: 2
+            parkFor: 30m
           - name: ubuntu
             vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
             maxRunners: 4
@@ -345,6 +349,8 @@ import Yams
             warm: 1
             maxRunners: 2
             idleTimeout: 5m
+            parkAfter: 5
+            parkFor: 2h
           - name: scripted
             vm:
         \(vm(indent: 6))
@@ -356,6 +362,8 @@ import Yams
             warm: 1
             maxRunners: 1
             idleTimeout: 5m
+            parkAfter: never
+            parkFor: reload
         script:
           - name: pool
             runnerType: ubuntu
