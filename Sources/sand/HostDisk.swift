@@ -117,6 +117,7 @@ actor HostDisk {
     private let recheck: Duration
     private let lifetime: Duration
     private var pending: [String: (bytes: Int, warm: Bool)] = [:]
+    private var buildHolds: [String: BuildHold] = [:]
     // Pulls under way, each at what it was admitted for, so two pulls or a pull and a boot never spend the same space.
     private var pulling: [String: Int] = [:]
     private var vms: [String: Bool] = [:]
@@ -209,7 +210,7 @@ actor HostDisk {
             reserveBytes: limit.reserveBytes,
             shortCacheVolumes: short,
             useBytes: limit.useBytes,
-            takenBytes: holdings.totalBytes + pendingBytes,
+            takenBytes: holdings.totalBytes + pendingBytes + elsewhereBytes,
             holdings: holdings
         )
     }
@@ -233,21 +234,54 @@ actor HostDisk {
         return .fits
     }
 
+    // A tool cache build under way: the builder's memory, which a suspend writes beside the VM on Tart's volume, and
+    // the image it writes into `folder`, counted at what it has not written yet, since what it wrote already shows in
+    // the free space and in the holdings.
+    private struct BuildHold {
+        let memoryBytes: Int
+        let imageBytes: Int
+        let folder: URL
+        let newImagePrefix: String
+        let onTartVolume: Bool
+    }
+
     // A tool cache build counts against host.disk.reserve and host.disk.use as a boot does, beside what pending boots
-    // and pulls were admitted for: it needs `hold` for what it writes plus `spare` above it, and holds `hold` until
-    // forget, so a build and a boot are never let in on the same free space.
-    func admitBuild(_ name: String, holdBytes: Int, spareBytes: Int) -> DiskVerdict {
+    // and pulls were admitted for: it needs what it writes and the builder's memory plus `spare` above them, on Tart's
+    // volume and on its image's own when that is another, and holds what it has not written yet until forget, so a
+    // build and a boot are never let in on the same free space.
+    func admitBuild(_ name: String, memoryBytes: Int, imageBytes: Int, folder: URL, newImagePrefix: String, spareBytes: Int) -> DiskVerdict {
         pending[name] = nil
+        buildHolds[name] = nil
+        let anchor = anchor
+        let imageFolder = Self.existing(folder)
+        let hold = BuildHold(
+            memoryBytes: memoryBytes, imageBytes: imageBytes, folder: folder, newImagePrefix: newImagePrefix,
+            onTartVolume: reading.device(of: imageFolder) == reading.device(of: anchor)
+        )
+        let unwritten = unwritten(hold)
+        let floor = max(spareBytes, limit.reserveBytes)
         let view = view()
-        if view.freeBytes - holdBytes < max(spareBytes, limit.reserveBytes) {
+        if view.freeBytes - memoryBytes - (hold.onTartVolume ? unwritten : 0) < floor {
             return .floor(volume: view.volume, freeBytes: view.freeBytes, runnerCache: false)
         }
-        if let use = limit.useBytes, view.takenBytes + holdBytes > use {
+        if !hold.onTartVolume, let free = reading.freeBytes(at: imageFolder), free - unwritten < floor {
+            return .floor(volume: reading.volumePath(of: imageFolder) ?? imageFolder.path, freeBytes: free, runnerCache: false)
+        }
+        if let use = limit.useBytes, view.takenBytes + memoryBytes + unwritten > use {
             return .budget(takenBytes: view.takenBytes, holdings: view.holdings)
         }
-        pending[name] = (holdBytes, true)
+        buildHolds[name] = hold
         vms[name] = true
         return .fits
+    }
+
+    private func written(_ hold: BuildHold) -> Int {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: hold.folder.path)) ?? []
+        return names.filter { $0.hasPrefix(hold.newImagePrefix) }.map { reading.allocatedBytes(under: hold.folder.appendingPathComponent($0)) }.reduce(0, +)
+    }
+
+    private func unwritten(_ hold: BuildHold) -> Int {
+        max(0, hold.imageBytes - written(hold))
     }
 
     // The runner started, so the VM's own size now shows in the free space and in its measured size.
@@ -258,6 +292,7 @@ actor HostDisk {
     // The VM is gone.
     func forget(_ name: String) {
         pending[name] = nil
+        buildHolds[name] = nil
         vms[name] = nil
     }
 
@@ -334,8 +369,15 @@ actor HostDisk {
         pulling[source] = nil
     }
 
+    // What boots, pulls and builds were admitted for on Tart's volume and have not written yet.
     private var pendingBytes: Int {
         pending.values.map(\.bytes).reduce(0, +) + pulling.values.reduce(0, +)
+            + buildHolds.values.map { $0.memoryBytes + ($0.onTartVolume ? unwritten($0) : 0) }.reduce(0, +)
+    }
+
+    // What a build on another volume has not written yet, which counts toward host.disk.use only.
+    private var elsewhereBytes: Int {
+        buildHolds.values.filter { !$0.onTartVolume }.map(unwritten).reduce(0, +)
     }
 
     func waitForPull(_ source: String, logger: Logger) async throws {
@@ -368,7 +410,8 @@ actor HostDisk {
             measured = (now, held.imagesBytes, held.cachesBytes)
         }
         let vmsBytes = vms.keys.map { reading.privateBytes(under: vmsFolder.appendingPathComponent($0, isDirectory: true)) }.reduce(0, +)
-        return DiskHoldings(imagesBytes: measured?.imagesBytes ?? 0, vmsBytes: vmsBytes, cachesBytes: measured?.cachesBytes ?? 0)
+        let building = buildHolds.values.map(written).reduce(0, +)
+        return DiskHoldings(imagesBytes: measured?.imagesBytes ?? 0, vmsBytes: vmsBytes, cachesBytes: (measured?.cachesBytes ?? 0) + building)
     }
 
     private static func existing(_ url: URL) -> URL {

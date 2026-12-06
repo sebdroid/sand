@@ -8,9 +8,10 @@ import Foundation
 // stat, mount_virtiofs and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
-    // In the share: the SHA-256 of each of its files, and of each file the archive step lays out.
+    // In the share: the SHA-256 of each of its files and of each file the archive step lays out, and that step's lines.
     static let filesList = "files.sha256"
     static let archivesList = "archives.sha256"
+    static let actionsList = "actions.tsv"
 
     static func volume(for name: String) -> String {
         "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
@@ -42,8 +43,11 @@ enum ToolCacheBuilderGuest {
 
     // The cache's name is checked by the config validator to letters, digits and -. pickup marks a prepare step on a
     // half-built image, and lines are the plan lines the cleanup step clears before they install again.
-    static func command(_ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false) -> String {
+    static func command(_ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, lists: ListSums? = nil) -> String {
         var command = "SAND_TCB_STEP=\(step.rawValue)\nSAND_TCB_NAME=\(name)\n"
+        if let lists {
+            command += "SAND_TCB_ACTIONS_SHA=\(lists.actions)\nSAND_TCB_ARCHIVES_SHA=\(lists.archives)\n"
+        }
         if let line {
             command += "SAND_TCB_LINE=\(line)\n"
         }
@@ -55,6 +59,16 @@ enum ToolCacheBuilderGuest {
         }
         return command + script
     }
+
+    // The SHA-256 of the two lists the archive step reads. The script runs after prepare checked the copy, as the same
+    // user, so the archive step checks them again against sums that come from sand in the step's own text.
+    struct ListSums: Sendable, Equatable {
+        let actions: String
+        let archives: String
+    }
+
+    // How long each of diskutil verifyVolume's two tries may take on a half-built image.
+    static let verifyWait: TimeInterval = 900
 
     // MARK: Detached steps
 
@@ -69,25 +83,44 @@ enum ToolCacheBuilderGuest {
         """
 
     // The step text goes in as base64, whose alphabet holds no quote. set -m starts the background job in a process
-    // group of its own, whose id is the job's pid; exit 31 says the step runs, but without one.
+    // group of its own, whose id is the job's pid; exit 31 says the step runs, but without one. A start sent again after
+    // SSH failed finds the step it already started and starts nothing.
     static func startScript(id: String, text: String) -> String {
         """
         d="\(stepFolder)"; n='\(id)'
+        if [ -f "$d/$n.rc" ] && [ -f "$d/$n.pid" ]; then cat "$d/$n.pid"; exit 0; fi
+        if [ -f "$d/$n.pid" ] && kill -0 "$(cat "$d/$n.pid")" 2> /dev/null; then
+        p=$(cat "$d/$n.pid")
+        else
         mkdir -p "$d" && printf '%s' '\(base64(runScript))' | base64 -d > "$d/run.sh" || exit 30
         printf '%s' '\(base64(text))' | base64 -d > "$d/$n.sh" && rm -f "$d/$n.rc" || exit 30
         set -m
         nohup /bin/sh "$d/run.sh" "$n" < /dev/null > /dev/null 2>&1 &
         p=$!
         echo "$p" > "$d/$n.pid"
+        fi
         echo "$p"
         [ "$(ps -o pgid= -p "$p" | tr -d ' ')" = "$p" ] || exit 31
         """
     }
 
+    // rc is looked for again after kill -0, since a step can leave it and exit between the two tests.
     static func pollScript(id: String) -> String {
         """
         d="\(stepFolder)"; n='\(id)'
-        if [ -f "$d/$n.rc" ]; then echo "done $(cat "$d/$n.rc")"; elif kill -0 "$(cat "$d/$n.pid")" 2> /dev/null; then echo running; else echo lost; fi
+        if [ -f "$d/$n.rc" ]; then echo "done $(cat "$d/$n.rc")"; elif kill -0 "$(cat "$d/$n.pid")" 2> /dev/null; then echo running; elif [ -f "$d/$n.rc" ]; then echo "done $(cat "$d/$n.rc")"; else echo lost; fi
+        """
+    }
+
+    // Ends what a step left running in its process group, so nothing it started writes on after it ended.
+    static func stopGroupScript(pid: Int32) -> String {
+        """
+        p=\(pid)
+        kill -TERM -- "-$p" 2> /dev/null || exit 0
+        i=0
+        while kill -s 0 -- "-$p" 2> /dev/null && [ "$i" -lt 10 ]; do sleep 0.5; i=$((i + 1)); done
+        kill -KILL -- "-$p" 2> /dev/null
+        exit 0
         """
     }
 
@@ -138,7 +171,7 @@ STAT=${SAND_TCB_STAT:-stat}
 MOUNT_VIRTIOFS=${SAND_TCB_MOUNT_VIRTIOFS:-mount_virtiofs}
 SHARE_WAIT=${SAND_TCB_SHARE_WAIT:-30}
 VOLUME_WAIT=${SAND_TCB_VOLUME_WAIT:-180}
-VERIFY_WAIT=${SAND_TCB_VERIFY_WAIT:-900}
+VERIFY_WAIT=${SAND_TCB_VERIFY_WAIT:-\#(Int(verifyWait))}
 MIN_FREE_KB=${SAND_TCB_MIN_FREE_KB:-3906250}
 SHARED="$R/Volumes/My Shared Files"
 IN=$HOME/.sand-tcb/in
@@ -372,6 +405,8 @@ python() {
 # scripts can write anywhere on the volume, so the folder is laid out again last and every file in it is checked.
 actions() {
   A=$V/actionarchivecache
+  same_as_sand actions.tsv "${SAND_TCB_ACTIONS_SHA:-}"
+  same_as_sand archives.sha256 "${SAND_TCB_ARCHIVES_SHA:-}"
   mkdir -p "$STATE" 2> /dev/null
   rm -rf "$A" 2> /dev/null || "$SUDO" -n rm -rf "$A" > /dev/null 2>&1
   present "$A" && stop 10 "cannot empty $A"
@@ -405,6 +440,11 @@ actions() {
     [ "$(shasum -a 256 "$A/$p" | cut -d ' ' -f 1)" = "$sum" ] || archives_differ "$p has another SHA-256 than the one sand fetched"
   done < "$IN/archives.sha256"
   say "actions repositories=$(find "$A" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ') archives=$(wc -l < "$STATE/archives.expected" | tr -d ' ')"
+}
+
+same_as_sand() {
+  { [ -n "$2" ] && [ "$(shasum -a 256 "$IN/$1" 2> /dev/null | cut -d ' ' -f 1)" = "$2" ]; } \
+    || stop 10 "the builder's copy of $1 is not the one sand wrote, so the archive step does not use it"
 }
 
 archives_differ() {

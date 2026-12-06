@@ -10,7 +10,7 @@ private struct PlacerRig {
     let manual = ManualDemandClock()
     let placer: ToolCacheBuildPlacer
 
-    init(_ rig: CycleRig, builds: ToolCacheBuilds? = nil, slots: MacOSSlots = MacOSSlots(warmReservations: []), memory: MemoryBudget? = nil, hostDisk: HostDisk? = nil) {
+    init(_ rig: CycleRig, builds: ToolCacheBuilds? = nil, slots: MacOSSlots = MacOSSlots(warmReservations: []), memory: MemoryBudget? = nil, hostDisk: HostDisk? = nil, countsForeign: Bool = false) {
         self.rig = rig
         let builds = builds ?? rig.builds()
         self.builds = builds
@@ -18,7 +18,7 @@ private struct PlacerRig {
         placer = ToolCacheBuildPlacer(
             builds: builds, bases: [.init(config: rig.base, onDemand: false)], slots: slots, memory: memory, hostDisk: hostDisk,
             tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)), guestDetector: GuestOSDetector(tartHome: rig.tartHome),
-            clock: manual.clock, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: rig.lines.sink)
+            clock: manual.clock, countsForeign: countsForeign, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: rig.lines.sink)
         )
     }
 
@@ -257,6 +257,76 @@ struct ToolCacheIdleTests {
         await builds.cancelAll(reason: "the stop")
     }
 
+    // On its own, the placer looks again for a VM it counted that sand did not start, so the slot comes back when the
+    // VM ends.
+    @Test func onItsOwnAVMSandDidNotStartGivesItsSlotBackWhenItEnds() async throws {
+        let rig = try CycleRig()
+        let slots = MacOSSlots(warmReservations: ["w1"])
+        #expect(try await slots.acquireWarm("w1", guest: .macos, logger: Logger(label: "test", minimumLevel: .critical)))
+        let placed = PlacerRig(rig, slots: slots, countsForeign: true)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+        rig.host.place("someone-elses", running: true)
+
+        await placed.pass()
+        await placed.pass(after: .seconds(300))
+        #expect(await !placed.building)
+        #expect(Set(await slots.holders()) == [.warm("w1"), .foreign("someone-elses")])
+
+        rig.host.place("someone-elses", running: false)
+        await placed.pass(after: .seconds(5))
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the build in the slot the VM left") { await placed.building }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // A pass asked for while one reads Tart runs after it, so two passes never take the same builder's place and one
+    // never gives back what the other took.
+    @Test func passesRunOneAfterAnother() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let memory = MemoryBudget(budgetMb: nil, coreBudget: 8, warmReservations: [])
+        let placed = PlacerRig(rig, memory: memory, countsForeign: true)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+        await placed.pass()
+        placed.manual.advance(by: .seconds(300))
+        let listing = Box(0)
+        let release = Latch()
+        rig.host.onTart("list") { _ in
+            listing.update { $0 += 1 }
+            await release.wait()
+        }
+
+        let first = Task { await placed.placer.pass() }
+        try await waitUntil("the first pass to read Tart") { listing.get == 1 }
+        // The second pass is folded into the first, so it returns while the first still waits for Tart.
+        await placed.placer.pass()
+        #expect(listing.get == 1)
+        release.open()
+        await first.value
+        try await waitUntil("the build") { reached.get }
+
+        #expect(await placed.slots.holders() == [.builder(rig.builderVM)])
+        #expect(await memory.view().holders.map(\.name) == [rig.builderVM])
+        gate.set(true)
+        try await waitUntil("the build to end") { await placed.slots.holders().isEmpty }
+    }
+
+    // Each kind of reason is said once until it changes, whichever job or VM it names.
+    @Test func aReasonIsSaidOnceWhateverJobItNames() async throws {
+        let rig = try CycleRig()
+        let placed = PlacerRig(rig)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await rig.phase(placed.builds) == .ready }
+
+        await placed.pass(.init(jobs: [job(1)]))
+        await placed.pass(after: .seconds(5), .init(jobs: [job(2, repository: "ios/other")]))
+        await placed.pass(after: .seconds(5), .init(jobs: [job(3, repository: "ios/third")]))
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: a queued job of") == 1)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
     // A first build takes a facts boot first; the boot needs a pass in which the Mac is idle, but not the window.
     @Test func aFactsBootNeedsAnIdlePassButNotTheWindow() async throws {
         let rig = try CycleRig()
@@ -289,7 +359,7 @@ struct ToolCacheIdleTests {
         await placed.pass(after: .seconds(300))
         await placed.pass(after: .seconds(1_800))
         #expect(await !placed.building)
-        let line = "tool cache build of github waits: 30.0 GB free on /System/Volumes/Data, and it needs 34.3 GB"
+        let line = "tool cache build of github waits: 30.0 GB free on /System/Volumes/Data, and it needs 34.3 GB: 24.3 GB for the image it writes and the builder's memory, and 10.0 GB that stays free, the larger of host.disk.reserve and 10 GB"
         #expect(rig.lines.count("[info] sand.tool-cache \(line)") == 1)
         await placed.pass(after: .seconds(1_800))
         #expect(rig.lines.count("[info] sand.tool-cache \(line)") == 2)
@@ -310,7 +380,7 @@ struct ToolCacheIdleTests {
         await placed.pass()
         await placed.pass(after: .seconds(300))
         #expect(await !placed.building)
-        #expect(rig.lines.count("tool cache build of github waits: 33.9 GB free on /System/Volumes/Data, and it needs 34.3 GB") == 1)
+        #expect(rig.lines.count("tool cache build of github waits: 33.9 GB free on /System/Volumes/Data, and it needs 34.3 GB:") == 1)
 
         await disk.forget("macos-27-od1")
         await placed.pass(after: .seconds(1))

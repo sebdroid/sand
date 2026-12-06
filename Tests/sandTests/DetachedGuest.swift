@@ -26,6 +26,11 @@ final class DetachedGuest: Sendable {
         var startExit: Int32?
         var polls: [String: Int] = [:]
         var failingPolls = 0
+        var failingStarts = 0
+        var failingReads = 0
+        // Steps whose start SSH lost after the step began, which a start sent again finds.
+        var begun: Set<String> = []
+        var groupStops: [Int32] = []
     }
 
     static let pid: Int32 = 4242
@@ -37,7 +42,10 @@ final class DetachedGuest: Sendable {
             guard let id = Self.id(command), let text = Self.text(command) else {
                 throw ProcessRunnerError.failed(exitCode: 30, stdout: "", stderr: "not a step", command: ["ssh"])
             }
-            let exit = state.withLock { current -> Int32? in
+            let exit = try state.withLock { current -> Int32? in
+                if current.begun.remove(id) != nil {
+                    return current.startExit
+                }
                 current.steps.append(Step(id: id, text: text))
                 current.ended[id] = nil
                 current.running[id] = Task { [self] in
@@ -53,6 +61,11 @@ final class DetachedGuest: Sendable {
                             $0.ended[id] = ended
                         }
                     }
+                }
+                if current.failingStarts > 0 {
+                    current.failingStarts -= 1
+                    current.begun.insert(id)
+                    throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "Connection reset", command: ["ssh"])
                 }
                 return current.startExit
             }
@@ -77,16 +90,31 @@ final class DetachedGuest: Sendable {
         }
         host.onExecCommand("tail -c 900000") { [self] remote, _ in
             let id = Self.id(Self.command(remote)) ?? ""
-            return succeeded(state.withLock { $0.ended[id]?.stdout ?? "" })
+            return try read { $0.ended[id]?.stdout ?? "" }
         }
         host.onExecCommand("tail -c 65536") { [self] remote, _ in
             let id = Self.id(Self.command(remote)) ?? ""
-            return succeeded(state.withLock { $0.ended[id]?.stderr ?? "" })
+            return try read { $0.ended[id]?.stderr ?? "" }
+        }
+        host.onExecCommand("kill -TERM --") { [self] remote, _ in
+            let pid = Self.command(remote).split(separator: "\n").first.flatMap { Int32($0.dropFirst("p=".count)) } ?? 0
+            state.withLock { $0.groupStops.append(pid) }
+            return succeeded()
         }
         for subcommand in ["stop", "delete"] {
             host.onTart(subcommand) { [self] _ in
                 endRunningSteps()
             }
+        }
+    }
+
+    private func read(_ output: (State) -> String) throws -> ProcessResult {
+        try state.withLock { current in
+            if current.failingReads > 0 {
+                current.failingReads -= 1
+                throw ProcessRunnerError.failed(exitCode: 255, stdout: "", stderr: "Connection reset", command: ["ssh"])
+            }
+            return succeeded(output(current))
         }
     }
 
@@ -106,6 +134,21 @@ final class DetachedGuest: Sendable {
     /// The next polls fail as SSH fails when the builder does not answer.
     func failPolls(_ count: Int) {
         state.withLock { $0.failingPolls = count }
+    }
+
+    /// The next starts begin their step, then fail as SSH fails when the connection drops.
+    func failStartsAfterTheyBegin(_ count: Int) {
+        state.withLock { $0.failingStarts = count }
+    }
+
+    /// The next reads of a step's output fail as SSH fails when the builder does not answer.
+    func failReads(_ count: Int) {
+        state.withLock { $0.failingReads = count }
+    }
+
+    /// The process groups sand stopped after a step, by the step's pid.
+    var groupStops: [Int32] {
+        state.withLock { $0.groupStops }
     }
 
     /// From now on a start exits with this code after it started the step, as one without a process group of its own.

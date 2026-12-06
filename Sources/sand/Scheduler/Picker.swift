@@ -291,8 +291,6 @@ struct PickerDecision: Sendable, Equatable {
         let reason: String
         // What the reason is about when its figures can drift from pass to pass; the reason itself otherwise.
         var key: String? = nil
-        // Its type is parked, so no slot would serve it and a tool cache build may take a free one.
-        var parked = false
     }
 
     // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, named with the
@@ -307,8 +305,8 @@ struct PickerDecision: Sendable, Equatable {
     let waiting: [Waiting]
     // Oldest job first, one entry for each image.
     let imageWaits: [ImageWait]
-    // Jobs a served, on-demand, macOS route that is neither parked nor refused could boot a VM for, which no runner
-    // serves or has likely taken: each would take a macOS slot a tool cache build might want.
+    // Jobs a served, on-demand, macOS route that is neither parked nor refused could boot a VM for if a build left the
+    // place free, which no runner serves or has likely taken: each would take a macOS slot a tool cache build might want.
     var wantMacOSSlot: [QueuedJob] = []
     // Of those, the ones this pass left waiting for a free macOS slot.
     var waitingForMacOSSlot: [QueuedJob] = []
@@ -329,7 +327,7 @@ enum Picker {
         var pass = PickerPass(input)
         pass.assignSupply()
         pass.cancelTakes()
-        let wantMacOSSlot = pass.unmet.filter(\.route.countsAsMacOS).map(\.job.job)
+        let wantMacOSSlot = pass.unmet.filter { $0.route.countsAsMacOS && pass.bootsGivenAPlace($0.job, $0.route) }.map(\.job.job)
         pass.boot()
         let waitingForMacOSSlot = pass.unmet.filter { $0.route.countsAsMacOS && pass.waitsForSlot($0.job, $0.route) }.map(\.job.job)
         pass.explainWaits()
@@ -468,7 +466,7 @@ private struct PickerPass {
                 let reason = route.onDemand
                     ? "\(parked.subject) is parked \(until), after \(ParkText.failedVMs(parked.failures)): \(parked.lastError)"
                     : "route \(route.title) has no on-demand VMs, and \(parked.subject) is parked \(until): \(parked.lastError)"
-                waiting.append(.init(jobID: job.job.id, reason: reason, parked: true))
+                waiting.append(.init(jobID: job.job.id, reason: reason))
                 continue
             }
             guard route.onDemand else {
@@ -834,6 +832,21 @@ private struct PickerPass {
             return "Linux"
         }
         return "Linux, \(tightest.count) of \(tightest.cap)"
+    }
+
+    // Nothing but a place stands in the job's way: a free slot, the memory and cores a builder in it would hold, or what
+    // passes by itself, such as its image's pull or a backoff. A cap, a limit it can never fit, a blocked scope or the
+    // state file keep it from booting whatever a build does.
+    func bootsGivenAPlace(_ job: PickerJob, _ route: PickerRoute) -> Bool {
+        blockers(job, route).allSatisfy { blocker in
+            switch blocker {
+            case .slot, .memory, .cores, .behindHost, .image, .delay, .typeBackoff, .registrationBackoff, .notBefore:
+                true
+            case .stateFile, .linuxWithoutCap, .routeCap, .typeCap, .serverCap, .blocked, .memoryUnreadable, .warmSizeUnknown, .memoryNever, .memoryBusy,
+                 .diskFloor, .diskBudget, .coresNever:
+                false
+            }
+        }
     }
 
     func waitsForSlot(_ job: PickerJob, _ route: PickerRoute) -> Bool {

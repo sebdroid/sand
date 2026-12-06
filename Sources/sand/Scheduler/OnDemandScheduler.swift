@@ -598,13 +598,14 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         logWaiting(decision.waiting)
         await applyStops(decision.stops)
         await applyBoots(decision.boots, jobClients: jobClients)
-        await placeToolCacheBuild(decision, now: now)
+        await placeToolCacheBuild(decision, routes: pickerRoutes, now: now)
     }
 
     // The placer starts a build or a facts boot only while the Mac is idle: no job a served on-demand macOS route could
     // boot a VM for, as a poll of each of their servers no older than two poll intervals shows, no macOS VM coming up,
-    // and a slot nobody holds or is owed.
-    private func placeToolCacheBuild(_ decision: PickerDecision, now: ContinuousClock.Instant) async {
+    // and a slot nobody holds or is owed. A client that does not want to poll, because every route it serves is at a
+    // cap, or whose routes are all parked or refused, has no job sand could boot for, so its old poll holds nothing back.
+    private func placeToolCacheBuild(_ decision: PickerDecision, routes pickerRoutes: [PickerRoute], now: ContinuousClock.Instant) async {
         guard let placer = environment.toolCachePlacer, !draining, !shuttingDown else {
             return
         }
@@ -614,9 +615,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 self?.requestStep()
             }
         }
-        let macOSRoutes = Set(routes.filter { $0.served && $0.onDemand && countsAsMacOS($0) }.map(\.index))
+        let macOSRoutes = Set(pickerRoutes.filter { $0.served && $0.onDemand && $0.countsAsMacOS && $0.parked == nil && $0.refused == nil }.map(\.index))
         let stale = clients.first { client in
-            guard !client.routes.isDisjoint(with: macOSRoutes) else {
+            guard client.wants, !client.routes.isDisjoint(with: macOSRoutes) else {
                 return false
             }
             guard let last = client.snapshot?.lastSuccessfulPoll else {

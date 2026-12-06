@@ -55,6 +55,7 @@ struct ServeLockTests {
 
         let other = open(root.appendingPathComponent("other").path, O_RDWR | O_CREAT, 0o600)
         #expect(ServeLock.adopt(descriptor: other, root: root) == nil)
+        #expect(fcntl(other, F_GETFD) & FD_CLOEXEC != 0)
         close(other)
         #expect(ServeLock.adopt(descriptor: 9_999, root: root) == nil)
     }
@@ -113,9 +114,11 @@ struct ServeLockTests {
                 exit(20)
             }
             let other = open("\(root)/other", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+            // The new image still holds the lock: a second open of serve.lock cannot take it exclusively.
             let script = """
                 (: <&\(lock.descriptor)) 2>/dev/null || exit 11
                 if (: <&\(other)) 2>/dev/null; then exit 12; fi
+                /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $f, "<", $ARGV[0]) or exit 13; exit(flock($f, LOCK_EX | LOCK_NB) ? 14 : 0)' '\(root)/serve.lock' || exit $?
                 exit 0
                 """
             let error = withExtendedLifetime(lock) {

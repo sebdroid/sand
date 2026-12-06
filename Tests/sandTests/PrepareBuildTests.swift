@@ -194,6 +194,8 @@ struct PrepareBuildTests {
         let adding = try p.config(runners: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[apps]"))
         #expect(p.prepare(adding).keyUses().map(\.source) == [.file("/dev/null")])
         #expect(p.prepare(try p.config(runners: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[github]"))).keyUses().isEmpty)
+        #expect(p.prepare(adding).keyUses(images: [rig.image]).isEmpty)
+        #expect(p.prepare(adding).keyUses(images: [p.apps.image]).map(\.source) == [.file("/dev/null")])
     }
 
     // MARK: When prepare builds nothing
@@ -234,6 +236,38 @@ struct PrepareBuildTests {
 
         rig.host.placeSuspended("other-tool")
         #expect(try await p.prepare(config).run() == .init(built: 2))
+    }
+
+    // Only images that are missing or due are left, each with a line, not the ones already in place.
+    @Test func aStopBeforeTheFactsBootsLeavesOnlyWhatIsMissingOrDue() async throws {
+        let rig = try CycleRig()
+        let p = PrepareRig(rig)
+        let config = try p.config()
+        #expect(try await p.prepare(config).run() == .init(built: 2))
+        try FileManager.default.removeItem(atPath: p.apps.image)
+        try FileManager.default.removeItem(atPath: p.apps.lockFile)
+        try rig.serve(rig.golden, macOS: nil)
+        rig.host.place("by-hand", running: true)
+        rig.host.place("other-tool", running: true)
+
+        let summary = try await p.prepare(config).run()
+
+        #expect(summary == .init(left: 1) && summary.exitCode == 75)
+        #expect(rig.lines.count("prepare: tool cache apps macos-arm64 left: prepare stopped before it") == 1)
+        #expect(rig.lines.count("prepare: tool cache github macos-arm64 left") == 0)
+    }
+
+    @Test func aSecondPrepareSaysThatAnotherPrepareBuildsAndExits75() async throws {
+        let rig = try CycleRig()
+        let p = PrepareRig(rig)
+        let first = try #require({ if case .held(let held) = ServeLock.exclusive(root: p.root) { return held }; return nil }())
+
+        let summary = try await p.prepare(try p.config()).run()
+
+        #expect(summary == .init(left: 2) && summary.exitCode == 75)
+        #expect(rig.lines.count("prepare: sand prepare (pid \(getpid())) is already building tool caches on this Mac, so this one builds nothing") == 1)
+        #expect(rig.lines.count("a sand run serves") == 0)
+        first.release()
     }
 
     @Test func twoWarmVMsAKilledRunLeftRunningAreNamedAsSandsOwn() async throws {

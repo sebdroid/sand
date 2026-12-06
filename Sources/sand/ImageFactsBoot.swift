@@ -33,7 +33,7 @@ struct ImageFactsBoot: Sendable {
         let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator, runnerCache: RunnerCache(facts: store))
         var failure: String?
         do {
-            try await lifecycle.prepareSource()
+            try await lifecycle.prepareSource(refresh: false)
             var attachments = try await lifecycle.cloneFresh(name: vm, deleteLeftover: true)
             attachments.mounts = []
             attachments.toolCaches = []

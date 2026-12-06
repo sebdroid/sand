@@ -201,6 +201,7 @@ struct Run: AsyncParsableCommand {
             serveLock: serveLock?.descriptor,
             started: running.started,
             drainFinished: { signalHandler.drainFinished() },
+            releaseServeLock: { serveLock?.release() },
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)

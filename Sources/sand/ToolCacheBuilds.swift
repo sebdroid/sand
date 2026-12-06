@@ -388,8 +388,14 @@ actor ToolCacheBuilds {
         guard mode == .serve, prepareTask == nil, !draining else {
             return
         }
+        // No build can take a slot while this config serves, so its downloads would only wait; sand prepare builds it.
+        let never = Set(unbuildable().map(\.name))
         guard let image = order.first(where: { image in
             guard case .due = targets[image]?.phase else {
+                return false
+            }
+            if let name = targets[image]?.target.spec.name, never.contains(name) {
+                sayOnce(image, "unbuildable", .info, "\(image) is due, and no build can take a macOS slot while this config serves, so sand fetches nothing for it; sand prepare builds it while sand is stopped")
                 return false
             }
             return !waitsForFacts(image)
@@ -620,6 +626,7 @@ actor ToolCacheBuilds {
         }
         state.phase = .building(holder)
         state.prepared = nil
+        state.held?.builderStarts()
         targets[image] = state
         return Claim(image: image, prepared: prepared)
     }
@@ -641,7 +648,6 @@ actor ToolCacheBuilds {
         return (candidates.filter { $0.sudo == true } + candidates.filter { $0.sudo == nil } + candidates.filter { $0.sudo == false }).map(\.source.resolvedSource)
     }
 
-    // Never throws: a failed build is recorded and backs off, and the slot goes back to serving.
     func spec(_ image: String) -> ToolCacheBuildSpec? {
         targets[image]?.target.spec
     }
@@ -654,10 +660,18 @@ actor ToolCacheBuilds {
     // it replaces, or 20 GB for a first one, and the builder's memory, which a suspend writes to disk; and above that 10
     // GB, or host.disk.reserve when that is more. The downloads are on disk by now.
     struct Space: Sendable, Equatable {
-        let holdBytes: Int64
+        let imageBytes: Int64
+        let memoryBytes: Int64
         let spareBytes: Int64
         let freeBytes: Int64?
         let volume: String
+        // Where the build writes its image, as `<folder>/<newImagePrefix><token>.<ext>`.
+        let folder: URL
+        let newImagePrefix: String
+
+        var holdBytes: Int64 {
+            imageBytes + memoryBytes
+        }
 
         var needBytes: Int64 {
             holdBytes + spareBytes
@@ -671,16 +685,21 @@ actor ToolCacheBuilds {
     func space(_ image: String, builderMb: Int) -> Space {
         var info = stat()
         let written = stat(image, &info) == 0 ? Int64(info.st_blocks) * 512 : Self.firstImageBytes
-        let folder = ToolCacheFiles(image: image).folder
+        let files = ToolCacheFiles(image: image)
+        let folder = files.folder
         let volume = SystemDiskReading().volumePath(of: folder) ?? folder.path
         return Space(
-            holdBytes: written + Int64(builderMb) * 1_048_576,
+            imageBytes: written,
+            memoryBytes: Int64(builderMb) * 1_048_576,
             spareBytes: max(environment.limits.margin, environment.diskReserve),
             freeBytes: environment.capacity(folder),
-            volume: volume
+            volume: volume,
+            folder: folder,
+            newImagePrefix: "\(files.stem).new-"
         )
     }
 
+    // Never throws: a failed build is recorded and backs off, and the slot goes back to serving.
     func build(_ claim: Claim, base: Config.RunnerConfig, slot: String) async {
         guard targets[claim.image] != nil else {
             return
