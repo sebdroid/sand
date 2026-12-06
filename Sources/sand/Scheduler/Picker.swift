@@ -230,7 +230,7 @@ struct PickerMemory: Sendable {
     var ceilingMb: Int
     var outsideMb: Int?
     var reserveMb = 0
-    var holdsForOldest = Picker.holdsMemoryForOldest
+    var holdsForOldest = Picker.holdsForOldest
     var waitsForWarmSize = Picker.waitsForUnknownWarmSize
 
     init(budgetMb: Int, freeMb: Int, warmMb: Int = 0, foreignMb: Int = 0, holders: [MemoryView.Holding] = [], warmSizeUnknown: [String] = [], ceilingMb: Int? = nil, outsideMb: Int? = nil) {
@@ -303,8 +303,8 @@ enum Picker {
     // GitHub can still read a job as queued seconds after a runner took it (2.6 to 4.9 s in testing), so
     // only a listing confirmed this long after a take is trusted to show it.
     static let takeSettle: Duration = .seconds(10)
-    // The oldest job held back by memory alone keeps every younger job from taking memory until it boots.
-    static let holdsMemoryForOldest = true
+    // The oldest job held back by memory or cores alone keeps every younger job from taking either until it boots.
+    static let holdsForOldest = true
     // On-demand boots wait while a served warm entry's size is not known; false counts it as 0 meanwhile.
     static let waitsForUnknownWarmSize = true
 
@@ -355,7 +355,7 @@ private enum Blocker {
     case memoryNever(Int)
     case memory(Int)
     case memoryBusy(Int)
-    case behindMemory(Int)
+    case behindHost(Int)
     case diskFloor(volume: String, freeBytes: Int, runnerCache: Bool)
     case diskBudget
     case coresNever(Int)
@@ -384,7 +384,7 @@ private struct PickerPass {
     // What on-demand boots may still take on disk, after this pass's boots, and what sand takes.
     var freeDisk: Int
     var takenDisk: Int
-    var memoryHead: (job: PickerJob, need: Int, title: String)?
+    var hostHead: (job: PickerJob, mb: Int?, cores: Int?, title: String)?
     var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
     var imageWaits: [PickerDecision.ImageWait] = []
 
@@ -502,7 +502,7 @@ private struct PickerPass {
         guard input.canRecord else {
             return
         }
-        findMemoryHead()
+        findHostHead()
         while freeSlots > 0 {
             let next = unmet.indices
                 .filter { unmet[$0].route.countsAsMacOS && blockers(unmet[$0].job, unmet[$0].route).isEmpty }
@@ -532,17 +532,36 @@ private struct PickerPass {
         }
     }
 
-    // The oldest unmet job held back by memory alone, whose memory frees up once every on-demand VM has ended.
-    private mutating func findMemoryHead() {
-        guard let memory = input.memory, memory.holdsForOldest, memoryHead == nil else {
+    // The oldest unmet job held back by memory or cores alone, which fits once every on-demand VM has ended. One head
+    // is enough: a younger job that boots takes from the same ledger whatever the head lacks.
+    private mutating func findHostHead() {
+        guard input.memory != nil || input.cores != nil, input.memory?.holdsForOldest ?? Picker.holdsForOldest, hostHead == nil else {
             return
         }
         for (job, route) in unmet {
+            var mb: Int?
+            var cores: Int?
             let found = blockers(job, route)
-            guard found.count == 1, case let .memory(need) = found[0], need <= memory.ceilingMb - memory.warmMb - memory.foreignMb else {
+            for blocker in found {
+                switch blocker {
+                case .memory(let need):
+                    mb = need
+                case .cores(let need):
+                    cores = need
+                default:
+                    break
+                }
+            }
+            guard !found.isEmpty, found.count == [mb, cores].compactMap({ $0 }).count else {
                 continue
             }
-            memoryHead = (job, need, route.title)
+            if let mb, let memory = input.memory, mb > memory.ceilingMb - memory.warmMb - memory.foreignMb {
+                continue
+            }
+            if let cores, let budget = input.cores, cores > budget.budget - budget.warm - budget.foreign {
+                continue
+            }
+            hostHead = (job, mb, cores, route.title)
             return
         }
     }
@@ -817,6 +836,9 @@ private struct PickerPass {
                 found.append(.cores(need))
             }
         }
+        if let head = hostHead, route.imageReady, (head.job.job.createdAt, head.job.job.id) < (job.job.createdAt, job.job.id) {
+            found.append(.behindHost(head.job.job.id))
+        }
         if let disk = input.disk, route.imageReady {
             found += diskBlockers(disk, route: route)
         }
@@ -858,9 +880,6 @@ private struct PickerPass {
             found.append(.memoryBusy(need))
         } else if need > freeMemory {
             found.append(.memory(need))
-        }
-        if let head = memoryHead, (head.job.job.createdAt, head.job.job.id) < (job.job.createdAt, job.job.id) {
-            found.append(.behindMemory(head.job.job.id))
         }
         return found
     }
@@ -1006,9 +1025,12 @@ private struct PickerPass {
             let holders = (input.cores?.holders ?? []).map { "\($0.name) \($0.cores)" }
             let list = holders.isEmpty ? "" : " (\(holders.joined(separator: ", ")))"
             return "needs \(need) cores for \(route.title), but \(max(0, freeCores)) of the \(input.cores?.budget ?? 0) cores for guests are free\(list)"
-        case .behindMemory(let id):
-            let need = memoryHead.map { " (\(MemoryText.describe($0.need)) for \($0.title))" } ?? ""
-            return "waits behind job \(id), the oldest job waiting for memory\(need)"
+        case .behindHost(let id):
+            let need = hostHead.map { head in
+                let amounts = [head.mb.map(MemoryText.describe), head.cores.map { "\($0) cores" }].compactMap { $0 }
+                return " (\(amounts.joined(separator: " and ")) for \(head.title))"
+            } ?? ""
+            return "waits behind job \(id), the oldest job waiting for memory or cores\(need)"
         }
     }
 
