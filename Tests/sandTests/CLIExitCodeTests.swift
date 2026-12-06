@@ -5,45 +5,21 @@ import Testing
 
 @Suite(.removesTemporaryFolders)
 struct CLIExitCodeTests {
-    private func runnerYAML(name: String = "slot") -> String {
-        """
-        runners:
-          - name: "\(name)"
-            vm:
-              source:
-                type: local
-                name: golden
-            provisioner:
-              type: script
-              config:
-                run: "true"
-        """
+    private func scriptYAML(name: String = "slot", typeKeys: [String] = []) -> String {
+        ConfigYAML.script("\"\(name)\"", typeKeys: typeKeys)
     }
 
     @Test func validateExitsOneWhenConfigHasValidationErrors() throws {
-        let path = try writeTempFile(contents: runnerYAML(name: "")).path
+        let path = try writeTempFile(contents: scriptYAML(name: "")).path
         var command = try Validate.parse(["--config", path])
         #expect(throws: ExitCode(1)) { try command.run() }
     }
 
     @Test func validateReportsKeyPathForLoadErrors() throws {
-        let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source:
-                type: local
-                name: golden
-              ssh:
-                port: abc
-            provisioner:
-              type: script
-              config:
-                run: "true"
-        """
+        let yaml = ConfigYAML.script(vm: "{ source: { type: local, name: golden }, ssh: { port: abc } }")
         let path = try writeTempFile(contents: yaml).path
         var command = try Validate.parse(["--config", path])
-        #expect(throws: CommandFailure(problems: ["\(path): runners[0].vm.ssh.port: expected an integer"], exitCode: 1)) {
+        #expect(throws: CommandFailure(problems: ["\(path): runnerTypes[0].vm.ssh.port: expected an integer"], exitCode: 1)) {
             try command.run()
         }
     }
@@ -84,14 +60,14 @@ struct CLIExitCodeTests {
     }
 
     @Test func loadForCommandNamesTheFileThenTheKey() throws {
-        let wrongType = try writeTempFile(contents: runnerYAML().replacingOccurrences(of: "    provisioner:", with: "      ssh:\n        port: abc\n    provisioner:")).path
-        #expect(loadFailure(wrongType)?.problems == ["\(wrongType): runners[0].vm.ssh.port: expected an integer"])
-        let missingKey = try writeTempFile(contents: "runners:\n  - name: slot\n    vm:\n      source:\n        type: local\n        name: golden\n").path
-        #expect(loadFailure(missingKey)?.problems == ["\(missingKey): runners[0].provisioner: required key is missing"])
-        let notYAML = try writeTempFile(contents: "runners: [\n").path
+        let wrongType = try writeTempFile(contents: ConfigYAML.script(vm: "{ source: { type: local, name: golden }, ssh: { port: abc } }")).path
+        #expect(loadFailure(wrongType)?.problems == ["\(wrongType): runnerTypes[0].vm.ssh.port: expected an integer"])
+        let missingKey = try writeTempFile(contents: ConfigYAML.script(vm: "{ source: { name: golden } }")).path
+        #expect(loadFailure(missingKey)?.problems == ["\(missingKey): runnerTypes[0].vm.source.type: required key is missing"])
+        let notYAML = try writeTempFile(contents: "script: [\n").path
         #expect(loadFailure(notYAML)?.problems.first?.hasPrefix("\(notYAML): line 2, column 1: not valid YAML (") == true)
-        let badValue = try writeTempFile(contents: runnerYAML().replacingOccurrences(of: "type: local", with: "type: banana")).path
-        #expect(loadFailure(badValue)?.problems == ["\(badValue): runners[0].vm.source.type: expected oci or local, found banana"])
+        let badValue = try writeTempFile(contents: ConfigYAML.script(vm: "{ source: { type: banana, name: golden } }")).path
+        #expect(loadFailure(badValue)?.problems == ["\(badValue): runnerTypes[0].vm.source.type: expected oci or local, found banana"])
         let empty = try writeTempFile(contents: "").path
         #expect(loadFailure(empty)?.problems == ["\(empty): expected a mapping"])
     }
@@ -105,8 +81,8 @@ struct CLIExitCodeTests {
         #expect(loadFailure(registration)?.problems == ["\(registration): github[0].registration: expected jit or token, found pat"])
         let override = try writeTempFile(contents: "github:\n  - { appId: 1, organizations: [acme], overrides: [{ runnerType: mac, warm: many }] }\n").path
         #expect(loadFailure(override)?.problems == ["\(override): github[0].overrides[0].warm: expected an integer"])
-        let runner = try writeTempFile(contents: runnerYAML().replacingOccurrences(of: "type: script", with: "type: github").replacingOccurrences(of: "run: \"true\"", with: "{ appId: 1, organization: acme, privateKeyPath: /k.pem, runnerName: r, registration: pat }")).path
-        #expect(loadFailure(runner)?.problems == ["\(runner): runners[0].provisioner.config.registration: expected jit or token, found pat"])
+        let line = try writeTempFile(contents: ConfigYAML.githubWarm(lineKeys: ["registration: pat"])).path
+        #expect(loadFailure(line)?.problems == ["\(line): github[0].overrides[0].registration: expected jit or token, found pat"])
     }
 
     @Test func validateForCommandPutsThePathBeforeRunnerTypesErrors() throws {
@@ -142,7 +118,7 @@ struct CLIExitCodeTests {
     }
 
     @Test func loadForCommandReportsAFileItCannotRead() throws {
-        let unreadable = try writeTempFile(contents: runnerYAML()).path
+        let unreadable = try writeTempFile(contents: scriptYAML()).path
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable)
         #expect(loadFailure(unreadable)?.problems == ["cannot read \(unreadable): permission denied"])
         let directory = URL(fileURLWithPath: unreadable).deletingLastPathComponent().path
@@ -153,20 +129,20 @@ struct CLIExitCodeTests {
     }
 
     @Test func validateForCommandReportsEachErrorWithThePath() throws {
-        let path = try writeTempFile(contents: runnerYAML(name: "") + "\n    preRun: \" \"").path
+        let path = try writeTempFile(contents: scriptYAML(name: "", typeKeys: ["preRun: \" \""])).path
         let config = try Config.loadForCommand(path: path)
         let failure = #expect(throws: CommandFailure.self) {
             try ConfigValidator().validateForCommand(config, path: path)
         }
         #expect(failure?.problems == [
-            "\(path): runner name must not be empty.",
-            "\(path): runner <unnamed>: preRun must not be empty when provided.",
+            "\(path): runnerType box: preRun must not be empty when provided.",
+            "\(path): script[0]: name must not be empty.",
         ])
         #expect(failure?.exitCode == EX_CONFIG)
     }
 
     @Test func validateForCommandAcceptsWarnings() throws {
-        let path = try writeTempFile(contents: runnerYAML() + "\n    stopAfter: 0").path
+        let path = try writeTempFile(contents: ConfigYAML.script(vm: "{ source: { type: local, name: golden }, mounts: [{ host: /tmp }] }")).path
         let warnings = try ConfigValidator().validateForCommand(try Config.loadForCommand(path: path), path: path)
         #expect(!warnings.isEmpty && warnings.allSatisfy { $0.severity == .warning })
     }
@@ -196,28 +172,18 @@ struct CLIExitCodeTests {
     }
 
     @Test func describeLoadErrorNamesTheFailingKey() throws {
-        let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source:
-                type: oci
-            provisioner:
-              type: script
-              config:
-                run: "true"
-        """
+        let yaml = ConfigYAML.script(vm: "{ source: { type: oci } }")
         let path = try writeTempFile(contents: yaml).path
         do {
             _ = try Config.load(path: path)
             Issue.record("expected load to fail")
         } catch {
-            #expect(Config.describeLoadError(error).contains("runners[0].vm.source.image: OCI source requires image"))
+            #expect(Config.describeLoadError(error).contains("runnerTypes[0].vm.source.image: OCI source requires image"))
         }
     }
 
     @Test func describeLoadErrorForMalformedYAMLIsNotGeneric() throws {
-        let path = try writeTempFile(contents: "runners: [").path
+        let path = try writeTempFile(contents: "script: [").path
         do {
             _ = try Config.load(path: path)
             Issue.record("expected load to fail")
@@ -300,13 +266,20 @@ struct CLIExitCodeTests {
 
     @Test func doctorAcceptsValidConfig() async throws {
         // The memory check reads this Mac's images and memory, which this test leaves alone.
-        let path = try writeTempFile(contents: runnerYAML() + "\nhost: { memory: unlimited }\n").path
+        let path = try writeTempFile(contents: """
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+            host: { memory: unlimited }
+
+            """).path
         let doctor = try Doctor.parse(["--config", path])
         #expect(await doctor.checkConfig(.given(path)) == [.runnersSection])
     }
 
     @Test func doctorReportsKeyPathForLoadErrors() async throws {
-        let path = try writeTempFile(contents: "runners: [\n").path
+        let path = try writeTempFile(contents: "script: [\n").path
         let doctor = try Doctor.parse(["--config", path])
         let issues = await doctor.checkConfig(.given(path))
         #expect(issues == [ConfigValidationIssue(severity: .error, message: loadFailure(path)?.problems.first ?? "")])
@@ -334,18 +307,7 @@ struct CLIExitCodeTests {
         return path
     }
 
-    static let invalidConfig = """
-    runners:
-      - name: ""
-        vm:
-          source:
-            type: local
-            name: golden
-        provisioner:
-          type: script
-          config:
-            run: "true"
-    """
+    static let invalidConfig = ConfigYAML.script("\"\"")
 
     static func stderr(_ result: ExitTest.Result?) -> String {
         result.map { String(decoding: $0.standardErrorContent, as: UTF8.self) } ?? ""
@@ -361,7 +323,7 @@ struct CLIExitCodeTests {
         }
         let output = Self.stderr(result)
         #expect(output.hasPrefix("Error: /"))
-        #expect(output.hasSuffix("/sand.yml: runner name must not be empty.\n"))
+        #expect(output.hasSuffix("/sand.yml: script[0]: name must not be empty.\n"))
         #expect(!output.contains("Usage:"))
     }
 
@@ -408,11 +370,11 @@ struct CLIExitCodeTests {
     func anUnknownOnlyNameExitsUsage(_ command: [String]) async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_USAGE), observing: [\.standardErrorContent]) { [command = command as [String], host = host as String] in
-            let path = try SandExitCodeTests.prepareHost(in: host, config: SandExitCodeTests.invalidConfig.replacingOccurrences(of: #"name: """#, with: "name: slot"))
+            let path = try SandExitCodeTests.prepareHost(in: host, config: ConfigYAML.script())
             await Sand.main(command + ["--config", path, "--only", "nope"])
         }
         let output = Self.stderr(result)
-        #expect(output.hasPrefix("Error: --only: unknown runner type or runners entry 'nope'; known: slot.\n"))
+        #expect(output.hasPrefix("Error: --only: unknown runner type, runners entry or script entry 'nope'; known: box, slot.\n"))
         #expect(output.contains("Usage:"))
     }
 
@@ -470,21 +432,10 @@ struct CLIExitCodeTests {
     @Test func unreadableGitHubKeyExitsConfigBeforeItIsRead() async {
         let host = TemporaryFolders.path("host").path
         let result = await #expect(processExitsWith: .exitCode(EX_CONFIG), observing: [\.standardErrorContent]) { [host = host as String] in
-            let path = try SandExitCodeTests.prepareHost(in: host, config: """
-            runners:
-              - name: slot
-                vm:
-                  source:
-                    type: oci
-                    image: ghcr.io/acme/vm:latest
-                provisioner:
-                  type: github
-                  config:
-                    appId: 1
-                    organization: acme
-                    privateKeyPath: @DIR@/key.pem
-                    runnerName: slot
-            """)
+            let path = try SandExitCodeTests.prepareHost(in: host, config: ConfigYAML.githubWarm(
+                vm: "{ source: { type: oci, image: ghcr.io/acme/vm:latest } }",
+                key: "privateKeyPath: @DIR@/key.pem"
+            ))
             let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
             #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
             await Sand.main(["run", "--config", path])

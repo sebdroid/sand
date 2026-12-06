@@ -191,15 +191,12 @@ struct ScriptEntryConfigTests {
         #expect(try warnings(yaml) == ["script b: warm is 0, so this entry keeps no VM running."])
     }
 
-    @Test func namesAreUniqueAcrossScriptEntriesTypesAndRunnersEntries() throws {
+    @Test func namesAreUniqueAcrossScriptEntriesAndTypes() throws {
         let found = try errors("""
         runnerTypes:
           - { name: agent, vm: { source: { type: local, name: golden } } }
-        runners:
-          - { name: slot, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: x } } }
         script:
           - { name: AGENT, runnerType: agent, run: x }
-          - { name: Slot, runnerType: agent, run: x }
           - { name: pool, runnerType: agent, run: x }
           - { name: POOL, runnerType: agent, run: x }
           - { name: "", runnerType: agent, run: x }
@@ -207,26 +204,22 @@ struct ScriptEntryConfigTests {
           - { name: golden, runnerType: agent, run: x }
         """)
         #expect(found.contains("script AGENT: name is also used by runnerType agent; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
-        #expect(found.contains("script Slot: name is also used by runner slot; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
         #expect(found.contains("script POOL: name is also used by script pool; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
-        #expect(found.contains("script[4]: name must not be empty."))
+        #expect(found.contains("script[3]: name must not be empty."))
         #expect(found.contains("script a b: name may only contain letters, digits, '-', '_' and '.', since it becomes part of VM names."))
         #expect(found.contains("script golden: name must differ from every local vm.source.name."))
         #expect(!found.contains { $0.hasPrefix("script pool:") })
     }
 
-    @Test func aRunnersEntryOrLocalSourceNamedLikeAScriptVMIsRefused() throws {
+    @Test func aLocalSourceNamedLikeAScriptVMIsRefused() throws {
         let found = try errors("""
         runnerTypes:
           - { name: agent, vm: { source: { type: local, name: pool-7 } } }
-        runners:
-          - { name: pool-1, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: x } } }
-          - { name: pool-x, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: x } } }
+          - { name: other, vm: { source: { type: local, name: pool-x } } }
         script:
           - { name: pool, runnerType: agent, run: x, warm: 0 }
         """)
         #expect(found == [
-            "runner pool-1 is named 'pool-1', which could clash with the VMs of script pool (pool-<n>); rename one of them.",
             "the local vm.source.name of agent is named 'pool-7', which could clash with the VMs of script pool (pool-<n>); rename one of them.",
         ])
     }

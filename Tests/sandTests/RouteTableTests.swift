@@ -15,14 +15,16 @@ struct RouteTableTests {
         try Config.load(path: Self.fixtures.appendingPathComponent(name).path)
     }
 
-    // The README's runner types example with a runners entry next to its types, so the table and --only cover both.
+    // The README's runner types example with a script entry next to its routes, so the table and --only cover both.
     private func runnerTypesWithLint() throws -> Config {
-        let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_config.yml"), encoding: .utf8) + """
+        let fixture = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_config.yml"), encoding: .utf8)
+        let yaml = fixture.replacingOccurrences(
+            of: "\ngithub:",
+            with: "  - { name: linter, vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } } }\n\ngithub:"
+        ) + """
 
-            runners:
-              - name: lint
-                vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
-                provisioner: { type: script, config: { run: ./lint.sh } }
+            script:
+              - { name: lint, runnerType: linter, run: ./lint.sh }
 
             """
         return try Config.load(path: writeTempFile(contents: yaml).path)
@@ -117,8 +119,8 @@ struct RouteTableTests {
             "  ubuntu    ios, platform (group macos)     warm 0  max type 4  idle 5m",
             "            labels self-hosted, Linux, ARM64, sand, ubuntu",
             "",
-            "runners",
-            "  lint  script  warm 1  max 1",
+            "script",
+            "  lint  linter  warm 1",
             "",
             "sand cannot tell the guest of macos-27, macos-26, macos-15 yet, so it counts",
             "them as macOS. Set vm.guest or pull the image to be sure.",
@@ -204,10 +206,10 @@ struct RouteTableTests {
     @Test func onlyNamesMustExist() throws {
         let config = try runnerTypesWithLint()
         #expect(ConfigValidator().validateOnly(["ubuntu", "LINT", "macos-72"], config: config) == [
-            .init(severity: .error, message: "--only: unknown runner type or runners entry 'macos-72'; known: macos-27, macos-26, macos-15, ubuntu, lint."),
+            .init(severity: .error, message: "--only: unknown runner type, runners entry or script entry 'macos-72'; known: macos-27, macos-26, macos-15, ubuntu, linter, lint."),
         ])
-        let command = try Validate.parse(["--config", Self.fixtures.appendingPathComponent("sample_config.yml").path, "--only", "nope", "--only", "runner-1"])
-        #expect(command.only == ["nope", "runner-1"])
+        let command = try Validate.parse(["--config", Self.fixtures.appendingPathComponent("sample_script_config.yml").path, "--only", "nope", "--only", "buildkite"])
+        #expect(command.only == ["nope", "buildkite"])
         #expect(throws: ExitCode(1)) { try command.run() }
     }
 
@@ -215,10 +217,10 @@ struct RouteTableTests {
         let config = try runnerTypesWithLint()
         let lint = RunPlan(config: config, only: ["lint"], guest: { $0.guestOverride })
         #expect(!lint.servesOnDemand)
-        #expect(lint.warm.map(\.config.name) == ["lint"])
+        #expect(lint.warm.map(\.config.name) == ["lint-1"])
         let ubuntu = RunPlan(config: config, only: ["ubuntu", "lint"], guest: { $0.guestOverride })
         #expect(ubuntu.servesOnDemand)
-        #expect(ubuntu.warm.map(\.config.name) == ["lint"])
+        #expect(ubuntu.warm.map(\.config.name) == ["lint-1"])
         let mac = RunPlan(config: config, only: ["macos-15"], guest: { $0.guestOverride })
         #expect(mac.warm.map(\.config.name) == ["macos-15-warm1"])
     }
@@ -237,10 +239,12 @@ struct RouteTableTests {
 
     @Test func onlyCountsServedRoutesInTheSlotCheck() throws {
         let yaml = """
-        runners:
-          - { name: a, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
-          - { name: b, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
-          - { name: c, vm: { source: { type: local, name: g }, guest: macos }, provisioner: { type: script, config: { run: "true" } } }
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: g }, guest: macos } }
+        script:
+          - { name: a, runnerType: mac, run: "true" }
+          - { name: b, runnerType: mac, run: "true" }
+          - { name: c, runnerType: mac, run: "true" }
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))

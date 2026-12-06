@@ -210,12 +210,7 @@ struct ConfigTests {
     }
 
     @Test func theHostSectionParsesWithItsDefaultsAndExpandedKeepsIt() throws {
-        let runner = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
-        """
+        let runner = ConfigYAML.script()
         let mac = HostFacts(physicalMb: 24576)
         let plain = try Config.load(path: writeTempFile(contents: runner).path)
         #expect(plain.host == nil)
@@ -245,11 +240,7 @@ struct ConfigTests {
     }
 
     @Test func theOldMemoryKeysAreUnknownTopLevelKeys() throws {
-        let runner = """
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
+        let runner = ConfigYAML.script() + """
         hostMemoryReserveGb: 4
         memoryCheck: false
         """

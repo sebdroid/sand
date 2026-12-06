@@ -33,7 +33,7 @@ struct RunnerTypesValidatorTests {
         let yaml = ownerExampleYAML
             .replacingOccurrences(of: "~/.config/sand/dotcom.pem", with: "KEY")
             .replacingOccurrences(of: "~/.config/sand/work.pem", with: "KEY")
-        #expect(try issues(yaml) == [.runnersSection])
+        #expect(try issues(yaml) == [])
     }
 
     @Test func theRetiredShareKeysAreErrorsOnRunnerTypesAndDefaults() throws {
@@ -86,12 +86,10 @@ struct RunnerTypesValidatorTests {
         github:
           - { appId: 1, privateKeyPath: KEY, organizations: [a] }
           - { appId: 2, privateKeyPath: KEY, organizations: [b] }
-        runners:
-          - name: LINT
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
+        script:
+          - { name: LINT, runnerType: lint, run: "true" }
         """)
-        #expect(found.contains("runnerType lint: name is also used by runner LINT; names must be unique across runnerTypes and runners, ignoring case."))
+        #expect(found.contains("script LINT: name is also used by runnerType lint; names must be unique across script entries, runnerTypes and runners, ignoring case, so that --only names one of them."))
         #expect(found.contains("runnerType big mac: name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
         #expect(found.contains("runnerType team/mac:27: name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
         #expect(!found.contains { $0.hasPrefix("runnerType macos-27_xcode.2: name") })
@@ -298,12 +296,8 @@ struct RunnerTypesValidatorTests {
         let githubOnly = """
         github:
           - { appId: 1, privateKeyPath: KEY, organizations: [acme] }
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
         """
-        #expect(try messages(githubOnly) == [ConfigValidator.runnersSectionWarning, "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."])
+        #expect(try messages(githubOnly) == ["github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."])
         let mistyped = """
         runnertypes:
           - { name: box, vm: { source: { type: local, name: golden } } }
@@ -424,15 +418,10 @@ struct RunnerTypesValidatorTests {
           - { name: mac-warmer, vm: { source: { type: local, name: third } } }
         github:
           - { appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
-        runners:
-          - name: mac-warm3
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
         """
         let found = try messages(yaml)
         #expect(found.contains("runnerType mac-warm1 is named 'mac-warm1', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
         #expect(found.contains("the local vm.source.name of mac is named 'MAC-WARM2', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
-        #expect(found.contains("runner mac-warm3 is named 'mac-warm3', which could clash with the warm VMs of mac (mac-warm<n>); rename one of them."))
         #expect(!found.contains { $0.contains("'mac-warmer'") || $0.contains("on-demand VMs") })
 
         let onDemand = yaml.replacingOccurrences(of: ", overrides: [{ runnerType: mac, warm: 1 }]", with: "")
@@ -481,57 +470,56 @@ struct RunnerTypesValidatorTests {
         let found = try issues("""
         defaults:
           vm: { hardware: { ramGb: 0 } }
-        runners:
-          - name: slot
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
+        github:
+          - { appId: 1, privateKeyPath: KEY, organizations: [acme] }
         """)
-        #expect(found == [.runnersSection, .init(severity: .warning, message: "defaults applies only to runnerTypes entries, and this file defines none, so nothing reads it.")])
+        #expect(found == [
+            .init(severity: .error, message: "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."),
+            .init(severity: .warning, message: "defaults applies only to runnerTypes entries, and this file defines none, so nothing reads it."),
+        ])
     }
 
-    @Test func runnerNamesMustDifferFromLocalSourcesOfTypes() throws {
+    @Test func scriptNamesMustDifferFromLocalSourcesOfTypes() throws {
         let found = try messages(types + """
         github:
           - { appId: 1, privateKeyPath: KEY, organizations: [acme] }
-        runners:
-          - name: m27
-            vm: { source: { type: local, name: golden } }
-            provisioner: { type: script, config: { run: "true" } }
+        script:
+          - { name: m27, runnerType: macos-26, run: "true" }
         """)
-        #expect(found.contains("runner m27: runner name must differ from every local vm.source.name."))
+        #expect(found.contains("script m27: name must differ from every local vm.source.name."))
     }
 
     @Test func warmMacOSRoutesCountTowardTheSlots() throws {
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let yaml = types.replacingOccurrences(of: "name: m15 } }", with: "name: m15 }, guest: linux }") + """
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos } }
         github:
           - name: work
             appId: 1
             privateKeyPath: KEY
             organizations: [ios, platform]
+            offers: [macos-27, macos-26, macos-15]
             overrides:
               - { runnerType: macos-27, organizations: [ios], warm: 1 }
               - { runnerType: macos-26, organizations: [ios], warm: 1 }
               - { runnerType: macos-15, organizations: [ios], warm: 1 }
-        runners:
-          - name: mac
-            vm: { source: { type: local, name: golden }, guest: macos }
-            provisioner: { type: script, config: { run: "true" } }
+        script:
+          - { name: one-mac, runnerType: mac, run: "true" }
         """
         let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
         let issues = ConfigValidator(detector: detector).validateMacOSGuests(config)
         #expect(issues == [
-            .init(severity: .warning, message: "warm VMs that may boot macOS (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time. sand cannot tell the guest of macos-27 on work (ios), macos-26 on work (ios) yet. If they boot macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."),
-            .init(severity: .warning, message: "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) take every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
+            .init(severity: .warning, message: "warm VMs that may boot macOS (macos-27 on work (ios), macos-26 on work (ios), script one-mac) add up to 3, but a Mac runs at most 2 macOS VMs at a time. sand cannot tell the guest of macos-27 on work (ios), macos-26 on work (ios) yet. If they boot macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."),
+            .init(severity: .warning, message: "warm macOS VMs (macos-27 on work (ios), macos-26 on work (ios), script one-mac) take every macOS slot, so the on-demand macOS runners of macos-27, macos-26 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
         ])
-        #expect(ConfigValidator(detector: detector).validateMacOSGuests(config, only: ["mac", "macos-27"]) == [
-            .init(severity: .warning, message: "warm macOS VMs (runner mac, macos-27 on work (ios)) take every macOS slot, so the on-demand macOS runners of macos-27 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
+        #expect(ConfigValidator(detector: detector).validateMacOSGuests(config, only: ["one-mac", "macos-27"]) == [
+            .init(severity: .warning, message: "warm macOS VMs (macos-27 on work (ios), script one-mac) take every macOS slot, so the on-demand macOS runners of macos-27 never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."),
         ])
 
         let stated = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key).replacingOccurrences(of: "name: m27 } }", with: "name: m27 }, guest: macos }").replacingOccurrences(of: "name: m26 } }", with: "name: m26 }, guest: macos }")).path)
         #expect(ConfigValidator(detector: detector).validateMacOSGuests(stated).first == .init(
             severity: .error,
-            message: "warm macOS VMs (runner mac, macos-27 on work (ios), macos-26 on work (ios)) add up to 3, but a Mac runs at most 2 macOS VMs at a time. Lower warm, or make some of them on demand, so that at most 2 are warm."
+            message: "warm macOS VMs (macos-27 on work (ios), macos-26 on work (ios), script one-mac) add up to 3, but a Mac runs at most 2 macOS VMs at a time. Lower warm, or make some of them on demand, so that at most 2 are warm."
         ))
     }
 }

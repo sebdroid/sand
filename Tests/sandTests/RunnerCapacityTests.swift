@@ -113,7 +113,7 @@ struct RunnerCapacityTests {
         #expect(Run.nothingToServe(owner) == nil)
         let ownerPlan = RunPlan(config: owner, only: [], guest: { $0.guestOverride })
         #expect(ownerPlan.servesOnDemand)
-        #expect(ownerPlan.warm.map(\.config.name) == ["lint", "macos-15-warm1"])
+        #expect(ownerPlan.warm.map(\.config.name) == ["macos-15-warm1", "lint-1"])
     }
 
     @Test func fixturesRunAsBefore() throws {

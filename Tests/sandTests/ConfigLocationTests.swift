@@ -19,7 +19,7 @@ struct ConfigLocationTests {
             folder = "\(home)/.config/sand/config.yml"
         }
 
-        func write(_ path: String, _ contents: String = "runners: []\n") throws {
+        func write(_ path: String, _ contents: String = "script: []\n") throws {
             try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             try Data(contents.utf8).write(to: URL(fileURLWithPath: path))
         }
