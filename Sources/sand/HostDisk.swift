@@ -140,7 +140,8 @@ actor HostDisk {
 
     static let unlimitedLine = "host.disk is unlimited, so sand does not check free space before it boots or pulls"
 
-    // nil while host.disk is unlimited. The caches are each served VM's runner cache folder and tool cache image.
+    // nil while host.disk is unlimited. The caches are each served VM's runner cache folder and tool cache image, and
+    // for an image sand builds, its downloads and its empty template.
     static func make(config: Config, only: [String], guest: (Config.VM) -> GuestOS?, reading: DiskReading, tartHome: URL) -> HostDisk? {
         let total = reading.totalBytes(at: existing(tartHome)) ?? 0
         guard let limit = config.diskLimit(totalBytes: total) else {
@@ -152,7 +153,10 @@ actor HostDisk {
     static func caches(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [URL] {
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
-        let paths = (warm + onDemand).flatMap { vm in [vm.runnerCacheFolder, vm.toolCache?.activeImage].compactMap { $0 } }
+        let paths = (warm + onDemand).flatMap { vm -> [String] in
+            let built = vm.toolCache.flatMap { $0.builds ? $0.activeImage.map(ToolCacheFiles.init) : nil }
+            return [vm.runnerCacheFolder, vm.toolCache?.activeImage, built?.downloads.path, built?.template].compactMap { $0 }
+        }
         return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
     }
 

@@ -172,6 +172,25 @@ struct HostDiskTests {
         #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(Config.Cache.defaultHostPath))])
     }
 
+    // host.disk.use counts what sand keeps for an image it builds next to the image, script entries' VMs included.
+    @Test func anImageSandBuildsCountsItsDownloadsAndTemplateAndAHandMadeOneOnlyItself() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+            runnerTypes:
+              - name: agent
+                vm: { source: { type: local, name: golden }, guest: macos, cache: { host: /tmp/runner }, toolCache: { image: /tmp/tc/cache.img, build: true } }
+            script:
+              - { name: pool, runnerType: agent, run: ./agent.sh }
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden }, guest: macos, cache: { host: /tmp/runner }, toolCache: { image: /tmp/hand.img } }
+                provisioner: { type: script, config: { run: "true" } }
+            """).path)
+
+        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }).map(\.path) == [
+            "/tmp/hand.img", "/tmp/runner", "/tmp/tc/cache.downloads", "/tmp/tc/cache.empty.img", "/tmp/tc/cache.img",
+        ])
+    }
+
     @Test func aRefusedPullThroughTartStartsNoTartPull() async throws {
         let log = EventLog()
         let host = FakeVMHost(vmName: "a", log: log)

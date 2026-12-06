@@ -452,18 +452,20 @@ struct Runner: Sendable {
         }
     }
 
-    // In this runner's own slot, between its last VM and its next one; a build is no run, so stopAfter and the
-    // restart backoff never see it.
-    private func buildToolCacheIfDue() async throws {
+    // In this runner's own slot, between its last VM and its next one, under the memory, cores and disk allowance it
+    // holds for that VM, since the builder boots from the same VM; a build is no run, so stopAfter and the restart
+    // backoff never see it. Returns whether it built.
+    private func buildToolCacheIfDue() async throws -> Bool {
         guard let toolCacheBuilds, macOSSlots != nil, guestDetector.guest(for: config.vm) != .linux,
               let claim = await toolCacheBuilds.claim(for: config.vm, by: vmName) else {
-            return
+            return false
         }
         await report(.buildingToolCache)
         await macOSSlots?.setBuilder(claim.builderVM, in: vmName)
         await toolCacheBuilds.build(claim, base: config, slot: "in the macOS slot of \(vmName)")
         await macOSSlots?.setBuilder(nil, in: vmName)
         try Task.checkCancellation()
+        return true
     }
 
     private func runOnce() async throws -> IterationOutcome {
@@ -476,7 +478,10 @@ struct Runner: Sendable {
         let provisionerConfig = config.provisioner
         try await prepareSource()
         try await takeHolds()
-        try await buildToolCacheIfDue()
+        // A build takes disk and can take long, so the VM after it asks for its room again.
+        if try await buildToolCacheIfDue() {
+            try await takeHolds()
+        }
         if let drain, !(await drain.enterBooting()) {
             logger.info("not booting \(name): sand is \(await drain.purpose.draining)")
             return .drained

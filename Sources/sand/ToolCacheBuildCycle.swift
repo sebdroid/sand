@@ -58,6 +58,9 @@ struct ToolCacheBuildEnvironment: Sendable {
     var listArchive: @Sendable (String) async throws -> [String] = ToolCacheBuildEnvironment.tarList
     var limits = ToolCacheLimits()
     var sshFiles: SSHFileStore? = nil
+    // host.disk: the builder's image pull goes through its pull gate, and its free-space check keeps the reserve free.
+    var pullGate: HostDisk? = nil
+    var diskReserve: Int64 = 0
     var sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var configPath: String? = nil
@@ -78,7 +81,7 @@ struct ToolCacheBuildEnvironment: Sendable {
     }
 
     var tart: Tart {
-        Tart(processRunner: processRunner, logger: logger)
+        Tart(processRunner: processRunner, logger: logger, pullGate: pullGate)
     }
 }
 
@@ -289,8 +292,9 @@ struct ToolCacheBuildCycle: Sendable {
         try Data((actions.map { $0 + "\n" }.joined()).utf8).write(to: share.appendingPathComponent("actions.tsv"))
     }
 
+    // The estimate leaves the larger of the build's own margin and host.disk.reserve free.
     private func checkSpace(download: Int64, total: Int64) throws {
-        let needed = download + 4 * total + environment.limits.margin
+        let needed = download + 4 * total + max(environment.limits.margin, environment.diskReserve)
         guard let free = environment.capacity(target.files.folder) else {
             return
         }
@@ -374,6 +378,8 @@ struct ToolCacheBuildCycle: Sendable {
             attachments = try await lifecycle.cloneFresh(name: vm, deleteLeftover: true)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let refused as PullRefused {
+            throw ToolCacheBuildFailure(step: "pull", reason: refused.line)
         } catch {
             throw ToolCacheBuildFailure(step: "clone", reason: String(describing: error))
         }

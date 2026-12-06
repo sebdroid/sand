@@ -621,21 +621,61 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             guard await slots.takeBuilder(vm) else {
                 return
             }
-            guard let claim = await builds.claim(image: image, by: vm) else {
+            guard await takeBuilderHolds(vm, route: route) else {
                 await slots.release(.builder(vm))
                 return
             }
+            guard let claim = await builds.claim(image: image, by: vm) else {
+                await releaseBuilderHolds(vm)
+                return
+            }
             let base = route.runnerConfig
-            builderTask = Task { [slots] in
+            builderTask = Task {
                 await builds.build(claim, base: base, slot: "in a free macOS slot")
-                await slots.release(.builder(vm))
-                await self.builderFinished()
+                await self.builderFinished(vm)
             }
             return
         }
     }
 
-    private func builderFinished() {
+    // The builder boots from the route's VM, so it takes what an on-demand boot of the route would: its memory and
+    // cores in the ledger, room beside what is in use outside sand's guests, and a boot allowance on disk, kept until
+    // the build ends: admitted as warm, since the pass drops the allowances of on-demand boots no longer booting.
+    private func takeBuilderHolds(_ vm: String, route: ScheduledRoute) async -> Bool {
+        if let memory {
+            var mb = 0
+            if memory.limitsMemory {
+                guard case .known(let size, _) = environment.guestDetector.memoryMb(for: route.runnerConfig.vm) else {
+                    return false
+                }
+                mb = MemoryLimit.counted(size)
+                if let live = await hostLive?.ceiling(warm: false), live.outsideMb != nil {
+                    let view = await memory.view()
+                    guard mb <= view.freeMb - (view.budgetMb - live.mb) else {
+                        return false
+                    }
+                }
+            }
+            let cores = memory.coreBudget == nil ? 0 : environment.guestDetector.cpuCount(for: route.runnerConfig.vm) ?? 0
+            guard await memory.takeOnDemand(vm, mb: mb, cores: cores) else {
+                return false
+            }
+        }
+        if let hostDisk, await hostDisk.admitBoot(vm, warm: true) != .fits {
+            await memory?.release(.onDemand(vm))
+            return false
+        }
+        return true
+    }
+
+    private func releaseBuilderHolds(_ vm: String) async {
+        await slots.release(.builder(vm))
+        await memory?.release(.onDemand(vm))
+        await hostDisk?.forget(vm)
+    }
+
+    private func builderFinished(_ vm: String) async {
+        await releaseBuilderHolds(vm)
         builderTask = nil
         requestStep()
     }
