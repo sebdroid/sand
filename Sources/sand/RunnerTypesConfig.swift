@@ -239,16 +239,38 @@ extension Config {
         runnerTypes.firstIndex { $0.name.lowercased() == name.lowercased() }
     }
 
+    // Without offers a server offers every type but those script entries use, so that a job never lands on a VM made
+    // for another CI system's agent.
     func offeredTypeIndices(_ server: GitHubServer) -> [Int] {
         guard let offers = server.offers else {
-            return Array(runnerTypes.indices)
+            let kept = scriptTypeIndices
+            return runnerTypes.indices.filter { !kept.contains($0) }
         }
         let offered = Set(offers.compactMap(runnerTypeIndex(named:)))
         return runnerTypes.indices.filter(offered.contains)
     }
 
+    var scriptTypeIndices: Set<Int> {
+        Set(script.compactMap(scriptRunnerType))
+    }
+
     // A type that only script entries use installs no Actions runner, so the runner cache keys mean nothing for it.
     var runnerTypeIndicesInstallingRunner: Set<Int> {
         Set(github.flatMap(offeredTypeIndices))
+    }
+
+    func vmsInstallingRunner(types: [ResolvedRunnerType]) -> [VM] {
+        let installing = runnerTypeIndicesInstallingRunner
+        return runners.filter { $0.provisioner.type == .github }.map(\.vm)
+            + types.enumerated().filter { installing.contains($0.offset) }.compactMap(\.element.vm)
+    }
+
+    var typesKeptForScripts: [(type: String, entries: [String])] {
+        guard github.contains(where: { $0.offers == nil }) else {
+            return []
+        }
+        return scriptTypeIndices.sorted().map { index in
+            (runnerTypes[index].name, script.filter { scriptRunnerType($0) == index }.map(\.name))
+        }
     }
 }

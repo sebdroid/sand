@@ -103,7 +103,7 @@ runnerTypes:
       toolCaches: []     # Linux guests get no tool cache yet; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
     parkFor: 30m
-  - name: ubuntu-agent   # for the script entry below, so no server offers it
+  - name: ubuntu-agent   # for the script entry below, so a server offers it only when its offers lists it
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
       guest: linux
@@ -111,7 +111,7 @@ runnerTypes:
     healthCheck: { command: echo healthcheck }   # the defaults check looks for an Actions runner, and the command's exit ends the VM anyway
     stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
 
-# One entry per GitHub server and App. Every server offers every type unless offers lists some.
+# One entry per GitHub server and App. Every server offers every type that no script entry uses, unless offers lists some.
 github:
   - name: dotcom                     # defaults to the host, github.com here
     appId: 111111

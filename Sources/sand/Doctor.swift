@@ -176,7 +176,7 @@ struct Doctor: AsyncParsableCommand {
             issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac, outsideMb: outside))
             issues.append(contentsOf: ConfigValidator.diskIssues(config, detector: detector))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
-            issues.append(contentsOf: checkRunnerCacheAssets(config))
+            issues.append(contentsOf: Self.checkRunnerCacheAssets(config))
             issues.append(contentsOf: Self.checkRunnerShare(config))
             return (config, issues)
         } catch {
@@ -186,7 +186,7 @@ struct Doctor: AsyncParsableCommand {
     }
 
     static func checkRunnerShare(_ config: Config, tar: String = "/usr/bin/tar") -> [ConfigValidationIssue] {
-        let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        let vms = config.vmsInstallingRunner(types: config.resolvedRunnerTypes)
         guard vms.contains(where: { $0.runnerCache == .linked }), !FileManager.default.isExecutableFile(atPath: tar) else {
             return []
         }
@@ -239,10 +239,10 @@ struct Doctor: AsyncParsableCommand {
         return issues
     }
 
-    private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
+    static func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let fileManager = FileManager.default
-        let vms = (config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { $0.runnerCache != .off }
+        let vms = config.vmsInstallingRunner(types: config.resolvedRunnerTypes).filter { $0.runnerCache != .off }
         for hostPath in ConfigValidator.unique(vms.map { $0.runnerCacheFolder.trimmingCharacters(in: .whitespacesAndNewlines) }) {
             guard !hostPath.isEmpty else { continue }
             var isDirectory: ObjCBool = false

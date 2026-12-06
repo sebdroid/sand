@@ -54,7 +54,8 @@ struct SizingExampleConfigTests {
     }
 
     @Test func aScriptEntryOnTheExampleAddsItsTypesSizeOutsideTheTypesCap() throws {
-        let yaml = try String(contentsOf: Self.fixture, encoding: .utf8) + "\nscript:\n  - { name: pool, runnerType: ubuntu, run: x }\n"
+        let yaml = try String(contentsOf: Self.fixture, encoding: .utf8).replacingOccurrences(of: "    runnerGroup: sand\n", with: "    runnerGroup: sand\n    offers: [ubuntu, macos-26]\n")
+            + "\nscript:\n  - { name: pool, runnerType: ubuntu, run: x }\n"
         let config = try Config.load(data: Data(yaml.utf8))
         let limit = try #require(config.memoryLimit(on: HostFacts(physicalMb: 24576)))
         let plan = MemoryPlan(config: config, detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")), limit: limit)

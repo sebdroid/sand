@@ -731,11 +731,8 @@ struct Config: Decodable, Sendable {
     // Only VMs that install a runner count: a script runner's vm.cache was always ignored, and a defaults block counts
     // through the types that inherit it.
     var legacyRunnerCacheHosts: [String] {
-        let installing = runnerTypeIndicesInstallingRunner
-        let types = resolvedRunnerTypes.enumerated().filter { installing.contains($0.offset) }.map { $0.element.vm?.cache }
-        let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm.cache) + types
         var seen = Set<String>()
-        return vms.compactMap { $0?.host }.filter { seen.insert($0).inserted }
+        return vmsInstallingRunner(types: resolvedRunnerTypes).compactMap { $0.cache?.host }.filter { seen.insert($0).inserted }
     }
 
     private func expanded(keyIssues: [ConfigValidationIssue]) -> Config {
