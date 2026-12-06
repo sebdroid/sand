@@ -22,6 +22,9 @@ struct ScheduledRoute: Sendable {
     let runnerGroup: String?
     let nameBase: String
     let extraLabels: [String]
+    // The count its VMs feed, and the one a VM whose run.sh never listened feeds instead.
+    let parkUnit: ParkUnit
+    let listenUnit: ParkUnit
 
     var source: Config.VMSource {
         runnerConfig.vm.source
@@ -85,7 +88,9 @@ struct ScheduledRoute: Sendable {
                     ),
                     runnerGroup: route.runnerGroup,
                     nameBase: type.name,
-                    extraLabels: extraLabels
+                    extraLabels: extraLabels,
+                    parkUnit: .runnerType(named: type.name),
+                    listenUnit: .route(typeNamed: type.name, server: route.server)
                 )
             case let .runner(runnerIndex):
                 let runner = config.runners[runnerIndex]
@@ -112,7 +117,9 @@ struct ScheduledRoute: Sendable {
                     runnerConfig: runner,
                     runnerGroup: github.runnerGroup,
                     nameBase: github.runnerName,
-                    extraLabels: github.extraLabels ?? []
+                    extraLabels: github.extraLabels ?? [],
+                    parkUnit: .runner(runner.name),
+                    listenUnit: .runner(runner.name)
                 )
             }
         }

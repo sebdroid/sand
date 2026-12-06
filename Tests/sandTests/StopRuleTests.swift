@@ -375,7 +375,7 @@ struct StopRuleTests {
         f.listener.end(exitCode: 0)
         try await f.waitForPhase("gone")
 
-        #expect(f.reports.all.contains(.typeFailed("run.sh ended (exit 0) without a job")))
+        #expect(f.reports.all.contains(.typeFailed("run.sh ended (exit 0) without a job", counts: .uncounted)))
         #expect(!f.reports.all.contains(.finishedJob))
         #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.vm)"))
     }

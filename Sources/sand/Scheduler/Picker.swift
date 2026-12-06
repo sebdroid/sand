@@ -84,6 +84,8 @@ struct PickerRoute: Sendable, Equatable {
     let idleTimeout: Duration
     // What tart refused in this route's config, which only a reload or a restart clears.
     var refused: String? = nil
+    // Its type parked after failed VMs: it boots nothing, though a runner of the type that is already up still serves.
+    var parked: PickerPark? = nil
     // The memory a VM of this route is given, once known, or the config.json that does not say.
     var memoryMb: Int? = nil
     var memoryUnreadable: String? = nil
@@ -91,6 +93,14 @@ struct PickerRoute: Sendable, Equatable {
     var runnerCache: String? = nil
     // The cores a VM of this route is given, once known.
     var cores: Int? = nil
+}
+
+struct PickerPark: Sendable, Equatable {
+    // "type macos-26", or "type macos-26 on work" when run.sh failed on that server only.
+    let subject: String
+    let failures: Int
+    let lastError: String
+    let until: ContinuousClock.Instant?
 }
 
 struct PickerJob: Sendable, Equatable {
@@ -439,6 +449,14 @@ private struct PickerPass {
             guard let route = routes[routeIndex], route.served else {
                 let title = routes[routeIndex]?.title ?? "route \(routeIndex)"
                 waiting.append(.init(jobID: job.job.id, reason: "route \(title) is not served on this Mac (--only)"))
+                continue
+            }
+            if let parked = route.parked {
+                let until = parked.until.map { "until \(time($0))" } ?? "until the config is reloaded or sand restarts"
+                let reason = route.onDemand
+                    ? "\(parked.subject) is parked \(until), after \(ParkText.failedVMs(parked.failures)): \(parked.lastError)"
+                    : "route \(route.title) has no on-demand VMs, and \(parked.subject) is parked \(until): \(parked.lastError)"
+                waiting.append(.init(jobID: job.job.id, reason: reason))
                 continue
             }
             guard route.onDemand else {

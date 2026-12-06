@@ -43,9 +43,11 @@ struct ParkRule: Sendable, Equatable {
 }
 
 // What one count of failed VMs belongs to. A runner type counts once on this Mac, across its warm and on-demand VMs
-// and every server that offers it; a script entry counts apart from its type.
+// and every server that offers it; a script entry counts apart from its type. A runner type's VMs whose run.sh never
+// listened count toward the type on that one server instead, since the server can be the cause.
 enum ParkUnit: Hashable, Sendable {
     case runnerType(String)
+    case route(type: String, server: String)
     case runner(String)
     case script(String)
 
@@ -54,10 +56,16 @@ enum ParkUnit: Hashable, Sendable {
         .runnerType(name.lowercased())
     }
 
+    static func route(typeNamed name: String, server: String) -> ParkUnit {
+        .route(type: name.lowercased(), server: server)
+    }
+
     var label: String {
         switch self {
         case .runnerType(let name):
             return "runner type \(name)"
+        case let .route(type, server):
+            return "runner type \(type) on \(server)"
         case .runner(let name):
             return "runners entry \(name)"
         case .script(let name):
@@ -69,6 +77,8 @@ enum ParkUnit: Hashable, Sendable {
         switch self {
         case .runnerType:
             return "runnerType"
+        case .route:
+            return "route"
         case .runner:
             return "runner"
         case .script:
@@ -80,6 +90,8 @@ enum ParkUnit: Hashable, Sendable {
         switch self {
         case .runnerType(let name), .runner(let name), .script(let name):
             return name
+        case let .route(type, server):
+            return "\(type) on \(server)"
         }
     }
 
@@ -87,6 +99,11 @@ enum ParkUnit: Hashable, Sendable {
         switch kind {
         case "runnerType":
             self = .runnerType(name)
+        case "route":
+            guard let on = name.range(of: " on ") else {
+                return nil
+            }
+            self = .route(type: String(name[..<on.lowerBound]), server: String(name[on.upperBound...]))
         case "runner":
             self = .runner(name)
         case "script":
@@ -95,6 +112,14 @@ enum ParkUnit: Hashable, Sendable {
             return nil
         }
     }
+}
+
+// Which count a failed VM feeds: none before its VM exists or after it served, its unit's for a failure of the VM
+// itself, and its route's when run.sh never listened.
+enum ParkCount: Sendable, Equatable {
+    case uncounted
+    case vm
+    case listen
 }
 
 struct Park: Sendable, Equatable {
@@ -113,7 +138,9 @@ extension Config {
         let types = resolvedRunnerTypes
         for route in routes() where Config.serves(route.name, only: only) {
             if case let .runnerType(type, _, _) = route.source {
-                rules[.runnerType(named: types[type].name)] = types[type].park ?? .standard
+                let rule = types[type].park ?? .standard
+                rules[.runnerType(named: types[type].name)] = rule
+                rules[.route(typeNamed: types[type].name, server: route.server)] = rule
             }
         }
         for runner in runners where Config.serves(runner.name, only: only) {
@@ -344,16 +371,18 @@ actor TypeParks {
 }
 
 // One VM's reports to the book: only its first success counts, and nothing it does after that success counts as a
-// failure, since it has shown that its unit works.
+// failure, since it has shown that its unit works. The success clears its route's count too.
 final class ParkTicket: Sendable {
     let unit: ParkUnit
+    let listenUnit: ParkUnit
     let vm: String
     private let parks: TypeParks
     private let served = Mutex(false)
 
-    init(parks: TypeParks, unit: ParkUnit, vm: String) {
+    init(parks: TypeParks, unit: ParkUnit, listenUnit: ParkUnit? = nil, vm: String) {
         self.parks = parks
         self.unit = unit
+        self.listenUnit = listenUnit ?? unit
         self.vm = vm
     }
 
@@ -362,11 +391,18 @@ final class ParkTicket: Sendable {
     }
 
     // nil without a report once the VM succeeded.
-    func failed(_ error: String) async -> Park? {
+    func failed(_ error: String, counts: ParkCount = .vm) async -> Park? {
         guard !hasSucceeded else {
             return nil
         }
-        return await parks.failed(unit, vm: vm, error: error)
+        switch counts {
+        case .uncounted:
+            return nil
+        case .vm:
+            return await parks.failed(unit, vm: vm, error: error)
+        case .listen:
+            return await parks.failed(listenUnit, vm: vm, error: error)
+        }
     }
 
     func succeeded(_ how: String) async {
@@ -374,8 +410,12 @@ final class ParkTicket: Sendable {
             defer { served = true }
             return !served
         }
-        if first {
-            await parks.succeeded(unit, vm: vm, how: how)
+        guard first else {
+            return
+        }
+        await parks.succeeded(unit, vm: vm, how: how)
+        if listenUnit != unit {
+            await parks.succeeded(listenUnit, vm: vm, how: how)
         }
     }
 }

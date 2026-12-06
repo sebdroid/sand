@@ -374,6 +374,34 @@ struct PickerTests {
         #expect(reason(decision, job: 1) == "type type0 backs off until \(clock(40)) after 3 failures: tart run failed")
     }
 
+    @Test func aParkedRouteWaitsWithItsReason() {
+        var parked = route(0)
+        parked.parked = PickerPark(subject: "type type0", failures: 3, lastError: "boot: the VM got no IP address", until: nil)
+        let decision = pick(routes: [parked, route(1, type: 1)], jobs: [job(1, route: 0, age: 90), job(2, route: 1, age: 30)])
+
+        #expect(decision.boots.map(\.routeIndex) == [1])
+        #expect(reason(decision, job: 1) == "type type0 is parked until the config is reloaded or sand restarts, after 3 failed VMs in a row: boot: the VM got no IP address")
+
+        parked.parked = PickerPark(subject: "type type0 on server0", failures: 4, lastError: "run.sh ended (exit 1) without a job", until: now + .seconds(1_800))
+        let timed = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
+        #expect(timed.boots.isEmpty)
+        #expect(reason(timed, job: 1) == "type type0 on server0 is parked until \(clock(1_800)), after 4 failed VMs in a row: run.sh ended (exit 1) without a job")
+
+        let served = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)], runners: [runner("type0-od1", route: 0, idle(for: 10))])
+        #expect(served.boots.isEmpty)
+        #expect(served.stops.isEmpty)
+        #expect(reason(served, job: 1) == "served by type0-od1 (listening)")
+    }
+
+    @Test func aParkedWarmOnlyRouteSaysSo() {
+        var parked = route(0, onDemand: false, warm: 1)
+        parked.parked = PickerPark(subject: "type type0", failures: 3, lastError: "boot: the VM got no IP address", until: nil)
+        let decision = pick(routes: [parked], jobs: [job(1, route: 0, age: 90)])
+
+        #expect(decision.boots.isEmpty)
+        #expect(reason(decision, job: 1) == "route type0 on work (route 0) has no on-demand VMs, and type type0 is parked until the config is reloaded or sand restarts: boot: the VM got no IP address")
+    }
+
     @Test func aRegistrationBackoffOnOneScopeLeavesAnotherScopeOfTheTypeBootable() {
         let platform = RunnerScope.organization("platform")
         let key = RegistrationKey(type: .runnerType(0), scope: ScopeKey(apiURL: apiURL, scope: ios))

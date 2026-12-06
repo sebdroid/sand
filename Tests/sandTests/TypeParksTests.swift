@@ -328,4 +328,26 @@ struct TypeParksTests {
         #expect(await parks.park(of: Self.type) == nil)
         #expect(log.count(.info, "runner type macos-26 is no longer parked: macos-26-od4 took a job") == 1)
     }
+
+    @Test func aTicketSendsARunnerThatNeverListenedToItsRouteAndItsSuccessClearsBoth() async throws {
+        let route = ParkUnit.route(typeNamed: "macos-26", server: "work")
+        let parks = book([Self.type: .standard, route: .standard])
+        for number in 1...3 {
+            let ticket = ParkTicket(parks: parks, unit: Self.type, listenUnit: route, vm: "macos-26-od\(number)")
+            _ = await ticket.failed("run.sh ended (exit 1) without a job", counts: .listen)
+            _ = await ticket.failed("prepare: tart pull failed", counts: .uncounted)
+        }
+        _ = await parks.failed(Self.type, vm: "macos-26-od4", error: "boot: the VM got no IP address")
+
+        #expect(await parks.park(of: route)?.failures == 3)
+        #expect(await parks.park(of: Self.type) == nil)
+        #expect(log.count(.warning, "runner type macos-26 on work is parked after 3 failed VMs in a row (last macos-26-od3, run.sh ended (exit 1) without a job); it boots nothing until \(ParkText.reload)") == 1)
+
+        await ParkTicket(parks: parks, unit: Self.type, listenUnit: route, vm: "macos-26-od5").succeeded("printed Listening for Jobs")
+
+        #expect(await parks.all().isEmpty)
+        #expect(await parks.failed(Self.type, vm: "macos-26-od6", error: "boot: the VM got no IP address") == nil)
+        #expect(await parks.failed(Self.type, vm: "macos-26-od7", error: "boot: the VM got no IP address") == nil)
+        #expect(ParkFile.Entry(unit: route, park: Park(failures: 3, lastVM: "x", lastError: "e", since: Self.date, until: nil, untilDate: nil)).unit == route)
+    }
 }
