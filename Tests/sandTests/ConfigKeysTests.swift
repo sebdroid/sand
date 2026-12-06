@@ -164,53 +164,30 @@ struct ConfigKeysTests {
         }
     }
 
-    @Test func cacheShareIsAKnownKey() throws {
+    @Test func theRunnerCacheKeysAreKnownAndTheShareKeysAreRetiredEverywhere() throws {
         let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source:
-                type: local
-                name: golden
-              cache:
-                host: /tmp/sand-cache
-                %@: true
-            provisioner:
-              type: script
-              config:
-                run: "true"
-        """
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "share")) == [])
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "shared")) == [
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.shared'; did you mean 'vm.cache.share'?")
-        ])
-    }
-
-    @Test func cacheShareLayoutIsKnownWhereverShareIs() throws {
-        let yaml = """
+        host:
+          caches: { runner: /tmp/sand-cache }
         defaults:
-          vm: { cache: { host: /tmp/sand-cache, share: true, %@: copy } }
+          vm: { runnerCache: copy, cache: { shareLayout: copy } }
         runnerTypes:
           - name: ubuntu
-            vm:
-              source: { type: local, name: ubuntu }
-              cache: { host: /tmp/sand-cache, share: true, %@: links }
+            vm: { source: { type: local, name: ubuntu }, runnerCache: false }
         runners:
           - name: slot
             vm:
               source: { type: local, name: golden }
-              cache: { host: /tmp/sand-cache, share: true, %@: mixed }
+              runnerCach: linked
+              cache: { host: /tmp/sand-cache, share: true }
             provisioner: { type: script, config: { run: "true" } }
         """
-        let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "%@", with: "shareLayout")).path)
-        #expect(config.keyIssues == [])
-        #expect(config.defaults?.vm?.cache?.shareLayout == .copy)
-        #expect(config.runnerTypes.first?.vm?.cache?.shareLayout == .links)
-        #expect(config.runners.first?.vm.cache?.shareLayout == .mixed)
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "sharelayout")) == [
-            .init(severity: .error, message: "defaults: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
-            .init(severity: .error, message: "runnerType ubuntu: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "defaults: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.runnerCach'; did you mean 'vm.runnerCache'?"),
+            .init(severity: .error, message: "runner slot: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+        ])
+        #expect(try issues("host: { caches: { runners: /tmp/c } }") == [
+            .init(severity: .error, message: "unknown key 'host.caches.runners'; did you mean 'host.caches.runner'?")
         ])
     }
 
@@ -258,7 +235,7 @@ struct PartialVMTests {
         let base = Config.PartialVM(
             hardware: Config.Hardware(ramGb: 8, cpuCores: 4, display: nil, audio: nil),
             mounts: [Config.DirectoryMount(hostPath: "/a", name: nil, mode: .ro)],
-            cache: Config.Cache(hostPath: "/cache", name: nil),
+            runnerCache: .copy, runnerCacheFolder: "/cache",
             diskSizeGb: 80
         )
         let overlay = Config.PartialVM(
@@ -271,7 +248,8 @@ struct PartialVMTests {
         #expect(vm?.hardware?.ramGb == 16)
         #expect(vm?.hardware?.cpuCores == nil)
         #expect(vm?.mounts.map(\.hostPath) == ["/a"])
-        #expect(vm?.cache?.hostPath == "/cache")
+        #expect(vm?.runnerCache == .copy)
+        #expect(vm?.runnerCacheFolder == "/cache")
         #expect(vm?.diskSizeGb == 80)
         #expect(vm?.guest == "macos")
         #expect(vm?.run.noGraphics == true)

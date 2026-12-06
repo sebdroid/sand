@@ -29,7 +29,6 @@ final class MacOSGuestLimitTests {
                 source: Config.VMSource(type: .local, image: nil, name: source),
                 hardware: nil,
                 mounts: [],
-                cache: nil,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,

@@ -46,6 +46,7 @@ extension ConfigValidator {
         let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
         let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
         let toolCacheBuildImages = Self.toolCacheBuildImages(runners: config.runners, types: types)
+        let installing = config.runnerTypeIndicesInstallingRunner
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
             let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -76,7 +77,7 @@ extension ConfigValidator {
             typeIssues += Self.parkIssues(after: type.parkAfter, for: type.parkFor, resolvedAfter: resolved.parkAfter, stopAfter: type.stopAfter != nil)
             if let vm = resolved.vm {
                 validateVM(vm, issues: &typeIssues)
-                validateRunnerCache(vm, github: true, issues: &typeIssues)
+                validateRunnerCache(vm, github: installing.contains(index), issues: &typeIssues)
                 validateMountsAvoidRunnerCache(vm.mounts, cacheDirs: cacheDirs, issues: &typeIssues)
                 validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, buildImages: toolCacheBuildImages, issues: &typeIssues)
             } else {

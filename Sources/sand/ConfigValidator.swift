@@ -25,7 +25,7 @@ final class ConfigValidator {
     }
 
     func validate(_ config: Config) -> [ConfigValidationIssue] {
-        var issues = config.keyIssues + Self.hostIssues(config)
+        var issues = config.keyIssues + Self.hostIssues(config) + Self.runnerCacheFolderIssues(config)
         if config.runners.isEmpty, config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: "runners must not be empty."))
             return issues
@@ -174,7 +174,40 @@ final class ConfigValidator {
 
     static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
         let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm) + types.compactMap(\.vm)
-        return vms.map { ($0.cache?.hostPath ?? Config.Cache.defaultHostPath, $0.cache?.sharesRunner == true) }
+        return vms.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
+    }
+
+    // The runner cache is one folder per Mac. vm.cache.host still names it for one release, so long as every VM agrees.
+    static func runnerCacheFolderIssues(_ config: Config) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        let legacy = config.legacyRunnerCacheHosts
+        let oneFolder = "the runner cache is now one folder per Mac, set in host.caches.runner"
+        if let runner = config.host?.caches?.runner {
+            for host in legacy where host != runner {
+                issues.append(.init(severity: .error, message: "vm.cache.host \(host) differs from host.caches.runner \(runner); \(oneFolder)"))
+            }
+        } else if legacy.count > 1 {
+            issues.append(.init(severity: .error, message: "vm.cache.host differs between VMs (\(legacy.joined(separator: ", "))); \(oneFolder)"))
+        }
+        if !legacy.isEmpty, issues.isEmpty {
+            issues.append(.init(severity: .warning, message: "vm.cache.host is now host.caches.runner"))
+        }
+        guard let (key, path) = config.runnerCacheFolderSetting else {
+            return issues
+        }
+        let folder = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if folder.isEmpty {
+            issues.append(.init(severity: .error, message: "\(key) must not be empty."))
+            return issues
+        }
+        if folder.contains(":") {
+            issues.append(.init(severity: .error, message: "\(key) must not contain ':', because tart run --dir reads ':' as a separator: \(folder)."))
+        }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory), !isDirectory.boolValue {
+            issues.append(.init(severity: .error, message: "\(key) must be a directory: \(folder)."))
+        }
+        return issues
     }
 
     private func validateRunners(_ runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
@@ -215,6 +248,9 @@ final class ConfigValidator {
             validateProvisioner(runner.provisioner, issues: &runnerIssues)
             if let healthCheck = runner.healthCheck {
                 validateHealthCheck(healthCheck, issues: &runnerIssues)
+            }
+            if runner.provisioner.type != .github, runner.vm.cache != nil {
+                runnerIssues.append(.init(severity: .warning, message: "vm.cache is set but provisioner is not github; cache will be ignored."))
             }
             validateRunnerCache(runner.vm, github: runner.provisioner.type == .github, issues: &runnerIssues)
             validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
@@ -584,68 +620,20 @@ final class ConfigValidator {
     }
 
     func validateRunnerCache(_ vm: Config.VM, github: Bool, issues: inout [ConfigValidationIssue]) {
-        guard let cache = vm.cache else {
+        guard github else {
             return
         }
-        if !github, cache.sharesRunner {
-            issues.append(.init(severity: .error, message: "vm.cache.share needs a github provisioner; a script runner installs no Actions runner."))
-        } else if !github {
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.cache is set but provisioner is not github; cache will be ignored."
-            ))
+        if vm.cache?.name != nil {
+            issues.append(.init(severity: .warning, message: "vm.cache.name is ignored and goes in the next release"))
         }
-        if cache.shareLayout != nil, !cache.sharesRunner {
-            issues.append(.init(severity: .error, message: "vm.cache.shareLayout needs vm.cache.share: true, because it only chooses how the guest puts the shared runner together."))
-        }
-        let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if hostPath.isEmpty {
-            issues.append(.init(severity: .error, message: "vm.cache.host must not be empty."))
-        } else {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDirectory), !isDirectory.boolValue {
-                issues.append(.init(
-                    severity: .error,
-                    message: "vm.cache.host must be a directory: \(hostPath)."
-                ))
-            }
-        }
-        if cache.name != nil {
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
-            ))
-        }
-        if github, cache.sharesRunner {
-            validateRunnerShare(vm, hostPath: hostPath, issues: &issues)
-        }
-    }
-
-    private func validateRunnerShare(_ vm: Config.VM, hostPath: String, issues: inout [ConfigValidationIssue]) {
-        if hostPath.contains(":") {
-            issues.append(.init(severity: .error, message: "vm.cache.host must not contain ':' while vm.cache.share is on, because tart run --dir reads ':' as a separator: \(hostPath)."))
+        guard vm.runnerCache == .linked else {
+            return
         }
         for mount in vm.mounts {
             let name = Config.resolveMountName(hostPath: mount.hostPath, name: mount.name)
             if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == RunnerShare.name {
-                issues.append(.init(severity: .error, message: "vm.mounts name \(name) is the name of the runner share while vm.cache.share is on; give the mount another name."))
+                issues.append(.init(severity: .error, message: "vm.mounts name \(name) is the name of the runner cache's shared folder; give the mount another name."))
             }
-        }
-        let guest = guest(for: vm)
-        if guest == .macos {
-            for mount in vm.mounts where mount.mode != .ro {
-                issues.append(.init(
-                    severity: .error,
-                    message: "vm.mounts \(mount.hostPath) is writable while vm.cache.share is on; a macOS guest sees it on the same shared device as the runner, so a job might link a runner file into it and change what later VMs run. Set mode: ro, or turn vm.cache.share off for this VM."
-                ))
-            }
-        }
-        if guest == nil {
-            let why = detector == nil ? "vm.guest is not set" : "vm.guest is not set and the image is not pulled yet"
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.cache.share: sand cannot tell whether this VM boots macOS or Linux before it starts (\(why)), so it copies the runner in until it can. Set vm.guest to use the share from the first boot."
-            ))
         }
     }
 
@@ -821,7 +809,7 @@ final class ConfigValidator {
         }
     }
 
-    // With vm.cache.share on, later VMs run the unpacked runner in the cache folder without hashing it again, so a
+    // With vm.runnerCache linked, later VMs run the unpacked runner in the cache folder without hashing it again, so a
     // writable mount over any part of that folder is an error rather than a warning.
     func validateMountsAvoidRunnerCache(
         _ mounts: [Config.DirectoryMount],
@@ -845,15 +833,15 @@ final class ConfigValidator {
                 if Self.path(mount.hostPath, contains: cacheDir.path) {
                     issues.append(cacheDir.shared ? .init(
                         severity: .error,
-                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move vm.cache.host elsewhere."
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir), whose unpacked runner vm.runnerCache: linked hands to later VMs; a job could change the runner they run. Set mode: ro, or move host.caches.runner elsewhere."
                     ) : .init(
                         severity: .warning,
-                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move host.caches.runner elsewhere."
                     ))
                 } else if cacheDir.shared, Self.path(cacheDir.path, contains: mount.hostPath) {
                     issues.append(.init(
                         severity: .error,
-                        message: "vm.mounts \(mount.hostPath) is writable and inside the runner cache \(expandedCacheDir), whose unpacked runner vm.cache.share hands to later VMs; a job could change the runner they run. Set mode: ro, or move the mount out of vm.cache.host."
+                        message: "vm.mounts \(mount.hostPath) is writable and inside the runner cache \(expandedCacheDir), whose unpacked runner vm.runnerCache: linked hands to later VMs; a job could change the runner they run. Set mode: ro, or move the mount out of host.caches.runner."
                     ))
                 }
             }

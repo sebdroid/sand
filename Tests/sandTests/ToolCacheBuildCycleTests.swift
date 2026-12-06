@@ -131,7 +131,6 @@ final class CycleRig: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [Config.DirectoryMount(hostPath: jobFolder.path, name: "jobfolder", mode: .rw)],
-                cache: nil,
                 run: .default,
                 diskSizeGb: 80,
                 ssh: Config.SSH(user: "admin", password: "admin", port: 22, verify: .off),
@@ -395,7 +394,7 @@ struct ToolCacheBuildCycleTests {
         let base = Config.RunnerConfig(
             name: local.name,
             vm: Config.VM(
-                source: .init(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil), hardware: nil, mounts: [], cache: nil, run: .default,
+                source: .init(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil), hardware: nil, mounts: [], run: .default,
                 diskSizeGb: 80, ssh: local.vm.ssh, guest: "macos", toolCache: local.vm.toolCache
             ),
             provisioner: local.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil

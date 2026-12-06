@@ -56,7 +56,7 @@ private struct ToolCacheHost {
     func vm(guest: String? = nil, toolCache: Config.ToolCache? = nil) -> Config.VM {
         Config.VM(
             source: .init(type: .local, image: nil, name: "golden"),
-            hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+            hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
             guest: guest, toolCache: toolCache ?? Config.ToolCache(image: image)
         )
     }

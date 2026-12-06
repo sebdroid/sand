@@ -83,7 +83,7 @@ final class ScriptLoop: Sendable {
         let config = Config.RunnerConfig(
             name: vmName,
             vm: Config.VM(
-                source: .init(type: .local, image: nil, name: "golden"), hardware: hardware, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+                source: .init(type: .local, image: nil, name: "golden"), hardware: hardware, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
                 guest: slots == nil ? "linux" : "macos"
             ),
             provisioner: .init(

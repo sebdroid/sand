@@ -196,7 +196,7 @@ final class WarmLeftoverFixture: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil),
+                runnerCache: .copy, runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard

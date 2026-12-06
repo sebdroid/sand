@@ -36,7 +36,9 @@ struct RouteTableTests {
 
         let defaults = try #require(config.defaults)
         #expect(defaults.vm?.hardware?.cpuCores == 4)
-        #expect(defaults.vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(defaults.vm?.runnerCache == .linked)
+        #expect(defaults.vm?.runnerCacheFolder == "\(home)/.cache/sand/actions-runner")
+        #expect(config.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")
         #expect(defaults.vm?.ssh?.user == "admin")
         #expect(defaults.preRun == "echo \"before every VM\"")
         #expect(defaults.postRun == "echo \"after every VM\"")

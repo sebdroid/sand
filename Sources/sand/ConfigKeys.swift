@@ -11,6 +11,8 @@ indirect enum ConfigKeys: Sendable {
     case dictionary(ConfigKeys)
     case list(ConfigKeys)
     case value
+    // A key sand no longer reads: an error wherever it is written, with what replaced it.
+    case retired(String)
 
     static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host"]
 
@@ -24,7 +26,13 @@ indirect enum ConfigKeys: Sendable {
             "audio": .value,
         ]),
         "mounts": .list(.map(["host": .value, "name": .value, "mode": .value])),
-        "cache": .map(["host": .value, "name": .value, "share": .value, "shareLayout": .value]),
+        "cache": .map([
+            "host": .value,
+            "name": .value,
+            "share": .retired("vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+            "shareLayout": .retired("vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
+        ]),
+        "runnerCache": .value,
         "run": .map([
             "noGraphics": .value,
             "noClipboard": .value,
@@ -62,6 +70,7 @@ indirect enum ConfigKeys: Sendable {
         "memory": .map(["use": .value, "reserve": .value, "liveCheck": .value]),
         "cores": .map(["use": .value, "reserve": .value]),
         "disk": .map(["use": .value, "reserve": .value]),
+        "caches": .map(["runner": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
@@ -223,6 +232,8 @@ indirect enum ConfigKeys: Sendable {
         switch schema {
         case .value:
             return []
+        case let .retired(message):
+            return [.init(severity: .error, message: label.map { "\($0): \(message)" } ?? message)]
         case let .list(element):
             return items(node).enumerated().flatMap { index, item in
                 check(item, element, label: label, severity: severity, path: "\(path)[\(index)]")

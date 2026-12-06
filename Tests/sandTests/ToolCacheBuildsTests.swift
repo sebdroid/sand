@@ -370,11 +370,11 @@ struct ToolCacheBuildsTests {
     // MARK: Targets
 
     @Test func oneTargetForEachImageAndOnlyForMacOSVMsThatBuild() {
-        let built = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+        let built = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
                               toolCache: Config.ToolCache(image: "/images/a.img", enabled: true, build: true))
-        let handMade = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard,
+        let handMade = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard,
                                  toolCache: Config.ToolCache(image: "/images/b.img"))
-        let linux = Config.VM(source: .init(type: .local, image: nil, name: "noble"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux",
+        let linux = Config.VM(source: .init(type: .local, image: nil, name: "noble"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux",
                               toolCache: Config.ToolCache(image: "/images/c.img", enabled: true, build: true))
         let targets = ToolCacheBuilds.targets(vms: [(built, nil), (built, nil), (handMade, nil), (linux, nil)], guest: { $0.guestOverride }, token: { _ in nil })
         #expect(targets.map(\.image) == ["/images/a.img"])

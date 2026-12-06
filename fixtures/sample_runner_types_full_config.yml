@@ -17,13 +17,17 @@ host:
   disk:
     use: 40%       # the most disk sand takes: cached images, its VMs and caches, as measured (default: no limit)
     reserve: 10GB  # sand boots and pulls nothing that would leave less free than this (default 5GB)
+  caches:
+    runner: ~/.cache/sand/actions-runner   # verified runner archives and their unpacked trees, one folder per Mac (default)
 
 # Type keys set once for every runner type. A type's own value replaces each of these, and each
 # vm key is replaced as a whole. extraLabels are added to the type's own instead.
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
-    cache: { host: ~/.cache/sand/actions-runner }
+    # linked (default): shared read-only from the Mac, and the guest links its runner to it. copy: copied in from the
+    # Mac. false: downloaded by each VM from github.com.
+    runnerCache: linked
     # verify: auto pins a fresh host key and installs a login key of its own in each VM through the Tart guest agent,
     # turning password login off inside the VM, and falls back to password login without a host key check, with a
     # warning, when the agent does not answer within agentTimeout on a VM that Tart reports running; required fails the
@@ -78,6 +82,7 @@ runnerTypes:
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
       guest: linux
+      runnerCache: copy
       toolCache: { enabled: false }   # Linux guests never get the clone; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
     parkFor: 30m

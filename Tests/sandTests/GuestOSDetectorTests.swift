@@ -95,9 +95,9 @@ final class GuestOSDetectorTests {
 
     @Test func vmGuestOverridesTheImage() throws {
         try write(#"{"os":"darwin"}"#, at: "vms/golden/config.json")
-        let vm = Config.VM(source: local("golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        let vm = Config.VM(source: local("golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
         #expect(detector.guest(for: vm) == .linux)
-        let unknown = Config.VM(source: local("missing"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "macos")
+        let unknown = Config.VM(source: local("missing"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "macos")
         #expect(detector.guest(for: unknown) == .macos)
     }
 
@@ -137,7 +137,6 @@ final class GuestOSDetectorTests {
             source: source,
             hardware: ramGb.map { Config.Hardware(ramGb: $0, cpuCores: nil, display: nil, audio: nil) },
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard
@@ -193,7 +192,7 @@ final class GuestOSDetectorTests {
         #expect(detector.cpuCount(for: vm(local("golden"))) == 8)
         #expect(detector.cpuCount(vmNamed: "golden") == 8)
         var withCores = vm(local("golden"))
-        withCores = Config.VM(source: withCores.source, hardware: Config.Hardware(ramGb: nil, cpuCores: 2, display: nil, audio: nil), mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+        withCores = Config.VM(source: withCores.source, hardware: Config.Hardware(ramGb: nil, cpuCores: 2, display: nil, audio: nil), mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
         #expect(detector.cpuCount(for: withCores) == 2)
         #expect(detector.cpuCount(for: vm(oci("ghcr.io/acme/missing:latest"))) == nil)
 

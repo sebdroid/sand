@@ -36,7 +36,7 @@ struct VerifyHarness {
             source: .init(type: .local, image: nil, name: "golden-image"),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: cache.path, name: nil),
+            runnerCache: .copy, runnerCacheFolder: cache.path,
             run: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: softnet),
             diskSizeGb: nil,
             ssh: ssh,

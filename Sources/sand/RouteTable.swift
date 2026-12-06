@@ -73,6 +73,21 @@ enum RouteTable {
         return lines.isEmpty ? [] : ["Routes:"] + lines
     }
 
+    // How each runner type and github runners entry gets the Actions runner, under the one folder this Mac keeps it in.
+    static func runnerCacheLines(_ config: Config, only: [String] = []) -> [String] {
+        let installing = config.runnerTypeIndicesInstallingRunner
+        let types = config.resolvedRunnerTypes.enumerated()
+            .filter { installing.contains($0.offset) && Config.serves($0.element.name, only: only) }
+            .compactMap { _, type in type.vm.map { (type.name, $0) } }
+        let runners = config.runners.filter { $0.provisioner.type == .github && Config.serves($0.name, only: only) }.map { ("runner \($0.name)", $0.vm) }
+        let rows = types + runners
+        guard let folder = rows.first?.1.runnerCacheFolder else {
+            return []
+        }
+        let width = rows.map(\.0.count).max() ?? 0
+        return ["Runner cache: \(folder)"] + rows.map { "  \(pad($0.0, width))  \($0.1.runnerCache.configText)" }
+    }
+
     private static func block(_ rows: [(route: RunnerRoute, targets: String)], memory: ((RunnerRoute) -> String)?) -> [String] {
         let nameWidth = rows.map(\.route.name.count).max() ?? 0
         let targetWidth = rows.map(\.targets.count).max() ?? 0

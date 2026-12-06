@@ -90,7 +90,7 @@ struct StopAfterTests {
         let tart = Tart(processRunner: fake, logger: logger)
         let vm = Config.VM(
             source: .init(type: .local, image: nil, name: "golden"),
-            hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil,
+            hardware: nil, mounts: [], run: .default, diskSizeGb: nil,
             ssh: .init(user: "admin", password: "admin", port: 22, connectMaxRetries: connectMaxRetries)
         )
         let config = Config.RunnerConfig(

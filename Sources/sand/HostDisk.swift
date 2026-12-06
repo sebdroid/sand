@@ -29,13 +29,6 @@ struct DiskLimit: Sendable, Equatable {
     }
 }
 
-extension Config.VM {
-    // The folder the Actions runner is downloaded into on the Mac.
-    var runnerCacheFolder: String {
-        cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
-    }
-}
-
 extension Config {
     // nil while host.disk is unlimited.
     func diskLimit(totalBytes: Int) -> DiskLimit? {

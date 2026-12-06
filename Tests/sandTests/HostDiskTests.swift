@@ -169,20 +169,21 @@ struct HostDiskTests {
                 provisioner: { type: script, config: { run: "true" } }
             """).path)
 
-        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(Config.Cache.defaultHostPath))])
+        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(HostConfig.Caches.defaultRunner))])
     }
 
     // host.disk.use counts what sand keeps for an image it builds next to the image, script entries' VMs included.
     @Test func anImageSandBuildsCountsItsDownloadsAndTemplateAndAHandMadeOneOnlyItself() throws {
         let config = try Config.load(path: writeTempFile(contents: """
+            host: { caches: { runner: /tmp/runner } }
             runnerTypes:
               - name: agent
-                vm: { source: { type: local, name: golden }, guest: macos, cache: { host: /tmp/runner }, toolCache: { image: /tmp/tc/cache.img, build: true } }
+                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: /tmp/tc/cache.img, build: true } }
             script:
               - { name: pool, runnerType: agent, run: ./agent.sh }
             runners:
               - name: slot
-                vm: { source: { type: local, name: golden }, guest: macos, cache: { host: /tmp/runner }, toolCache: { image: /tmp/hand.img } }
+                vm: { source: { type: local, name: golden }, guest: macos, toolCache: { image: /tmp/hand.img } }
                 provisioner: { type: script, config: { run: "true" } }
             """).path)
 

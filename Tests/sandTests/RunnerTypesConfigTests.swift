@@ -3,10 +3,13 @@ import Testing
 @testable import sand
 
 let ownerExampleYAML = """
+host:
+  caches: { runner: ~/.cache/sand/actions-runner }
+
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
-    cache: { host: ~/.cache/sand/actions-runner }
+    runnerCache: copy
   healthCheck:
     command: pgrep -fl /Users/admin/actions-runner/run.sh
 
@@ -61,7 +64,8 @@ struct RunnerTypesConfigTests {
         #expect(config.github[0].offers == ["macos-27", "macos-26", "ubuntu"])
         #expect(config.github[1].overrides.map(\.runnerType) == ["macos-27", "macos-15"])
         #expect(config.github[1].overrides[1].warm == 1)
-        #expect(config.defaults?.vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(config.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")
+        #expect(config.defaults?.vm?.runnerCache == .copy)
         #expect(config.pollInterval(for: config.github[0]) == "30s")
         #expect(config.pollInterval(for: config.github[1]) == "15s")
         #expect(config.runners.map(\.name) == ["lint"])
@@ -71,7 +75,8 @@ struct RunnerTypesConfigTests {
         let types = try load(ownerExampleYAML).resolvedRunnerTypes
         #expect(types[0].vm?.source.image == "ghcr.io/cirruslabs/macos-27-xcode:latest")
         #expect(types[0].vm?.hardware?.ramGb == 8)
-        #expect(types[0].vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(types[0].vm?.runnerCacheFolder == "\(home)/.cache/sand/actions-runner")
+        #expect(types[0].vm?.runnerCache == .copy)
         #expect(types[0].healthCheck?.command == "pgrep -fl /Users/admin/actions-runner/run.sh")
         #expect(types[0].idleTimeout == "5m")
         #expect(types[3].vm?.guest == "linux")

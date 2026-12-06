@@ -233,4 +233,9 @@ extension Config {
         let offered = Set(offers.compactMap(runnerTypeIndex(named:)))
         return runnerTypes.indices.filter(offered.contains)
     }
+
+    // A type that only script entries use installs no Actions runner, so the runner cache keys mean nothing for it.
+    var runnerTypeIndicesInstallingRunner: Set<Int> {
+        Set(github.flatMap(offeredTypeIndices))
+    }
 }

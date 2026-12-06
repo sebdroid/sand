@@ -34,9 +34,8 @@ struct RunnerShareTests {
         #expect(remote.last?.contains("run.sh --jitconfig") == true, sourceLocation: sourceLocation)
     }
 
-    @Test(arguments: [nil, false])
-    func keyOffChangesNoCommand(share: Bool?) async throws {
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: share, guest: "macos")
+    @Test func theCopyChangesNoCommand() async throws {
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .copy, guest: "macos")
 
         try await runUntilListening(f)
 
@@ -58,7 +57,7 @@ struct RunnerShareTests {
         let data = try TemporaryFolders.make("data")
         let f = try await OnDemandFixture(
             cache: cache,
-            share: true,
+            runnerCache: .linked,
             guest: guest,
             mounts: [.init(hostPath: data.path, name: "data", mode: guest == "macos" ? .ro : .rw)],
             uname: guest == "macos" ? Self.macOS : Self.linux
@@ -74,12 +73,6 @@ struct RunnerShareTests {
         let entries = try FileManager.default.subpathsOfDirectory(atPath: tree)
         #expect(entries.contains("bin/Runner.Listener"))
         #expect(!entries.contains { $0.hasSuffix(".tar.gz") || $0.hasSuffix(".sha256") })
-    }
-
-    @Test func linksIsTheDefaultLayout() {
-        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true).runnerShareLayout == .links)
-        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true, shareLayout: .mixed).runnerShareLayout == .mixed)
-        #expect(Config.Cache(hostPath: "/tmp/c", name: nil, share: true, shareLayout: .copy).runnerShareLayout == .copy)
     }
 
     @Test func guestCommandsAreThoseThatWorkedInTesting() {
@@ -225,20 +218,20 @@ struct RunnerShareTests {
     @Test func wrongPlatformFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: true, guest: "macos", uname: Self.linux, logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "macos", uname: Self.linux, logSink: lines.sink)
 
         try await runUntilListening(f)
 
         #expect(!f.host.remoteCommands.contains { $0.contains("sand-actions-runner") })
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: the share holds the osx-arm64 runner but the guest is linux-arm64; copying the runner in instead") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: the share holds the osx-arm64 runner but the guest is linux-arm64; copying the runner in instead") == 1)
     }
 
     @Test func missingShareFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: true, guest: "macos", logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "macos", logSink: lines.sink)
         f.host.onExec(RunnerShare.name) { _ in
             throw ProcessRunnerError.failed(exitCode: 3, stdout: "", stderr: "head: /Volumes/My Shared Files/sand-actions-runner/bin/Runner.Listener: No such file or directory\n", command: ["ssh"])
         }
@@ -249,15 +242,15 @@ struct RunnerShareTests {
         let assembly = try #require(remote.firstIndex { $0.contains(RunnerShare.name) })
         #expect(assembly < (remote.firstIndex(of: Self.copied) ?? -1))
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: the runner share is not readable in the guest (head: /Volumes/My Shared Files/sand-actions-runner/bin/Runner.Listener: No such file or directory); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: the runner share is not readable in the guest (head: /Volumes/My Shared Files/sand-actions-runner/bin/Runner.Listener: No such file or directory); copying the runner in instead") == 1)
     }
 
     @Test(arguments: [(Int32(5), "mounting the runner share needs passwordless sudo in the guest (sudo: a password is required)"), (6, "the guest could not mount the runner share, because it has no virtiofs or the share is not attached (mount: unknown filesystem type 'virtiofs'.)")])
     func refusedMountFallsBack(exitCode: Int32, reason: String) async throws {
         let lines = try LogLines()
         defer { lines.remove() }
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: true, guest: "linux", uname: Self.linux, logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "linux", uname: Self.linux, logSink: lines.sink)
         let stderr = exitCode == 5 ? "sudo: a password is required\n" : "mount: unknown filesystem type 'virtiofs'.\n"
         f.host.onExec(RunnerShare.name) { _ in
             throw ProcessRunnerError.failed(exitCode: exitCode, stdout: "", stderr: stderr, command: ["ssh"])
@@ -266,42 +259,42 @@ struct RunnerShareTests {
         try await runUntilListening(f)
 
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: \(reason); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: \(reason); copying the runner in instead") == 1)
     }
 
     @Test func anUnknownGuestFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: true, logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, logSink: lines.sink)
 
         try await runUntilListening(f)
 
         #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics"]])
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: sand cannot tell whether \(Self.vm) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: sand cannot tell whether \(Self.vm) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.") == 1)
     }
 
     @Test func anArchiveThatDoesNotUnpackFallsBack() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
         let cache = try verifiedRunnerCache(in: try TemporaryFolders.make("cache"))
-        let f = try await OnDemandFixture(cache: cache, share: true, guest: "macos", logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: cache, runnerCache: .linked, guest: "macos", logSink: lines.sink)
 
         try await runUntilListening(f)
 
         #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics"]])
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: cannot unpack the runner archive \(cache.path)/actions-runner-osx-arm64-2.330.0.tar.gz") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: cannot unpack the runner archive \(cache.path)/actions-runner-osx-arm64-2.330.0.tar.gz") == 1)
     }
 
-    @Test(arguments: RunnerShare.Layout.allCases)
-    func aFailedAssemblyFallsBackInEveryLayout(layout: RunnerShare.Layout) async throws {
+    @Test func aFailedAssemblyFallsBack() async throws {
+        let layout = RunnerShare.Layout.links
         let lines = try LogLines()
         defer { lines.remove() }
-        let f = try await OnDemandFixture(cache: try await bothArchives(), share: true, shareLayout: layout, guest: "macos", logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: try await bothArchives(), runnerCache: .linked, guest: "macos", logSink: lines.sink)
         f.host.onExec(RunnerShare.name) { _ in
             throw ProcessRunnerError.failed(exitCode: 4, stdout: "", stderr: "cp: /Users/admin/actions-runner/externals: Operation not permitted\n", command: ["ssh"])
         }
@@ -312,20 +305,19 @@ struct RunnerShareTests {
         let assembly = try #require(remote.firstIndex(of: "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos, layout: layout))'"))
         #expect(assembly < (remote.firstIndex(of: Self.copied) ?? -1))
         expectCopyAndUnpack(f.host)
-        #expect(lines.count("vm.cache.share") == 1)
-        #expect(lines.count("vm.cache.share: putting the runner together from the share failed (cp: /Users/admin/actions-runner/externals: Operation not permitted); copying the runner in instead") == 1)
+        #expect(lines.count("runner cache:") == 1)
+        #expect(lines.count("runner cache: putting the runner together from the share failed (cp: /Users/admin/actions-runner/externals: Operation not permitted); copying the runner in instead") == 1)
     }
 
-    @Test(arguments: [nil, RunnerShare.Layout.mixed, .copy, .links])
-    func anAssembledRunnerSkipsTheExtract(layout: RunnerShare.Layout?) async throws {
+    @Test func anAssembledRunnerSkipsTheExtract() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
         let cache = try await bothArchives()
-        let f = try await OnDemandFixture(cache: cache, share: true, shareLayout: layout, guest: "macos", logSink: lines.sink)
+        let f = try await OnDemandFixture(cache: cache, runnerCache: .linked, guest: "macos", logSink: lines.sink)
 
         try await runUntilListening(f)
 
-        let used = layout ?? .links
+        let used = RunnerShare.Layout.links
         #expect(f.host.remoteCommands == [
             "/bin/bash -lc 'true'",
             "/bin/bash -lc 'uname -s; uname -m'",
@@ -333,7 +325,7 @@ struct RunnerShareTests {
             #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
         ])
         #expect(lines.count("runner 2.330.0 shared read-only with \(Self.vm) from \(try treePath(cache, platform: "osx-arm64")) (layout \(used.rawValue))") == 1)
-        #expect(lines.count("vm.cache.share") == 0)
+        #expect(lines.count("runner cache:") == 0)
     }
 
     @Test func aWarmRunnerWithAnAssembledRunnerSkipsTheExtract() async throws {
@@ -384,7 +376,7 @@ struct RunnerShareTests {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil, share: share),
+                runnerCache: share == true ? .linked : .copy, runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,
@@ -425,7 +417,7 @@ struct RunnerShareTests {
         let data = try TemporaryFolders.make("data")
         let f = try await OnDemandFixture(
             cache: try await bothArchives(),
-            share: true,
+            runnerCache: .linked,
             guest: guest,
             mounts: [.init(hostPath: data.path, name: "data", mode: .rw)],
             uname: guest == "macos" ? Self.macOS : Self.linux,
@@ -438,12 +430,12 @@ struct RunnerShareTests {
         if guest == "macos" {
             #expect(arguments == ["run", Self.vm, "--no-graphics", "--dir", "data:\(data.path)"])
             expectCopyAndUnpack(f.host)
-            #expect(lines.count("vm.cache.share") == 1)
-            #expect(lines.count("vm.cache.share: \(Self.vm) has the writable mount \(data.path), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead") == 1)
+            #expect(lines.count("runner cache:") == 1)
+            #expect(lines.count("runner cache: \(Self.vm) has the writable mount \(data.path), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead") == 1)
         } else {
             #expect(arguments.last?.hasSuffix(":ro,tag=sand-actions-runner") == true)
             #expect(!f.host.remoteCommands.contains(Self.copied))
-            #expect(lines.count("vm.cache.share") == 0)
+            #expect(lines.count("runner cache:") == 0)
         }
     }
 
@@ -455,8 +447,8 @@ struct RunnerShareTests {
         let mounts: [Config.DirectoryMount] = [.init(hostPath: data.path, name: "data", mode: dataMode), .init(hostPath: tools.path, name: "tools", mode: .ro)]
         let cache = try await bothArchives()
         let uname = guest == "macos" ? Self.macOS : Self.linux
-        let off = try await OnDemandFixture(cache: cache, share: false, guest: guest, mounts: mounts, uname: uname)
-        let on = try await OnDemandFixture(cache: cache, share: true, guest: guest, mounts: mounts, uname: uname)
+        let off = try await OnDemandFixture(cache: cache, runnerCache: .copy, guest: guest, mounts: mounts, uname: uname)
+        let on = try await OnDemandFixture(cache: cache, runnerCache: .linked, guest: guest, mounts: mounts, uname: uname)
 
         try await runUntilListening(off)
         try await runUntilListening(on)
@@ -479,7 +471,7 @@ struct RunnerShareTests {
                     source: .init(type: .local, image: nil, name: "golden"),
                     hardware: nil,
                     mounts: [],
-                    cache: Config.Cache(hostPath: "/tmp/sand-cache", name: nil, share: share),
+                    runnerCache: share == true ? .linked : .copy, runnerCacheFolder: "/tmp/sand-cache",
                     run: .default,
                     diskSizeGb: nil,
                     ssh: .standard
@@ -493,7 +485,7 @@ struct RunnerShareTests {
         }
 
         #expect(Doctor.checkRunnerShare(config(share: true), tar: "/nonexistent/tar") == [
-            .init(severity: .error, message: "vm.cache.share unpacks the runner on this Mac with /nonexistent/tar, which is missing or not executable.")
+            .init(severity: .error, message: "vm.runnerCache: linked unpacks the runner on this Mac with /nonexistent/tar, which is missing or not executable.")
         ])
         #expect(Doctor.checkRunnerShare(config(share: false), tar: "/nonexistent/tar").isEmpty)
         #expect(Doctor.checkRunnerShare(config(share: true)).isEmpty)
