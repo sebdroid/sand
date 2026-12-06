@@ -34,6 +34,8 @@ protocol RunningSetup: Sendable {
     // reload replaces in place.
     var appKeys: GitHubAppKeys { get }
     var scriptInputs: ScriptInputs { get }
+    // The parks of failed VMs, of which a new script secret loaded in place lifts its entry's.
+    var parks: TypeParks? { get }
     func run() async throws
     // True when the stop cut off a job, or work that may have been one.
     func stop(_ work: Task<Void, Error>) async -> Bool
@@ -44,6 +46,10 @@ protocol RunningSetup: Sendable {
 }
 
 extension RunningSetup {
+    var parks: TypeParks? {
+        nil
+    }
+
     func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
         await stop(work)
     }
@@ -211,7 +217,7 @@ struct ServeLoop: Sendable {
             }
             let work = Task { try await setup.run() }
             await current.set { await setup.stop(work) }
-            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, keys: setup.appKeys, secrets: setup.scriptInputs, work: work) {
+            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, keys: setup.appKeys, secrets: setup.scriptInputs, parks: setup.parks, work: work) {
             case .ended:
                 let result = await work.result
                 await waitForShutdown()

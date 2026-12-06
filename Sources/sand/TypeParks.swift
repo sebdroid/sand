@@ -187,6 +187,11 @@ enum ParkText {
     static func lifted(_ unit: ParkUnit, reason: String) -> String {
         "\(unit.label) is no longer parked: \(reason)"
     }
+
+    static func secretsLoaded(_ names: [String]) -> String {
+        let settings = ConfigValidator.prose(names.map { "secrets.\($0)" })
+        return names.count == 1 ? "a new value of \(settings) was loaded without a reload" : "new values of \(settings) were loaded without a reload"
+    }
 }
 
 // The count of failed VMs per unit and the units it parked, in memory only: a reload or a restart starts a new book.
