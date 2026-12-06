@@ -77,7 +77,7 @@ extension ConfigValidator {
             let name = runner.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             owners[name] = owners[name] ?? "runner \(runner.name)"
         }
-        let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
+        let cacheDirs = Self.runnerCacheDirs(config, types: types)
         let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
         let toolCacheBuildImages = Self.toolCacheBuildImages(runners: config.runners, types: types)
         let installing = config.runnerTypeIndicesInstallingRunner
@@ -295,7 +295,11 @@ extension ConfigValidator {
             } else if typeIndex == nil {
                 issues.append(.init(severity: .error, message: "overrides[\(index)]: unknown runner type '\(type)'; known: \(knownTypes)."))
             } else if let typeIndex, !offered.contains(typeIndex) {
-                error("runner type '\(type)' is not offered here; offers lists \(Self.list(server.offers ?? [])).")
+                if let offers = server.offers {
+                    error("runner type '\(type)' is not offered here; offers lists \(Self.list(offers)).")
+                } else {
+                    error("runner type '\(type)' is kept for its script entries, so a server offers it only when its offers lists it.")
+                }
             }
             for (kind, named, listed) in [
                 ("organization", line.organizations ?? [], server.organizations),

@@ -45,6 +45,7 @@ struct Validate: ParsableCommand {
         for issue in issues {
             print("- [\(issue.severity.rawValue)] \(issue.message)")
         }
+        Self.notes(config).forEach { print("- [info] \($0)") }
         if !failed, RouteTable.shown(for: config) {
             let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only, memory: RouteTable.memory(config, detector: detector))
             if !table.isEmpty {
@@ -101,6 +102,12 @@ struct Validate: ParsableCommand {
         _ config: Config, detector: GuestOSDetector, stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
     ) -> [String] {
         ToolCacheSuspension.statusLines(config: config, guest: detector.guest(for:), store: .standard(root: ToolCacheGuard.root(stateDirectory: stateDirectory)))
+    }
+
+    static func notes(_ config: Config) -> [String] {
+        config.typesKeptForScripts.map { type, entries in
+            "runnerType \(type) is kept for script \(entries.count == 1 ? "entry" : "entries") \(ConfigValidator.prose(entries)); a github entry offers it only when its offers lists it."
+        }
     }
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.

@@ -24,6 +24,10 @@ struct ScriptEntryConfigTests {
         ConfigValidator(detector: detector).validate(try load(yaml))
     }
 
+    private func issues(_ config: Config) -> [ConfigValidationIssue] {
+        ConfigValidator().validate(config)
+    }
+
     private func errors(_ yaml: String) throws -> [String] {
         try issues(yaml).filter { $0.severity == .error }.map(\.message)
     }
@@ -281,6 +285,123 @@ struct ScriptEntryConfigTests {
         #expect(try warnings(yaml) == ["runnerType idle: no github entry offers it."])
     }
 
+    // MARK: Offers
+
+    private func keyPath() throws -> String {
+        let key = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
+        return key.path
+    }
+
+    @Test func aServerWithoutOffersLeavesOutAScriptEntrysTypeAndOneWithOffersMayListIt() throws {
+        let key = try keyPath()
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: m }, guest: macos } }
+          - { name: agent, vm: { source: { type: local, name: a }, guest: macos } }
+          - { name: spare, vm: { source: { type: local, name: s }, guest: macos } }
+        github:
+          - { name: plain, appId: 1, privateKeyPath: \(key), organizations: [acme] }
+          - { name: listed, appId: 2, privateKeyPath: \(key), organizations: [beta], offers: [mac, agent] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """)
+
+        #expect(config.routes().map { "\($0.server) \($0.name)" } == ["plain mac", "plain spare", "listed mac", "listed agent"])
+        #expect(config.runnerTypeIndicesInstallingRunner == [0, 1, 2])
+        #expect(issues(config).isEmpty)
+    }
+
+    @Test func validateNotesEachScriptTypeThatAServerWithoutOffersLeavesOut() throws {
+        let key = try keyPath()
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: m }, guest: macos } }
+          - { name: agent, vm: { source: { type: local, name: a }, guest: linux } }
+          - { name: other, vm: { source: { type: local, name: o }, guest: linux } }
+        github:
+          - { appId: 1, privateKeyPath: \(key), organizations: [acme] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+          - { name: more, runnerType: agent, run: x }
+          - { name: one, runnerType: other, run: x }
+        """
+
+        #expect(Validate.notes(try load(yaml)) == [
+            "runnerType agent is kept for script entries pool and more; a github entry offers it only when its offers lists it.",
+            "runnerType other is kept for script entry one; a github entry offers it only when its offers lists it.",
+        ])
+        #expect(Validate.notes(try load(yaml.replacingOccurrences(of: "organizations: [acme] }", with: "organizations: [acme], offers: [mac] }"))).isEmpty)
+        #expect(Validate.notes(try load(type + "script:\n  - { name: pool, runnerType: agent, run: x }\n")).isEmpty)
+    }
+
+    @Test func anOverridesLineForAScriptTypeNeedsTheTypeInOffers() throws {
+        let key = try keyPath()
+        let yaml = """
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: a }, guest: linux } }
+        github:
+          - { name: work, appId: 1, privateKeyPath: \(key), organizations: [acme], overrides: [{ runnerType: agent, warm: 1 }] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """
+
+        #expect(try errors(yaml) == [
+            "github work: overrides[0] (agent): runner type 'agent' is kept for its script entries, so a server offers it only when its offers lists it.",
+        ])
+        #expect(try errors(yaml.replacingOccurrences(of: "organizations: [acme],", with: "organizations: [acme], offers: [agent],")).isEmpty)
+    }
+
+    @Test func aScriptEntrysTypeBootsNothingOnDemandOnATargetTwoEntriesShare() throws {
+        let key = try keyPath()
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: m }, guest: macos } }
+          - { name: agent, vm: { source: { type: local, name: a }, guest: linux } }
+        github:
+          - { name: one, appId: 1, privateKeyPath: \(key), organizations: [acme], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: two, appId: 2, privateKeyPath: \(key), organizations: [acme], overrides: [{ runnerType: mac, warm: 1 }] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """
+        let config = try load(yaml)
+
+        #expect(try errors(yaml).isEmpty)
+        #expect(config.sharedTargets(routes: config.routes()).map(\.onDemand) == [[]])
+    }
+
+    @Test func aTypeOnlyScriptEntriesUseIsLeftOutOfTheRunnerCacheChecks() throws {
+        let folder = try TemporaryFolders.make("script-runner-cache")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("runner"), withIntermediateDirectories: true)
+        let yaml = """
+        host: { caches: { runner: \(folder.appendingPathComponent("runner").path) } }
+        runnerTypes:
+          - name: agent
+            vm:
+              source: { type: local, name: a }
+              guest: linux
+              runnerCache: linked
+              mounts: [{ host: \(folder.path), mode: rw }]
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """
+        let config = try load(yaml)
+
+        #expect(config.vmsInstallingRunner(types: config.resolvedRunnerTypes).isEmpty)
+        #expect(issues(config).isEmpty)
+        #expect(Doctor.checkRunnerShare(config, tar: "/nonexistent/tar").isEmpty)
+        #expect(Doctor.checkRunnerCacheAssets(config).isEmpty)
+
+        let offered = try load(yaml.replacingOccurrences(of: "script:\n  - { name: pool, runnerType: agent, run: x }", with: """
+        github:
+          - { appId: 1, privateKeyPath: \(try keyPath()), organizations: [acme], offers: [agent], overrides: [{ runnerType: agent, warm: 1 }] }
+        """))
+        #expect(offered.vmsInstallingRunner(types: offered.resolvedRunnerTypes).count == 1)
+        #expect(issues(offered).contains { $0.severity == .error && $0.message.contains("contains the runner cache") })
+        #expect(Doctor.checkRunnerShare(offered, tar: "/nonexistent/tar").count == 1)
+        #expect(Doctor.checkRunnerCacheAssets(offered).map(\.message).contains { $0.contains("has no actions-runner-*.tar.gz") })
+    }
+
     // MARK: stopAfter on a type
 
     @Test func stopAfterMustBeAboveZero() throws {
@@ -303,12 +424,13 @@ struct ScriptEntryConfigTests {
           - { name: agent, vm: { source: { type: local, name: golden }, guest: macos }, stopAfter: 5 }
           - { name: mac, vm: { source: { type: local, name: m }, guest: macos } }
         github:
-          - { name: one, appId: 1, privateKeyPath: \(key.path), organizations: [acme] }
+          - { name: one, appId: 1, privateKeyPath: \(key.path), organizations: [acme], offers: [agent, mac] }
           - { name: two, appId: 2, privateKeyPath: \(key.path), organizations: [beta], offers: [mac] }
           - name: three
             appId: 3
             privateKeyPath: \(key.path)
             organizations: [gamma]
+            offers: [agent, mac]
             overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }]
         script:
           - { name: pool, runnerType: agent, run: x, warm: 0 }
@@ -316,7 +438,7 @@ struct ScriptEntryConfigTests {
         #expect(try errors(yaml) == [
             "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or give each overrides line for it a maxRunners equal to its warm."
         ])
-        let allowed = yaml.replacingOccurrences(of: "organizations: [acme] }", with: "organizations: [acme], offers: [mac] }")
+        let allowed = yaml.replacingOccurrences(of: "organizations: [acme], offers: [agent, mac] }", with: "organizations: [acme] }")
         #expect(try errors(allowed).isEmpty)
         #expect(!(try warnings(allowed).contains { $0.contains("stopAfter") }))
     }

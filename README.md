@@ -312,7 +312,7 @@ github:
       - { runnerType: macos-15, organizations: [ios], warm: 1 }
 ```
 
-Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
+Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. A type that a `script` entry uses is the exception: a server offers it only when its `offers` lists it. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
 
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
@@ -356,7 +356,7 @@ script:
 
 `warm` is how many VMs run the command at once, here `buildkite-1` and `buildkite-2`, and the image needs the agent installed with its service off. Each secret is read on the Mac from a file, or from a `command` as the App key can be, and reaches the command as an environment variable without appearing in a command line or the log. `drain` runs in the VM when sand drains or reloads, until it exits 0, so that the agent finishes its job first.
 
-Set `stopAfter: 50` on the runner type to stop its warm VMs after 50 runs, and sand exits 0 once nothing else is left to serve. A run is one VM whose command exited, not one job. No server may boot such a type on demand, so leave it out of each server's `offers`. [How sand works](docs/how-sand-works.md#script-entries) covers failures, stops and the agent's side.
+Set `stopAfter: 50` on the runner type to stop its warm VMs after 50 runs, and sand exits 0 once nothing else is left to serve. A run is one VM whose command exited, not one job. No server may boot such a type on demand, so keep it out of each server's `offers`. [How sand works](docs/how-sand-works.md#script-entries) covers failures, stops and the agent's side.
 
 ### On-demand runners
 

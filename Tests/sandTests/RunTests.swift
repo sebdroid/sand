@@ -553,7 +553,7 @@ struct RunTests {
             runnerTypes:
               - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 4 }
             github:
-              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], offers: [agent], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
             script:
               - { name: pool, runnerType: agent, run: x }
             """)
@@ -573,7 +573,7 @@ struct RunTests {
             runnerTypes:
               - { name: agent, vm: { source: { type: local, name: golden }, guest: linux, hardware: { ramGb: 4, cpuCores: 2 } } }
             github:
-              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], offers: [agent], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
             script:
               - { name: pool, runnerType: agent, run: x, warm: 2 }
             """)

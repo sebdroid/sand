@@ -31,7 +31,7 @@ final class ConfigValidator {
             return issues
         }
         let types = config.resolvedRunnerTypes
-        issues.append(contentsOf: validateRunners(config.runners, types: types))
+        issues.append(contentsOf: validateRunners(config, types: types))
         issues.append(contentsOf: validateSharedImageRefresh(
             config.runners.map { ($0.name, $0.vm) } + types.compactMap { type in type.vm.map { (type.name, $0) } }
         ))
@@ -159,9 +159,8 @@ final class ConfigValidator {
         return images.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
     }
 
-    static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
-        let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm) + types.compactMap(\.vm)
-        return vms.filter { $0.runnerCache != .off }.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
+    static func runnerCacheDirs(_ config: Config, types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
+        config.vmsInstallingRunner(types: types).filter { $0.runnerCache != .off }.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
     }
 
     // The runner cache is one folder per Mac. vm.cache.host still names it for one release, so long as every VM agrees.
@@ -197,10 +196,11 @@ final class ConfigValidator {
         return issues
     }
 
-    private func validateRunners(_ runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+    private func validateRunners(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        let runners = config.runners
         var issues: [ConfigValidationIssue] = []
         var seenNames = Set<String>()
-        let runnerCacheDirs = Self.runnerCacheDirs(runners: runners, types: types)
+        let runnerCacheDirs = Self.runnerCacheDirs(config, types: types)
         let toolCacheImages = Self.toolCacheImages(runners: runners, types: types)
         let toolCacheBuildImages = Self.toolCacheBuildImages(runners: runners, types: types)
         let localSourceNames = Self.localSourceNames(runners.map(\.vm) + types.compactMap(\.vm))
