@@ -5,18 +5,15 @@ import Testing
 @testable import sand
 
 /// The limit only catches a hang, so a busy machine must make a passing test slower, never a failure. The suite starts
-/// every test at once, and a loaded run lasts longer than any fixed limit, so the limit counts only the time the waiter
-/// had: its checks and the pauses it asked for, but not how late a pause ended. A process too busy to wake the waiter
-/// on time is too busy to run the awaited work on time either.
+/// every test at once, and a loaded run lasts longer than any fixed limit, so the limit counts only the pauses the
+/// waiter asked for, not how late a pause ended or how long a check took. A check that awaits an actor waits for a
+/// thread as long as the awaited work does, so on a busy machine its time measures the load, not the work.
 func eventually(within limit: Duration = .seconds(30), every interval: Duration = .milliseconds(2), _ condition: () async throws -> Bool) async throws -> Bool {
-    let clock = ContinuousClock()
     var had = Duration.zero
     while true {
-        let checked = clock.now
         if try await condition() {
             return true
         }
-        had += clock.now - checked
         guard had < limit else {
             return false
         }
