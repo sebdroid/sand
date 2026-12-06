@@ -142,6 +142,7 @@ struct RunnerCacheConfigTests {
         #expect(config.runners.map(\.vm.runnerCacheFolder) == ["/opt/a", "/opt/a"])
         #expect(try issues(yaml) == [
             .init(severity: .warning, message: "vm.cache.host is now host.caches.runner"),
+            .runnersSection,
             .init(severity: .warning, message: "runner lint: vm.cache is set but provisioner is not github; cache will be ignored."),
         ])
 

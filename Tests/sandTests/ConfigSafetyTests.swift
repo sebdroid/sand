@@ -25,7 +25,7 @@ struct ConfigSafetyTests {
     }
 
     private func warnings(_ config: Config) -> [String] {
-        ConfigValidator().validate(config).filter { $0.severity == .warning }.map(\.message)
+        ConfigValidator().validate(config).withoutRunnersSectionWarning.filter { $0.severity == .warning }.map(\.message)
     }
 
     private func mountTempDirectory() throws -> String {

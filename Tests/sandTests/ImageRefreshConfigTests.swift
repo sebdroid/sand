@@ -32,7 +32,7 @@ private func oci(_ image: String, refresh: String?) -> Config.VMSource {
 }
 
 private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners))
+    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
 }
 
 @Test(.removesTemporaryFolders) func refreshDefaultsToHourly() throws {

@@ -35,7 +35,7 @@ struct ConfigValidatorTests {
         )
         let config = Config(runners: [runner])
         let issues = ConfigValidator().validate(config)
-        #expect(issues.isEmpty)
+        #expect(issues == [.runnersSection])
     }
 
     @Test func invalidConfigReportsIssues() {
@@ -157,7 +157,7 @@ struct ConfigValidatorTests {
                 stopAfter: 1,
                 healthCheck: Config.HealthCheck(command: "true")
             )
-            return ConfigValidator().validate(Config(runners: [runner]))
+            return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
         }
         #expect(issues(repository: nil, runnerGroup: "mac-fleet").isEmpty)
         #expect(issues(repository: nil, runnerGroup: " ").contains(ConfigValidationIssue(
@@ -179,7 +179,7 @@ struct ConfigValidatorTests {
 
         """
         func messages(_ extra: String) throws -> [ConfigValidationIssue] {
-            ConfigValidator().validate(try Config.load(path: writeTempFile(contents: runner + extra).path))
+            ConfigValidator().validate(try Config.load(path: writeTempFile(contents: runner + extra).path)).withoutRunnersSectionWarning
         }
 
         let error = { (message: String) in [ConfigValidationIssue(severity: .error, message: message)] }

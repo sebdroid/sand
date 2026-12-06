@@ -68,6 +68,7 @@ struct DoctorParksTests {
             "    runner type ubuntu on work: since 08:05Z after 4 failed VMs in a row, until the config is reloaded or sand restarts; last ubuntu-warm1, run.sh: exit 1 before Listening for Jobs",
         ])
         #expect(issues == [
+            .runnersSection,
             .init(severity: .warning, message: "runner type macos-26 is parked by sand run pid 4242 after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
             .init(severity: .warning, message: "script entry buildkite is parked by sand run pid 4242 until 08:40Z after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
             .init(severity: .warning, message: "runner type ubuntu on work is parked by sand run pid 4343 after 4 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again."),
@@ -85,7 +86,7 @@ struct DoctorParksTests {
 
         #expect(lines.first == "- parked runner types: none")
         #expect(!lines.contains { $0.contains("parked runner types,") || $0.contains("macos-26") })
-        #expect(issues.isEmpty)
+        #expect(issues == [.runnersSection])
         #expect(FileManager.default.fileExists(atPath: dead.url.path))
     }
 
@@ -97,8 +98,8 @@ struct DoctorParksTests {
 
         #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
         #expect(lines.contains("    runners entry slot: since 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
-        #expect(issues.map(\.severity) == [.warning])
-        #expect(issues.first?.message.hasPrefix("runners entry slot is parked by sand run pid 4242 after 3 failed VMs") == true)
+        #expect(issues.map(\.severity) == [.warning, .warning])
+        #expect(issues.last?.message.hasPrefix("runners entry slot is parked by sand run pid 4242 after 3 failed VMs") == true)
     }
 
     // A park until reload can be days old, and a timed one can end on another day.
@@ -120,6 +121,6 @@ struct DoctorParksTests {
         let (lines, issues) = try await check(DoctorParks(stateDirectory: stateDirectory()))
 
         #expect(lines.first == "- parked runner types: none")
-        #expect(issues.isEmpty)
+        #expect(issues == [.runnersSection])
     }
 }

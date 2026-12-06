@@ -813,7 +813,7 @@ struct ServeLoopTests {
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(yaml), logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?"])
+        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?", ConfigValidator.runnersSectionWarning])
     }
 
     @Test func aStartOnAFileWithAnUnknownKeyServesItWithAWarning() throws {
@@ -822,7 +822,7 @@ struct ServeLoopTests {
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?")])
+        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?"), .runnersSection])
         #expect(StartCheck(start.config, only: [], validator: validator).problems.isEmpty)
     }
 

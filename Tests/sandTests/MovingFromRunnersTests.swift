@@ -231,6 +231,34 @@ struct MovingFromRunnersTests {
         }
     }
 
+    // The section keeps working, and each command that checks a config says once, however many entries it has, which
+    // page moves it. A reload takes such a config, since only a warning that names an unknown key refuses one.
+    @Test func aRunnersSectionGetsOneWarningThatNamesThePage() async throws {
+        let page = Self.folder.appendingPathComponent("../../docs/moving-from-runners.md").standardizedFileURL
+        #expect(ConfigValidator.runnersSectionWarning.contains("docs/moving-from-runners.md"))
+        #expect(FileManager.default.fileExists(atPath: page.path))
+        #expect(!ConfigKeys.namesAnUnknownKey(ConfigValidator.runnersSectionWarning))
+
+        let yaml = try String(contentsOf: Self.folder.appendingPathComponent("04-script-stop-after.runners.yml"), encoding: .utf8) + "host: { memory: unlimited }\n"
+        let path = try writeTempFile(contents: yaml, suffix: ".yml").path
+        let config = try Config.load(path: path)
+        func count(_ issues: [ConfigValidationIssue]) -> Int {
+            issues.filter { $0 == .runnersSection }.count
+        }
+        #expect(config.runners.count == 2)
+        #expect(count(ConfigValidator().validate(config)) == 1)
+        #expect(count(try Validate.parse(["--config", path]).issues(config, path: path, detector: GuestOSDetector())) == 1)
+        #expect(count(StartCheck(config, only: [], validator: ConfigValidator()).warnings) == 1)
+        let doctor = try Doctor.parse(["--config", path])
+        #expect(count(await doctor.checkConfig(.given(path))) == 1)
+        #expect(count(ConfigValidator().validate(try Self.load("04-script-stop-after.new.yml"))) == 0)
+
+        guard case .valid = ReloadCheck.fileChecks(ConfigSnapshot(path: path, data: Data(yaml.utf8)), only: [], validator: ConfigValidator()) else {
+            Issue.record("a reload refused a config with a runners section")
+            return
+        }
+    }
+
     @Test func aScriptEntrysTypeIsLeftOutOfAServerWithoutOffersAndNoted() throws {
         let config = try Self.load("06b-github-and-script-without-offers.new.yml")
         #expect(config.github.allSatisfy { $0.offers == nil })

@@ -196,7 +196,7 @@ struct OnDemandKeyTests {
             report: { lines.append($0) }
         )
 
-        #expect(issues.isEmpty)
+        #expect(issues == [.runnersSection])
         #expect(lines.all.contains("    organization ios: installation 1234, reachable"))
         #expect(fixture.sent("POST /app/installations/1234/access_tokens").count == 1)
         #expect(try runs(counter) == 1)
