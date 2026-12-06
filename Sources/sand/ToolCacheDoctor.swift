@@ -81,9 +81,19 @@ struct ToolCacheDoctor: Sendable {
         }
         if ToolCacheGuard.holder(directory) == nil {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
-            let left = names.filter { files.isNewImage($0) || files.isShare($0) }.sorted()
+            let record = ToolCacheBuildRecord.read(files.buildRecord)
+            let kept = record.flatMap { $0.fingerprint == spec.fingerprint && FileManager.default.fileExists(atPath: $0.newImage) ? $0 : nil }
+            if let kept {
+                lines.append("\(prefix) a build stopped part way at \(kept.stepRunning ?? "a step boundary") left \(URL(fileURLWithPath: kept.newImage).lastPathComponent) with \(kept.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps done; the next build picks it up from its build record")
+            }
+            var left = names.filter { name in
+                (files.isNewImage(name) && files.folder.appendingPathComponent(name).path != kept?.newImage) || files.isShare(name)
+            }
+            if record != nil, kept == nil {
+                left.append(URL(fileURLWithPath: files.buildRecord).lastPathComponent)
+            }
             if !left.isEmpty {
-                lines.append("\(prefix) a stopped build left \(left.joined(separator: ", ")); the next start removes them")
+                lines.append("\(prefix) a stopped build left \(left.sorted().joined(separator: ", ")); the next start removes them")
             }
         }
         if FileManager.default.fileExists(atPath: files.template), let problem = ToolCacheImageMaker.problem(files.template) {

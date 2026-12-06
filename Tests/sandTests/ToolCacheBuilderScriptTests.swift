@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-/// A builder guest inside one temporary folder, and the builder script run against it with `env -i`. sudo, diskutil,
-/// mdutil, plutil, mount, df and stat are stubs that record their arguments; the volume counts as mounted while a
-/// file named `mounted` exists, and `diskutil unmount` removes it.
+/// A builder guest inside one temporary folder, which is also its home, and the builder script run against it with
+/// `env -i` under /bin/sh, as run.sh runs it. sudo, diskutil, mdutil, plutil, mount, df, stat and mount_virtiofs are
+/// stubs that record their arguments; the volume counts as mounted while a file named `mounted` exists, and
+/// `diskutil unmount` removes it. Every step but prepare reads the copy of the share prepare would have made.
 private final class BuilderTree {
     struct Result {
         let exitCode: Int32
@@ -48,6 +49,7 @@ private final class BuilderTree {
 
     let root: URL
     var share: URL { root.appendingPathComponent("Volumes/My Shared Files/sand-tool-cache-build") }
+    var copy: URL { root.appendingPathComponent(".sand-tcb/in") }
     var volume: URL { root.appendingPathComponent("Volumes/SandToolCache-legacy") }
     var toolCache: URL { volume.appendingPathComponent("hostedtoolcache") }
     var frameworks: URL { root.appendingPathComponent("Library/Frameworks") }
@@ -58,6 +60,8 @@ private final class BuilderTree {
     var freeFile: URL { root.appendingPathComponent("free-kb") }
     var plan: [String] = []
     var actions: [String] = []
+    /// What the archive step must lay out, by path in the archive folder, with its SHA-256.
+    var archives: [String: String] = [:]
     var extraEnvironment: [String: String] = [:]
     var writesShare = true
 
@@ -198,11 +202,34 @@ private final class BuilderTree {
         }
     }
 
+    func sha(_ url: URL) throws -> String {
+        GitHubToolData.sha(try Data(contentsOf: url))
+    }
+
+    /// The share as sand writes it: the plan, the action lines, the archives list and the SHA-256 of every file.
+    func writeShare() throws {
+        try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
+        try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
+        try Data(ToolCacheBuildCycle.sumLines(archives).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("archives.sha256"))
+        var sums: [String: String] = [:]
+        for case let url as URL in FileManager.default.enumerator(at: share, includingPropertiesForKeys: [.isRegularFileKey]) ?? .init() {
+            let path = String(url.standardizedFileURL.path.dropFirst(share.standardizedFileURL.path.count + 1))
+            if path != "files.sha256", (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                sums[path] = try sha(url)
+            }
+        }
+        try Data(ToolCacheBuildCycle.sumLines(sums).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("files.sha256"))
+    }
+
     @discardableResult
-    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999") async throws -> Result {
+    func run(_ step: String, line: Int? = nil, sudo: Sudo = .works, diskutil: String = "", statUID: String? = nil, partitions: [String] = ["disk0s1", "disk0s2"], diskBytes: Int = 100_000, afterResizeKB: String = "99999999", mountVirtiofs: String = "exit 1") async throws -> Result {
         if writesShare {
-            try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
-            try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
+            try writeShare()
+        }
+        if step != "prepare", exists(share) {
+            try? FileManager.default.removeItem(at: copy)
+            try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: share, to: copy)
         }
         let sudoStub = try stub("sudo", Self.sudoBody(sudo))
         let partitionList = partitions.enumerated().map { "    \($0.offset)) echo \($0.element) ;;" }.joined(separator: "\n")
@@ -233,6 +260,7 @@ private final class BuilderTree {
         let dfStub = try stub("df", "printf 'Filesystem 1024-blocks Used Available\\n/dev/x 1 1 %s\\n' \"$(cat '\(freeFile.path)')\"")
         let mdutilStub = try stub("mdutil", #"[ "$1" = -s ] && printf '%s:\n\tIndexing disabled.\n' "$2"; exit 0"#)
         let statStub = try stub("stat", statUID.map { "echo \($0)" } ?? #"exec /usr/bin/stat "$@""#)
+        let mountVirtiofsStub = try stub("mount_virtiofs", mountVirtiofs)
         let script = root.appendingPathComponent("builder.sh")
         try file(script, ToolCacheBuilderGuest.script)
         var environment = [
@@ -247,6 +275,7 @@ private final class BuilderTree {
             "SAND_TCB_DF": dfStub,
             "SAND_TCB_MDUTIL": mdutilStub,
             "SAND_TCB_STAT": statStub,
+            "SAND_TCB_MOUNT_VIRTIOFS": mountVirtiofsStub,
             "SAND_TCB_SHARE_WAIT": "0",
             "SAND_TCB_VOLUME_WAIT": "0",
             "SAND_TCB_MIN_FREE_KB": "1000",
@@ -255,17 +284,23 @@ private final class BuilderTree {
             environment["SAND_TCB_LINE"] = String(line)
         }
         environment.merge(extraEnvironment) { $1 }
-        let run = try await runChild("/usr/bin/env", ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/bash", script.path], in: root)
+        let run = try await runChild("/usr/bin/env", ["-i"] + environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + ["/bin/sh", script.path], in: root)
         return Result(exitCode: run.status, stdout: run.stdout, stderr: run.stderr)
     }
 }
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
 struct ToolCacheBuilderScriptTests {
-    @Test func theScriptIsValidBash() async throws {
-        let file = try TemporaryFolders.make("script").appendingPathComponent("builder.sh")
-        try Data(ToolCacheBuilderGuest.script.utf8).write(to: file)
-        #expect(try await runChild("/bin/bash", ["-n", file.path]).status == 0)
+    @Test func theScriptsAreValidForTheShellRunShRunsThemWith() async throws {
+        let folder = try TemporaryFolders.make("script")
+        let scripts = [
+            "builder.sh": ToolCacheBuilderGuest.script, "run.sh": ToolCacheBuilderGuest.runScript,
+            "start.sh": ToolCacheBuilderGuest.startScript(id: "tool-1", text: "true"), "poll.sh": ToolCacheBuilderGuest.pollScript(id: "tool-1"),
+        ]
+        for (name, text) in scripts {
+            try Data(text.utf8).write(to: folder.appendingPathComponent(name))
+            #expect(try await runChild("/bin/sh", ["-n", folder.appendingPathComponent(name).path]).status == 0, "\(name)")
+        }
     }
 
     @Test func eachStepIsOneSSHCommandThatNamesItsStep() {
@@ -364,6 +399,175 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.exitCode == 6)
         #expect(result.stderr.contains("the build needs 0 MB; it cannot grow: disk0s3 (Apple_APFS_Recovery) follows the APFS container disk0s2, so it cannot grow"))
         #expect(!t.recordedCalls.contains { $0.contains("repairDisk") })
+    }
+
+    // MARK: The copy of the share
+
+    @Test func prepareCopiesTheShareOntoTheBuildersOwnDiskBeforeTheFirstStep() async throws {
+        let t = try BuilderTree()
+        try await t.nodeTarball()
+        let result = try await t.run("prepare")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.read(t.copy.appendingPathComponent("plan.tsv")) == t.read(t.share.appendingPathComponent("plan.tsv")))
+        #expect(try t.sha(t.copy.appendingPathComponent("node-24.23.0-darwin-arm64.tar.gz")) == (try t.sha(t.share.appendingPathComponent("node-24.23.0-darwin-arm64.tar.gz"))))
+        // Later steps read only the copy: without the share, a tool still installs.
+        t.writesShare = false
+        try FileManager.default.removeItem(at: t.share)
+        let node = try await t.run("tool", line: 1)
+        #expect(node.exitCode == 0, "\(node.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete")))
+    }
+
+    @Test func aCopyThatDoesNotMatchWhatSandWroteStopsWith14NamingTheFile() async throws {
+        let t = try BuilderTree()
+        try await t.nodeTarball()
+        try t.writeShare()
+        t.writesShare = false
+        let list = t.share.appendingPathComponent("files.sha256")
+        let lines = (t.read(list) ?? "").split(separator: "\n").map { line in
+            line.hasSuffix("  plan.tsv") ? String(repeating: "0", count: 64) + "  plan.tsv" : String(line)
+        }
+        try t.file(list, lines.joined(separator: "\n") + "\n")
+        let result = try await t.run("prepare")
+        #expect(result.exitCode == 14)
+        #expect(result.stderr == "the copy of the share does not match what sand wrote: plan.tsv: FAILED\n")
+    }
+
+    @Test func withoutTheAutomountFolderPrepareMountsTheShareItself() async throws {
+        let t = try BuilderTree()
+        try await t.nodeTarball()
+        try t.writeShare()
+        t.writesShare = false
+        let staged = try TemporaryFolders.make("staged").appendingPathComponent("sand-tool-cache-build")
+        try FileManager.default.copyItem(at: t.share, to: staged)
+        try FileManager.default.removeItem(at: t.share.deletingLastPathComponent())
+        let own = t.root.appendingPathComponent(".sand-tcb/share")
+        let result = try await t.run("prepare", mountVirtiofs: "cp -R '\(staged.path)' \"$3/\"")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.recordedCalls.contains("mount_virtiofs -r com.apple.virtio-fs.automount \(own.path)"))
+        #expect(t.exists(t.copy.appendingPathComponent("node-24.23.0-darwin-arm64.tar.gz")))
+    }
+
+    // MARK: A build picked up from its record
+
+    @Test func onAHalfBuiltImagePrepareChecksTheVolumeInsteadOfRefusingIt() async throws {
+        let t = try BuilderTree()
+        try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete"))
+        t.extraEnvironment["SAND_TCB_PICKUP"] = "1"
+        let result = try await t.run("prepare")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.recordedCalls.contains("diskutil verifyVolume SandToolCache-legacy"))
+    }
+
+    @Test func aHalfBuiltImageThatFailsVerifyVolumeStopsWith15() async throws {
+        let t = try BuilderTree()
+        try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64.complete"))
+        t.extraEnvironment["SAND_TCB_PICKUP"] = "1"
+        let result = try await t.run("prepare", diskutil: #"[ "$1" = verifyVolume ] && { echo "error: invalid extent"; echo; exit 1; }; exit 0"#)
+        #expect(result.exitCode == 15)
+        #expect(result.stderr == "SandToolCache-legacy did not pass diskutil verifyVolume: error: invalid extent\n")
+        #expect(t.recordedCalls.contains("sudo -n \(t.root.path)/stubs/diskutil verifyVolume SandToolCache-legacy"))
+    }
+
+    @Test func theCleanupRemovesWhatAnEarlierBuilderLeftOfTheVersionsThatInstallAgain() async throws {
+        let t = try BuilderTree()
+        try await t.nodeTarball("22.23.5")
+        try await t.nodeTarball("24.23.0")
+        try await t.pythonTarball()
+        try t.file(t.toolCache.appendingPathComponent("node/22.23.5/arm64/bin/node"), "done")
+        try t.file(t.toolCache.appendingPathComponent("node/22.23.5/arm64.complete"))
+        try t.file(t.toolCache.appendingPathComponent("node/24.23.0/arm64/bin/node"), "cut short")
+        try t.file(t.toolCache.appendingPathComponent("Python/3.12.10/arm64/bin/python3"), "framework gone")
+        try t.file(t.toolCache.appendingPathComponent("Python/3.12.10/arm64.complete"))
+        t.extraEnvironment["SAND_TCB_LINES"] = "2 3"
+        let result = try await t.run("cleanup")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(t.exists(t.toolCache.appendingPathComponent("node/22.23.5/arm64.complete")))
+        #expect(!t.exists(t.toolCache.appendingPathComponent("node/24.23.0")))
+        #expect(!t.exists(t.toolCache.appendingPathComponent("Python/3.12.10")))
+        #expect(result.has("SAND_TCB cleaned node/24.23.0/arm64"))
+        #expect(result.has("SAND_TCB cleaned Python/3.12.10/arm64"))
+        let again = try await t.run("tool", line: 2)
+        #expect(again.exitCode == 0, "\(again.stderr)")
+    }
+
+    // MARK: Detached steps
+
+    /// sand's start, poll and read commands, run under /bin/sh with the builder's home in a folder and a ps that says
+    /// whether the step got a process group of its own.
+    private struct StepHome {
+        let home: URL
+        let stubs: URL
+
+        init(ownGroup: Bool) throws {
+            home = try TemporaryFolders.make("step-home")
+            stubs = home.appendingPathComponent("stubs")
+            try FileManager.default.createDirectory(at: stubs, withIntermediateDirectories: true)
+            let ps = stubs.appendingPathComponent("ps")
+            try Data("#!/bin/sh\n\(ownGroup ? #"echo " $4""# : "echo 1")\n".utf8).write(to: ps)
+            chmod(ps.path, 0o755)
+        }
+
+        var folder: URL {
+            home.appendingPathComponent(".sand-tcb")
+        }
+
+        func run(_ script: String) async throws -> ChildRun {
+            try await runChild("/bin/sh", ["-c", script], environment: ["HOME": home.path, "PATH": "\(stubs.path):/usr/bin:/bin"])
+        }
+
+        func read(_ name: String) -> String? {
+            try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
+        }
+    }
+
+    @Test func aStepStartsDetachedRecordsItsPidAndIsPolledToDone() async throws {
+        let home = try StepHome(ownGroup: true)
+        let text = "printf 'SAND_TCB installed Node 24.23.0 3\\n'\necho 'a warning' >&2\nexit 0\n"
+        let start = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-1", text: text))
+        #expect(start.status == 0, "\(start.stderr)")
+        let pid = start.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(Int32(pid) != nil)
+        #expect(home.read("tool-1.pid") == pid + "\n")
+        #expect(home.read("tool-1.sh") == text)
+        #expect(home.read("run.sh") == ToolCacheBuilderGuest.runScript)
+        try await waitUntil("the step's exit status") { home.read("tool-1.rc") != nil }
+        let poll = try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-1"))
+        #expect(poll.stdout == "done 0\n")
+        #expect(try await home.run(ToolCacheBuilderGuest.outputScript(id: "tool-1")).stdout == "SAND_TCB installed Node 24.23.0 3\n")
+        #expect(try await home.run(ToolCacheBuilderGuest.errorScript(id: "tool-1")).stdout == "a warning\n")
+    }
+
+    @Test func aStepWithoutAProcessGroupOfItsOwnRunsAndTheStartExits31() async throws {
+        let home = try StepHome(ownGroup: false)
+        let start = try await home.run(ToolCacheBuilderGuest.startScript(id: "python", text: "exit 9\n"))
+        #expect(start.status == ToolCacheBuilderGuest.noGroupExit)
+        #expect(home.read("python.pid") == start.stdout)
+        try await waitUntil("the step's exit status") { home.read("python.rc") != nil }
+        #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "python")).stdout == "done 9\n")
+    }
+
+    // The exit status is the last file the step leaves: whoever reads it finds the output complete.
+    @Test func runShWritesTheExitStatusLastAndAtOnce() async throws {
+        let home = try StepHome(ownGroup: true)
+        try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
+        try Data(ToolCacheBuilderGuest.runScript.utf8).write(to: home.folder.appendingPathComponent("run.sh"))
+        try Data(#"[ -e "$HOME/.sand-tcb/finish.rc" ] && echo early; [ -e "$HOME/.sand-tcb/finish.rc.tmp" ] && echo early; echo out; echo err >&2; exit 3"#.utf8)
+            .write(to: home.folder.appendingPathComponent("finish.sh"))
+        let run = try await home.run("/bin/sh \"$HOME/.sand-tcb/run.sh\" finish")
+        #expect(run.status == 0)
+        #expect(home.read("finish.out") == "out\n")
+        #expect(home.read("finish.err") == "err\n")
+        #expect(home.read("finish.rc") == "3\n")
+        #expect(home.read("finish.rc.tmp") == nil)
+    }
+
+    @Test func aStepWhoseProcessIsGoneWithoutAnExitStatusIsLost() async throws {
+        let home = try StepHome(ownGroup: true)
+        try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
+        let ended = try await home.run("echo $$")
+        try Data(ended.stdout.utf8).write(to: home.folder.appendingPathComponent("tool-2.pid"))
+        #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-2")).stdout == "lost\n")
     }
 
     // MARK: tools
@@ -563,11 +767,20 @@ struct ToolCacheBuilderScriptTests {
 
     // MARK: Action archives
 
-    @Test func theReleaseIsUnpackedRemovalsIgnoreCaseAndAdditionsAreCopied() async throws {
-        let t = try BuilderTree()
+    /// GitHub's release with three repositories, one of them removed, and one added action.
+    private func releaseAndAddition(_ t: BuilderTree) async throws {
         try await t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a", "actions_cache/bbb.tar.gz": "b", "github_codeql-action/ccc.tar.gz": "c"])
         try await t.tarball("actions/ruby_setup-ruby-ddd.tar.gz", ["setup-ruby/action.yml": "name: x"])
-        t.actions = ["release\taction-versions.tar.gz", "remove\tgithub_codeql-action", "add\truby_setup-ruby\tddd\tactions/ruby_setup-ruby-ddd.tar.gz", "expect\t3"]
+        t.actions = ["release\taction-versions.tar.gz", "remove\tgithub_codeql-action", "add\truby_setup-ruby\tddd\tactions/ruby_setup-ruby-ddd.tar.gz"]
+        t.archives = [
+            "actions_checkout/aaa.tar.gz": GitHubToolData.sha(Data("a".utf8)), "actions_cache/bbb.tar.gz": GitHubToolData.sha(Data("b".utf8)),
+            "ruby_setup-ruby/ddd.tar.gz": try t.sha(t.share.appendingPathComponent("actions/ruby_setup-ruby-ddd.tar.gz")),
+        ]
+    }
+
+    @Test func theReleaseIsUnpackedRemovalsIgnoreCaseAndAdditionsAreCopied() async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
         let result = try await t.run("actions")
         #expect(result.exitCode == 0, "\(result.stderr)")
         let archives = t.volume.appendingPathComponent("actionarchivecache")
@@ -577,11 +790,55 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB actions repositories=3 archives=3"))
     }
 
-    @Test func fewerArchivesThanExpectedStopsWith10() async throws {
+    // A step or the script ran before with write access to the whole volume; what it left in the folder goes.
+    @Test func whatAStepLeftInTheArchiveFolderIsRemovedFirst() async throws {
         let t = try BuilderTree()
-        try await t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a"])
-        t.actions = ["release\taction-versions.tar.gz", "expect\t5"]
-        await #expect(try t.run("actions").exitCode == 10)
+        try await releaseAndAddition(t)
+        try t.file(t.volume.appendingPathComponent("actionarchivecache/actions_checkout/0123.tar.gz"), "planted")
+        let result = try await t.run("actions")
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(!t.exists(t.volume.appendingPathComponent("actionarchivecache/actions_checkout/0123.tar.gz")))
+    }
+
+    @Test func anArchiveTheListHoldsAndTheFolderDoesNotStopsWith10() async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
+        t.archives["actions_cache/eee.tar.gz"] = GitHubToolData.sha(Data("e".utf8))
+        let result = try await t.run("actions")
+        #expect(result.exitCode == 10)
+        #expect(result.stderr == "the volume's action archives do not match what sand fetched: actions_cache/eee.tar.gz is missing\n")
+    }
+
+    @Test func aFileSandDidNotFetchStopsWith10() async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
+        try await t.tarball("action-versions.tar.gz", ["actions_checkout/aaa.tar.gz": "a", "actions_cache/bbb.tar.gz": "b", "actions_checkout/extra.tar.gz": "x"])
+        let result = try await t.run("actions")
+        #expect(result.exitCode == 10)
+        #expect(result.stderr == "the volume's action archives do not match what sand fetched: actions_checkout/extra.tar.gz is not one sand fetched\n")
+    }
+
+    @Test func anArchiveWithAnotherHashStopsWith10() async throws {
+        let t = try BuilderTree()
+        try await releaseAndAddition(t)
+        t.archives["actions_cache/bbb.tar.gz"] = GitHubToolData.sha(Data("not b".utf8))
+        let result = try await t.run("actions")
+        #expect(result.exitCode == 10)
+        #expect(result.stderr == "the volume's action archives do not match what sand fetched: actions_cache/bbb.tar.gz has another SHA-256 than the one sand fetched\n")
+    }
+
+    @Test func aLinkInTheReleaseStopsWith10EvenWhereItLeadsToTheRightBytes() async throws {
+        let t = try BuilderTree()
+        let source = try TemporaryFolders.make("release")
+        try t.file(source.appendingPathComponent("actions_checkout/aaa.tar.gz"), "a")
+        try FileManager.default.createDirectory(at: source.appendingPathComponent("actions_cache"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("actions_cache/bbb.tar.gz").path, withDestinationPath: "../actions_checkout/aaa.tar.gz")
+        _ = try await runChild("/usr/bin/tar", ["-czf", t.share.appendingPathComponent("action-versions.tar.gz").path, "-C", source.path, "actions_checkout", "actions_cache"])
+        t.actions = ["release\taction-versions.tar.gz"]
+        t.archives = ["actions_checkout/aaa.tar.gz": GitHubToolData.sha(Data("a".utf8)), "actions_cache/bbb.tar.gz": GitHubToolData.sha(Data("a".utf8))]
+        let result = try await t.run("actions")
+        #expect(result.exitCode == 10)
+        #expect(result.stderr == "the volume's action archives do not match what sand fetched: actions_cache/bbb.tar.gz is not a regular file\n")
     }
 
     // MARK: finish

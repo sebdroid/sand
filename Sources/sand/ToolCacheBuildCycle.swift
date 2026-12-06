@@ -71,6 +71,11 @@ struct ToolCacheLimits: Sendable {
     var script: TimeInterval = 1_800
     var shutdown: TimeInterval = 180
     var monitorInterval: TimeInterval = 15
+    // A detached step is polled this often, each SSH command to start, poll or read it gets this long, and this many
+    // polls in a row that SSH does not answer end the step.
+    var poll: TimeInterval = 5
+    var command: TimeInterval = 10
+    var pollFailures = 12
     // Below this the builder is stopped: a full host disk shows in the guest only as write errors.
     var minimumFree: Int64 = 2_000_000_000
     var margin: Int64 = 10_000_000_000
@@ -89,6 +94,8 @@ struct ToolCacheBuildEnvironment: Sendable {
     var clone: ToolCacheDisk.Clone = ToolCacheDisk.systemClone
     var capacity: @Sendable (URL) -> Int64? = ToolCacheBuildEnvironment.freeBytes
     var listArchive: @Sendable (String) async throws -> [String] = ToolCacheBuildEnvironment.tarList
+    // The SHA-256 of every file in an archive, which the builder checks the archive folder it lays out against.
+    var hashArchive: @Sendable (String) throws -> [String: String] = { try TarFileHashes.read(archive: URL(fileURLWithPath: $0)) }
     var limits = ToolCacheLimits()
     var sshFiles: SSHFileStore? = nil
     // host.disk: the builder's image pull goes through its pull gate, and its free-space check keeps the reserve free.
@@ -98,6 +105,8 @@ struct ToolCacheBuildEnvironment: Sendable {
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var configPath: String? = nil
     var now: @Sendable () -> Date = { Date() }
+    // What a step's limit is counted on.
+    var clock: @Sendable () -> ContinuousClock.Instant = { .now }
     // What sand knows of each served image, of which a build needs the macOS versions.
     var facts: ImageFactsStore? = nil
     var readMinimum: @Sendable (_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String = ToolCacheBuildEnvironment.machOMinimum
@@ -180,9 +189,11 @@ struct ToolCachePrepared: Sendable {
     let share: URL
     let items: [ToolCacheDownloads.Item]
     let verified: [String: ToolCacheDownloads.Verified]
-    let expectedArchives: Int
-    let releaseArchives: Int
+    // Every file the archive step lays out, by its path in the archive folder, with its SHA-256.
+    let archives: [String: String]
     let baseMajor: Int
+    let startedAt: Date
+    let downloadSeconds: Double
 }
 
 struct ToolCacheBuildCycle: Sendable {
@@ -232,6 +243,8 @@ struct ToolCacheBuildCycle: Sendable {
     // MARK: Before the slot
 
     func prepare(previous: ToolCacheLock?) async throws -> ToolCachePrepared {
+        let startedAt = environment.now()
+        let hostStarted = ContinuousClock.now
         await step("resolve")
         let dotComToken = dotComToken()
         if let dotComToken {
@@ -305,20 +318,33 @@ struct ToolCacheBuildCycle: Sendable {
                 plan.added.removeAll { $0 == action }
             }
         }
-        var releaseArchives = 0
+        var archives: [String: String] = [:]
         if let release = plan.release, let file = verified[release.url] {
-            let entries = (try? await environment.listArchive(file.path)) ?? []
-            releaseArchives = Self.archives(in: entries, removing: plan.actionsRemove)
-            let removed = Set(entries.compactMap { Self.archiveFolder($0)?.lowercased() }).intersection(plan.actionsRemove)
-            for name in plan.actionsRemove where !removed.contains(name) {
+            let hashes: [String: String]
+            do {
+                hashes = try environment.hashArchive(file.path)
+            } catch {
+                throw ToolCacheBuildFailure(step: "share", reason: "cannot read the archives in \(file.path): \(error.localizedDescription)")
+            }
+            for (path, sha256) in hashes {
+                if let folder = path.split(separator: "/").first.map({ String($0).lowercased() }), plan.actionsRemove.contains(folder) {
+                    continue
+                }
+                archives[path] = sha256
+            }
+            let folders = Set(hashes.keys.compactMap { $0.split(separator: "/").first.map { String($0).lowercased() } })
+            for name in plan.actionsRemove where !folders.contains(name) {
                 log(.info, "actions.remove \(name.replacingOccurrences(of: "_", with: "/")) matches nothing in \(release.tag)")
             }
+        }
+        for action in plan.added {
+            archives["\(action.folder)/\(action.sha).tar.gz"] = verified[action.url]?.sha256
         }
         await step("share")
         let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
         let share = target.files.share(token)
         do {
-            try writeShare(share, plan: plan, verified: verified, releaseArchives: releaseArchives)
+            try writeShare(share, plan: plan, verified: verified, archives: archives)
         } catch {
             try? FileManager.default.removeItem(at: share)
             throw ToolCacheBuildFailure(step: "share", reason: "cannot make \(share.path): \(fileErrorReason(error))")
@@ -326,8 +352,8 @@ struct ToolCacheBuildCycle: Sendable {
         let baseMajor = target.spec.buildsOnNewest ? newest : oldest
         log(.info, "plan for macOS \(Self.majorsText(majors)): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined()); built on macOS \(baseMajor)")
         return ToolCachePrepared(
-            target: target, plan: plan, contentKey: contentKey, token: token, share: share, items: items, verified: verified,
-            expectedArchives: releaseArchives + plan.added.count, releaseArchives: releaseArchives, baseMajor: baseMajor
+            target: target, plan: plan, contentKey: contentKey, token: token, share: share, items: items, verified: verified, archives: archives,
+            baseMajor: baseMajor, startedAt: startedAt, downloadSeconds: Self.seconds(since: hostStarted)
         )
     }
 
@@ -377,40 +403,36 @@ struct ToolCacheBuildCycle: Sendable {
         return nil
     }
 
-    static func archiveFolder(_ entry: String) -> String? {
-        let parts = entry.split(separator: "/").map(String.init).filter { $0 != "." }
-        guard parts.count == 2, parts[1].hasSuffix(".tar.gz") else {
-            return nil
-        }
-        return parts[0]
-    }
-
-    static func archives(in entries: [String], removing: [String]) -> Int {
-        entries.compactMap(archiveFolder).filter { !removing.contains($0.lowercased()) }.count
-    }
-
-    private func writeShare(_ share: URL, plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], releaseArchives: Int) throws {
+    // Besides the downloads: plan.tsv and actions.tsv say what to install, archives.sha256 what the archive folder must
+    // hold, and files.sha256 every file of the share, which the builder checks its copy against.
+    private func writeShare(_ share: URL, plan: ToolCachePlan, verified: [String: ToolCacheDownloads.Verified], archives: [String: String]) throws {
         let manager = FileManager.default
         try manager.createDirectory(at: share, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        func place(_ source: String, _ name: String) throws {
+        var files: [String: String] = [:]
+        func place(_ file: ToolCacheDownloads.Verified, _ name: String) throws {
             let destination = share.appendingPathComponent(name)
             try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let code = environment.clone(source, destination.path)
-            if code != 0 {
-                try manager.copyItem(atPath: source, toPath: destination.path)
+            if environment.clone(file.path, destination.path) != 0 {
+                try manager.copyItem(atPath: file.path, toPath: destination.path)
             }
+            files[name] = file.sha256
         }
-        var plan_tsv: [String] = []
+        func write(_ lines: [String], _ name: String) throws {
+            let data = Data(lines.map { $0 + "\n" }.joined().utf8)
+            try data.write(to: share.appendingPathComponent(name))
+            files[name] = ToolCacheBuildSpec.sha256Hex(data)
+        }
+        var planLines: [String] = []
         for tool in plan.tools {
             guard let file = verified[tool.url] else {
                 continue
             }
-            try place(file.path, tool.fileName)
-            plan_tsv.append([tool.tool == .ruby ? "ruby" : "setup", tool.tool.folder, tool.version, tool.fileName, tool.tool.title].joined(separator: "\t"))
+            try place(file, tool.fileName)
+            planLines.append([tool.tool == .ruby ? "ruby" : "setup", tool.tool.folder, tool.version, tool.fileName, tool.tool.title].joined(separator: "\t"))
         }
         var actions: [String] = []
         if let release = plan.release, let file = verified[release.url] {
-            try place(file.path, "action-versions.tar.gz")
+            try place(file, "action-versions.tar.gz")
             actions.append("release\taction-versions.tar.gz")
         }
         actions += plan.actionsRemove.map { "remove\t\($0)" }
@@ -419,12 +441,18 @@ struct ToolCacheBuildCycle: Sendable {
                 continue
             }
             let name = "actions/\(action.folder)-\(action.sha).tar.gz"
-            try place(file.path, name)
+            try place(file, name)
             actions.append("add\t\(action.folder)\t\(action.sha)\t\(name)")
         }
-        actions.append("expect\t\(releaseArchives + plan.added.count)")
-        try Data((plan_tsv.map { $0 + "\n" }.joined()).utf8).write(to: share.appendingPathComponent("plan.tsv"))
-        try Data((actions.map { $0 + "\n" }.joined()).utf8).write(to: share.appendingPathComponent("actions.tsv"))
+        try write(planLines, "plan.tsv")
+        try write(actions, "actions.tsv")
+        try write(Self.sumLines(archives), ToolCacheBuilderGuest.archivesList)
+        try Data(Self.sumLines(files).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent(ToolCacheBuilderGuest.filesList))
+    }
+
+    // shasum's form, two spaces between the sum and the path, in path order.
+    static func sumLines(_ sums: [String: String]) -> [String] {
+        sums.sorted { $0.key < $1.key }.map { "\($0.value)  \($0.key)" }
     }
 
     // The estimate leaves the larger of the build's own margin and host.disk.reserve free.
@@ -454,20 +482,40 @@ struct ToolCacheBuildCycle: Sendable {
         var report = ToolCacheBuilderGuest.Report(stdout: "")
     }
 
-    // H6 to H13. Any failure or a cancel leaves no builder VM, no new image and no share, and the image in place
-    // stays as it was.
+    // A fresh builder found the half-built image damaged.
+    private struct PickupRefused: Error {
+        let reason: String
+    }
+
+    private struct StepRun: Sendable {
+        let stdout: String
+        let stderr: String
+        let status: Int32
+    }
+
+    // H6 to H13. A failure leaves no builder VM, no new image, no build record and no share, and the image in place
+    // stays as it was. A stop leaves the new image and its record, from which the next build picks it up.
     func build(_ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String) async throws -> ToolCacheLock {
         let started = ContinuousClock.now
-        let newImage = target.files.newImage(prepared.token)
+        let files = target.files
         let logger = self.logger
         let tart = environment.tart
         let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger, sshFiles: environment.sshFiles), logger: logger)
+        let writer = ToolCacheBuildRecordWriter(path: files.buildRecord)
         do {
             let limit = environment.limits.whole
             let lock: ToolCacheLock
             do {
                 lock = try await runWithTimeout(limit) {
-                    try await run(prepared, base: base, slot: slot, newImage: newImage, coordinator: coordinator)
+                    let pickup = pickable(prepared)
+                    do {
+                        return try await run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: pickup)
+                    } catch let refused as PickupRefused {
+                        log(.warning, "the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(refused.reason)); the build starts again from an empty image")
+                        await coordinator.cleanup(reason: "tool cache build starts again from an empty image")
+                        discard(writer)
+                        return try await run(prepared, base: base, slot: slot, coordinator: coordinator, writer: writer, pickup: nil)
+                    }
                 }
             } catch is TimeoutError {
                 throw ToolCacheBuildFailure(step: "build", reason: "the build did not finish within \(DoctorJobs.describe(.seconds(limit)))")
@@ -476,11 +524,18 @@ struct ToolCacheBuildCycle: Sendable {
             return lock
         } catch {
             await coordinator.cleanup(reason: "tool cache build stopped")
-            unlink(newImage)
             try? FileManager.default.removeItem(at: prepared.share)
             if error is CancellationError || Task.isCancelled {
+                if let record = writer.record {
+                    try? writer.update { _ in }
+                    log(.info, "stopped part way at \(record.stepRunning ?? "a step boundary"); \(record.newImage) and its build record stay, so the next build picks it up")
+                } else {
+                    unlink(files.newImage(prepared.token))
+                }
                 throw CancellationError()
             }
+            discard(writer)
+            unlink(files.newImage(prepared.token))
             throw error
         }
     }
@@ -489,25 +544,88 @@ struct ToolCacheBuildCycle: Sendable {
         try? FileManager.default.removeItem(at: prepared.share)
     }
 
-    private func run(_ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String, newImage: String, coordinator: VMShutdownCoordinator) async throws -> ToolCacheLock {
+    private func discard(_ writer: ToolCacheBuildRecordWriter) {
+        if let newImage = writer.record?.newImage {
+            unlink(newImage)
+        }
+        writer.clear()
+    }
+
+    // A record of this config on its own half-built image is picked up when what the image would hold has not changed
+    // since. A cache with a script starts again from an empty image, since sand cannot know what a script had half
+    // written.
+    private func pickable(_ prepared: ToolCachePrepared) -> ToolCacheBuildRecord? {
+        let files = target.files
+        guard let record = ToolCacheBuildRecord.read(files.buildRecord) else {
+            return nil
+        }
+        let ownImage = URL(fileURLWithPath: record.newImage).deletingLastPathComponent().standardizedFileURL == files.folder.standardizedFileURL
+            && files.isNewImage(URL(fileURLWithPath: record.newImage).lastPathComponent)
+        let reason: String
+        if record.fingerprint != target.spec.fingerprint {
+            reason = "the config changed"
+        } else if record.contentKey != prepared.contentKey {
+            reason = "what the image would hold changed"
+        } else if target.spec.script != nil {
+            reason = "\(target.spec.name) has a script, and sand cannot know what it had half written"
+        } else if !ownImage || !FileManager.default.fileExists(atPath: record.newImage) {
+            reason = "its image is gone"
+        } else {
+            return record
+        }
+        log(.info, "the build stopped part way at \(record.stepRunning ?? "a step boundary") starts again from an empty image: \(reason); the downloads stay")
+        if ownImage {
+            unlink(record.newImage)
+        }
+        ToolCacheBuildRecord.remove(files.buildRecord)
+        return nil
+    }
+
+    private func run(
+        _ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String, coordinator: VMShutdownCoordinator, writer: ToolCacheBuildRecordWriter,
+        pickup: ToolCacheBuildRecord?
+    ) async throws -> ToolCacheLock {
         let files = target.files
         let plan = prepared.plan
         await step("free space")
         let total = prepared.verified.values.reduce(Int64(0)) { $0 + $1.bytes }
         try checkSpace(download: 0, total: total)
 
-        await step("empty image")
-        let maker = ToolCacheImageMaker(processRunner: environment.processRunner, attachment: environment.attachment, clone: environment.clone, timeout: environment.limits.diskutil)
-        do {
-            switch try await maker.make(files, name: target.spec.name, at: newImage) {
-            case .template(let template):
-                log(.info, "made the empty image \(newImage) from the template \(template)")
-            case .diskutil(let seconds):
-                log(.info, "made the empty image \(newImage) (\(ToolCacheImageMaker.bytes / 1_000_000_000) GB, sparse) in \(String(format: "%.1f", seconds))s")
+        let newImage: String
+        if let pickup {
+            newImage = pickup.newImage
+            log(.info, "picks up the build stopped part way at \(pickup.stepRunning ?? "a step boundary") on \(newImage); the \(pickup.stepsDone.filter { $0 != ToolCacheBuildRecord.prepare }.count) steps it finished stay done")
+        } else {
+            newImage = files.newImage(prepared.token)
+            await step("empty image")
+            let maker = ToolCacheImageMaker(processRunner: environment.processRunner, attachment: environment.attachment, clone: environment.clone, timeout: environment.limits.diskutil)
+            do {
+                switch try await maker.make(files, name: target.spec.name, at: newImage) {
+                case .template(let template):
+                    log(.info, "made the empty image \(newImage) from the template \(template)")
+                case .diskutil(let seconds):
+                    log(.info, "made the empty image \(newImage) (\(ToolCacheImageMaker.bytes / 1_000_000_000) GB, sparse) in \(String(format: "%.1f", seconds))s")
+                }
+            } catch let failure as ToolCacheImageMaker.Failure {
+                throw ToolCacheBuildFailure(step: "empty image", reason: failure.reason, hint: failure.hint)
             }
-        } catch let failure as ToolCacheImageMaker.Failure {
-            throw ToolCacheBuildFailure(step: "empty image", reason: failure.reason, hint: failure.hint)
         }
+        var record = pickup ?? ToolCacheBuildRecord(
+            fingerprint: target.spec.fingerprint, contentKey: prepared.contentKey, builderVM: target.builderVM, base: "", platform: ToolCacheBuildSpec.platform,
+            majors: plan.majors, newImage: newImage, startedAt: prepared.startedAt, downloadSeconds: 0, buildTimeout: Int(environment.limits.whole)
+        )
+        record.downloadSeconds += prepared.downloadSeconds
+        record.base = base.vm.source.resolvedSource
+        record.baseImageKey = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector)
+        record.majors = plan.majors
+        record.stepRunning = nil
+        record.stepPid = nil
+        record.stepOwnGroup = nil
+        record.guestAddress = nil
+        record.buildTimeout = Int(environment.limits.whole)
+        record.hostOSBuild = ToolCacheDisk.systemOSBuild
+        record.tartVersion = await SSHVerifyCheck.tartVersion(environment.processRunner)
+        try note { try writer.begin(record) }
 
         await step("clone")
         let vm = target.builderVM
@@ -531,9 +649,10 @@ struct ToolCacheBuildCycle: Sendable {
         let tartRun: ProcessHandle
         let ssh: SSHClient
         switch try await lifecycle.boot(name: vm, attachments: attachments) {
-        case let .ready(handle, _, readySSH):
+        case let .ready(handle, ip, readySSH):
             tartRun = handle
             ssh = readySSH
+            try note { try writer.update { $0.guestAddress = ip } }
         case .ipNotReady:
             throw ToolCacheBuildFailure(step: "boot", reason: "the builder did not come up: tart run ended before it was ready, or it got no IP address (Tart may have refused the new image)")
         case .sshNotReady:
@@ -543,7 +662,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
 
         let facts = try await watchingSpace {
-            try await guestSteps(prepared, ssh: ssh)
+            try await guestSteps(prepared, ssh: ssh, writer: writer, pickup: pickup != nil)
         }
 
         await step("shutdown")
@@ -591,7 +710,7 @@ struct ToolCacheBuildCycle: Sendable {
 
         await step("rename")
         let now = environment.now()
-        let lock = makeLock(prepared, facts: facts.report, base: base, identity: identity, now: now)
+        let lock = makeLock(prepared, facts: facts.report, base: base, identity: identity, now: now, record: writer.record, runningSeconds: writer.runningSeconds)
         let previousLock = try? Data(contentsOf: URL(fileURLWithPath: files.lockFile))
         do {
             try await renaming(newImage, identity.inode)
@@ -606,12 +725,21 @@ struct ToolCacheBuildCycle: Sendable {
             throw ToolCacheBuildFailure(step: "rename", reason: reason)
         }
         syncFolder(files.folder)
+        writer.clear()
 
         try? FileManager.default.removeItem(at: prepared.share)
         ToolCacheDownloads(folder: files.downloads, fetcher: fetcher).prune(keeping: prepared.items.filter { item in
             plan.added.contains { $0.url == item.url } || !item.url.contains("/tarball/")
         })
         return lock
+    }
+
+    private func note(_ write: () throws -> Void) throws {
+        do {
+            try write()
+        } catch {
+            throw ToolCacheBuildFailure(step: "record", reason: "cannot write \(target.files.buildRecord): \(error.localizedDescription)")
+        }
     }
 
     private func restoreLock(_ previous: Data?) {
@@ -655,10 +783,20 @@ struct ToolCacheBuildCycle: Sendable {
         }
     }
 
-    private func guestSteps(_ prepared: ToolCachePrepared, ssh: SSHClient) async throws -> GuestFacts {
+    // The order is tools, Python's frameworks, the script, then sand's own archive step and the finish. On an image a
+    // stopped build left, a step that finished keeps what it reported, except that Python versions install again until
+    // the framework step has copied them: their frameworks were on the stopped builder's own disk.
+    private func guestSteps(_ prepared: ToolCachePrepared, ssh: SSHClient, writer: ToolCacheBuildRecordWriter, pickup: Bool) async throws -> GuestFacts {
+        let name = target.spec.name
+        let limits = environment.limits
+        let kept = pickup ? (writer.record?.stepReports ?? [:]) : [:]
         var facts = GuestFacts()
         let started = ContinuousClock.now
-        let prepareOutput = try await guest("prepare", ToolCacheBuilderGuest.command(.prepare, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
+        let prepareRun = try await detached(ToolCacheBuildRecord.prepare, as: "prepare", ToolCacheBuilderGuest.command(.prepare, name: name, pickup: pickup), ssh: ssh, limit: limits.guestStep, writer: writer)
+        if pickup, prepareRun.status == ToolCacheBuilderGuest.Exit.unverified.rawValue {
+            throw PickupRefused(reason: Self.lastLine(prepareRun.stderr))
+        }
+        let prepareOutput = try checked(prepareRun, step: "prepare")
         facts.report = ToolCacheBuilderGuest.Report(stdout: prepareOutput)
         let user = facts.report.first("user")?.split(separator: " ").first.map(String.init) ?? "unknown"
         log(.info, "volume ready after \(DoctorJobs.describe(ContinuousClock.now - started)), owned by \(user) (uid \(facts.report.field("user", "uid") ?? "?")), Spotlight \(facts.report.first("spotlight") ?? "unknown")")
@@ -666,8 +804,23 @@ struct ToolCacheBuildCycle: Sendable {
             log(.info, "grew the builder's own disk (\(grew.dropFirst("grew ".count)))")
         }
         var stdout = prepareOutput
-        for (index, tool) in prepared.plan.tools.enumerated() {
-            let output = try await guest("install \(tool.tool.title) \(tool.version)", ToolCacheBuilderGuest.command(.tool, name: target.spec.name, line: index + 1), ssh: ssh, limit: environment.limits.tool)
+        let tools = prepared.plan.tools
+        let pythonAgain = kept["python"] == nil
+        let again = tools.indices.filter { kept["tool \($0 + 1)"] == nil || (tools[$0].tool == .python && pythonAgain) }
+        if pickup, !again.isEmpty {
+            let run = try await detached("cleanup", as: "cleanup", ToolCacheBuilderGuest.command(.cleanup, name: name, lines: again.map { $0 + 1 }), ssh: ssh, limit: limits.guestStep, writer: writer)
+            for entry in ToolCacheBuilderGuest.Report(stdout: try checked(run, step: "cleanup")).all("cleaned") {
+                log(.info, "removed what the stopped build left of \(entry) before it installs again")
+            }
+        }
+        for (index, tool) in tools.enumerated() {
+            let key = "tool \(index + 1)"
+            if !again.contains(index), let report = kept[key] {
+                stdout += report
+                continue
+            }
+            let step = "install \(tool.tool.title) \(tool.version)"
+            let output = try checked(try await detached(key, as: step, ToolCacheBuilderGuest.command(.tool, name: name, line: index + 1), ssh: ssh, limit: limits.tool, writer: writer), step: step)
             stdout += output
             let report = ToolCacheBuilderGuest.Report(stdout: output)
             if let installed = report.first("installed") {
@@ -678,64 +831,162 @@ struct ToolCacheBuildCycle: Sendable {
                 log(.warning, "skipped \(skipped)")
             }
         }
-        if prepared.plan.tools.contains(where: { $0.tool == .python }) {
-            let output = try await guest("python", ToolCacheBuilderGuest.command(.python, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
-            stdout += output
-            for line in ToolCacheBuilderGuest.Report(stdout: output).all("python") {
-                let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
-                log(.info, "Python \(parts.first ?? "?") runs from the volume (\(parts.count > 3 ? parts[3] : "?"))")
+        if tools.contains(where: { $0.tool == .python }) {
+            if !pythonAgain, let report = kept["python"] {
+                stdout += report
+            } else {
+                let output = try checked(try await detached("python", as: "python", ToolCacheBuilderGuest.command(.python, name: name), ssh: ssh, limit: limits.guestStep, writer: writer), step: "python")
+                stdout += output
+                for line in ToolCacheBuilderGuest.Report(stdout: output).all("python") {
+                    let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
+                    log(.info, "Python \(parts.first ?? "?") runs from the volume (\(parts.count > 3 ? parts[3] : "?"))")
+                }
             }
         }
-        let actions = try await guest("actions", ToolCacheBuilderGuest.command(.actions, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
-        stdout += actions
-        let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
-        log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
         if let script = target.spec.script {
-            await step("script")
             let scriptStarted = ContinuousClock.now
-            do {
-                _ = try await runWithTimeout(environment.limits.script) {
-                    try await ssh.exec(command: ToolCacheBuilderGuest.userScript(script, name: target.spec.name))
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) {
-                let last = stderr.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-                throw ToolCacheBuildFailure(step: "script", reason: "the script exited with \(exitCode)" + (last.isEmpty ? "" : " (\(last))"))
-            } catch {
-                throw ToolCacheBuildFailure(step: "script", reason: error.localizedDescription)
+            let run = try await detached("script", as: "script", ToolCacheBuilderGuest.userScript(script, name: name), ssh: ssh, limit: limits.script, writer: writer)
+            guard run.status == 0 else {
+                let last = Self.lastLine(run.stderr)
+                throw ToolCacheBuildFailure(step: "script", reason: "the script exited with \(run.status)" + (last.isEmpty ? "" : " (\(last))"))
             }
             log(.info, "script finished (\(DoctorJobs.describe(ContinuousClock.now - scriptStarted)))")
         }
-        stdout += try await guest("finish", ToolCacheBuilderGuest.command(.finish, name: target.spec.name), ssh: ssh, limit: environment.limits.guestStep)
+        if let report = kept["actions"] {
+            stdout += report
+        } else {
+            let actions = try checked(try await detached("actions", as: "actions", ToolCacheBuilderGuest.command(.actions, name: name), ssh: ssh, limit: limits.guestStep, writer: writer), step: "actions")
+            stdout += actions
+            let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
+            log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
+        }
+        stdout += try checked(try await detached("finish", as: "finish", ToolCacheBuilderGuest.command(.finish, name: name), ssh: ssh, limit: limits.guestStep, writer: writer), step: "finish")
         facts.report = ToolCacheBuilderGuest.Report(stdout: stdout)
         return facts
     }
 
-    private func guest(_ name: String, _ command: String, ssh: SSHClient, limit: TimeInterval) async throws -> String {
+    private func checked(_ run: StepRun, step: String) throws -> String {
+        guard run.status == 0 else {
+            throw ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr))
+        }
+        return run.stdout
+    }
+
+    // One step, started detached in the builder in a process group of its own and polled until it leaves its exit
+    // status, so that the end of an SSH session never ends it. key names it in the build record, name in attempt.json
+    // and in a failure.
+    private func detached(_ key: String, as name: String, _ text: String, ssh: SSHClient, limit: TimeInterval, writer: ToolCacheBuildRecordWriter) async throws -> StepRun {
         await step(name)
+        let limits = environment.limits
+        let id = key.replacingOccurrences(of: " ", with: "-")
+        let started = environment.clock()
+        try note { try writer.update { $0.stepRunning = key } }
+        var ownGroup = true
+        let pid: Int32?
         do {
-            return try await runWithTimeout(limit) {
-                try await ssh.exec(command: command)?.stdout ?? ""
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) {
-            throw ToolCacheBuildFailure(step: name, reason: ToolCacheBuilderGuest.reason(exitCode: exitCode, stderr: stderr))
-        } catch is TimeoutError {
-            throw ToolCacheBuildFailure(step: name, reason: "did not finish within \(DoctorJobs.describe(.seconds(limit)))")
+            let result = try await command(ToolCacheBuilderGuest.startScript(id: id, text: text), ssh: ssh)
+            pid = Int32(Self.lastLine(result))
+        } catch let ProcessRunnerError.failed(exitCode, stdout, _, _) where exitCode == ToolCacheBuilderGuest.noGroupExit {
+            pid = Int32(Self.lastLine(stdout))
+            ownGroup = false
+            logger.warning("tool cache build of \(target.spec.name): step \(key) did not get a process group of its own, so this build cannot be suspended until it ends")
+        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode == ToolCacheBuilderGuest.startWriteExit {
+            throw ToolCacheBuildFailure(step: name, reason: "cannot write the step into the builder's own disk (\(Self.lastLine(stderr)))")
         } catch {
-            throw ToolCacheBuildFailure(step: name, reason: error.localizedDescription)
+            throw stepFailure(error, step: name)
+        }
+        try note { try writer.update { $0.stepPid = pid; $0.stepOwnGroup = ownGroup } }
+        var unanswered = 0
+        let status: Int32
+        while true {
+            guard environment.clock() - started < .seconds(limit) else {
+                throw ToolCacheBuildFailure(step: name, reason: "did not finish within \(DoctorJobs.describe(.seconds(limit)))")
+            }
+            try await Task.sleep(for: .seconds(limits.poll))
+            let answer: String
+            do {
+                answer = Self.lastLine(try await command(ToolCacheBuilderGuest.pollScript(id: id), ssh: ssh))
+                unanswered = 0
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                unanswered += 1
+                guard unanswered < limits.pollFailures else {
+                    throw ToolCacheBuildFailure(step: name, reason: "SSH to the builder did not answer \(unanswered) polls in a row (\(error.localizedDescription))")
+                }
+                continue
+            }
+            if answer == "running" {
+                continue
+            }
+            if answer.hasPrefix("done "), let code = Int32(answer.dropFirst("done ".count)) {
+                status = code
+                break
+            }
+            throw ToolCacheBuildFailure(step: name, reason: answer == "lost" ? "the step ended without leaving its exit status" : "the poll of the step printed \(answer)")
+        }
+        let stdout: String
+        let stderr: String
+        do {
+            stdout = try await command(ToolCacheBuilderGuest.outputScript(id: id), ssh: ssh)
+            stderr = status == 0 ? "" : try await command(ToolCacheBuilderGuest.errorScript(id: id), ssh: ssh)
+        } catch {
+            throw stepFailure(error, step: name)
+        }
+        let seconds = Int((environment.clock() - started).components.seconds)
+        try note {
+            try writer.update { record in
+                record.stepRunning = nil
+                record.stepPid = nil
+                record.stepOwnGroup = nil
+                if status == 0 {
+                    record.stepsDone.append(key)
+                    record.stepSeconds[key] = seconds
+                    record.stepReports[key] = ToolCacheBuilderGuest.Report.lines(of: stdout)
+                }
+            }
+        }
+        return StepRun(stdout: stdout, stderr: stderr, status: status)
+    }
+
+    private func command(_ script: String, ssh: SSHClient) async throws -> String {
+        try await runWithTimeout(environment.limits.command) {
+            try await ssh.exec(command: script)?.stdout ?? ""
         }
     }
 
-    private func makeLock(_ prepared: ToolCachePrepared, facts: ToolCacheBuilderGuest.Report, base: Config.RunnerConfig, identity: ToolCacheLock.Image, now: Date) -> ToolCacheLock {
+    private func stepFailure(_ error: Error, step: String) -> Error {
+        switch error {
+        case is CancellationError:
+            return CancellationError()
+        case ProcessRunnerError.failed(let exitCode, _, let stderr, _):
+            return ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: exitCode, stderr: stderr))
+        case let timeout as TimeoutError:
+            return ToolCacheBuildFailure(step: step, reason: "SSH to the builder did not answer within \(DoctorJobs.describe(.seconds(timeout.seconds)))")
+        default:
+            return ToolCacheBuildFailure(step: step, reason: error.localizedDescription)
+        }
+    }
+
+    static func lastLine(_ text: String) -> String {
+        text.split(whereSeparator: \.isNewline).last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+    }
+
+    static func seconds(since start: ContinuousClock.Instant) -> Double {
+        let elapsed = ContinuousClock.now - start
+        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    }
+
+    private func makeLock(
+        _ prepared: ToolCachePrepared, facts: ToolCacheBuilderGuest.Report, base: Config.RunnerConfig, identity: ToolCacheLock.Image, now: Date,
+        record: ToolCacheBuildRecord?, runningSeconds: Double
+    ) -> ToolCacheLock {
         let plan = prepared.plan
         var skipped = plan.skipped
         var tools: [ToolCacheLock.Tool] = []
         let skippedRuby = facts.all("skipped")
         let rubyNeeds = facts.all("needs")
-        for tool in plan.tools {
+        for (index, tool) in plan.tools.enumerated() {
             let name = "Ruby \(tool.version)"
             if tool.tool == .ruby, let line = skippedRuby.first(where: { $0.hasPrefix(name + " ") }) {
                 skipped.append(.init(what: name, reason: String(line.dropFirst(name.count + 1))))
@@ -745,7 +996,8 @@ struct ToolCacheBuildCycle: Sendable {
             let file = prepared.verified[tool.url]
             tools.append(.init(
                 tool: tool.tool, version: tool.version, pattern: tool.pattern, from: tool.from, url: tool.url, bytes: file?.bytes ?? 0, sha256: file?.sha256 ?? "",
-                digestChecked: file?.digestChecked ?? false, homebrew: homebrew, minimumOS: tool.minimumOS, calledForBy: tool.calledForBy
+                digestChecked: file?.digestChecked ?? false, homebrew: homebrew, minimumOS: tool.minimumOS, calledForBy: tool.calledForBy,
+                seconds: record?.stepSeconds["tool \(index + 1)"]
             ))
         }
         for index in skipped.indices where skipped[index].minimumOS == nil {
@@ -795,7 +1047,14 @@ struct ToolCacheBuildCycle: Sendable {
             platform: ToolCacheBuildSpec.platform,
             majors: plan.majors,
             toolsets: Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) }),
-            toolCache: tools.map { .init(entry: "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)", minimumOS: $0.minimumOS, madeBy: "tools") }
+            toolCache: tools.map { .init(entry: "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)", minimumOS: $0.minimumOS, madeBy: "tools") },
+            startedAt: record?.startedAt ?? prepared.startedAt,
+            downloadSeconds: record?.downloadSeconds ?? prepared.downloadSeconds,
+            runningSeconds: runningSeconds,
+            suspendedSeconds: record?.suspendedSeconds ?? 0,
+            suspends: record?.suspends ?? 0,
+            addressChanges: record?.addressChanges ?? 0,
+            buildTimeout: record?.buildTimeout ?? Int(environment.limits.whole)
         )
     }
 }

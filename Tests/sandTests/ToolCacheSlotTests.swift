@@ -224,7 +224,8 @@ struct ToolCacheSlotTests {
 
         try await waitUntil("the builder slot to be free") { await f.slots.holders().isEmpty }
         #expect(!rig.host.isListed(rig.builderVM))
-        #expect(rig.leftovers.isEmpty)
+        let record = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        #expect(rig.leftovers == [URL(fileURLWithPath: record.newImage).lastPathComponent])
         #expect(ToolCacheAttempt.read(rig.directory)?.state == .cancelled)
         await f.scheduler.shutdown()
     }

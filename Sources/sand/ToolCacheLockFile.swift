@@ -37,6 +37,7 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var homebrew: [String]?
         var minimumOS: String?
         var calledForBy: [Int]?
+        var seconds: Int?
     }
 
     // A tool-cache entry on the image, which guests link only when their macOS is at least its minimum.
@@ -103,6 +104,15 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
     var majors: [Int]?
     var toolsets: [String: String]?
     var toolCache: [Entry]?
+    // How long the build took: the downloads before any slot, then from the empty image to the rename without time
+    // suspended, against the limit that applied.
+    var startedAt: Date?
+    var downloadSeconds: Double?
+    var runningSeconds: Double?
+    var suspendedSeconds: Double?
+    var suspends: Int?
+    var addressChanges: Int?
+    var buildTimeout: Int?
 
     enum Read: Sendable, Equatable {
         case missing

@@ -24,8 +24,8 @@ final class Box<Value: Sendable>: Sendable {
 }
 
 /// A host for one tool cache build: an image folder, sand's state folder, a Tart home the fake host fills, GitHub's
-/// data, diskutil, and a builder guest whose steps answer as the real script does. A test replaces a step's answer
-/// through `answers`.
+/// data, diskutil, and a builder guest whose detached steps answer as the real script does. A test replaces a step's
+/// answer through `answers`, keyed by what the step's text holds, which gets the step's call number for that key.
 final class CycleRig: Sendable {
     let image: String
     let root: URL
@@ -37,6 +37,7 @@ final class CycleRig: Sendable {
     let lines: LogLines
     let free = Box<Int64>(1_000_000_000_000)
     let answers = Box<[String: FakeVMHost.ExecHandler]>([:])
+    let guest: DetachedGuest
     let steps = Box<[String]>([])
     let renamings = Box<[String]>([])
     let facts: ImageFactsStore
@@ -79,18 +80,23 @@ final class CycleRig: Sendable {
         lines = try LogLines()
         let guestAnswers: [(String, String)] = [
             ("SAND_TCB_STEP=prepare", "SAND_TCB volume mounted=by-itself waited=3s\nSAND_TCB user admin uid=501 gid=20\nSAND_TCB macos 26.1\nSAND_TCB spotlight Indexing disabled.\n"),
+            ("SAND_TCB_STEP=cleanup", ""),
             ("SAND_TCB_STEP=tool", "SAND_TCB installed Tool 1.0 4\n"),
             ("SAND_TCB_STEP=python", "SAND_TCB python 3.12.10 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.15\n"),
             ("SAND_TCB_STEP=actions", "SAND_TCB actions repositories=2 archives=2\n"),
             ("SAND_TCB_STEP=finish", "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n"),
+            ("export SAND_TOOL_CACHE_VOLUME=", ""),
         ]
-        for (match, stdout) in guestAnswers {
-            host.onExec(match) { [answers] call in
-                if let answer = answers.get[match] {
-                    return try await answer(call)
-                }
-                return succeeded(stdout)
+        let calls = Box<[String: Int]>([:])
+        guest = DetachedGuest(host: host) { [answers] text in
+            guard let (match, stdout) = guestAnswers.first(where: { text.contains($0.0) }) else {
+                return succeeded()
             }
+            calls.update { $0[match, default: 0] += 1 }
+            if let answer = answers.get[match] {
+                return try await answer(calls.get[match, default: 0])
+            }
+            return succeeded(stdout)
         }
         host.onExec("shutdown -h now") { [host, answers, image] call in
             if let answer = answers.get["shutdown -h now"] {
@@ -128,16 +134,24 @@ final class CycleRig: Sendable {
         return key
     }
 
+    // The release archive's files, as hashArchive reads them.
+    static let releaseArchives = [
+        "actions_checkout/a1.tar.gz": GitHubToolData.sha(Data("a1".utf8)), "actions_cache/b1.tar.gz": GitHubToolData.sha(Data("b1".utf8)),
+        "github_codeql-action/c1.tar.gz": GitHubToolData.sha(Data("c1".utf8)),
+    ]
+
+    /// Steps are polled every few milliseconds rather than seconds.
     func environment(limits: ToolCacheLimits = ToolCacheLimits()) -> ToolCacheBuildEnvironment {
-        ToolCacheBuildEnvironment(
+        var limits = limits
+        limits.poll = min(limits.poll, 0.002)
+        return ToolCacheBuildEnvironment(
             processRunner: diskutil,
             guestDetector: GuestOSDetector(tartHome: tartHome),
             http: data.http,
             attachment: .flockOnly,
             capacity: { [free] _ in free.get },
-            listArchive: { path in
-                path.hasSuffix("action-versions.tar.gz") ? ["./", "./actions_checkout/", "./actions_checkout/a1.tar.gz", "./actions_cache/b1.tar.gz", "./github_codeql-action/c1.tar.gz"] : []
-            },
+            listArchive: { _ in [] },
+            hashArchive: { path in path.hasSuffix("action-versions.tar.gz") ? CycleRig.releaseArchives : [:] },
             limits: limits,
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
@@ -198,6 +212,17 @@ final class CycleRig: Sendable {
         try Data("old lock".utf8).write(to: URL(fileURLWithPath: files.lockFile))
     }
 
+    /// The steps the builder started, in order: each builder step by its name and plan line, and the script as script.
+    var stepNames: [String] {
+        guest.texts.map { text in
+            guard let range = text.range(of: "SAND_TCB_STEP=") else {
+                return "script"
+            }
+            let line = text.range(of: "SAND_TCB_LINE=").map { text[$0.upperBound...].prefix { $0 != "\n" } } ?? ""
+            return String(text[range.upperBound...].prefix { $0 != "\n" } + line)
+        }
+    }
+
     var leftovers: [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
         return names.filter { files.isNewImage($0) || files.isShare($0) }.sorted()
@@ -229,12 +254,10 @@ struct ToolCacheBuildCycleTests {
         #expect(!run.contains { $0.contains("sync=none") || $0.contains("jobfolder") })
         #expect(rig.diskutil.calls.count == 1)
 
-        let steps = rig.host.execCommands.compactMap { command -> String? in
-            if command.contains("shutdown -h now") { return "shutdown" }
-            guard let range = command.range(of: "SAND_TCB_STEP=") else { return nil }
-            return String(command[range.upperBound...].prefix { $0 != "\n" }) + (command.contains("SAND_TCB_LINE=") ? String(command[command.range(of: "SAND_TCB_LINE=")!.upperBound...].prefix { $0 != "\n" }) : "")
-        }
-        #expect(steps == ["prepare", "tool1", "tool2", "tool3", "tool4", "tool5", "python", "actions", "finish", "shutdown"])
+        #expect(rig.stepNames == ["prepare", "tool1", "tool2", "tool3", "tool4", "tool5", "python", "actions", "finish"])
+        #expect(rig.guest.steps.map(\.id) == ["prepare", "tool-1", "tool-2", "tool-3", "tool-4", "tool-5", "python", "actions", "finish"])
+        #expect(rig.host.execCommands.last?.contains("shutdown -h now") == true)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
         #expect(!rig.host.isListed(vm))
 
         let identity = try #require(toolCacheFileIdentity(rig.image))
@@ -296,28 +319,32 @@ struct ToolCacheBuildCycleTests {
         let rig = try CycleRig(toolCache: .init(actions: .init(remove: ["github/codeql-action"])))
         let prepared = try await rig.cycle().prepare(previous: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: prepared.share.path).sorted()
-        #expect(names == ["action-versions.tar.gz", "actions.tsv", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
-        let plan = try String(contentsOf: prepared.share.appendingPathComponent("plan.tsv"), encoding: .utf8)
-        #expect(plan.split(separator: "\n").first == "setup\tnode\t22.23.5\tnode-22.23.5-darwin-arm64.tar.gz\tNode")
-        #expect(plan.split(separator: "\n").last == "ruby\tRuby\t3.4.7\truby-3.4.7-darwin-arm64.tar.gz\tRuby")
+        #expect(names == ["action-versions.tar.gz", "actions.tsv", "archives.sha256", "files.sha256", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
+        let planText = try String(contentsOf: prepared.share.appendingPathComponent("plan.tsv"), encoding: .utf8)
+        #expect(planText.split(separator: "\n").first == "setup\tnode\t22.23.5\tnode-22.23.5-darwin-arm64.tar.gz\tNode")
+        #expect(planText.split(separator: "\n").last == "ruby\tRuby\t3.4.7\truby-3.4.7-darwin-arm64.tar.gz\tRuby")
         let actions = try String(contentsOf: prepared.share.appendingPathComponent("actions.tsv"), encoding: .utf8)
-        #expect(actions == "release\taction-versions.tar.gz\nremove\tgithub_codeql-action\nexpect\t2\n")
+        #expect(actions == "release\taction-versions.tar.gz\nremove\tgithub_codeql-action\n")
+        let archives = try String(contentsOf: prepared.share.appendingPathComponent("archives.sha256"), encoding: .utf8)
+        #expect(archives == "\(CycleRig.releaseArchives["actions_cache/b1.tar.gz"]!)  actions_cache/b1.tar.gz\n\(CycleRig.releaseArchives["actions_checkout/a1.tar.gz"]!)  actions_checkout/a1.tar.gz\n")
+        let listed = try String(contentsOf: prepared.share.appendingPathComponent("files.sha256"), encoding: .utf8).split(separator: "\n")
+        #expect(listed.map { String($0.dropFirst(66)) } == names.filter { $0 != "files.sha256" })
+        let plan = try Data(contentsOf: prepared.share.appendingPathComponent("plan.tsv"))
+        #expect(listed.contains("\(GitHubToolData.sha(plan))  plan.tsv"))
         var info = stat()
         stat(prepared.share.path, &info)
         #expect(info.st_mode & 0o777 == 0o700)
         rig.cycle().discard(prepared)
     }
 
-    @Test func aScriptRunsLastWithTheVolumesFolders() async throws {
+    // sand's archive step lays the archive folder out after the script, so nothing a script writes there stays.
+    @Test func aScriptRunsAfterTheToolsAndBeforeTheArchiveStepWithTheVolumesFolders() async throws {
         let rig = try CycleRig(toolCache: .init(script: "brew install something"))
         _ = try await rig.build()
-        let commands = rig.host.execCommands
-        let script = try #require(commands.firstIndex { $0.contains("brew install something") })
-        let finish = try #require(commands.firstIndex { $0.contains("SAND_TCB_STEP=finish") })
-        let actions = try #require(commands.firstIndex { $0.contains("SAND_TCB_STEP=actions") })
-        #expect(actions < script && script < finish)
-        #expect(commands[script].contains("export RUNNER_TOOL_CACHE="))
-        #expect(commands[script].contains("/Volumes/SandToolCache-github/hostedtoolcache"))
+        #expect(rig.stepNames.suffix(4) == ["python", "script", "actions", "finish"])
+        let script = try #require(rig.guest.texts.first { $0.contains("brew install something") })
+        #expect(script.contains("export RUNNER_TOOL_CACHE="))
+        #expect(script.contains("/Volumes/SandToolCache-github/hostedtoolcache"))
     }
 
     @Test func aRubyTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
@@ -334,6 +361,116 @@ struct ToolCacheBuildCycleTests {
         let lock = try await rig.build()
         #expect(lock.tools.first { $0.tool == .ruby }?.homebrew == ["gmp", "libyaml", "openssl@4"])
         #expect(lock.tools.filter { $0.tool != .ruby }.allSatisfy { $0.homebrew == nil })
+    }
+
+    // MARK: Detached steps
+
+    @Test func eachStepStartsDetachedInItsOwnProcessGroupAndIsPolledUntilItLeavesItsExitStatus() async throws {
+        let rig = try CycleRig()
+        let release = Latch()
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in
+            if call == 1 {
+                await release.wait()
+                return succeeded("SAND_TCB installed Node 22.23.5 7\n")
+            }
+            return succeeded("SAND_TCB installed Tool 1.0 4\n")
+        } }
+        let building = Task { try await rig.build() }
+        try await waitUntil("polls that find the step running") { rig.guest.polls("tool-1") >= 3 }
+        let record = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        release.open()
+        let lock = try await building.value
+
+        #expect(record.stepRunning == "tool 1")
+        #expect(record.stepPid == DetachedGuest.pid)
+        #expect(record.stepOwnGroup == true)
+        #expect(record.suspendable)
+        #expect(rig.lines.count("tool cache build: installed Node 22.23.5 (7s)") == 1)
+        #expect(lock.tools.first?.seconds != nil)
+        #expect(!rig.host.execCommands.contains { $0.contains("SAND_TCB_STEP=") })
+    }
+
+    @Test func aStepWithoutAProcessGroupOfItsOwnMakesTheBuildNotSuspendableUntilItEnds() async throws {
+        let rig = try CycleRig()
+        let releases = [Latch(), Latch()]
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in
+            if call <= releases.count {
+                await releases[call - 1].wait()
+            }
+            return succeeded("SAND_TCB installed Tool 1.0 4\n")
+        } }
+        rig.answers.update { $0["SAND_TCB_STEP=prepare"] = { [guest = rig.guest] _ in
+            guest.startExits(ToolCacheBuilderGuest.noGroupExit)
+            return succeeded("SAND_TCB user admin uid=501 gid=20\n")
+        } }
+        let building = Task { try await rig.build() }
+        try await waitUntil("the first tool step to be polled") { rig.guest.polls("tool-1") >= 1 }
+        let first = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        rig.guest.startExits(nil)
+        releases[0].open()
+        try await waitUntil("the second tool step to be polled") { rig.guest.polls("tool-2") >= 1 }
+        let second = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        releases[1].open()
+        _ = try await building.value
+
+        #expect(first.stepOwnGroup == false && !first.suspendable)
+        #expect(second.stepOwnGroup == true && second.suspendable)
+        #expect(rig.lines.count("tool cache build of github: step tool 1 did not get a process group of its own, so this build cannot be suspended until it ends") == 1)
+        #expect(rig.lines.count("did not get a process group of its own") == 1)
+    }
+
+    @Test func aStepThatEndsWithoutItsExitStatusFailsTheBuild() async throws {
+        let rig = try CycleRig()
+        try rig.oldImage()
+        rig.answers.update { $0["SAND_TCB_STEP=python"] = { [guest = rig.guest] _ in
+            guest.endRunningSteps()
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await rig.build()
+        }
+        #expect(failure?.step == "python")
+        #expect(failure?.reason == "the step ended without leaving its exit status")
+        #expect(rig.leftovers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
+        #expect(try String(contentsOfFile: rig.image, encoding: .utf8) == "old image")
+    }
+
+    @Test func aStepPastItsLimitFailsTheBuild() async throws {
+        let rig = try CycleRig()
+        let ahead = Box(Duration.zero)
+        rig.answers.update { $0["SAND_TCB_STEP=actions"] = { _ in
+            ahead.set(.seconds(901))
+            try await Task.sleep(for: .seconds(60))
+            return succeeded()
+        } }
+        var environment = rig.environment()
+        environment.clock = { ContinuousClock.now + ahead.get }
+        let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
+        let prepared = try await cycle.prepare(previous: nil)
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
+        }
+        #expect(failure?.step == "actions")
+        #expect(failure?.reason == "did not finish within 15m")
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    @Test(arguments: [(2, true), (9, false)])
+    func pollsThatSSHDoesNotAnswerEndTheStepOnlyWhenTheyComeInARow(unanswered: Int, builds: Bool) async throws {
+        let rig = try CycleRig()
+        rig.guest.failPolls(unanswered)
+        var limits = ToolCacheLimits()
+        limits.pollFailures = 3
+        do {
+            _ = try await rig.build(limits: limits)
+            #expect(builds)
+        } catch let failure as ToolCacheBuildFailure {
+            #expect(!builds)
+            #expect(failure.step == "prepare")
+            #expect(failure.reason.hasPrefix("SSH to the builder did not answer 3 polls in a row"))
+        }
     }
 
     // MARK: Downloads
@@ -539,7 +676,8 @@ struct ToolCacheBuildCycleTests {
         var environment = rig.environment()
         environment = ToolCacheBuildEnvironment(
             processRunner: FailingRunEnd(next: rig.diskutil), guestDetector: environment.guestDetector, http: environment.http, attachment: .flockOnly,
-            capacity: environment.capacity, listArchive: environment.listArchive, sshRetryDelays: [0.01], sshWaitInterval: 0.001, facts: rig.facts,
+            capacity: environment.capacity, listArchive: environment.listArchive, hashArchive: environment.hashArchive, limits: environment.limits,
+            sshRetryDelays: [0.01], sshWaitInterval: 0.001, facts: rig.facts,
             readMinimum: environment.readMinimum, logger: environment.logger
         )
         let cycle = ToolCacheBuildCycle(target: rig.target, environment: environment)
@@ -557,7 +695,7 @@ struct ToolCacheBuildCycleTests {
 
     // MARK: Cancel and the host's disk
 
-    @Test func aCancelInTheMiddleRemovesEverythingAtOnce() async throws {
+    @Test func aStopInTheMiddleKeepsTheNewImageAndItsRecordAndRemovesTheRest() async throws {
         let rig = try CycleRig()
         let reached = Box(false)
         rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
@@ -575,8 +713,12 @@ struct ToolCacheBuildCycleTests {
             try await task.value
         }
         #expect(!rig.host.isListed(rig.builderVM))
-        #expect(rig.leftovers.isEmpty)
+        let record = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        #expect(rig.leftovers == [URL(fileURLWithPath: record.newImage).lastPathComponent])
+        #expect(record.stepsDone == ["prepare"])
+        #expect(record.stepRunning == "tool 1")
         #expect(!FileManager.default.fileExists(atPath: rig.image))
+        #expect(rig.lines.count("tool cache build: stopped part way at tool 1; \(record.newImage) and its build record stay, so the next build picks it up") == 1)
     }
 
     @Test func aBuildThatHangsIsStoppedAtItsDeadline() async throws {

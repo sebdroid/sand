@@ -1,11 +1,16 @@
 import Foundation
 
-// The guest half of a tool cache build: one fixed script, run over SSH once per step. Nothing from the config goes
-// into it; what to install comes from plan.tsv and actions.tsv in the read-only share sand made. Every outside effect
-// comes from a variable with a default, so a test can point the script at a folder of its own: SAND_TCB_ROOT
-// prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df, stat and the waits can be replaced.
+// The guest half of a tool cache build: one fixed script per step, started detached so that a lost connection or a
+// stop of sand does not end it in the middle of writing. Nothing from the config goes into it; what to install comes
+// from plan.tsv and actions.tsv in the read-only share sand made, which the prepare step copies onto the builder's own
+// disk for every later step. Every outside effect comes from a variable with a default, so a test can point the script
+// at a folder of its own: SAND_TCB_ROOT prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df,
+// stat, mount_virtiofs and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
+    // In the share: the SHA-256 of each of its files, and of each file the archive step lays out.
+    static let filesList = "files.sha256"
+    static let archivesList = "archives.sha256"
 
     static func volume(for name: String) -> String {
         "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
@@ -13,6 +18,7 @@ enum ToolCacheBuilderGuest {
 
     enum Step: String, Sendable {
         case prepare
+        case cleanup
         case tool
         case python
         case actions
@@ -30,15 +36,75 @@ enum ToolCacheBuilderGuest {
         case actions = 10
         case unmount = 12
         case noSudo = 13
+        case copy = 14
+        case unverified = 15
     }
 
-    // The cache's name is checked by the config validator to letters, digits and -.
-    static func command(_ step: Step, name: String, line: Int? = nil) -> String {
+    // The cache's name is checked by the config validator to letters, digits and -. pickup marks a prepare step on a
+    // half-built image, and lines are the plan lines the cleanup step clears before they install again.
+    static func command(_ step: Step, name: String, line: Int? = nil, lines: [Int] = [], pickup: Bool = false) -> String {
         var command = "SAND_TCB_STEP=\(step.rawValue)\nSAND_TCB_NAME=\(name)\n"
         if let line {
             command += "SAND_TCB_LINE=\(line)\n"
         }
+        if !lines.isEmpty {
+            command += "SAND_TCB_LINES='\(lines.map(String.init).joined(separator: " "))'\n"
+        }
+        if pickup {
+            command += "SAND_TCB_PICKUP=1\n"
+        }
         return command + script
+    }
+
+    // MARK: Detached steps
+
+    // On the builder's own disk, never on the cache volume: run.sh, and per step its text, pid, output and exit status.
+    static let stepFolder = "$HOME/.sand-tcb"
+
+    static let runScript = """
+        d=$(dirname "$0"); n=$1
+        /bin/sh "$d/$n.sh" > "$d/$n.out" 2> "$d/$n.err"
+        echo $? > "$d/$n.rc.tmp" && mv "$d/$n.rc.tmp" "$d/$n.rc"
+
+        """
+
+    // The step text goes in as base64, whose alphabet holds no quote. set -m starts the background job in a process
+    // group of its own, whose id is the job's pid; exit 31 says the step runs, but without one.
+    static func startScript(id: String, text: String) -> String {
+        """
+        d="\(stepFolder)"; n='\(id)'
+        mkdir -p "$d" && printf '%s' '\(base64(runScript))' | base64 -d > "$d/run.sh" || exit 30
+        printf '%s' '\(base64(text))' | base64 -d > "$d/$n.sh" && rm -f "$d/$n.rc" || exit 30
+        set -m
+        nohup /bin/sh "$d/run.sh" "$n" < /dev/null > /dev/null 2>&1 &
+        p=$!
+        echo "$p" > "$d/$n.pid"
+        echo "$p"
+        [ "$(ps -o pgid= -p "$p" | tr -d ' ')" = "$p" ] || exit 31
+        """
+    }
+
+    static func pollScript(id: String) -> String {
+        """
+        d="\(stepFolder)"; n='\(id)'
+        if [ -f "$d/$n.rc" ]; then echo "done $(cat "$d/$n.rc")"; elif kill -0 "$(cat "$d/$n.pid")" 2> /dev/null; then echo running; else echo lost; fi
+        """
+    }
+
+    // The ends of what the step printed: the report lines are short, and a reason is the last line of stderr.
+    static func outputScript(id: String) -> String {
+        "d=\"\(stepFolder)\"; n='\(id)'; tail -c 900000 \"$d/$n.out\""
+    }
+
+    static func errorScript(id: String) -> String {
+        "d=\"\(stepFolder)\"; n='\(id)'; tail -c 65536 \"$d/$n.err\""
+    }
+
+    static let startWriteExit: Int32 = 30
+    static let noGroupExit: Int32 = 31
+
+    private static func base64(_ text: String) -> String {
+        Data(text.utf8).base64EncodedString()
     }
 
     // The configured script runs on its own, with the volume's folders in its environment.
@@ -69,10 +135,13 @@ PLUTIL=${SAND_TCB_PLUTIL:-plutil}
 MOUNT=${SAND_TCB_MOUNT:-mount}
 DF=${SAND_TCB_DF:-df}
 STAT=${SAND_TCB_STAT:-stat}
+MOUNT_VIRTIOFS=${SAND_TCB_MOUNT_VIRTIOFS:-mount_virtiofs}
 SHARE_WAIT=${SAND_TCB_SHARE_WAIT:-30}
 VOLUME_WAIT=${SAND_TCB_VOLUME_WAIT:-180}
+VERIFY_WAIT=${SAND_TCB_VERIFY_WAIT:-900}
 MIN_FREE_KB=${SAND_TCB_MIN_FREE_KB:-3906250}
-S="$R/Volumes/My Shared Files/sand-tool-cache-build"
+SHARED="$R/Volumes/My Shared Files"
+IN=$HOME/.sand-tcb/in
 V=$R/Volumes/$VOLUME_NAME
 TC=$V/hostedtoolcache
 FW=$R/Library/Frameworks
@@ -98,11 +167,30 @@ mk() {
 
 \#(ToolCacheGuest.growRoot)
 
+# The share is mounted where the automount puts it, or by the step itself when that folder is missing, then copied
+# whole onto the builder's own disk and checked, so that no later step reads the share.
+copy_share() {
+  if [ ! -d "$SHARED" ]; then
+    SHARED=$HOME/.sand-tcb/share
+    mkdir -p "$SHARED" || stop 7 "cannot make $SHARED"
+    if [ ! -f "$SHARED/sand-tool-cache-build/files.sha256" ]; then
+      "$MOUNT_VIRTIOFS" -r com.apple.virtio-fs.automount "$SHARED" > /dev/null 2>&1 \
+        || "$SUDO" -n "$MOUNT_VIRTIOFS" -r com.apple.virtio-fs.automount "$SHARED" > /dev/null 2>&1
+    fi
+  fi
+  S=$SHARED/sand-tool-cache-build
+  waited=0
+  while [ ! -f "$S/files.sha256" ] && [ "$waited" -lt "$SHARE_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
+  [ -f "$S/files.sha256" ] || stop 7 "the share sand-tool-cache-build did not appear within ${SHARE_WAIT}s"
+  rm -rf "$IN" && mkdir -p "$IN" && cp -R "$S/." "$IN/" || stop 14 "cannot copy the share onto the builder's own disk"
+  out=$(cd "$IN" && shasum -a 256 -c files.sha256 2>&1) \
+    || stop 14 "the copy of the share does not match what sand wrote: $(printf '%s\n' "$out" | grep -v ': OK$' | head -n 1)"
+}
+
 prepare() {
   "$SUDO" -n true > /dev/null 2>&1 || stop 13 "sudo -n does not work for $(id -un)"
-  waited=0
-  while [ ! -f "$S/plan.tsv" ] && [ "$waited" -lt "$SHARE_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
-  [ -f "$S/plan.tsv" ] || stop 7 "the share sand-tool-cache-build did not appear within ${SHARE_WAIT}s"
+  mkdir -p "$STATE" || stop 6 "cannot make $STATE"
+  copy_share
   waited=0
   while ! mounted && [ "$waited" -lt "$VOLUME_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
   how=by-itself
@@ -114,7 +202,12 @@ prepare() {
     fi
   fi
   mounted || stop 3 "$VOLUME_NAME did not mount within ${VOLUME_WAIT}s, and diskutil mount $VOLUME_NAME did not mount it"
-  if present "$V/.sand-tool-cache" || present "$TC"; then
+  if [ "${SAND_TCB_PICKUP:-}" = 1 ]; then
+    if ! out=$(limit "$VERIFY_WAIT" "$DISKUTIL" verifyVolume "$VOLUME_NAME" 2>&1) \
+      && ! out=$(limit "$VERIFY_WAIT" "$SUDO" -n "$DISKUTIL" verifyVolume "$VOLUME_NAME" 2>&1); then
+      stop 15 "$VOLUME_NAME did not pass diskutil verifyVolume: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)"
+    fi
+  elif present "$V/.sand-tool-cache" || present "$TC"; then
     stop 4 "$VOLUME_NAME already holds a tool cache, so it is not the empty image sand made"
   fi
   "$SUDO" -n chown "$(id -u):$(id -g)" "$V" > /dev/null 2>&1
@@ -130,7 +223,6 @@ prepare() {
     free=$(free_kb /)
     [ "${free:-0}" -lt "$MIN_FREE_KB" ] && stop 6 "the builder's own disk has $((${free:-0} / 1024)) MB free, and the build needs $((MIN_FREE_KB / 1024)) MB${grow_note:+; it cannot grow: $grow_note}"
   fi
-  mkdir -p "$STATE" || stop 6 "cannot make $STATE"
   say "volume mounted=$how waited=${waited}s"
   say "user $(id -un) uid=$(id -u) gid=$(id -g)"
   say "macos $(sw_vers -productVersion 2> /dev/null || echo unknown)"
@@ -138,11 +230,31 @@ prepare() {
   say "free root_kb=${free:-0} volume_kb=$(free_kb "$V")"
 }
 
-tool() {
-  line=$(sed -n "${SAND_TCB_LINE:?}p" "$S/plan.tsv")
+plan_line() {
+  line=$(sed -n "$1p" "$IN/plan.tsv")
   IFS=$TAB read -r kind folder version file title << EOF
 $line
 EOF
+}
+
+# Before a version installs again on a half-built image, after a fresh builder picked the build up: what an earlier
+# builder left of it may be cut short, and a Python version needs its framework on this builder's own disk.
+cleanup() {
+  for n in ${SAND_TCB_LINES:-}; do
+    plan_line "$n"
+    [ -n "${version:-}" ] || stop 8 "plan.tsv has no line $n"
+    entry=$TC/$folder/$version
+    if present "$entry/arm64" || present "$entry/arm64.complete"; then
+      rm -rf "$entry/arm64" "$entry/arm64.complete" 2> /dev/null || "$SUDO" -n rm -rf "$entry/arm64" "$entry/arm64.complete" > /dev/null 2>&1
+      present "$entry/arm64" && stop 8 "$title $version: cannot remove what an earlier builder left of it"
+      rmdir "$entry" 2> /dev/null
+      say "cleaned $folder/$version/arm64"
+    fi
+  done
+}
+
+tool() {
+  plan_line "${SAND_TCB_LINE:?}"
   [ -n "${file:-}" ] || stop 8 "plan.tsv has no line ${SAND_TCB_LINE}"
   mkdir -p "$STATE" 2> /dev/null
   started=$(date +%s)
@@ -157,7 +269,7 @@ EOF
         touch "$STATE/python-aside"
       fi
       w=$(mktemp -d "$R/private/tmp/sand-tcb.XXXXXX") || stop 8 "$title $version: cannot make a folder to unpack in"
-      if ! tar -xzf "$S/$file" -C "$w" 2> "$STATE/setup.log"; then
+      if ! tar -xzf "$IN/$file" -C "$w" 2> "$STATE/setup.log"; then
         rm -rf "$w"
         stop 8 "$title $version: cannot unpack $file: $(tail -n 1 "$STATE/setup.log")"
       fi
@@ -183,7 +295,7 @@ EOF
       ;;
     ruby)
       dest=$TC/Ruby/$version
-      mkdir -p "$dest" && tar -xzf "$S/$file" -C "$dest" 2> /dev/null || stop 8 "$title $version: cannot unpack $file"
+      mkdir -p "$dest" && tar -xzf "$IN/$file" -C "$dest" 2> /dev/null || stop 8 "$title $version: cannot unpack $file"
       [ -x "$dest/arm64/bin/ruby" ] || stop 8 "$title $version: $file has no arm64/bin/ruby"
       # GitHub's Ruby builds have /Users/runner/hostedtoolcache/Ruby/<version>/arm64 compiled in, so they run
       # through a link there.
@@ -226,9 +338,10 @@ EOF
 }
 
 python() {
+  vf=$V/Library/Frameworks/Python.framework
+  "$SUDO" -n rm -rf "$vf" > /dev/null 2>&1
   built=$(ls "$FW/Python.framework/Versions" 2> /dev/null | grep -v '^Current$' | sort -t . -k 1,1n -k 2,2n)
   [ -n "$built" ] || stop 9 "the Python installs left no framework in /Library/Frameworks"
-  vf=$V/Library/Frameworks/Python.framework
   "$SUDO" -n mkdir -p "$vf/Versions" > /dev/null 2>&1 || stop 9 "cannot make $vf"
   newest=
   for v in $built; do
@@ -255,14 +368,18 @@ python() {
   done
 }
 
+# sand is the only writer of the archive folder: the runner trusts an archive there by its name alone, and steps and
+# scripts can write anywhere on the volume, so the folder is laid out again last and every file in it is checked.
 actions() {
   A=$V/actionarchivecache
+  mkdir -p "$STATE" 2> /dev/null
+  rm -rf "$A" 2> /dev/null || "$SUDO" -n rm -rf "$A" > /dev/null 2>&1
+  present "$A" && stop 10 "cannot empty $A"
   mkdir -p "$A" || stop 10 "cannot make $A"
-  expected=0
   while IFS=$TAB read -r kind a b c; do
     case $kind in
       release)
-        tar -xzf "$S/$a" -C "$A" 2> /dev/null || stop 10 "cannot unpack $a"
+        tar -xzf "$IN/$a" -C "$A" 2> /dev/null || stop 10 "cannot unpack $a"
         ;;
       remove)
         for d in "$A"/*; do
@@ -271,16 +388,27 @@ actions() {
         done
         ;;
       add)
-        mkdir -p "$A/$a" && cp "$S/$c" "$A/$a/$b.tar.gz" || stop 10 "cannot copy $c"
-        ;;
-      expect)
-        expected=$a
+        mkdir -p "$A/$a" && cp "$IN/$c" "$A/$a/$b.tar.gz" || stop 10 "cannot copy $c"
         ;;
     esac
-  done < "$S/actions.tsv"
-  count=$(find "$A" -name '*.tar.gz' -type f | wc -l | tr -d ' ')
-  [ "$count" -ge "$expected" ] || stop 10 "the volume holds $count action archives, and sand expected $expected"
-  say "actions repositories=$(find "$A" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ') archives=$count"
+  done < "$IN/actions.tsv"
+  (cd "$A" && find . ! -type d) | sed 's|^\./||' | LC_ALL=C sort > "$STATE/archives.found"
+  cut -c 67- "$IN/archives.sha256" | LC_ALL=C sort > "$STATE/archives.expected"
+  p=$(LC_ALL=C comm -13 "$STATE/archives.found" "$STATE/archives.expected" | head -n 1)
+  [ -z "$p" ] || archives_differ "$p is missing"
+  p=$(LC_ALL=C comm -23 "$STATE/archives.found" "$STATE/archives.expected" | head -n 1)
+  [ -z "$p" ] || archives_differ "$p is not one sand fetched"
+  while IFS= read -r entry; do
+    sum=${entry%%  *}
+    p=${entry#*  }
+    { [ -f "$A/$p" ] && [ ! -L "$A/$p" ]; } || archives_differ "$p is not a regular file"
+    [ "$(shasum -a 256 "$A/$p" | cut -d ' ' -f 1)" = "$sum" ] || archives_differ "$p has another SHA-256 than the one sand fetched"
+  done < "$IN/archives.sha256"
+  say "actions repositories=$(find "$A" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ') archives=$(wc -l < "$STATE/archives.expected" | tr -d ' ')"
+}
+
+archives_differ() {
+  stop 10 "the volume's action archives do not match what sand fetched: $1"
 }
 
 finish() {
@@ -301,6 +429,7 @@ finish() {
 
 case $STEP in
   prepare) prepare ;;
+  cleanup) cleanup ;;
   tool) tool ;;
   python) python ;;
   actions) actions ;;
@@ -314,12 +443,19 @@ exit 0
         var lines: [String: [String]] = [:]
 
         init(stdout: String) {
-            for line in stdout.split(whereSeparator: \.isNewline) where line.hasPrefix("SAND_TCB ") {
-                let rest = line.dropFirst("SAND_TCB ".count)
+            for line in stdout.split(whereSeparator: \.isNewline) where line.hasPrefix(Self.prefix) {
+                let rest = line.dropFirst(Self.prefix.count)
                 let key = rest.prefix { $0 != " " }
                 let value = rest.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
                 lines[String(key), default: []].append(value)
             }
+        }
+
+        static let prefix = "SAND_TCB "
+
+        // Only the lines a Report reads, each with its newline.
+        static func lines(of stdout: String) -> String {
+            stdout.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }.map { $0 + "\n" }.joined()
         }
 
         func first(_ key: String) -> String? {
@@ -360,6 +496,10 @@ exit 0
             reason = "the volume would not unmount, so the image may not be complete"
         case .noSudo:
             reason = "sudo -n does not work in the builder, which needs it to install Python and give the volume to its user"
+        case .copy:
+            reason = "the builder could not copy the share onto its own disk"
+        case .unverified:
+            reason = "the half-built image did not pass diskutil verifyVolume"
         case nil where exitCode == 255:
             reason = "SSH to the builder failed"
         case nil:

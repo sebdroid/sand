@@ -31,6 +31,7 @@ struct Tart: Sendable {
     struct ListedVM: Sendable, Equatable {
         let name: String
         let running: Bool
+        var suspended = false
     }
 
     // Tart groups shares by tag. One unnamed share on a tag is the root of that tag's mount; several on one tag must
@@ -250,7 +251,7 @@ struct Tart: Sendable {
         guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data((result?.stdout ?? "").utf8)) else {
             throw TartError.invalidListOutput
         }
-        return entries.map { ListedVM(name: $0.name, running: $0.running == true) }
+        return entries.map { ListedVM(name: $0.name, running: $0.running == true, suspended: $0.state == "suspended") }
     }
 
     func hasOCI(source: String) async throws -> Bool {
@@ -274,10 +275,12 @@ struct Tart: Sendable {
     private struct TartListEntry: Decodable {
         let name: String
         let running: Bool?
+        let state: String?
 
         private enum CodingKeys: String, CodingKey {
             case name = "Name"
             case running = "Running"
+            case state = "State"
         }
     }
 
