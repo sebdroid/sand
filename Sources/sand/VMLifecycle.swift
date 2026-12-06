@@ -21,9 +21,26 @@ struct BootAttachments: Sendable, Equatable {
 }
 
 private enum TartStart {
-    case resolved(tartRun: ProcessHandle, ip: String)
+    case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case endedEarly(ProcessHandle)
     case failed(Error)
+    // The VM had an address and its tart run was still going when the boot gave up on it.
+    case notReady(BootOutcome)
+
+    var gotFurther: Bool {
+        switch self {
+        case .ready, .notReady:
+            true
+        case .endedEarly, .failed:
+            false
+        }
+    }
+}
+
+private enum Watched<Value: Sendable>: Sendable {
+    case finished(Value)
+    case tartRunEnded
+    case cancelled
 }
 
 enum HealthCheckWait: Sendable {
@@ -163,25 +180,27 @@ struct VMLifecycle: Sendable {
             }
             // A stop can land while the output is read, so the check is made again before starting again.
             if let output, !Task.isCancelled {
-                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM had an address with \(disk.path) attached (\(output)); starting \(name) again without it")
+                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM was ready with \(disk.path) attached (\(output)); starting \(name) again without it")
                 try? FileManager.default.removeItem(atPath: disk.path)
                 attachments.toolCache = nil
                 started = try await start(name: name, attachments: attachments)
-                if case .resolved = started, toolCache.refusals.record(disk) {
+                if started.gotFurther, !Task.isCancelled, toolCache.refusals.record(disk) {
                     logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again")
                 }
             } else {
                 await logTartRunExit(refused, name: name)
             }
         } else if case let .endedEarly(refused) = started, let disk = attachments.builderDisk, !Task.isCancelled {
-            logger.warning("tool cache build: tart run ended before the builder had an address with \(disk) attached (\(await tartRunOutput(refused)))")
+            logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused)))")
         }
-        let tartRun: ProcessHandle
-        let ip: String
         switch started {
-        case let .resolved(handle, address):
-            tartRun = handle
-            ip = address
+        case let .ready(tartRun, ip, ssh):
+            if attachments.toolCache != nil {
+                await linkToolCache(name: name, ssh: ssh)
+            }
+            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+        case let .notReady(outcome):
+            return outcome
         case .endedEarly:
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
             return .ipNotReady
@@ -193,30 +212,6 @@ struct VMLifecycle: Sendable {
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
             return .ipNotReady
         }
-        logger.info("VM IP \(ip)")
-        await logVMStatusAfterBoot(name: name)
-        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
-        switch try await guestSSHSetup().run(vm: name) {
-        case .off, .skipped:
-            break
-        case .verified(let identity):
-            ssh.identity = identity
-        case .failed(let reason):
-            return .untrusted(reason)
-        }
-        switch await waitForSSH(ssh: ssh, name: name) {
-        case .ready:
-            break
-        case .notReady:
-            logger.debug("waitForSSH failed; scheduling restart")
-            return .sshNotReady
-        case .hostKeyRejected:
-            return .untrusted(Self.hostKeyRejection)
-        }
-        if attachments.toolCache != nil {
-            await linkToolCache(name: name, ssh: ssh)
-        }
-        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
     }
 
     private func start(name: String, attachments: BootAttachments) async throws -> TartStart {
@@ -261,12 +256,9 @@ struct VMLifecycle: Sendable {
         if !attachments.hasDisk {
             watchExit()
         }
+        let ip: String
         do {
-            let ip = try await resolveIP(name: name, whileRunning: tartRun)
-            if attachments.hasDisk {
-                watchExit()
-            }
-            return .resolved(tartRun: tartRun, ip: ip)
+            ip = try await resolveIP(name: name, whileRunning: tartRun)
         } catch Runner.RunnerError.vmExitedBeforeIP {
             return .endedEarly(tartRun)
         } catch where Task.isCancelled {
@@ -281,6 +273,101 @@ struct VMLifecycle: Sendable {
             }
             return .failed(error)
         }
+        // A clone keeps its image's MAC address, so tart ip can answer at once from a lease an earlier VM left, for a
+        // run that has already ended.
+        if await tartRun.hasEnded, !Task.isCancelled {
+            return .endedEarly(tartRun)
+        }
+        let reached: TartStart
+        do {
+            reached = try await reach(name: name, ip: ip, tartRun: tartRun)
+        } catch {
+            if attachments.hasDisk {
+                watchExit()
+            }
+            throw error
+        }
+        if attachments.hasDisk, reached.gotFurther {
+            watchExit()
+        }
+        return reached
+    }
+
+    // An address never counts once tart run has ended, so each step after it stops when the run ends. sand cancels a
+    // boot before it stops the VM, so an end seen while cancelled is a stop and not an early end.
+    private func reach(name: String, ip: String, tartRun: ProcessHandle) async throws -> TartStart {
+        logger.info("VM IP \(ip)")
+        await logVMStatusAfterBoot(name: name)
+        if await tartRun.hasEnded, !Task.isCancelled {
+            logger.warning("VM \(name): tart run ended right after the VM had an address: \(await tartRunOutput(tartRun))")
+            return .endedEarly(tartRun)
+        }
+        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
+        let setup = guestSSHSetup()
+        guard let verified = try await whileTartRuns(tartRun, name: name, cutShort: "stops the guest's SSH setup", { try await setup.run(vm: name) }) else {
+            return .endedEarly(tartRun)
+        }
+        switch verified {
+        case .off, .skipped:
+            break
+        case .verified(let identity):
+            ssh.identity = identity
+        case .failed(let reason):
+            return .notReady(.untrusted(reason))
+        }
+        let client = ssh
+        guard let wait = try await whileTartRuns(tartRun, name: name, cutShort: "stops waiting for SSH", { await waitForSSH(ssh: client, name: name) }) else {
+            return .endedEarly(tartRun)
+        }
+        switch wait {
+        case .ready:
+            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+        case .notReady:
+            logger.debug("waitForSSH failed; scheduling restart")
+            return .notReady(.sshNotReady)
+        case .hostKeyRejected:
+            return .notReady(.untrusted(Self.hostKeyRejection))
+        }
+    }
+
+    // The watch can lose the race to a step that returns at once, so the run is looked at again once the step is done.
+    private func whileTartRuns<Value: Sendable>(
+        _ tartRun: ProcessHandle,
+        name: String,
+        cutShort: String,
+        _ step: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value? {
+        let finished = try await withThrowingTaskGroup(of: Watched<Value>.self) { group -> Value? in
+            group.addTask {
+                .finished(try await step())
+            }
+            group.addTask {
+                _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+                return Task.isCancelled ? .cancelled : .tartRunEnded
+            }
+            defer {
+                group.cancelAll()
+            }
+            while let watched = try await group.next() {
+                switch watched {
+                case let .finished(value):
+                    return value
+                case .tartRunEnded:
+                    return nil
+                case .cancelled:
+                    continue
+                }
+            }
+            return nil
+        }
+        if let finished {
+            let ended = await tartRun.hasEnded
+            if Task.isCancelled || !ended {
+                return finished
+            }
+        }
+        logger.warning("VM \(name): tart run ended, so sand \(cutShort): \(await tartRunOutput(tartRun))")
+        return nil
     }
 
     private func tartRunOutput(_ tartRun: ProcessHandle) async -> String {

@@ -333,7 +333,7 @@ struct ToolCacheDiskTests {
         #expect(host.runArguments("slot") == ["run", "slot", "--no-graphics"])
         #expect(cloned.withLock { $0 } == false)
         #expect(host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.isEmpty)
-        #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache: tart run ended before the VM had an address with \(h.clone("slot")) attached (tart exited with code 1: \(refusal)); starting slot again without it") == 1)
+        #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache: tart run ended before the VM was ready with \(h.clone("slot")) attached (tart exited with code 1: \(refusal)); starting slot again without it") == 1)
         #expect(h.lines.count("[warning] host.slot tool cache image \(h.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again") == 1)
         #expect(h.lines.count(refusal) == 1)
     }
@@ -476,7 +476,7 @@ struct ToolCacheDiskTests {
         #expect(host.runCount("slot") == 5)
         #expect(h.lines.count("cloned from \(h.image)") == 2)
         #expect(h.lines.count("[debug] host.slot VM slot boots without the tool cache: Tart refused \(h.image) as a disk, and the file has not changed since") == 1)
-        #expect(h.lines.count("tart run ended before the VM had an address") == 2)
+        #expect(h.lines.count("tart run ended before the VM was ready") == 2)
         #expect(h.lines.count("Tart refused it as a disk") == 2)
     }
 
@@ -532,7 +532,7 @@ struct ToolCacheDiskTests {
         #expect(f.host.runCount(vm) == 2)
         #expect(f.host.runArguments(vm)?.contains("--disk") == false)
         #expect(!h.exists(h.clone(vm)))
-        #expect(h.lines.count("[warning] host.\(vm) VM \(vm) boots without the tool cache: tart run ended before the VM had an address with \(h.clone(vm)) attached (tart exited with code 1: \(refusal)); starting \(vm) again without it") == 1)
+        #expect(h.lines.count("[warning] host.\(vm) VM \(vm) boots without the tool cache: tart run ended before the VM was ready with \(h.clone(vm)) attached (tart exited with code 1: \(refusal)); starting \(vm) again without it") == 1)
         #expect(h.lines.count("Tart refused it as a disk") == 1)
         #expect(h.lines.count(refusal) == 1)
 
