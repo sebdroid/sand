@@ -292,38 +292,51 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(start, ["launchctl bootstrap system \"$runner_plist\"", "record_loaded \"$runner_label\""]))
     }
 
-    // has_warm_runner's glob '  '*'  warm '<1->'  max '* as a regular expression.
-    private static func warmRow(_ line: String) -> Bool {
-        line.range(of: "^  .*  warm 0*[1-9][0-9]*  max ", options: .regularExpression) != nil
-    }
-
     @Test func verifyWaitsForPollsInsteadOfAnSSHReadyLineWhenNoRunnerIsWarm() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
         #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["if has_warm_runner \"$routes\"; then", "wait_for_ssh", "else", "wait_for_polls"]))
-        #expect(Self.inOrder(bootstrap.body(of: "has_warm_runner"), ["*$'\\n'Routes:*", "[[ $line != '  '*'  warm '<1->'  max '* ]] || return 0"]))
     }
 
-    @Test func theRoutesTableStillTellsVerifyWhetherARunnerIsWarm() throws {
-        let types = """
-            runnerTypes:
-              - { name: macos-27, vm: { source: { type: local, name: golden } } }
-            github:
-              - name: work
-                appId: 1
-                privateKeyPath: /dev/null
-                organizations: [ios]
-            """
-        let onDemand = try Config.load(path: writeTempFile(contents: types).path)
-        let warm = try Config.load(path: writeTempFile(contents: types + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]").path)
-        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
-        let onDemandTable = RouteTable.lines(onDemand, routes: onDemand.routes(guest: detector.guest(for:)))
-        let warmTable = RouteTable.lines(warm, routes: warm.routes(guest: detector.guest(for:)))
+    static let routeTypes = """
+        runnerTypes:
+          - { name: macos-27, vm: { source: { type: local, name: golden } } }
+          - { name: agent, vm: { source: { type: local, name: agent } } }
+        """
+    static let onDemandRoutes = """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: /dev/null
+            organizations: [ios]
+        """
+    static let warmRoutes = onDemandRoutes + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]"
+    static let scriptEntries = """
+        script:
+          - { name: buildkite, runnerType: agent, warm: 2, run: exec buildkite-agent start }
+        """
 
-        #expect(RouteTable.shown(for: onDemand) && RouteTable.shown(for: warm))
-        #expect(onDemandTable.first == "Routes:" && warmTable.first == "Routes:")
-        #expect(onDemandTable.filter(Self.warmRow).isEmpty)
-        #expect(warmTable.filter(Self.warmRow).count == 1)
+    // verify reads the Routes table that sand validate prints, so each config's own table goes through the script's
+    // has_warm_runner, which says whether to wait for SSH to a warm VM or for polls.
+    @Test(arguments: [
+        ("only on-demand routes", [onDemandRoutes], false),
+        ("a warm route", [warmRoutes], true),
+        ("only script entries", [scriptEntries], true),
+        ("on-demand routes and script entries", [onDemandRoutes, scriptEntries], true),
+    ])
+    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, sections: [String], warm: Bool) async throws {
+        let config = try Config.load(path: writeTempFile(contents: ([Self.routeTypes] + sections).joined(separator: "\n")).path)
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)))
+        let routes = try TemporaryFolders.make("routes").appendingPathComponent("validate.txt")
+        try Data((["Config is valid.", ""] + table).joined(separator: "\n").utf8).write(to: routes)
+
+        let run = try await Self.runFunctions(["has_warm_runner"], setup: "", call: """
+            if has_warm_runner "$(<'\(routes.path)')"; then print -r -- ssh; else print -r -- polls; fi
+            """)
+
+        #expect(RouteTable.shown(for: config) && table.first == "Routes:", "\(name)")
+        #expect(run.status == 0 && run.output == (warm ? "ssh\n" : "polls\n"), "\(name): \(run.output)\n\(table.joined(separator: "\n"))")
     }
 
     @Test func aSignalStillRemovesTheWorkDirectoryThatCanHoldTheKey() throws {
