@@ -368,7 +368,7 @@ While sand keeps a VM, warm or on demand, because GitHub calls its runner busy o
 
 ### Host limits
 
-sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs included. A job that does not fit waits in GitHub's queue, and the log names the limit.
+sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs and `script` entries' VMs included. A job that does not fit waits in GitHub's queue, and the log names the limit.
 
 ```yaml
 host:

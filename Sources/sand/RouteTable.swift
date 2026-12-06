@@ -7,13 +7,13 @@ enum RouteTable {
         !config.runnerTypes.isEmpty || !config.script.isEmpty || config.runners.contains { $0.warm != nil || $0.maxRunners != nil || $0.idleTimeout != nil }
     }
 
-    // Each route's memory as the table shows it, or nil while host.memory is unlimited.
-    static func memory(_ config: Config, detector: GuestOSDetector) -> ((RunnerRoute) -> String)? {
+    // The memory of a route's or a script entry's VM as the table shows it, or nil while host.memory is unlimited.
+    static func memory(_ config: Config, detector: GuestOSDetector) -> ((Config.VM?) -> String)? {
         guard config.limitsMemory else {
             return nil
         }
-        return { route in
-            switch MemoryPlan.vm(of: route, config: config).map(detector.memoryMb(for:)) {
+        return { vm in
+            switch vm.map(detector.memoryMb(for:)) {
             case .known(let mb, _)?:
                 return "\(MemoryText.describe(mb)), counts as \(MemoryText.describe(MemoryLimit.counted(mb)))"
             case .notPulled?:
@@ -24,8 +24,9 @@ enum RouteTable {
         }
     }
 
-    static func lines(_ config: Config, routes: [RunnerRoute], only: [String] = [], memory: ((RunnerRoute) -> String)? = nil) -> [String] {
+    static func lines(_ config: Config, routes: [RunnerRoute], only: [String] = [], memory: ((Config.VM?) -> String)? = nil) -> [String] {
         let served = routes.filter { Config.serves($0.name, only: only) }
+        let routeMemory = memory.map { memory in { (route: RunnerRoute) in memory(MemoryPlan.vm(of: route, config: config)) } }
         var lines: [String] = []
         for (index, server) in config.github.enumerated() {
             let rows = served.filter { if case .runnerType(_, index, _) = $0.source { return true } else { return false } }
@@ -40,7 +41,7 @@ enum RouteTable {
                 header += ", app \(app)"
             }
             header += ", polls every \(config.pollInterval(for: server))"
-            lines += ["", header] + block(rows.map { ($0, $0.targetsText) }, memory: memory)
+            lines += ["", header] + block(rows.map { ($0, $0.targetsText) }, memory: routeMemory)
         }
         let runners = config.runners.enumerated().filter { Config.serves($0.element.name, only: only) }
         if !runners.isEmpty {
@@ -50,11 +51,14 @@ enum RouteTable {
                 }
                 return (scriptRoute(runner, index: index), "script")
             }
-            lines += ["", "runners"] + block(rows, memory: memory)
+            lines += ["", "runners"] + block(rows, memory: routeMemory)
         }
         let scripts = config.script.filter { Config.serves($0.name, only: only) }
         if !scripts.isEmpty {
-            lines += ["", "script"] + scriptBlock(scripts)
+            let types = config.resolvedRunnerTypes
+            lines += ["", "script"] + scriptBlock(scripts, memory: memory.map { memory in
+                { (entry: Config.ScriptEntry) in memory(config.scriptRunnerType(entry).flatMap { types[$0].vm }) }
+            })
         }
         let budgets = stopAfterBlock(config, scripts: scripts, routes: served)
         if !budgets.isEmpty {
@@ -87,12 +91,13 @@ enum RouteTable {
         }
     }
 
-    // One row per entry: its name, its runner type and how many VMs run the command.
-    private static func scriptBlock(_ entries: [Config.ScriptEntry]) -> [String] {
+    // One row per entry: its name, its runner type and how many VMs run the command, then each VM's memory.
+    private static func scriptBlock(_ entries: [Config.ScriptEntry], memory: ((Config.ScriptEntry) -> String)?) -> [String] {
         let nameWidth = entries.map(\.name.count).max() ?? 0
         let typeWidth = entries.map(\.runnerType.count).max() ?? 0
-        return entries.map { entry in
-            "  \(pad(entry.name, nameWidth))  \(pad(entry.runnerType, typeWidth))  warm \(entry.resolvedWarm)"
+        let indent = String(repeating: " ", count: nameWidth + 4)
+        return entries.flatMap { entry in
+            ["  \(pad(entry.name, nameWidth))  \(pad(entry.runnerType, typeWidth))  warm \(entry.resolvedWarm)"] + (memory.map { ["\(indent)memory \($0(entry))"] } ?? [])
         }
     }
 

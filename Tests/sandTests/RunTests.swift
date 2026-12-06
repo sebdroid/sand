@@ -547,6 +547,34 @@ struct RunTests {
         #expect(!setup.servesOnDemand)
     }
 
+    @Test func aScriptEntrysVMsReserveMemoryCoresAndDiskAsTheWarmVMsOfItsTypeDo() async throws {
+        let s = try Setup()
+        let config = try load("""
+            host: { cores: { use: 6 } }
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden }, guest: linux, hardware: { ramGb: 4, cpuCores: 2 } } }
+            github:
+              - { appId: 1, privateKeyPath: \(try s.key("app")), organizations: [acme], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+            script:
+              - { name: pool, runnerType: agent, run: x, warm: 2 }
+            """)
+
+        let setup = try await s.make(config)
+
+        #expect(setup.runners.map(\.vmName) == ["agent-warm1", "pool-1", "pool-2"])
+        let memory = try #require(setup.runners.first?.memory)
+        #expect(setup.runners.allSatisfy { $0.memory === memory && $0.hostDisk != nil && $0.hostDisk === setup.runners[0].hostDisk && $0.hostLive != nil })
+        #expect(await memory.view().holders == ["agent-warm1", "pool-1", "pool-2"].map { .init(name: $0, mb: 4301, kind: .reserved, cores: 2) })
+        #expect(await memory.view().freeCores == 0)
+        #expect(s.lines.count("warm VMs hold 12.6 GB, 11.4 GB left for on-demand VMs") == 1)
+        setup.close()
+
+        let only = try await s.make(config, only: ["pool"])
+        #expect(await only.runners.first?.memory?.view().holders.map(\.name) == ["pool-1", "pool-2"])
+        #expect(s.lines.count("warm VMs hold 8.4 GB, 15.6 GB left for on-demand VMs") == 1)
+        only.close()
+    }
+
     @Test func theFullRunnerTypesFixtureStarts() async throws {
         let s = try Setup()
         let yaml = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)

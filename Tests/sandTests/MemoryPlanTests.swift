@@ -235,6 +235,46 @@ struct MemoryPlanTests {
         #expect(messages(config, only: ["ubuntu"]).isEmpty)
     }
 
+    @Test func aScriptEntrysVMsCountAsWarmVMsOfItsTypeAndDoctorListsThemUnderTheEntry() throws {
+        let path = try writeTempFile(contents: """
+            host: { cores: { use: 6 } }
+            runnerTypes:
+              - name: agent
+                vm: { source: { type: local, name: golden }, guest: linux, hardware: { ramGb: 6, cpuCores: 4 } }
+            script:
+              - { name: pool, runnerType: agent, run: x, warm: 2 }
+              - { name: other, runnerType: agent, run: x, warm: 2 }
+            """).path
+        let config = try Config.load(path: path)
+        let mac16 = HostFacts(physicalMb: 16384, cores: 8)
+        let plan = try plan(config, on: mac16)
+        let crowded = "warm VMs (pool-1, pool-2, other-1, other-2) need 25.2 GB, more than the 14 GB for guests on this Mac (16 GB less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and other-1, other-2 wait for memory. Give them vm.hardware.ramGb: 3, or set host.memory: unlimited."
+
+        #expect(plan.warmMb == 4 * MemoryLimit.counted(6 * 1024))
+        #expect(plan.crowdedWarm == crowded)
+        #expect(plan.startLines().map(\.text) == ["memory for guests: 14 GB (16 GB on this Mac less host.memory.reserve 2 GB); warm VMs hold 25.2 GB, 0 GB left for on-demand VMs", crowded])
+        #expect(Doctor.memoryLines(config, detector: detector, host: mac16) == [
+            "- memory: 16 GB on this Mac; guests get 14 GB (16 GB less host.memory.reserve 2 GB); each VM counts at 1.05 times what it is given",
+            "  pool: 6 GB (vm.hardware.ramGb), counts as 6.3 GB, 2 warm",
+            "  other: 6 GB (vm.hardware.ramGb), counts as 6.3 GB, 2 warm",
+            "  warm VMs: 25.2 GB; 0 GB left for on-demand VMs",
+            "  " + crowded,
+        ])
+        let cores = CorePlan(config: config, detector: detector, host: mac16)
+        #expect(cores.warmCores == 16)
+        let coreWarning = "warm VMs are given 16 cores, more than the 6 cores for guests on this Mac (host.cores.use 6); pool-2, other-1, other-2 wait."
+        #expect(cores.issues.map(\.message) == [coreWarning])
+
+        let validate = try Validate.parse(["--host-memory-gb", "16", "--host-cores", "8"]).issues(config, path: path, detector: detector)
+        #expect(validate.map(\.message).contains { $0.hasPrefix("warm VMs (pool-1, pool-2, other-1, other-2) need 25.2 GB") })
+        #expect(validate.map(\.message).contains(coreWarning))
+
+        #expect(try self.plan(config, on: mac16, only: ["pool"]).warmMb == 2 * MemoryLimit.counted(6 * 1024))
+        #expect(try self.plan(config, on: mac16, only: ["pool"]).crowdedWarm == nil)
+        #expect(CorePlan(config: config, detector: detector, host: mac16, only: ["pool"]).issues.map(\.message) == ["warm VMs are given 8 cores, more than the 6 cores for guests on this Mac (host.cores.use 6); pool-2 waits."])
+        #expect(try self.plan(config, on: mac16, only: ["agent"]).warm.isEmpty)
+    }
+
     @Test func withMemoryUnlimitedNothingIsCheckedOrPrinted() throws {
         let config = try pool(top: "host: { memory: unlimited }")
 
@@ -271,6 +311,14 @@ struct MemoryPlanTests {
         #expect(lines.contains { $0.hasSuffix("memory 8 GB, counts as 8.4 GB") })
         #expect(lines.contains { $0.hasSuffix("memory 4 GB, counts as 4.2 GB") })
         #expect(RouteTable.memory(try pool(top: "host: { memory: unlimited }"), detector: detector) == nil)
+    }
+
+    @Test func theRouteTableShowsTheMemoryOfAScriptEntrysVMsUnderItsRow() throws {
+        let config = try pool(top: "script:\n  - { name: agents, runnerType: ubuntu, run: x, warm: 2 }")
+        let lines = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), memory: RouteTable.memory(config, detector: detector))
+
+        #expect(Array(lines.suffix(3)) == ["script", "  agents  ubuntu  warm 2", "          memory 4 GB, counts as 4.2 GB"])
+        #expect(Array(RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:))).suffix(2)) == ["script", "  agents  ubuntu  warm 2"])
     }
 
     @Test func theDocsGiveTheDefaultReserveTheCodeUses() throws {

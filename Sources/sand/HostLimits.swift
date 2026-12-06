@@ -181,7 +181,8 @@ struct MemoryPlan {
     struct Entry {
         // A runner type or runners entry name; for a warm VM, the VM's name.
         let name: String
-        // What sand doctor lists it under: a warm VM of a runner type under its type.
+        // What sand doctor lists it under: a warm VM of a runner type under its type, and a script entry's under the
+        // entry, as the route table names them.
         let group: String
         let label: String
         let size: MemorySize
@@ -208,7 +209,7 @@ struct MemoryPlan {
         let types = config.resolvedRunnerTypes
         warm = RunPlan(config: config, only: only, guest: guest).memoryReservers(guest: guest).map { warm in
             let vm = warm.config.vm
-            let group = warm.routeIndex.map { routes[$0].name } ?? warm.config.name
+            let group = warm.routeIndex.map { routes[$0].name } ?? warm.scriptEntry.map { config.script[$0].name } ?? warm.config.name
             return Entry(name: warm.config.name, group: group, label: "warm VM \(warm.config.name)", size: detector.memoryMb(for: vm), image: vm.source.resolvedSource, macOS: guest(vm) != .linux, count: 1)
         }
         var routeLeft: [Int: Int] = [:]
