@@ -25,12 +25,29 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     static let tickInterval: Duration = .seconds(5)
     static let waitingJobRepeat: Duration = .seconds(300)
     static let diskRepeat: Duration = .seconds(3_600)
-    static let notProven = "suspension is not proven on this Mac"
+    static let freesNoSlot = "suspend: frees no macOS slot"
+    // How long a key another sand proves is left to it before this one looks again.
+    static let probeElsewhereRetry: Duration = .seconds(60)
+    static let noSuspension = "suspension is not proven on this Mac"
+
+    private struct Build {
+        let name: String
+        let limit: TimeInterval
+        let since: ContinuousClock.Instant
+        let base: Base
+        let control: ToolCacheSuspendControl?
+        var suspendedAt: ContinuousClock.Instant?
+        var suspendedFor: Duration = .zero
+        var asking = false
+        var refused: (reason: String, at: ContinuousClock.Instant)?
+        // How many limit refusals had been seen when the build was suspended.
+        var refusalsSeen = 0
+    }
 
     private struct UnderWay {
         let vm: String
         let what: String
-        let build: (name: String, limit: TimeInterval, since: ContinuousClock.Instant)?
+        var build: Build?
     }
 
     private struct Refusal {
@@ -52,6 +69,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // On its own, nothing else tells the slots about running VMs sand did not start.
     private let countsForeign: Bool
     private let linuxWarm: Set<String>
+    let limitRefusals: MacOSLimitRefusals
     private let logger: Logger
     private var window = ToolCacheIdle.Window()
     private var underWay: UnderWay?
@@ -64,12 +82,16 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // By what waits, the reason last said and when.
     private var said: [String: (key: String, at: ContinuousClock.Instant)] = [:]
     private var jobLines: [Int: ContinuousClock.Instant] = [:]
+    private var probedElsewhere: [ToolCacheSuspension.Key: ContinuousClock.Instant] = [:]
+    // Stops of suspended builds under way, during which none of them is given a place to resume in.
+    private var stoppingSuspended = 0
 
     init(
         builds: ToolCacheBuilds, bases: [Base], slots: MacOSSlots, memory: MemoryBudget? = nil, hostLive: HostLive? = nil, hostDisk: HostDisk? = nil,
         tart: Tart, guestDetector: GuestOSDetector, clock: DemandClock = .system, sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
-        countsForeign: Bool = false, linuxWarm: Set<String> = [], logger: Logger
+        countsForeign: Bool = false, linuxWarm: Set<String> = [], limitRefusals: MacOSLimitRefusals = .shared, logger: Logger
     ) {
+        self.limitRefusals = limitRefusals
         self.builds = builds
         self.bases = bases
         self.slots = slots
@@ -83,6 +105,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         self.countsForeign = countsForeign
         self.linuxWarm = linuxWarm
         self.logger = logger
+        limitRefusals.onRefusedBesideSuspendedBuilder { [weak self] in
+            await self?.stopSuspendedBuilds()
+        }
     }
 
     // Served routes in config order, then the warm runners, whose script entries' types may serve no route.
@@ -149,15 +174,130 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             jobs: demand.jobs.map(Self.describe), stalePoll: demand.stalePoll, booting: demand.booting + warmBooting.sorted(),
             freePlaces: await slots.freeForOnDemand(), underWay: underWay?.what
         )
-        let verdict = window.verdict(snapshot: snapshot, now: now)
         if let underWay {
             if let build = underWay.build {
-                sayJobsWaiting(demand.waitingForSlot, build: build, now: now)
+                await tend(build, vm: underWay.vm, snapshot: snapshot, demand: demand, now: now)
+            } else {
+                _ = window.verdict(snapshot: snapshot, now: now)
+                sayJobsWaiting(demand.waitingForSlot, for: underWay.what, now: now)
             }
             return
         }
+        let verdict = window.verdict(snapshot: snapshot, now: now)
         jobLines = [:]
         await start(verdict, demand: demand, now: now)
+    }
+
+    // A job's VM that Apple's limit refused while a builder of sand's own was suspended: the suspend freed no place, so
+    // each suspended build stops part way at once rather than keep the job out until the Mac is idle, and no build is
+    // suspended on this Mac again until sand, Tart or macOS changes.
+    private func stopSuspendedBuilds() async {
+        stoppingSuspended += 1
+        let stopped = await builds.stopSuspended()
+        stoppingSuspended -= 1
+        guard !stopped.isEmpty else {
+            return
+        }
+        builds.suspension?.store.markUnavailable(platform: .macos, reason: Self.freesNoSlot, now: Date())
+        for name in stopped {
+            logger.warning("tool cache build of \(name): its suspended builder kept a job's VM from starting at Apple's limit of running macOS VMs, so sand stopped the build part way and records \(Self.freesNoSlot); its new image and build record stay, so a later idle moment or sand prepare picks it up")
+        }
+    }
+
+    // MARK: A build under way
+
+    // A job that needs the build's slot gets it by a suspend when the build can be suspended now, and otherwise waits
+    // for the build's end. A suspended build is the one build, and resumes once the Mac has been idle for the window.
+    private func tend(_ build: Build, vm: String, snapshot: ToolCacheIdle.Snapshot, demand: Demand, now: ContinuousClock.Instant) async {
+        if build.suspendedAt != nil {
+            await resumeWhenIdle(build, vm: vm, snapshot: snapshot, now: now)
+            return
+        }
+        _ = window.verdict(snapshot: snapshot, now: now)
+        let jobs = demand.waitingForSlot
+        guard !jobs.isEmpty, !build.asking else {
+            if jobs.isEmpty {
+                jobLines = [:]
+            }
+            return
+        }
+        guard let control = build.control else {
+            sayJobsWaiting(jobs, build: build, reason: Self.noSuspension, now: now)
+            return
+        }
+        guard let reason = control.blocker ?? build.refused.flatMap({ now - $0.at < Self.waitingJobRepeat ? $0.reason : nil }) else {
+            underWay?.build?.asking = true
+            for job in jobs {
+                logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name) while sand suspends the build")
+            }
+            Task {
+                let answer = await control.requestSuspend()
+                await self.answered(answer, vm: vm, jobs: jobs)
+            }
+            return
+        }
+        sayJobsWaiting(jobs, build: build, reason: reason, now: now)
+    }
+
+    private func answered(_ answer: ToolCacheSuspendControl.Answer, vm: String, jobs: [QueuedJob]) async {
+        guard underWay?.vm == vm, let build = underWay?.build else {
+            return
+        }
+        let now = clock.instant()
+        underWay?.build?.asking = false
+        switch answer {
+        case .suspended(let running):
+            await slots.release(.builder(vm))
+            await memory?.release(.onDemand(vm))
+            underWay?.build?.suspendedAt = now
+            underWay?.build?.refusalsSeen = limitRefusals.seen
+            window = ToolCacheIdle.Window()
+            jobLines = [:]
+            let job = jobs.first.map { " for a queued job of \(Self.describe($0))" } ?? ""
+            logger.info("tool cache build of \(build.name) suspended after \(DoctorJobs.describe(.seconds(Int(running)))) to free a macOS slot\(job); it resumes when the Mac is idle again")
+            wake()
+        case .refused(let reason):
+            underWay?.build?.refused = (reason, now)
+            sayJobsWaiting(jobs, build: build, reason: reason, now: now)
+        case .stopped:
+            break
+        }
+    }
+
+    private func resumeWhenIdle(_ build: Build, vm: String, snapshot: ToolCacheIdle.Snapshot, now: ContinuousClock.Instant) async {
+        guard stoppingSuspended == 0 else {
+            return
+        }
+        let subject = "tool cache build of \(build.name)"
+        if limitRefusals.seen > build.refusalsSeen {
+            underWay?.build?.refusalsSeen = limitRefusals.seen
+            builds.suspension?.store.markUnavailable(platform: .macos, reason: Self.freesNoSlot, now: Date())
+            logger.warning("a macOS VM was refused at Apple's limit in a slot the suspended tool cache build of \(build.name) freed, so sand records \(Self.freesNoSlot) and suspends no more macOS builders on this Mac until sand, Tart or macOS changes")
+        }
+        var idle = snapshot
+        idle.underWay = nil
+        switch window.verdict(snapshot: idle, now: now) {
+        case .busy(let reason):
+            say(subject, Refusal(text: "to resume, " + reason.text, key: "resume " + reason.key), now: now)
+            return
+        case .settling:
+            say(subject, Refusal(text: "to resume, the Mac has to stay idle for \(DoctorJobs.describe(ToolCacheIdle.window)) first", key: "resume window"), now: now)
+            return
+        case .idle:
+            break
+        }
+        guard await slots.takeBuilder(vm) else {
+            return
+        }
+        if let memory, let refusal = await takeMemory(vm, base: build.base, memory: memory) {
+            await slots.release(.builder(vm))
+            say(subject, Refusal(text: "to resume, " + refusal.text, key: "resume " + refusal.key), now: now)
+            return
+        }
+        said[subject] = nil
+        underWay?.build?.suspendedFor += now - (build.suspendedAt ?? now)
+        underWay?.build?.suspendedAt = nil
+        build.control?.grantResume()
     }
 
     private func start(_ verdict: ToolCacheIdle.Verdict, demand: Demand, now: ContinuousClock.Instant) async {
@@ -194,20 +334,17 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             }
             return
         }
-        for image in ready {
+        let suspended = await builds.suspendedImages
+        for image in suspended.isEmpty ? ready : ready.filter(suspended.contains) {
             guard let spec = await builds.spec(image) else {
                 continue
             }
             let subject = "tool cache build of \(spec.name)"
-            guard ToolCacheIdle.allowsBuild(verdict, firstBuild: builds.isFirstBuild(image), suspensionProven: false) else {
-                switch verdict {
-                case .busy(let reason):
-                    say(subject, Refusal(text: reason.text, key: reason.key), now: now)
-                case .settling:
-                    say(subject, Refusal(text: "the Mac has to stay idle for \(DoctorJobs.describe(ToolCacheIdle.window)) first", key: "window"), now: now)
-                case .idle:
-                    break
-                }
+            let first = builds.isFirstBuild(image)
+            // A first build may start without the window once suspension is proven, which needs the base's key.
+            let mayNeedKey: Bool = if case .settling = verdict { first && builds.suspension != nil } else { false }
+            guard ToolCacheIdle.allowsBuild(verdict, firstBuild: first, suspensionProven: false) || mayNeedKey else {
+                sayWaits(subject, verdict, now: now)
                 continue
             }
             var chosen: Base?
@@ -224,6 +361,27 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 say(subject, Refusal(text: "no image it may be built on is on this Mac yet", key: "image"), now: now)
                 continue
             }
+            var proven = false
+            if let setup = builds.suspension {
+                let key = await setup.host.key(platform: guestDetector.guest(for: base.config.vm) ?? .macos, softnet: base.config.vm.run.softnet)
+                switch setup.store.verdict(for: key) {
+                case .proven:
+                    proven = true
+                case .unavailable:
+                    break
+                case .unknown:
+                    if let at = probedElsewhere[key], now - at < Self.probeElsewhereRetry {
+                        say(subject, Refusal(text: "another sand proves suspension on this Mac for \(key.subject) now", key: "probe elsewhere"), now: now)
+                        return
+                    }
+                    await probe(key, base: base, subject: subject, verdict: verdict, now: now)
+                    return
+                }
+            }
+            guard ToolCacheIdle.allowsBuild(verdict, firstBuild: first, suspensionProven: proven) else {
+                sayWaits(subject, verdict, now: now)
+                continue
+            }
             let vm = ToolCacheBuildSpec.builderVM(image: image)
             let builderMb: Int = if case .known(let mb, _) = guestDetector.memoryMb(for: base.config.vm) { mb } else { 4_096 }
             if let refusal = await take(vm, base: base, space: await builds.space(image, builderMb: builderMb)) {
@@ -235,7 +393,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 return
             }
             said[subject] = nil
-            underWay = UnderWay(vm: vm, what: "the tool cache build of \(spec.name)", build: (spec.name, spec.buildTimeout, now))
+            underWay = UnderWay(vm: vm, what: "the tool cache build of \(spec.name)", build: Build(name: spec.name, limit: spec.buildTimeout, since: now, base: base, control: await builds.control(image)))
             let builds = builds
             let config = base.config
             Task {
@@ -244,6 +402,51 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             }
             return
         }
+    }
+
+    private func sayWaits(_ subject: String, _ verdict: ToolCacheIdle.Verdict, now: ContinuousClock.Instant) {
+        switch verdict {
+        case .busy(let reason):
+            say(subject, Refusal(text: reason.text, key: reason.key), now: now)
+        case .settling:
+            say(subject, Refusal(text: "the Mac has to stay idle for \(DoctorJobs.describe(ToolCacheIdle.window)) first", key: "window"), now: now)
+        case .idle:
+            break
+        }
+    }
+
+    // Before the first build that would rely on it, suspension is proven on a throwaway clone, placed like a facts
+    // boot: a free place, never a warm runner's, in a pass in which the Mac is idle.
+    private func probe(_ key: ToolCacheSuspension.Key, base: Base, subject: String, verdict: ToolCacheIdle.Verdict, now: ContinuousClock.Instant) async {
+        guard ToolCacheIdle.allowsFactsBoot(verdict) else {
+            if case .busy(let reason) = verdict {
+                say(subject, Refusal(text: "to prove suspension first, " + reason.text, key: "probe " + reason.key), now: now)
+            }
+            return
+        }
+        let vm = ToolCacheSuspension.Probe.vmName(key, source: base.config.vm.source.resolvedSource)
+        if let refusal = await take(vm, base: base, space: nil) {
+            say(subject, refusal, now: now)
+            return
+        }
+        underWay = UnderWay(vm: vm, what: "the suspension probe for \(key.subject)", build: nil)
+        // Once another sand was found proving this key, the retries say nothing until one runs here.
+        if probedElsewhere[key] == nil {
+            logger.info("\(subject) waits while sand proves suspension on this Mac for \(key.subject) on a throwaway clone of \(base.config.vm.source.resolvedSource)")
+        }
+        let builds = builds
+        let config = base.config
+        Task {
+            await builds.probe(base: config, key: key)
+            // A probe that recorded nothing while another sand holds its lock was left to that sand.
+            let elsewhere = builds.suspension?.store.verdict(for: key) == .unknown && builds.probedElsewhere(base: config, key: key)
+            await self.probed(key, elsewhere: elsewhere, vm: vm)
+        }
+    }
+
+    private func probed(_ key: ToolCacheSuspension.Key, elsewhere: Bool, vm: String) async {
+        probedElsewhere[key] = elsewhere ? clock.instant() : nil
+        await finished(vm)
     }
 
     // A builder or a facts boot pulls nothing inside the slot it takes. An on-demand image is ready once the scheduler
@@ -391,8 +594,21 @@ actor ToolCacheBuildPlacer: RunnerObserver {
 
     // At once, then every 5 minutes, for each job that waits for the slot the build holds. The build is never ended for
     // a job, so it runs at most what is left of its limit.
-    private func sayJobsWaiting(_ jobs: [QueuedJob], build: (name: String, limit: TimeInterval, since: ContinuousClock.Instant), now: ContinuousClock.Instant) {
-        let left = max(1, Int(((build.limit - ToolCacheBuildCycle.seconds(now - build.since)) / 60).rounded(.up)))
+    private func sayJobsWaiting(_ jobs: [QueuedJob], build: Build, reason: String, now: ContinuousClock.Instant) {
+        let left = max(1, Int(((build.limit - ToolCacheBuildCycle.seconds(now - build.since - build.suspendedFor)) / 60).rounded(.up)))
+        sayEach(jobs, now: now) { job in
+            "a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name), which sand does not end for a job and cannot suspend now (\(reason)); it runs at most \(left)m more"
+        }
+    }
+
+    // A facts boot or the suspension probe takes minutes and holds its slot to the end.
+    private func sayJobsWaiting(_ jobs: [QueuedJob], for what: String, now: ContinuousClock.Instant) {
+        sayEach(jobs, now: now) { job in
+            "a queued job of \(Self.describe(job)) waits for the macOS slot of \(what), which sand does not end for a job; it gives the slot back when it ends"
+        }
+    }
+
+    private func sayEach(_ jobs: [QueuedJob], now: ContinuousClock.Instant, _ line: (QueuedJob) -> String) {
         var lines: [Int: ContinuousClock.Instant] = [:]
         for job in jobs {
             if let last = jobLines[job.id], now - last < Self.waitingJobRepeat {
@@ -400,7 +616,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 continue
             }
             lines[job.id] = now
-            logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name), which sand does not end for a job and cannot suspend now (\(Self.notProven)); it runs at most \(left)m more")
+            logger.info("\(line(job))")
         }
         jobLines = lines
     }

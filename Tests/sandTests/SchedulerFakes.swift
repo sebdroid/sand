@@ -210,7 +210,9 @@ final class SchedulerFixture: Sendable {
         imageRefresh: ImageRefreshCoordinator? = nil,
         coreSource: String = "",
         toolCacheBuilds: ToolCacheBuilds? = nil,
-        parking: Bool = false
+        parking: Bool = false,
+        sharedHost: FakeVMHost? = nil,
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -220,7 +222,7 @@ final class SchedulerFixture: Sendable {
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)
         lines = try LogLines()
 
-        host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
+        host = sharedHost ?? FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         sessions = Sessions(log: log)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
@@ -253,7 +255,7 @@ final class SchedulerFixture: Sendable {
             ToolCacheBuildPlacer(
                 builds: builds, bases: ToolCacheBuildPlacer.bases(routes: routes), slots: slots, memory: memory, hostLive: hostLive, hostDisk: hostDisk,
                 tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk), guestDetector: GuestOSDetector(tartHome: tartHome), clock: manual.clock,
-                logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: lines.sink)
+                limitRefusals: limitRefusals, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: lines.sink)
             )
         }
         self.placer = placer

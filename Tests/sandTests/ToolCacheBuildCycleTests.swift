@@ -319,7 +319,7 @@ struct ToolCacheBuildCycleTests {
         let rig = try CycleRig(toolCache: .init(actions: .init(remove: ["github/codeql-action"])))
         let prepared = try await rig.cycle().prepare(previous: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: prepared.share.path).sorted()
-        #expect(names == ["action-versions.tar.gz", "actions.tsv", "archives.sha256", "files.sha256", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
+        #expect(names == ["action-versions.tar.gz", "actions.tsv", "archives.sha256", "files.sha256", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz", "share-check"])
         let planText = try String(contentsOf: prepared.share.appendingPathComponent("plan.tsv"), encoding: .utf8)
         #expect(planText.split(separator: "\n").first == "setup\tnode\t22.23.5\tnode-22.23.5-darwin-arm64.tar.gz\tNode")
         #expect(planText.split(separator: "\n").last == "ruby\tRuby\t3.4.7\truby-3.4.7-darwin-arm64.tar.gz\tRuby")

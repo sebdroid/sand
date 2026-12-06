@@ -288,6 +288,8 @@ struct GuestSSHSetup: Sendable {
                 return nil
             case .stopped:
                 return "stopped"
+            case .suspended:
+                return "suspended"
             case .missing:
                 return "not listed"
             }

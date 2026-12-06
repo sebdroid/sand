@@ -27,6 +27,7 @@ struct Tart: Sendable {
         case missing
         case stopped
         case running
+        case suspended
     }
     struct ListedVM: Sendable, Equatable {
         let name: String
@@ -72,6 +73,8 @@ struct Tart: Sendable {
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
         var disks: [Disk] = []
+        // tart run --suspendable, which tart suspend needs and which a resume repeats.
+        var suspendable = false
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -167,6 +170,9 @@ struct Tart: Sendable {
         if options.nested {
             arguments.append("--nested")
         }
+        if options.suspendable {
+            arguments.append("--suspendable")
+        }
         if let rootDiskOpts = options.rootDiskOpts {
             arguments.append("--root-disk-opts=\(rootDiskOpts)")
         }
@@ -231,6 +237,11 @@ struct Tart: Sendable {
         _ = try await run(arguments: arguments, wait: true)
     }
 
+    // Tart saves the VM's state to disk and its tart run ends; the next tart run of it restores that state.
+    func suspend(name: String) async throws {
+        _ = try await run(arguments: ["suspend", name], wait: true)
+    }
+
     func delete(name: String) async throws {
         _ = try await run(arguments: ["delete", name], wait: true)
     }
@@ -243,7 +254,7 @@ struct Tart: Sendable {
         guard let vm = try await list().first(where: { $0.name == name }) else {
             return .missing
         }
-        return vm.running ? .running : .stopped
+        return vm.running ? .running : vm.suspended ? .suspended : .stopped
     }
 
     func list() async throws -> [ListedVM] {

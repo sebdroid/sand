@@ -30,9 +30,19 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
     var stepSeconds: [String: Int] = [:]
     // The report lines of each finished step, which a build picked up uses in place of steps it does not run again.
     var stepReports: [String: String] = [:]
+    var suspended = false
+    var suspendedAt: Date?
     var suspends = 0
+    var guestClockSetSeconds: [Double] = []
     var guestAddress: String?
     var addressChanges = 0
+    // The interface of the builder's default route at its boot, which the macOS fallback renewal names.
+    var guestInterface: String?
+    // The share a suspended builder has mounted, which a resume mounts again: its folder on the Mac, the value of its
+    // share-check file, and where the prepare step found it in the guest.
+    var share: String?
+    var shareCheck: String?
+    var sharePath: String?
     var startedAt: Date
     var downloadSeconds: Double
     // From the empty image on, without time suspended.
@@ -56,9 +66,10 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
         return try? OnDemandStateStore.decoder().decode(ToolCacheBuildRecord.self, from: data)
     }
 
+    // Owner only, as the share is: where host keys are not pinned, the check value is what tells a resumed builder apart.
     func write(to path: String, calls: StateFileCalls = .system) throws {
         let data = try OnDemandStateStore.encoder().encode(self)
-        try StateFile.replace(path, with: data, in: URL(fileURLWithPath: path).deletingLastPathComponent(), calls: calls, fileMode: 0o644, prepareDirectory: false)
+        try StateFile.replace(path, with: data, in: URL(fileURLWithPath: path).deletingLastPathComponent(), calls: calls, fileMode: 0o600, prepareDirectory: false)
     }
 
     static func remove(_ path: String) {
@@ -70,9 +81,11 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
 
 // The record of the build in progress, which its steps update and its end reads, whichever task ends it.
 final class ToolCacheBuildRecordWriter: Sendable {
+    typealias State = (record: ToolCacheBuildRecord?, since: ContinuousClock.Instant?, before: Double)
+
     let path: String
     private let clock: @Sendable () -> ContinuousClock.Instant
-    private let state: Mutex<(record: ToolCacheBuildRecord?, since: ContinuousClock.Instant, before: Double)>
+    private let state: Mutex<State>
 
     init(path: String, clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.path = path
@@ -110,14 +123,39 @@ final class ToolCacheBuildRecordWriter: Sendable {
         ToolCacheBuildRecord.remove(path)
     }
 
+    // While the builder is suspended its running time stands still.
+    func pause() {
+        let now = clock()
+        state.withLock {
+            if let since = $0.since {
+                $0.before += ToolCacheBuildCycle.seconds(now - since)
+                $0.since = nil
+            }
+        }
+    }
+
+    func resume() {
+        let now = clock()
+        state.withLock {
+            if $0.since == nil {
+                $0.since = now
+            }
+        }
+    }
+
     // Seconds from the empty image to now, as the lock file takes them.
     var runningSeconds: Double {
         let now = clock()
-        return state.withLock { $0.before + ToolCacheBuildCycle.seconds(now - $0.since) }
+        return state.withLock { Self.running($0, now: now) }
     }
 
-    private func save(_ state: inout (record: ToolCacheBuildRecord?, since: ContinuousClock.Instant, before: Double)) throws {
-        state.record?.runningSeconds = state.before + ToolCacheBuildCycle.seconds(clock() - state.since)
+    private static func running(_ state: State, now: ContinuousClock.Instant) -> Double {
+        state.before + (state.since.map { ToolCacheBuildCycle.seconds(now - $0) } ?? 0)
+    }
+
+    private func save(_ state: inout State) throws {
+        let running = Self.running(state, now: clock())
+        state.record?.runningSeconds = running
         try state.record?.write(to: path)
     }
 }

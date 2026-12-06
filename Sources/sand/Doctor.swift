@@ -56,12 +56,15 @@ struct Doctor: AsyncParsableCommand {
         }
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let parks = DoctorParks(stateDirectory: stateDirectory)
+        let tartVersion = missing.isEmpty ? await SSHVerifyCheck.tartVersion(SystemProcessRunner()) : nil
         if jobs {
             let session = GitHubTransport.makeDemandSession()
-            issues += await checkConfig(location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), parks: parks, report: report)
+            issues += await checkConfig(
+                location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), parks: parks, tartVersion: tartVersion, report: report
+            )
             session.finishTasksAndInvalidate()
         } else {
-            issues += await checkConfig(location, parks: parks, report: report)
+            issues += await checkConfig(location, parks: parks, tartVersion: tartVersion, report: report)
         }
         return issues
     }
@@ -87,6 +90,7 @@ struct Doctor: AsyncParsableCommand {
         jobs: JobCheck? = nil,
         toolCacheDisk: ToolCacheDisk = ToolCacheDisk(detector: GuestOSDetector()),
         parks: DoctorParks? = nil,
+        tartVersion: String? = nil,
         report: (String) -> Void = { _ in }
     ) async -> [ConfigValidationIssue] {
         parks?.lines.forEach(report)
@@ -103,7 +107,8 @@ struct Doctor: AsyncParsableCommand {
             let builds = ToolCacheDoctor(
                 disk: toolCacheDisk,
                 stateDirectory: jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
-                diskReserve: Int64(reserve)
+                diskReserve: Int64(reserve),
+                tartVersion: tartVersion
             ).report(config)
             builds.lines.forEach { report("- \($0)") }
             ToolCacheDoctor.unownedLines(config).forEach { report("- \($0)") }

@@ -283,6 +283,7 @@ final class OnDemandFixture: Sendable {
     let tracker: TrackedRunner
     let runner: OnDemandRunner
     let job: QueuedJob
+    let limitRefusals: MacOSLimitRefusals
     // The Tart home the VM's guest detector reads, where the source image's config.json goes.
     let detectorHome: URL
     private let healthy = HealthFlag()
@@ -304,8 +305,10 @@ final class OnDemandFixture: Sendable {
         facts: ImageFactsStore? = nil,
         trees: RunnerTreeFiles? = nil,
         runnerVersionResolver: GitHubRunnerVersionResolver? = nil,
-        logSink: LogFileSink? = nil
+        logSink: LogFileSink? = nil,
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
     ) async throws {
+        self.limitRefusals = limitRefusals
         let directory = TemporaryFolders.path("on-demand")
         let cache = try cache ?? verifiedRunnerCache(in: directory)
         detectorHome = directory.appendingPathComponent("tart")
@@ -343,7 +346,7 @@ final class OnDemandFixture: Sendable {
             stopAfter: nil,
             healthCheck: Config.HealthCheck(command: Self.healthCommand, interval: 0.01, delay: healthCheckDelay)
         )
-        let lifecycle = VMLifecycle(
+        var lifecycle = VMLifecycle(
             tart: tart,
             config: config,
             imageRefresh: nil,
@@ -359,6 +362,7 @@ final class OnDemandFixture: Sendable {
             logger: logSink.map { Logger(label: "host.\(Self.vm)", minimumLevel: .debug, sink: $0) } ?? logger,
             vmLogger: logger
         )
+        lifecycle.limitRefusals = limitRefusals
 
         store = try OnDemandStateStore.open(directory: directory.appendingPathComponent("sand"), calls: stateCalls)
         records = OnDemandRecords(store: store, state: OnDemandState(pid: getpid()), logger: logger)

@@ -193,6 +193,8 @@ struct ToolCacheLeftovers: Sendable {
         case .claims: builder?.suspended == true ? record : nil
         }
         let kept = claimed.flatMap { FileManager.default.fileExists(atPath: $0.newImage) ? $0 : nil }
+        // A suspended builder has its share mounted, and a resume mounts the same folder again.
+        let keptShare = builder?.suspended == true ? kept?.share : nil
         if let builder, !(builder.suspended && kept != nil) {
             if builder.running {
                 try? await tart.stop(name: vm, timeout: 0)
@@ -217,7 +219,7 @@ struct ToolCacheLeftovers: Sendable {
                 if unlink(path) == 0 {
                     removed.append("file \(path)")
                 }
-            } else if files.isShare(name) {
+            } else if files.isShare(name), path != keptShare {
                 if (try? FileManager.default.removeItem(atPath: path)) != nil {
                     removed.append("folder \(path)")
                 }
@@ -229,6 +231,9 @@ struct ToolCacheLeftovers: Sendable {
         }
         if !removed.isEmpty {
             logger.info("tool cache build: removed what a stopped build left: \(removed.joined(separator: ", "))")
+        }
+        if keep == .claims, let kept, builder?.suspended == true {
+            logger.info("tool cache build: the builder VM \(vm) stays suspended with \(kept.newImage) and its build record; the next sand run resumes it, or removes it when its config no longer builds \(image)")
         }
         return removed
     }
@@ -304,7 +309,7 @@ struct ToolCacheLeftovers: Sendable {
                 logger.info("tool cache build: removed the builder VM \(vm.name), which no image sand knows of uses")
             }
         }
-        for vm in listed ?? [] where vm.name.hasPrefix(ImageFactsBoot.prefix) {
+        for vm in listed ?? [] where vm.name.hasPrefix(ImageFactsBoot.prefix) || vm.name.hasPrefix(ToolCacheSuspension.probePrefix) {
             guard let held = ImageFactsBootLock.acquire(root: root, vm: vm.name) else {
                 continue
             }
@@ -312,8 +317,10 @@ struct ToolCacheLeftovers: Sendable {
                 try? await tart.stop(name: vm.name, timeout: 0)
             }
             if (try? await tart.delete(name: vm.name)) != nil {
-                logger.info("tool cache build: removed the facts boot VM \(vm.name), which a stopped sand left")
+                let what = vm.name.hasPrefix(ImageFactsBoot.prefix) ? "facts boot" : "suspension probe"
+                logger.info("tool cache build: removed the \(what) VM \(vm.name), which a stopped sand left")
             }
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("probe", isDirectory: true).appendingPathComponent(vm.name, isDirectory: true))
             held.release()
         }
         return busy

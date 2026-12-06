@@ -5,13 +5,15 @@ import Foundation
 // from plan.tsv and actions.tsv in the read-only share sand made, which the prepare step copies onto the builder's own
 // disk for every later step. Every outside effect comes from a variable with a default, so a test can point the script
 // at a folder of its own: SAND_TCB_ROOT prefixes every absolute path, and sudo, diskutil, mdutil, plutil, mount, df,
-// stat, mount_virtiofs and the waits can be replaced.
+// stat, mount_virtiofs, route and the waits can be replaced.
 enum ToolCacheBuilderGuest {
     static let shareName = "sand-tool-cache-build"
     // In the share: the SHA-256 of each of its files and of each file the archive step lays out, and that step's lines.
     static let filesList = "files.sha256"
     static let archivesList = "archives.sha256"
     static let actionsList = "actions.tsv"
+    // A random value sand checks the guest's view of the share against after a resume.
+    static let shareCheck = "share-check"
 
     static func volume(for name: String) -> String {
         "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
@@ -169,11 +171,14 @@ MOUNT=${SAND_TCB_MOUNT:-mount}
 DF=${SAND_TCB_DF:-df}
 STAT=${SAND_TCB_STAT:-stat}
 MOUNT_VIRTIOFS=${SAND_TCB_MOUNT_VIRTIOFS:-mount_virtiofs}
+ROUTE=${SAND_TCB_ROUTE:-route}
 SHARE_WAIT=${SAND_TCB_SHARE_WAIT:-30}
 VOLUME_WAIT=${SAND_TCB_VOLUME_WAIT:-180}
 VERIFY_WAIT=${SAND_TCB_VERIFY_WAIT:-\#(Int(verifyWait))}
 MIN_FREE_KB=${SAND_TCB_MIN_FREE_KB:-3906250}
 SHARED="$R/Volumes/My Shared Files"
+# Where the guest has the share, which a resume mounts again.
+SHARE_AT="/Volumes/My Shared Files"
 IN=$HOME/.sand-tcb/in
 V=$R/Volumes/$VOLUME_NAME
 TC=$V/hostedtoolcache
@@ -205,6 +210,7 @@ mk() {
 copy_share() {
   if [ ! -d "$SHARED" ]; then
     SHARED=$HOME/.sand-tcb/share
+    SHARE_AT=$SHARED
     mkdir -p "$SHARED" || stop 7 "cannot make $SHARED"
     if [ ! -f "$SHARED/sand-tool-cache-build/files.sha256" ]; then
       "$MOUNT_VIRTIOFS" -r com.apple.virtio-fs.automount "$SHARED" > /dev/null 2>&1 \
@@ -261,6 +267,8 @@ prepare() {
   say "macos $(sw_vers -productVersion 2> /dev/null || echo unknown)"
   say "spotlight ${spotlight:-unknown}"
   say "free root_kb=${free:-0} volume_kb=$(free_kb "$V")"
+  say "share $SHARE_AT"
+  say "interface $("$ROUTE" -n get default 2> /dev/null | awk '/interface:/ { print $2; exit }')"
 }
 
 plan_line() {

@@ -320,10 +320,23 @@ struct RunSetup: Sendable {
                 environment: ToolCacheBuildEnvironment(
                     processRunner: processRunner, guestDetector: guestDetector, imageRefresh: imageRefresh, http: http,
                     attachment: toolCacheAttachment, sshFiles: sshFiles, pullGate: hostDisk, diskReserve: Int64(hostDisk?.limit.reserveBytes ?? 0),
-                    configPath: configPath, facts: runnerCache.facts, logger: makeLogger("sand.tool-cache")
+                    configPath: configPath, facts: runnerCache.facts,
+                    suspension: ToolCacheSuspension.Setup(
+                        store: .standard(root: ToolCacheGuard.root(stateDirectory: stateDirectory)), host: ToolCacheSuspension.Host(processRunner: processRunner),
+                        tartHome: guestDetector.tartHome
+                    ),
+                    logger: makeLogger("sand.tool-cache")
                 ),
                 stateDirectory: stateDirectory
             )
+        }
+        // A config that builds no tool cache still removes what an earlier one left, a suspended builder included.
+        let toolCacheRoot = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        if toolCacheHTTP != nil, toolCacheBuilds == nil, FileManager.default.fileExists(atPath: toolCacheRoot.path) {
+            await ToolCacheLeftovers(
+                root: toolCacheRoot, tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand")), attachment: toolCacheAttachment,
+                logger: makeLogger("sand.tool-cache")
+            ).cleanAll(listed: nil)
         }
         let toolCachePlacer = toolCacheBuilds.map { builds in
             ToolCacheBuildPlacer(

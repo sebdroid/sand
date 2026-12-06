@@ -286,6 +286,7 @@ private final class BuilderTree {
             "SAND_TCB_SHARE_WAIT": "0",
             "SAND_TCB_VOLUME_WAIT": "0",
             "SAND_TCB_MIN_FREE_KB": "1000",
+            "SAND_TCB_ROUTE": "/usr/bin/true",
         ]
         if let line {
             environment["SAND_TCB_LINE"] = String(line)
@@ -333,6 +334,20 @@ struct ToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB user \(NSUserName()) uid=\(getuid()) gid=\(getgid())"))
         #expect(result.has("SAND_TCB spotlight Indexing disabled."))
         #expect(!t.recordedCalls.contains { $0.contains("resizeContainer") })
+    }
+
+    // A resume mounts the share again where the guest has it, and the macOS fallback renewal names the interface.
+    @Test func prepareSaysWhereTheShareIsAndTheDefaultRoutesInterface() async throws {
+        let t = try BuilderTree()
+        let route = t.root.appendingPathComponent("stubs/route")
+        try t.file(route, "#!/bin/sh\n[ \"$*\" = '-n get default' ] || exit 1\nprintf '   route to: default\\n  interface: en7\\n'\n", executable: true)
+        t.extraEnvironment["SAND_TCB_ROUTE"] = route.path
+
+        let result = try await t.run("prepare")
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.has("SAND_TCB share /Volumes/My Shared Files"))
+        #expect(result.has("SAND_TCB interface en7"))
     }
 
     @Test func withoutSudoTheBuildStopsWith13() async throws {
@@ -455,6 +470,7 @@ struct ToolCacheBuilderScriptTests {
         let result = try await t.run("prepare", mountVirtiofs: "cp -R '\(staged.path)' \"$3/\"")
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(t.recordedCalls.contains("mount_virtiofs -r com.apple.virtio-fs.automount \(own.path)"))
+        #expect(result.has("SAND_TCB share \(own.path)"))
         #expect(t.exists(t.copy.appendingPathComponent("node-24.23.0-darwin-arm64.tar.gz")))
     }
 
