@@ -546,7 +546,8 @@ struct RunnerShareTests {
             logSink: nil,
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
-            guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+            guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
+            budget: RunBudget(limit: 1)
         )
     }
 
@@ -575,30 +576,14 @@ struct RunnerShareTests {
     }
 
     @Test func doctorNeedsTarOnlyWithTheShareOn() throws {
-        func config(share: Bool?) -> Config {
-            Config(runners: [Config.RunnerConfig(
-                name: "runner-1",
-                vm: Config.VM(
-                    source: .init(type: .local, image: nil, name: "golden"),
-                    hardware: nil,
-                    mounts: [],
-                    runnerCache: share == true ? .linked : .copy, runnerCacheFolder: "/tmp/sand-cache",
-                    run: .default,
-                    diskSizeGb: nil,
-                    ssh: .standard
-                ),
-                provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "runner-1", extraLabels: nil)),
-                preRun: nil,
-                postRun: nil,
-                stopAfter: 1,
-                healthCheck: nil
-            )])
+        func config(share: Bool) throws -> Config {
+            try ConfigYAML.load(ConfigYAML.githubWarm(vm: "{ source: { type: local, name: golden }, runnerCache: \(share ? "linked" : "copy") }"))
         }
 
-        #expect(Doctor.checkRunnerShare(config(share: true), tar: "/nonexistent/tar") == [
+        #expect(Doctor.checkRunnerShare(try config(share: true), tar: "/nonexistent/tar") == [
             .init(severity: .error, message: "vm.runnerCache: linked unpacks the runner on this Mac with /nonexistent/tar, which is missing or not executable.")
         ])
-        #expect(Doctor.checkRunnerShare(config(share: false), tar: "/nonexistent/tar").isEmpty)
-        #expect(Doctor.checkRunnerShare(config(share: true)).isEmpty)
+        #expect(Doctor.checkRunnerShare(try config(share: false), tar: "/nonexistent/tar").isEmpty)
+        #expect(Doctor.checkRunnerShare(try config(share: true)).isEmpty)
     }
 }

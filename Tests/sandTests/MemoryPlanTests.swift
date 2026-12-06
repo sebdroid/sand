@@ -114,20 +114,18 @@ struct MemoryPlanTests {
         func sixes(_ top: String = "") throws -> Config {
             try Config.load(path: writeTempFile(contents: """
                 \(top)
-                runners:
-                  - name: a
-                    vm: { source: { type: local, name: golden }, guest: macos, hardware: { ramGb: 6 } }
-                    provisioner: { type: script, config: { run: "true" } }
-                  - name: b
-                    vm: { source: { type: local, name: golden }, guest: macos, hardware: { ramGb: 6 } }
-                    provisioner: { type: script, config: { run: "true" } }
+                runnerTypes:
+                  - { name: six, vm: { source: { type: local, name: golden }, guest: macos, hardware: { ramGb: 6 } } }
+                script:
+                  - { name: a, runnerType: six, run: "true" }
+                  - { name: b, runnerType: six, run: "true" }
                 """).path)
         }
         let mac16 = HostFacts(physicalMb: 16384)
 
         let live = try plan(try sixes(), on: mac16, outsideMb: 2560)
         let warning = live.startLines().first { $0.level == .warning }?.text
-        #expect(warning?.hasPrefix("warm VMs (a, b) need 12.6 GB, more than the 11.5 GB for guests on this Mac (16 GB less 2.5 GB in use outside sand's guests less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and b waits for memory.") == true)
+        #expect(warning?.hasPrefix("warm VMs (a-1, b-1) need 12.6 GB, more than the 11.5 GB for guests on this Mac (16 GB less 2.5 GB in use outside sand's guests less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and b-1 waits for memory.") == true)
 
         let onDemand = try plan(try sixes("host: { memory: { liveCheck: onDemand } }"), on: mac16, outsideMb: 2560)
         #expect(onDemand.crowdedWarm == nil)
@@ -136,14 +134,11 @@ struct MemoryPlanTests {
     @Test func aWarmVMThatAloneNeedsMoreThanTheBudgetIsSaidNeverToBoot() throws {
         try size("ghcr.io/acme/big:latest", mb: 32768)
         let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: big
-                vm: { source: { type: oci, image: ghcr.io/acme/big:latest }, guest: macos }
-                provisioner: { type: script, config: { run: "true" } }
+            \(ConfigYAML.script("big", vm: "{ source: { type: oci, image: ghcr.io/acme/big:latest }, guest: macos }"))
             """).path)
 
         let crowded = try plan(config).crowdedWarm
-        #expect(crowded == "warm VMs (big) need 33.6 GB, more than the 22 GB for guests on this Mac (24 GB less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and big never boots, since alone it needs more than the 22 GB for guests. Give them vm.hardware.ramGb: 20, or set host.memory: unlimited.")
+        #expect(crowded == "warm VMs (big-1) need 33.6 GB, more than the 22 GB for guests on this Mac (24 GB less host.memory.reserve 2 GB); sand run boots them in config order while they fit, and big-1 never boots, since alone it needs more than the 22 GB for guests. Give them vm.hardware.ramGb: 20, or set host.memory: unlimited.")
     }
 
     @Test func liveCheckOffLeavesTheOutsideUseOutOfThePlan() throws {
