@@ -643,7 +643,7 @@ struct Runner: Sendable {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not installing the runner")
                 }
                 attempt.enter(.installRunner)
-                let install = try await lifecycle.installRunner(ssh: ssh, share: share)
+                let install = try await lifecycle.installRunner(name: name, ssh: ssh, share: share)
                 if let drain, !(await drain.beginRegistering(registrationToken == nil ? .jit : .token)) {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not registering")
                 }

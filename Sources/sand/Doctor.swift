@@ -236,7 +236,7 @@ struct Doctor: AsyncParsableCommand {
     private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let fileManager = FileManager.default
-        let vms = config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
+        let vms = (config.runners.filter { $0.provisioner.type == .github }.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { $0.runnerCache != .off }
         for hostPath in ConfigValidator.unique(vms.map { $0.runnerCacheFolder.trimmingCharacters(in: .whitespacesAndNewlines) }) {
             guard !hostPath.isEmpty else { continue }
             var isDirectory: ObjCBool = false

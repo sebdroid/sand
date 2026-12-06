@@ -94,7 +94,7 @@ struct OnDemandRunner: Sendable {
                 await events.healthCheckFailed(message)
             }
             stage = "install runner"
-            let install = try await lifecycle.installRunner(ssh: ssh, share: share)
+            let install = try await lifecycle.installRunner(name: vm, ssh: ssh, share: share)
             if !install.assembled {
                 stage = "extract"
                 if case let .failed(error) = await lifecycle.runCommands(provisioner.extractCommands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: .ignored) {

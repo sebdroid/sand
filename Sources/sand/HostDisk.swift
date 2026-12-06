@@ -148,7 +148,7 @@ actor HostDisk {
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
         let paths = (warm + onDemand).flatMap { vm -> [String] in
             let built = vm.toolCache.flatMap { $0.builds ? $0.activeImage.map(ToolCacheFiles.init) : nil }
-            return [vm.runnerCacheFolder, vm.toolCache?.activeImage, built?.downloads.path, built?.template].compactMap { $0 }
+            return [vm.runnerCache == .off ? nil : vm.runnerCacheFolder, vm.toolCache?.activeImage, built?.downloads.path, built?.template].compactMap { $0 }
         }
         return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
     }

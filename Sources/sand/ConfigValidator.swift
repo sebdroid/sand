@@ -174,7 +174,7 @@ final class ConfigValidator {
 
     static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
         let vms = runners.filter { $0.provisioner.type == .github }.map(\.vm) + types.compactMap(\.vm)
-        return vms.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
+        return vms.filter { $0.runnerCache != .off }.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
     }
 
     // The runner cache is one folder per Mac. vm.cache.host still names it for one release, so long as every VM agrees.
