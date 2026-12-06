@@ -40,6 +40,7 @@ struct Runner: Sendable {
     let macOSSlots: MacOSSlots?
     let memory: MemoryBudget?
     let hostLive: HostLive?
+    let hostDisk: HostDisk?
     let observer: RunnerObserver?
     let drain: WarmDrainHandle?
     let leftovers: WarmLeftovers?
@@ -115,6 +116,7 @@ struct Runner: Sendable {
         macOSSlots: MacOSSlots? = nil,
         memory: MemoryBudget? = nil,
         hostLive: HostLive? = nil,
+        hostDisk: HostDisk? = nil,
         guestDetector: GuestOSDetector = GuestOSDetector(),
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
@@ -142,6 +144,7 @@ struct Runner: Sendable {
         self.macOSSlots = macOSSlots
         self.memory = memory
         self.hostLive = hostLive
+        self.hostDisk = hostDisk
         self.observer = observer
         self.drain = drain
         self.leftovers = leftovers
@@ -201,6 +204,7 @@ struct Runner: Sendable {
     private func releaseHolds() async {
         await macOSSlots?.release(.warm(vmName))
         await memory?.release(.warm(vmName))
+        await hostDisk?.forget(vmName)
     }
 
     // A drained iteration counts as no run, so stopAfter counts only runs that completed, here or before a reload.
@@ -392,6 +396,7 @@ struct Runner: Sendable {
         } catch let never as MemoryNeverFits {
             throw WarmParked(line: "\(vmName) needs \(MemoryText.describe(never.needMb)), more than the \(MemoryText.describe(never.budgetMb)) for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")
         }
+        try await hostDisk?.waitForBoot(vmName, runnerCache: config.vm.cache?.hostPath, logger: logger)
     }
 
     private func memorySize() throws -> Int {
@@ -410,12 +415,28 @@ struct Runner: Sendable {
     // A pull that keeps failing would otherwise hold every on-demand boot back for as long as it fails.
     private func prepareSource() async throws {
         do {
-            try await lifecycle.prepareSource()
+            try await prepareWhenThereIsRoom()
         } catch {
             if !(error is CancellationError), !Task.isCancelled, let memory, await memory.forgetUnknownSize(vmName) {
                 logger.warning("cannot pull the image of \(vmName), so its memory size stays unknown and on-demand VMs no longer wait for it; set vm.hardware.ramGb on \(vmName) to count it from the start")
             }
             throw error
+        }
+    }
+
+    // A pull that would leave less than host.disk.reserve free starts nothing; the entry reads the disk again every
+    // 15 seconds and logs once.
+    private func prepareWhenThereIsRoom() async throws {
+        while true {
+            do {
+                try await lifecycle.prepareSource()
+                return
+            } catch let refused as PullRefused {
+                guard let hostDisk else {
+                    throw refused
+                }
+                try await hostDisk.waitForPull(config.vm.source.resolvedSource, logger: logger)
+            }
         }
     }
 
@@ -589,6 +610,7 @@ struct Runner: Sendable {
                     commands = provisioner.jitScript(encodedJITConfig: secret, assembled: install.assembled)
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
+                await hostDisk?.settle(vmName)
                 await report(.started(runnerName: runnerName))
                 var listening: (@Sendable () async -> Void)?
                 if idLookup != nil {

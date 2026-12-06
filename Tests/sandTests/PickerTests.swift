@@ -1381,3 +1381,68 @@ struct PickerLiveMemoryTests {
         #expect(pick(routes: routes, jobs: jobs, memory: memory(free: 0)).waiting.first?.key == nil)
     }
 }
+
+private func diskView(free: Int, reserve: Int = DiskLimit.defaultReserveBytes, use: Int? = nil, taken: Int = 0, shortCaches: [String: DiskView.CacheVolume] = [:]) -> DiskView {
+    DiskView(volume: "/System/Volumes/Data", freeBytes: free, reserveBytes: reserve, shortCacheVolumes: shortCaches, useBytes: use, takenBytes: taken, holdings: DiskHoldings(imagesBytes: taken))
+}
+
+private func pickWithDisk(routes: [PickerRoute], jobs: [PickerJob], runners: [PickerRunner] = [], disk: DiskView?) -> PickerDecision {
+    Picker.pick(PickerInput(
+        now: now,
+        date: date,
+        routes: routes,
+        jobs: jobs,
+        runners: runners,
+        macOSHolders: [],
+        freeMacOSSlots: 2,
+        bootDelays: [:],
+        typeBackoffs: [:],
+        registrationBackoffs: [:],
+        blockedScopes: [:],
+        notBefore: [:],
+        busyRunnerNames: [],
+        canRecord: true,
+        disk: disk
+    ))
+}
+
+struct PickerDiskTests {
+    private let gib = DiskLimit.bootAllowanceBytes
+
+    @Test func theFloorLetsOneBootThroughAndHoldsTheSecondInTheSamePassWithNoHeadAndNoStops() {
+        let jobs = [linuxJob(1, route: 0, age: 90), linuxJob(2, route: 0, age: 60), linuxJob(3, route: 1, age: 30)]
+        let runners = [runner("ubuntu-od9", route: 1, idle(for: 300))]
+        let decision = pickWithDisk(routes: [linux(0), linux(1, type: 2)], jobs: jobs, runners: runners, disk: diskView(free: DiskLimit.defaultReserveBytes + gib + gib / 2))
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(reason(decision, job: 2) == "needs 1.1 GB of disk to boot ubuntu on work (route 0), but /System/Volumes/Data has 5.5 GB free and host.disk.reserve 5 GB stays free; sand deletes nothing, see sand doctor")
+        #expect(decision.waiting.first { $0.jobID == 2 }?.key == "diskFloor /System/Volumes/Data false")
+        #expect(decision.stops.allSatisfy { $0.kind == .idleTimeout })
+    }
+
+    @Test func aRunnerCacheVolumeThatIsShortHoldsOnlyItsRoutes() {
+        let other = linux(1, type: 2)
+        var cached = linux(0)
+        cached.runnerCache = "/Volumes/Cache/runner"
+        let disk = diskView(free: 100 * gib, shortCaches: ["/Volumes/Cache/runner": .init(volume: "/Volumes/Cache", freeBytes: 4_200_000_000)])
+        let decision = pickWithDisk(routes: [cached, other], jobs: [linuxJob(1, route: 0, age: 90), linuxJob(2, route: 1, age: 60)], disk: disk)
+
+        #expect(decision.boots.map(\.job.id) == [2])
+        #expect(reason(decision, job: 1) == "needs 1.1 GB of disk to boot ubuntu on work (route 0), but /Volumes/Cache has 4.2 GB free for the runner cache and host.disk.reserve 5 GB stays free; sand deletes nothing, see sand doctor")
+    }
+
+    @Test func aBudgetShortfallIsAWaitThatNamesWhatSandTakes() {
+        let decision = pickWithDisk(routes: [linux(0)], jobs: [linuxJob(1, route: 0, age: 90), linuxJob(2, route: 0, age: 60)], disk: diskView(free: 100 * gib, use: 40 * gib, taken: 38 * gib + gib / 2))
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(reason(decision, job: 2) == "needs 1.1 GB of disk for ubuntu on work (route 0), but sand takes 42.4 GB of the 42.9 GB host.disk.use allows (cached images 41.3 GB, VMs 0 GB, caches 0 GB)")
+        #expect(decision.waiting.first { $0.jobID == 2 }?.key == "diskBudget")
+    }
+
+    @Test func withoutADiskLimitNothingChanges() {
+        let jobs = [linuxJob(1, route: 0, age: 90), linuxJob(2, route: 0, age: 60)]
+
+        #expect(pickWithDisk(routes: [linux(0)], jobs: jobs, disk: nil).boots.map(\.job.id) == [1, 2])
+        #expect(pickWithDisk(routes: [linux(0)], jobs: jobs, disk: diskView(free: 100 * gib)).boots.map(\.job.id) == [1, 2])
+    }
+}

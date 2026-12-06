@@ -420,3 +420,80 @@ struct WarmLiveMemoryTests {
         #expect(log.count("tart clone") == 0)
     }
 }
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct WarmDiskTests {
+    private let lines: LogLines
+    private let tartHome = TemporaryFolders.path("tart")
+    private let gib = DiskLimit.bootAllowanceBytes
+
+    init() throws {
+        lines = try LogLines()
+    }
+
+    private func runner(_ host: FakeVMHost, disk: HostDisk, source: Config.VMSource = .init(type: .local, image: nil, name: "golden")) -> Runner {
+        let tart = Tart(processRunner: host, logger: quiet, pullGate: disk)
+        let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux")
+        let config = Config.RunnerConfig(
+            name: host.vmName,
+            vm: vm,
+            provisioner: .init(type: .script, script: .init(run: "run-\(host.vmName)"), github: nil),
+            preRun: nil,
+            postRun: nil,
+            stopAfter: 1,
+            healthCheck: nil
+        )
+        return Runner(
+            tart: tart,
+            github: nil,
+            provisioner: GitHubProvisioner(),
+            runnerVersionResolver: GitHubRunnerVersionResolver(),
+            runnerCache: RunnerCache(),
+            config: config,
+            shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
+            control: RunnerControl(),
+            vmName: host.vmName,
+            logLabel: host.vmName,
+            logLevel: .info,
+            logSink: lines.sink,
+            sshRetryDelays: [],
+            sshWaitInterval: 0.001,
+            hostDisk: disk,
+            guestDetector: GuestOSDetector(tartHome: tartHome)
+        )
+    }
+
+    @Test func aWarmEntryWaitsOnTheFloorWithoutCloningAndBootsWhenSpaceReturns() async throws {
+        let reading = FakeDiskReading(freeBytes: 4 * gib)
+        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome, recheck: .milliseconds(20))
+        let log = EventLog()
+        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), disk: disk)] in try await runner.run() }
+
+        try await waitUntil("the wait") { lines.count("waiting for disk: /System/Volumes/Data has 4.3 GB free and host.disk.reserve 5 GB stays free") == 1 }
+        #expect(log.count("tart clone") == 0)
+
+        reading.set(freeBytes: 50 * gib)
+        try await waitUntil("the boot") { log.count("tart clone") == 1 }
+        _ = try await work.value
+        #expect(lines.count("waiting for disk") == 1)
+        #expect(await disk.view().freeBytes == 50 * gib)
+    }
+
+    @Test func aWarmEntryWhoseFirstPullTheFloorRefusesWaitsAndPullsOnceItFits() async throws {
+        let image = "ghcr.io/acme/ubuntu:latest"
+        let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes)
+        let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome, recheck: .milliseconds(20))
+        let log = EventLog()
+        let host = FakeVMHost(vmName: "a", log: log)
+        host.cacheOCI([])
+        let work = Task { [runner = runner(host, disk: disk, source: .init(type: .oci, image: image, name: nil))] in try await runner.run() }
+
+        try await waitUntil("the refusal") { lines.count("not pulling \(image) yet") == 1 }
+        #expect(log.count("tart pull") == 0)
+
+        reading.set(freeBytes: 50 * gib)
+        try await waitUntil("the pull and the boot") { log.count("tart pull") == 1 && log.count("tart clone") == 1 }
+        _ = try await work.value
+        #expect(lines.count("not pulling") == 1)
+    }
+}

@@ -93,3 +93,6 @@ host:
     use: 85%
     reserve: 2GB
     liveCheck: onDemand
+  disk:
+    use: 200GB
+    reserve: 5GB

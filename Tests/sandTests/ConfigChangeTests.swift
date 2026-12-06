@@ -235,6 +235,7 @@ import Yams
         pollInterval: 1m
         host:
           memory: { use: 20GB, reserve: 2GB, liveCheck: onDemand }
+          disk: { use: 40%, reserve: 5GB }
         defaults:
           vm:
         \(vm(indent: 4))
@@ -363,7 +364,7 @@ import Yams
     ]
 
     // Each can be the word unlimited in place of its map.
-    static let hostResources = ["memory"]
+    static let hostResources = ["memory", "disk"]
 
     static func node(at path: ArraySlice<Step>, in node: Node?) -> Node? {
         guard let step = path.first else {
@@ -510,9 +511,10 @@ import Yams
     @Test func theBaseSetsEveryKeyUnderHost() throws {
         let host = try #require(try Config.load(data: Data(Self.base.utf8)).host)
         #expect(host == HostConfig(
-            memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand"))
+            memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand")),
+            disk: .limited(.init(use: "40%", reserve: "5GB"))
         ))
-        #expect(Self.sections["host"]?.count == 4)
+        #expect(Self.sections["host"]?.count == 7)
     }
 
     @Test(arguments: ConfigChangeCompletenessTests.hostResources)
