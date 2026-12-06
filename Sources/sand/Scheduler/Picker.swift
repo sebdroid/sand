@@ -291,6 +291,8 @@ struct PickerDecision: Sendable, Equatable {
         let reason: String
         // What the reason is about when its figures can drift from pass to pass; the reason itself otherwise.
         var key: String? = nil
+        // Its type is parked, so no slot would serve it and a tool cache build may take a free one.
+        var parked = false
     }
 
     // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, named with the
@@ -452,11 +454,11 @@ private struct PickerPass {
                 continue
             }
             if let parked = route.parked {
-                let until = parked.until.map { "until \(time($0))" } ?? ParkText.untilReload
+                let until = parked.until.map { "until \(ParkText.moment(date($0), now: input.date))" } ?? ParkText.untilReload
                 let reason = route.onDemand
                     ? "\(parked.subject) is parked \(until), after \(ParkText.failedVMs(parked.failures)): \(parked.lastError)"
                     : "route \(route.title) has no on-demand VMs, and \(parked.subject) is parked \(until): \(parked.lastError)"
-                waiting.append(.init(jobID: job.job.id, reason: reason))
+                waiting.append(.init(jobID: job.job.id, reason: reason, parked: true))
                 continue
             }
             guard route.onDemand else {
@@ -1129,9 +1131,13 @@ private struct PickerPass {
     }
 
     private func time(_ instant: ContinuousClock.Instant) -> String {
+        DoctorJobs.clockTime(date(instant))
+    }
+
+    private func date(_ instant: ContinuousClock.Instant) -> Date {
         let remaining = input.now.duration(to: instant)
         let seconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
-        return DoctorJobs.clockTime(input.date.addingTimeInterval(seconds))
+        return input.date.addingTimeInterval(seconds)
     }
 }
 

@@ -171,6 +171,17 @@ struct TypeParksTests {
         #expect(log.count(.warning, "script entry buildkite is parked again for 30m, until 14:32Z, after 4 failed VMs in a row (last buildkite-1, script: exit 1: token rejected); it boots nothing until then, or until the config is reloaded (pkill -HUP -x sand) or sand restarts") == 1)
     }
 
+    @Test func aParkThatEndsOnAnotherDayNamesTheDate() async throws {
+        let unit = ParkUnit.script("buildkite")
+        let parks = book([unit: ParkRule(after: 3, duration: .seconds(86_400))])
+        for number in 1...3 {
+            _ = await parks.failed(unit, vm: "buildkite-\(number)", error: "script: exit 1: token rejected")
+        }
+
+        #expect(log.count(.warning, "script entry buildkite is parked for 24h, until 2027-01-16 14:02Z, after 3 failed VMs in a row (last buildkite-3, script: exit 1: token rejected); it boots nothing until then, or until \(ParkText.reload)") == 1)
+        #expect(ParkText.moment(Self.date.addingTimeInterval(1_800), now: Self.date) == "14:32Z")
+    }
+
     @Test func aSuccessLiftsAParkAndWakesWaiters() async throws {
         let script = ParkUnit.script("buildkite")
         let parks = book([Self.type: .standard, script: .standard])

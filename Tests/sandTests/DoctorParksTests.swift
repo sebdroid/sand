@@ -58,7 +58,7 @@ struct DoctorParksTests {
             .route(typeNamed: "ubuntu", server: "work"): park("ubuntu-warm1", "run.sh: exit 1 before Listening for Jobs", since: 5, failures: 4),
         ])
 
-        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }))
+        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 
         #expect(Array(lines.prefix(5)) == [
             "- parked runner types, from sand run pid 4242:",
@@ -81,7 +81,7 @@ struct DoctorParksTests {
         try dead.write([.runnerType(named: "macos-26"): park("macos-26-od2", "boot: the VM got no IP address", since: 2)])
         try ParkFile(stateDirectory: directory, pid: 4343).write([:])
 
-        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { $0 != 4242 }))
+        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { $0 != 4242 }, now: at(30)))
 
         #expect(lines.first == "- parked runner types: none")
         #expect(!lines.contains { $0.contains("parked runner types,") || $0.contains("macos-26") })
@@ -93,12 +93,27 @@ struct DoctorParksTests {
         let directory = stateDirectory()
         try ParkFile(stateDirectory: directory, pid: 4242).write([.runner("slot"): park("slot", "preRun: exit 1: missing tool", since: 0)])
 
-        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }))
+        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 
         #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
         #expect(lines.contains("    runners entry slot: since 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
         #expect(issues.map(\.severity) == [.warning])
         #expect(issues.first?.message.hasPrefix("runners entry slot is parked by sand run pid 4242 after 3 failed VMs") == true)
+    }
+
+    // A park until reload can be days old, and a timed one can end on another day.
+    @Test func doctorNamesTheDateOfATimeOnAnotherDay() async throws {
+        let directory = stateDirectory()
+        try ParkFile(stateDirectory: directory, pid: 4242).write([
+            .runner("slot"): park("slot", "preRun: exit 1: missing tool", since: -3 * 24 * 60),
+            .script("buildkite"): park("buildkite-1", "script: exit 1: token rejected", since: 10, until: 10 + 24 * 60),
+        ])
+
+        let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
+
+        #expect(lines.contains("    runners entry slot: since 2027-01-12 08:00Z after 3 failed VMs in a row, until the config is reloaded or sand restarts; last slot, preRun: exit 1: missing tool"))
+        #expect(lines.contains("    script entry buildkite: since 08:10Z after 3 failed VMs in a row, until 2027-01-16 08:10Z; last buildkite-1, script: exit 1: token rejected"))
+        #expect(issues.contains(.init(severity: .warning, message: "script entry buildkite is parked by sand run pid 4242 until 2027-01-16 08:10Z after 3 failed VMs in a row; reload the config (pkill -HUP -x sand) or restart sand to try again.")))
     }
 
     @Test func doctorWithoutParksSaysNone() async throws {

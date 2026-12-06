@@ -65,8 +65,12 @@ private final class WarmPhases: RunnerObserver, Sendable {
         phases.withLock { $0.filter { $0 == phase }.count }
     }
 
+    var finishes: [WarmPhase] {
+        phases.withLock { $0.filter { if case .finished = $0 { true } else { false } } }
+    }
+
     func finished() -> Int {
-        phases.withLock { $0.filter { if case .finished = $0 { true } else { false } }.count }
+        finishes.count
     }
 
     func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {
@@ -555,6 +559,32 @@ struct WarmParkTests {
         #expect(host.callCount("run.sh") == 3)
         #expect(await h.parks.park(of: Self.type) == nil)
         #expect(h.lines.count("[warning] sand.park runner type t on work is parked after 3 failed VMs in a row (last t-warm1, run.sh: exit 1 before Listening for Jobs)") == 1)
+    }
+
+    // A VM that ends on its health check before it listened has no exit code, so the scheduler does not take it for a
+    // runner that restarts after a clean exit, even though config.sh exited 0 before run.sh started.
+    @Test func aHealthCheckFailureAfterConfigShReportsNoExitCode() async throws {
+        let h = try WarmParkHarness(rules: [Self.slot: .standard])
+        let host = h.host("slot")
+        let health = Health()
+        host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(health.passes ? 0 : 1)\n") }
+        host.onStart("echo \"Runner configured") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart("config.sh") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        let sessions = Sessions(log: h.log)
+        host.onStart("run.sh", withLines: { _, lines in
+            health.set(false)
+            return sessions.handle(lines)
+        })
+        let phases = WarmPhases()
+        let probing = Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0)
+
+        let task = h.start(h.runner(host, kind: .token, unit: Self.slot, healthCheck: probing, observer: phases))
+        try await waitUntil("the end of the VM") { phases.finished() >= 1 }
+        await h.stop(task)
+
+        #expect(host.callCount("config.sh") >= 1)
+        #expect(h.lines.count("marking healthCheck failed") >= 1)
+        #expect(phases.finishes.first == .finished(jobSeen: false, exitCode: nil))
     }
 
     @Test func aLoopInItsBackoffBootsNothingOnceParked() async throws {

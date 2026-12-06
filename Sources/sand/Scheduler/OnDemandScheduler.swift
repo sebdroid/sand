@@ -608,13 +608,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         logWaiting(decision.waiting)
         await applyStops(decision.stops)
         await applyBoots(decision.boots, jobClients: jobClients)
-        if decision.boots.isEmpty, decision.waiting.isEmpty {
+        if decision.boots.isEmpty, decision.waiting.allSatisfy(\.parked) {
             await startToolCacheBuild()
         }
     }
 
-    // Only in a pass that boots nothing while no job waits, and only in a slot nobody holds, so a build never keeps
-    // a job from a slot. The base is the first served on-demand macOS route in config order whose image is ready.
+    // Only in a pass that boots nothing while no job waits, other than for a parked type, and only in a slot nobody
+    // holds, so a build never keeps a job from a slot. The base is the first served on-demand macOS route in config order whose image is ready.
     private func startToolCacheBuild() async {
         guard let builds = environment.toolCacheBuilds, builderTask == nil, !draining, !shuttingDown else {
             return

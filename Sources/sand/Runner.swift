@@ -361,13 +361,14 @@ struct Runner: Sendable {
         let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, healthCheckWait: healthCheckWait)
         stream.finish()
         await forwarding.value
+        // Every outcome sets the code, so a step that completed before a later one failed leaves no 0 behind.
         switch outcome {
         case .completed:
             iteration.exited(0)
         case .failed(ProcessRunnerError.failed(let exitCode, _, _, _)):
             iteration.exited(exitCode)
         case .failed, .healthCheckFailed:
-            break
+            iteration.exited(nil)
         }
         return outcome
     }
@@ -1042,7 +1043,7 @@ private final class WarmIteration: Sendable {
         state.withLock { $0.jobSeen = true }
     }
 
-    func exited(_ code: Int32) {
+    func exited(_ code: Int32?) {
         state.withLock { $0.exitCode = code }
     }
 

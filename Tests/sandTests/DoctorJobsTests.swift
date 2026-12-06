@@ -468,8 +468,8 @@ struct DoctorJobsTests {
     @Test func doctorJobsNotesAParkedType() async throws {
         let matched = #"      ios/app job 456 "build" [self-hosted, macos-27], group none shown, 1h old -> macos-27 on work (ios), organization ios"#
         let cases: [(ParkUnit, String)] = [
-            (.runnerType(named: "macos-27"), matched + "; type macos-27 is parked since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
-            (.route(typeNamed: "macos-27", server: "work"), matched + "; type macos-27 on work is parked since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.runnerType(named: "macos-27"), matched + "; type macos-27 is parked by sand run pid 4242 since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.route(typeNamed: "macos-27", server: "work"), matched + "; type macos-27 on work is parked by sand run pid 4242 since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
             (.route(typeNamed: "macos-27", server: "other"), matched),
             (.runnerType(named: "ubuntu"), matched),
         ]
@@ -492,9 +492,15 @@ struct DoctorJobsTests {
             .runnerType(named: "macos-27"): Park(failures: 4, lastVM: "macos-27-od3", lastError: "boot: the VM got no IP address", since: at(-2), until: nil, untilDate: at(28)),
         ])
         let (timed, _) = await run(try organization(), state: directory, running: true)
-        #expect(timed.contains(matched + "; type macos-27 is parked since 07:58Z, until 08:28Z, after 4 failed VMs in a row: boot: the VM got no IP address"))
+        #expect(timed.contains(matched + "; type macos-27 is parked by sand run pid 4242 since 07:58Z, until 08:28Z, after 4 failed VMs in a row: boot: the VM got no IP address"))
         let (dead, _) = await run(try organization(), state: directory, running: false)
         #expect(dead.contains(matched))
+
+        try ParkFile(stateDirectory: directory, pid: 4242).write([
+            .runnerType(named: "macos-27"): Park(failures: 3, lastVM: "macos-27-od2", lastError: "boot: the VM got no IP address", since: at(-2 - 2 * 24 * 60), until: nil, untilDate: nil),
+        ])
+        let (old, _) = await run(try organization(), state: directory, running: true)
+        #expect(old.contains(matched + "; type macos-27 is parked by sand run pid 4242 since 2027-01-13 07:58Z after 3 failed VMs in a row: boot: the VM got no IP address"))
     }
 
     @Test func aProcessIsRunningUnlessKillFindsNoSuchProcess() {

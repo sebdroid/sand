@@ -13,6 +13,35 @@ private final class MadeRegistrations: Sendable {
     }
 }
 
+/// Sleeps that end only when the test ends them, the oldest first.
+private final class HeldSleeps: Sendable {
+    private let sleepers = Mutex<[(id: UUID, continuation: CheckedContinuation<Void, Error>)]>([])
+    private let started = Mutex(0)
+
+    var entered: Int {
+        started.withLock { $0 }
+    }
+
+    func sleep(_ duration: Duration) async throws {
+        let id = UUID()
+        started.withLock { $0 += 1 }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                sleepers.withLock { $0.append((id, continuation)) }
+            }
+        } onCancel: {
+            let sleeper = sleepers.withLock { sleepers in
+                sleepers.firstIndex { $0.id == id }.map { sleepers.remove(at: $0) }
+            }
+            sleeper?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func endOldest() {
+        sleepers.withLock { $0.isEmpty ? nil : $0.removeFirst() }?.continuation.resume()
+    }
+}
+
 private final class Phases: RunnerObserver {
     private let phases = Mutex<[WarmPhase]>([])
 
@@ -144,6 +173,31 @@ struct ToolCacheSlotTests {
         gate.set(true)
         try await waitUntil("the build to end") { await f.slots.holders().isEmpty }
         #expect(FileManager.default.fileExists(atPath: rig.files.lockFile))
+        await f.scheduler.shutdown()
+    }
+
+    // A parked type's job boots nothing until the park ends, so it leaves the free slot to the build.
+    @Test func aJobOfAParkedTypeDoesNotHoldTheBuildBack() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        let (reached, gate) = holdAtFinish(rig)
+        let f = try await SchedulerFixture(yaml: Self.yaml(image: rig.image), toolCacheBuilds: builds, parking: true)
+        let parks = try #require(f.parks)
+        for number in 1...3 {
+            _ = await parks.failed(.runnerType(named: "macos-27"), vm: "macos-27-od\(number)", error: "boot: the VM got no IP address")
+        }
+        f.demand.setJobs([f.job(1)])
+        try await f.advance(.seconds(31))
+        try await f.waitFor("the parked job's line") { f.lines.count("job 1: type macos-27 is parked") == 1 }
+
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        try await f.advance(.seconds(31))
+
+        try await waitUntil("the build in a free slot") { reached.get }
+        #expect(await f.slots.holders() == [.builder(rig.builderVM)])
+        gate.set(true)
+        try await waitUntil("the build to end") { await f.slots.holders().isEmpty }
         await f.scheduler.shutdown()
     }
 
@@ -311,7 +365,9 @@ struct ToolCacheSlotTests {
         memory: MemoryBudget? = nil,
         hostDisk: HostDisk? = nil,
         budget: RunBudget? = nil,
-        observer: RunnerObserver? = nil
+        observer: RunnerObserver? = nil,
+        drain: WarmDrainHandle? = nil,
+        parking: WarmParking? = nil
     ) throws -> Runner {
         let logger = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: rig.diskutil, logger: logger)
@@ -331,7 +387,8 @@ struct ToolCacheSlotTests {
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: RunnerControl(), vmName: config.name, logLabel: config.name, logLevel: .critical, logSink: nil,
             sshRetryDelays: [0.01], sshWaitInterval: 0.001, macOSSlots: slots, memory: memory, hostDisk: hostDisk,
-            guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, leftovers: leftovers, budget: budget, toolCacheBuilds: builds
+            guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, drain: drain, leftovers: leftovers, budget: budget,
+            toolCacheBuilds: builds, parking: parking
         )
     }
 
@@ -417,6 +474,46 @@ struct ToolCacheSlotTests {
         #expect(!rig.host.isListed(rig.builderVM))
         try await waitUntil("the build to be ready for another slot") { await rig.phase(builds) == .ready }
         #expect(await builds.claim(image: rig.image, by: "another") != nil)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    // Another loop or the scheduler can park the unit while this loop waits out its backoff; the loop then builds
+    // nothing in its slot and gives the slot back.
+    @Test func aWarmRunnerWhoseUnitParksDuringItsBackoffStartsNoBuild() async throws {
+        let rig = try CycleRig()
+        let builds = rig.builds()
+        rig.host.onStart("./job.sh") { _ in
+            ProcessHandle(waitAsync: { throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "agent failed", command: ["ssh"]) }, terminate: {})
+        }
+        let unit = ParkUnit.runner("slot")
+        let parks = TypeParks(rules: [unit: .standard], file: nil, logger: Logger(label: "sand.park", minimumLevel: .critical))
+        let backoff = HeldSleeps()
+        let drain = WarmDrainHandle(
+            label: "slot", control: RunnerControl(), registrations: nil, registrationScope: nil, clock: .system,
+            sleep: { try await backoff.sleep($0) }, logger: Logger(label: "test", minimumLevel: .critical)
+        )
+        let slots = MacOSSlots(warmReservations: ["slot"])
+        let phases = Phases()
+        let runner = try warmRunner(
+            rig, builds: builds, config: rig.base, slots: slots, observer: phases, drain: drain,
+            parking: WarmParking(parks: parks, unit: unit)
+        )
+
+        let run = Task { try await runner.run() }
+        try await waitUntil("the loop in its backoff") { backoff.entered == 1 }
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        _ = await parks.failed(unit, vm: "slot", error: "script: exit 1: agent failed")
+        #expect(await parks.failed(unit, vm: "slot", error: "script: exit 1: agent failed")?.failures == 3)
+        backoff.endOldest()
+        try await waitUntil("the loop to sit out the park") { await parks.waiting(for: unit) == 1 }
+
+        #expect(!phases.all.contains(.buildingToolCache))
+        #expect(rig.host.callCount("tart clone") == 1)
+        #expect(await slots.heldNames().isEmpty)
+        #expect(await rig.phase(builds) == .ready)
+        run.cancel()
+        _ = try? await run.value
         await builds.cancelAll(reason: "the stop")
     }
 
