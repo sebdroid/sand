@@ -106,6 +106,7 @@ struct Doctor: AsyncParsableCommand {
                 diskReserve: Int64(reserve)
             ).report(config)
             builds.lines.forEach { report("- \($0)") }
+            ToolCacheDoctor.unownedLines(config).forEach { report("- \($0)") }
             issues += builds.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues

@@ -182,27 +182,31 @@ import Yams
         #expect(!change(old, "runnerTypes:\n" + Self.type("agent", "")).isEmpty)
     }
 
-    // A build drains and restarts like any other change to what sand serves, and a rewrite of the block does not.
-    @Test func theToolCacheBlockCountsByValueNotByLayout() {
-        let old = "runnerTypes:\n" + Self.type("mac", "") + "defaults:\n  vm:\n    toolCache: { enabled: true, tools: { add: { python: [\"3.10.*\"] } }, refresh: 7d }\n"
+    // A cache is compared by its name and value, so a rewrite of the map is no change, and a change to a cache also
+    // changes the runner types that take it.
+    @Test func toolCachesCountByNameAndValueNotByLayout() {
+        let old = "runnerTypes:\n" + Self.type("mac", "") + "toolCaches:\n  legacy: { tools: { add: { python: [\"3.10.*\"] } }, refresh: 7d }\n  github: false\ndefaults:\n  vm:\n    toolCaches: [legacy]\n"
         let rewritten = """
             runnerTypes:
               - { name: mac, vm: { source: { name: golden, type: local } } }
+            toolCaches:
+              github: false
+              # built by sand
+              legacy:
+                refresh: "7d"
+                tools:
+                  add:
+                    python: ['3.10.*']
             defaults:
-              vm:
-                # built by sand
-                toolCache:
-                  refresh: "7d"
-                  tools:
-                    add:
-                      python: ['3.10.*']
-                  enabled: true
+              vm: { toolCaches: ["legacy"] }
 
             """
         #expect(change(old, rewritten).isEmpty, "\(change(old, rewritten))")
         let found = change(old, old.replacingOccurrences(of: "refresh: 7d", with: "refresh: 1d"))
+        #expect(found.toolCaches == ConfigChange.Group(changed: ["legacy"]))
         #expect(found.runnerTypes == ConfigChange.Group(changed: ["mac"]))
-        #expect(change(old, old.replacingOccurrences(of: "3.10.*", with: "3.11.*")).summary == "runner types changed mac.")
+        #expect(change(old, old.replacingOccurrences(of: "3.10.*", with: "3.11.*")).summary == "runner types changed mac. tool caches changed legacy.")
+        #expect(change(old, old.replacingOccurrences(of: "  github: false\n", with: "")).summary == "tool caches removed github.")
     }
 
     @Test func aConfigThatDoesNotLoadIsAChange() {
@@ -247,15 +251,7 @@ import Yams
         run: { noGraphics: true, noClipboard: false, nested: false, rootDiskOpts: sync=none, softnet: true, softnetAllow: [10.0.0.0/8], softnetBlock: [192.168.0.0/16], softnetBlockHost: true }
         diskSizeGb: 100
         ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 10, verify: auto, agentTimeout: 2m }
-        toolCache:
-          image: /tmp/tool-cache.img
-          enabled: true
-          build: true
-          defaults: github
-          tools: { add: { python: ["3.10.*"] }, remove: { go: ["*"] } }
-          actions: { add: [ruby/setup-ruby@v1], remove: [github/codeql-action], dotComTokenPath: /tmp/github-com-token }
-          script: echo built
-          refresh: 7d
+        toolCaches: [dotnet, github]
         """
 
     static func vm(indent: Int) -> String {
@@ -270,7 +266,20 @@ import Yams
           memory: { use: 20GB, reserve: 2GB, liveCheck: onDemand }
           cores: { use: 6, reserve: 2 }
           disk: { use: 40%, reserve: 5GB }
-          caches: { runner: /tmp/actions-runner }
+          caches: { runner: /tmp/actions-runner, tools: /tmp/tool-cache, dotComTokenPath: /tmp/github-com-token }
+        toolCaches:
+          dotnet:
+            from: github
+            tools: { add: { python: ["3.10.*"] }, remove: { go: ["*"] } }
+            actions: { add: [ruby/setup-ruby@v1], remove: [github/codeql-action] }
+            steps: [{ uses: actions/setup-dotnet@v4, with: { dotnet-version: 8.0.x } }]
+            script: echo built
+            env: { DOTNET_ROOT: "${volume}/dotnet" }
+            commands: { dotnet: "${volume}/dotnet/dotnet" }
+            refresh: 7d
+            buildTimeout: 90m
+            image: /tmp/tool-cache.img
+          github: {}
         defaults:
           vm:
         \(vm(indent: 4))
@@ -406,6 +415,7 @@ import Yams
             + leaves(ConfigKeys.runnerEntry(provisionerType: "script"), [.key("runners"), .index(1)]),
         "script": leaves(ConfigKeys.scriptEntry, [.key("script"), .index(0)]),
         "host": leaves(ConfigKeys.host, [.key("host")]) + hostResources.map { [.key("host"), .key($0)] },
+        "toolCaches": leaves(.dictionary(ConfigKeys.toolCache), [.key("toolCaches")]),
     ]
 
     // Each can be the word unlimited in place of its map.
@@ -533,7 +543,7 @@ import Yams
                 found.append(.sequence(Node.Sequence(Array(items.dropFirst()))))
             }
         case .mapping(let pairs)?:
-            // A map of operator's names, such as the tools of vm.toolCache.tools.add, gains a pair or loses its first.
+            // A map of operator's names, such as the tools of toolCaches.<name>.tools.add, gains a pair or loses its first.
             found.append(.mapping(Node.Mapping(Array(pairs) + [(key: Node("x"), value: .sequence(Node.Sequence([Node("x")])))])))
             if !pairs.isEmpty {
                 found.append(.mapping(Node.Mapping(Array(pairs.dropFirst()))))
@@ -559,25 +569,25 @@ import Yams
         _ = try Config.load(data: Data(Self.base.utf8))
     }
 
-    @Test func theBaseSetsEveryToolCacheKeyInDefaultsTypesAndRunners() throws {
+    @Test func theBaseSetsEveryToolCacheKey() throws {
         let config = try Config.load(data: Data(Self.base.utf8))
-        let every = Config.ToolCache(
-            image: "/tmp/tool-cache.img",
-            enabled: true,
-            build: true,
-            defaults: "github",
+        let every = Config.ToolCacheDefinition(
+            from: "github",
             tools: .init(add: ["python": ["3.10.*"]], remove: ["go": ["*"]]),
-            actions: .init(add: ["ruby/setup-ruby@v1"], remove: ["github/codeql-action"], dotComTokenPath: "/tmp/github-com-token"),
+            actions: .init(add: ["ruby/setup-ruby@v1"], remove: ["github/codeql-action"]),
+            steps: [.init(uses: "actions/setup-dotnet@v4", with: ["dotnet-version": "8.0.x"])],
             script: "echo built",
-            refresh: "7d"
+            env: ["DOTNET_ROOT": "${volume}/dotnet"],
+            commands: ["dotnet": "${volume}/dotnet/dotnet"],
+            refresh: "7d",
+            buildTimeout: "90m",
+            image: "/tmp/tool-cache.img"
         )
-        #expect(config.defaults?.vm?.toolCache == every)
-        #expect(config.runnerTypes.first?.vm?.toolCache == every)
-        #expect(config.runners.map(\.vm.toolCache) == [every, every])
-        for section in ["defaults", "runnerTypes", "runners"] {
-            let walked = (Self.sections[section] ?? []).filter { $0.map(\.description).joined().contains(".vm.toolCache.") }
-            #expect(walked.count == (section == "runners" ? 22 : 11))
-        }
+        #expect(config.toolCaches.entries == ["dotnet": .defined(every), "github": .empty])
+        #expect(config.defaults?.vm?.toolCaches == ["dotnet", "github"])
+        #expect(config.runnerTypes.first?.vm?.toolCaches == ["dotnet", "github"])
+        #expect(config.runners.map(\.vm.toolCaches) == [["dotnet", "github"], ["dotnet", "github"]])
+        #expect(Self.sections["toolCaches"]?.count == 14)
     }
 
     @Test func theBaseSetsEveryKeyUnderHost() throws {
@@ -586,9 +596,9 @@ import Yams
             memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand")),
             cores: .limited(.init(use: "6", reserve: "2")),
             disk: .limited(.init(use: "40%", reserve: "5GB")),
-            caches: .init(runner: "/tmp/actions-runner")
+            caches: .init(runner: "/tmp/actions-runner", tools: "/tmp/tool-cache", dotComTokenPath: "/tmp/github-com-token")
         ))
-        #expect(Self.sections["host"]?.count == 11)
+        #expect(Self.sections["host"]?.count == 13)
     }
 
     @Test(arguments: ConfigChangeCompletenessTests.hostResources)

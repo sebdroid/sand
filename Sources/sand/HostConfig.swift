@@ -68,11 +68,17 @@ struct HostConfig: Sendable, Equatable, Decodable {
     // Where sand keeps its caches on this Mac, once for every VM.
     struct Caches: Sendable, Equatable, Decodable {
         static let defaultRunner = "~/.cache/sand/actions-runner"
+        static let defaultTools = "~/.cache/sand/tool-cache"
 
         var runner: String?
+        var tools: String?
+        // A github.com token file, used on the Mac to fetch action archives.
+        var dotComTokenPath: String?
 
-        init(runner: String? = nil) {
+        init(runner: String? = nil, tools: String? = nil, dotComTokenPath: String? = nil) {
             self.runner = runner
+            self.tools = tools
+            self.dotComTokenPath = dotComTokenPath
         }
     }
 

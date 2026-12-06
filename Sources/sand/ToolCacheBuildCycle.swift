@@ -120,17 +120,26 @@ struct ToolCacheBuildCycle: Sendable {
         ToolCacheFetcher(http: environment.http, apiRoots: target.actionHosts.map(\.apiRoot))
     }
 
-    func resolver() -> ToolCacheResolver {
-        var token: String?
-        if let path = target.spec.dotComTokenPath {
-            do {
-                token = try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            } catch {
-                log(.warning, "cannot read vm.toolCache.actions.dotComTokenPath \(path) (\(fileErrorReason(error))); api.github.com is asked without a token")
-            }
+    private func dotComToken() -> String? {
+        guard let path = target.spec.dotComTokenPath else {
+            return nil
         }
+        do {
+            let token = try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            return token.isEmpty ? nil : token
+        } catch {
+            log(.warning, "cannot read host.caches.dotComTokenPath \(path) (\(fileErrorReason(error))); api.github.com is asked without a token")
+            return nil
+        }
+    }
+
+    func resolver() -> ToolCacheResolver {
+        resolver(token: dotComToken())
+    }
+
+    private func resolver(token: String?) -> ToolCacheResolver {
         let logger = self.logger
-        return ToolCacheResolver(fetcher: fetcher, actionHosts: target.actionHosts, dotComToken: token?.isEmpty == false ? token : nil) { level, line in
+        return ToolCacheResolver(fetcher: fetcher, actionHosts: target.actionHosts, dotComToken: token) { level, line in
             logger.log(level, line)
         }
     }
@@ -139,7 +148,14 @@ struct ToolCacheBuildCycle: Sendable {
 
     func prepare(previous: ToolCacheLock?) async throws -> ToolCachePrepared {
         await step("resolve")
-        let resolver = resolver()
+        let dotComToken = dotComToken()
+        if let dotComToken {
+            let held = ToolCacheEnvNames.tokenIssues(cache: target.spec.name, env: target.spec.env, token: dotComToken)
+            guard held.isEmpty else {
+                throw ToolCacheBuildFailure(step: "resolve", reason: held.joined(separator: "; "))
+            }
+        }
+        let resolver = resolver(token: dotComToken)
         var plan: ToolCachePlan
         do {
             plan = try await resolver.resolve(target.spec)
@@ -494,7 +510,7 @@ struct ToolCacheBuildCycle: Sendable {
             diskSizeGb: base.vm.diskSizeGb,
             ssh: base.vm.ssh,
             guest: base.vm.guest,
-            toolCache: nil
+            toolCaches: []
         )
         let config = Config.RunnerConfig(
             name: target.builderVM,

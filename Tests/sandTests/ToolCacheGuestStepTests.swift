@@ -46,7 +46,7 @@ private struct WarmStep {
     func run(guest: String? = nil, image: String? = nil) async throws {
         try await makeRunner(
             host: host, provisionerRun: "./job.sh", preRun: "echo pre", logLevel: .debug, logSink: lines.sink,
-            guest: guest, toolCache: Config.ToolCache(image: image ?? self.image)
+            guest: guest, toolCache: .handMade(image ?? self.image)
         ).run()
     }
 
@@ -149,7 +149,7 @@ struct ToolCacheGuestStepTests {
         let tartHome = try TemporaryFolders.make("tart")
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
         try Data("image".utf8).write(to: URL(fileURLWithPath: image))
-        let f = try await OnDemandFixture(tartHome: tartHome, toolCache: Config.ToolCache(image: image))
+        let f = try await OnDemandFixture(tartHome: tartHome, toolCache: .handMade(image))
         f.host.onExec("SAND_TC_ROOT") { [log = f.log] _ in
             log.append("tool cache step")
             return succeeded(summary)

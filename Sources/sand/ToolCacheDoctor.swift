@@ -28,12 +28,6 @@ struct ToolCacheDoctor: Sendable {
             lines += result.lines
             issues += result.issues
         }
-        for vm in vms where vm.toolCache?.activeImage != nil && vm.toolCache?.builds != true {
-            guard let image = vm.toolCache?.activeImage, seen.insert(image).inserted, vm.toolCache?.build == false else {
-                continue
-            }
-            lines.append("tool cache image \(image): build: false; sand uses the image as it is")
-        }
         return (lines, issues)
     }
 
@@ -95,9 +89,9 @@ struct ToolCacheDoctor: Sendable {
         if let path = spec.dotComTokenPath {
             var info = stat()
             if stat(path, &info) != 0 {
-                issues.append(.init(severity: .warning, message: "vm.toolCache.actions.dotComTokenPath \(path) does not exist; builds ask api.github.com without a token."))
+                issues.append(.init(severity: .warning, message: "host.caches.dotComTokenPath \(path) does not exist; builds ask api.github.com without a token."))
             } else if info.st_mode & 0o077 != 0 {
-                issues.append(.init(severity: .warning, message: "vm.toolCache.actions.dotComTokenPath \(path) can be read by group or others (mode \(String(info.st_mode & 0o777, radix: 8))); chmod 600 it."))
+                issues.append(.init(severity: .warning, message: "host.caches.dotComTokenPath \(path) can be read by group or others (mode \(String(info.st_mode & 0o777, radix: 8))); chmod 600 it."))
             }
         }
         if let lock = lockFile, let sizes = lock.sizes, let free = capacity(files.folder) {
@@ -110,6 +104,23 @@ struct ToolCacheDoctor: Sendable {
             }
         }
         return (lines, issues)
+    }
+
+    // What sits in host.caches.tools under no cache's name, and the single image of the old default folder that came
+    // before named caches. sand neither uses nor deletes them, so doctor names them for the operator to remove.
+    static func unownedLines(_ config: Config, oldDefaultRoot: String = Config.expandPath(HostConfig.Caches.defaultTools)) -> [String] {
+        let catalog = config.toolCacheCatalog
+        let owned = Set(catalog.definedNames.map { $0.lowercased() })
+        func entries(_ folder: String, where keep: (String) -> Bool) -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).filter { !$0.hasPrefix(".") && keep($0) }.sorted()
+                .map { (folder as NSString).appendingPathComponent($0) }
+        }
+        let root = catalog.root
+        var paths = entries(root) { !owned.contains($0.lowercased()) }
+        if URL(fileURLWithPath: oldDefaultRoot).standardized.path != URL(fileURLWithPath: root).standardized.path {
+            paths += entries(oldDefaultRoot) { $0.hasPrefix("macos-arm64.") }
+        }
+        return paths.map { "tool caches: \($0) belongs to no tool cache in this config; sand neither uses nor deletes it" }
     }
 
     static func built(_ lock: ToolCacheLock, refresh: ToolCacheBuildSpec.Refresh) -> String {

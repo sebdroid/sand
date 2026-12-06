@@ -52,7 +52,7 @@ struct ToolCacheResolverTests {
     @Test func theNewestNumberedToolsetIsReadAndEachPatternTakesTheHighestDarwinArm64Build() async throws {
         let data = GitHubToolData()
         let lines = Lines()
-        let plan = try await resolver(data, lines: lines).resolve(spec(.init(image: nil)))
+        let plan = try await resolver(data, lines: lines).resolve(spec(.init()))
 
         #expect(plan.defaults.commit == GitHubToolData.commit)
         #expect(plan.defaults.toolset == "images/macos/toolsets/toolset-26.json")
@@ -77,7 +77,7 @@ struct ToolCacheResolverTests {
 
     @Test func aPinnedCommitReadsItsToolsetAndTheActionReleaseOfItsDate() async throws {
         let data = GitHubToolData()
-        let plan = try await resolver(data).resolve(spec(.init(image: nil, defaults: "github@\(GitHubToolData.pinned)")))
+        let plan = try await resolver(data).resolve(spec(.init(from: "github@\(GitHubToolData.pinned)")))
 
         #expect(plan.defaults.commit == GitHubToolData.pinnedSHA)
         #expect(plan.defaults.commitDate == ISO8601DateFormatter().date(from: "2025-06-01T00:00:00Z"))
@@ -91,7 +91,7 @@ struct ToolCacheResolverTests {
         let data = GitHubToolData()
         data.http.answer("https://api.github.com/repos/actions/runner-images/commits/\(GitHubToolData.pinned)", json: ["sha": GitHubToolData.pinnedSHA, "commit": ["committer": ["date": "2023-01-01T00:00:00Z"]]])
         let lines = Lines()
-        let plan = try await resolver(data, lines: lines).resolve(spec(.init(image: nil, defaults: "github@\(GitHubToolData.pinned)")))
+        let plan = try await resolver(data, lines: lines).resolve(spec(.init(from: "github@\(GitHubToolData.pinned)")))
         #expect(plan.release == nil)
         #expect(lines.all.contains { $0.contains("has no release from before") })
     }
@@ -99,20 +99,20 @@ struct ToolCacheResolverTests {
     @Test func aCommitGitHubDoesNotKnowFails() async throws {
         let data = GitHubToolData()
         await #expect(throws: ToolCacheResolveError.notFound("actions/runner-images has no commit abcdef1")) {
-            try await resolver(data).resolve(spec(.init(image: nil, defaults: "github@abcdef1")))
+            try await resolver(data).resolve(spec(.init(from: "github@abcdef1")))
         }
     }
 
     @Test func aToolsetEntryWithoutAnArm64ListFails() async throws {
         let data = GitHubToolData(toolset: [["name": "Ruby", "arch": ["x64": ["versions": ["3.2.*"]]]]])
         await #expect(throws: ToolCacheResolveError.unusable("toolset-26.json at aaaaaaa has no arm64 list for Ruby")) {
-            try await resolver(data).resolve(spec(.init(image: nil)))
+            try await resolver(data).resolve(spec(.init()))
         }
     }
 
     @Test func noneStartsEmptyAndReadsNothingOfGitHubsList() async throws {
         let data = GitHubToolData()
-        let plan = try await resolver(data).resolve(spec(.init(image: nil, defaults: "none", tools: .init(add: ["node": ["20.*"]]))))
+        let plan = try await resolver(data).resolve(spec(.init(from: "none", tools: .init(add: ["node": ["20.*"]]))))
         #expect(plan.tools.map(\.version) == ["20.19.0"])
         #expect(plan.release == nil)
         #expect(data.http.requested("https://api.github.com/repos/actions/runner-images").isEmpty)
@@ -122,7 +122,7 @@ struct ToolCacheResolverTests {
 
     @Test func addComesOnTopAndRemoveIsAppliedToWhatResolved() async throws {
         let data = GitHubToolData()
-        let plan = try await resolver(data).resolve(spec(.init(image: nil, tools: .init(add: ["python": ["3.10.*", "3.12.*"]], remove: ["go": ["*"], "node": ["22.*"]]))))
+        let plan = try await resolver(data).resolve(spec(.init(tools: .init(add: ["python": ["3.10.*", "3.12.*"]], remove: ["go": ["*"], "node": ["22.*"]]))))
         #expect(versions(plan, .python) == ["3.10.11", "3.12.10"])
         #expect(plan.tools.filter { $0.tool == .python && $0.version == "3.12.10" }.map(\.from) == ["defaults"])
         #expect(versions(plan, .go).isEmpty)
@@ -134,7 +134,7 @@ struct ToolCacheResolverTests {
     @Test func onePythonPatchPerMinorIsKeptAndTheAddedOneWins() async throws {
         let data = GitHubToolData()
         let lines = Lines()
-        let plan = try await resolver(data, lines: lines).resolve(spec(.init(image: nil, tools: .init(add: ["python": ["3.12.9"]]))))
+        let plan = try await resolver(data, lines: lines).resolve(spec(.init(tools: .init(add: ["python": ["3.12.9"]]))))
         #expect(versions(plan, .python) == ["3.12.9"])
         let reason = "Python installs one patch per minor; 3.12.9 is kept for 3.12"
         #expect(plan.skipped.contains(.init(what: "Python 3.12.10", reason: reason)))
@@ -143,7 +143,7 @@ struct ToolCacheResolverTests {
 
     @Test func twoAddedPythonPatchesOfOneMinorKeepTheHighest() async throws {
         let data = GitHubToolData()
-        let plan = try await resolver(data).resolve(spec(.init(image: nil, defaults: "none", tools: .init(add: ["python": ["3.12.9", "3.12.10", "3.10.*"]]))))
+        let plan = try await resolver(data).resolve(spec(.init(from: "none", tools: .init(add: ["python": ["3.12.9", "3.12.10", "3.10.*"]]))))
         #expect(versions(plan, .python) == ["3.10.11", "3.12.10"])
         #expect(plan.skipped.map(\.what) == ["Python 3.12.9"])
     }
@@ -151,7 +151,7 @@ struct ToolCacheResolverTests {
     @Test func anAddedPatternThatMatchesNothingFailsTheResolve() async throws {
         let data = GitHubToolData()
         await #expect(throws: ToolCacheResolveError.notFound("tools.add Python 2.7.* matches no darwin/arm64 build GitHub publishes")) {
-            try await resolver(data).resolve(spec(.init(image: nil, tools: .init(add: ["python": ["2.7.*"]]))))
+            try await resolver(data).resolve(spec(.init(tools: .init(add: ["python": ["2.7.*"]]))))
         }
     }
 
@@ -162,14 +162,14 @@ struct ToolCacheResolverTests {
             .init(tag_name: "ruby-3.4.7", draft: false, prerelease: false, published_at: nil, assets: [.init(name: "ruby-3.4.7-darwin-arm64.tar.gz", browser_download_url: "u", digest: "sha256:\(GitHubToolData.rubyDigest)", size: 4)]),
         ])
         #expect(builds.map(\.version) == ["3.4.7"])
-        let plan = try await resolver(GitHubToolData()).resolve(spec(.init(image: nil, defaults: "none", tools: .init(add: ["ruby": ["3.4.*"]]))))
+        let plan = try await resolver(GitHubToolData()).resolve(spec(.init(from: "none", tools: .init(add: ["ruby": ["3.4.*"]]))))
         #expect(plan.tools.first?.digest == GitHubToolData.rubyDigest)
         #expect(plan.tools.first?.url == "https://github.com/ruby/ruby-builder/releases/download/ruby-3.4.7/ruby-3.4.7-darwin-arm64.tar.gz")
     }
 
     @Test func anActionReleaseWithoutADigestIsAWarning() async throws {
         let lines = Lines()
-        let plan = try await resolver(GitHubToolData(actionDigest: false), lines: lines).resolve(spec(.init(image: nil)))
+        let plan = try await resolver(GitHubToolData(actionDigest: false), lines: lines).resolve(spec(.init()))
         #expect(plan.release?.digest == nil)
         #expect(lines.all.contains("[warning] tool cache build: actions/action-versions v1.0.60 publishes no digest, so its archive rests on TLS alone"))
     }
@@ -182,7 +182,7 @@ struct ToolCacheResolverTests {
         data.http.answer("https://ghes.example/api/v3/repos/acme/private/commits/v2", text: sha)
         let host = ToolCacheActionHost(apiRoot: "https://ghes.example/api/v3", label: "ghes.example", token: { "app-token" })
         let plan = try await resolver(data, hosts: [host], dotComToken: "dotcom-token", apiRoots: ["https://ghes.example/api/v3"])
-            .resolve(spec(.init(image: nil, defaults: "none", actions: .init(add: ["acme/private@v2"]))))
+            .resolve(spec(.init(from: "none", actions: .init(add: ["acme/private@v2"]))))
 
         #expect(plan.added == [.init(action: "acme/private@v2", folder: "acme_private", sha: sha, host: "https://ghes.example/api/v3", url: "https://ghes.example/api/v3/repos/acme/private/tarball/\(sha)")])
         let request = try #require(data.http.requested("https://ghes.example/api/v3/repos/acme/private/commits/v2").first)
@@ -196,7 +196,7 @@ struct ToolCacheResolverTests {
         data.http.answer("https://api.github.com/repos/ruby/setup-ruby/commits/v1", text: sha)
         let host = ToolCacheActionHost(apiRoot: "https://api.tenant.ghe.com", label: "tenant.ghe.com", token: { "app-token" })
         let plan = try await resolver(data, hosts: [host], dotComToken: "dotcom-token", apiRoots: ["https://api.tenant.ghe.com"])
-            .resolve(spec(.init(image: nil, defaults: "none", actions: .init(add: ["ruby/setup-ruby@v1"]))))
+            .resolve(spec(.init(from: "none", actions: .init(add: ["ruby/setup-ruby@v1"]))))
 
         #expect(plan.added.map(\.host) == ["https://api.github.com"])
         #expect(data.http.requested("https://api.tenant.ghe.com/repos/ruby/setup-ruby/commits/v1").count == 1)
@@ -206,7 +206,7 @@ struct ToolCacheResolverTests {
     @Test func anActionNoHostCanReadIsSkippedWithItsReasons() async throws {
         let data = GitHubToolData()
         let lines = Lines()
-        let plan = try await resolver(data, lines: lines).resolve(spec(.init(image: nil, defaults: "none", actions: .init(add: ["acme/secret@v1"]))))
+        let plan = try await resolver(data, lines: lines).resolve(spec(.init(from: "none", actions: .init(add: ["acme/secret@v1"]))))
         #expect(plan.added.isEmpty)
         #expect(plan.skippedActions == [.init(what: "acme/secret@v1", reason: "github.com: HTTP 404")])
         #expect(lines.all.contains("[warning] tool cache build: skipped acme/secret@v1: github.com: HTTP 404"))
@@ -218,7 +218,7 @@ struct ToolCacheResolverTests {
         let data = GitHubToolData()
         data.http.redirect("https://api.github.com/repos/actions/runner-images/commits/main", to: "https://api.github.com/repositories/1/commits/main")
         data.http.answer("https://api.github.com/repositories/1/commits/main", text: GitHubToolData.commit)
-        _ = try await resolver(data, dotComToken: "dotcom-token").resolve(spec(.init(image: nil)))
+        _ = try await resolver(data, dotComToken: "dotcom-token").resolve(spec(.init()))
         let withToken = data.http.requests.filter { $0.value(forHTTPHeaderField: "Authorization") != nil }.compactMap(\.url?.absoluteString)
         #expect(!withToken.isEmpty)
         #expect(withToken.allSatisfy { $0.hasPrefix("https://api.github.com/") && $0 != "https://api.github.com/repositories/1/commits/main" })
@@ -263,7 +263,7 @@ struct ToolCacheResolverTests {
         toolset[1]["url"] = "https://example.com/node-manifest.json"
         let data = GitHubToolData(toolset: toolset)
         do {
-            _ = try await resolver(data).resolve(spec(.init(image: nil)))
+            _ = try await resolver(data).resolve(spec(.init()))
             Issue.record("expected a refusal")
         } catch let error as ToolCacheFetchError {
             #expect(error.localizedDescription == "example.com (node-manifest.json): the host is not one sand downloads tools from")
@@ -293,15 +293,15 @@ struct ToolCacheResolverTests {
     // MARK: The content key
 
     @Test func theContentKeyIsStableAndMovesWithGitHubsList() async throws {
-        let first = try await resolver(GitHubToolData()).resolve(spec(.init(image: nil)))
-        let again = try await resolver(GitHubToolData()).resolve(spec(.init(image: nil)))
+        let first = try await resolver(GitHubToolData()).resolve(spec(.init()))
+        let again = try await resolver(GitHubToolData()).resolve(spec(.init()))
         #expect(first.contentKey == again.contentKey)
         let moved = GitHubToolData()
         moved.http.answer("https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", json: [
             ["version": "24.24.0", "files": [GitHubToolData.manifestFile("node", "24.24.0")]],
             ["version": "22.23.5", "files": [GitHubToolData.manifestFile("node", "22.23.5")]],
         ])
-        let newer = try await resolver(moved).resolve(spec(.init(image: nil)))
+        let newer = try await resolver(moved).resolve(spec(.init()))
         #expect(newer.contentKey != first.contentKey)
         #expect(newer.fingerprint == first.fingerprint)
     }

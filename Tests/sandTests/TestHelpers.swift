@@ -268,3 +268,37 @@ let testKeyPEM: String = {
 func loadAppKeys(_ runners: [Config.RunnerConfig]) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
     try await GitHubAppKeys.load(GitHubAppKeys.uses(in: Config(runners: runners)))
 }
+
+extension Config.VM {
+    // A VM that lists one tool cache, as a config that names it in vm.toolCaches loads.
+    init(
+        source: Config.VMSource,
+        hardware: Config.Hardware?,
+        mounts: [Config.DirectoryMount],
+        runnerCache: RunnerCacheMode = .linked,
+        runnerCacheFolder: String = Config.expandPath(HostConfig.Caches.defaultRunner),
+        run: Config.RunOptions,
+        diskSizeGb: Int?,
+        ssh: Config.SSH,
+        guest: String? = nil,
+        toolCache: Config.ToolCache?
+    ) {
+        self.init(
+            source: source, hardware: hardware, mounts: mounts, runnerCache: runnerCache, runnerCacheFolder: runnerCacheFolder,
+            run: run, diskSizeGb: diskSizeGb, ssh: ssh, guest: guest,
+            toolCaches: toolCache.map { [$0.name] }, resolvedToolCaches: toolCache.map { [$0] } ?? []
+        )
+    }
+}
+
+extension Config.ToolCache {
+    // An image made by hand, which sand uses as it is.
+    static func handMade(_ image: String, name: String = "tools") -> Config.ToolCache {
+        Config.ToolCache(name: name, definition: .init(image: image), image: image)
+    }
+
+    // An image sand builds, from GitHub's list unless the definition says otherwise.
+    static func built(_ image: String, name: String = "github", definition: Config.ToolCacheDefinition = .init()) -> Config.ToolCache {
+        Config.ToolCache(name: name, definition: definition, image: image)
+    }
+}

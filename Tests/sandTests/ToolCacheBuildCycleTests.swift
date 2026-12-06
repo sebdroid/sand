@@ -44,12 +44,22 @@ final class CycleRig: Sendable {
         ToolCacheBuildSpec.builderVM(image: image)
     }
 
+    // host.caches.tools, under which the built-in github's image is this rig's image.
+    let toolsRoot: String
+
+    // What makes a config's VMs take this rig's image as the github cache sand builds.
+    var hostCaches: String {
+        "host: { caches: { tools: \(toolsRoot) } }"
+    }
+
     var files: ToolCacheFiles {
         ToolCacheFiles(image: image)
     }
 
-    init(toolCache: Config.ToolCache? = nil, imagePath: String? = nil) throws {
-        let image = try imagePath ?? TemporaryFolders.make("images").appendingPathComponent("cache.img").path
+    init(toolCache: Config.ToolCacheDefinition = .init(), imagePath: String? = nil) throws {
+        toolsRoot = try TemporaryFolders.make("tool-cache").path
+        let image = imagePath ?? "\(toolsRoot)/github/macos-arm64.img"
+        try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         self.image = image
         root = try TemporaryFolders.make("state").appendingPathComponent("tool-cache")
         tartHome = try TemporaryFolders.make("tart")
@@ -81,10 +91,7 @@ final class CycleRig: Sendable {
             host.place(ToolCacheBuildSpec.builderVM(image: image), running: false)
             return succeeded()
         }
-        spec = ToolCacheBuildSpec(Config.ToolCache(
-            image: image, enabled: true, build: true, defaults: toolCache?.defaults, tools: toolCache?.tools,
-            actions: toolCache?.actions, script: toolCache?.script, refresh: toolCache?.refresh
-        ))!
+        spec = ToolCacheBuildSpec(.built(image, definition: toolCache))!
     }
 
     let spec: ToolCacheBuildSpec
@@ -135,7 +142,7 @@ final class CycleRig: Sendable {
                 diskSizeGb: 80,
                 ssh: Config.SSH(user: "admin", password: "admin", port: 22, verify: .off),
                 guest: "macos",
-                toolCache: Config.ToolCache(image: image, enabled: true, build: true)
+                toolCache: .built(image)
             ),
             provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
             preRun: nil,
@@ -181,9 +188,9 @@ struct ToolCacheBuildCycleTests {
         #expect(rig.host.callCount("tart clone") == 1)
         let run = try #require(rig.host.runArguments(vm))
         let share = try #require(run.firstIndex(of: "--dir").map { run[$0 + 1] })
-        #expect(share.hasPrefix("sand-tool-cache-build:\(rig.files.folder.path)/cache.share-") && share.hasSuffix(":ro"))
+        #expect(share.hasPrefix("sand-tool-cache-build:\(rig.files.folder.path)/\(rig.files.stem).share-") && share.hasSuffix(":ro"))
         let disk = try #require(run.firstIndex(of: "--disk").map { run[$0 + 1] })
-        #expect(disk.hasPrefix("\(rig.files.folder.path)/cache.new-") && disk.hasSuffix(".img"))
+        #expect(disk.hasPrefix("\(rig.files.folder.path)/\(rig.files.stem).new-") && disk.hasSuffix(".img"))
         #expect(!run.contains { $0.contains("sync=none") || $0.contains("jobfolder") })
         #expect(rig.diskutil.calls.count == 1)
 
@@ -251,7 +258,7 @@ struct ToolCacheBuildCycleTests {
     }
 
     @Test func theSharedFolderHoldsOnlyTheDownloadsAndThePlan() async throws {
-        let rig = try CycleRig(toolCache: .init(image: nil, actions: .init(remove: ["github/codeql-action"])))
+        let rig = try CycleRig(toolCache: .init(actions: .init(remove: ["github/codeql-action"])))
         let prepared = try await rig.cycle().prepare(previous: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: prepared.share.path).sorted()
         #expect(names == ["action-versions.tar.gz", "actions.tsv", "go-1.27.4-darwin-arm64.tar.gz", "node-22.23.5-darwin-arm64.tar.gz", "node-24.23.0-darwin-arm64.tar.gz", "plan.tsv", "python-3.12.10-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
@@ -267,7 +274,7 @@ struct ToolCacheBuildCycleTests {
     }
 
     @Test func aScriptRunsLastWithTheVolumesFolders() async throws {
-        let rig = try CycleRig(toolCache: .init(image: nil, script: "brew install something"))
+        let rig = try CycleRig(toolCache: .init(script: "brew install something"))
         _ = try await rig.build()
         let commands = rig.host.execCommands
         let script = try #require(commands.firstIndex { $0.contains("brew install something") })
@@ -347,7 +354,7 @@ struct ToolCacheBuildCycleTests {
     }
 
     @Test func anAddedActionThatIsNotAnActionIsSkipped() async throws {
-        let rig = try CycleRig(toolCache: .init(image: nil, defaults: "none", actions: .init(add: ["acme/notes@v1"])))
+        let rig = try CycleRig(toolCache: .init(from: "none", actions: .init(add: ["acme/notes@v1"])))
         let sha = String(repeating: "f", count: 40)
         rig.data.http.answer("https://api.github.com/repos/acme/notes/commits/v1", text: sha)
         rig.data.http.answer("https://api.github.com/repos/acme/notes/tarball/\(sha)", text: "tar")

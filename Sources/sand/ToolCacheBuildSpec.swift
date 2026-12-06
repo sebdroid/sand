@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// What a VM's vm.toolCache asks sand to build, normalized so that two VMs that ask for the same thing compare equal.
+// What one tool cache asks sand to build, normalized so that two definitions that ask for the same thing compare equal.
 struct ToolCacheBuildSpec: Sendable, Equatable {
     // Bumped whenever the build steps change what lands on the image, which rebuilds every image once.
     static let builderRevision = 2
@@ -154,6 +154,7 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         }
     }
 
+    let name: String
     let image: String
     let defaults: Defaults
     let add: [Tool: [String]]
@@ -164,23 +165,34 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     let script: String?
     let refresh: Refresh
     let dotComTokenPath: String?
+    // Checked against the token at host preparation; not in the fingerprint.
+    let env: [String: String]
 
-    // nil unless the VM builds its image. Parts the validator refuses are left out, since such a config never runs.
+    // nil for a hand-made image. Parts the validator refuses are left out, since such a config never runs. github
+    // starts from GitHub's list and every other cache starts empty.
     init?(_ toolCache: Config.ToolCache?) {
-        guard let toolCache, toolCache.builds, let image = toolCache.activeImage else {
+        guard let toolCache, toolCache.builds else {
             return nil
         }
-        self.image = image
-        defaults = toolCache.defaults.flatMap(Defaults.init) ?? .github
-        add = Self.patterns(toolCache.tools?.add)
-        remove = Self.patterns(toolCache.tools?.remove)
-        actionsAdd = Array(Set((toolCache.actions?.add ?? []).compactMap(ActionRef.init))).sorted()
-        actionsRemove = Array(Set((toolCache.actions?.remove ?? []).filter(ActionRef.isRepository).map {
+        let definition = toolCache.definition
+        name = toolCache.name
+        image = toolCache.image
+        defaults = definition.from.flatMap(Defaults.init) ?? (toolCache.name == Config.ToolCacheCatalog.builtIn ? .github : .none)
+        add = Self.patterns(definition.tools?.add)
+        remove = Self.patterns(definition.tools?.remove)
+        actionsAdd = Array(Set((definition.actions?.add ?? []).compactMap(ActionRef.init))).sorted()
+        actionsRemove = Array(Set((definition.actions?.remove ?? []).filter(ActionRef.isRepository).map {
             $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "_").lowercased()
         })).sorted()
-        script = toolCache.script.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        refresh = toolCache.refresh.flatMap(Refresh.init) ?? Refresh(Self.defaultRefresh)!
-        dotComTokenPath = toolCache.actions?.dotComTokenPath
+        script = definition.script.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        refresh = definition.refresh.flatMap(Refresh.init) ?? Refresh(Self.defaultRefresh)!
+        dotComTokenPath = toolCache.dotComTokenPath
+        env = definition.env ?? [:]
+        // Steps are not run yet, so a cache only they would fill would be built empty, and an attached empty disk
+        // still stops Tart's agent from growing the guest's disk.
+        if definition.fillsOnlyBySteps(name: toolCache.name) {
+            return nil
+        }
     }
 
     private static func patterns(_ lists: [String: [String]]?) -> [Tool: [String]] {

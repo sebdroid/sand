@@ -88,6 +88,45 @@ enum RouteTable {
         return ["Runner cache: \(folder)"] + rows.map { "  \(pad($0.0, width))  \($0.1.runnerCache.configText)" }
     }
 
+    // The tool caches each macOS runner type and runners entry takes, saying so when a list leaves out github, then
+    // each cache they take with its build limit and what it gives jobs. Linux VMs get no tool cache yet, so they are
+    // left out.
+    static func toolCacheLines(_ config: Config, only: [String] = [], guest: (Config.VM) -> GuestOS?) -> [String] {
+        let catalog = config.toolCacheCatalog
+        let builtIn = Config.ToolCacheCatalog.builtIn
+        let types = config.resolvedRunnerTypes.filter { Config.serves($0.name, only: only) }.compactMap { type in type.vm.map { (type.name, $0) } }
+        let runners = config.runners.filter { Config.serves($0.name, only: only) }.map { ("runner \($0.name)", $0.vm) }
+        let rows = (types + runners).filter { guest($0.1) != .linux }
+        guard !rows.isEmpty else {
+            return []
+        }
+        let width = rows.map(\.0.count).max() ?? 0
+        var taken: [Config.ToolCache] = []
+        let typeLines = rows.map { name, vm -> String in
+            let names = vm.resolvedToolCaches.map(\.name)
+            for cache in vm.resolvedToolCaches where !taken.contains(where: { $0.name == cache.name }) {
+                taken.append(cache)
+            }
+            var line = "  \(pad(name, width))  \(names.isEmpty ? "none" : names.joined(separator: ", "))"
+            if !catalog.builtInOff, !names.contains(builtIn) {
+                line += "; leaves out github"
+            }
+            return line
+        }
+        let cacheWidth = taken.map(\.name.count).max() ?? 0
+        let cacheLines = taken.sorted { ($0.name == builtIn ? 0 : 1, $0.name) < ($1.name == builtIn ? 0 : 1, $1.name) }.map { cache -> String in
+            var parts = [cache.builds ? "built by sand, buildTimeout \(cache.definition.buildTimeout ?? Config.ToolCacheCatalog.defaultBuildTimeout)" : "image \(cache.image)"]
+            if let env = cache.definition.env, !env.isEmpty {
+                parts.append("env \(env.keys.sorted().joined(separator: ", "))")
+            }
+            if let commands = cache.definition.commands, !commands.isEmpty {
+                parts.append("commands \(commands.keys.sorted().joined(separator: ", "))")
+            }
+            return "  \(pad(cache.name, cacheWidth))  \(parts.joined(separator: "; "))"
+        }
+        return ["Tool caches: \(catalog.root)"] + typeLines + (cacheLines.isEmpty ? [] : ["Each tool cache:"] + cacheLines)
+    }
+
     private static func block(_ rows: [(route: RunnerRoute, targets: String)], memory: ((RunnerRoute) -> String)?) -> [String] {
         let nameWidth = rows.map(\.route.name.count).max() ?? 0
         let targetWidth = rows.map(\.targets.count).max() ?? 0

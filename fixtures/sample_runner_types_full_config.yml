@@ -19,6 +19,32 @@ host:
     reserve: 10GB  # sand boots and pulls nothing that would leave less free than this (default 5GB)
   caches:
     runner: ~/.cache/sand/actions-runner   # verified runner archives and their unpacked trees, one folder per Mac (default)
+    tools: ~/.cache/sand/tool-cache        # one folder per tool cache (default)
+    dotComTokenPath: ~/.config/sand/github-com-token   # a github.com token file, read on the Mac to fetch action archives
+
+# Disk images of tools and action archives, keyed by name. Every macOS VM that takes one gets its own copy-on-write
+# clone of it. github is built in: GitHub's macOS list, which sand builds and refreshes, and which every runner type
+# takes unless its vm.toolCaches lists others. github: false turns it off.
+toolCaches:
+  github:
+    from: github@5f2c1d0
+    tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"] } }
+    actions: { add: ["actions/setup-go@v5"], remove: ["github/codeql-action"] }
+    script: echo "runs last in the builder VM"
+    refresh: never
+    buildTimeout: 2h
+  dotnet:                # for a tool GitHub publishes no build for: its setup action, run in the builder
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+    env:                 # exported to jobs, and seen while building
+      DOTNET_INSTALL_DIR: ${volume}/dotnet
+      DOTNET_CHECK_LATEST: "false"
+    commands:            # linked into a folder at the end of PATH, for jobs only
+      dotnet: ${volume}/dotnet/dotnet
+  handmade:
+    image: ~/.cache/sand/tool-cache.img   # made by hand and used as it is, never built
+    env: { JAVA_HOME: /Volumes/SandToolCache-handmade/jdk/Contents/Home }
 
 # Type keys set once for every runner type. A type's own value replaces each of these, and each
 # vm key is replaced as a whole. extraLabels are added to the type's own instead.
@@ -34,18 +60,8 @@ defaults:
     # VM then, and off never uses the agent. password is only used by off and the auto fallback, so it may be empty
     # with required.
     ssh: { user: admin, password: admin, verify: auto, agentTimeout: 2m }
-    # A disk image of tools and action archives. Every macOS VM gets its own copy-on-write clone of it. With build:
-    # true sand makes it and keeps it current; VMs that boot before it exists run without it. enabled: false turns
-    # it off for a type.
-    toolCache:
-      image: ~/.cache/sand/tool-cache.img
-      enabled: true
-      build: true
-      defaults: github@5f2c1d0
-      tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"] } }
-      actions: { add: ["actions/setup-go@v5"], remove: ["github/codeql-action"], dotComTokenPath: ~/.config/sand/github-com-token }
-      script: echo "runs last in the builder VM"
-      refresh: never
+    # The tool caches a VM takes, in order: the guest image's own tools win, then the first listed. At most 4.
+    toolCaches: [github, dotnet]
   preRun: echo "before every VM"
   postRun: echo "after every VM"
   healthCheck:
@@ -83,14 +99,14 @@ runnerTypes:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
       guest: linux
       runnerCache: copy
-      toolCache: { enabled: false }   # Linux guests never get the clone; this only says so
+      toolCaches: []     # Linux guests get no tool cache yet; this only says so
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
     parkFor: 30m
   - name: ubuntu-agent   # for the script entry below, so no server offers it
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
       guest: linux
-      toolCache: { enabled: false }
+      toolCaches: []
     healthCheck: { command: echo healthcheck }   # the defaults check looks for an Actions runner, and the command's exit ends the VM anyway
     stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
 

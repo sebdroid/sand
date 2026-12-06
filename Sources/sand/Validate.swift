@@ -53,10 +53,9 @@ struct Validate: ParsableCommand {
             }
         }
         if !failed {
-            let caches = RouteTable.runnerCacheLines(config, only: only)
-            if !caches.isEmpty {
+            for block in [RouteTable.runnerCacheLines(config, only: only), RouteTable.toolCacheLines(config, only: only, guest: detector.guest(for:))] where !block.isEmpty {
                 print("")
-                caches.forEach { print($0) }
+                block.forEach { print($0) }
             }
         }
         if failed {

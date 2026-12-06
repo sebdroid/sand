@@ -37,8 +37,7 @@ final class ConfigValidator {
         ))
         issues.append(contentsOf: validateRunnerTypes(config, types: types))
         issues.append(contentsOf: validateAppNames(config))
-        issues.append(contentsOf: validateSharedToolCacheImages(config, types: types))
-        issues.append(contentsOf: missingToolCacheImages(runners: config.runners, types: types))
+        issues.append(contentsOf: validateToolCaches(config, types: types))
         return issues
     }
 
@@ -150,26 +149,14 @@ final class ConfigValidator {
 
     static func toolCacheBuildImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
         var seen = Set<String>()
-        return (runners.map(\.vm) + types.compactMap(\.vm)).filter { $0.toolCache?.builds == true }.compactMap { $0.toolCache?.activeImage }
+        return (runners.map(\.vm) + types.compactMap(\.vm)).flatMap(\.resolvedToolCaches).filter(\.builds).map(\.image)
             .filter { seen.insert($0).inserted }
     }
 
-    static func toolCacheImages(
-        runners: [Config.RunnerConfig],
-        types: [Config.ResolvedRunnerType],
-        where uses: (Config.VM) -> Bool = { _ in true }
-    ) -> [String] {
+    static func toolCacheImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [String] {
         var seen = Set<String>()
-        let images = (runners.map(\.vm) + types.compactMap(\.vm)).filter(uses).compactMap { $0.toolCache?.activeImage }
+        let images = (runners.map(\.vm) + types.compactMap(\.vm)).flatMap(\.resolvedToolCaches).map(\.image)
         return images.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
-    }
-
-    // A missing image is the host's state, not a mistake in the file, so it is said once and never refuses a start.
-    // Only macOS VMs clone it, an image with ':' already has its error, and an image sand builds is missing until then.
-    private func missingToolCacheImages(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
-        Self.toolCacheImages(runners: runners, types: types, where: { guest(for: $0) != .linux && $0.toolCache?.builds != true })
-            .filter { !$0.contains(":") && !FileManager.default.fileExists(atPath: $0) }
-            .map { .init(severity: .warning, message: "vm.toolCache.image \($0) does not exist yet; macOS VMs boot without the tool cache until it does.") }
     }
 
     static func runnerCacheDirs(runners: [Config.RunnerConfig], types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
@@ -472,14 +459,11 @@ final class ConfigValidator {
                 issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
             }
         }
-        if let toolCache = vm.toolCache {
-            validateToolCache(toolCache, issues: &issues)
-            if vm.diskSizeGb != nil, toolCache.activeImage != nil, guest(for: vm) != .linux {
-                issues.append(.init(
-                    severity: .warning,
-                    message: "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCache attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCache.enabled: false for this VM."
-                ))
-            }
+        if vm.toolCache != nil, vm.diskSizeGb != nil, guest(for: vm) != .linux {
+            issues.append(.init(
+                severity: .warning,
+                message: "vm.diskSizeGb does not grow a macOS guest's own disk while vm.toolCaches attaches a disk, because the Tart guest agent grows that disk at boot only when no other APFS disk is attached, so the guest keeps its image's disk size. Use an image with a larger disk, or set vm.toolCaches: [] for this VM."
+            ))
         }
 
         for mount in vm.mounts {
@@ -637,156 +621,6 @@ final class ConfigValidator {
         }
     }
 
-    private func validateToolCache(_ toolCache: Config.ToolCache, issues: inout [ConfigValidationIssue]) {
-        guard toolCache.isEnabled else {
-            return
-        }
-        // Once expanded, only build: false leaves an enabled cache without an image.
-        guard let image = toolCache.image else {
-            issues.append(.init(severity: .error, message: "vm.toolCache.build is false, but vm.toolCache.image is not set; name the disk image to clone, or remove build: false to have sand build one."))
-            return
-        }
-        if image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append(.init(severity: .error, message: "vm.toolCache.image must not be empty."))
-            return
-        }
-        if image.contains(":") {
-            issues.append(.init(severity: .error, message: "vm.toolCache.image must not contain ':', which Tart reads as the start of disk options: \(image)."))
-        }
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), isDirectory.boolValue {
-            issues.append(.init(severity: .error, message: "vm.toolCache.image must be a disk image file, not a directory: \(image)."))
-        }
-        if let suffix = ToolCacheFiles.reservedSuffix(of: image) {
-            issues.append(.init(severity: .error, message: "vm.toolCache.image must not contain '\(suffix)', which sand uses for the files it keeps next to the image: \(image)."))
-        }
-        guard toolCache.build == true else {
-            let ignored = toolCache.builderKeysSet
-            if !ignored.isEmpty {
-                let why = toolCache.build == false ? "build is false" : "an image named without build: true is used as it is"
-                let keys = ignored.map { "vm.toolCache.\($0)" }
-                issues.append(.init(severity: .warning, message: "\(Self.prose(keys)) \(keys.count == 1 ? "is" : "are") ignored, since \(why); sand never builds this image."))
-            }
-            return
-        }
-        if let defaults = toolCache.defaults, ToolCacheBuildSpec.Defaults(defaults) == nil {
-            issues.append(.init(severity: .error, message: "vm.toolCache.defaults must be github, none, or github@ followed by 7 to 40 lowercase hex characters of an actions/runner-images commit, not '\(defaults)'."))
-        }
-        for (list, lists) in [("add", toolCache.tools?.add), ("remove", toolCache.tools?.remove)] {
-            for key in (lists ?? [:]).keys.sorted() {
-                let prefix = "vm.toolCache.tools.\(list).\(key)"
-                guard ToolCacheBuildSpec.Tool.named(key) != nil else {
-                    let known = ToolCacheBuildSpec.Tool.allCases.map(\.rawValue).sorted().joined(separator: ", ")
-                    let message = key.lowercased() == "java"
-                        ? "\(prefix): sand does not cache Java, since setup-java downloads from each vendor's own API; the tools are \(known)."
-                        : "\(prefix) is not a tool sand caches; the tools are \(known)."
-                    issues.append(.init(severity: .error, message: message))
-                    continue
-                }
-                for pattern in lists?[key] ?? [] {
-                    if let problem = VersionPattern.problem(pattern.trimmingCharacters(in: .whitespaces)) {
-                        issues.append(.init(severity: .error, message: "\(prefix): the version pattern '\(pattern)' \(problem); write it as GitHub's toolset files do, such as 3.12.*."))
-                    }
-                }
-            }
-        }
-        for action in toolCache.actions?.add ?? [] where ToolCacheBuildSpec.ActionRef(action) == nil {
-            issues.append(.init(severity: .error, message: "vm.toolCache.actions.add: '\(action)' is not owner/repo@ref or owner/repo/path@ref."))
-        }
-        for repository in toolCache.actions?.remove ?? [] where !ToolCacheBuildSpec.ActionRef.isRepository(repository) {
-            issues.append(.init(severity: .error, message: "vm.toolCache.actions.remove: '\(repository)' is not owner/repo."))
-        }
-        if let path = toolCache.actions?.dotComTokenPath, path.trimmingCharacters(in: .whitespaces).isEmpty {
-            issues.append(.init(severity: .error, message: "vm.toolCache.actions.dotComTokenPath must not be empty when set."))
-        }
-        if let refresh = toolCache.refresh {
-            if refresh.trimmingCharacters(in: .whitespaces) == "always" {
-                issues.append(.init(severity: .error, message: "vm.toolCache.refresh: always would rebuild the image on every start of sand; use an interval such as 7d, or never."))
-            } else if ToolCacheBuildSpec.Refresh(refresh) == nil {
-                issues.append(.init(severity: .error, message: "vm.toolCache.refresh must be an interval or never, not '\(refresh)'. An interval is \(ConfigDuration.acceptedForms)"))
-            }
-        }
-        let addsNothing = (toolCache.tools?.add ?? [:]).values.allSatisfy(\.isEmpty) && (toolCache.actions?.add ?? []).isEmpty
-            && (toolCache.script ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if toolCache.defaults.flatMap(ToolCacheBuildSpec.Defaults.init) == ToolCacheBuildSpec.Defaults.none, addsNothing {
-            issues.append(.init(severity: .warning, message: "vm.toolCache.defaults is none and nothing is added, so sand builds an empty tool cache."))
-        }
-    }
-
-    // One image is built one way, so every macOS VM that names it must ask for the same contents. Private actions on
-    // it can be read by every job of every runner that clones it, which matters once those runners serve different
-    // owners or hosts.
-    private func validateSharedToolCacheImages(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
-        var entries: [(label: String, vm: Config.VM, readers: [String])] = config.runners.map { runner in
-            var readers: [String] = []
-            if runner.provisioner.type == .github, let github = runner.provisioner.github {
-                readers.append("\(github.organization) on \(Config.githubHostName(serverUrl: github.serverUrl) ?? "github.com")")
-            }
-            return ("runner \(runner.name)", runner.vm, readers)
-        }
-        for (index, type) in types.enumerated() {
-            guard let vm = type.vm else {
-                continue
-            }
-            var readers: [String] = []
-            for server in config.github where config.offeredTypeIndices(server).contains(index) {
-                let host = Config.githubHostName(serverUrl: server.serverUrl) ?? "github.com"
-                let owners = server.organizations + server.repositories.compactMap { $0.split(separator: "/").first.map(String.init) }
-                readers += owners.map { "\($0) on \(host)" }
-            }
-            entries.append(("runnerType \(type.name)", vm, readers))
-        }
-        var order: [String] = []
-        var byImage: [String: [(label: String, vm: Config.VM, readers: [String])]] = [:]
-        for entry in entries where guest(for: entry.vm) != .linux {
-            guard let image = entry.vm.toolCache?.activeImage, !image.trimmingCharacters(in: .whitespaces).isEmpty else {
-                continue
-            }
-            if byImage[image] == nil {
-                order.append(image)
-            }
-            byImage[image, default: []].append(entry)
-        }
-        var issues: [ConfigValidationIssue] = []
-        for image in order {
-            let group = byImage[image] ?? []
-            let keys = group.map { ToolCacheBuildSpec($0.vm.toolCache)?.fingerprint ?? "used as it is" }
-            if let different = keys.firstIndex(where: { $0 != keys[0] }) {
-                issues.append(.init(
-                    severity: .error,
-                    message: "vm.toolCache.image \(image) is used by \(group[0].label) and \(group[different].label) with different build, defaults, tools, actions or script; an image is built one way, so give them the same settings or different images."
-                ))
-                continue
-            }
-            let addsActions = group.contains { !(ToolCacheBuildSpec($0.vm.toolCache)?.actionsAdd.isEmpty ?? true) }
-            var readers: [String] = []
-            for reader in group.flatMap(\.readers) where !readers.contains(reader.lowercased()) {
-                readers.append(reader.lowercased())
-            }
-            if addsActions, readers.count > 1 {
-                issues.append(.init(
-                    severity: .warning,
-                    message: "vm.toolCache.actions.add puts actions on \(image), which the runners of \(Self.prose(readers)) all clone; every job of every runner whose VMs use this image can read them, so give runners that must not share private actions an image of their own."
-                ))
-            }
-        }
-        // sand names the files it keeps next to a built image from the name without its extension.
-        var stems: [String: String] = [:]
-        for image in order where byImage[image]?.contains(where: { $0.vm.toolCache?.builds == true }) == true {
-            let files = ToolCacheFiles(image: image)
-            let key = files.folder.standardizedFileURL.appendingPathComponent(files.stem).path
-            if let first = stems[key] {
-                issues.append(.init(
-                    severity: .error,
-                    message: "vm.toolCache.image \(first) and \(image) are built by sand in one folder with the same name before the extension, so their downloads and build files would mix; give one of them another name."
-                ))
-            } else {
-                stems[key] = image
-            }
-        }
-        return issues
-    }
-
     // Every VM clones the image, so a job that could write to it would change what every later job runs. sand builds
     // an image from downloads and folders next to it, so a writable mount anywhere in that folder is refused too.
     func validateMountsAvoidToolCache(_ mounts: [Config.DirectoryMount], images: [String], buildImages: [String] = [], issues: inout [ConfigValidationIssue]) {
@@ -794,7 +628,7 @@ final class ConfigValidator {
             for image in images where Self.path(mount.hostPath, contains: image) {
                 issues.append(.init(
                     severity: .error,
-                    message: "vm.toolCache.image \(image) is inside the writable mount \(mount.hostPath); a job could change the image that every later VM clones. Set mode: ro, or move the image out of the mount."
+                    message: "the tool cache image \(image) is inside the writable mount \(mount.hostPath); a job could change the image that every later VM clones. Set mode: ro, or move the image out of the mount."
                 ))
             }
             for image in buildImages where !Self.path(mount.hostPath, contains: image) {
@@ -802,7 +636,7 @@ final class ConfigValidator {
                 if Self.path(folder, contains: mount.hostPath) {
                     issues.append(.init(
                         severity: .error,
-                        message: "the writable mount \(mount.hostPath) is inside \(folder), where sand keeps the downloads it builds vm.toolCache.image \(image) from; a job could change what goes onto the image. Set mode: ro, or move the image to a folder of its own."
+                        message: "the writable mount \(mount.hostPath) is inside \(folder), where sand keeps the downloads it builds the tool cache image \(image) from; a job could change what goes onto the image. Set mode: ro, or move host.caches.tools elsewhere."
                     ))
                 }
             }

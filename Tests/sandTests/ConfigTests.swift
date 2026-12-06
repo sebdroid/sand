@@ -268,9 +268,11 @@ struct ConfigTests {
             .appendingPathComponent("fixtures")
         let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let caches = HostConfig.Caches(runner: "\(home)/.cache/sand/actions-runner", tools: "\(home)/.cache/sand/tool-cache", dotComTokenPath: "\(home)/.config/sand/github-com-token")
 
-        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB")), caches: .init(runner: "\(FileManager.default.homeDirectoryForCurrentUser.path)/.cache/sand/actions-runner")))
-        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB")), caches: .init(runner: "\(FileManager.default.homeDirectoryForCurrentUser.path)/.cache/sand/actions-runner")))
+        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand")), cores: .limited(.init(use: "75%", reserve: "1")), disk: .limited(.init(use: "200GB", reserve: "5GB")), caches: caches))
+        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all")), cores: .limited(.init(use: "6", reserve: "2")), disk: .limited(.init(use: "40%", reserve: "10GB")), caches: caches))
         #expect(types.coreLimit(on: HostFacts(physicalMb: 24576, cores: 8))?.budget == 6)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let plan = MemoryPlan(config: types, detector: detector, limit: try #require(types.memoryLimit(on: HostFacts(physicalMb: 24576))))
