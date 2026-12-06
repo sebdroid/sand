@@ -244,6 +244,7 @@ struct ToolCacheResolverTests {
         _ = try await fetcher.download(URL(string: "https://api.tenant.ghe.com/repos/acme/x/tarball/abc")!, token: "app", to: file)
         #expect(try String(contentsOf: file, encoding: .utf8) == "tar")
         #expect(http.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer app", nil])
+        #expect(http.requests.map { $0.value(forHTTPHeaderField: "Accept") } == ["application/vnd.github+json", "application/octet-stream"])
     }
 
     @Test func aReleaseDownloadFollowsToReleaseAssets() async throws {
@@ -254,6 +255,7 @@ struct ToolCacheResolverTests {
         let file = try TemporaryFolders.make("dl").appendingPathComponent("node.tar.gz")
         _ = try await ToolCacheFetcher(http: http).download(URL(string: start)!, to: file)
         #expect(try String(contentsOf: file, encoding: .utf8) == "node")
+        #expect(http.requests.map { $0.value(forHTTPHeaderField: "Accept") } == ["application/octet-stream", "application/octet-stream"])
     }
 
     @Test func aManifestOutsideTheAllowedHostsIsRefused() async throws {

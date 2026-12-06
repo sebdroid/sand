@@ -166,7 +166,9 @@ struct ToolCacheFetcher: Sendable {
 
     // MARK: Requests
 
-    func data(_ url: URL, accept: String = "application/vnd.github+json", token: String? = nil) async throws -> ToolCacheHTTPResponse {
+    static let apiAccept = "application/vnd.github+json"
+
+    func data(_ url: URL, accept: String = ToolCacheFetcher.apiAccept, token: String? = nil) async throws -> ToolCacheHTTPResponse {
         try await exchange(url, accept: accept, token: token, file: nil)
     }
 
@@ -194,7 +196,8 @@ struct ToolCacheFetcher: Sendable {
         var sendToken = token
         for _ in 0...Self.maxRedirects {
             var request = URLRequest(url: url)
-            request.setValue(accept, forHTTPHeaderField: "Accept")
+            // The API answers a download with a redirect to the file, and refuses a request for the file's own media type.
+            request.setValue(file != nil && isAPI(url) ? Self.apiAccept : accept, forHTTPHeaderField: "Accept")
             request.setValue("sand", forHTTPHeaderField: "User-Agent")
             if isAPI(url) {
                 request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
