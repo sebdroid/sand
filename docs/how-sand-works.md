@@ -109,7 +109,7 @@ A warm VM whose guest sand could not tell at the start waits for a free slot whe
 
 ## Runner registration
 
-By default, each VM registers a single-use just-in-time runner, so the VM never gets a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>` and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`.
+By default, each VM registers a single-use just-in-time runner, so the VM never gets a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>`, or after the type's `runnerName` when it sets one, and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`. `runnerName` changes only the name, so Macs that share a config can tell their runners apart in GitHub's settings, for example with `@RUNNER_PREFIX@` in it on an EC2 Mac.
 
 A `github` entry whose routes all keep their VMs warm can set `registration: token` instead. Its VMs then register with `config.sh` and a reusable registration token, and `sand validate` warns about it. A route that boots VMs on demand needs the default, `jit`.
 

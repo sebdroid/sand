@@ -48,6 +48,7 @@ struct RouteTableTests {
 
         let mac = config.runnerTypes[0]
         #expect(mac.name == "macos-26")
+        #expect(mac.runnerName == "mac-1-macos-26")
         #expect(mac.vm?.guest == "macos")
         #expect(mac.vm?.mounts?.first?.hostPath == "\(home)/.cache/sand/gha-cache")
         #expect(mac.vm?.run?.noGraphics == true)
@@ -265,7 +266,7 @@ struct RouteTableTests {
         #expect(github.appId == 111111)
         #expect(github.organization == "my-org" && github.repository == nil)
         #expect(github.runnerGroup == "macos-26")
-        #expect(github.runnerName == "macos-26")
+        #expect(github.runnerName == "mac-1-macos-26")
         #expect(github.registration == .jit)
         #expect(github.privateKeyPath?.hasSuffix("/.config/sand/dotcom.pem") == true)
         #expect(runner.config.vm.source.image == "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")

@@ -23,7 +23,7 @@ extension ConfigValidator {
             if name.isEmpty {
                 error("name must not be empty.")
             } else {
-                if name.contains(where: { !($0.isASCII && ($0.isLetter || $0.isNumber)) && !"-_.".contains($0) }) {
+                if !Self.isPlainName(name) {
                     error("name may only contain letters, digits, '-', '_' and '.', since it becomes part of VM names.")
                 }
                 if let owner = owners[name.lowercased()] {

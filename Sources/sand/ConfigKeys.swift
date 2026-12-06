@@ -135,6 +135,7 @@ indirect enum ConfigKeys: Sendable {
 
     static let runnerType = ConfigKeys.map([
         "name": .value,
+        "runnerName": .value,
         "vm": vm,
         "preRun": .value,
         "postRun": .value,

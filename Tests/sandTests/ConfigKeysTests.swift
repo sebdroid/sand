@@ -111,6 +111,17 @@ struct ConfigKeysTests {
         ])
     }
 
+    @Test func aRunnerTypesRunnerNameIsAKnownKey() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, runnerName: ec2-1-mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, runnername: ec2-1-box, vm: { source: { type: local, name: golden } } }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "runnerType box: unknown key 'runnername'; did you mean 'runnerName'?"),
+        ])
+    }
+
     @Test func mergedAnchorKeysCountAsWritten() throws {
         let yaml = runner + """
 

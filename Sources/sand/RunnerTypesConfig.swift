@@ -17,6 +17,7 @@ extension Config {
 
     struct RunnerType: Decodable, Sendable {
         let name: String
+        let runnerName: String?
         let vm: PartialVM?
         let preRun: String?
         let postRun: String?
@@ -31,6 +32,7 @@ extension Config {
 
         init(
             name: String,
+            runnerName: String? = nil,
             vm: PartialVM?,
             preRun: String? = nil,
             postRun: String? = nil,
@@ -43,6 +45,7 @@ extension Config {
             parkFor: String? = nil
         ) {
             self.name = name
+            self.runnerName = runnerName
             self.vm = vm
             self.preRun = preRun
             self.postRun = postRun
@@ -59,6 +62,7 @@ extension Config {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.init(
                 name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+                runnerName: try container.decodeIfPresent(String.self, forKey: .runnerName),
                 vm: try container.decodeIfPresent(PartialVM.self, forKey: .vm),
                 preRun: try container.decodeIfPresent(String.self, forKey: .preRun),
                 postRun: try container.decodeIfPresent(String.self, forKey: .postRun),
@@ -73,7 +77,7 @@ extension Config {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter, parkAfter, parkFor
+            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter, parkAfter, parkFor
         }
     }
 
@@ -172,6 +176,7 @@ extension Config {
 
     struct ResolvedRunnerType: Equatable, Sendable {
         let name: String
+        let runnerName: String
         let vm: VM?
         let preRun: String?
         let postRun: String?
@@ -192,6 +197,7 @@ extension Config {
         runnerTypes.map { type in
             ResolvedRunnerType(
                 name: type.name,
+                runnerName: type.runnerName ?? type.name,
                 vm: (type.vm ?? PartialVM()).overlaid(on: defaults?.vm).resolved,
                 preRun: type.preRun ?? defaults?.preRun,
                 postRun: type.postRun ?? defaults?.postRun,
