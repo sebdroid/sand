@@ -5,12 +5,12 @@ Use this page to choose `hardware`, `diskSizeGb` and `maxRunners` for each runne
 ## Rules
 
 1. **At most two macOS VMs run on a Mac at once,** because Apple's licence for macOS allows two. Warm and on-demand macOS VMs share the two slots, and a guest whose operating system sand cannot tell counts as macOS, as the README's [VM source](../README.md#vm-source) section describes. A job that finds both slots taken waits, and sand logs `no free macOS slot (held by ...)` until one of the two VMs stops.
-2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand adds up the memory each of its VMs is given and boots a VM only when the sum stays within the Mac's memory less `host.memory.reserve`; a job whose VM does not fit waits in GitHub's queue.
-3. **Disk is the cached images plus the full disk of every guest that can run at once.** A new clone costs the host about 1 GB, but a guest can fill its whole disk.
+2. **A guest keeps all the memory it has touched until it stops.** A macOS guest touches all of its memory while it boots. A Linux guest touches less while it is idle, but count it at its full size, because a busy one with memory to spare was not measured. Then leave room for the host itself. sand counts each of its VMs at 1.05 times the memory it is given and boots a VM only when the sum stays within the Mac's memory less what is in use outside its guests and less `host.memory.reserve`; a job whose VM does not fit waits in GitHub's queue.
+3. **Disk is the cached images plus the full disk of every guest that can run at once.** A new clone costs the host about 1 GB, but a guest can fill its whole disk. sand boots and pulls nothing that would leave less than `host.disk.reserve` free, but it cannot stop a guest that fills its disk after it boots.
 4. **Set `maxRunners` on every Linux runner type.** Without a cap, a burst of jobs would boot one VM for each job, so `sand validate` refuses an on-demand Linux route that has no cap anywhere. A macOS route needs no cap of its own, because the two slots already bound it.
-5. **Cores can add up to more than the host has, but busy guests then slow each other down.** Two busy macOS guests that shared all of the host's cores each took about twice as long to write a file as one guest alone.
+5. **Cores can add up to more than the host has, but busy guests then slow each other down.** Two busy macOS guests that shared all of the host's cores each took about twice as long to write a file as one guest alone. sand limits the cores it gives its VMs only when you set `host.cores`.
 
-sand limits the memory given to all of its VMs together, as the [Memory](#memory) section describes, but not their number or their cores. You set the other caps with `maxRunners`:
+sand limits the memory given to all of its VMs together and keeps disk space free, as the [Host limits](#host-limits) section describes, and limits their cores when you ask. You set the number of VMs with `maxRunners`:
 
 - On a runner type, it caps that type's VMs on this Mac, across every server.
 - On a `github` entry, it caps the VMs for that server's jobs, across types.
@@ -18,13 +18,15 @@ sand limits the memory given to all of its VMs together, as the [Memory](#memory
 
 A route boots only when every cap that applies to it has room.
 
-## Memory
+## Host limits
 
-sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest. Warm VMs count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 8 GB for macos-26 on work, but 4 GB of the 24 GB for guests is free`. The oldest job that waits only for memory goes first, so younger jobs wait behind it.
+sand counts every VM it runs at the memory it is given: `vm.hardware.ramGb` when you set it, and otherwise the size the image gives its guest, times 1.05. A macOS guest took within about 35 MiB of its size in testing, so the factor is a margin. Warm VMs count from the start, in config order. A job whose VM does not fit waits in GitHub's queue, and the log says why, for example `needs 4.2 GB for ubuntu on work, but 2.5 GB is in use outside sand's guests on this Mac, which leaves 19.5 GB for guests now with host.memory.reserve 2 GB on top, and 16.8 GB of it is held by VMs that stay; it waits until that drops`. The oldest job that waits only for memory or cores goes first, so younger jobs wait behind it.
 
-The `host` section sets the limit. `host.memory.reserve` keeps memory back for macOS itself and for VMs sand cannot see, such as another user's, and defaults to 2GB. `host.memory.use` caps what guests are given together, as a size or a share of the Mac. `host.memory: unlimited` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
+The `host` section sets the limits. `host.memory.reserve` keeps memory back on top of what macOS and other apps use, and defaults to 2GB. `host.memory.use` caps what guests are given together, as a size or a share of the Mac. `host.memory: unlimited` turns the limit off, for Linux guests that you mean to add up to more than the Mac has because they stay well below their size.
 
-On a 16 GB Mac, two macOS guests of 8 GB no longer run side by side with the default reserve; give them `ramGb: 7`, or set a smaller reserve. Set `ramGb` on warm VMs too, since on-demand VMs wait until sand knows a warm VM's size, which without `ramGb` is only once its image is pulled. [How sand works](how-sand-works.md#memory) says what counts and when.
+macOS itself counts as memory in use outside sand's guests, about 2.5 GB on an idle Mac in testing. So a 24 GB Mac gives its guests about 19.5 GB with the defaults: two macOS guests of 8 GB fit, and a Linux guest of 4 GB beside them waits. On a 16 GB Mac, guests get about 11.5 GB and only one macOS guest of 8 GB runs; give them `ramGb: 5` to run two, or set `host.memory: unlimited`. Run `sand doctor` on the host to see what guests get there and how many of each type fit; `sand validate --host-memory-gb` works it out for another Mac. Set `ramGb` on warm VMs too, since on-demand VMs wait until sand knows a warm VM's size, which without `ramGb` is only once its image is pulled.
+
+`host.memory.liveCheck: onDemand` lets warm VMs boot without checking what is in use outside sand's guests, and `off` counts only what guests are given. Leave `host.disk.reserve` at 5GB or more: a clone costs about 1 GB at once, a job wrote 2 GB in testing, and macOS keeps its swap files on the same disk. What counts, and when, is in [How sand works](how-sand-works.md#host-limits).
 
 ## What a guest takes
 
@@ -108,7 +110,7 @@ The sums for it on that Mac:
 | The host | 24576 MiB | 8 | 237 GiB, about 254 GB, free with both images cached |
 | Left for the host | 8192 MiB | none | about 74 GB if every guest filled its disk |
 
-The 8 GB left over is more than the host used on its own in testing, which was about 2.5 GB on average and 5.6 GB at most. The cores add up to exactly what the host has, so four guests that each keep both of their cores busy leave none for the host and slow each other down. Four busy guests at once were not tried.
+The 8 GB left over is more than the host used on its own in testing, which was about 2.5 GB on average and 5.6 GB at most, so with the defaults all four guests fit at once, each counted at 1.05 times its size. The cores add up to exactly what the host has, so four guests that each keep both of their cores busy leave none for the host and slow each other down. Four busy guests at once were not tried.
 
 ## A host that boots many VMs a day
 
