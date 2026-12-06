@@ -72,7 +72,8 @@ private final class InPlaceFixture: Sendable {
         read: (@Sendable (String) -> ConfigRead)? = nil,
         checker: ReloadChecking? = nil,
         programAtStart: String? = "1111",
-        keys: GitHubAppKeys = GitHubAppKeys()
+        keys: GitHubAppKeys = GitHubAppKeys(),
+        secrets: ScriptInputs = ScriptInputs()
     ) async throws {
         file = FakeConfigFile(running)
         lines = try LogLines()
@@ -95,7 +96,7 @@ private final class InPlaceFixture: Sendable {
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
         programFile.set("1111")
-        await controller.attach(drain: drain, holdsStateLock: false, keys: keys)
+        await controller.attach(drain: drain, holdsStateLock: false, keys: keys, secrets: secrets)
     }
 
     func tick() async -> ReloadController.Outcome? {
@@ -420,6 +421,86 @@ struct ReloadInPlaceTests {
 
         #expect(running.adopt(loaded) == ["provisioner.config.privateKeyPath of runner slot (also used by burst, github ghe)"])
         #expect(running.adopt(loaded).isEmpty)
+    }
+
+    // A script entry with a secret read from a file and one printed by a command that reads a file, so the test can
+    // rotate or remove both without a change to the config.
+    private static func scriptSecrets(_ root: URL) throws -> (yaml: String, token: URL, cache: URL) {
+        let token = root.appendingPathComponent("token")
+        let cache = root.appendingPathComponent("cache")
+        try Data("token-1\n".utf8).write(to: token)
+        try Data("cache-1\n".utf8).write(to: cache)
+        let yaml = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } }, stopAfter: 5 }
+            script:
+              - name: pool
+                runnerType: agent
+                run: exec agent start
+                secrets:
+                  TOKEN: { path: \(token.path) }
+                  CACHE: { command: [/bin/cat, \(cache.path)] }
+              - { name: plain, runnerType: agent, run: exec agent start }
+
+            """
+        return (yaml, token, cache)
+    }
+
+    // The next VM of the entry reads the holder as its command starts; a command already running keeps its values.
+    @Test(arguments: [true, false])
+    func aSecretRotatedAtTheSamePathIsTakenWithoutARestart(rotated: Bool) async throws {
+        let root = try TemporaryFolders.make("reload-secret")
+        let (yaml, token, cache) = try Self.scriptSecrets(root)
+        let running = try await ScriptInputs.load(config: ReloadSamples.config(yaml), only: [])
+        let holder = try #require(running.holder(for: "pool"))
+        let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), secrets: running)
+
+        if rotated {
+            try Data("token-2\n".utf8).write(to: token)
+            try Data("cache-2\n".utf8).write(to: cache)
+        }
+        f.file.set(yaml + "# rotated\n")
+        _ = await f.tick()
+
+        #expect(f.adopted.list.count == 1)
+        #expect(await f.drain.events.isEmpty)
+        let expected = rotated ? ["cache-2", "token-2"] : ["cache-1", "token-1"]
+        #expect(holder.current.secrets == zip(["CACHE", "TOKEN"], expected).map { ScriptInput.Secret(name: $0, value: $1) })
+        #expect(running.holder(for: "plain")?.current.secrets == [])
+        #expect(f.lines.count("loaded a new value from secrets.TOKEN.path of script pool; the VMs that entry starts from now on get it") == (rotated ? 1 : 0))
+        #expect(f.lines.count("loaded a new value from secrets.CACHE.command of script pool; the VMs that entry starts from now on get it") == (rotated ? 1 : 0))
+        #expect(f.lines.count("loaded a new value") == (rotated ? 2 : 0))
+        #expect(!f.lines.lines.contains { $0.contains("token-") || $0.contains("cache-") })
+    }
+
+    enum Unreadable: String, CaseIterable {
+        case file
+        case command
+    }
+
+    // As a reload's check refuses it: the running config, its secrets and its VMs stay as they are.
+    @Test(arguments: Unreadable.allCases)
+    func aSecretThatCanNoLongerBeReadRefusesTheChange(_ unreadable: Unreadable) async throws {
+        let root = try TemporaryFolders.make("reload-secret-gone")
+        let (yaml, token, cache) = try Self.scriptSecrets(root)
+        let running = try await ScriptInputs.load(config: ReloadSamples.config(yaml), only: [])
+        let before = try #require(running.holder(for: "pool")).current.secrets
+        let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), secrets: running)
+
+        try FileManager.default.removeItem(at: unreadable == .file ? token : cache)
+        f.file.set(yaml + "# rotated\n")
+        _ = await f.tick()
+
+        #expect(f.adopted.list.isEmpty)
+        #expect(await f.drain.events.isEmpty)
+        #expect(await f.controller.running == ReloadSamples.snapshot(yaml))
+        #expect(running.holder(for: "pool")?.current.secrets == before)
+        #expect(f.lines.count("running it without a reload") == 0)
+        let reason = switch unreadable {
+        case .file: "not applied: [error] script pool: Secret TOKEN not found at \(token.path)."
+        case .command: "not applied: script pool: secrets.CACHE.command: /bin/cat exited with status 1"
+        }
+        #expect(f.lines.count(reason) == 1, "\(f.lines.lines)")
     }
 
     // GitHubService and the demand client sign each request with the holder's key, and on a 401 they ask the holder

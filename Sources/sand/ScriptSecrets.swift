@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 // What a script entry's command gets besides its own text: SAND_VM_NAME, and each secret as an environment variable
 // that the prelude reads from standard input, so no value is in an argument on the Mac or in the guest.
@@ -50,7 +51,7 @@ enum ScriptSecretError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-// Each secret is read on the Mac, at start and at each reload's check, the file one directly and the command one
+// Each secret is read on the Mac, at start and at each config check, the file one directly and the command one
 // as a privateKeyCommand is run: without a shell, in a process group of its own, with the same time limit.
 enum ScriptSecretLoader {
     static func load(_ secret: Config.ScriptSecret, runner: PrivateKeyCommand = PrivateKeyCommand()) async throws(ScriptSecretError) -> String {
@@ -113,5 +114,62 @@ enum ScriptSecretLoader {
 
     static func failureLine(entry: Config.ScriptEntry, name: String, secret: Config.ScriptSecret, _ error: ScriptSecretError) -> String {
         "\(entry.label): secrets.\(name).\(secret.setting): \(error)"
+    }
+}
+
+// The values one served entry's VMs get. A loop reads them once, as its command starts, so a command keeps the values
+// it started with while a config change that needs no reload puts new ones in place for the next VM.
+final class ScriptInputHolder: Sendable {
+    private let input: Mutex<ScriptInput>
+
+    init(_ input: ScriptInput = ScriptInput()) {
+        self.input = Mutex(input)
+    }
+
+    var current: ScriptInput {
+        input.withLock { $0 }
+    }
+
+    // The names of the secrets whose value differs from the one held.
+    func adopt(_ new: ScriptInput) -> [String] {
+        input.withLock { held in
+            let before = Dictionary(held.secrets.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+            let changed = new.secrets.filter { before[$0.name] != $0.value }.map(\.name)
+            held = new
+            return changed
+        }
+    }
+}
+
+// The values of each served script entry, by entry name, as sand runs with them or as a reload's check read them.
+struct ScriptInputs: Sendable {
+    private var held: [String: (entry: Config.ScriptEntry, holder: ScriptInputHolder)] = [:]
+
+    static func load(config: Config, only: [String], runner: PrivateKeyCommand = PrivateKeyCommand()) async throws -> ScriptInputs {
+        let loaded = try await ScriptSecretLoader.loadAll(config: config, only: only, runner: runner)
+        var inputs = ScriptInputs()
+        for entry in config.script {
+            if let input = loaded[entry.name] {
+                inputs.held[entry.name] = (entry, ScriptInputHolder(input))
+            }
+        }
+        return inputs
+    }
+
+    func holder(for entry: String) -> ScriptInputHolder? {
+        held[entry]?.holder
+    }
+
+    // Takes the values `loaded` holds for each entry these hold too, and returns, for each secret whose value changed,
+    // the setting that names it and its entry, never the value.
+    func adopt(_ loaded: ScriptInputs) -> [String] {
+        held.values.flatMap { entry, holder -> [String] in
+            guard let new = loaded.held[entry.name] else {
+                return []
+            }
+            return holder.adopt(new.holder.current).compactMap { name in
+                entry.secrets[name].map { "secrets.\(name).\($0.setting) of \(entry.label)" }
+            }
+        }.sorted()
     }
 }
