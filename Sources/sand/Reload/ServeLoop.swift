@@ -140,6 +140,8 @@ struct ServeLoop: Sendable {
     let arguments: [String]
     let environment: [String: String]
     let stateDirectory: URL
+    // serve.lock's descriptor, which the new image of a reload keeps.
+    var serveLock: Int32? = nil
     var cleanupLimit: Duration = ServeLoop.cleanupLimit
     var sleep: Sleep = { try await Task.sleep(for: $0) }
     let started: @Sendable (ConfigSnapshot) -> Void
@@ -345,13 +347,14 @@ struct ServeLoop: Sendable {
             logger.error("cannot keep the checked config for the new process in \(stateDirectory.path): \(fileErrorReason(error))")
             return nil
         }
-        let carry = ReloadCarry(file: file.path, sha256: target.snapshot.sha256, runs: runs)
+        let carry = ReloadCarry(file: file.path, sha256: target.snapshot.sha256, runs: runs, serveLock: serveLock)
         var environment = environment
         environment[ReloadCarry.variable] = carry.encoded()
         let replacer = replacer
         let arguments = arguments
+        let inheriting = serveLock.map { [$0] } ?? []
         let outcome = guardReplacement {
-            replacer.replace(path: launchPath, arguments: arguments, environment: environment)
+            replacer.replace(path: launchPath, arguments: arguments, environment: environment, inheriting: inheriting)
         }
         if case .failed(let code) = outcome {
             carry.remove()

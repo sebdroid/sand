@@ -26,6 +26,9 @@ struct ToolCacheDoctor: Sendable {
                 takers[cache.image, default: []].append(vm.source)
             }
         }
+        if let prepare = ServeLock.holder(root: root) {
+            lines.append(Self.preparing(prepare))
+        }
         let unbuildable = ToolCacheBuilds.unbuildable(
             config: config, only: [], guest: disk.detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: disk.detector, now: now()
         )
@@ -38,6 +41,13 @@ struct ToolCacheDoctor: Sendable {
             issues += result.issues
         }
         return (lines, issues)
+    }
+
+    static func preparing(_ record: ServeLock.Record) -> String {
+        guard let cache = record.cache, let image = record.image else {
+            return "sand prepare (pid \(record.pid)) runs since \(date(record.since))"
+        }
+        return "sand prepare (pid \(record.pid)) is building \(cache) \(ToolCacheFiles(image: image).stem) since \(date(record.since))"
     }
 
     static let notBuiltYet = "not built yet; sand builds it at the next idle moment with a free macOS slot, once for 5 minutes no job its on-demand runner types could take is queued, no macOS VM is coming up and no other build runs; or now with sand prepare while sand is stopped"

@@ -84,7 +84,7 @@ struct Run: AsyncParsableCommand {
 
     mutating func run() async throws {
         if dryRun {
-            try await Prepare.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: true)
+            try await Prepare.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: true, toolCaches: false)
             return
         }
         // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
@@ -140,6 +140,15 @@ struct Run: AsyncParsableCommand {
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
         Self.sweepSSHFiles(sshFiles, logger: logger)
+        // Before anything boots, so that sand prepare never builds beside a run that serves.
+        let serveWait = ServeWait(root: ToolCacheGuard.root(stateDirectory: stateDirectory), logger: logger)
+        let serveBox = ServeLockBox()
+        guard let waiting = await current.start({ serveBox.set(try await serveWait.take(carried: carry?.serveLock)) }) else {
+            await signalHandler.waitForShutdown()
+            return
+        }
+        _ = await waiting.result
+        let serveLock = serveBox.get
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -189,6 +198,7 @@ struct Run: AsyncParsableCommand {
             arguments: restartArguments,
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
+            serveLock: serveLock?.descriptor,
             started: running.started,
             drainFinished: { signalHandler.drainFinished() },
             logger: reloadLogger
@@ -198,7 +208,7 @@ struct Run: AsyncParsableCommand {
         signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
         signalHandler.atExit { loop.removeRequestFromTerminal() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
-        withExtendedLifetime((hangups, stopRequests)) {}
+        withExtendedLifetime((hangups, stopRequests, serveLock)) {}
     }
 
     // docs/ec2-mac/sand-host-bootstrap.sh reads what runs and when keys were loaded from both forms, and counts only a

@@ -90,7 +90,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
 | `sand run --only <name>` | Serves only the named runner type or script entry. Repeat it to name more. |
-| `sand prepare` | Checks the config and pulls the missing images it names without booting a VM. It takes `--only` as `run` does. |
+| `sand prepare` | Checks the config, pulls the missing images it names, then builds the tool caches the config needs while no `sand run` serves on this Mac. It boots only tool cache builders and short facts VMs. It takes `--only` as `run` does, and `--no-tool-caches` to only pull. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
@@ -105,6 +105,7 @@ Every command takes `--config <path>`. Without it, sand looks for the config in 
 | 0 | Success, including a `run` that drained to a stop, or that was stopped by SIGTERM or SIGINT while no job was running, once the stop finished. |
 | 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
+| 75 | `prepare` left builds or pulls: a `sand run` serves or waits to serve, the macOS slots are full, or a pull would leave less than `host.disk.reserve` free. |
 | 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use, or a secret of a script entry. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
 | 128 + N | Stopped by signal N while a job was running, while sand was still starting, during `prepare`, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 

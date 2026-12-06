@@ -102,6 +102,7 @@ struct ToolCacheBuildEnvironment: Sendable {
     var sshRetryDelays: [TimeInterval] = Runner.defaultSSHRetryDelays
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var configPath: String? = nil
+    var writer: ToolCacheWriter = .run
     var now: @Sendable () -> Date = { Date() }
     // What a step's limit is counted on.
     var clock: @Sendable () -> ContinuousClock.Instant = { .now }
@@ -469,6 +470,11 @@ struct ToolCacheBuildCycle: Sendable {
         String(format: "%.1f GB", Double(bytes) / 1e9)
     }
 
+    // What the volume holds, from the sizes the finish step reported in KB.
+    static func used(_ lock: ToolCacheLock) -> String {
+        gigabytes(((lock.sizes?.hostedtoolcache ?? 0) + (lock.sizes?.frameworks ?? 0) + (lock.sizes?.actionarchivecache ?? 0)) * 1024)
+    }
+
     static func majorsText(_ majors: [Int]) -> String {
         let words = majors.map(String.init)
         return words.count > 1 ? words.dropLast().joined(separator: ", ") + " and " + words.last! : words.joined()
@@ -523,7 +529,7 @@ struct ToolCacheBuildCycle: Sendable {
             }
             let running = DoctorJobs.describe(.seconds(Int(lock.runningSeconds ?? 0)))
             log(.info, "downloads took \(DoctorJobs.describe(.seconds(Int(lock.downloadSeconds ?? 0)))) before the build took its place")
-            log(.info, "done in \(running) of its \(limitText) limit: \(name) \(files.stem) (\(Self.gigabytes((lock.sizes?.hostedtoolcache ?? 0) * 1024 + (lock.sizes?.frameworks ?? 0) * 1024 + (lock.sizes?.actionarchivecache ?? 0) * 1024)) used); VMs that boot from now on get it")
+            log(.info, "done in \(running) of its \(limitText) limit: \(name) \(files.stem) (\(Self.used(lock)) used); VMs that boot from now on get it")
             if (lock.runningSeconds ?? 0) > limit * 0.75 {
                 logger.warning("tool cache build of \(name) took \(running) of its \(limitText) limit; raise toolCaches.\(name).buildTimeout before a slower build reaches it")
             }
@@ -621,6 +627,7 @@ struct ToolCacheBuildCycle: Sendable {
             majors: plan.majors, newImage: newImage, startedAt: prepared.startedAt, downloadSeconds: 0, buildTimeout: Int(target.spec.buildTimeout)
         )
         record.downloadSeconds += prepared.downloadSeconds
+        record.writer = environment.writer
         record.base = base.vm.source.resolvedSource
         record.baseImageKey = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector)
         record.majors = plan.majors

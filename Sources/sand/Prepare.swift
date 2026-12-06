@@ -5,13 +5,20 @@ import Foundation
 @available(macOS 15.0, *)
 struct Prepare: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Check the config and pull the missing images it names.",
+        abstract: "Check the config, pull the missing images and build the tool caches it needs.",
         discussion: """
-            prepare boots no VM and loads no GitHub App key. It checks the config
-            as sand run does, then pulls each oci image that a served runner type
-            or runners entry names and Tart does not have yet. sand run pulls a
-            missing image by itself, so prepare only moves that wait to before the
-            first job.
+            prepare checks the config as sand run does, pulls the images it names
+            that Tart does not have yet, then builds the tool caches the config needs
+            while no sand run serves on this Mac. It boots only tool cache builder VMs
+            and short facts VMs, and loads GitHub App keys only to fetch the actions
+            that tool caches add from your own servers. sand run builds tool caches
+            by itself when the Mac is idle, so prepare matters most where warm
+            runners hold every macOS slot.
+
+            It exits 0 when every image it wants is in place, 1 when a build or a
+            pull failed, and 75 when it left builds or pulls because a sand run
+            serves or waits to serve, the macOS slots are full, or the disk would
+            go below host.disk.reserve.
             """
     )
 
@@ -19,16 +26,18 @@ struct Prepare: AsyncParsableCommand {
     var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .long, help: "Pull only the images of this runner type, runners entry or script entry. Repeat it to name more.")
+    @Option(name: .long, help: "Pull only the images of this runner type, runners entry or script entry, and build only the tool caches they take. Repeat it to name more.")
     var only: [String] = []
+    @Flag(name: .long, help: "Only check the config and pull images, as prepare did before it built tool caches.")
+    var noToolCaches: Bool = false
 
     mutating func run() async throws {
-        try await Self.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: false)
+        try await Self.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: false, toolCaches: !noToolCaches)
     }
 
-    static let dryRunNotice = "sand run --dry-run is now sand prepare, which does the same"
+    static let dryRunNotice = "sand run --dry-run is now sand prepare --no-tool-caches, which does the same"
 
-    static func prepare(config path: String?, only: [String], logLevel: LogLevelOptions, fromDryRun: Bool) async throws {
+    static func prepare(config path: String?, only: [String], logLevel: LogLevelOptions, fromDryRun: Bool, toolCaches: Bool) async throws {
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
@@ -48,12 +57,13 @@ struct Prepare: AsyncParsableCommand {
             logger.warning("\(dryRunNotice)")
         }
         try DependencyChecker.requireCommands(["tart"])
+        let detector = GuestOSDetector()
         let (start, location, _) = try Run.startConfig(
             config: path,
             lookup: ConfigLookup(),
             arguments: CommandLine.arguments,
             only: only,
-            validator: ConfigValidator(detector: GuestOSDetector()),
+            validator: ConfigValidator(detector: detector),
             carry: nil,
             logger: logger
         )
@@ -65,10 +75,27 @@ struct Prepare: AsyncParsableCommand {
         }
         let config = start.config
         let processRunner = SystemProcessRunner()
-        let detector = GuestOSDetector()
         let pullGate = HostDisk.make(config: config, only: only, guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let build = toolCaches ? PrepareBuild(
+            config: config,
+            only: only,
+            stateDirectory: stateDirectory,
+            environment: ToolCacheBuildEnvironment(
+                processRunner: processRunner, guestDetector: detector, http: SystemToolCacheHTTP(), attachment: .system,
+                sshFiles: SSHFileStore.standard(stateDirectory: stateDirectory), pullGate: pullGate, diskReserve: Int64(pullGate?.limit.reserveBytes ?? 0),
+                configPath: start.snapshot.path, writer: .prepare, facts: .standard(stateDirectory: stateDirectory),
+                logger: Logger(label: "sand.tool-cache", minimumLevel: level, sink: logSink)
+            ),
+            logger: logger
+        ) : nil
         // A pull runs in its own process group, so only a cancel stops it.
-        guard let work = await current.start({ try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate) }) else {
+        guard let work = await current.start({
+            let code = try await run(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate, build: build)
+            if code != 0 {
+                throw ExitCode(code)
+            }
+        }) else {
             await signalHandler.waitForShutdown()
             return
         }
@@ -77,17 +104,37 @@ struct Prepare: AsyncParsableCommand {
         try result.get()
     }
 
-    // A pull that would leave less than host.disk.reserve free stops prepare with the line sand run waits on.
-    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk? = nil) async throws {
+    // The pulls, then the builds. Returns the exit code.
+    static func run(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk?, build: PrepareBuild?) async throws -> Int32 {
+        let left = try await pull(config: config, only: only, processRunner: processRunner, level: level, logSink: logSink, logger: logger, pullGate: pullGate)
+        guard let build else {
+            logger.info("prepare complete\(left == 0 ? "" : ", \(left) \(left == 1 ? "image" : "images") left out")")
+            return left == 0 ? 0 : 75
+        }
+        var summary = try await build.run()
+        summary.left += left
+        logger.info(summary.line)
+        return summary.exitCode
+    }
+
+    // A pull that would leave less than host.disk.reserve free is left out with the line sand run waits on, and the
+    // others are still pulled. Returns how many were left out.
+    static func pull(config: Config, only: [String], processRunner: ProcessRunning, level: LogLevel, logSink: LogFileSink?, logger: Logger, pullGate: HostDisk? = nil) async throws -> Int {
+        var left = 0
         for (label, source) in RunPlan.preparedSources(config: config, only: only) {
             let tart = Tart(processRunner: processRunner, logger: Logger(label: "tart.\(label)", minimumLevel: level, sink: logSink), pullGate: pullGate)
             if source.type == .oci {
                 logger.info("prepare: image \(source.resolvedSource) for \(label)")
-                try await tart.prepare(source: source.resolvedSource)
+                do {
+                    try await tart.prepare(source: source.resolvedSource)
+                } catch let refused as PullRefused {
+                    logger.warning("prepare: image \(source.resolvedSource) for \(label) left out: \(refused.line)")
+                    left += 1
+                }
             } else {
                 logger.info("prepare: local source \(source.resolvedSource) for \(label); skipping registry pull")
             }
         }
-        logger.info("prepare complete")
+        return left
     }
 }

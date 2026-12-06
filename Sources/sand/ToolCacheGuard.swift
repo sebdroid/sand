@@ -212,8 +212,9 @@ struct ToolCacheLeftovers: Sendable {
     }
 
     // A kill between the lock file and the rename leaves a finished image, which is renamed now. A kill after the
-    // rename leaves a build that succeeded. Any other running attempt failed, and backs off like any failure, so a
-    // crash loop under launchd does not rebuild on every start.
+    // rename leaves a build that succeeded. A killed sand prepare was stopped, not failed, so its build is cancelled
+    // with no backoff. Any other running attempt failed, and backs off like any failure, so a crash loop under launchd
+    // does not rebuild on every start.
     private func settleAttempt(files: ToolCacheFiles, directory: URL) {
         guard var attempt = ToolCacheAttempt.read(directory), attempt.state == .running else {
             return
@@ -230,12 +231,19 @@ struct ToolCacheLeftovers: Sendable {
             try? ToolCacheAttempt.remove(directory)
             return
         }
+        attempt.newImage = nil
+        attempt.newInode = nil
+        if attempt.writer == .prepare {
+            attempt.state = .cancelled
+            attempt.retryAt = nil
+            attempt.reason = "sand prepare stopped during the build"
+            try? attempt.write(directory)
+            return
+        }
         attempt.state = .failed
         attempt.reason = "sand stopped during the build"
         attempt.failures += 1
         attempt.retryAt = now().addingTimeInterval(ToolCacheAttempt.backoff(failures: attempt.failures))
-        attempt.newImage = nil
-        attempt.newInode = nil
         try? attempt.write(directory)
     }
 

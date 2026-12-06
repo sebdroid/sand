@@ -33,44 +33,38 @@ extension ToolCacheBuilds {
         }
     }
 
-    // Worked out offline, from the config, each image and its lock file, and the facts files, so that sand validate,
-    // sand run and sand doctor agree. A served macOS version the lock file does not list may add versions, so it counts
-    // as a reason a rebuild is due; GitHub's list is not read.
-    static func unbuildable(
-        config: Config, only: [String], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector, now: Date
-    ) -> [Unbuildable] {
-        let warm = warmMacOS(config: config, only: only, guest: guest)
-        let vms = warm.reduce(0) { $0 + $1.count }
-        guard vms >= MacOSSlots.capacity else {
-            return []
+    // An image the config builds that is missing, or due for a rebuild as far as its files and the facts tell.
+    struct Pending: Sendable, Equatable {
+        struct Rebuild: Sendable, Equatable {
+            let reasons: [String]
+            let builtAt: Date
+            let configChanged: Bool
         }
+
+        let name: String
+        let stem: String
+        let image: String
+        // nil while there is no image yet.
+        let rebuild: Rebuild?
+    }
+
+    // Worked out offline, from the config, each image and its lock file, and the facts files. A served macOS version
+    // the lock file does not list may add versions, so it counts as a reason a rebuild is due; GitHub's list is not read.
+    // An image sand did not build, or one replaced by hand, is never pending.
+    static func pending(
+        config: Config, only: [String], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector, now: Date
+    ) -> [Pending] {
         let served = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
             + config.routes(guest: guest).filter { $0.isOnDemand && Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
-        var found: [Unbuildable] = []
-        for target in targets(vms: served.map { ($0, nil) }, guest: guest, token: { _ in nil }) {
+        return targets(vms: served.map { ($0, nil) }, guest: guest, token: { _ in nil }).compactMap { target in
             let image = target.spec.image
-            let takers = warm.filter { group in
-                group.vm.resolvedToolCaches.contains { cache in
-                    guard cache.builds, cache.image == image else {
-                        return false
-                    }
-                    guard group.vm.toolCaches == nil, cache.name == Config.ToolCacheCatalog.builtIn else {
-                        return true
-                    }
-                    return ImageFactsStore.key(for: group.vm.source, detector: detector).flatMap { facts?.load($0) }?.implicitGithubRefusal == nil
-                }
-            }
-            guard !takers.isEmpty else {
-                continue
-            }
             let name = target.spec.name
             let stem = ToolCacheFiles(image: image).stem
             guard let identity = toolCacheFileIdentity(image) else {
-                found.append(.init(name: name, stem: stem, kind: .noImage(warm: takers.map(\.name), vms: vms)))
-                continue
+                return Pending(name: name, stem: stem, image: image, rebuild: nil)
             }
             guard case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: image).lockFile), lock.image.inode == identity.inode else {
-                continue
+                return nil
             }
             var reasons: [String] = []
             let changed = lock.fingerprint != target.spec.fingerprint
@@ -85,11 +79,40 @@ extension ToolCacheBuilds {
             if let seconds = target.spec.refresh.seconds, now >= lock.checkedAt.addingTimeInterval(TimeInterval(seconds)) {
                 reasons.append("\(ToolCacheBuildSpec.durationText(TimeInterval(seconds))) since it was last checked")
             }
-            if !reasons.isEmpty {
-                found.append(.init(name: name, stem: stem, kind: .rebuild(reasons: reasons, builtAt: lock.builtAt, configChanged: changed)))
-            }
+            return reasons.isEmpty ? nil : Pending(name: name, stem: stem, image: image, rebuild: .init(reasons: reasons, builtAt: lock.builtAt, configChanged: changed))
         }
-        return found
+    }
+
+    // The pending images that warm macOS runners take while those runners hold both slots, so that sand validate,
+    // sand run and sand doctor agree.
+    static func unbuildable(
+        config: Config, only: [String], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector, now: Date
+    ) -> [Unbuildable] {
+        let warm = warmMacOS(config: config, only: only, guest: guest)
+        let vms = warm.reduce(0) { $0 + $1.count }
+        guard vms >= MacOSSlots.capacity else {
+            return []
+        }
+        return pending(config: config, only: only, guest: guest, facts: facts, detector: detector, now: now).compactMap { pending in
+            let takers = warm.filter { group in
+                group.vm.resolvedToolCaches.contains { cache in
+                    guard cache.builds, cache.image == pending.image else {
+                        return false
+                    }
+                    guard group.vm.toolCaches == nil, cache.name == Config.ToolCacheCatalog.builtIn else {
+                        return true
+                    }
+                    return ImageFactsStore.key(for: group.vm.source, detector: detector).flatMap { facts?.load($0) }?.implicitGithubRefusal == nil
+                }
+            }
+            guard !takers.isEmpty else {
+                return nil
+            }
+            guard let rebuild = pending.rebuild else {
+                return .init(name: pending.name, stem: pending.stem, kind: .noImage(warm: takers.map(\.name), vms: vms))
+            }
+            return .init(name: pending.name, stem: pending.stem, kind: .rebuild(reasons: rebuild.reasons, builtAt: rebuild.builtAt, configChanged: rebuild.configChanged))
+        }
     }
 
     // The served warm VMs that count as macOS, as ConfigValidator.validateMacOSGuests counts them: those known to boot

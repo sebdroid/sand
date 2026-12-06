@@ -140,20 +140,20 @@ final class TickGate: Sendable {
 }
 
 final class FakeReplacer: ProcessReplacing, Sendable {
-    private let calls = Mutex<[(path: String, arguments: [String], environment: [String: String])]>([])
+    private let calls = Mutex<[(path: String, arguments: [String], environment: [String: String], inheriting: [Int32])]>([])
     private let log: EventLog
 
     init(log: EventLog) {
         self.log = log
     }
 
-    var all: [(path: String, arguments: [String], environment: [String: String])] {
+    var all: [(path: String, arguments: [String], environment: [String: String], inheriting: [Int32])] {
         calls.withLock { $0 }
     }
 
-    func replace(path: String, arguments: [String], environment: [String: String]) -> Int32 {
+    func replace(path: String, arguments: [String], environment: [String: String], inheriting: [Int32]) -> Int32 {
         log.append("replace")
-        calls.withLock { $0.append((path, arguments, environment)) }
+        calls.withLock { $0.append((path, arguments, environment, inheriting)) }
         return ENOENT
     }
 }
