@@ -57,10 +57,10 @@ struct MemoryPlanTests {
         #expect(plan.budgetMb == 22528)
         #expect(plan.warmMb == 2 * 8602)
         #expect(plan.mostAtOnce == 2 * 8602 + 5 * 4301)
-        #expect(plan.startLines.map(\.text) == [
+        #expect(plan.startLines().map(\.text) == [
             "memory for guests: 22 GB (24 GB on this Mac less host.memory.reserve 2 GB); warm VMs hold 16.8 GB, 5.2 GB left for on-demand VMs",
         ])
-        #expect(plan.startLines.map(\.level) == [.info])
+        #expect(plan.startLines().map(\.level) == [.info])
         #expect(messages(config).isEmpty)
         #expect(plan.doctorLines == [
             "- memory: 24 GB on this Mac, host.memory.reserve 2 GB, 22 GB for guests",
@@ -76,7 +76,7 @@ struct MemoryPlanTests {
 
         let used = try plan(try pool(top: "host: { memory: { use: 18GB } }"))
         #expect(used.budgetMb == 18432)
-        #expect(used.startLines.first?.text == "memory for guests: 18 GB (host.memory.use); warm VMs hold 16.8 GB, 1.2 GB left for on-demand VMs")
+        #expect(used.startLines().first?.text == "memory for guests: 18 GB (host.memory.use); warm VMs hold 16.8 GB, 1.2 GB left for on-demand VMs")
         #expect(used.doctorLines.first == "- memory: 24 GB on this Mac, host.memory.use, 18 GB for guests")
         #expect(try plan(try pool(top: "host: { memory: { use: 23GB } }")).budgetMb == 22528)
         #expect(try plan(try pool(top: "host: { memory: { use: 50% } }")).budgetMb == 12288)

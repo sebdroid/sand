@@ -358,12 +358,16 @@ struct ConfigValidatorTests {
         #expect(try messages("host: { memory: { use: 0GB } }\n") == error("host.memory.use must be more than 0."))
         #expect(try messages("host: { memory: { use: 0% } }\n") == error("host.memory.use must be more than 0."))
         #expect(try messages("host: { memory: { use: 101% } }\n") == error("host.memory.use '101%' is not a share from 0% to 100% in whole numbers."))
-        #expect(try messages("host: { memory: lots }\n") == error("host.memory must be a map of use and reserve, or unlimited; 'lots' is neither."))
+        #expect(try messages("host: { memory: lots }\n") == error("host.memory must be a map of use, reserve and liveCheck, or unlimited; 'lots' is neither."))
         #expect(try messages("host: { memory: { reserveGb: 2 } }\n") == error("unknown key 'host.memory.reserveGb'; did you mean 'host.memory.reserve'?"))
         #expect(try messages("host: { memroy: { reserve: 2GB } }\n") == error("unknown key 'host.memroy'; did you mean 'host.memory'?"))
         #expect(try messages("host: { memory: { reserve: 0GB } }\n").isEmpty)
         #expect(try messages("host: { memory: { use: 1%, reserve: 100% } }\n").isEmpty)
         #expect(try messages("host: { memory: Unlimited }\n").isEmpty)
         #expect(try messages("host: {}\n").isEmpty)
+        #expect(try messages("host: { memory: { liveCheck: sometimes } }\n") == error("host.memory.liveCheck must be all, onDemand or off; 'sometimes' is none of them."))
+        for value in ["all", "onDemand", "off"] {
+            #expect(try messages("host: { memory: { liveCheck: \(value) } }\n").isEmpty)
+        }
     }
 }

@@ -92,3 +92,4 @@ host:
   memory:
     use: 85%
     reserve: 2GB
+    liveCheck: onDemand

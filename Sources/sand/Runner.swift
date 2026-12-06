@@ -39,6 +39,7 @@ struct Runner: Sendable {
     let vmName: String
     let macOSSlots: MacOSSlots?
     let memory: MemoryBudget?
+    let hostLive: HostLive?
     let observer: RunnerObserver?
     let drain: WarmDrainHandle?
     let leftovers: WarmLeftovers?
@@ -113,6 +114,7 @@ struct Runner: Sendable {
         healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout,
         macOSSlots: MacOSSlots? = nil,
         memory: MemoryBudget? = nil,
+        hostLive: HostLive? = nil,
         guestDetector: GuestOSDetector = GuestOSDetector(),
         observer: RunnerObserver? = nil,
         drain: WarmDrainHandle? = nil,
@@ -139,6 +141,7 @@ struct Runner: Sendable {
         self.vmName = vmName
         self.macOSSlots = macOSSlots
         self.memory = memory
+        self.hostLive = hostLive
         self.observer = observer
         self.drain = drain
         self.leftovers = leftovers
@@ -384,6 +387,7 @@ struct Runner: Sendable {
             }
             if let memory, let size {
                 try await memory.acquireWarm(vmName, mb: size, logger: logger)
+                try await hostLive?.waitForRoom(vmName, mb: size, budget: memory, logger: logger)
             }
         } catch let never as MemoryNeverFits {
             throw WarmParked(line: "\(vmName) needs \(MemoryText.describe(never.needMb)), more than the \(MemoryText.describe(never.budgetMb)) for guests on this Mac; it boots nothing until the config is reloaded or sand restarts")

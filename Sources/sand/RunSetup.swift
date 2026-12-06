@@ -213,6 +213,7 @@ struct RunSetup: Sendable {
         carriedRuns: [String: Int] = [:],
         sshFiles: SSHFileStore? = nil,
         hostFacts: HostFacts = .thisMac,
+        hostReading: HostReading = SystemHostReading(),
         logger: Logger
     ) async throws -> RunSetup {
         let guest: @Sendable (Config.VM) -> GuestOS? = { guestDetector.guest(for: $0) }
@@ -231,8 +232,13 @@ struct RunSetup: Sendable {
         // pulled yet, would otherwise hold a slot that a macOS entry after it needs, for as long as the pull takes.
         let slots = MacOSSlots(warmReservations: plan.warm.map(\.config).filter { guestDetector.guest(for: $0.vm) == .macos }.map(\.name))
         let memoryLimit = config.memoryLimit(on: hostFacts)
+        let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
+        let hostLive = memoryLimit.flatMap { limit in
+            limit.liveCheck == .off ? nil : HostLive(limit: limit, reading: hostReading, tartHome: guestDetector.tartHome, logger: makeLogger("sand.memory"))
+        }
         if let memoryLimit {
-            for line in MemoryPlan(config: config, detector: guestDetector, limit: memoryLimit, only: only).startLines {
+            let outside = await hostLive?.outsideMb()
+            for line in MemoryPlan(config: config, detector: guestDetector, limit: memoryLimit, only: only).startLines(outsideMb: outside) {
                 logger.log(line.level, line.text)
             }
         } else {
@@ -243,7 +249,6 @@ struct RunSetup: Sendable {
             budgetMb: memoryLimit.budgetMb,
             warmReservations: plan.memoryReservers(guest: guest).map { ($0.config.name, guestDetector.memoryMb(for: $0.config.vm).countedMb) }
         ) }
-        let makeLogger: @Sendable (String) -> Logger = { label in Logger(label: label, minimumLevel: level, sink: logSink) }
         let warmStart = WarmStart(plan: plan, stateDirectory: stateDirectory, logger: logger)
         var listed: [Tart.ListedVM]?
         if (records.map { !$0.state.runners.isEmpty } ?? false) || !warmStart.owned.isEmpty {
@@ -321,6 +326,7 @@ struct RunSetup: Sendable {
                 records: OnDemandRecords(store: records.store, state: records.state, logger: schedulerLogger),
                 slots: slots,
                 memory: memory,
+                hostLive: hostLive,
                 environment: OnDemandEnvironment(
                     tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand")),
                     imageRefresh: imageRefresh,
@@ -401,6 +407,7 @@ struct RunSetup: Sendable {
                 imageRefresh: imageRefresh?.refreshes(runnerConfig.vm.source) == true ? imageRefresh : nil,
                 macOSSlots: slots,
                 memory: memory,
+                hostLive: hostLive,
                 guestDetector: guestDetector,
                 observer: scheduler,
                 drain: handle,

@@ -234,6 +234,12 @@ struct ConfigTests {
         #expect(unlimited.host?.memory == .unlimited)
         #expect(unlimited.memoryLimit(on: mac) == nil && !unlimited.limitsMemory)
 
+        for (written, check) in [("all", LiveCheck.all), ("onDemand", .onDemand), ("off", .off)] {
+            let live = try Config.load(path: writeTempFile(contents: runner + "\nhost:\n  memory:\n    liveCheck: \(written)\n").path)
+            #expect(live.memoryLimit(on: mac)?.liveCheck == check)
+        }
+        #expect(plain.memoryLimit(on: mac)?.liveCheck == .all)
+
         let numbers = try Config.load(path: writeTempFile(contents: runner + "\nhost: { memory: { use: 15, reserve: 2.5 } }\n").path)
         #expect(numbers.host?.memory?.limits == .init(use: "15", reserve: "2.5"))
     }
@@ -263,7 +269,7 @@ struct ConfigTests {
         let runners = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
 
-        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB"))))
-        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB"))))
+        #expect(runners.host == HostConfig(memory: .limited(.init(use: "85%", reserve: "2GB", liveCheck: "onDemand"))))
+        #expect(types.host == HostConfig(memory: .limited(.init(use: "20GB", reserve: "4GB", liveCheck: "all"))))
     }
 }

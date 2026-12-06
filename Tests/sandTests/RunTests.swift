@@ -95,6 +95,7 @@ struct RunTests {
                 demandSession: FakeGitHubSession(),
                 carriedRuns: carriedRuns,
                 hostFacts: hostFacts,
+                hostReading: FakeHostReading(outsideMb: 0),
                 logger: logger
             )
         }

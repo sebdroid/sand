@@ -234,7 +234,7 @@ import Yams
     static let base = """
         pollInterval: 1m
         host:
-          memory: { use: 20GB, reserve: 2GB }
+          memory: { use: 20GB, reserve: 2GB, liveCheck: onDemand }
         defaults:
           vm:
         \(vm(indent: 4))
@@ -495,7 +495,7 @@ import Yams
     static let enumWords = Config.VMSource.SourceType.allCases.map(\.rawValue) + Config.Display.Unit.allCases.map(\.rawValue)
         + Config.DirectoryMount.Mode.allCases.map(\.rawValue) + Config.SSH.Verify.allCases.map(\.rawValue)
         + Config.Provisioner.ProvisionerType.allCases.map(\.rawValue) + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
-        + RunnerShare.Layout.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
+        + RunnerShare.Layout.allCases.map(\.rawValue) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
         + ["7", "true", "false", "x", "45s"]
 
     @Test func theWalkCoversEveryTopLevelKey() {
@@ -510,9 +510,9 @@ import Yams
     @Test func theBaseSetsEveryKeyUnderHost() throws {
         let host = try #require(try Config.load(data: Data(Self.base.utf8)).host)
         #expect(host == HostConfig(
-            memory: .limited(.init(use: "20GB", reserve: "2GB"))
+            memory: .limited(.init(use: "20GB", reserve: "2GB", liveCheck: "onDemand"))
         ))
-        #expect(Self.sections["host"]?.count == 3)
+        #expect(Self.sections["host"]?.count == 4)
     }
 
     @Test(arguments: ConfigChangeCompletenessTests.hostResources)

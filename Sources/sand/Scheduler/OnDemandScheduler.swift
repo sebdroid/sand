@@ -101,6 +101,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let slots: MacOSSlots
     // nil while host.memory is unlimited.
     private let memory: MemoryBudget?
+    // nil while host.memory.liveCheck is off or host.memory is unlimited.
+    private let hostLive: HostLive?
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
@@ -161,6 +163,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         records: OnDemandRecords,
         slots: MacOSSlots,
         memory: MemoryBudget? = nil,
+        hostLive: HostLive? = nil,
         environment: OnDemandEnvironment,
         topLevelPollInterval: Duration,
         clock: DemandClock = .system,
@@ -183,6 +186,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.records = records
         self.slots = slots
         self.memory = memory
+        self.hostLive = hostLive
         self.environment = environment
         self.topLevelPollInterval = topLevelPollInterval
         self.clock = clock
@@ -472,6 +476,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let free = await slots.freeForOnDemand()
         let holders = await slots.holders()
         let memoryView = await memory?.view()
+        let live = memoryView == nil ? nil : await hostLive?.ceiling(warm: false)
         let canRecord = await records.canRecord
         guard !shuttingDown else {
             return
@@ -529,7 +534,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             notBefore: marks.mapValues { (until: $0.pollSeen ? $0.earliest : now + .seconds(86_400), reason: $0.reason) },
             busyRunnerNames: busyNames,
             canRecord: canRecord,
-            memory: memoryView.map(PickerMemory.init)
+            memory: memoryView.map { view in
+                var memory = PickerMemory(view, ceilingMb: live?.mb, outsideMb: live?.outsideMb)
+                memory.reserveMb = hostLive?.limit.reserveMb ?? 0
+                return memory
+            }
         )
         let decision = Picker.pick(input)
         imageWaits = decision.imageWaits
@@ -693,8 +702,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private func logWaiting(_ waiting: [PickerDecision.Waiting]) {
         var current: [Int: String] = [:]
         for entry in waiting {
-            current[entry.jobID] = entry.reason
-            if lastWaiting[entry.jobID] == entry.reason {
+            let identity = entry.key ?? entry.reason
+            current[entry.jobID] = identity
+            if lastWaiting[entry.jobID] == identity {
                 logger.debug("job \(entry.jobID): \(entry.reason)")
             } else {
                 logger.info("job \(entry.jobID): \(entry.reason)")

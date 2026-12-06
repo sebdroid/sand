@@ -15,6 +15,11 @@ struct HostFacts: Sendable, Equatable {
     }
 }
 
+// Which boots also leave what is in use outside sand's guests: every boot, on-demand boots only, or none.
+enum LiveCheck: String, Sendable, Equatable, CaseIterable {
+    case all, onDemand, off
+}
+
 // host.memory resolved for one Mac, in whole MiB: the most sand's guests may be given together.
 struct MemoryLimit: Sendable, Equatable {
     static let defaultReserveMb = 2048
@@ -25,11 +30,13 @@ struct MemoryLimit: Sendable, Equatable {
     let physicalMb: Int
     let useMb: Int?
     let reserveMb: Int
+    let liveCheck: LiveCheck
 
-    init(physicalMb: Int, useMb: Int? = nil, reserveMb: Int = MemoryLimit.defaultReserveMb) {
+    init(physicalMb: Int, useMb: Int? = nil, reserveMb: Int = MemoryLimit.defaultReserveMb, liveCheck: LiveCheck = .all) {
         self.physicalMb = physicalMb
         self.useMb = useMb
         self.reserveMb = reserveMb
+        self.liveCheck = liveCheck
     }
 
     // A value the validator refuses counts as not written.
@@ -38,12 +45,22 @@ struct MemoryLimit: Sendable, Equatable {
         self.init(
             physicalMb: mac.physicalMb,
             useMb: amount(memory?.use).map { $0.resolved(unit: 1 << 20, of: mac.physicalMb) },
-            reserveMb: amount(memory?.reserve).map { $0.resolved(unit: 1 << 20, of: mac.physicalMb) } ?? Self.defaultReserveMb
+            reserveMb: amount(memory?.reserve).map { $0.resolved(unit: 1 << 20, of: mac.physicalMb) } ?? Self.defaultReserveMb,
+            liveCheck: memory?.liveCheck.flatMap(LiveCheck.init(rawValue:)) ?? .all
         )
     }
 
     var budgetMb: Int {
         max(0, min(useMb ?? Int.max, physicalMb - reserveMb))
+    }
+
+    // The memory for guests while `outsideMb` is in use outside them. The reserve comes on top, since macOS can start
+    // background work at any time.
+    func ceilingMb(outsideMb: Int?) -> Int {
+        guard let outsideMb else {
+            return budgetMb
+        }
+        return max(0, min(useMb ?? Int.max, physicalMb - max(0, outsideMb) - reserveMb))
     }
 
     // What a VM given `mb` counts as in every sum.
@@ -222,11 +239,22 @@ struct MemoryPlan {
         warmMb + onDemand.map { ($0.size.countedMb ?? 0) * $0.count }.reduce(0, +)
     }
 
-    // The lines sand run logs at start.
-    var startLines: [(level: LogLevel, text: String)] {
+    // The lines sand run logs at start, with what is in use outside sand's guests when the live check reads it.
+    func startLines(outsideMb: Int? = nil) -> [(level: LogLevel, text: String)] {
         var line = "memory for guests: \(limit.budgetText)"
         if !warm.isEmpty {
             line += "; warm VMs hold \(MemoryText.describe(warmMb)), \(MemoryText.describe(max(0, budgetMb - warmMb))) left for on-demand VMs"
+        }
+        switch limit.liveCheck {
+        case .off:
+            line += "; host.memory.liveCheck is off, so sand counts only what its guests are given"
+        case .all, .onDemand:
+            if let outsideMb {
+                line += "; in use outside sand's guests now: \(MemoryText.describe(outsideMb)), so guests get \(MemoryText.describe(limit.ceilingMb(outsideMb: outsideMb))) now"
+            }
+            if limit.liveCheck == .onDemand {
+                line += "; warm VMs boot without checking it"
+            }
         }
         var lines: [(LogLevel, String)] = [(.info, line)]
         for entry in warm where entry.size == .notPulled {
