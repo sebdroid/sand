@@ -133,11 +133,17 @@ struct ToolCacheBuildEnvironment: Sendable {
     }
 
     static func freeBytes(_ url: URL) -> Int64? {
+        freeBytes(url, reading: SystemDiskReading())
+    }
+
+    // The figure `df` shows, which the host limits read too. The figure for important usage read 0 on a Mac
+    // nobody was logged in to.
+    static func freeBytes(_ url: URL, reading: DiskReading) -> Int64? {
         var folder = url
         while !FileManager.default.fileExists(atPath: folder.path), folder.pathComponents.count > 1 {
             folder.deleteLastPathComponent()
         }
-        return (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        return reading.freeBytes(at: folder).map(Int64.init)
     }
 
     static func tarList(_ path: String) async throws -> [String] {

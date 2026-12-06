@@ -590,6 +590,21 @@ struct ToolCacheBuildCycleTests {
         rig.cycle().discard(prepared)
     }
 
+    @Test func freeSpaceOfAFolderNotMadeYetIsReadFromTheNearestFolderThatExists() throws {
+        let made = try TemporaryFolders.make("cache")
+        let reading = FakeDiskReading(freeBytes: 234_000_000_000)
+        let free = ToolCacheBuildEnvironment.freeBytes(made.appendingPathComponent("tool-cache/github"), reading: reading)
+        #expect(free == 234_000_000_000)
+        #expect(reading.freeReads == 1)
+    }
+
+    @Test func freeSpaceIsTheFigureTheHostLimitsRead() throws {
+        let made = try TemporaryFolders.make("cache")
+        let limits = try #require(SystemDiskReading().freeBytes(at: made))
+        let build = try #require(ToolCacheBuildEnvironment.freeBytes(made.appendingPathComponent("tool-cache/github")))
+        #expect(abs(build - Int64(limits)) < 256 << 20)
+    }
+
     @Test func tooLittleFreeSpaceStopsTheBuildBeforeAnyDownload() async throws {
         let rig = try CycleRig()
         rig.free.set(5_000_000_000)
