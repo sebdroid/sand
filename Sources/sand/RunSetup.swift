@@ -8,6 +8,9 @@ struct RunPlan {
         var scriptEntry: Int? = nil
         // The runner type whose stopAfter this loop counts toward, shared with the type's other warm loops.
         var budgetType: String? = nil
+        // The count its VMs feed, and the one a runner whose run.sh never listened feeds instead.
+        var parkUnit: ParkUnit? = nil
+        var listenUnit: ParkUnit? = nil
     }
 
     let warm: [Warm]
@@ -21,11 +24,17 @@ struct RunPlan {
         let served = routes.enumerated().filter { Config.serves($0.element.name, only: only) }
         let entries = config.runners.enumerated().filter { $0.element.resolvedWarm > 0 && Config.serves($0.element.name, only: only) }
         warm = entries.map { index, runner in
-            Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) })
+            Warm(config: runner, routeIndex: routes.firstIndex { $0.source == .runner(index) }, parkUnit: .runner(runner.name))
         } + config.warmRouteRunners(guest: guest).filter { Config.serves($0.route.name, only: only) }.map {
-            Warm(config: $0.config, routeIndex: $0.routeIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.route.name)
+            Warm(
+                config: $0.config, routeIndex: $0.routeIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.route.name,
+                parkUnit: .runnerType(named: $0.route.name), listenUnit: .route(typeNamed: $0.route.name, server: $0.route.server)
+            )
         } + config.scriptRunners().filter { Config.serves(config.script[$0.entryIndex].name, only: only) }.map {
-            Warm(config: $0.config, routeIndex: nil, scriptEntry: $0.entryIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.typeName)
+            Warm(
+                config: $0.config, routeIndex: nil, scriptEntry: $0.entryIndex, budgetType: $0.config.stopAfter == nil ? nil : $0.typeName,
+                parkUnit: .script(config.script[$0.entryIndex].name)
+            )
         }
         let onDemand = served.filter(\.element.isOnDemand)
         servesOnDemand = !onDemand.isEmpty
@@ -460,7 +469,8 @@ struct RunSetup: Sendable {
                 scriptInput: warm.scriptEntry.flatMap { scriptInputs.holder(for: config.script[$0].name) } ?? ScriptInputHolder(),
                 budget: warm.budgetType.flatMap { budgets[RunBudget.key(runnerType: $0)] },
                 toolCacheBuilds: toolCacheBuilds,
-                toolCacheAttachment: toolCacheAttachment
+                toolCacheAttachment: toolCacheAttachment,
+                parking: warm.parkUnit.map { WarmParking(parks: parks, unit: $0, listenUnit: warm.listenUnit) }
             ))
         }
         let orphans = warmStart.orphanLocks.map { vm, lock in

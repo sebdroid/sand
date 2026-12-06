@@ -543,7 +543,8 @@ struct VMLifecycle: Sendable {
         name vmName: String,
         state: HealthCheckState,
         identity: SSHIdentity?,
-        onFailure: @escaping @Sendable (String) async -> Void = { _ in }
+        onFailure: @escaping @Sendable (String) async -> Void = { _ in },
+        onPass: @escaping @Sendable () async -> Void = {}
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
         let ssh = config.vm.ssh
@@ -606,7 +607,10 @@ struct VMLifecycle: Sendable {
                     let exitCode = parseHealthCheckExitCode(output: output) ?? 1
                     self.logger.debug("healthCheck exit code \(exitCode)")
                     if exitCode == 0 {
-                        sawSuccess = true
+                        if !sawSuccess {
+                            sawSuccess = true
+                            await onPass()
+                        }
                         self.logger.debug("healthCheck success")
                     } else {
                         let filteredOutput = stripHealthCheckMarker(output: output)
