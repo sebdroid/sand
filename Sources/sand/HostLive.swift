@@ -240,12 +240,15 @@ struct LibprocTable: VMProcessTable {
         return Array(pids.prefix(Int(filled) / MemoryLayout<Int32>.size)).filter { $0 > 0 }
     }
 
+    // Asked of every process of the user, so the name is cut from the path as text: URL(fileURLWithPath:) would stat
+    // each path to learn whether it is a folder.
     static func executableName(_ pid: Int32) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else {
             return nil
         }
-        return URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)).lastPathComponent
+        let path = buffer.prefix { $0 != 0 }
+        return String(decoding: path.split(separator: UInt8(ascii: "/")).last ?? path, as: UTF8.self)
     }
 
     func startTime(_ pid: Int32) -> ProcessStart? {

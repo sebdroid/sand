@@ -199,6 +199,13 @@ struct HostLiveTests {
         #expect(reading.vmProcesses(tartHome: URL(fileURLWithPath: "/nowhere")).allSatisfy { $0.footprintBytes > 0 })
     }
 
+    @Test func aProcessIsNamedAfterTheFileItRuns() throws {
+        let executable = try #require(Bundle.main.executableURL)
+
+        #expect(LibprocTable.executableName(getpid()) == URL(fileURLWithPath: SystemHostReading.realPath(executable)).lastPathComponent)
+        #expect(LibprocTable.executableName(-1) == nil)
+    }
+
     @Test func theOpenFilesOfAProcessShowAFileUnderTartsHome() throws {
         let home = try TemporaryFolders.make("tart-home")
         let file = home.appendingPathComponent("vms/a/disk.img")
