@@ -406,6 +406,89 @@ struct ToolCacheSealTests {
         #expect(rig.leftovers.isEmpty)
     }
 
+    /// The first clone of the sealing builder fails, or its first run ends at once.
+    private func failSealer(_ rig: CycleRig, at subcommand: String, always: Bool = false) {
+        let failed = Box(false)
+        let first: @Sendable ([String]) -> Bool = { [sealer = rig.sealerVM] arguments in
+            guard arguments.contains(sealer), always || !failed.get else {
+                return false
+            }
+            failed.set(true)
+            return true
+        }
+        if subcommand == "run" {
+            rig.host.endTartRun(stderr: "The virtual machine failed to start", when: first)
+        } else {
+            rig.host.onTart(subcommand) { [host = rig.host] arguments in
+                if first(arguments) {
+                    host.failTart(subcommand, times: 1)
+                }
+            }
+        }
+    }
+
+    @Test(arguments: ["clone", "run"])
+    func aSealingBuilderThatDoesNotStartKeepsTheBuildAndTheNextTrySealsIt(at subcommand: String) async throws {
+        let rig = try CycleRig(toolCache: .init(script: script))
+        failSealer(rig, at: subcommand)
+
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await rig.build()
+        }
+
+        #expect(failure?.step == (subcommand == "clone" ? "sealer clone" : "sealer boot"))
+        let record = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        #expect(record.sealerVM == rig.sealerVM)
+        #expect(record.sealImage != nil && record.sealImage == ToolCacheDisk.stamp(of: record.newImage))
+        #expect(rig.lines.count("[info] host.slot tool cache build: \(record.newImage) and its build record stay, so the next try seals it in a fresh builder without running the script again") == 1)
+
+        _ = try await rig.build()
+
+        #expect(rig.stepNames.filter { $0 == "script" }.count == 1)
+        #expect(rig.lines.count("a fresh builder seals it without running the script again") == 1)
+        #expect(ToolCacheBuildRecord.read(rig.files.buildRecord) == nil)
+        #expect(FileManager.default.fileExists(atPath: rig.image))
+    }
+
+    @Test func aKeptBuildWhoseImageChangedSinceStartsAgainFromAnEmptyImage() async throws {
+        let rig = try CycleRig(toolCache: .init(script: script))
+        failSealer(rig, at: "clone")
+        _ = try? await rig.build()
+        let record = try #require(ToolCacheBuildRecord.read(rig.files.buildRecord))
+        let handle = try #require(FileHandle(forWritingAtPath: record.newImage))
+        try handle.write(contentsOf: Data("changed".utf8))
+        try handle.close()
+
+        _ = try await rig.build()
+
+        #expect(rig.lines.count("starts again from an empty image: its image changed after its sealing builder did not start") == 1)
+        #expect(rig.stepNames.filter { $0 == "script" }.count == 2)
+        #expect(ToolCacheBuildRecord.read(rig.files.buildRecord) == nil)
+    }
+
+    @Test func aSealingFailureThatParksTheCacheRemovesTheKeptBuild() async throws {
+        let rig = try CycleRig(toolCache: .init(script: script))
+        failSealer(rig, at: "clone", always: true)
+        let builds = ToolCacheBuilds(targets: [rig.target], environment: rig.environment(), root: rig.root, status: ToolCacheBuildStatus(), mode: .prepare)
+        await builds.cleanForPrepare()
+        var kept: ToolCacheBuildRecord?
+        for _ in 0..<ToolCacheAttempt.parkAfter {
+            kept = ToolCacheBuildRecord.read(rig.files.buildRecord) ?? kept
+            #expect(await builds.prepareNow(rig.image) == .ready)
+            let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+            await builds.build(claim, base: rig.base, slot: "in a free macOS slot")
+        }
+
+        let attempt = try #require(ToolCacheAttempt.read(rig.directory))
+        #expect(attempt.parked && attempt.step == "sealer clone")
+        let newImage = try #require(kept?.newImage)
+        #expect(rig.stepNames.filter { $0 == "script" }.count == 1)
+        #expect(ToolCacheBuildRecord.read(rig.files.buildRecord) == nil)
+        #expect(!FileManager.default.fileExists(atPath: newImage))
+        #expect(rig.leftovers.isEmpty)
+        #expect(rig.lines.count("\(newImage) and its build record are removed, since sand tries this build again only once GitHub's list or the config changes, and then from an empty image") == 1)
+    }
+
     // A stop of a build past its first builder, for warm runners or at Apple's limit, leaves only the sealing to do.
     @Test func aBuildPastItsFirstBuilderIsSaidToBePickedUpRatherThanStartedAgain() async throws {
         let rig = try CycleRig(toolCache: .init(script: script))

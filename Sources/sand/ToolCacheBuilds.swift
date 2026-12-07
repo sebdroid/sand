@@ -1032,6 +1032,10 @@ actor ToolCacheBuilds {
         }
         attempt.retryAt = retryAt
         try? attempt.write(directory(image))
+        if attempt.parked, let kept = ToolCacheBuildRecord.read(state.target.files.buildRecord), kept.sealImage != nil {
+            removeFiles(of: kept, image: image)
+            log(.info, "\(kept.newImage) and its build record are removed, since sand tries this build again only once GitHub's list or the config changes, and then from an empty image")
+        }
         targets[image]?.prepared.map { cycle(state.target).discard($0) }
         targets[image]?.prepared = nil
         releaseGuard(image)
@@ -1346,8 +1350,12 @@ actor ToolCacheBuilds {
 
     // A build that is not picked up: its builder, suspended or not, its half-built image, its share and its record go.
     private func discard(_ record: ToolCacheBuildRecord, of image: String) async {
-        let files = ToolCacheFiles(image: image)
         try? await environment.tart.delete(name: ToolCacheBuildSpec.builderVM(image: image))
+        removeFiles(of: record, image: image)
+    }
+
+    private func removeFiles(of record: ToolCacheBuildRecord, image: String) {
+        let files = ToolCacheFiles(image: image)
         let newImage = URL(fileURLWithPath: record.newImage)
         if newImage.deletingLastPathComponent().standardizedFileURL == files.folder.standardizedFileURL, files.isNewImage(newImage.lastPathComponent) {
             unlink(record.newImage)

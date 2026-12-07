@@ -20,6 +20,8 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
     // Set once the builder that ran the steps and the script has ended: the builder that seals the image, which a
     // build stopped after that point boots again instead of starting from an empty image.
     var sealerVM: String?
+    // The image as a sealing builder that did not start left it, which a later sealing takes only unchanged.
+    var sealImage: ToolCacheDisk.Stamp?
     var base: String
     var baseImageKey: String?
     var platform: String

@@ -76,6 +76,7 @@ struct ToolCacheBuildFailure: Error, Equatable, LocalizedError {
     let reason: String
     var hint: String? = nil
     var retryAfter: Date? = nil
+    var keepsBuild = false
 
     var errorDescription: String? {
         "\(step): \(reason)"
@@ -769,6 +770,12 @@ struct ToolCacheBuildCycle: Sendable {
                 }
                 throw CancellationError()
             }
+            if let failure = error as? ToolCacheBuildFailure, failure.keepsBuild, let record, record.sealerVM != nil,
+               let stamp = ToolCacheDisk.stamp(of: record.newImage) {
+                try? writer.update { $0.sealImage = stamp }
+                log(.info, "\(record.newImage) and its build record stay, so the next try seals it in a fresh builder without running \(target.spec.operatorSteps) again")
+                throw error
+            }
             discard(writer)
             unlink(files.newImage(prepared.token))
             throw error
@@ -821,6 +828,8 @@ struct ToolCacheBuildCycle: Sendable {
             reason = halfWritten
         } else if !ownImage || !FileManager.default.fileExists(atPath: record.newImage) {
             reason = "its image is gone"
+        } else if let kept = record.sealImage, ToolCacheDisk.stamp(of: record.newImage) != kept {
+            reason = "its image changed after its sealing builder did not start"
         } else {
             return record
         }
@@ -930,6 +939,7 @@ struct ToolCacheBuildCycle: Sendable {
         )
         record.downloadSeconds += prepared.downloadSeconds
         record.writer = environment.writer
+        record.sealImage = nil
         if let disk {
             record.uuid = disk.uuid
             record.diskMark = disk.mark
@@ -957,7 +967,7 @@ struct ToolCacheBuildCycle: Sendable {
 
         var facts: GuestFacts
         if sealPickup, let pickup {
-            try await endFirstBuilder(pickup.builderVM)
+            try await keepingBuild { try await endFirstBuilder(pickup.builderVM) }
             facts = try keptFacts(prepared, writer: writer)
         } else {
             let vm = target.builderVM
@@ -1732,13 +1742,15 @@ struct ToolCacheBuildCycle: Sendable {
         }
 
         let lifecycle = environment.lifecycle(name: vm, base: base, coordinator: coordinator)
-        var attachments = try await clone(vm, lifecycle: lifecycle, step: "sealer clone")
+        var attachments = try await keepingBuild { try await clone(vm, lifecycle: lifecycle, step: "sealer clone") }
         try stopForARequest(at: "sealer clone")
         log(.info, "sealing builder VM \(vm) from \(base.vm.source.resolvedSource) \(slot), with \(URL(fileURLWithPath: newImage).lastPathComponent) and a share sand wrote again; nothing \(target.spec.operatorSteps) started runs in it")
         attachments.mounts = [Tart.DirectoryMount(hostPath: share.path, name: ToolCacheBuilderGuest.shareName, readOnly: true)]
         attachments.builderDisk = newImage
         attachments.suspendable = false
-        let session = try await boot(vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: nil, blocker: nil, writer: writer, step: "sealer boot", seals: true)
+        let session = try await keepingBuild {
+            try await boot(vm, base: base, lifecycle: lifecycle, coordinator: coordinator, attachments: attachments, key: nil, blocker: nil, writer: writer, step: "sealer boot", seals: true)
+        }
         try stopForARequest(at: "sealer boot")
         let limits = environment.limits
         let sealed = try await watchingSpace {
@@ -1756,6 +1768,16 @@ struct ToolCacheBuildCycle: Sendable {
         }
         try await shutDown(session, step: "sealer shutdown", sealerFollows: false)
         return sealed
+    }
+
+    // A sealing builder that did not start has not touched the finished build, so the next try seals it again.
+    private func keepingBuild<T>(_ body: () async throws -> T) async throws -> T {
+        do {
+            return try await body()
+        } catch var failure as ToolCacheBuildFailure {
+            failure.keepsBuild = true
+            throw failure
+        }
     }
 
     static let sealingStop = "a sealing builder is never suspended"
