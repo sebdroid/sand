@@ -11,42 +11,87 @@ struct ToolCacheDoctor: Sendable {
     var diskReserve: Int64 = 0
     // The Tart in use, when doctor read it, so a suspension record of another Tart is said to be proven again.
     var tartVersion: String? = nil
+    // What the host budget a Linux builder needs room in is worked out on.
+    var host = HostFacts.thisMac
 
     static func date(_ date: Date) -> String {
         date.formatted(.iso8601)
     }
 
     func report(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
-        let vms = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { disk.detector.guest(for: $0) != .linux }
-        var seen = Set<String>()
+        let detector = disk.detector
+        let guest = { (vm: Config.VM) in detector.guest(for: vm) }
+        let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        let vms = config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         let root = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        var specs: [ToolCacheBuildSpec] = []
         var takers: [String: [Config.VMSource]] = [:]
         for vm in vms {
-            for cache in vm.resolvedToolCaches where cache.builds && !(takers[cache.image] ?? []).contains(where: { $0.resolvedSource == vm.source.resolvedSource }) {
-                takers[cache.image, default: []].append(vm.source)
+            guard let platform = ToolCacheBuilds.platform(of: vm, guest: guest(vm), facts: facts, detector: detector) else {
+                continue
             }
+            for cache in vm.resolvedToolCaches where cache.builds {
+                guard let spec = ToolCacheBuildSpec(cache, platform: platform) else {
+                    continue
+                }
+                if !specs.contains(where: { $0.image == spec.image }) {
+                    specs.append(spec)
+                }
+                if !(takers[spec.image] ?? []).contains(where: { $0.resolvedSource == vm.source.resolvedSource }) {
+                    takers[spec.image, default: []].append(vm.source)
+                }
+            }
+        }
+        let names = specs.map(\.name).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        specs.sort { a, b in
+            let (i, j) = (names.firstIndex(of: a.name) ?? 0, names.firstIndex(of: b.name) ?? 0)
+            return i != j ? i < j : a.platform < b.platform
         }
         if let prepare = ServeLock.holder(root: root) {
             lines.append(Self.preparing(prepare))
         }
-        let unbuildable = ToolCacheBuilds.unbuildable(
-            config: config, only: [], guest: disk.detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: disk.detector, now: now()
-        )
-        let onDemand = config.routes(guest: disk.detector.guest(for:)).contains { route in
-            route.isOnDemand && MemoryPlan.vm(of: route, config: config).map { disk.detector.guest(for: $0) != .linux } ?? true
-        }
-        for cache in vms.flatMap(\.resolvedToolCaches) {
-            guard let spec = ToolCacheBuildSpec(cache), seen.insert(spec.image).inserted else {
-                continue
-            }
-            let result = describe(spec, root: root, sources: takers[spec.image] ?? [], unbuildable: unbuildable.first { $0.name == spec.name }, onDemand: onDemand)
+        let unbuildable = ToolCacheBuilds.unbuildable(config: config, only: [], guest: guest, facts: facts, detector: detector, host: host, now: now())
+        let onDemand = Set(config.routes(guest: guest).filter(\.isOnDemand).compactMap { route in
+            MemoryPlan.vm(of: route, config: config).map { guest($0) == .linux ? GuestOS.linux : .macos } ?? .macos
+        })
+        for spec in specs {
+            let stem = ToolCacheFiles(image: spec.image).stem
+            let result = describe(
+                spec, root: root, sources: takers[spec.image] ?? [], unbuildable: unbuildable.first { $0.name == spec.name && $0.stem == stem },
+                onDemand: onDemand.contains(spec.platform.guest)
+            )
             lines += result.lines
             issues += result.issues
         }
-        lines += ToolCacheSuspension.statusLines(config: config, guest: disk.detector.guest(for:), store: .standard(root: root), tartVersion: tartVersion)
+        lines += imageLines(vms, guest: guest, facts: facts)
+        lines += ToolCacheSuspension.statusLines(config: config, guest: guest, store: .standard(root: root), tartVersion: tartVersion)
         return (lines, issues)
+    }
+
+    // Per image the VMs boot from: why a Linux one boots without tool caches, and a cache image that did not mount in
+    // it while neither has changed since.
+    private func imageLines(_ vms: [Config.VM], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore) -> [String] {
+        var lines: [String] = []
+        var seen = Set<String>()
+        for vm in vms where !vm.resolvedToolCaches.isEmpty && seen.insert(vm.source.resolvedSource).inserted {
+            let source = vm.source.resolvedSource
+            let found = ImageFactsStore.key(for: vm.source, detector: disk.detector).flatMap { facts.load($0) }
+            let linux = guest(vm) == .linux
+            if linux, let refusal = ToolCachePlatform.linuxRefusal(found) {
+                lines.append("tool caches: \(refusal.reason(source: source, subject: "its VMs boot"))")
+                continue
+            }
+            let platform = linux ? found?.toolCacheImagePlatform(guest: .linux) : .macOS
+            for image in Set(vms.filter { $0.source.resolvedSource == source }.flatMap(\.resolvedToolCaches).compactMap { cache in platform.flatMap(cache.image(for:)) }).sorted() {
+                guard let stamp = ToolCacheDisk.stamp(of: image), let failure = found?.toolCacheMountFailure(image: image, stamp: stamp, hostOSBuild: disk.hostOSBuild) else {
+                    continue
+                }
+                lines.append("tool cache image \(image): did not mount in VMs of image \(source) (\(failure)); they boot without it until the image, the cache or this Mac's macOS changes")
+            }
+        }
+        return lines
     }
 
     static func preparing(_ record: ServeLock.Record) -> String {
@@ -56,10 +101,19 @@ struct ToolCacheDoctor: Sendable {
         return "sand prepare (pid \(record.pid)) is building \(cache) \(ToolCacheFiles(image: image).stem) since \(date(record.since))"
     }
 
-    // What the idle rule waits for; a job matters only where on-demand macOS runners are served.
-    static func notBuiltYet(onDemand: Bool) -> String {
-        let job = onDemand ? ", no job sand could boot a macOS VM for is queued" : ""
-        return "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up\(job) and no other build or facts boot runs; or now with sand prepare while sand is stopped"
+    // What the idle rule waits for; a job matters only where on-demand runners of the platform are served. A Linux
+    // builder takes no slot, and needs its room in the host budget when it starts.
+    static func notBuiltYet(onDemand: Bool, platform: ToolCachePlatform = .macOS) -> String {
+        let os = platform == .macOS ? "macOS" : "Linux"
+        let job = onDemand ? ", no job sand could boot a \(os) VM for is queued" : ""
+        let slot = platform == .macOS ? " a macOS slot is free of VMs and of what warm runners are owed," : ""
+        let room = platform == .macOS ? "" : ", and the host budget has room for its builder"
+        return "not built yet; sand builds it once, for 5 minutes in a row,\(slot) no \(os) VM is coming up\(job) and no other build or facts boot runs\(room); or now with sand prepare while sand is stopped"
+    }
+
+    // Where a build of the platform waits to start.
+    static func place(_ platform: ToolCachePlatform) -> String {
+        platform == .macOS ? "a free macOS slot" : "room in the host budget"
     }
 
     private func describe(
@@ -75,7 +129,7 @@ struct ToolCacheDoctor: Sendable {
         let holder = ToolCacheGuard.holder(directory)
         let building = holder.map { $0.builderRuns != false } ?? false
         if let holder, !building {
-            lines.append("\(prefix) pid \(holder.pid) holds it since \(Self.date(holder.since)) for a build whose builder has not started: it fetches what to install, or waits for an idle moment with a free macOS slot")
+            lines.append("\(prefix) pid \(holder.pid) holds it since \(Self.date(holder.since)) for a build whose builder has not started: it fetches what to install, or waits for an idle moment with \(Self.place(spec.platform))")
         }
         let record = ToolCacheBuildRecord.read(files.buildRecord)
         if let holder, building {
@@ -101,7 +155,7 @@ struct ToolCacheDoctor: Sendable {
                 }
             }
         } else if unbuildable == nil {
-            lines.append("\(prefix) \(Self.notBuiltYet(onDemand: onDemand))")
+            lines.append("\(prefix) \(Self.notBuiltYet(onDemand: onDemand, platform: spec.platform))")
         }
         if let unbuildable, !building {
             if unbuildable.isWarning {
@@ -117,7 +171,7 @@ struct ToolCacheDoctor: Sendable {
             } else if let retryAt = attempt.retryAt {
                 line += "; next try at \(Self.date(retryAt))"
             }
-            if attempt.step == "empty image" {
+            if attempt.step == "empty image", spec.platform == .macOS {
                 line += "; make the empty image once with: \(ToolCacheImageMaker.templateCommand(files, name: spec.name)); sand then clones it and never runs diskutil"
             }
             lines.append(line)
@@ -159,12 +213,12 @@ struct ToolCacheDoctor: Sendable {
                 lines.append("\(prefix) a stopped build left \(left.sorted().joined(separator: ", ")); the next start removes them")
             }
         }
-        if FileManager.default.fileExists(atPath: files.template), let problem = ToolCacheImageMaker.problem(files.template) {
+        if spec.platform == .macOS, FileManager.default.fileExists(atPath: files.template), let problem = ToolCacheImageMaker.problem(files.template) {
             issues.append(.init(severity: .warning, message: "\(prefix) the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(files, name: spec.name))"))
         }
         let vms = disk.vmsDirectory.path
         if let imageVolume = disk.volume(image), let vmsVolume = disk.volume(vms), imageVolume != vmsVolume {
-            issues.append(.init(severity: .warning, message: "\(prefix) its folder is not on the same volume as Tart's VMs in \(vms), so its clones cannot be made; macOS VMs boot without the tool cache."))
+            issues.append(.init(severity: .warning, message: "\(prefix) its folder is not on the same volume as Tart's VMs in \(vms), so its clones cannot be made; \(spec.platform.title) VMs boot without the tool cache."))
         }
         if let path = spec.dotComTokenPath {
             var info = stat()
@@ -205,9 +259,13 @@ struct ToolCacheDoctor: Sendable {
         }
     }
 
-    // What sits in host.caches.tools under no cache's name, and the single image of the old default folder that came
-    // before named caches. sand neither uses nor deletes them, so doctor names them for the operator to remove.
-    static func unownedLines(_ config: Config, oldDefaultRoot: String = Config.expandPath(HostConfig.Caches.defaultTools)) -> [String] {
+    // What sits in host.caches.tools under no cache's name, the single image of the old default folder that came
+    // before named caches, and a cache's image for an Ubuntu version that no Linux VM taking it runs. sand neither uses
+    // nor deletes them, so doctor names them for the operator to remove. A cache that a Linux VM of an image with
+    // unknown facts takes may still use any Ubuntu image, so none of its images is named.
+    static func unownedLines(
+        _ config: Config, oldDefaultRoot: String = Config.expandPath(HostConfig.Caches.defaultTools), guest: (Config.VM) -> GuestOS?, facts: (Config.VMSource) -> ImageFacts?
+    ) -> [String] {
         let catalog = config.toolCacheCatalog
         let owned = Set(catalog.definedNames.map { $0.lowercased() })
         func entries(_ folder: String, where keep: (String) -> Bool) -> [String] {
@@ -215,11 +273,30 @@ struct ToolCacheDoctor: Sendable {
                 .map { (folder as NSString).appendingPathComponent($0) }
         }
         let root = catalog.root
-        var paths = entries(root) { !owned.contains($0.lowercased()) }
+        let line = { (path: String) in "tool caches: \(path) belongs to no tool cache in this config; sand neither uses nor deletes it" }
+        var lines = entries(root) { !owned.contains($0.lowercased()) }.map(line)
         if URL(fileURLWithPath: oldDefaultRoot).standardized.path != URL(fileURLWithPath: root).standardized.path {
-            paths += entries(oldDefaultRoot) { $0.hasPrefix("macos-arm64.") }
+            lines += entries(oldDefaultRoot) { $0.hasPrefix("macos-arm64.") }.map(line)
         }
-        return paths.map { "tool caches: \($0) belongs to no tool cache in this config; sand neither uses nor deletes it" }
+        let linux = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { guest($0) == .linux }
+        for folder in entries(root, where: { owned.contains($0.lowercased()) }) {
+            let name = URL(fileURLWithPath: folder).lastPathComponent
+            let takers = linux.filter { vm in vm.resolvedToolCaches.contains { $0.builds && $0.name.lowercased() == name.lowercased() } }
+            let platforms = takers.map { facts($0.source) }
+            guard !platforms.contains(where: { $0?.sudo == nil || $0?.toolCachePlatform(guest: .linux) == nil }) else {
+                continue
+            }
+            let served = Set(platforms.compactMap { $0?.toolCacheImagePlatform(guest: .linux) })
+            let prefix = "linux-\(ToolCacheBuildSpec.architecture)-ubuntu"
+            for path in entries(folder, where: { $0.hasPrefix(prefix) && $0.hasSuffix(".img") }) {
+                let version = String(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent.dropFirst(prefix.count))
+                guard ToolCachePlatform.isUbuntuVersion(version), !served.contains(.ubuntu(version)) else {
+                    continue
+                }
+                lines.append("tool caches: \(path) is the image of \(name) for Ubuntu \(version), which no Linux VM that takes \(name) runs; sand neither uses nor deletes it")
+            }
+        }
+        return lines
     }
 
     // What jobs get from a built cache, what its steps asked for that they do not get, and its commands as the last

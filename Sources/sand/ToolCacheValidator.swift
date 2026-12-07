@@ -318,7 +318,7 @@ extension ConfigValidator {
             let linux = users.filter { guest(for: $0.vm) == .linux }
             if users.isEmpty {
                 issues.append(.init(severity: .warning, message: cache.builds
-                    ? "toolCaches.\(name) is used by no macOS runner type; sand never builds it."
+                    ? "toolCaches.\(name) is used by no runner type; sand never builds it."
                     : "toolCaches.\(name) is taken by no runner type, so no VM clones its image."))
                 continue
             }

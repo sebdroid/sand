@@ -246,7 +246,7 @@ struct ToolCacheGuestStepTests {
         #expect(w.stepCommands.isEmpty)
         #expect(w.log.first("grow step") == nil)
         #expect(w.lines.count("tool cache") == 1)
-        #expect(w.lines.count("[debug] host.slot VM slot boots without tool caches: ") == 1)
+        #expect(w.lines.count("[debug] host.slot VM slot: sand does not know yet which Linux image ") == 1)
     }
 
     @Test func aVMThatBootsWithoutTheCloneGetsNoStep() async throws {

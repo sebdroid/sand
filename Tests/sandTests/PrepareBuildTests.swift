@@ -242,6 +242,32 @@ struct PrepareBuildTests {
         run.release()
     }
 
+    @Test(arguments: [false, true])
+    func withServeLockHeldByARunItSaysWhetherThatRunCanBuildALinuxImage(warmLeaveNoRoom: Bool) async throws {
+        let rig = try CycleRig()
+        let p = PrepareRig(rig)
+        try rig.serveUbuntu()
+        let run = try #require({ if case .held(let held) = ServeLock.shared(root: p.root) { return held }; return nil }())
+        let runners = (warmLeaveNoRoom ? ["u1", "u2"] : ["u1"]).map { PrepareRig.runner($0, caches: "[github]", guest: "linux", source: "noble") }
+        let config = try Config.load(path: writeTempFile(contents: """
+            host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }
+            runners:
+            \(runners.joined(separator: "\n"))
+            """).path)
+        var prepare = p.prepare(config)
+        prepare.host = HostFacts(physicalMb: 65_536, cores: 16)
+
+        let summary = try await prepare.run()
+
+        #expect(summary.exitCode == 75)
+        #expect(rig.host.callCount("tart clone") == 0)
+        let line = warmLeaveNoRoom
+            ? "prepare: a sand run serves on this Mac and its warm runners leave the builder of github for Ubuntu 24.04 no room in the host budget, so it is never built while it runs; stop it, run sand prepare, then start it again"
+            : "prepare: a sand run serves on this Mac, so prepare builds nothing; it builds github for Ubuntu 24.04 itself at an idle moment with room in the host budget"
+        #expect(rig.lines.count(line) == 1)
+        run.release()
+    }
+
     @Test func twoMacOSVMsRunningLeaveNoPlaceAndASuspendedOneDoesNotCount() async throws {
         let rig = try CycleRig()
         let p = PrepareRig(rig)

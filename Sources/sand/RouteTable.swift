@@ -92,15 +92,15 @@ enum RouteTable {
         return ["Runner cache: \(folder)"] + rows.map { "  \(pad($0.0, width))  \($0.1.runnerCache.configText)" }
     }
 
-    // The tool caches each macOS runner type and runners entry takes, saying so when a list leaves out github, then
-    // each cache they take with its build limit and what it gives jobs. Linux VMs get no tool cache yet, so they are
-    // left out.
-    static func toolCacheLines(_ config: Config, only: [String] = [], guest: (Config.VM) -> GuestOS?) -> [String] {
+    // The tool caches each runner type and runners entry takes, saying so when a list leaves out github, and for a
+    // Linux one the Ubuntu image its VMs take or that they boot without, then each cache they take with its build limit
+    // and what it gives jobs. A Linux type that takes no cache is left out.
+    static func toolCacheLines(
+        _ config: Config, only: [String] = [], guest: (Config.VM) -> GuestOS?, facts: (Config.VMSource) -> ImageFacts? = { _ in nil }
+    ) -> [String] {
         let catalog = config.toolCacheCatalog
         let builtIn = Config.ToolCacheCatalog.builtIn
-        let types = config.resolvedRunnerTypes.filter { Config.serves($0.name, only: only) }.compactMap { type in type.vm.map { (type.name, $0) } }
-        let runners = config.runners.filter { Config.serves($0.name, only: only) }.map { ("runner \($0.name)", $0.vm) }
-        let rows = (types + runners).filter { guest($0.1) != .linux }
+        let rows = toolCacheRows(config, only: only, guest: guest).map { ($0.name, $0.vm) }
         guard !rows.isEmpty else {
             return []
         }
@@ -114,6 +114,14 @@ enum RouteTable {
             var line = "  \(pad(name, width))  \(names.isEmpty ? "none" : names.joined(separator: ", "))"
             if !catalog.builtInOff, !names.contains(builtIn) {
                 line += "; leaves out github"
+            }
+            if guest(vm) == .linux {
+                // A hand-made image is a macOS disk, so only a cache sand builds gives a Linux VM an image.
+                if let platform = facts(vm.source)?.toolCacheImagePlatform(guest: .linux), vm.resolvedToolCaches.contains(where: { $0.image(for: platform) != nil }) {
+                    line += "; \(platform.title) image"
+                } else {
+                    line += "; boots without them"
+                }
             }
             return line
         }
@@ -129,6 +137,24 @@ enum RouteTable {
             return "  \(pad(cache.name, cacheWidth))  \(parts.joined(separator: "; "))"
         }
         return ["Tool caches: \(catalog.root)"] + typeLines + (cacheLines.isEmpty ? [] : ["Each tool cache:"] + cacheLines)
+    }
+
+    // Why each Linux type that takes a cache boots without them, from what boots of its image recorded.
+    static func toolCacheNotes(_ config: Config, only: [String] = [], guest: (Config.VM) -> GuestOS?, facts: (Config.VMSource) -> ImageFacts?) -> [String] {
+        toolCacheRows(config, only: only, guest: guest).compactMap { row in
+            guard guest(row.vm) == .linux else {
+                return nil
+            }
+            return ToolCachePlatform.linuxRefusal(facts(row.vm.source)).map { "\(row.label): \($0.reason(source: row.vm.source.resolvedSource, subject: "it boots"))" }
+        }
+    }
+
+    // The served runner types and runners entries, with how their rows and notes name them; Linux ones only when they
+    // take a cache.
+    private static func toolCacheRows(_ config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [(name: String, label: String, vm: Config.VM)] {
+        let types = config.resolvedRunnerTypes.filter { Config.serves($0.name, only: only) }.compactMap { type in type.vm.map { (type.name, "runner type \(type.name)", $0) } }
+        let runners = config.runners.filter { Config.serves($0.name, only: only) }.map { ("runner \($0.name)", "runner \($0.name)", $0.vm) }
+        return (types + runners).filter { guest($0.2) != .linux || !$0.2.resolvedToolCaches.isEmpty }
     }
 
     private static func block(_ rows: [(route: RunnerRoute, targets: String)], memory: ((RunnerRoute) -> String)?) -> [String] {

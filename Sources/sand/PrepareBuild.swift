@@ -120,7 +120,7 @@ struct PrepareBuild: Sendable {
         environment.writer = .prepare
         guard let builds = RunSetup.makeToolCacheBuilds(
             config: config, only: only, guest: guest, keys: keys, credentials: GitHubCredentialCache(), environment: environment,
-            stateDirectory: stateDirectory, mode: .prepare
+            stateDirectory: stateDirectory, host: host, mode: .prepare
         ) else {
             return summary
         }
@@ -263,14 +263,17 @@ struct PrepareBuild: Sendable {
         say("\(title) failed at \(attempt?.step ?? "build"): \(attempt?.reason ?? "no reason was recorded")")
     }
 
-    // A sand run that serves builds what prepare leaves, unless its warm runners hold both macOS slots.
+    // A sand run that serves builds what prepare leaves, unless its warm runners hold the place a build needs.
     private func sayServing(_ pending: [ToolCacheBuilds.Pending]) {
-        let never = Set(ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now()).map(\.name))
+        let unbuildable = ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, host: host, now: environment.now())
+        let never = Set(unbuildable.map { "\($0.name) \($0.stem)" })
         var named = Set<String>()
         for entry in pending where named.insert("\(entry.name) \(entry.platform.guest)").inserted {
-            if entry.platform != .macOS {
+            if entry.platform != .macOS, never.contains("\(entry.name) \(entry.stem)") {
+                say("a sand run serves on this Mac and its warm runners leave the builder of \(entry.name) for \(entry.platform.title) no room in the host budget, so it is never built while it runs; stop it, run sand prepare, then start it again")
+            } else if entry.platform != .macOS {
                 say("a sand run serves on this Mac, so prepare builds nothing; it builds \(entry.name) for \(entry.platform.title) itself at an idle moment with room in the host budget")
-            } else if never.contains(entry.name) {
+            } else if never.contains("\(entry.name) \(entry.stem)") {
                 say("a sand run serves on this Mac and its warm runners hold both macOS slots, so \(entry.name) is never built while it runs; stop it, run sand prepare, then start it again")
             } else {
                 say("a sand run serves on this Mac, so prepare builds nothing; it builds \(entry.name) itself at an idle moment with a free macOS slot")
