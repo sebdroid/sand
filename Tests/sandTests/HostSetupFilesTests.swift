@@ -219,7 +219,7 @@ struct HostSetupFilesTests {
 
         #expect(bootstrap.code.filter { $0.hasPrefix("umask") } == ["umask 022"])
         #expect(umask < firstFolder && umask < trap)
-        #expect(Self.inOrder(bootstrap.body(of: "link_sand"), ["as_user \"$sand_target\" --help", "|| die"]))
+        #expect(Self.inOrder(bootstrap.body(of: "require_run_user_can_run"), ["for program in \"$sand_target\" \"$brew_prefix/bin/tart\"; do", "as_user \"$program\" --help", "|| die"]))
     }
 
     @Test func theBootstrapRunsFromTheRootFolderSoTheRunUserNeverInheritsARootOnlyOne() throws {
@@ -401,30 +401,49 @@ struct HostSetupFilesTests {
         }
     }
 
-    // brew runs as the prefix owner, and only the run user may be that owner.
-    @Test func theSetupRefusesAHomebrewThatIsMissingOrNotTheRunUsers() async throws {
+    // brew runs as the user that owns the prefix, who can be the run user or another one, and never as root or as a uid
+    // that sudo cannot name.
+    @Test func theSetupRunsHomebrewAsItsOwnerAndRefusesOneThatIsMissingOrRoots() async throws {
         let prepare = try Script("sand-host-bootstrap.sh").body(of: "prepare")
         let user = NSUserName()
 
         #expect(Self.inOrder(prepare, ["[[ $phase != (install|all) ]] || require_brew", "require_root_only_dir", "install -d"]))
         for (owner, brew, expected) in [
-            (user, false, "die: Homebrew is not installed at $dir/homebrew; install it as \(user) first, or install sand by hand as the README's Install describes\n"),
-            ("root", true, "die: $dir/homebrew is owned by root, and the script never runs Homebrew as root; give it to \(user)\n"),
-            ("someone-else", true, "die: $dir/homebrew is owned by someone-else, not by \(user), and the script runs Homebrew only as the user that runs sand; give Homebrew to \(user), or install sand by hand as the README's Install describes\n"),
-            (user, true, "passed\n"),
+            (user, false, "die: Homebrew is not installed at $dir/homebrew; install it first, or install sand by hand as the README's Install describes\n"),
+            ("root", true, "die: $dir/homebrew is owned by root, and the script never runs Homebrew as root; give it to the user that installed Homebrew\n"),
+            ("502", true, "die: $dir/homebrew is owned by uid 502, which has no account; give it to the user that installed Homebrew\n"),
+            ("someone-else", true, "brew as someone-else, sand as \(user)\n"),
+            (user, true, "brew as \(user), sand as \(user)\n"),
         ] {
             let run = try await Self.runFunctions(["require_brew"], setup: """
                 brew_prefix=$dir/homebrew brew=$dir/homebrew/bin/brew
                 mkdir -p $brew_prefix/bin
                 \(brew ? "print -r -- '#!/bin/sh' >$brew && chmod 755 $brew" : ":")
                 stat() { [[ $* == "-f %Su $brew_prefix" ]] && print -r -- \(owner); }
-                """, call: "require_brew; print -r -- passed")
+                """, call: "require_brew; print -r -- \"brew as $brew_user, sand as $run_user\"")
             #expect(run.output == expected.replacingOccurrences(of: "$dir", with: run.folder.path), "\(owner), brew \(brew): \(run.output)")
         }
     }
 
-    // The run user owns Homebrew's folder, so root's PATH leaves it out, and only the run user's commands search it. They
-    // find sand at its link before Homebrew's, and the AWS CLI, which can be only in Homebrew's folder, runs as them too.
+    // Homebrew's owner can be another user, so the run user may lack the right to run what it installed. The check
+    // runs before the link moves to it.
+    @Test func theInstallStopsWhenTheRunUserCannotRunHomebrewsSandOrTart() async throws {
+        let setup = "brew_prefix=$dir/homebrew sand_target=$dir/homebrew/opt/sand/bin/sand brew_user=someone-else"
+        let fine = try await Self.runFunctions(["require_run_user_can_run"], setup: setup + "\nas_user() { print -r -- \"$*\" >>$dir/ran; }", call: "require_run_user_can_run")
+        let ran = try String(contentsOf: fine.folder.appendingPathComponent("ran"), encoding: .utf8)
+        #expect(fine.status == 0 && fine.output.isEmpty, "\(fine.output)")
+        #expect(ran == "\(fine.folder.path)/homebrew/opt/sand/bin/sand --help\n\(fine.folder.path)/homebrew/bin/tart --help\n", "\(ran)")
+
+        for denied in ["opt/sand/bin/sand", "bin/tart"] {
+            let run = try await Self.runFunctions(["require_run_user_can_run"], setup: setup + "\nas_user() { [[ $1 != $dir/homebrew/\(denied) ]]; }", call: "require_run_user_can_run")
+            #expect(run.status == 1 && run.output == "die: \(NSUserName()) cannot run \(run.folder.path)/homebrew/\(denied), which Homebrew installed as someone-else; let other users read and search \(run.folder.path)/homebrew\n", "\(run.output)")
+        }
+        #expect(Self.inOrder(try Script("sand-host-bootstrap.sh").body(of: "phase_install"), ["install_with_brew", "require_run_user_can_run", "link_sand"]))
+    }
+
+    // A user owns Homebrew's folder, so root's PATH leaves it out, and only the run user's commands search it. They find
+    // sand and softnet in /usr/local/bin before Homebrew's, and the AWS CLI, which can be only in Homebrew's folder, runs as
+    // the run user too.
     @Test func rootSearchesNoFolderTheRunUserCanWriteAndTheAWSCLIRunsAsTheRunUser() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let runs = bootstrap.code.filter { $0.contains("\"$aws_cli\" ") }
@@ -464,37 +483,43 @@ struct HostSetupFilesTests {
             ("''", "", "die: --tap has an unexpected format: "), ("sebdroid/tap", "1.2", "die: --sand-version has an unexpected format: 1.2"),
             ("sebdroid/tap", "1.2.3-rc", "die: --sand-version has an unexpected format: 1.2.3-rc"), ("sebdroid/tap", "../1.2.3", "die: --sand-version has an unexpected format: ../1.2.3"),
         ] {
-            let run = try await Self.runFunctions(["require_match", "check_install_options"], setup: Self.installOptions + "\ntap=\(tap) sand_version=\(version)",
+            let run = try await Self.runFunctions(Self.optionFunctions, setup: try Self.installOptions + "\ntap=\(tap) sand_version=\(version)",
                                                   call: "check_install_options; print -r -- passed")
             #expect(run.output == expected + "\n", "\(tap) \(version): \(run.output)")
         }
     }
 
-    static let installOptions = "tap=sebdroid/tap sand_version= block_imds=0 softnet=0 pf_plist=$dir/none state_dir=$dir/state brew_prefix=$dir/homebrew\nmkdir -p $dir/state $dir/homebrew/opt/softnet/bin"
+    static let optionFunctions = ["require_match", "is_old_tart_wrapper", "has_old_tart", "check_install_options"]
 
-    // Homebrew's softnet comes without the bit, so an install or upgrade without --softnet on a Mac whose VMs use Softnet
-    // would leave Tart unable to run it. The bit, or the record of the script's own softnet from before Homebrew, shows it.
-    @Test func theInstallRefusesToLeaveOutSoftnetWhereSoftnetHasTheSetuidBit() async throws {
-        let refusal = "die: softnet here has the setuid bit, or the script installed it before it used Homebrew, so pass --softnet again; without it a new softnet stays without the bit, and Tart cannot run it for a Softnet VM\n"
-        let file = "$dir/homebrew/opt/softnet/bin/softnet"
+    // The job counts as loaded while $dir/loaded exists.
+    static var installOptions: String {
+        get throws {
+            let wrapper = try #require(try Script("sand-host-bootstrap.sh").lines.first { $0.hasPrefix("readonly old_tart_wrapper=") }).dropFirst("readonly ".count)
+            return "tap=sebdroid/tap sand_version= block_imds=0 softnet=0 pf_plist=$dir/none state_dir=$dir/state bin_dir=$dir/bin \(wrapper)\nmkdir -p $dir/state $dir/bin\njob_loaded() { [[ -f $dir/loaded ]]; }"
+        }
+    }
+
+    // A host whose runners used Softnet keeps passing --softnet, as with --block-imds, so options and host never disagree.
+    // The script's record or the file in /usr/local/bin shows it.
+    @Test func theInstallRefusesToLeaveOutSoftnetWhereTheHostHasIt() async throws {
+        let refusal = "die: $dir/bin/softnet is installed, so pass --softnet again; to drop Softnet, remove $dir/bin/softnet and $dir/state/softnet-version first\n"
         for (setup, softnet, expected) in [
             ("print -r -- 0.26.0 >$dir/state/softnet-version", 0, refusal), ("print -r -- 0.26.0 >$dir/state/softnet-version", 1, "passed\n"),
-            (": >\(file); chmod 4755 \(file)", 0, refusal), (": >\(file); chmod 4755 \(file)", 1, "passed\n"),
-            (": >\(file); chmod 755 \(file)", 0, "passed\n"), (":", 0, "passed\n"),
+            (": >$dir/bin/softnet", 0, refusal), (": >$dir/bin/softnet", 1, "passed\n"), (":", 0, "passed\n"), (":", 1, "passed\n"),
         ] {
-            let run = try await Self.runFunctions(["require_match", "check_install_options"], setup: Self.installOptions + "\nsoftnet=\(softnet)\n\(setup)",
+            let run = try await Self.runFunctions(Self.optionFunctions, setup: try Self.installOptions + "\nsoftnet=\(softnet)\n\(setup)",
                                                   call: "check_install_options; print -r -- passed")
-            #expect(run.output == expected, "\(setup), softnet \(softnet): \(run.output)")
+            #expect(run.output == expected.replacingOccurrences(of: "$dir", with: run.folder.path), "\(setup), softnet \(softnet): \(run.output)")
         }
         #expect(Self.inOrder(try Script("sand-host-bootstrap.sh").body(of: "phase_install"), ["check_install_options", "install_with_brew"]))
     }
 
     static let brewFunctions = ["as_brew", "brew_installed", "install_with_brew"]
 
-    // Every brew call as the shell saw it, without the sudo and env in front, which each one must have.
-    static func brewCalls(_ run: FunctionRun) -> [String] {
-        let user = NSUserName()
-        let prefix = "sudo -u \(user) -H env PATH=\(run.folder.path)/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ASK=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_EMOJI=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \(run.folder.path)/homebrew/bin/brew "
+    // Every brew call as the shell saw it, without the sudo and env in front, which each one must have, as the user that
+    // owns Homebrew.
+    static func brewCalls(_ run: FunctionRun, owner: String = NSUserName()) -> [String] {
+        let prefix = "sudo -u \(owner) -H env PATH=\(run.folder.path)/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ASK=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_EMOJI=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \(run.folder.path)/homebrew/bin/brew "
         let text = (try? String(contentsOf: run.folder.appendingPathComponent("calls"), encoding: .utf8)) ?? ""
         let calls = text.split(separator: "\n").map(String.init)
         #expect(calls.allSatisfy { $0.hasPrefix(prefix) }, "\(calls)")
@@ -504,13 +529,13 @@ struct HostSetupFilesTests {
     // sudo records the call, fails it when $dir/fail names its brew command, and sends the run SIGTERM when $dir/signal
     // does. installed lists the formulae whose command is in place, and an install puts in place each one it names, and
     // with sand's formula tart and softnet too.
-    static func brewSetup(version: String = "", upgrade: Bool = false, installed: [String] = []) throws -> String {
+    static func brewSetup(version: String = "", upgrade: Bool = false, installed: [String] = [], owner: String? = nil) throws -> String {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let formula = try #require(bootstrap.lines.first { $0.hasPrefix("sand_formula=") })
         let target = try #require(bootstrap.lines.first { $0.hasPrefix("sand_target=") })
         return """
             brew_prefix=$dir/homebrew brew=$dir/homebrew/bin/brew tart_tap=\(try Self.readonlyValue("tart_tap", in: bootstrap))
-            tap=sebdroid/tap sand_version=\(version) upgrade=\(upgrade ? 1 : 0) unpinned=()
+            tap=sebdroid/tap sand_version=\(version) upgrade=\(upgrade ? 1 : 0) unpinned=() brew_user=\(owner ?? "$run_user")
             \(formula)
             \(target)
             place() { mkdir -p $brew_prefix/opt/$1/bin && print -r -- '#!/bin/sh' >$brew_prefix/opt/$1/bin/${1%@*} && chmod 755 $brew_prefix/opt/$1/bin/${1%@*}; }
@@ -534,7 +559,13 @@ struct HostSetupFilesTests {
 
     // A first install takes the three commands the README shows, as the prefix owner, then pins what must not move on
     // its own. Tart and Softnet stay pinned; a formula named after a version never changes, so only the newest one is.
-    @Test func aFirstInstallTapsAndTrustsTartsTapThenInstallsTheFormulaAndPinsAsTheRunUser() async throws {
+    @Test func aFirstInstallTapsAndTrustsTartsTapThenInstallsTheFormulaAndPinsAsHomebrewsOwner() async throws {
+        let other = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(owner: "someone-else"), call: "install_with_brew")
+        #expect(other.status == 0 && other.output.contains("note: installing sebdroid/tap/sand, openai/tools/tart, openai/tools/softnet with Homebrew as someone-else"), "\(other.output)")
+        #expect(Self.brewCalls(other, owner: "someone-else") == [
+            "tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
+        ])
+
         let newest = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(), call: "install_with_brew; print -r -- $sand_target")
         #expect(newest.status == 0, "\(newest.output)")
         #expect(Self.brewCalls(newest) == [
@@ -568,14 +599,14 @@ struct HostSetupFilesTests {
         ])
     }
 
-    // An upgrade that fails, or a run that a signal ends while the pins are off, still leaves them on.
+    // An upgrade that fails, or a run that a signal ends while the pins are off, still leaves them on, as Homebrew's owner.
     @Test(arguments: ["fail", "signal"])
     func anUpgradeThatEndsEarlyPinsAgainWhatItUnpinned(_ how: String) async throws {
         let pins = "openai/tools/tart openai/tools/softnet sebdroid/tap/sand"
-        let run = try await Self.runFunctions(Self.brewFunctions + ["finish"], setup: try Self.brewSetup(upgrade: true, installed: ["sand", "tart", "softnet"])
+        let run = try await Self.runFunctions(Self.brewFunctions + ["finish"], setup: try Self.brewSetup(upgrade: true, installed: ["sand", "tart", "softnet"], owner: "someone-else")
                                               + "\n\(Self.brewTraps)\nprint -r -- upgrade >$dir/\(how)", call: "install_with_brew")
 
-        #expect(Self.brewCalls(run) == ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
+        #expect(Self.brewCalls(run, owner: "someone-else") == ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
         if how == "fail" {
             #expect(run.status == 1 && run.output.hasSuffix("die: brew upgrade failed; see the lines above. What it upgraded stays, and what it unpinned is pinned again\n"), "\(run.output)")
         } else {
@@ -607,12 +638,13 @@ struct HostSetupFilesTests {
     }
 
     // Root never runs brew itself, and as_brew is the only way to it.
-    @Test func brewRunsOnlyThroughSudoAsTheRunUser() throws {
+    @Test func brewRunsOnlyThroughSudoAsHomebrewsOwner() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let runs = bootstrap.code.filter { $0.contains("\"$brew\"") }
 
         #expect(runs.count == 1 && runs.allSatisfy { bootstrap.body(of: "as_brew").contains($0) }, "\(runs)")
-        #expect(bootstrap.body(of: "as_brew").dropFirst().first?.hasPrefix("  sudo -u \"$run_user\" -H env ") == true)
+        #expect(bootstrap.body(of: "as_brew").dropFirst().first?.hasPrefix("  sudo -u \"$brew_user\" -H env ") == true)
+        #expect(bootstrap.body(of: "finish").contains { $0.contains("as_brew pin $unpinned || ") && $0.contains("pin them by hand as $brew_user") })
         #expect(!bootstrap.matches(#"(^|[\s;&|(])brew +[a-z]"#))
     }
 
@@ -638,86 +670,222 @@ struct HostSetupFilesTests {
     }
 
     @Test(arguments: [0, 1])
-    func theInstallPhaseGivesSoftnetTheSetuidBitOnlyWithTheSoftnetOption(_ softnet: Int) async throws {
-        let steps = ["check_install_options", "check_disk", "install_with_brew", "setuid_softnet", "link_sand", "set_dhcp_lease", "install_runner_job", "install_pf_rules", "retire_old_install"]
+    func theInstallPhaseInstallsSoftnetOnlyWithTheSoftnetOption(_ softnet: Int) async throws {
+        let steps = [
+            "check_install_options", "check_disk", "install_with_brew", "require_run_user_can_run", "remove_tart_wrapper", "install_softnet", "link_sand",
+            "set_dhcp_lease", "install_runner_job", "install_pf_rules", "retire_old_install",
+        ]
         let run = try await Self.runFunctions(["phase_install"], setup: (["softnet=\(softnet) block_imds=1 brew_prefix=$dir/homebrew state_dir=$dir/state"]
                                                 + steps.map { "\($0)() { print -r -- \($0); }" }).joined(separator: "\n"), call: "phase_install")
 
         #expect(run.status == 0, "\(run.output)")
-        #expect(run.output == (steps.filter { softnet == 1 || $0 != "setuid_softnet" } + ["note: install done", ""]).joined(separator: "\n"), "\(run.output)")
+        #expect(run.output == (steps.filter { softnet == 1 || $0 != "install_softnet" } + ["note: install done", ""]).joined(separator: "\n"), "\(run.output)")
     }
 
-    // Homebrew's softnet has no setuid bit, and Tart runs it from a launchd job only with the bit on the real file. The run
-    // user owns the Cellar and can put a link to another file there, so root sets the bit on a copy of its own that it
-    // renames over the file, and the file that was there keeps its owner and mode. An older keg's softnet loses the bit.
-    @Test func softnetGetsRootAndTheSetuidBitOnACopyRenamedOverTheFileInTheCellar() async throws {
+    // Homebrew's softnet has no setuid bit and sits in a folder a user owns, so root fetches the pinned release itself,
+    // checks it against the SHA-256 in the script, and installs it in /usr/local/bin owned by root with the bit.
+    @Test func softnetComesFromItsPinnedReleaseCheckedAndInstalledByRootWithTheSetuidBit() async throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
-        let setup = """
-            brew_prefix=${dir:A}/homebrew work=${dir:A}/work
-            mkdir -p $brew_prefix/Cellar/softnet/0.26.0/bin $brew_prefix/Cellar/softnet/0.25.0/bin $brew_prefix/opt $work
-            print -r -- softnet-0.26.0 >$brew_prefix/Cellar/softnet/0.26.0/bin/softnet
-            print -r -- softnet-0.25.0 >$brew_prefix/Cellar/softnet/0.25.0/bin/softnet
-            command ln -s ../Cellar/softnet/0.26.0 $brew_prefix/opt/softnet
-            chown() { print -r -- "chown $*" >>$dir/calls; }
-            chmod() { print -r -- "chmod $*" >>$dir/calls; }
-            """
-        func file(_ run: FunctionRun, _ path: String) throws -> (text: String, mode: Int, links: Int, inode: Int) {
-            let url = run.folder.appendingPathComponent(path)
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            return (try String(contentsOf: url, encoding: .utf8), (attributes[.posixPermissions] as? Int) ?? -1, (attributes[.referenceCount] as? Int) ?? -1,
-                    (attributes[.systemFileNumber] as? Int) ?? -1)
+        #expect(bootstrap.lines.contains("softnet_version=0.26.0"))
+        #expect(bootstrap.lines.contains("softnet_sha256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82"))
+        #expect(bootstrap.code.filter { $0.contains("install_softnet") }.count == 2)
+        #expect(Self.inOrder(bootstrap.body(of: "install_softnet"), [
+            "fetch \"https://github.com/openai/softnet/releases/download/$softnet_version/softnet.tar.gz\" \"$softnet_sha256\" \"$work/softnet.tar.gz\"",
+            "tar -xzf \"$work/softnet.tar.gz\" --no-same-owner -C \"$work/softnet\" softnet", "install_root_file 4755 \"$work/softnet/softnet\" \"$bin_dir/softnet\"",
+            "chmod 4755 \"$bin_dir/softnet\"", "print -r -- \"$softnet_version\" >\"$marker\"",
+        ]))
+        #expect(Self.inOrder(bootstrap.body(of: "fetch"), ["curl -fsSL ", "-o \"$dest\" \"$url\"", "shasum -a 256 -c - >/dev/null || die \"checksum mismatch for $url\""]))
+
+        // curl hands over a real archive with a softnet in it, and the run takes the archive's own SHA-256 or another one.
+        func install(sha: String, installed: String = ":") async throws -> FunctionRun {
+            try await Self.runFunctions(["require_match", "fetch", "install_softnet"], setup: """
+                softnet_version=0.26.0 bin_dir=$dir/bin state_dir=$dir/state
+                mkdir -p $dir/state $dir/release $work && print -r -- softnet-0.26.0 >$dir/release/softnet
+                command tar -czf $dir/softnet.tar.gz -C $dir/release softnet
+                softnet_sha256=\(sha)
+                curl() { print -r -- "curl ${argv[-1]}" >>$dir/calls; command cp $dir/softnet.tar.gz ${argv[-2]}; }
+                install() { print -r -- "install $*" >>$dir/calls; command mkdir -p ${argv[-1]}; }
+                install_root_file() { print -r -- "install_root_file $*" >>$dir/calls; command cp $2 $3; }
+                chmod() { print -r -- "chmod $*" >>$dir/calls; }
+                \(installed)
+                """, call: "install_softnet")
         }
-        let real = "homebrew/Cellar/softnet/0.26.0/bin/softnet"
-        let old = "homebrew/Cellar/softnet/0.25.0/bin/softnet"
+        func calls(_ run: FunctionRun) -> String {
+            (try? String(contentsOf: run.folder.appendingPathComponent("calls"), encoding: .utf8)) ?? ""
+        }
+        let url = "https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz"
 
-        #expect(Self.inOrder(bootstrap.body(of: "phase_install"), ["install_with_brew", "(( softnet == 0 )) || setuid_softnet", "link_sand"]))
-        #expect(bootstrap.code.filter { $0.contains("setuid_softnet") }.count == 2)
-        #expect(!bootstrap.body(of: "install_with_brew").contains { $0.contains("chmod") || $0.contains("chown") })
+        let fresh = try await install(sha: "$(shasum -a 256 <$dir/softnet.tar.gz | cut -c1-64)")
+        let path = fresh.folder.path
+        #expect(fresh.status == 0 && fresh.output == "note: installing softnet 0.26.0\n", "\(fresh.output)")
+        #expect(calls(fresh) == "curl \(url)\ninstall -d -m 755 -o root -g wheel \(path)/bin\ninstall_root_file 4755 \(path)/work/softnet/softnet \(path)/bin/softnet\nchmod 4755 \(path)/bin/softnet\n", "\(calls(fresh))")
+        #expect(try String(contentsOf: fresh.folder.appendingPathComponent("bin/softnet"), encoding: .utf8) == "softnet-0.26.0\n")
+        #expect(try String(contentsOf: fresh.folder.appendingPathComponent("state/softnet-version"), encoding: .utf8) == "0.26.0\n")
 
-        let set = try await Self.runFunctions(["setuid_softnet"], setup: setup + "\ncommand ln $brew_prefix/Cellar/softnet/0.26.0/bin/softnet $dir/linked", call: "setuid_softnet")
-        let work = Self.resolved(set.folder) + "/work/softnet"
-        let (copy, linked) = (try file(set, real), try file(set, "linked"))
-        #expect(set.status == 0, "\(set.output)")
-        #expect(try String(contentsOf: set.folder.appendingPathComponent("calls"), encoding: .utf8) == "chown root:wheel \(work)\nchmod 4755 \(work)\n")
-        #expect(copy.text == "softnet-0.26.0\n" && copy.links == 1 && linked.text == copy.text && linked.links == 1 && linked.inode != copy.inode)
-        #expect(!FileManager.default.fileExists(atPath: work))
+        let mismatch = try await install(sha: String(repeating: "0", count: 64))
+        #expect(mismatch.status == 1 && mismatch.output.hasSuffix("die: checksum mismatch for \(url)\n"), "\(mismatch.output)")
+        #expect(calls(mismatch) == "curl \(url)\n")
+        #expect(!FileManager.default.fileExists(atPath: mismatch.folder.appendingPathComponent("bin/softnet").path))
+        #expect(!FileManager.default.fileExists(atPath: mismatch.folder.appendingPathComponent("state/softnet-version").path))
 
-        let already = try await Self.runFunctions(["setuid_softnet"], setup: setup + "\nstat() { print -r -- '1 0 0 4755'; }", call: "setuid_softnet; print -r -- returned")
-        #expect(already.output == "returned\n" && !FileManager.default.fileExists(atPath: already.folder.appendingPathComponent("calls").path), "\(already.output)")
-
-        let older = try await Self.runFunctions(["setuid_softnet"], setup: setup + "\nstat() { print -r -- '1 0 0 4755'; }\ncommand chmod 4755 $brew_prefix/Cellar/softnet/0.25.0/bin/softnet",
-                                                call: "setuid_softnet")
-        let kept = try file(older, old)
-        #expect(older.status == 0 && older.output == "note: taking the setuid bit off \(Self.resolved(older.folder))/\(old), which an older softnet keeps\n", "\(older.output)")
-        #expect(kept.text == "softnet-0.25.0\n" && kept.mode == 0o755)
-
-        let unreadable = try await Self.runFunctions(["setuid_softnet"], setup: setup + "\ncommand chmod 000 $brew_prefix/Cellar/softnet/0.26.0/bin/softnet", call: "setuid_softnet")
-        #expect(unreadable.status == 1 && unreadable.output.hasSuffix("die: \(NSUserName()) cannot read \(Self.resolved(unreadable.folder))/\(real)\n"), "\(unreadable.output)")
-        #expect(!FileManager.default.fileExists(atPath: unreadable.folder.appendingPathComponent("calls").path))
-
-        let elsewhere = try await Self.runFunctions(["setuid_softnet"], setup: setup + "\nrm $brew_prefix/opt/softnet; command ln -s /usr/bin $brew_prefix/opt/softnet", call: "setuid_softnet")
-        #expect(elsewhere.status == 1 && elsewhere.output.hasSuffix("/homebrew/opt/softnet/bin/softnet does not lead to softnet in Homebrew's Cellar\n"), "\(elsewhere.output)")
-        #expect(!FileManager.default.fileExists(atPath: elsewhere.folder.appendingPathComponent("calls").path))
+        let already = try await install(sha: "unused", installed: "mkdir -p $bin_dir && : >$bin_dir/softnet && print -r -- 0.26.0 >$state_dir/softnet-version\nstat() { print -r -- '0 4755'; }")
+        #expect(already.status == 0 && already.output == "note: softnet 0.26.0 already installed\n" && calls(already).isEmpty, "\(already.output)")
+        let notRoot = try await install(sha: "$(shasum -a 256 <$dir/softnet.tar.gz | cut -c1-64)",
+                                        installed: "mkdir -p $bin_dir && : >$bin_dir/softnet && print -r -- 0.26.0 >$state_dir/softnet-version\nstat() { print -r -- '501 0755'; }")
+        #expect(notRoot.status == 0 && notRoot.output == "note: installing softnet 0.26.0\n", "\(notRoot.output)")
     }
 
-    // The path as zsh's :A gives it, through the link from /var to /private/var that the temp folder sits under.
-    static func resolved(_ url: URL) -> String {
-        guard let path = realpath(url.path, nil) else {
-            return url.path
+    // The variables of the script whose value names a place in Homebrew's folder, starting from brew_prefix and every
+    // variable assigned or looped over from one of them.
+    static func homebrewVariables(_ code: [String]) -> Set<String> {
+        var names: Set<String> = ["brew_prefix"]
+        func mentions(_ text: String) -> Bool {
+            text.contains("/opt/homebrew") || names.contains { text.range(of: "\\$\\{?\(NSRegularExpression.escapedPattern(for: $0))\\b", options: .regularExpression) != nil }
         }
-        defer { free(path) }
-        return String(cString: path)
+        var grew = true
+        while grew {
+            grew = false
+            for line in code {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                var found: [String] = []
+                if let loop = trimmed.firstMatch(of: /^for ([A-Za-z_][A-Za-z0-9_]*) in (.*)$/), mentions(String(loop.2)) {
+                    found.append(String(loop.1))
+                }
+                let statement = trimmed.replacing(#/^(local|readonly|typeset|export)( -[a-zA-Z]+)? /#, with: "")
+                if statement.firstMatch(of: /^[A-Za-z_][A-Za-z0-9_]*=/) != nil {
+                    for word in statement.split(separator: " ") {
+                        guard let assignment = word.firstMatch(of: /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/), mentions(String(assignment.2)) else { continue }
+                        found.append(String(assignment.1))
+                    }
+                }
+                for name in found where !names.contains(name) {
+                    names.insert(name)
+                    grew = true
+                }
+            }
+        }
+        return names
+    }
+
+    // The statements that copy, change or remove something in Homebrew's folder, enter it, or read from it into a file of
+    // root's, with a line that ends in a backslash joined to the next. The one line allowed names the formula's sand as
+    // the target of a link that it makes in the work directory.
+    static func linesThatTouchHomebrew(_ code: [String]) -> [String] {
+        let names = homebrewVariables(code)
+        let path = "(/opt/homebrew|\\$\\{?(\(names.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")))\\b)"
+        let command = #"(^|[\s;&|(!{'"])(cp|mv|chmod|chown|chgrp|chflags|rm|ln|install|install_root_file|touch|tee|ditto|rsync|xattr|cat|dd|tar|mkdir|rmdir|cd|pushd|sed|find|xargs|defaults|plutil)\s"#
+        let allowed = ["    ln -s \"$sand_target\" \"$work/sand-link\""]
+        var statements: [String] = []
+        var pending: String?
+        for line in code {
+            let joined = pending.map { $0 + " " + line.trimmingCharacters(in: .whitespaces) } ?? line
+            if joined.hasSuffix("\\") {
+                pending = String(joined.dropLast())
+            } else {
+                statements.append(joined)
+                pending = nil
+            }
+        }
+        return statements.filter { line in
+            guard !allowed.contains(line) else { return false }
+            let statement = line.replacing(/(die|note) ".*$/, with: "")
+            return (statement.range(of: command, options: .regularExpression) != nil && statement.range(of: path, options: .regularExpression) != nil)
+                || statement.range(of: ">>?\\s*\"?\(path)", options: .regularExpression) != nil
+        }
+    }
+
+    // Root never gives ownership or a setuid bit to anything from a folder a user can write, and never changes a file in
+    // Homebrew's folder, whose owner could otherwise choose what root runs or installs.
+    @Test func nothingInTheScriptCopiesChangesOrRemovesAFileInHomebrewsFolder() throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+
+        #expect(Self.homebrewVariables(bootstrap.code).isSuperset(of: ["brew_prefix", "brew", "sand_target"]))
+        #expect(Self.linesThatTouchHomebrew(bootstrap.code).isEmpty, "\(Self.linesThatTouchHomebrew(bootstrap.code))")
+        #expect(!bootstrap.contains("Cellar"))
+        for (lines, offenders) in [
+            (["  local real=$brew_prefix/opt/softnet/bin/softnet old", "  as_user cat \"$real\" >\"$work/softnet\"", "  mv -f \"$work/softnet\" \"$real\""], 2),
+            (["  for old in $brew_prefix/Cellar/softnet/*/bin/softnet(N.); do", "    as_user zsh -f -c 'cp \"$1\" \"$1.new\"' _ \"$old\""], 1),
+            (["  chmod 4755 /opt/homebrew/bin/softnet"], 1), (["  print -r -- x >\"$brew_prefix/opt/softnet/bin/softnet\""], 1),
+            (["  install_root_file 4755 \"$work/softnet\" \"$sand_target\""], 1), (["  ln -sf \"$work/x\" \"$sand_target\""], 1),
+            (["  chown root:wheel \"$brew_prefix/bin/softnet\""], 1), (["  install -m 4755 \"$work/softnet\" /opt/homebrew/bin/softnet"], 1),
+            (["  rm -f \"$brew\""], 1), (["  cd \"$brew_prefix/bin\"", "  chmod u+s softnet"], 1),
+            (["  cp \"$work/softnet\" \\", "    \"$brew_prefix/bin/softnet\""], 1), (["  sed -i '' s/a/b/ \"$brew_prefix/etc/x\""], 1),
+            (["  find \"$brew_prefix/bin\" -name softnet -print0 | xargs -0 ls"], 1),
+        ] {
+            #expect(Self.linesThatTouchHomebrew(bootstrap.code + lines).count == offenders, "\(lines)")
+        }
+    }
+
+    // The job's PATH and the run user's put /usr/local/bin first, so Tart, which runs the first softnet on PATH, takes
+    // root's and not Homebrew's. A tart there would then win over Homebrew's too, so install refuses one that is not the
+    // wrapper from before Homebrew, and refuses while a job is loaded on a host that still has that Tart: its sand would
+    // take up Homebrew's tart on the old PATH, and the new plist would find the old wrapper. So the wrapper goes with no
+    // job loaded, before the new plist is in place.
+    @Test func theJobFindsRootsSoftnetFirstAndNoStaleTartBeforeHomebrews() async throws {
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let plist = try #require(NSDictionary(contentsOf: Self.directory.appendingPathComponent("dev.sand.runner.plist")) as? [String: Any])
+        let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
+
+        #expect(environment["PATH"] == "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        #expect(try Self.readonlyValue("user_path", in: bootstrap) == "/usr/local/bin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        #expect(try Self.readonlyValue("old_tart_wrapper", in: bootstrap) == #"'#!/bin/sh'$'\n''exec /Applications/tart.app/Contents/MacOS/tart "$@"'"#)
+        #expect(Self.inOrder(bootstrap.body(of: "phase_install"), ["check_install_options", "install_with_brew", "remove_tart_wrapper", "install_runner_job"]))
+        #expect(Self.inOrder(bootstrap.body(of: "phase_start"), ["remove_tart_wrapper", "launchctl bootstrap system \"$runner_plist\""]))
+        let guide = try Self.guide("guest-host-isolation.md")
+        #expect(guide.contains("Tart runs the first `softnet` it finds on `PATH`, so `/usr/local/bin` has to come before `/opt/homebrew/bin`"))
+
+        let wrapper = try #require(bootstrap.lines.first { $0.hasPrefix("readonly old_tart_wrapper=") }).dropFirst("readonly ".count)
+        func remove(tart: String, brewTart: Bool = true) async throws -> FunctionRun {
+            try await Self.runFunctions(["is_old_tart_wrapper", "remove_tart_wrapper"], setup: """
+                bin_dir=$dir/bin brew_prefix=$dir/homebrew \(wrapper)
+                mkdir -p $bin_dir $brew_prefix/bin
+                \(tart)
+                \(brewTart ? "print -r -- '#!/bin/sh' >$brew_prefix/bin/tart && chmod 755 $brew_prefix/bin/tart" : ":")
+                """, call: "remove_tart_wrapper")
+        }
+        let old = "print -rl -- '#!/bin/sh' 'exec /Applications/tart.app/Contents/MacOS/tart \"$@\"' >$bin_dir/tart"
+        func tartLeft(_ run: FunctionRun) -> Bool {
+            FileManager.default.fileExists(atPath: run.folder.appendingPathComponent("bin/tart").path)
+        }
+
+        let removed = try await remove(tart: old)
+        #expect(removed.status == 0 && removed.output == "note: removing \(removed.folder.path)/bin/tart, which runs the Tart from before Homebrew\n" && !tartLeft(removed), "\(removed.output)")
+        let noBrewTart = try await remove(tart: old, brewTart: false)
+        #expect(noBrewTart.status == 0 && noBrewTart.output.isEmpty && tartLeft(noBrewTart), "\(noBrewTart.output)")
+        let other = try await remove(tart: "print -rl -- '#!/bin/sh' 'exec /somewhere/tart \"$@\"' >$bin_dir/tart")
+        #expect(other.status == 0 && other.output.isEmpty && tartLeft(other), "\(other.output)")
+
+        let refusal = "die: $dir/bin/tart would come before Homebrew's tart in the job's PATH, and it is not the wrapper this script installed before it used Homebrew; remove it\n"
+        for (tart, expected) in [
+            (old, "passed\n"), (":", "passed\n"), ("print -r -- '#!/bin/sh' >$dir/bin/tart", refusal), ("command ln -s /opt/homebrew/bin/tart $dir/bin/tart", refusal),
+            ("command ln -s /nowhere $dir/bin/tart", refusal),
+        ] {
+            let run = try await Self.runFunctions(Self.optionFunctions, setup: try Self.installOptions + "\n" + tart.replacingOccurrences(of: "$bin_dir", with: "$dir/bin"),
+                                                  call: "check_install_options; print -r -- passed")
+            #expect(run.output == expected.replacingOccurrences(of: "$dir", with: run.folder.path), "\(tart): \(run.output)")
+        }
+
+        let stopFirst = "die: dev.sand.runner is loaded and this host still has the Tart from before Homebrew; run --phase stop first, then install and start\n"
+        for (host, loaded, expected) in [
+            ("print -r -- 2.42.0 >$dir/state/tart-version", true, stopFirst), (old, true, stopFirst),
+            ("print -r -- 2.42.0 >$dir/state/tart-version", false, "passed\n"), (old, false, "passed\n"), (":", true, "passed\n"),
+        ] {
+            let run = try await Self.runFunctions(Self.optionFunctions, setup: try Self.installOptions + "\n" + host.replacingOccurrences(of: "$bin_dir", with: "$dir/bin")
+                                                  + (loaded ? "\n: >$dir/loaded" : ""), call: "check_install_options; print -r -- passed")
+            #expect(run.output == expected, "\(host), loaded \(loaded): \(run.output)")
+        }
     }
 
     // The fake host keeps the old layout's folders, which the script names by variable, under $dir. A line of the
-    // function that named a real folder would act on this Mac, so the run stops before it starts; the old wrapper's
-    // text, which the function only compares, is the one exception.
+    // functions that named a real folder would act on this Mac, so the run stops before it starts.
     static func retireOldInstall(markers: Bool = true, link: String, loaded: Bool, running: String?, wrapper: Bool = true) async throws -> FunctionRun {
-        let body = try Script("sand-host-bootstrap.sh").body(of: "retire_old_install")
-        let real = body.filter { ($0.contains("/Applications") || $0.contains("/usr/local")) && !$0.contains("'exec /Applications/tart.app/Contents/MacOS/tart \"$@\"'") }
+        let bootstrap = try Script("sand-host-bootstrap.sh")
+        let real = (bootstrap.body(of: "retire_old_install") + bootstrap.body(of: "is_old_tart_wrapper")).filter { $0.contains("/Applications") || $0.contains("/usr/local") }
         try #require(real.isEmpty, "\(real)")
+        let wrapperText = try #require(bootstrap.lines.first { $0.hasPrefix("readonly old_tart_wrapper=") }).dropFirst("readonly ".count)
         let setup = """
             libexec_dir=$dir/libexec state_dir=$dir/state bin_dir=$dir/bin tart_app=$dir/Applications/tart.app sand_target=/opt/homebrew/opt/sand/bin/sand
+            \(wrapperText)
             mkdir -p $dir/libexec/v1.0.0 $dir/libexec/v1.1.0 $dir/libexec/other $dir/state $dir/work $dir/bin $dir/Applications/tart.app
             for tag in v1.0.0 v1.1.0; do print -r -- sand >$dir/libexec/$tag/sand; print -r -- sha >$dir/libexec/$tag/.sha256; done
             : >$dir/libexec/sand-launch.sh; : >$dir/libexec/sand-pf-load.sh; : >$dir/libexec/other/sand
@@ -728,7 +896,7 @@ struct HostSetupFilesTests {
             job_loaded() { \(loaded ? "return 0" : "return 1"); }
             running_sand() { \(running.map { "print -r -- \"sha \($0)\"" } ?? "return 1"); }
             """
-        return try await runFunctions(["retire_old_install"], setup: setup, call: "retire_old_install")
+        return try await runFunctions(["is_old_tart_wrapper", "retire_old_install"], setup: setup, call: "retire_old_install")
     }
 
     static func remaining(_ folder: URL) throws -> [String] {
@@ -736,7 +904,7 @@ struct HostSetupFilesTests {
     }
 
     // The old layout's files go only where the records show the script put them there, and only once the link points away
-    // from a tag folder and no sand runs from one.
+    // from a tag folder and no sand runs from one. Softnet in /usr/local/bin stays, since --softnet installs it there still.
     @Test func theOldLayoutGoesOnlyByItsRecordsAndOnlyOnceSandRunsFromTheNewInstall() async throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let homebrew = "/opt/homebrew/opt/sand/bin/sand"
@@ -744,7 +912,8 @@ struct HostSetupFilesTests {
         let everything = ["Applications", "Applications/tart.app", "bin", "bin/sand", "bin/softnet", "bin/tart", "libexec", "libexec/other", "libexec/other/sand",
                           "libexec/sand-launch.sh", "libexec/sand-pf-load.sh", "libexec/v1.0.0", "libexec/v1.0.0/.sha256", "libexec/v1.0.0/sand",
                           "libexec/v1.1.0", "libexec/v1.1.0/.sha256", "libexec/v1.1.0/sand", "state", "state/softnet-version", "state/tart-version", "work"]
-        let kept = ["Applications", "bin", "bin/sand", "libexec", "libexec/other", "libexec/other/sand", "libexec/sand-launch.sh", "libexec/sand-pf-load.sh", "state", "work"]
+        let kept = ["Applications", "bin", "bin/sand", "bin/softnet", "libexec", "libexec/other", "libexec/other/sand", "libexec/sand-launch.sh", "libexec/sand-pf-load.sh", "state",
+                    "state/softnet-version", "work"]
 
         #expect(try Self.readonlyValue("tart_app", in: bootstrap) == "/Applications/tart.app")
         #expect(try Self.readonlyValue("bin_dir", in: bootstrap) == "/usr/local/bin")
@@ -778,6 +947,7 @@ struct HostSetupFilesTests {
         #expect(unmarked.status == 0, "\(unmarked.output)")
         #expect(try Self.remaining(unmarked.folder) == ["Applications", "Applications/tart.app", "bin", "bin/sand", "bin/softnet", "bin/tart", "libexec",
                                                         "libexec/other", "libexec/other/sand", "libexec/sand-launch.sh", "libexec/sand-pf-load.sh", "state", "work"])
+        #expect(!bootstrap.body(of: "retire_old_install").contains { $0.contains("softnet") })
     }
 
     // An upgrade can change sand, so phase all asks for --reload or --restart before it installs while sand runs; a
@@ -1575,7 +1745,7 @@ struct HostSetupFilesTests {
         let check = bootstrap.body(of: "require_drain_stop")
 
         #expect(Self.inOrder(bootstrap.body(of: "runner_drains_to_stop"), ["line=$(running_sand) || return 1", "as_user \"${line#* }\" run --help", "*SIGUSR1*"]))
-        #expect(check.filter { $0.contains("SIGUSR1 would end it at once, as a kill does") }.count == 2)
+        #expect(check.filter { $0.contains("SIGUSR1 would end it at once, as a kill does") }.count == 3)
     }
 
     // start restarts a sand only when a file it runs from changed, so an old sand on a host where nothing changed has to
@@ -1591,6 +1761,25 @@ struct HostSetupFilesTests {
             "install a newer sand with --phase install --upgrade, apply it with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\"",
         ]))
         #expect(!check.contains { $0.contains("stop it now") })
+    }
+
+    // On a host that still has the Tart from before Homebrew, install refuses while the job is loaded, so the refusal of
+    // an old sand cannot send it there; the job goes out by hand once no job runs.
+    @Test func theRefusalOfAnOldSandOnTheLayoutFromBeforeHomebrewTakesTheJobOutByHand() async throws {
+        let wrapper = try #require(try Script("sand-host-bootstrap.sh").lines.first { $0.hasPrefix("readonly old_tart_wrapper=") }).dropFirst("readonly ".count)
+        for (host, expected) in [
+            ("print -r -- 2.42.0 >$dir/state/tart-version", "die: the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; this host still has the Tart from before Homebrew, which install replaces only while the job is out, so once no job runs, take it out with launchctl bootout system/dev.sand.runner, then run --phase install and --phase start\n"),
+            (":", "die: the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand with --phase install --upgrade, apply it with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again\n"),
+        ] {
+            let run = try await Self.runFunctions(["is_old_tart_wrapper", "has_old_tart", "require_drain_stop"], setup: """
+                state_dir=$dir/state bin_dir=$dir/bin \(wrapper)
+                mkdir -p $dir/state $dir/bin
+                \(host)
+                runner_drains_to_stop() { return 1; }
+                runner_watches_config() { return 1; }
+                """, call: "require_drain_stop")
+            #expect(run.status == 1 && run.output == expected, "\(host): \(run.output)")
+        }
     }
 
     @Test func phaseStopWaitsForTheDoneLineSendsAgainAfterANewStartAndSaysWhatStillRunsAtItsLimit() throws {

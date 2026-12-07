@@ -22,17 +22,22 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 
 ## Installing Softnet
 
-If a runner in your config sets `vm.run.softnet`, the Mac needs Softnet, which needs macOS 26 or later. Homebrew installs it with Tart, as the README's [Install](../README.md#install) does, but without the setuid bit through which `softnet` runs as root. Give the file behind Homebrew's links the bit, and again after every Softnet upgrade, which brings a new file without it. This block sets the bit on a copy that root owns and renames it over that file, so `sudo` changes no file in `/opt/homebrew` itself:
+If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
 
 ```sh
-SOFTNET=$(realpath /opt/homebrew/opt/softnet/bin/softnet) &&
-  COPY=$(mktemp) && cat "$SOFTNET" > "$COPY" &&
-  sudo chown root:wheel "$COPY" &&
-  sudo chmod 4755 "$COPY" &&
-  sudo mv -f "$COPY" "$SOFTNET"
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
+  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf softnet.tar.gz softnet &&
+  sudo install -d -m 755 /usr/local/bin &&
+  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
+)
 ```
 
-The setup script does the same with `--softnet`, on every run of its install phase, and takes the bit off the softnet that an older release left. The user that owns `/opt/homebrew` can replace that file before the bit is set again, so give Softnet the bit only on a Mac where that user may act as root, such as an EC2 Mac, where it is `ec2-user`.
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. The setup script installs the same release with `--softnet`.
+
+Homebrew installs its own `softnet` with Tart, in `/opt/homebrew/bin` and without the setuid bit. Tart runs the first `softnet` it finds on `PATH`, so `/usr/local/bin` has to come before `/opt/homebrew/bin` in the `PATH` that sand runs with. The launchd job, the launch agent and the setup script set it in that order. Homebrew's shell setup puts its own folders first in Terminal, so before you run `sand` or `tart` there with Softnet, add `export PATH="/usr/local/bin:$PATH"` after the `brew shellenv` line in `~/.zprofile`, and check that `command -v softnet` prints `/usr/local/bin/softnet`. If Tart asks for a password to set the SUID bit on Softnet, it found Homebrew's `softnet`: press Control-C and fix `PATH`, because Tart would make that file in Homebrew's folder run as root.
 
 ## Softnet runners
 
@@ -97,7 +102,7 @@ stat -f '%Su %Sp %N' /usr /usr/local /usr/local/bin /usr/local/libexec /usr/loca
 
 Each line should name `root` and show no `w` in the last six characters of its mode. A folder that does not exist yet makes `stat` print an error, which is fine, because the script skips it too.
 
-sand, Tart and Softnet from Homebrew sit in `/opt/homebrew`, and the user that owns it can change them. The setup script needs that user to be the one sand runs as, which without `--softnet` gains nothing from it, since sand already runs with that user's rights. With `--softnet` that user decides what runs as root, as the section [Installing Softnet](#installing-softnet) explains.
+sand and Tart from Homebrew sit in `/opt/homebrew`, and the user that owns it can change them, so they run as the run user with code that user chose. The `softnet` that runs as root is the one in `/usr/local/bin`, outside Homebrew's folder.
 
 ## References
 
@@ -107,3 +112,7 @@ sand, Tart and Softnet from Homebrew sit in `/opt/homebrew`, and the user that o
 | Softnet lets traffic to the gateway through so that SSH into the VM works, and drops other addresses that are not globally routable | [Softnet 0.26.0, `lib/proxy/vm.rs`](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/vm.rs) |
 | An idle TCP flow expires after 5 minutes, and only the side that started it keeps it fresh | [Softnet 0.26.0, `lib/proxy/flows/tcp.rs`](https://github.com/openai/softnet/blob/0.26.0/lib/proxy/flows/tcp.rs) |
 | Tart added `--net-softnet-block` in 2.30.0 | [Tart 2.30.0 release](https://github.com/openai/tart/releases/tag/2.30.0) |
+| Tart runs the first `softnet` on `PATH`, and from a terminal offers to set the SUID bit on it with `sudo` | [Tart, `Sources/tart/Network/Softnet.swift`](https://github.com/openai/tart/blob/main/Sources/tart/Network/Softnet.swift) and [`Sources/tart/Utils.swift`](https://github.com/openai/tart/blob/main/Sources/tart/Utils.swift) |
+| `brew shellenv` puts Homebrew's `bin` and `sbin` first in `PATH` | [Homebrew manpage, `shellenv`](https://docs.brew.sh/Manpage#shellenv-shell-) |
+| Softnet runs as root through a setuid bit or passwordless `sudo` | [Softnet's README, Installing](https://github.com/openai/softnet#installing) |
+| Homebrew's Softnet formula installs the binary and sets no setuid bit | [`openai/homebrew-tools`, `Formula/softnet.rb`](https://github.com/openai/homebrew-tools/blob/main/Formula/softnet.rb) |

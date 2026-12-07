@@ -10,7 +10,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
 - It stops when you sign out, and a job that is still running fails.
-- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, giving Softnet its setuid bit and removing an older setup.
+- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, installing Softnet and removing an older setup.
 - macOS may ask whether sand may use the local network, which it never asks a daemon. See [The local network question](#the-local-network-question) for what to look for.
 
 ## Before you start
@@ -39,7 +39,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
   ```
 
 - Put the key and config in place as the README's Quick start describes. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
-- If a runner in your config sets `vm.run.softnet`, give Softnet the setuid bit with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
+- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
 - Stop any `sand run` that is still open in a Terminal window from the Quick start, with Control-C. While it runs, it holds the record of on-demand runners, so the agent's sand would exit and launchd would start it again every 30 seconds.
 - Clone this repository and stay in its folder, because the agent's template is in it:
 
@@ -112,7 +112,7 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 		<key>HOME</key>
 		<string>@HOME@</string>
 		<key>PATH</key>
-		<string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>SAND_LOG_FILE</key>
 		<string>@HOME@/Library/Logs/sand.log</string>
 	</dict>
@@ -139,7 +139,7 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
 The commands below replace `@SAND@`, `@CONFIG@` and `@HOME@` with the full paths of sand, your config and your home folder. `@WATCH_CONFIG@` becomes `--watch-config`, so that sand reloads a changed config by itself, and its line is removed when the installed sand does not have that option. The commands use sed, so they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`.
 
-launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, as it does after a SIGTERM that finds no job running, launchd leaves it stopped until your next sign-in or Start, even when something other than Stop sent the signal. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed.
+launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, as it does after a SIGTERM that finds no job running, launchd leaves it stopped until your next sign-in or Start, even when something other than Stop sent the signal. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit.
 
 Check the config, then write the plist and load the agent, which starts sand. If you run this block again while the agent is loaded, stop it first, as under Stop.
 
@@ -241,7 +241,7 @@ sand takes no new jobs, lets the running ones finish and restarts itself, as the
 
 ## Upgrade
 
-To upgrade, run `brew upgrade sebdroid/tap/sand`. An upgrade can bring a new Softnet, which has no setuid bit until you give it one again as under [Installing Softnet](guest-host-isolation.md#installing-softnet). After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
 ## Sign out and fast user switching
 

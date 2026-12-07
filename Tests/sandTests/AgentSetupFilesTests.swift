@@ -75,7 +75,8 @@ struct AgentSetupFilesTests {
         #expect(exitTimeOut > 45)
     }
 
-    // The PATH is how the agent finds a Tart from Homebrew, as the guide says.
+    // The PATH is how the agent finds a Tart from Homebrew, and Tart runs the first softnet on it, so the setuid one in
+    // /usr/local/bin comes before Homebrew's, as the guide says.
     @Test func thePlistRunsSandItselfAndLogsWhereTheREADMESays() throws {
         let plist = try Self.plist()
         let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
@@ -83,10 +84,10 @@ struct AgentSetupFilesTests {
         #expect(plist["ProgramArguments"] as? [String] == ["@SAND@", "run", "@WATCH_CONFIG@", "--config", "@CONFIG@"])
         #expect(environment["SAND_LOG_FILE"] == "@HOME@/Library/Logs/sand.log")
         #expect(environment["HOME"] == "@HOME@")
-        #expect(environment["PATH"]?.hasPrefix("@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:") == true)
+        #expect(environment["PATH"]?.hasPrefix("@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:") == true)
         #expect(plist["StandardOutPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
         #expect(plist["StandardErrorPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
-        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed."))
+        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's"))
     }
 
     @Test func theGuideShowsThePlistAsItIs() throws {
@@ -261,7 +262,7 @@ struct AgentSetupFilesTests {
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
         #expect(guide.contains("so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
         #expect(!guide.contains("DHCP lease line"))
-        #expect(guide.contains("give Softnet the setuid bit with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
+        #expect(guide.contains("install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
     }
 
     // Two copies of sand would each count on the Mac's two macOS VMs.

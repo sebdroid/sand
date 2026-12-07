@@ -101,7 +101,7 @@ Give the program by its absolute path, so that the command does not depend on th
 To try a command, run `sand doctor` with the job's environment, so that the result matches what the job will see. `SAND_USER` and `SAND_HOME` are set as in the headless guide:
 
 ```sh
-cd "$SAND_HOME" && sudo -u "$SAND_USER" env -i HOME="$SAND_HOME" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+cd "$SAND_HOME" && sudo -u "$SAND_USER" env -i HOME="$SAND_HOME" PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
   zsh -c 'set -a; if [[ -e ~/.config/sand/env ]]; then source ~/.config/sand/env; fi; sand doctor --config ~/sand.yml'
 ```
 

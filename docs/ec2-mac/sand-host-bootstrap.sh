@@ -13,8 +13,8 @@ Turns a Mac with macOS 26 or later into a sand host. Run as root. Every phase ca
 only what differs.
 
 phases:
-  install    sand, tart and softnet with Homebrew, pinned, the /usr/local/bin/sand link, the dhcp lease time,
-             the launchd files
+  install    sand and tart with Homebrew, pinned, the /usr/local/bin/sand link, softnet with --softnet, the
+             dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
              from Secrets Manager; with --key-route command, the config alone), then validate; sand
              pulls missing images itself when it starts
@@ -30,12 +30,13 @@ phases:
   all        install, configure, start, verify (the default); it never stops sand
 
 options:
-  --user NAME           account that runs sand and owns /opt/homebrew, which runs Homebrew (default ec2-user)
+  --user NAME           account that runs sand and tart (default ec2-user); Homebrew runs as the user that
+                        owns /opt/homebrew
   --tap OWNER/TAP       Homebrew tap whose sand formula installs sand (default sebdroid/tap)
   --sand-version X.Y.Z  install that release from the tap's sand@X.Y.Z (default: the newest, from sand)
-  --upgrade             let install upgrade sand, tart and softnet, which it otherwise leaves pinned
+  --upgrade             let install upgrade sand, tart and Homebrew's softnet, which it otherwise leaves pinned
   --files-dir DIR       directory with the plists, wrapper and pf files (default: next to this script)
-  --softnet             make Homebrew's softnet owned by root with the setuid bit, which tart needs to run it
+  --softnet             also install softnet in /usr/local/bin, owned by root with the setuid bit
   --block-imds          install the pf rules that keep guests away from instance metadata,
                         and make the runner refuse to start unless they are in force
   --key-route ROUTE     how sand gets the GitHub App key: file (the default) has configure write the key
@@ -71,6 +72,8 @@ sand_version=
 upgrade=0
 files_dir=${0:A:h}
 softnet=0
+softnet_version=0.26.0
+softnet_sha256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82
 block_imds=0
 key_route=file
 region=
@@ -93,6 +96,7 @@ readonly brew=$brew_prefix/bin/brew
 readonly tart_tap=openai/tools
 readonly tart_app=/Applications/tart.app
 readonly bin_dir=/usr/local/bin
+readonly old_tart_wrapper='#!/bin/sh'$'\n''exec /Applications/tart.app/Contents/MacOS/tart "$@"'
 readonly runner_label=dev.sand.runner
 readonly runner_plist=/Library/LaunchDaemons/dev.sand.runner.plist
 readonly pf_label=dev.sand.pf-guest-imds
@@ -113,12 +117,14 @@ readonly restart_wait=45
 # A reload keeps the arguments and environment sand-launch.sh gave sand, so only a restart applies these.
 readonly restart_only_parts=(plist sand-launch.sh)
 
-# Root runs nothing from a folder the run user can write, and the run user owns Homebrew's. The run user's commands find
-# sand at its link and Tart in Homebrew's folder, where on Amazon's macOS AMIs the AWS CLI can be too.
+# Root runs nothing from Homebrew's folder, which a user owns. The run user's commands find sand at its link, softnet in
+# /usr/local/bin before Homebrew's, which has no setuid bit, since Tart runs the first softnet on PATH, and Tart in
+# Homebrew's folder, where on Amazon's macOS AMIs the AWS CLI can be too. The job's plist sets the same order.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
 readonly user_path=/usr/local/bin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 work=
+brew_user=
 aws_cli=
 store_prefix=
 store_kind=
@@ -139,7 +145,7 @@ finish() {
   [[ -z $work ]] || rm -rf "$work"
   (( stop_disabled == 0 )) || launchctl enable "system/$runner_label" || true
   stop_disabled=0
-  (( ! $#unpinned )) || as_brew pin $unpinned || print -u2 -r -- "sand-bootstrap: error: Homebrew could not pin $unpinned again; pin them by hand as $run_user"
+  (( ! $#unpinned )) || as_brew pin $unpinned || print -u2 -r -- "sand-bootstrap: error: Homebrew could not pin $unpinned again; pin them by hand as $brew_user"
   unpinned=()
   (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
   explained=1
@@ -198,6 +204,12 @@ require_match() {
   [[ $2 =~ $3 ]] || die "$1 has an unexpected format: $2"
 }
 
+fetch() {
+  local url=$1 sha=$2 dest=$3
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$dest" "$url"
+  print -r -- "$sha  $dest" | shasum -a 256 -c - >/dev/null || die "checksum mismatch for $url"
+}
+
 render() {
   local content
   content=$(<"$1")
@@ -226,7 +238,7 @@ as_user() {
 # As the prefix owner and never as root, so no code in the prefix runs as root. Without cleanup the old kegs that a
 # running sand or VM may still use stay, and without install upgrade a re-run moves nothing that is installed.
 as_brew() {
-  sudo -u "$run_user" -H env "PATH=$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ASK=1 \
+  sudo -u "$brew_user" -H env "PATH=$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ASK=1 \
     HOMEBREW_NO_COLOR=1 HOMEBREW_NO_EMOJI=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALL_UPGRADE=1 "$brew" "$@"
 }
 
@@ -634,6 +646,7 @@ runner_drains_to_stop() {
 
 require_drain_stop() {
   runner_drains_to_stop && return 0
+  ! has_old_tart || die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; this host still has the Tart from before Homebrew, which install replaces only while the job is out, so once no job runs, take it out with launchctl bootout system/$runner_label, then run --phase install and --phase start"
   if runner_watches_config; then
     die "the running sand is too old to drain to a stop: SIGUSR1 would end it at once, as a kill does, and launchd would start it again; install a newer sand with --phase install --upgrade, apply it with --phase start --reload, which waits for its running jobs, or with --phase start --restart, which stops its VMs and any job in them, and then run --phase stop again"
   fi
@@ -781,13 +794,13 @@ require_macos() {
   (( ${version%%.*} >= 26 )) || die "needs macOS 26 or later, and this Mac has macOS $version; set up an older Mac by hand as the README's Install describes"
 }
 
-# Homebrew rejects a prefix that root owns, and the script runs brew only as the run user.
+# Homebrew rejects a prefix that root owns, and the script runs brew only as the user that owns it, who can differ from
+# the run user.
 require_brew() {
-  [[ -x $brew ]] || die "Homebrew is not installed at $brew_prefix; install it as $run_user first, or install sand by hand as the README's Install describes"
-  local owner
-  owner=$(stat -f %Su "$brew_prefix")
-  [[ $owner != root ]] || die "$brew_prefix is owned by root, and the script never runs Homebrew as root; give it to $run_user"
-  [[ $owner == "$run_user" ]] || die "$brew_prefix is owned by $owner, not by $run_user, and the script runs Homebrew only as the user that runs sand; give Homebrew to $run_user, or install sand by hand as the README's Install describes"
+  [[ -x $brew ]] || die "Homebrew is not installed at $brew_prefix; install it first, or install sand by hand as the README's Install describes"
+  brew_user=$(stat -f %Su "$brew_prefix")
+  [[ $brew_user != root ]] || die "$brew_prefix is owned by root, and the script never runs Homebrew as root; give it to the user that installed Homebrew"
+  [[ $brew_user != <-> ]] || die "$brew_prefix is owned by uid $brew_user, which has no account; give it to the user that installed Homebrew"
 }
 
 prepare() {
@@ -833,7 +846,7 @@ install_with_brew() {
     brew_installed "$name" || missing+=("$name")
   done
   if (( upgrade )); then
-    note "upgrading $sand_formula, tart and softnet with Homebrew as $run_user"
+    note "upgrading $sand_formula, tart and softnet with Homebrew as $brew_user"
     as_brew update
     for name in $pins; do
       ! brew_installed "$name" || pinned+=("$name")
@@ -848,7 +861,7 @@ install_with_brew() {
     note "$sand_formula, tart and softnet already installed"
   fi
   if (( $#missing )); then
-    note "installing ${(j:, :)missing} with Homebrew as $run_user"
+    note "installing ${(j:, :)missing} with Homebrew as $brew_user"
     as_brew tap "$tart_tap"
     as_brew trust "$tart_tap"
     [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || die "brew install failed; see the lines above$hint"
@@ -864,31 +877,52 @@ install_with_brew() {
   unpinned=()
 }
 
-# Tart finds softnet on PATH and runs it only when the file behind the links is owned by root with the setuid bit, which
-# Homebrew does not set and a launchd job cannot set, and every softnet upgrade brings a new file without it. The run
-# user owns the Cellar and can put a link to any file there, so root changes no file in it: the run user reads softnet,
-# and root renames its own copy over it. A softnet that an older keg keeps loses the bit the same way, as the run user.
-setuid_softnet() {
-  local real=$brew_prefix/opt/softnet/bin/softnet old
-  real=${real:A}
-  [[ $real == $brew_prefix/Cellar/softnet/*/bin/softnet && -f $real && ! -L $real ]] || die "$brew_prefix/opt/softnet/bin/softnet does not lead to softnet in Homebrew's Cellar"
-  if [[ $(stat -f '%l %u %g %Mp%Lp' "$real") != "1 0 0 4755" ]]; then
-    note "making $real owned by root with the setuid bit, which tart needs to run softnet"
-    as_user cat "$real" >"$work/softnet" || die "$run_user cannot read $real"
-    chown root:wheel "$work/softnet"
-    chmod 4755 "$work/softnet"
-    mv -f "$work/softnet" "$real"
-  fi
-  for old in $brew_prefix/Cellar/softnet/*/bin/softnet(N.); do
-    [[ $old != "$real" && -u $old && -O $old ]] || continue
-    note "taking the setuid bit off $old, which an older softnet keeps"
-    as_user zsh -f -c 'cp "$1" "$1.new" && chmod 755 "$1.new" && mv -f "$1.new" "$1"' _ "$old"
+# Homebrew's owner can be another user than the run user, so what it installed must be readable and searchable by others.
+require_run_user_can_run() {
+  local program
+  for program in "$sand_target" "$brew_prefix/bin/tart"; do
+    as_user "$program" --help >/dev/null 2>&1 || die "$run_user cannot run $program, which Homebrew installed as $brew_user; let other users read and search $brew_prefix"
   done
+}
+
+is_old_tart_wrapper() {
+  [[ -f $bin_dir/tart && ! -L $bin_dir/tart && $(<"$bin_dir/tart") == "$old_tart_wrapper" ]]
+}
+
+has_old_tart() {
+  [[ -f $state_dir/tart-version ]] || is_old_tart_wrapper
+}
+
+# The job's PATH searches /usr/local/bin before Homebrew's folder, so the Tart wrapper from before Homebrew would win over
+# Homebrew's tart. Install runs with no job loaded while it is there, and removes it before the new plist is in place;
+# start removes it before it loads the job, in case an install stopped in between.
+remove_tart_wrapper() {
+  is_old_tart_wrapper && [[ -x $brew_prefix/bin/tart ]] || return 0
+  note "removing $bin_dir/tart, which runs the Tart from before Homebrew"
+  rm -f "$bin_dir/tart"
+}
+
+# Tart runs the first softnet on PATH, and runs it as root only through its setuid bit. Homebrew's comes without the bit,
+# so root installs its own from a pinned release.
+install_softnet() {
+  require_match softnet-version "$softnet_version" '^[A-Za-z0-9._-]+$'
+  local marker=$state_dir/softnet-version
+  if [[ -f $bin_dir/softnet && $(stat -f '%u %Mp%Lp' "$bin_dir/softnet") == "0 4755" && -f $marker && $(<"$marker") == "$softnet_version" ]]; then
+    note "softnet $softnet_version already installed"
+    return
+  fi
+  note "installing softnet $softnet_version"
+  fetch "https://github.com/openai/softnet/releases/download/$softnet_version/softnet.tar.gz" "$softnet_sha256" "$work/softnet.tar.gz"
+  mkdir "$work/softnet"
+  tar -xzf "$work/softnet.tar.gz" --no-same-owner -C "$work/softnet" softnet
+  install -d -m 755 -o root -g wheel "$bin_dir"
+  install_root_file 4755 "$work/softnet/softnet" "$bin_dir/softnet"
+  chmod 4755 "$bin_dir/softnet"
+  print -r -- "$softnet_version" >"$marker"
 }
 
 # The launchd wrapper and the guides start sand as /usr/local/bin/sand, a link only root can move, and one rename moves it.
 link_sand() {
-  as_user "$sand_target" --help >/dev/null 2>&1 || die "$run_user cannot run $sand_target"
   install -d -m 755 -o root -g wheel /usr/local/bin
   if [[ $(readlink /usr/local/bin/sand) != "$sand_target" ]]; then
     ln -s "$sand_target" "$work/sand-link"
@@ -897,27 +931,24 @@ link_sand() {
 }
 
 # Removes what the script installed before it used Homebrew, as its records show: tag folders that hold a .sha256 in
-# libexec_dir, Tart in /Applications with its wrapper, and softnet in /usr/local/bin. A sand that runs from a tag folder
-# needs it for its drain check, so they go only once the link points elsewhere and sand runs from elsewhere or not at all.
+# libexec_dir, and Tart in /Applications with its wrapper. A sand that runs from a tag folder needs it for its drain
+# check, so they go only once the link points elsewhere and sand runs from elsewhere or not at all.
 retire_old_install() {
   local line
   local -a tags=("$libexec_dir"/*/.sha256(N:h))
-  (( $#tags )) || [[ -f $state_dir/tart-version || -f $state_dir/softnet-version ]] || return 0
+  (( $#tags )) || [[ -f $state_dir/tart-version ]] || return 0
   [[ $(readlink "$bin_dir/sand") != $libexec_dir/* ]] || return 0
   if job_loaded "$runner_label" && { ! line=$(running_sand) || [[ ${line#* } == $libexec_dir/* ]]; }; then
-    note "keeping the install from before Homebrew until sand runs from $sand_target; a later install, start or verify removes it"
+    note "keeping the install from before Homebrew until sand runs from $sand_target; a later start or verify removes it"
     return 0
   fi
   note "removing the install from before Homebrew"
   (( ! $#tags )) || rm -rf $tags
   if [[ -f $state_dir/tart-version ]]; then
     [[ ! -e $tart_app ]] || mv "$tart_app" "$work/tart-old.app"
-    if [[ -f $bin_dir/tart && $(<"$bin_dir/tart") == '#!/bin/sh'$'\n''exec /Applications/tart.app/Contents/MacOS/tart "$@"' ]]; then
-      rm -f "$bin_dir/tart"
-    fi
+    ! is_old_tart_wrapper || rm -f "$bin_dir/tart"
     rm -f "$state_dir/tart-version"
   fi
-  [[ ! -f $state_dir/softnet-version ]] || rm -f "$bin_dir/softnet" "$state_dir/softnet-version"
 }
 
 # -dict-add keeps the other keys in bootpd, which -dict would replace.
@@ -960,7 +991,11 @@ check_install_options() {
   require_match --tap "$tap" '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
   [[ -z $sand_version ]] || require_match --sand-version "$sand_version" '^[0-9]+\.[0-9]+\.[0-9]+$'
   [[ $block_imds == 1 || ! -f $pf_plist ]] || die "$pf_plist is installed, so pass --block-imds again; to drop the metadata block, remove that job first"
-  [[ $softnet == 1 || ! -f $state_dir/softnet-version && ! -u $brew_prefix/opt/softnet/bin/softnet ]] || die "softnet here has the setuid bit, or the script installed it before it used Homebrew, so pass --softnet again; without it a new softnet stays without the bit, and Tart cannot run it for a Softnet VM"
+  [[ $softnet == 1 || ! -f $state_dir/softnet-version && ! -e $bin_dir/softnet ]] || die "$bin_dir/softnet is installed, so pass --softnet again; to drop Softnet, remove $bin_dir/softnet and $state_dir/softnet-version first"
+  [[ ! -e $bin_dir/tart && ! -L $bin_dir/tart ]] || is_old_tart_wrapper || die "$bin_dir/tart would come before Homebrew's tart in the job's PATH, and it is not the wrapper this script installed before it used Homebrew; remove it"
+  # A sand on the old plist would take up Homebrew's tart as soon as it is installed, and the new plist must not load
+  # while the old Tart is still there.
+  ! has_old_tart || ! job_loaded "$runner_label" || die "$runner_label is loaded and this host still has the Tart from before Homebrew; run --phase stop first, then install and start"
 }
 
 phase_install() {
@@ -968,7 +1003,9 @@ phase_install() {
   # After the first install, the images that this check leaves room for take up that space.
   [[ -e $brew_prefix/opt/tart || -f $state_dir/tart-version ]] || check_disk
   install_with_brew
-  (( softnet == 0 )) || setuid_softnet
+  require_run_user_can_run
+  remove_tart_wrapper
+  (( softnet == 0 )) || install_softnet
   link_sand
   set_dhcp_lease
   install_runner_job
@@ -977,7 +1014,7 @@ phase_install() {
   note "install done"
 }
 
-# The AWS CLI runs as the run user, since it can be in a folder the run user can write.
+# The AWS CLI runs as the run user, since it can be in Homebrew's folder, which a user owns.
 find_aws_cli() {
   aws_cli=$(PATH=$user_path; command -v aws) || die "the AWS CLI is not installed; looked for aws in ${user_path//:/, }"
   note "using the AWS CLI at $aws_cli as $run_user"
@@ -1247,6 +1284,7 @@ phase_start() {
     if job_loaded "$runner_label"; then
       note "$runner_label is already loaded and up to date"
     else
+      remove_tart_wrapper
       launchctl bootstrap system "$runner_plist"
       record_loaded "$runner_label" "$(runner_state)"
     fi

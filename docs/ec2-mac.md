@@ -8,7 +8,7 @@ This page is the reference for [First boot on an EC2 Mac](headless-mac.md#first-
 ## Before you start
 
 - Pick an Apple silicon type from [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/), with enough memory for the host and its VMs. `mac1.metal` is Intel, and Tart needs Apple silicon.
-- Use an Amazon macOS AMI with macOS 26 or later. The setup installs Tart with Homebrew, and Tart's formula needs Softnet's, which runs only there. The setup runs Homebrew as `ec2-user` and stops unless `ec2-user` owns `/opt/homebrew`. Amazon's macOS AMIs include Homebrew and the AWS CLI, which the setup uses to read the stores, so a custom AMI needs both, with the AWS CLI installed as the key store guide describes.
+- Use an Amazon macOS AMI with macOS 26 or later. The setup installs Tart with Homebrew, and Tart's formula needs Softnet's, which runs only there. The setup runs Homebrew as the user that owns `/opt/homebrew`, which is `ec2-user` on Amazon's macOS AMIs, and stops when root owns it. Amazon's macOS AMIs include Homebrew and the AWS CLI, which the setup uses to read the stores, so a custom AMI needs both, with the AWS CLI installed as the key store guide describes.
 - Have your GitHub App's private key ready, as the README's [GitHub App](../README.md#github-app) section describes.
 
 ## Files
@@ -17,8 +17,8 @@ sand runs as `ec2-user`, and its files are where the headless page's [Files](hea
 
 | File | Path |
 | --- | --- |
-| Tart, Softnet and sand | Homebrew's, in `/opt/homebrew`. sand starts through `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand`, or with `SAND_VERSION` to `/opt/homebrew/opt/sand@<version>/bin/sand` |
-| Softnet with the setuid bit, with `SOFTNET=1` | The file that `/opt/homebrew/opt/softnet/bin/softnet` leads to, owned by root |
+| Tart, Softnet without the setuid bit, and sand | Homebrew's, in `/opt/homebrew`. sand starts through `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand`, or with `SAND_VERSION` to `/opt/homebrew/opt/sand@<version>/bin/sand` |
+| Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet`, which the job's `PATH` finds before Homebrew's |
 | launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |
 | pf rules and log of the metadata block | `/usr/local/etc/sand/guest-imds.pf`, `/var/log/sand-pf-guest-imds.log` |
 | Log of user data and the bootstrap script | `/var/log/sand-bootstrap.log` |
@@ -151,7 +151,7 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 | `CONFIG_SECRET` | Reads `sand.yml` from this Secrets Manager secret, by name or ARN. | Not set |
 | `KEY_FILE` | `1` writes the key to `~/.config/sand/github-app.pem` for the config's `privateKeyPath`. | `1` |
 | `KEY_COMMAND` | `1` writes no key file, for a config that names the key with `privateKeyCommand`. | Not set |
-| `SOFTNET` | `1` gives Softnet the setuid bit that Tart needs to run it. | Not set |
+| `SOFTNET` | `1` installs Softnet. | Not set |
 | `BLOCK_IMDS` | `1` installs the pf rules that keep guests away from instance metadata, and sand will not start without them. | `1` |
 
 Give exactly one store, which is `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET`, and exactly one key route. `KEY_FILE`, `KEY_COMMAND`, `SOFTNET` and `BLOCK_IMDS` take `1` for on, and `0` or nothing for off. The script checks all of this before it downloads anything, and when something is wrong it stops with one line in `/var/log/sand-bootstrap.log` that names the setting to change.
@@ -296,7 +296,7 @@ User data can set up the host with no one signed in only when all of this is in 
 
 - The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`.
 - A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings.
-- The instance is on a Dedicated Host, with an Amazon macOS AMI with macOS 26 or later on Apple silicon, or another AMI that has Homebrew owned by `ec2-user` and the AWS CLI, as listed under [Before you start](#before-you-start).
+- The instance is on a Dedicated Host, with an Amazon macOS AMI with macOS 26 or later on Apple silicon, or another AMI that has Homebrew, owned by a user other than root, and the AWS CLI, as listed under [Before you start](#before-you-start).
 - `FILES_REF` and `FILES_SHA256` come from one release, as step 4 shows.
 - The user data stays under 16 KB. The script is about 6 KB, and every setting at its longest, with secrets named by ARN, adds about 3 KB.
 - The metadata service is on with tokens required, and the instance can reach GitHub, Homebrew and the AWS endpoints on port 443.
@@ -320,7 +320,7 @@ These steps still need a person or another tool, because user data cannot do the
 
 | Phase | What it does |
 | --- | --- |
-| `install` | Installs sand, Tart and Softnet with Homebrew as the run user and pins them, gives Softnet the setuid bit with `--softnet`, links `/usr/local/bin/sand` to sand, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
+| `install` | Installs sand and Tart with Homebrew as the user that owns it and pins them, installs Softnet with `--softnet`, links `/usr/local/bin/sand` to sand, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
 | `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
 | `verify` | Runs `sand doctor --config ~/sand.yml` and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
@@ -364,8 +364,8 @@ To apply a change:
 | --- | --- |
 | A new `sand.yml` in the store | `--phase configure`. sand picks up the file within a few seconds. When it serves the same, sand runs it at once and keeps its VMs, and otherwise lets its running jobs finish and restarts itself on it. If the file is invalid, sand keeps its old config, and `start` and `verify` print why. |
 | A rotated key in the store, on the file route | `--phase configure`, then `--phase start --reload` |
-| A new sand release | `--phase install --upgrade`, which also upgrades Tart and Softnet, or `--phase install` with the new `--sand-version`, then `--phase start --reload` |
-| A host that the script set up before it used Homebrew | Move it to macOS 26 or later first, since the script refuses an older macOS in every phase; a host that stays on macOS 15 keeps the script from the commit that set it up. Then download the files at a commit whose script uses Homebrew as above, run `--phase install`, with `--softnet` if the host had Softnet, then `--phase start --reload`. Once sand runs from Homebrew's, the script removes the Tart, Softnet and sand it installed before |
+| A new sand release | `--phase install --upgrade`, which also upgrades Tart and Homebrew's Softnet, or `--phase install` with the new `--sand-version`, then `--phase start --reload` |
+| A host that the script set up before it used Homebrew | Move it to macOS 26 or later first, since the script refuses an older macOS in every phase; a host that stays on macOS 15 keeps the script from the commit that set it up. Then download the files at a commit whose script uses Homebrew as above, run `--phase stop`, which lets running jobs finish, `--phase install`, with `--softnet` if the host had Softnet, and `--phase start`. `install` refuses while the job is loaded. If `stop` says the running sand is too old to drain, take the job out with `sudo launchctl bootout system/dev.sand.runner` once no job runs, then go on with `install`. `install` removes the Tart and sand that the script installed before |
 | New files from `docs/ec2-mac/` | Download the files at the new commit as above, run `--phase install`, then `--phase start`, adding `--restart` if the plist or `sand-launch.sh` changed |
 | `~/.config/sand/env` | A restart as under [Stop and restart](headless-mac.md#stop-and-restart), because the script does not track this file |
 | Taking the host out of service, or a reboot | `--phase stop`, then `--phase start` to serve again |

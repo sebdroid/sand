@@ -47,8 +47,7 @@ if [[ -z ${KEY_FILE+set}${KEY_COMMAND+set} ]]; then
   #KEY_COMMAND=1
 fi
 
-# For runners that set vm.run.softnet: makes Homebrew's softnet owned by root with the setuid bit, which Tart needs.
-# ec2-user owns Homebrew and so also decides what that file holds.
+# Installs Softnet in /usr/local/bin, owned by root with the setuid bit, for runners that set vm.run.softnet.
 #SOFTNET=${SOFTNET-1}
 # Installs the pf rules that keep guests away from instance metadata, and sand will not start without them.
 BLOCK_IMDS=${BLOCK_IMDS-1}
