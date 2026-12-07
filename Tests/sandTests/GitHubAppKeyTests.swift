@@ -5,7 +5,7 @@ import Testing
 @Suite(.removesTemporaryFolders)
 struct GitHubAppKeyTests {
     @Test func fileKeySignsATokenThatVerifies() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let path = try writeTempFile(contents: key.pem, suffix: ".pem").path
         let config = try ConfigYAML.load(ConfigYAML.githubWarm(key: "privateKeyPath: \(path)"))
         let keys = try await loadAppKeys(config)
@@ -15,7 +15,7 @@ struct GitHubAppKeyTests {
     }
 
     @Test func entriesWithTheSameFileShareOneKey() async throws {
-        let path = try writeTempFile(contents: try generateRSAKey().pem, suffix: ".pem").path
+        let path = try writeTempFile(contents: sharedRSAKey.pem, suffix: ".pem").path
         let config = try ConfigYAML.load(ConfigYAML.githubPair(key: "privateKeyPath: \(path)"))
         #expect(GitHubAppKeys.uses(in: config) == [.init(source: .file(path), owners: [.server("github work"), .server("github other")])])
         let keys = try await loadAppKeys(config)

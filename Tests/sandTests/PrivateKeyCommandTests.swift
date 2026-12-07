@@ -44,7 +44,7 @@ private func timedFromStart<T: Sendable>(
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct PrivateKeyCommandTests {
     @Test func keyFromACommandSignsATokenThatVerifies() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let command = try catting(key.pem)
         let config = try ConfigYAML.load(ConfigYAML.githubWarm(key: "privateKeyCommand: \(ConfigYAML.list(command))"))
         let keys = try await loadAppKeys(config)
@@ -53,7 +53,7 @@ private func timedFromStart<T: Sendable>(
     }
 
     @Test func pemWithSurroundingWhitespaceCRLFAndNoFinalNewlineIsAccepted() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let noisy = "\n\n  " + key.pem.trimmingCharacters(in: .newlines).replacingOccurrences(of: "\n", with: "\r\n") + "  "
         let loaded = try await GitHubAppKeyLoader.loadCommand(try catting(noisy))
         let token = try GitHubAuth(app: .appId(1), key: GitHubAppKeyHolder(source: .command([]), key: loaded)).token(now: Date())
@@ -61,7 +61,7 @@ private func timedFromStart<T: Sendable>(
     }
 
     @Test func hexOutputIsDecoded() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let hex = Data(key.pem.utf8).map { String(format: "%02x", $0) }.joined()
         let loaded = try await GitHubAppKeyLoader.loadCommand(try catting(hex + "\n"))
         let token = try GitHubAuth(app: .appId(1), key: GitHubAppKeyHolder(source: .command([]), key: loaded)).token(now: Date())
@@ -69,7 +69,7 @@ private func timedFromStart<T: Sendable>(
     }
 
     @Test func base64OutputIsDecoded() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let loaded = try await GitHubAppKeyLoader.loadCommand(try catting(Data(key.pem.utf8).base64EncodedString() + "\n"))
         let token = try GitHubAuth(app: .appId(1), key: GitHubAppKeyHolder(source: .command([]), key: loaded)).token(now: Date())
         #expect(try jwtVerifies(token, with: key.publicKey))
@@ -153,7 +153,7 @@ private func timedFromStart<T: Sendable>(
     }
 
     @Test func processesLeftRunningAfterASuccessfulLoadAreStopped() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let pem = try writeTempFile(contents: key.pem, suffix: ".pem")
         let pidFile = try writeTempFile(contents: "", suffix: ".pid")
         let command = ["/bin/sh", "-c", "/bin/cat \"$1\"; /bin/sleep 300 > /dev/null 2>&1 & echo $! > \"$2\"", "sh", pem.path, pidFile.path]
@@ -206,7 +206,7 @@ private func timedFromStart<T: Sendable>(
     }
 
     @Test func entriesWithTheSameCommandRunItOnce() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let pem = try writeTempFile(contents: key.pem, suffix: ".pem")
         let counter = try writeTempFile(contents: "", suffix: ".count")
         let command = ["/bin/sh", "-c", "echo run >> \"$1\"; /bin/cat \"$2\"", "sh", counter.path, pem.path]

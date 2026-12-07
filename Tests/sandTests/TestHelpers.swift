@@ -309,9 +309,26 @@ final class EventLog: Sendable {
     }
 }
 
-struct GeneratedRSAKey {
+/// SecKey is not Sendable, so the public half is kept as bytes and a key is made from them on each use.
+struct GeneratedRSAKey: Sendable {
     let pem: String
-    let publicKey: SecKey
+    private let publicKeyBytes: Data
+
+    init(pem: String, publicKey: SecKey) throws {
+        guard let bytes = SecKeyCopyExternalRepresentation(publicKey, nil) as Data? else {
+            throw NSError(domain: "generateRSAKey", code: 2)
+        }
+        self.pem = pem
+        publicKeyBytes = bytes
+    }
+
+    var publicKey: SecKey {
+        let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic]
+        guard let key = SecKeyCreateWithData(publicKeyBytes as CFData, attributes as CFDictionary, nil) else {
+            fatalError("could not read back the public key of a generated test key")
+        }
+        return key
+    }
 }
 
 func generateRSAKey() throws -> GeneratedRSAKey {
@@ -328,7 +345,7 @@ func generateRSAKey() throws -> GeneratedRSAKey {
         rest = rest.dropFirst(64)
     }
     lines.append("-----END RSA PRIVATE KEY-----")
-    return GeneratedRSAKey(pem: lines.joined(separator: "\n") + "\n", publicKey: publicKey)
+    return try GeneratedRSAKey(pem: lines.joined(separator: "\n") + "\n", publicKey: publicKey)
 }
 
 func jwtVerifies(_ token: String, with publicKey: SecKey) throws -> Bool {
@@ -345,14 +362,21 @@ func jwtVerifies(_ token: String, with publicKey: SecKey) throws -> Bool {
     )
 }
 
-// One real key for the whole run, for tests whose key files sand now loads.
-let testKeyPEM: String = {
+private func generateSharedKey() -> GeneratedRSAKey {
     do {
-        return try generateRSAKey().pem
+        return try generateRSAKey()
     } catch {
         fatalError("could not generate a test key: \(error)")
     }
-}()
+}
+
+/// Made once per test process, because generating a key costs more than most tests that need one. For a test that needs
+/// a valid key and nothing else; a test that needs two keys that differ takes `otherSharedRSAKey` for the second.
+let sharedRSAKey = generateSharedKey()
+
+let otherSharedRSAKey = generateSharedKey()
+
+let testKeyPEM = sharedRSAKey.pem
 
 func loadAppKeys(_ config: Config) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
     try await GitHubAppKeys.load(GitHubAppKeys.uses(in: config))

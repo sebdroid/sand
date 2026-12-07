@@ -18,14 +18,14 @@ import Testing
     }
 
     @Test func keyThatLoadsAddsNoIssueAndShowsTheResolvedProgram() async throws {
-        let pem = try writeTempFile(contents: try generateRSAKey().pem, suffix: ".pem")
+        let pem = try writeTempFile(contents: sharedRSAKey.pem, suffix: ".pem")
         let result = try await check(try pair(command: ["cat", pem.path]))
         #expect(result.issues.isEmpty)
         #expect(result.progress == ["- GitHub App key for github work, github other from privateKeyCommand (\(try PrivateKeyCommand.resolve("cat")))"])
     }
 
     @Test func keyFileIsCheckedToo() async throws {
-        let pem = try writeTempFile(contents: try generateRSAKey().pem, suffix: ".pem")
+        let pem = try writeTempFile(contents: sharedRSAKey.pem, suffix: ".pem")
         let result = try await check(try ConfigYAML.load(ConfigYAML.githubWarm(key: "privateKeyPath: \(pem.path)")))
         #expect(result.issues.isEmpty)
         #expect(result.progress == ["- GitHub App key for github github.com from privateKeyPath (\(pem.path))"])
