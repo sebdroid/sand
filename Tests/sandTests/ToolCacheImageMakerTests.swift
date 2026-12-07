@@ -137,7 +137,7 @@ struct ToolCacheImageMakerTests {
     @Test func aHandMadeImageIsNeverAskedOfHdiutilWhenAVMBoots() throws {
         let folder = try TemporaryFolders.make("tart")
         let image = try TemporaryFolders.make("images").appendingPathComponent("cache.img").path
-        try Data(count: 512).write(to: URL(fileURLWithPath: image))
+        try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
         let asked = Box(0)
         let attachment = ToolCacheAttachment(attachedImages: { asked.update { $0 += 1 }; return [image] })
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: folder), refusals: ToolCacheRefusals(), attachment: attachment, building: ToolCacheBuildStatus())

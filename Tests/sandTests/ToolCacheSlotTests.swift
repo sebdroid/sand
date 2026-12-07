@@ -615,7 +615,7 @@ struct ToolCacheSlotTests {
 
     @Test func anImageAttachedOnThisMacIsNotClonedAndTheVMBootsWithoutIt() throws {
         let rig = try CycleRig()
-        try Data(count: 512).write(to: URL(fileURLWithPath: rig.image))
+        try Data(count: 2_048).write(to: URL(fileURLWithPath: rig.image))
         let held = HeldLock(rig.image)
         defer { held.release() }
         try FileManager.default.createDirectory(at: rig.tartHome.appendingPathComponent("vms/slot"), withIntermediateDirectories: true)

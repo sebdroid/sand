@@ -223,6 +223,10 @@ struct ToolCacheDisk: Sendable {
             logger.warning("\(skip): the image \(image) cannot be a raw disk: its size, \(stamp.size) bytes, is not a whole number of 512-byte sectors")
             return nil
         }
+        if let short = Self.tooShort(size: stamp.size, platform: platform) {
+            logger.warning("\(skip): the image \(image) cannot be a raw disk: \(short)")
+            return nil
+        }
         let held = tokenChecks.issues(for: cache)
         if let issue = held.issues.first {
             logger.log(held.first ? .warning : .debug, "\(skip): \(issue)")
@@ -374,9 +378,7 @@ struct ToolCacheDisk: Sendable {
         guard size % 512 == 0 else {
             return "its size, \(size) bytes, is not a whole number of 512-byte sectors"
         }
-        let (offset, magic, missing) = platform == .macOS
-            ? (UInt64(512), Data("EFI PART".utf8), "it has no GPT header at byte 512")
-            : (UInt64(1_080), Data([0x53, 0xEF]), "it has no ext4 superblock magic at byte 1080")
+        let (offset, magic, missing) = formatMark(platform)
         guard size >= Int64(offset) + Int64(magic.count) else {
             return missing
         }
@@ -388,6 +390,18 @@ struct ToolCacheDisk: Sendable {
             return nil
         }
         return header == magic ? nil : missing
+    }
+
+    static func formatMark(_ platform: ToolCachePlatform) -> (offset: UInt64, magic: Data, missing: String) {
+        platform == .macOS
+            ? (512, Data("EFI PART".utf8), "it has no GPT header at byte 512")
+            : (1_080, Data([0x53, 0xEF]), "it has no ext4 superblock magic at byte 1080")
+    }
+
+    // Tart does not start a VM with an empty file as a disk, and a file too short for the format mark cannot be one.
+    static func tooShort(size: Int64, platform: ToolCachePlatform) -> String? {
+        let (offset, magic, missing) = formatMark(platform)
+        return size < Int64(offset) + Int64(magic.count) ? "its size, \(size) bytes, is too short: \(missing)" : nil
     }
 
     static func notADiskImage(_ problem: String, name: String, platform: ToolCachePlatform = .macOS) -> String {

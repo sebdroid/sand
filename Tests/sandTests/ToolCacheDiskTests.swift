@@ -10,7 +10,7 @@ private struct ToolCacheHost {
     let image: String
     let lines: LogLines
 
-    // Padded to whole sectors, since an image that cannot be a raw disk is left off.
+    // Padded to whole sectors past the ext4 magic, since an image that cannot be a raw disk is left off.
     init(imageContents: String = "tool cache image", imageName: String = "tool-cache.img") throws {
         try self.init(imageData: ToolCacheHost.sectors(imageContents), imageName: imageName)
     }
@@ -33,6 +33,7 @@ private struct ToolCacheHost {
     static func sectors(_ text: String) -> Data {
         var data = Data(text.utf8)
         data.append(Data(count: (512 - data.count % 512) % 512))
+        data.append(Data(count: max(0, 1_536 - data.count)))
         return data
     }
 
@@ -363,6 +364,32 @@ struct ToolCacheDiskTests {
         #expect(h.lines.count("[warning] host.slot VM slot boots without the tool cache tools: the image \(h.image) cannot be a raw disk: its size, 1000 bytes, is not a whole number of 512-byte sectors") == 1)
     }
 
+    @Test(arguments: [false, true], [0, 512])
+    func aMacOSImageTooShortForAGPTHeaderIsLeftOffBeforeAnyBoot(built: Bool, size: Int) throws {
+        let h = try ToolCacheHost(imageData: Data(count: size))
+        try h.makeVMDirectory("slot")
+        let calls = Calls()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in calls.add(); return 0 }
+        let cache = built ? Config.ToolCache.built(h.image) : .handMade(h.image)
+
+        #expect(disk.prepare(vm: "slot", config: vm([cache]), logger: h.logger).isEmpty)
+        #expect(calls.value == 0)
+        #expect(h.said == ["[warning] host.slot VM slot boots without the tool cache \(cache.name): the image \(h.image) cannot be a raw disk: its size, \(size) bytes, is too short: it has no GPT header at byte 512"])
+    }
+
+    @Test(arguments: [0, 1_024])
+    func aLinuxImageTooShortForTheExt4MagicIsLeftOffBeforeAnyBoot(size: Int) throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"), imageData: Data(count: size))
+        let calls = Calls()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in calls.add(); return 0 }
+
+        #expect(disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: Self.ubuntu, logger: h.logger).isEmpty)
+        #expect(calls.value == 0)
+        #expect(h.said == ["[warning] host.slot VM slot boots without the tool cache github: the image \(github.image) cannot be a raw disk: its size, \(size) bytes, is too short: it has no ext4 superblock magic at byte 1080"])
+    }
+
     @Test func anEnvHoldingTheTokenKeepsTheCacheOffAndIsSaidOnceAsAWarning() throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
@@ -449,11 +476,11 @@ struct ToolCacheDiskTests {
 
     /// A cache sand builds, with its Ubuntu 24.04 image beside where its macOS image goes, and a lock file for that
     /// image as it is now unless the test says otherwise.
-    private func linuxCache(_ name: String, in folder: URL, uuid: String? = ToolCacheDiskTests.uuid, inodeOffset: UInt64 = 0, toolCache: [ToolCacheLock.Entry] = []) throws -> (cache: Config.ToolCache, image: String) {
+    private func linuxCache(_ name: String, in folder: URL, uuid: String? = ToolCacheDiskTests.uuid, inodeOffset: UInt64 = 0, toolCache: [ToolCacheLock.Entry] = [], imageData: Data? = nil) throws -> (cache: Config.ToolCache, image: String) {
         let cache = Config.ToolCache.built(folder.appendingPathComponent("\(name)/macos-arm64.img").path, name: name)
         let image = try #require(cache.image(for: .ubuntu("24.04")))
         try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try ToolCacheHost.sectors("ext4 \(name)").write(to: URL(fileURLWithPath: image))
+        try (imageData ?? ToolCacheHost.sectors("ext4 \(name)")).write(to: URL(fileURLWithPath: image))
         let stamp = try #require(ToolCacheDisk.stamp(of: image))
         var lock = ToolCacheLock(
             fingerprint: "f", contentKey: "c", image: .init(inode: stamp.inode + inodeOffset, bytes: stamp.size), builtAt: Date(), checkedAt: Date(),
