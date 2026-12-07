@@ -231,7 +231,7 @@ struct ToolCacheDoctor: Sendable {
             }
         }
         if let lock = lockFile, let sizes = lock.sizes, let free = capacity(files.folder) {
-            let used = ((sizes.hostedtoolcache ?? 0) + (sizes.frameworks ?? 0) + (sizes.actionarchivecache ?? 0)) * 1_024
+            let used = sizes.usedBytes
             let margin = ToolCacheLimits().margin
             let kept = diskReserve > margin ? "host.disk.reserve \(ToolCacheBuildCycle.gigabytes(diskReserve))" : "10 GB"
             let wanted = used + max(margin, diskReserve)

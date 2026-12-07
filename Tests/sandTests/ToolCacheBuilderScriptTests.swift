@@ -58,6 +58,7 @@ private final class BuilderTree {
     private var calls: URL { root.appendingPathComponent("calls.log") }
     var mountedFlag: URL { root.appendingPathComponent("mounted") }
     var freeFile: URL { root.appendingPathComponent("free-kb") }
+    var usedFile: URL { root.appendingPathComponent("used-kb") }
     var plan: [String] = []
     var actions: [String] = []
     /// What the archive step must lay out, by path in the archive folder, with its SHA-256.
@@ -80,6 +81,7 @@ private final class BuilderTree {
             try file(mountedFlag)
         }
         try file(freeFile, "99999999")
+        try file(usedFile, "2500000")
     }
 
     func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
@@ -267,7 +269,7 @@ private final class BuilderTree {
             esac
             """)
         let mountStub = try stub("mount", "[ -e '\(mountedFlag.path)' ] && echo '/dev/disk4s1 on \(volume.path) (apfs, local, journaled)'; exit 0")
-        let dfStub = try stub("df", "printf 'Filesystem 1024-blocks Used Available\\n/dev/x 1 1 %s\\n' \"$(cat '\(freeFile.path)')\"")
+        let dfStub = try stub("df", "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 1 %s %s 1%% %s\\n' \"$(cat '\(usedFile.path)')\" \"$(cat '\(freeFile.path)')\" \"$2\"")
         let mdutilStub = try stub("mdutil", #"[ "$1" = -s ] && printf '%s:\n\tIndexing disabled.\n' "$2"; exit 0"#)
         let statStub = try stub("stat", statUID.map { "echo \($0)" } ?? #"exec /usr/bin/stat "$@""#)
         let mountVirtiofsStub = try stub("mount_virtiofs", mountVirtiofs)
@@ -1084,6 +1086,11 @@ struct ToolCacheBuilderScriptTests {
         #expect(t.recordedCalls.contains("diskutil unmount SandToolCache-legacy"))
         #expect(result.has("SAND_TCB unmounted"))
         #expect(result.has("SAND_TCB foreign 0"))
+        #expect(result.has("SAND_TCB used 2500000"))
+        let calls = t.recordedCalls
+        let measured = try #require(calls.firstIndex(of: "df -Pk \(t.volume.path)"))
+        let unmounted = try #require(calls.firstIndex(of: "diskutil unmount SandToolCache-legacy"))
+        #expect(measured < unmounted)
     }
 
     @Test func aVolumeThatStaysMountedStopsWith12() async throws {

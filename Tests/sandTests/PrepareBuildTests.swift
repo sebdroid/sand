@@ -97,7 +97,7 @@ struct PrepareBuildTests {
         #expect(rig.lines.count("facts boot of image golden: macOS 26.1, sudo yes (") == 1)
         #expect(rig.lines.count("tool cache build: builder VM \(rig.builderVM) from golden while no sand run serves") == 1)
         #expect(rig.lines.count("prepare: tool cache github macos-arm64 (macOS 26) built in ") == 1)
-        #expect(rig.lines.count(" of its 90m limit, 2.9 GB used") == 2)
+        #expect(rig.lines.count(" of its 90m limit, 4.1 GB used") == 2)
         #expect(rig.lines.count("prepare: tool cache apps macos-arm64 (macOS 26) built in ") == 1)
         #expect(try #require(p.index(of: "prepare: tool cache github")) < (try #require(p.index(of: "prepare: tool cache apps"))))
         #expect(FileManager.default.fileExists(atPath: rig.files.lockFile) && FileManager.default.fileExists(atPath: p.apps.lockFile))

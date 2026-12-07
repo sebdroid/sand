@@ -664,9 +664,8 @@ struct ToolCacheBuildCycle: Sendable {
         return "downloading \(sizes.count) \(sizes.count == 1 ? "file" : "files") (\(size)), \(kept) already on disk"
     }
 
-    // What the volume holds, from the sizes the finish step reported in KB.
     static func used(_ lock: ToolCacheLock) -> String {
-        gigabytes(((lock.sizes?.hostedtoolcache ?? 0) + (lock.sizes?.frameworks ?? 0) + (lock.sizes?.actionarchivecache ?? 0)) * 1024)
+        gigabytes(lock.sizes?.usedBytes ?? 0)
     }
 
     static func majorsText(_ majors: [Int]) -> String {
@@ -749,6 +748,9 @@ struct ToolCacheBuildCycle: Sendable {
             let running = DoctorJobs.describe(.seconds(Int(lock.runningSeconds ?? 0)))
             log(.info, "downloads took \(DoctorJobs.describe(.seconds(Int(lock.downloadSeconds ?? 0)))) before the build took its place")
             log(.info, "done in \(running) of its \(limitText) limit: \(name) \(files.stem) (\(Self.used(lock)) used); VMs that boot from now on get it")
+            if lock.sizes?.volume == nil {
+                log(.debug, "the finish step reported no space used on the volume, so that figure counts only hostedtoolcache, Library and actionarchivecache")
+            }
             if (lock.runningSeconds ?? 0) > limit * 0.75 {
                 logger.warning("tool cache build of \(name) took \(running) of its \(limitText) limit; raise toolCaches.\(name).buildTimeout before a slower build reaches it")
             }
@@ -2282,7 +2284,10 @@ struct ToolCacheBuildCycle: Sendable {
             ),
             python: python,
             script: target.spec.scriptSHA256,
-            sizes: .init(hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache")),
+            sizes: .init(
+                hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache"),
+                volume: facts.first("used").flatMap { Int64($0) }
+            ),
             platform: spec.platform.stem,
             uuid: record?.uuid,
             majors: plan.majors,

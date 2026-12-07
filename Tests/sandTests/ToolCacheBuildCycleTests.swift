@@ -95,7 +95,7 @@ final class CycleRig: Sendable {
             ("SAND_TCB_STEP=steps", "SAND_TCB stepsreport \(Data(#"{"steps":[],"kept":[],"nodeOptions":[],"notes":[],"candidates":[]}"#.utf8).base64EncodedString())\n"),
             ("SAND_TCB_STEP=checks", ""),
             ("SAND_TCB_STEP=actions", "SAND_TCB actions repositories=2 archives=2\n"),
-            ("SAND_TCB_STEP=finish", "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n"),
+            ("SAND_TCB_STEP=finish", "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB used 4000000\nSAND_TCB unmounted\n"),
             ("export SAND_TOOL_CACHE_VOLUME=", ""),
         ]
         let calls = Box<[String: Int]>([:])
@@ -116,7 +116,7 @@ final class CycleRig: Sendable {
                     return succeeded("SAND_TCB volume mounted=formatted disk=/dev/vdb\nSAND_TCB user admin uid=1000 gid=1000\nSAND_TCB os ubuntu 24.04\nSAND_TCB share /home/admin/.sand-tcb/share\nSAND_TCB interface enp0s1\n")
                 }
                 if match == "SAND_TCB_STEP=finish" {
-                    return succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB uuid \(linuxFinishUUID.get ?? linuxUUID.get ?? "")\nSAND_TCB unmounted\n")
+                    return succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB used 4000000\nSAND_TCB uuid \(linuxFinishUUID.get ?? linuxUUID.get ?? "")\nSAND_TCB unmounted\n")
                 }
             }
             return succeeded(stdout)
@@ -422,7 +422,9 @@ struct ToolCacheBuildCycleTests {
         #expect(rig.guest.texts.allSatisfy { !$0.contains("SAND_TCB_STEP=") || $0.contains("LSBLK=${SAND_TCB_LSBLK") })
         #expect(rig.diskutil.calls.isEmpty)
         #expect(rig.lines.count("tool cache build: plan for Ubuntu 24.04 (toolset-2404-arm64.json): Node 24.23.0; action archives v1.0.60") == 1)
+        #expect(lock.sizes?.volume == 4_000_000)
         #expect(rig.lines.count("tool cache build: done in ") == 1)
+        #expect(rig.lines.count(": github linux-arm64-ubuntu24.04 (4.1 GB used); VMs that boot from now on get it") == 1)
         #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
     }
 
@@ -1140,13 +1142,13 @@ struct ToolCacheBuildCycleTests {
         let (cycle, ahead) = movableClock(rig, limit: "10m")
         rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
             ahead.set(.seconds(451))
-            return succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n")
+            return succeeded("SAND_TCB size hostedtoolcache 0\nSAND_TCB size Library 0\nSAND_TCB size actionarchivecache 0\nSAND_TCB foreign 0\nSAND_TCB used 3000000\nSAND_TCB unmounted\n")
         } }
         let prepared = try await cycle.prepare(previous: nil)
 
         _ = try await cycle.build(prepared, base: rig.base, slot: "in a free macOS slot")
 
-        #expect(rig.lines.count("tool cache build: done in 7m 31s of its 10m limit: github macos-arm64 (2.9 GB used); VMs that boot from now on get it") == 1)
+        #expect(rig.lines.count("tool cache build: done in 7m 31s of its 10m limit: github macos-arm64 (3.1 GB used); VMs that boot from now on get it") == 1)
         #expect(rig.lines.count("tool cache build: downloads took ") == 1)
         #expect(rig.lines.count("[warning] host.slot tool cache build of github took 7m 31s of its 10m limit; raise toolCaches.github.buildTimeout before a slower build reaches it") == 1)
 
@@ -1154,6 +1156,23 @@ struct ToolCacheBuildCycleTests {
         _ = try await quick.build()
         #expect(quick.lines.count("of its 90m limit: github macos-arm64") == 1)
         #expect(quick.lines.count("raise toolCaches.github.buildTimeout before") == 0)
+    }
+
+    @Test func aFinishStepThatMeasuresNoVolumeFallsBackToItsFoldersAndSaysSo() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=finish"] = { _ in
+            succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB used \nSAND_TCB unmounted\n")
+        } }
+
+        let lock = try await rig.build()
+
+        #expect(lock.sizes?.volume == nil)
+        #expect(rig.lines.count(": github macos-arm64 (2.9 GB used); VMs that boot from now on get it") == 1)
+        #expect(rig.lines.lines.filter { $0.contains("[debug]") && $0.contains("tool cache build: the finish step reported no space used on the volume") }.count == 1)
+
+        let measured = try CycleRig()
+        _ = try await measured.build()
+        #expect(measured.lines.count("the finish step reported no space used") == 0)
     }
 
     @Test func theBuilderIsStoppedWhenTheHostsDiskRunsLow() async throws {
