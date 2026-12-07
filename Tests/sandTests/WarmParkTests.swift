@@ -587,6 +587,8 @@ struct WarmParkTests {
         let restarts = h.lines.lines.filter { $0.contains("restart scheduled") }
         #expect(restarts.count == 2, "\(restarts)")
         #expect(restarts.allSatisfy { $0.hasSuffix("[warning] host.slot restart scheduled in 0.001s (provisioner failed)") }, "\(restarts)")
+        #expect(h.lines.count("[warning] host.slot provisioner failed, restarting VM") == 2)
+        #expect(h.lines.count("[warning] host.slot provisioner failed; its unit is parked, so the VM is not restarted") == 1)
         #expect(host.callCount("run-agent") == 3)
     }
 
@@ -912,6 +914,13 @@ struct BoundedRunEndLineTests {
         try await task.value
 
         #expect(f.lines.count("restart scheduled") == 0)
+        #expect(f.lines.count("[warning] host.slot github provisioner completed; runner exited; stopAfter has no run left, so the VM is not restarted") == 1)
+        #expect(f.lines.count("restarting VM") == 0)
+    }
+
+    @Test func aRunShExitThatParksItsUnitSaysNoRestartBeforeTheStopAfterOne() {
+        #expect(Runner.runnerExitedLine(parked: true, lastRun: false) == "github provisioner completed; runner exited; its unit is parked, so the VM is not restarted")
+        #expect(Runner.runnerExitedLine(parked: true, lastRun: true) == "github provisioner completed; runner exited; its unit is parked, so the VM is not restarted")
     }
 
     @Test(arguments: [2, nil] as [Int?])
@@ -923,6 +932,7 @@ struct BoundedRunEndLineTests {
 
         #expect(f.lines.count("[warning] host.slot restart scheduled (provisioner exited)") == 1)
         #expect(f.lines.count("restart scheduled") == 1)
+        #expect(f.lines.count("[warning] host.slot github provisioner completed; runner exited, restarting VM") == 1)
         task.cancel()
         _ = await task.result
     }

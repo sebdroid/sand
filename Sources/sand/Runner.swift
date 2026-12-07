@@ -708,9 +708,9 @@ struct Runner: Sendable {
                 }
                 switch outcome {
                 case .completed:
-                    logger.warning("github provisioner completed; runner exited, restarting VM")
                     let parked = await recordFailure("run.sh: exited 0 without printing Listening for Jobs")
                     let lastRun = await budget?.hasRoom == false
+                    logger.warning("\(Self.runnerExitedLine(parked: parked, lastRun: lastRun))")
                     await scheduleRestart(reason: .provisionerExited, endsLoop: parked || lastRun)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner exited")
@@ -870,9 +870,21 @@ struct Runner: Sendable {
             return
         }
         logStageFailure(error, stage: stage)
-        logger.warning("\(stage) failed, restarting VM")
         let parked = await recordFailure(failureText(error), counts: (error as? RunnerDownloadError)?.isOutage == true ? .uncounted : nil)
+        logger.warning("\(Self.stageFailedLine(stage, parked: parked))")
         await scheduleRestart(reason: .stageFailed(stage), endsLoop: parked)
+    }
+
+    static func stageFailedLine(_ stage: String, parked: Bool) -> String {
+        parked ? "\(stage) failed; its unit is parked, so the VM is not restarted" : "\(stage) failed, restarting VM"
+    }
+
+    static func runnerExitedLine(parked: Bool, lastRun: Bool) -> String {
+        let line = "github provisioner completed; runner exited"
+        if parked {
+            return "\(line); its unit is parked, so the VM is not restarted"
+        }
+        return lastRun ? "\(line); stopAfter has no run left, so the VM is not restarted" : "\(line), restarting VM"
     }
 
     // In the on-demand runner's words, so that a park line reads alike whichever kind of VM failed last.
