@@ -1214,8 +1214,8 @@ ssh_ready_since() {
   as_user awk -v since="$1" '$1 >= since && $2 == "[info]" && $3 ~ /^host\./ && /SSH ready after [0-9]/ { found = 1 } END { exit !found }' "$2" 2>/dev/null
 }
 
-# Without a Routes table every runners entry keeps one VM warm; with one, a route row reads "  NAME  TARGETS  warm N  max ..."
-# and a script row "  NAME  TYPE  warm N".
+# In sand doctor's Routes table a route row reads "  NAME  TARGETS  warm N  max ..." and a script row "  NAME  TYPE  warm N".
+# Output without the table is taken to keep a VM warm, as every entry of a sand older than the table did.
 has_warm_runner() {
   local line
   [[ $'\n'$1 == *$'\n'Routes:* ]] || return 0
@@ -1232,8 +1232,8 @@ duration_seconds() {
   print -r -- $(( match[1] * unit[${match[2]}] ))
 }
 
-# The longest poll interval sand can use: each github server's from the Routes table, the top-level pollInterval that
-# a client made only of runners entries uses, and sand's default of 30s.
+# The longest poll interval sand can use: each github server's from the Routes table, the config's top-level pollInterval,
+# and sand's default of 30s.
 longest_poll() {
   local -a intervals
   local line interval seconds longest=30
