@@ -5,7 +5,7 @@ import Testing
 @testable import sand
 
 enum ReloadSamples {
-    static let path = "/Users/runner/sand.yml"
+    static let path = "/Users/sand/sand.yml"
     static let first = ConfigYAML.script("slot", type: "box")
     static let second = ConfigYAML.script("slot", type: "box", typeKeys: ["stopAfter: 3"])
     static let third = first.replacingOccurrences(of: "slot", with: "other")

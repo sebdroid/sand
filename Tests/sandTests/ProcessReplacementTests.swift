@@ -39,16 +39,16 @@ import Testing
     }
 
     @Test func theCarriedContentIsWrittenForTheUserOnlyAndReadBackAsTheConfig() throws {
-        let snapshot = ConfigSnapshot(path: "/Users/runner/sand.yml", data: Data("script: []\n".utf8))
+        let snapshot = ConfigSnapshot(path: "/Users/sand/sand.yml", data: Data("script: []\n".utf8))
         let url = try ReloadCarry.write(snapshot, directory: directory())
         let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
         #expect(mode?.intValue == 0o600)
 
         let carry = ReloadCarry(file: url.path, sha256: snapshot.sha256, runs: ["slot": 1])
-        #expect(carry.snapshot(path: "/Users/runner/sand.yml") == snapshot)
+        #expect(carry.snapshot(path: "/Users/sand/sand.yml") == snapshot)
 
         try Data("script: [] # other\n".utf8).writeUnsynced(to: url)
-        #expect(carry.snapshot(path: "/Users/runner/sand.yml") == nil)
+        #expect(carry.snapshot(path: "/Users/sand/sand.yml") == nil)
         carry.remove()
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }

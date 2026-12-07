@@ -950,7 +950,7 @@ struct ServeLoopTests {
         }
     }
 
-    private static let restartArguments = ["/usr/local/bin/sand", "run", "--watch-config", "--config", "/Users/runner/sand.yml", "--log-level=debug", "-v"]
+    private static let restartArguments = ["/usr/local/bin/sand", "run", "--watch-config", "--config", "/Users/sand/sand.yml", "--log-level=debug", "-v"]
     private static let olderHelp = """
         USAGE: sand run [--config <config>] [--log-level <level>] [--verbose ...] [--log-file <path>] [--dry-run] [--only <only> ...]
 
