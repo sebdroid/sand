@@ -872,13 +872,12 @@ struct ToolCacheSuspendBuildTests {
         build.store.markUnavailable(softnet, reason: "after a resume, the guest's clock could not be set", now: Date())
         let config = try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-              - name: plain
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
-              - name: closed
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github], run: { softnet: true } }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: plain, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] } }
+              - { name: closed, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github], run: { softnet: true } } }
+            script:
+              - { name: plain-slot, runnerType: plain, run: ./job.sh }
+              - { name: closed-slot, runnerType: closed, run: ./job.sh }
             """).path)
 
         let lines = ToolCacheSuspension.statusLines(config: config, guest: { _ in .macos }, store: build.store, sandVersion: "test")
@@ -948,7 +947,7 @@ extension ToolCacheSuspendBuildTests {
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(), runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger), control: RunnerControl(), vmName: "slot",
             logLabel: "slot", logLevel: .critical, logSink: nil, sshRetryDelays: [0.01], sshWaitInterval: 0.001, guestDetector: GuestOSDetector(tartHome: rig.tartHome),
-            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1), limitRefusals: refusals
+            restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1), budget: config.stopAfter.map { RunBudget(limit: $0) }, limitRefusals: refusals
         )
     }
 
@@ -1466,13 +1465,12 @@ extension ToolCacheSuspendBuildTests {
         build.store.record(.init(key: linuxSoftnet, proven: SuspendBuild.proven, unavailable: nil, at: Date()))
         let config = try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-              - name: server
-                vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
-              - name: plain
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: server-vm, vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] } }
+              - { name: plain-vm, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] } }
+            script:
+              - { name: server, runnerType: server-vm, run: ./job.sh }
+              - { name: plain, runnerType: plain-vm, run: ./job.sh }
             """).path)
 
         let lines = ToolCacheSuspension.statusLines(config: config, guest: { $0.guestOverride }, store: build.store, sandVersion: "test")

@@ -1373,7 +1373,7 @@ extension ToolCacheSuspension {
     ) -> [String] {
         var places: [(platform: GuestOS, network: Network)] = []
         for platform in [GuestOS.macos, .linux] {
-            for vm in config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm) where (guest(vm) ?? .macos) == platform && vm.resolvedToolCaches.contains(where: \.builds) {
+            for vm in config.resolvedRunnerTypes.compactMap(\.vm) where (guest(vm) ?? .macos) == platform && vm.resolvedToolCaches.contains(where: \.builds) {
                 let network: Network = vm.run.softnet ? .softnet : .nat
                 if !places.contains(where: { $0 == (platform, network) }) {
                     places.append((platform, network))

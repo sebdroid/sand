@@ -231,7 +231,7 @@ private final class WarmParkHarness: Sendable {
             observer: observer,
             drain: drain,
             restartBackoff: restartBackoff,
-            budget: budget,
+            budget: budget ?? stopAfter.map { RunBudget(limit: $0) },
             parking: WarmParking(parks: book ?? parks, unit: unit, listenUnit: listenUnit),
             limitRefusals: limitRefusals,
             parkEndsRun: parkEndsRun
@@ -271,7 +271,7 @@ private final class WarmParkHarness: Sendable {
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmParkTests {
-    private static let slot = ParkUnit.runner("slot")
+    private static let slot = ParkUnit.script("slot")
     private static let type = ParkUnit.runnerType(named: "t")
     private static let route = ParkUnit.route(typeNamed: "t", server: "work")
 
@@ -289,8 +289,8 @@ struct WarmParkTests {
         #expect(await slots.freeForOnDemand() == 2)
         #expect(await memory.view().holders.isEmpty)
         #expect(host.runCount("slot") == 3)
-        #expect(h.lines.count("[warning] sand.park runners entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address); it boots nothing until \(ParkText.reload)") == 1)
-        #expect(h.lines.count("[info] host.slot not booting slot: runners entry slot is parked") == 1)
+        #expect(h.lines.count("[warning] sand.park script entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address); it boots nothing until \(ParkText.reload)") == 1)
+        #expect(h.lines.count("[info] host.slot not booting slot: script entry slot is parked") == 1)
         await h.stop(task)
     }
 
@@ -330,7 +330,7 @@ struct WarmParkTests {
 
         #expect(host.runCount("slot") == 3)
         #expect(stops.get == 0)
-        #expect(h.lines.count("[warning] sand.park runners entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address)") == 1)
+        #expect(h.lines.count("[warning] sand.park script entry slot is parked after 3 failed VMs in a row (last slot, boot: the VM got no IP address)") == 1)
         await h.stop(task)
     }
 
@@ -351,7 +351,7 @@ struct WarmParkTests {
         try await waitUntil("the loop to wait for the slot") { h.lines.count("waiting for a macOS slot") == 1 }
         #expect(host.runCount("slot") == 3)
         #expect(await slots.freeForOnDemand() == 0)
-        #expect(h.lines.count("[info] sand.park runners entry slot: its park of 30m ended; it boots again, and its next failure parks it again (3 failed VMs in a row so far)") == 1)
+        #expect(h.lines.count("[info] sand.park script entry slot: its park of 30m ended; it boots again, and its next failure parks it again (3 failed VMs in a row so far)") == 1)
 
         await slots.release(.onDemand("t-od1"))
         try await waitUntil("the boot in the slot") { host.callCount("run-agent") == 1 }
@@ -462,7 +462,7 @@ struct WarmParkTests {
 
     // Each failure is checked before the next VM can succeed, since that success would clear a count it had raised.
     @Test func warmFailuresAfterListeningDoNotCount() async throws {
-        let h = try WarmParkHarness(rules: [Self.slot: .standard, .runner("agent"): .standard])
+        let h = try WarmParkHarness(rules: [Self.slot: .standard, .script("agent"): .standard])
         let host = h.host("slot")
         let health = Health()
         host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(health.passes ? 0 : 1)\n") }
@@ -490,12 +490,12 @@ struct WarmParkTests {
         agentHost.onStart("run-agent") { _ in agentRuns.next() == 1 ? ProcessHandle(waitAsync: { succeeded() }, terminate: {}) : held.handle() }
         agentHost.onExec("post-fail") { _ in throw exitFailure(1, stderr: "upload failed") }
         let agentPhases = WarmPhases()
-        let agent = h.start(h.runner(agentHost, kind: .script("run-agent"), unit: .runner("agent"), postRun: "post-fail", observer: agentPhases))
+        let agent = h.start(h.runner(agentHost, kind: .script("run-agent"), unit: .script("agent"), postRun: "post-fail", observer: agentPhases))
         try await waitUntil("the failed postRun and the next VM's command") { agentPhases.finished() == 1 && agentHost.callCount("run-agent") == 2 }
 
         #expect(agentHost.callCount("post-fail") == 1)
-        #expect(await h.parks.failed(.runner("agent"), vm: "x", error: "e") == nil)
-        #expect(await h.parks.failed(.runner("agent"), vm: "y", error: "e") == nil)
+        #expect(await h.parks.failed(.script("agent"), vm: "x", error: "e") == nil)
+        #expect(await h.parks.failed(.script("agent"), vm: "y", error: "e") == nil)
         await h.stop(agent)
     }
 
@@ -710,17 +710,15 @@ struct BoundedRunFailureTests {
         code == 0 ? ProcessHandle(waitAsync: { succeeded() }, terminate: {}) : failing(crashed)
     }
 
-    // A script entry draws on its type's shared count, and a runners entry on its own.
     private func bounded(_ h: WarmParkHarness, _ host: FakeVMHost, unit: ParkUnit, stopAfter: Int, budget: RunBudget? = nil, parkEndsRun: Bool = true) -> Runner {
-        let shared: RunBudget? = if case .script = unit { budget ?? RunBudget(limit: stopAfter) } else { nil }
-        return h.runner(host, kind: .script("run-agent"), unit: unit, stopAfter: stopAfter, budget: shared, parkEndsRun: parkEndsRun)
+        h.runner(host, kind: .script("run-agent"), unit: unit, stopAfter: stopAfter, budget: budget, parkEndsRun: parkEndsRun)
     }
 
     private func setup(_ runners: [Runner]) -> RunSetup {
         RunSetup(runners: runners, warmSlots: [], scheduler: nil, servesOnDemand: false, keys: GitHubAppKeys())
     }
 
-    @Test(arguments: [ParkUnit.script("pool"), .runner("slot")])
+    @Test(arguments: [ParkUnit.script("pool"), .runnerType(named: "t")])
     func aBoundedLoopWhoseRunsKeepFailingParksAndSandExitsOneNamingThePark(unit: ParkUnit) async throws {
         let h = try WarmParkHarness(rules: [unit: .standard])
         let host = h.host("slot")
@@ -736,7 +734,7 @@ struct BoundedRunFailureTests {
         #expect(h.lines.count("restart scheduled") == 2)
     }
 
-    @Test(arguments: [ParkUnit.script("pool"), .runner("slot")])
+    @Test(arguments: [ParkUnit.script("pool"), .runnerType(named: "t")])
     func aFailedRunBetweenGoodRunsIsTriedAgainAndTheTotalStaysExact(unit: ParkUnit) async throws {
         let h = try WarmParkHarness(rules: [unit: .standard])
         let host = h.host("slot")
@@ -882,7 +880,7 @@ struct BoundedRunFailureTests {
 
     @Test func aParkedBoundedLoopSitsOutWhileALoopWithoutStopAfterKeepsSandRunning() async throws {
         let unit = ParkUnit.script("pool")
-        let open = ParkUnit.runner("open")
+        let open = ParkUnit.script("open")
         let h = try WarmParkHarness(rules: [unit: .standard, open: .standard])
         let host = h.host("slot")
         host.onStart("run-agent") { _ in Self.exits(1) }

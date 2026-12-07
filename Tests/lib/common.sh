@@ -127,8 +127,8 @@ write_config() {
   local runner_name="$2"
   register_e2e_artifacts "$path"
   cat >"$path" <<EOF_CONFIG
-runners:
-  - name: ${runner_name}
+runnerTypes:
+  - name: ${runner_name}-vm
     stopAfter: 1
     vm:
       source:
@@ -141,16 +141,16 @@ runners:
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e provision"
-          sleep 2
     healthCheck:
       command: "true"
       interval: 5
       delay: 5
+script:
+  - name: ${runner_name}
+    runnerType: ${runner_name}-vm
+    run: |
+      echo "e2e provision"
+      sleep 2
 EOF_CONFIG
 }
 

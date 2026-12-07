@@ -5,14 +5,11 @@ import Testing
 @Suite(.removesTemporaryFolders)
 struct SSHVerifyConfigTests {
     private func load(_ ssh: String) throws -> Config {
-        try Config.load(data: Data("""
-        runners:
-          - name: slot
-            vm:
-              source: { type: local, name: golden }
-              ssh: \(ssh)
-            provisioner: { type: script, config: { run: run.sh } }
-        """.utf8))
+        try Config.load(data: Data(ConfigYAML.script(vm: "{ source: { type: local, name: golden }, ssh: \(ssh) }", run: "run.sh").utf8))
+    }
+
+    private func ssh(_ text: String) throws -> Config.SSH {
+        try #require(try load(text).resolvedRunnerTypes.first?.vm).ssh
     }
 
     private func issues(_ ssh: String) throws -> [ConfigValidationIssue] {
@@ -21,7 +18,7 @@ struct SSHVerifyConfigTests {
 
     @Test func verifyDefaultsToTheOneConstant() throws {
         #expect(Config.SSH.defaultVerify == .auto)
-        let ssh = try load("{ user: admin }").runners[0].vm.ssh
+        let ssh = try ssh("{ user: admin }")
         #expect(ssh.verify == nil)
         #expect(ssh.resolvedVerify == Config.SSH.defaultVerify)
         #expect(ssh.resolvedAgentTimeout == 120)
@@ -30,7 +27,7 @@ struct SSHVerifyConfigTests {
 
     @Test(arguments: [("auto", Config.SSH.Verify.auto), ("required", .required), ("off", .off)])
     func verifyReadsEachMode(text: String, mode: Config.SSH.Verify) throws {
-        #expect(try load("{ verify: \(text) }").runners[0].vm.ssh.resolvedVerify == mode)
+        #expect(try ssh("{ verify: \(text) }").resolvedVerify == mode)
     }
 
     @Test func anUnknownModeFailsToLoadWithTheModesItTakes() {
@@ -43,7 +40,7 @@ struct SSHVerifyConfigTests {
 
     @Test(arguments: [("90s", 90.0), ("3m", 180.0), ("45", 45.0)])
     func agentTimeoutTakesAnIntervalOrSeconds(text: String, seconds: TimeInterval) throws {
-        #expect(try load("{ agentTimeout: \(text) }").runners[0].vm.ssh.resolvedAgentTimeout == seconds)
+        #expect(try ssh("{ agentTimeout: \(text) }").resolvedAgentTimeout == seconds)
         #expect(try issues("{ agentTimeout: \(text) }").isEmpty)
     }
 
@@ -51,23 +48,17 @@ struct SSHVerifyConfigTests {
         let found = try issues("{ agentTimeout: soon }")
         #expect(found.count == 1)
         #expect(found.first?.severity == .error)
-        #expect(found.first?.message.hasPrefix("runner slot: vm.ssh.agentTimeout must be an interval, not 'soon'.") == true)
+        #expect(found.first?.message.hasPrefix("runnerType box: vm.ssh.agentTimeout must be an interval, not 'soon'.") == true)
     }
 
     @Test func anAgentTimeoutWithVerifyOffWarns() throws {
         #expect(try issues("{ verify: off, agentTimeout: 2m }") == [
-            .init(severity: .warning, message: "runner slot: vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."),
+            .init(severity: .warning, message: "runnerType box: vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."),
         ])
     }
 
     @Test func bothKeysAreKnownInEverySection() throws {
         let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source: { type: local, name: golden }
-              ssh: { verify: off, agentTimeout: 1m }
-            provisioner: { type: script, config: { run: run.sh } }
         defaults:
           vm:
             ssh: { verify: required, agentTimeout: 2m, password: "" }
@@ -76,12 +67,16 @@ struct SSHVerifyConfigTests {
             vm:
               source: { type: local, name: golden }
               ssh: { verify: auto, agentTimeout: 3m }
+          - name: slot
+            vm:
+              source: { type: local, name: golden }
+              ssh: { verify: off, agentTimeout: 1m }
         """
         #expect(ConfigKeys.issues(yaml: yaml).isEmpty)
         let config = try Config.load(data: Data(yaml.utf8))
-        #expect(config.runners[0].vm.ssh.resolvedVerify == .off)
         #expect(config.resolvedRunnerTypes[0].vm?.ssh.resolvedVerify == .auto)
         #expect(config.resolvedRunnerTypes[0].vm?.ssh.resolvedAgentTimeout == 180)
+        #expect(config.resolvedRunnerTypes[1].vm?.ssh.resolvedVerify == .off)
     }
 
     @Test func aTypeWithoutSSHTakesTheDefaultsMode() throws {
@@ -98,15 +93,13 @@ struct SSHVerifyConfigTests {
         #expect(config.resolvedRunnerTypes[0].vm?.ssh.resolvedAgentTimeout == 300)
     }
 
-    @Test func theFullFixturesSetBothKeys() throws {
+    @Test func theFullFixtureSetsBothKeys() throws {
         let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("fixtures")
-        let full = try Config.load(path: fixtures.appendingPathComponent("sample_full_config.yml").path)
-        #expect(full.runners.map(\.vm.ssh.verify) == [.auto, .required])
-        #expect(full.runners.map(\.vm.ssh.resolvedAgentTimeout) == [120, 180])
-        #expect(full.keyIssues.isEmpty)
         let types = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
         #expect(types.defaults?.vm?.ssh?.verify == .auto)
         #expect(types.defaults?.vm?.ssh?.agentTimeout == "2m")
+        #expect(types.resolvedRunnerTypes.map { $0.vm?.ssh.verify } == [.auto, .auto, .required])
+        #expect(types.resolvedRunnerTypes.map { $0.vm?.ssh.resolvedAgentTimeout } == [120, 120, 180])
         #expect(types.keyIssues.isEmpty)
     }
 }

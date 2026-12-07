@@ -350,19 +350,12 @@ final class GitHubAppKeyHolder: @unchecked Sendable {
 
 // The keys sand run loaded, one holder per source, so entries that name the same file or command share one key.
 struct GitHubAppKeys: Sendable {
-    // An entry that names a key: a runners entry's provisioner.config or a github entry. The label is how the
-    // validator names the entry.
+    // A github entry that names a key, by the label the validator gives it.
     struct Owner: Equatable, Sendable {
         let label: String
-        let name: String
-        let settingPrefix: String
-
-        static func runner(_ name: String) -> Owner {
-            Owner(label: "runner \(name)", name: name, settingPrefix: "provisioner.config.")
-        }
 
         static func server(_ label: String) -> Owner {
-            Owner(label: label, name: label, settingPrefix: "")
+            Owner(label: label)
         }
     }
 
@@ -371,11 +364,11 @@ struct GitHubAppKeys: Sendable {
         var owners: [Owner]
 
         var setting: String {
-            "\(owners.first?.settingPrefix ?? "")\(source.setting)"
+            source.setting
         }
 
         var names: [String] {
-            owners.map(\.name)
+            owners.map(\.label)
         }
     }
 
@@ -398,16 +391,13 @@ struct GitHubAppKeys: Sendable {
     private var holders: [GitHubAppKeySource: GitHubAppKeyHolder] = [:]
     private var owners: [GitHubAppKeySource: [Owner]] = [:]
 
-    // runners entries first, then github entries, each in config order.
+    // In config order.
     static func uses(in config: Config) -> [Use] {
-        let runners = config.runners.filter { $0.provisioner.type == .github }.compactMap { runner in
-            runner.provisioner.github?.privateKeySource.map { ($0, Owner.runner(runner.name)) }
-        }
         let servers = config.github.indices.compactMap { index in
             config.github[index].privateKeySource.map { ($0, Owner.server(config.githubLabel(index))) }
         }
         var uses: [Use] = []
-        for (source, owner) in runners + servers {
+        for (source, owner) in servers {
             if let index = uses.firstIndex(where: { $0.source == source }) {
                 uses[index].owners.append(owner)
             } else {
@@ -462,7 +452,7 @@ struct GitHubAppKeys: Sendable {
             let entries = owners[source] ?? []
             var named = "\(holder.setting) of \(entries.first?.label ?? "<unnamed>")"
             if entries.count > 1 {
-                named += " (also used by \(entries.dropFirst().map(\.name).joined(separator: ", ")))"
+                named += " (also used by \(entries.dropFirst().map(\.label).joined(separator: ", ")))"
             }
             return named
         }.sorted()

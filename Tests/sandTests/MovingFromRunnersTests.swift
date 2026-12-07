@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-// Each scenario of a runners section beside the same setup in runner types, github and script entries, as
-// docs/moving-from-runners.md shows them. A newer file has to give the same Actions runners and the same warm loops,
-// so a change that takes away the newer form's way of saying one of them fails here.
+// Each scenario of the runners section that older versions of sand read, beside the same setup in runner types, github
+// and script entries, as docs/moving-from-runners.md shows them. sand refuses each older file with one error, and a
+// newer file has to give the Actions runners and warm loops the older file gave, so a change that takes away the
+// newer form's way of saying one of them fails here.
 @Suite(.removesTemporaryFolders)
 struct MovingFromRunnersTests {
     static let folder = URL(fileURLWithPath: #filePath)
@@ -76,7 +77,7 @@ struct MovingFromRunnersTests {
     }
 
     // One warm VM, or the room a route has to boot VMs on demand, as sand would register it.
-    struct ActionsRunner: CustomStringConvertible {
+    struct ActionsRunner: Sendable, CustomStringConvertible {
         let warm: Bool
         let server: String
         let app: GitHubApp?
@@ -90,6 +91,34 @@ struct MovingFromRunnersTests {
         let runnerName: String
         let room: Int?
         let idleTimeout: Duration?
+
+        init(
+            warm: Bool,
+            server: String = "https://github.com",
+            app: GitHubApp?,
+            targets: [String],
+            runnerGroup: String? = nil,
+            labels: Set<String>,
+            typeName: String? = nil,
+            source: Config.VMSource,
+            registration: GitHubProvisionerConfig.Registration = .jit,
+            runnerName: String,
+            room: Int? = nil,
+            idleTimeout: Duration? = nil
+        ) {
+            self.warm = warm
+            self.server = server
+            self.app = app
+            self.targets = targets
+            self.runnerGroup = runnerGroup
+            self.labels = labels
+            self.typeName = typeName
+            self.source = source
+            self.registration = registration
+            self.runnerName = runnerName
+            self.room = room
+            self.idleTimeout = idleTimeout
+        }
 
         func isMoved(to new: ActionsRunner, keepingNames: Bool) -> Bool {
             warm == new.warm && server == new.server && app == new.app && targets == new.targets && runnerGroup == new.runnerGroup
@@ -110,16 +139,11 @@ struct MovingFromRunnersTests {
 
     static func actionsRunners(_ config: Config) throws -> [ActionsRunner] {
         let routes = config.routes()
-        let warm = plan(config).warm.filter { $0.config.stopAfter != 0 }.compactMap { loop -> ActionsRunner? in
+        let warm = plan(config).warm.compactMap { loop -> ActionsRunner? in
             guard let github = loop.config.provisioner.github else {
                 return nil
             }
-            let typeName = loop.routeIndex.flatMap { index -> String? in
-                guard case .runnerType = routes[index].source else {
-                    return nil
-                }
-                return routes[index].name
-            }
+            let typeName = loop.routeIndex.map { routes[$0].name }
             return ActionsRunner(
                 warm: true, server: github.serverUrl ?? "https://github.com", app: github.app,
                 targets: [github.repository.map { "\(github.organization)/\($0)" } ?? github.organization].map { $0.lowercased() },
@@ -128,10 +152,9 @@ struct MovingFromRunnersTests {
             )
         }
         let onDemand = try ScheduledRoute.routes(config: config).filter(\.onDemand).map { route in
-            let typeName: String? = if case .runnerType = route.type { route.typeName } else { nil }
-            return ActionsRunner(
+            ActionsRunner(
                 warm: false, server: route.apiURL, app: route.app, targets: routes[route.index].targets.map { $0.lowercased() }.sorted(),
-                runnerGroup: route.runnerGroup, labels: labels(route.extraLabels, vm: route.runnerConfig.vm), typeName: typeName, source: route.source,
+                runnerGroup: route.runnerGroup, labels: labels(route.extraLabels, vm: route.runnerConfig.vm), typeName: route.typeName, source: route.source,
                 registration: route.runnerConfig.provisioner.github?.resolvedRegistration ?? .jit, runnerName: route.nameBase,
                 room: [route.maxRunners, route.typeMaxRunners, route.serverMaxRunners].compactMap { $0 }.min().map { $0 - route.warm }, idleTimeout: route.idleTimeout
             )
@@ -139,15 +162,22 @@ struct MovingFromRunnersTests {
         return warm + onDemand
     }
 
-    // What a warm loop runs in each VM, whichever section it comes from. A loop with stopAfter: 0 runs nothing.
-    struct Loop: Equatable {
+    // What a warm loop runs in each VM.
+    struct Loop: Equatable, Sendable {
         let run: String?
         let source: Config.VMSource
-        let preRun: String?
-        let postRun: String?
-        let healthCheck: Config.HealthCheck?
-        let parkAfter: String?
-        let parkFor: String?
+        var preRun: String? = nil
+        var postRun: String? = nil
+        var healthCheck: Config.HealthCheck? = nil
+        var parkAfter: String? = nil
+        var parkFor: String? = nil
+    }
+
+    // What the runners file of a pair served while sand still read it, which each newer file of the pair has to serve.
+    struct Served: Sendable {
+        let runners: [ActionsRunner]
+        let loops: [Loop]
+        let boundedRuns: Int
     }
 
     static func plan(_ config: Config) -> RunPlan {
@@ -155,12 +185,12 @@ struct MovingFromRunnersTests {
     }
 
     static func loops(_ plan: RunPlan) -> [Loop] {
-        plan.warm.map(\.config).filter { $0.stopAfter != 0 }.map {
+        plan.warm.map(\.config).map {
             Loop(run: $0.provisioner.script?.run, source: $0.vm.source, preRun: $0.preRun, postRun: $0.postRun, healthCheck: $0.healthCheck, parkAfter: $0.parkAfter, parkFor: $0.parkFor)
         }
     }
 
-    // An entry counts its own runs and a type counts those of all its loops, so the totals are what must agree.
+    // A type counts the runs of all its loops, and an older entry counted its own, so the totals are what must agree.
     static func boundedRuns(_ plan: RunPlan) -> Int {
         Dictionary(grouping: plan.warm.filter { $0.config.stopAfter != nil }) { $0.budgetType ?? $0.config.name }
             .values.compactMap { $0.first?.config.stopAfter }.reduce(0, +)
@@ -184,33 +214,35 @@ struct MovingFromRunnersTests {
         let listed = Self.moves.flatMap { [$0.runners + ".runners.yml"] + $0.new.map { $0 + ".new.yml" } } + Self.refused.keys.map { $0 + ".refused.yml" }
         #expect(files == Set(listed))
         #expect(listed.count == Set(listed).count)
+        #expect(Set(Self.served.keys) == Set(Self.moves.map(\.runners)))
     }
 
     @Test(arguments: moves)
     func theNewerFilesServeWhatTheRunnersFileServed(_ move: Move) throws {
-        let old = try Self.load(move.runners + ".runners.yml")
-        #expect(!old.runners.isEmpty)
-        #expect(Self.errors(old).isEmpty, "\(Self.errors(old))")
-        let oldPlan = Self.plan(old)
-
+        let served = try #require(Self.served[move.runners])
         for name in move.new {
-            let new = try Self.load(name + ".new.yml")
-            #expect(new.runners.isEmpty)
-            #expect(Self.errors(new).isEmpty, "\(name): \(Self.errors(new))")
-            let left = Self.unmatched(try Self.actionsRunners(old), try Self.actionsRunners(new)) { $0.isMoved(to: $1, keepingNames: move.keepsNames) }
+            let config = try Self.load(name + ".new.yml")
+            #expect(Self.errors(config).isEmpty, "\(name): \(Self.errors(config))")
+            let left = Self.unmatched(served.runners, try Self.actionsRunners(config)) { $0.isMoved(to: $1, keepingNames: move.keepsNames) }
             #expect(left.old.isEmpty && left.new.isEmpty, "\(name): runners only before \(left.old), only after \(left.new)")
-            let newPlan = Self.plan(new)
-            let loops = Self.unmatched(Self.loops(oldPlan), Self.loops(newPlan), ==)
+            let plan = Self.plan(config)
+            let loops = Self.unmatched(served.loops, Self.loops(plan), ==)
             #expect(loops.old.isEmpty && loops.new.isEmpty, "\(name): loops only before \(loops.old), only after \(loops.new)")
-            #expect(Self.boundedRuns(oldPlan) == Self.boundedRuns(newPlan), "\(name)")
+            #expect(Self.boundedRuns(plan) == served.boundedRuns, "\(name)")
         }
+    }
+
+    @Test(arguments: moves.map(\.runners))
+    func everyOlderFileGetsTheOneError(_ name: String) throws {
+        let path = try writeTempFile(contents: try String(contentsOf: Self.folder.appendingPathComponent(name + ".runners.yml"), encoding: .utf8), suffix: ".yml").path
+        #expect(throws: RunnersSectionRemoved()) { try Self.load(name + ".runners.yml") }
+        #expect(throws: CommandFailure(problems: ["\(path): \(RunnersSectionRemoved.message)"])) { try Config.loadForCommand(path: path) }
     }
 
     @Test(arguments: refused.keys.sorted())
     func aNewerFileWrittenAsTheOlderFormAllowedIsRefused(_ name: String) throws {
         let config = try Self.load(name + ".refused.yml")
         let expected = try #require(Self.refused[name])
-        #expect(config.runners.isEmpty)
         #expect(Self.errors(config).contains { $0.contains(expected) }, "\(Self.errors(config))")
     }
 
@@ -231,32 +263,43 @@ struct MovingFromRunnersTests {
         }
     }
 
-    // The section keeps working, and each command that checks a config says once, however many entries it has, which
-    // page moves it. A reload takes such a config, since only a warning that names an unknown key refuses one.
-    @Test func aRunnersSectionGetsOneWarningThatNamesThePage() async throws {
+    // sand no longer reads the section. Every command that reads the config stops on one line that names the page
+    // moving it, whatever else the file holds, before any section is decoded or checked.
+    @Test func aRunnersSectionGetsOneErrorThatNamesThePage() async throws {
         let page = Self.folder.appendingPathComponent("../../docs/moving-from-runners.md").standardizedFileURL
-        #expect(ConfigValidator.runnersSectionWarning.contains("docs/moving-from-runners.md"))
+        #expect(RunnersSectionRemoved.message.contains("docs/moving-from-runners.md in the sand repository"))
+        #expect(RunnersSectionRemoved.message.contains("remove the runners section"))
         #expect(FileManager.default.fileExists(atPath: page.path))
-        #expect(!ConfigKeys.namesAnUnknownKey(ConfigValidator.runnersSectionWarning))
+        #expect(!ConfigKeys.namesAnUnknownKey(RunnersSectionRemoved.message))
 
-        let yaml = try String(contentsOf: Self.folder.appendingPathComponent("04-script-stop-after.runners.yml"), encoding: .utf8) + "host: { memory: unlimited }\n"
-        let path = try writeTempFile(contents: yaml, suffix: ".yml").path
-        let config = try Config.load(path: path)
-        func count(_ issues: [ConfigValidationIssue]) -> Int {
-            issues.filter { $0 == .runnersSection }.count
+        let older = try String(contentsOf: Self.folder.appendingPathComponent("04-script-stop-after.runners.yml"), encoding: .utf8)
+        let files = [
+            older,
+            older + ConfigYAML.script(),
+            "runners: []\n",
+            "runners:\n",
+            "x-old: &old\n  runners: []\n<<: *old\n",
+        ]
+        for yaml in files {
+            #expect(throws: RunnersSectionRemoved(), "\(yaml)") { try Config.load(data: Data(yaml.utf8)) }
         }
-        #expect(config.runners.count == 2)
-        #expect(count(ConfigValidator().validate(config)) == 1)
-        #expect(count(try Validate.parse(["--config", path]).issues(config, path: path, detector: GuestOSDetector())) == 1)
-        #expect(count(StartCheck(config, only: [], validator: ConfigValidator()).warnings) == 1)
-        let doctor = try Doctor.parse(["--config", path])
-        #expect(count(await doctor.checkConfig(.given(path))) == 1)
-        #expect(count(ConfigValidator().validate(try Self.load("04-script-stop-after.new.yml"))) == 0)
+        #expect(ConfigKeys.writesRunners(yaml: "x-old:\n  runners: []\nscript: []\n") == false)
+        #expect(throws: DecodingError.self) { try Config.load(data: Data("runners: [\n".utf8)) }
 
-        guard case .valid = ReloadCheck.fileChecks(ConfigSnapshot(path: path, data: Data(yaml.utf8)), only: [], validator: ConfigValidator()) else {
-            Issue.record("a reload refused a config with a runners section")
+        let path = try writeTempFile(contents: older + ConfigYAML.script(), suffix: ".yml").path
+        let line = "\(path): \(RunnersSectionRemoved.message)"
+        #expect(throws: CommandFailure(problems: [line])) { try Config.loadForCommand(path: path) }
+        #expect(throws: CommandFailure(problems: [line], exitCode: EXIT_FAILURE)) { try Validate.parse(["--config", path]).run() }
+        #expect(try await Doctor.parse(["--config", path]).checkConfig(.given(path)) == [.init(severity: .error, message: line)])
+        #expect(throws: CommandFailure(problems: [line])) {
+            try Run.startConfig(path: path, only: [], validator: ConfigValidator(), carry: nil, logger: Logger(label: "test", minimumLevel: .critical))
+        }
+        guard case let .invalid(kind, problems) = ReloadCheck.fileChecks(ConfigSnapshot(path: path, data: Data((older + ConfigYAML.script()).utf8)), only: [], validator: ConfigValidator()) else {
+            Issue.record("a reload took a config with a runners section")
             return
         }
+        #expect(kind == .content)
+        #expect(problems == [line])
     }
 
     @Test func aScriptEntrysTypeIsLeftOutOfAServerWithoutOffersAndNoted() throws {
@@ -268,10 +311,225 @@ struct MovingFromRunnersTests {
 
     @Test func aTypesRunnerNameKeepsTheEntrysRunnerName() throws {
         for (file, name) in [("01-warm-repository-runner", "mac-runner"), ("15-host-prefix", "ec2-1-mac")] {
-            let old = try Self.actionsRunners(try Self.load(file + ".runners.yml"))
             let new = try Self.actionsRunners(try Self.load(file + ".new.yml"))
-            #expect(old.map(\.runnerName) == [name] && new.map(\.runnerName) == [name], "\(file)")
+            #expect(Self.served[file]?.runners.map(\.runnerName) == [name] && new.map(\.runnerName) == [name], "\(file)")
             #expect(new.allSatisfy { $0.typeName != name }, "\(file)")
         }
+    }
+}
+
+extension MovingFromRunnersTests {
+    static let served: [String: Served] = [
+        "01-warm-repository-runner": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .appId(2614375), targets: ["my-org/my-repo"], labels: ["arm64", "macos", "sand", "self-hosted", "xcode"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), registration: .token, runnerName: "mac-runner"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), healthCheck: .init(command: "pgrep -fl /Users/admin/actions-runner/run.sh")),
+            ],
+            boundedRuns: 0
+        ),
+        "02-two-warm-entries": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .appId(2686837), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-tahoe-xcode:latest"), runnerName: "sandrunner-1"),
+                ActionsRunner(warm: true, app: .appId(2686837), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-tahoe-xcode:latest"), runnerName: "sandrunner-2"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-tahoe-xcode:latest"), healthCheck: .init(command: "pgrep -fl Runner.Listener", delay: 360)),
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-tahoe-xcode:latest"), healthCheck: .init(command: "pgrep -fl Runner.Listener", delay: 360)),
+            ],
+            boundedRuns: 0
+        ),
+        "03-runner-group": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .appId(1), targets: ["my-org"], runnerGroup: "ci-only", labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "04-script-stop-after": Served(
+            runners: [],
+            loops: [
+                Loop(run: "echo \"Hello World from runner 1\"\n", source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), healthCheck: .init(command: "true")),
+                Loop(run: "echo \"Hello World from runner 2\"\n", source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), healthCheck: .init(command: "true")),
+            ],
+            boundedRuns: 2
+        ),
+        "05-script-every-vm-key": Served(
+            runners: [],
+            loops: [
+                Loop(run: "./agent start", source: .local("my-base-vm"), preRun: "echo pre", postRun: "echo post", healthCheck: .init(command: "pgrep agent", interval: 20, delay: 30), parkAfter: "5", parkFor: "30m"),
+            ],
+            boundedRuns: 0
+        ),
+        "06-github-and-script": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+                Loop(run: "./agent start", source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+        "07-stop-after-zero": Served(
+            runners: [],
+            loops: [
+                Loop(run: "./agent start", source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+        "08-ghe-key-command": Served(
+            runners: [
+                ActionsRunner(warm: true, server: "https://example.ghe.com", app: .clientId("Iv23liExampleClient0"), targets: ["platform"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "09-on-demand": Served(
+            runners: [
+                ActionsRunner(warm: false, server: "https://api.github.com", app: .clientId("Iv23liExampleClient0"), targets: ["my-org/app"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac", room: 2, idleTimeout: .seconds(600)),
+            ],
+            loops: [],
+            boundedRuns: 0
+        ),
+        "10-on-demand-default-cap": Served(
+            runners: [
+                ActionsRunner(warm: false, server: "https://api.github.com", app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin", room: 1, idleTimeout: .seconds(300)),
+            ],
+            loops: [],
+            boundedRuns: 0
+        ),
+        "11-warm-plus-on-demand": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "big", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin"),
+                ActionsRunner(warm: false, server: "https://api.github.com", app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "big", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin", room: 2, idleTimeout: .seconds(120)),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+        "12-park-after": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), parkAfter: "never"),
+            ],
+            boundedRuns: 0
+        ),
+        "13-vm-keys": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe", refresh: "1d"), runnerName: "mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe", refresh: "1d")),
+            ],
+            boundedRuns: 0
+        ),
+        "14-stop-after-beside-on-demand": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+                ActionsRunner(warm: false, server: "https://api.github.com", app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin", room: 2, idleTimeout: .seconds(300)),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 5
+        ),
+        "15-host-prefix": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "mac", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "ec2-1-mac"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "16-two-apps-one-org": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liAppA"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac-a"),
+                ActionsRunner(warm: true, app: .clientId("Iv23liAppB"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac-b"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "17-org-and-repository": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac"),
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org/app"], labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+        "18-token-beside-on-demand": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), registration: .token, runnerName: "mac"),
+                ActionsRunner(warm: false, server: "https://api.github.com", app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin", room: 2, idleTimeout: .seconds(300)),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "19-two-label-sets": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["arm64", "ios", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac-a"),
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], labels: ["android", "arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "mac-b"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe")),
+            ],
+            boundedRuns: 0
+        ),
+        "20-full-entry": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .appId(2614375), targets: ["my-org/my-repo"], labels: ["arm64", "macos", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), runnerName: "sandrunner-1"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/macos-runner:tahoe"), healthCheck: .init(command: "pgrep -fl /Users/admin/actions-runner/run.sh")),
+            ],
+            boundedRuns: 0
+        ),
+        "21-names": Served(
+            runners: [],
+            loops: [
+                Loop(run: "./agent start", source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+        "22-two-runner-groups": Served(
+            runners: [
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], runnerGroup: "a", labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin-a"),
+                ActionsRunner(warm: true, app: .clientId("Iv23liExampleClient0"), targets: ["my-org"], runnerGroup: "b", labels: ["arm64", "linux", "sand", "self-hosted"], source: .oci("ghcr.io/cirruslabs/ubuntu:latest"), runnerName: "lin-b"),
+            ],
+            loops: [
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+                Loop(run: nil, source: .oci("ghcr.io/cirruslabs/ubuntu:latest")),
+            ],
+            boundedRuns: 0
+        ),
+    ]
+}
+
+fileprivate extension Config.VMSource {
+    static func oci(_ image: String, refresh: String? = nil) -> Config.VMSource {
+        Config.VMSource(type: .oci, image: image, name: nil, refresh: refresh)
+    }
+
+    static func local(_ name: String) -> Config.VMSource {
+        Config.VMSource(type: .local, image: nil, name: name)
     }
 }

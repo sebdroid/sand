@@ -26,7 +26,7 @@ struct Prepare: AsyncParsableCommand {
     var config: String?
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .long, help: "Pull only the images of this runner type, runners entry or script entry, and build only the tool caches they take. Repeat it to name more.")
+    @Option(name: .long, help: "Pull only the images of this runner type or script entry, and build only the tool caches they take. Repeat it to name more.")
     var only: [String] = []
     @Flag(name: .long, help: "Only check the config and pull images, as prepare did before it built tool caches.")
     var noToolCaches: Bool = false

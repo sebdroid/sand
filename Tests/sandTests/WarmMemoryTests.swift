@@ -85,7 +85,8 @@ struct WarmMemoryTests {
             sshWaitInterval: 0.001,
             macOSSlots: slots,
             memory: memory,
-            guestDetector: GuestOSDetector(tartHome: tartHome)
+            guestDetector: GuestOSDetector(tartHome: tartHome),
+            budget: stopAfter.map { RunBudget(limit: $0) }
         )
     }
 
@@ -253,34 +254,21 @@ struct WarmMemoryTests {
 
     @Test func onlyTheWarmMacOSEntriesThatGetASlotReserveMemoryAtStart() throws {
         let yaml = """
-            runners:
-              - name: mac1
-                vm:
-                  source: { type: local, name: golden }
-                  guest: macos
-                provisioner: { type: script, config: { run: "true" } }
-              - name: mac2
-                vm:
-                  source: { type: local, name: golden }
-                  guest: macos
-                provisioner: { type: script, config: { run: "true" } }
-              - name: mac3
-                vm:
-                  source: { type: local, name: golden }
-                  guest: macos
-                provisioner: { type: script, config: { run: "true" } }
-              - name: ubuntu
-                vm:
-                  source: { type: local, name: golden }
-                  guest: linux
-                provisioner: { type: script, config: { run: "true" } }
+            runnerTypes:
+              - { name: mac, vm: { source: { type: local, name: golden }, guest: macos } }
+              - { name: lin, vm: { source: { type: local, name: golden }, guest: linux } }
+            script:
+              - { name: mac1, runnerType: mac, run: "true" }
+              - { name: mac2, runnerType: mac, run: "true" }
+              - { name: mac3, runnerType: mac, run: "true" }
+              - { name: ubuntu, runnerType: lin, run: "true" }
             """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
         let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
 
-        #expect(plan.warm.map(\.config.name) == ["mac1", "mac2", "mac3", "ubuntu"])
-        #expect(plan.memoryReservers(guest: { $0.guestOverride }).map(\.config.name) == ["mac1", "mac2", "ubuntu"])
-        #expect(plan.memoryReservers(guest: { _ in nil }).map(\.config.name) == ["mac1", "mac2", "mac3", "ubuntu"])
+        #expect(plan.warm.map(\.config.name) == ["mac1-1", "mac2-1", "mac3-1", "ubuntu-1"])
+        #expect(plan.memoryReservers(guest: { $0.guestOverride }).map(\.config.name) == ["mac1-1", "mac2-1", "ubuntu-1"])
+        #expect(plan.memoryReservers(guest: { _ in nil }).map(\.config.name) == ["mac1-1", "mac2-1", "mac3-1", "ubuntu-1"])
     }
 
     @Test func aKeptLeftoverGivesItsMemoryBackOnceItsRecordsAreSettled() async throws {
@@ -352,7 +340,8 @@ struct WarmLiveMemoryTests {
             sshWaitInterval: 0.001,
             memory: memory,
             hostLive: live,
-            guestDetector: GuestOSDetector(tartHome: tartHome)
+            guestDetector: GuestOSDetector(tartHome: tartHome),
+            budget: RunBudget(limit: stopAfter)
         )
     }
 
@@ -464,7 +453,8 @@ struct WarmDiskTests {
             sshRetryDelays: [],
             sshWaitInterval: 0.001,
             hostDisk: disk,
-            guestDetector: GuestOSDetector(tartHome: tartHome)
+            guestDetector: GuestOSDetector(tartHome: tartHome),
+            budget: stopAfter.map { RunBudget(limit: $0) }
         )
     }
 
@@ -566,7 +556,8 @@ struct WarmCoresTests {
             sshRetryDelays: [],
             sshWaitInterval: 0.001,
             memory: MemoryBudget(budgetMb: nil, coreBudget: 6, warmReservations: [("a", 0)]),
-            guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+            guestDetector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")),
+            budget: RunBudget(limit: 1)
         )
         let work = Task { try await runner.run() }
 

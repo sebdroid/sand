@@ -3,8 +3,7 @@ import Yams
 
 // Decoding ignores keys it does not know, so a mistyped key would silently fall back to its default.
 // This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types and in host,
-// where a typo would turn a limit off, and warnings at the top level and anywhere in runners entries, so files that
-// load today keep loading.
+// where a typo would turn a limit off, and warnings at the top level.
 indirect enum ConfigKeys: Sendable {
     case map([String: ConfigKeys])
     // A map whose keys are the operator's own names, such as environment variables, each value checked against one schema.
@@ -15,7 +14,7 @@ indirect enum ConfigKeys: Sendable {
     // becomes the key's path, for keys under a map of the operator's own names.
     case retired(String)
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host", "toolCaches"]
+    static let topLevel = ["defaults", "runnerTypes", "github", "script", "pollInterval", "host", "toolCaches"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -85,43 +84,6 @@ indirect enum ConfigKeys: Sendable {
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
 
-    static let githubProvisioner = ConfigKeys.map([
-        "appId": .value,
-        "clientId": .value,
-        "organization": .value,
-        "repository": .value,
-        "privateKeyPath": .value,
-        "privateKeyCommand": .value,
-        "runnerName": .value,
-        "extraLabels": .value,
-        "runnerGroup": .value,
-        "serverUrl": .value,
-        "registration": .value,
-    ])
-
-    // What provisioner.config holds depends on provisioner.type. An unknown type fails to load, so its config is left alone.
-    static func runnerEntry(provisionerType: String?) -> ConfigKeys {
-        let config: ConfigKeys = switch provisionerType.flatMap(Config.Provisioner.ProvisionerType.init(rawValue:)) {
-        case .script: .map(["run": .value])
-        case .github: githubProvisioner
-        case nil: .value
-        }
-        return .map([
-            "name": .value,
-            "vm": vm,
-            "provisioner": .map(["type": .value, "config": config]),
-            "preRun": .value,
-            "postRun": .value,
-            "stopAfter": .value,
-            "healthCheck": healthCheck,
-            "warm": .value,
-            "maxRunners": .value,
-            "idleTimeout": .value,
-            "parkAfter": .value,
-            "parkFor": .value,
-        ])
-    }
-
     static let defaults = ConfigKeys.map([
         "vm": vm,
         "preRun": .value,
@@ -188,8 +150,13 @@ indirect enum ConfigKeys: Sendable {
         "registration": .value,
     ])
 
+    // Any top-level runners key, whatever it holds. Config.load refuses such a file before decoding it.
+    static func writesRunners(yaml: String) -> Bool {
+        topLevelPairs(yaml)?.contains { $0.key == "runners" } ?? false
+    }
+
     static func issues(yaml: String) -> [ConfigValidationIssue] {
-        guard let root = try? Yams.compose(yaml: yaml, Resolver.basic.appending(.merge)), let top = pairs(root) else {
+        guard let top = topLevelPairs(yaml) else {
             return []
         }
         var issues: [ConfigValidationIssue] = []
@@ -202,12 +169,6 @@ indirect enum ConfigKeys: Sendable {
                 continue
             }
             switch key {
-            case "runners":
-                for (index, node) in items(value).enumerated() {
-                    let label = scalar(node, "name").map { "runner \($0)" } ?? "runners[\(index)]"
-                    let provisionerType = pairs(node)?.first { $0.key == "provisioner" }.flatMap { scalar($0.value, "type") }
-                    issues += check(node, runnerEntry(provisionerType: provisionerType), label: label, severity: .warning)
-                }
             case "defaults":
                 issues += check(value, defaults, label: "defaults", severity: .error)
             case "host":
@@ -325,6 +286,10 @@ indirect enum ConfigKeys: Sendable {
             }
         }
         return table[a.count][b.count]
+    }
+
+    private static func topLevelPairs(_ yaml: String) -> [(key: String, value: Node)]? {
+        (try? Yams.compose(yaml: yaml, Resolver.basic.appending(.merge))).flatMap(pairs)
     }
 
     // Keys pulled in with `<<: *anchor` count as written in the mapping itself, unless the mapping or an

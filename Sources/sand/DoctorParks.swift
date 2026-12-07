@@ -40,13 +40,10 @@ struct DoctorParks {
     // route boots nothing while its type, or its type on that route's server, is parked. The pid names the process,
     // since another sand run on this Mac can serve the same type.
     func note(for route: RunnerRoute) -> String {
-        let units: [(ParkUnit, String)]
-        switch route.source {
-        case .runnerType:
-            units = [(.runnerType(named: route.name), "type \(route.name)"), (.route(typeNamed: route.name, server: route.server), "type \(route.name) on \(route.server)")]
-        case .runner:
-            units = [(.runner(route.name), "type \(route.name)")]
-        }
+        let units: [(ParkUnit, String)] = [
+            (.runnerType(named: route.name), "type \(route.name)"),
+            (.route(typeNamed: route.name, server: route.server), "type \(route.name) on \(route.server)"),
+        ]
         for (unit, subject) in units {
             for file in files {
                 if let park = file.parks.first(where: { $0.unit == unit }) {

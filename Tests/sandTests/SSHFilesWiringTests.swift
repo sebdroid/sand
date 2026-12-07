@@ -10,15 +10,13 @@ struct SSHFilesWiringTests {
         try Data(testKeyPEM.utf8).write(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: plain
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: run.sh } }
-              - name: burst
-                vm: { source: { type: oci, image: ghcr.io/acme/burst:latest } }
-                warm: 0
-                maxRunners: 2
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(key.path), runnerName: burst } }
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden } } }
+              - { name: burst, vm: { source: { type: oci, image: ghcr.io/acme/burst:latest } }, maxRunners: 2 }
+            github:
+              - { appId: 1, privateKeyPath: \(key.path), organizations: [acme] }
+            script:
+              - { name: slot, runnerType: box, run: run.sh }
             """).path)
         let detector = GuestOSDetector(tartHome: root.appendingPathComponent("tart"))
         let store = SSHFileStore(root: root.appendingPathComponent("state/ssh"), owner: 4242)
@@ -45,15 +43,7 @@ struct SSHFilesWiringTests {
     // SSH files after the tell.
     @Test func eachWarmSlotsControlIsNamedForItsVMAndItsCoordinatorHasTheStore() async throws {
         let root = try TemporaryFolders.make("run")
-        let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: plain
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: run.sh } }
-              - name: second
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: run.sh } }
-            """).path)
+        let config = try Config.load(path: writeTempFile(contents: ConfigYAML.script(run: "run.sh", entryKeys: ["warm: 2"])).path)
         let detector = GuestOSDetector(tartHome: root.appendingPathComponent("tart"))
         let store = SSHFileStore(root: root.appendingPathComponent("state/ssh"), owner: 4242)
         let setup = try await RunSetup.make(
@@ -70,7 +60,7 @@ struct SSHFilesWiringTests {
             logger: Logger(label: "test", minimumLevel: .critical)
         )
         defer { setup.close() }
-        #expect(setup.warmSlots.map(\.control.vm) == ["plain", "second"])
+        #expect(setup.warmSlots.map(\.control.vm) == ["slot-1", "slot-2"])
         #expect(setup.warmSlots.map(\.coordinator.sshFiles) == [store, store])
     }
 }

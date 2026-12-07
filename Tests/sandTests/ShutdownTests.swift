@@ -157,7 +157,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
     return Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(), config: config, shutdownCoordinator: makeCoordinator(fake),
-        control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil
+        control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil, budget: config.stopAfter.map { RunBudget(limit: $0) }
     )
 }
 
@@ -429,7 +429,8 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
             logLevel: .info,
             logSink: lines.sink,
             sshRetryDelays: [0.01],
-            sshWaitInterval: 0.001
+            sshWaitInterval: 0.001,
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
         let work = Task<Void, Error> { try await runner.run() }
         try await waitUntil("run.sh") { host.callCount("--jitconfig") > 0 }
@@ -525,7 +526,8 @@ private struct BusySlot {
             logSink: lines.sink,
             sshRetryDelays: [0.01],
             sshWaitInterval: 0.001,
-            leftovers: leftovers
+            leftovers: leftovers,
+            budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
     }
 

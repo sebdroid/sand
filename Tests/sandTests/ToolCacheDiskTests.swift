@@ -979,10 +979,7 @@ struct ToolCacheDiskTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(path: writeTempFile(contents: """
             toolCaches: { hand: { image: \(h.image) } }
-            runners:
-              - name: plain
-                vm: { source: { type: local, name: golden }, toolCaches: [hand] }
-                provisioner: { type: github, config: { appId: 1, organization: acme, privateKeyPath: \(key.path), runnerName: plain } }
+            \(ConfigYAML.githubWarm("plain", vm: "{ source: { type: local, name: golden }, toolCaches: [hand] }", key: "privateKeyPath: \(key.path)"))
             """).path)
         let host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: h.tartHome)
         let detector = GuestOSDetector(tartHome: h.tartHome)
@@ -998,23 +995,23 @@ struct ToolCacheDiskTests {
             demandSession: FakeGitHubSession(),
             logger: Logger(label: "sand", minimumLevel: .critical)
         )
-        try h.makeVMDirectory("plain", withClone: true)
-        await setup.warmSlots[0].coordinator.activate(name: "plain")
+        try h.makeVMDirectory("plain-warm1", withClone: true)
+        await setup.warmSlots[0].coordinator.activate(name: "plain-warm1")
 
         // ServeLoop stops the setup this way before it replaces the process.
         _ = await setup.stop(Task {})
 
-        #expect(!h.exists(h.clone("plain")))
+        #expect(!h.exists(h.clone("plain-warm1")))
     }
 
     @Test func sandDestroyRemovesTheClone() async throws {
         let h = try ToolCacheHost()
-        let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
-        try h.makeVMDirectory("slot", withClone: true)
-        let config = Config(runners: [Config.RunnerConfig(
-            name: "slot", vm: h.vm(), provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil),
-            preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
-        )])
+        let host = FakeVMHost(vmName: "slot-1", tartHome: h.tartHome)
+        try h.makeVMDirectory("slot-1", withClone: true)
+        let config = try ConfigYAML.load("""
+            toolCaches: { hand: { image: \(h.image) } }
+            \(ConfigYAML.script(vm: "{ source: { type: local, name: golden }, toolCaches: [hand] }", run: "./job.sh"))
+            """)
         let logger = Logger(label: "test", minimumLevel: .critical)
 
         try await Destroy.destroy(
@@ -1026,7 +1023,7 @@ struct ToolCacheDiskTests {
             logger: logger
         )
 
-        #expect(!h.exists(h.clone("slot")))
+        #expect(!h.exists(h.clone("slot-1")))
     }
 
     // MARK: On-demand VMs
@@ -1109,10 +1106,7 @@ struct ToolCacheDiskTests {
     private func doctorLines(image: String, disk: ToolCacheDisk, guest: String = "macos") async throws -> (lines: [String], issues: [ConfigValidationIssue]) {
         let path = try writeTempFile(contents: """
             toolCaches: { hand: { image: \(image) } }
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, guest: \(guest), toolCaches: [hand] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            \(ConfigYAML.script(vm: "{ source: { type: local, name: golden }, guest: \(guest), toolCaches: [hand] }", run: "./job.sh"))
             """).path
         let lines = Mutex<[String]>([])
         let issues = try await Doctor.parse(["--config", path]).checkConfig(.given(path), toolCacheDisk: disk) { line in

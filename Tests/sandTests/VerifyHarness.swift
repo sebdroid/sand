@@ -44,6 +44,20 @@ struct VerifyHarness {
         )
     }
 
+    // The script's command as the VM runs it, after the prelude that exports SAND_VM_NAME.
+    var scriptCommand: String {
+        ScriptInput().commandInput(vm: vm, names: []).prelude + "run.sh"
+    }
+
+    // A command as ssh hands it to the guest's login shell, and as the fake guest's events show it.
+    static func remote(_ command: String) -> String {
+        "/bin/bash -lc '\(escaped(command))'"
+    }
+
+    static func escaped(_ command: String) -> String {
+        command.replacingOccurrences(of: "'", with: "'\"'\"'")
+    }
+
     func scriptConfig(vm: Config.VM, healthCheck: Config.HealthCheck? = nil, stopAfter: Int? = 1) -> Config.RunnerConfig {
         Config.RunnerConfig(
             name: self.vm,
@@ -92,6 +106,7 @@ struct VerifyHarness {
             sshWaitInterval: 0.001,
             restartBackoff: restartBackoff,
             sshFiles: store,
+            budget: config.stopAfter.map { RunBudget(limit: $0) },
             parking: ending.parking,
             parkEndsRun: ending.parkEndsRun
         )

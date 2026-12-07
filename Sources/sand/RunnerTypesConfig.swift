@@ -261,8 +261,7 @@ extension Config {
 
     func vmsInstallingRunner(types: [ResolvedRunnerType]) -> [VM] {
         let installing = runnerTypeIndicesInstallingRunner
-        return runners.filter { $0.provisioner.type == .github }.map(\.vm)
-            + types.enumerated().filter { installing.contains($0.offset) }.compactMap(\.element.vm)
+        return types.enumerated().filter { installing.contains($0.offset) }.compactMap(\.element.vm)
     }
 
     var typesKeptForScripts: [(type: String, entries: [String])] {

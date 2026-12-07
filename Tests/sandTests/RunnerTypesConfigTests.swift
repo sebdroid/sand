@@ -23,6 +23,8 @@ runnerTypes:
   - name: ubuntu
     vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
     maxRunners: 4
+  - name: linter
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
 
 github:
   - appId: 111111
@@ -41,10 +43,8 @@ github:
       - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
       - { runnerType: macos-15, organizations: [ios], warm: 1 }
 
-runners:
-  - name: lint
-    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest } }
-    provisioner: { type: script, config: { run: ./lint.sh } }
+script:
+  - { name: lint, runnerType: linter, run: ./lint.sh }
 """
 
 @Suite(.removesTemporaryFolders)
@@ -58,7 +58,7 @@ struct RunnerTypesConfigTests {
     @Test func ownerExampleDecodesEverySection() throws {
         let config = try load(ownerExampleYAML)
         #expect(config.keyIssues.isEmpty)
-        #expect(config.runnerTypes.map(\.name) == ["macos-27", "macos-26", "macos-15", "ubuntu"])
+        #expect(config.runnerTypes.map(\.name) == ["macos-27", "macos-26", "macos-15", "ubuntu", "linter"])
         #expect(config.github.map(\.resolvedName) == ["github.com", "work"])
         #expect(config.github[0].privateKeyPath == "\(home)/.config/sand/dotcom.pem")
         #expect(config.github[0].offers == ["macos-27", "macos-26", "ubuntu"])
@@ -68,7 +68,7 @@ struct RunnerTypesConfigTests {
         #expect(config.defaults?.vm?.runnerCache == .copy)
         #expect(config.pollInterval(for: config.github[0]) == "30s")
         #expect(config.pollInterval(for: config.github[1]) == "15s")
-        #expect(config.runners.map(\.name) == ["lint"])
+        #expect(config.script.map(\.name) == ["lint"])
     }
 
     @Test func typesTakeWhatTheyLeaveOutFromDefaults() throws {
@@ -188,19 +188,18 @@ struct RunnerTypesConfigTests {
         #expect(routes.first?.guest == .linux)
     }
 
-    @Test func runnersMayBeLeftOutOnlyWhenTypesAreSet() throws {
+    @Test func aConfigWithoutRunnerTypesServesNothing() throws {
         let typesOnly = try load("""
         runnerTypes:
           - { name: box, vm: { source: { type: local, name: golden } } }
         github:
           - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
         """)
-        #expect(typesOnly.runners.isEmpty)
-        #expect(!ConfigValidator().validate(typesOnly).contains { $0.message == "runners must not be empty." })
+        #expect(!ConfigValidator().validate(typesOnly).contains { $0.message == ConfigValidator.servesNothing })
 
-        for yaml in ["pollInterval: 1m\n", "runners: []\n"] {
+        for yaml in ["pollInterval: 1m\n", "script: []\n"] {
             let config = try load(yaml)
-            #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "runners must not be empty.")])
+            #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "the config serves nothing: define runnerTypes, and the github or script entries that use them.")])
         }
     }
 

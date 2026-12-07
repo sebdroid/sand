@@ -48,7 +48,6 @@ struct ParkRule: Sendable, Equatable {
 enum ParkUnit: Hashable, Sendable {
     case runnerType(String)
     case route(type: String, server: String)
-    case runner(String)
     case script(String)
 
     // Types are named ignoring case, as offers and labels name them.
@@ -66,8 +65,6 @@ enum ParkUnit: Hashable, Sendable {
             return "runner type \(name)"
         case let .route(type, server):
             return "runner type \(type) on \(server)"
-        case .runner(let name):
-            return "runners entry \(name)"
         case .script(let name):
             return "script entry \(name)"
         }
@@ -79,8 +76,6 @@ enum ParkUnit: Hashable, Sendable {
             return "runnerType"
         case .route:
             return "route"
-        case .runner:
-            return "runner"
         case .script:
             return "script"
         }
@@ -88,7 +83,7 @@ enum ParkUnit: Hashable, Sendable {
 
     var name: String {
         switch self {
-        case .runnerType(let name), .runner(let name), .script(let name):
+        case .runnerType(let name), .script(let name):
             return name
         case let .route(type, server):
             return "\(type) on \(server)"
@@ -104,8 +99,6 @@ enum ParkUnit: Hashable, Sendable {
                 return nil
             }
             self = .route(type: String(name[..<on.lowerBound]), server: String(name[on.upperBound...]))
-        case "runner":
-            self = .runner(name)
         case "script":
             self = .script(name)
         default:
@@ -137,14 +130,10 @@ extension Config {
         var rules: [ParkUnit: ParkRule] = [:]
         let types = resolvedRunnerTypes
         for route in routes() where Config.serves(route.name, only: only) {
-            if case let .runnerType(type, _, _) = route.source {
-                let rule = types[type].park ?? .standard
-                rules[.runnerType(named: types[type].name)] = rule
-                rules[.route(typeNamed: types[type].name, server: route.server)] = rule
-            }
-        }
-        for runner in runners where Config.serves(runner.name, only: only) {
-            rules[.runner(runner.name)] = runner.park ?? .standard
+            let type = types[route.source.type]
+            let rule = type.park ?? .standard
+            rules[.runnerType(named: type.name)] = rule
+            rules[.route(typeNamed: type.name, server: route.server)] = rule
         }
         for runner in scriptRunners() where Config.serves(script[runner.entryIndex].name, only: only) {
             rules[.script(script[runner.entryIndex].name)] = runner.config.park ?? .standard

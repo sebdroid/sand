@@ -136,7 +136,6 @@ struct Runner: Sendable {
         drain: WarmDrainHandle? = nil,
         leftovers: WarmLeftovers? = nil,
         registrations: WarmRegistrations? = nil,
-        carriedRuns: Int = 0,
         restartBackoff: RestartBackoffPolicy = .standard,
         sshFiles: SSHFileStore? = nil,
         scriptInput: ScriptInputHolder = ScriptInputHolder(),
@@ -150,7 +149,7 @@ struct Runner: Sendable {
         self.parkEndsRun = parkEndsRun
         self.tart = tart
         self.scriptInput = scriptInput
-        self.budget = budget ?? config.stopAfter.map { RunBudget(limit: $0, finished: carriedRuns) }
+        self.budget = budget
         self.restartBackoff = RestartBackoff(policy: restartBackoff)
         self.github = github
         self.provisioner = provisioner
@@ -230,8 +229,8 @@ struct Runner: Sendable {
     }
 
     // A drained or failed iteration counts as no run, so stopAfter counts only runs that completed, here or before a
-    // reload, and a failed run is tried again after the restart backoff, as in a loop without a stopAfter.
-    // The budget is the loop's own for a runners entry, and shared by every warm loop of a runner type.
+    // reload, and a failed run is tried again after the restart backoff, as in a loop without a stopAfter. The budget
+    // is shared by every warm loop of a runner type.
     private func runIterations() async throws {
         if let budget {
             while await budget.hasRoom {
@@ -266,7 +265,7 @@ struct Runner: Sendable {
                     await budget.finish(counted: false)
                     await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
                     await shutdownCoordinator.cleanup(reason: "runOnce failed")
-                    await drain?.iterationFinished(counted: false)
+                    await drain?.iterationFinished()
                     await reportFinished()
                     continue
                 }
@@ -277,17 +276,17 @@ struct Runner: Sendable {
                 }
                 guard outcome == .ran else {
                     await budget.finish(counted: false)
-                    await drain?.iterationFinished(counted: false)
+                    await drain?.iterationFinished()
                     continue
                 }
                 if let reason = await restartBackoff.snapshot().pendingReason, reason != .provisionerExited {
                     await budget.finish(counted: false)
-                    await drain?.iterationFinished(counted: false)
+                    await drain?.iterationFinished()
                     logger.warning("run did not complete (vm=\(vmName)): \(reason); it does not count toward stopAfter")
                     continue
                 }
                 await budget.finish(counted: true)
-                await drain?.iterationFinished(counted: true)
+                await drain?.iterationFinished()
             }
             return
         }
@@ -301,8 +300,8 @@ struct Runner: Sendable {
                 continue
             }
             do {
-                let outcome = try await runOnce()
-                await drain?.iterationFinished(counted: outcome == .ran)
+                try await runOnce()
+                await drain?.iterationFinished()
             } catch where error is CancellationError || Task.isCancelled {
                 // A cancelled tart or GitHub call can surface as its own error type; report it as cancellation, not a failure.
                 await reportFinished()
@@ -321,7 +320,7 @@ struct Runner: Sendable {
                 await handleStageFailure(error, stage: "runOnce", healthCheckState: nil)
                 // No-op when the failing stage already cleaned up; otherwise don't keep the VM through the backoff.
                 await shutdownCoordinator.cleanup(reason: "runOnce failed")
-                await drain?.iterationFinished(counted: false)
+                await drain?.iterationFinished()
             }
             await reportFinished()
         }
@@ -492,6 +491,7 @@ struct Runner: Sendable {
         }
     }
 
+    @discardableResult
     private func runOnce() async throws -> IterationOutcome {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
@@ -583,7 +583,7 @@ struct Runner: Sendable {
                 await hostDisk?.settle(vmName)
                 attempt.enter(.script)
                 let values = scriptInput.current
-                let input = script.pipesInput ? values.commandInput(vm: name, names: script.secretNames) : nil
+                let input = values.commandInput(vm: name, names: script.secretNames)
                 let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: values.values, input: input, healthCheckWait: .endsCommand)
                 if let drain, await drain.settleScriptDrain() {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): the script exited after its drain command")
@@ -821,7 +821,7 @@ struct Runner: Sendable {
     private func waitForConfigChange(_ line: String) async throws -> Never {
         logger.error(line)
         await reportFinished()
-        await drain?.iterationFinished(counted: false)
+        await drain?.iterationFinished()
         await releaseHolds()
         if let budget, parkEndsRun {
             throw BoundedRunParked(unit: parking?.unit.label ?? vmName, line: line, budget: budget)
@@ -943,7 +943,7 @@ struct Runner: Sendable {
         logger.info("not booting \(vmName): \(unit.label) is parked")
         await releaseHolds()
         await reportFinished()
-        await drain?.iterationFinished(counted: false)
+        await drain?.iterationFinished()
         slotSettled.clear()
         var parked: ParkUnit? = unit
         while let unit = parked {

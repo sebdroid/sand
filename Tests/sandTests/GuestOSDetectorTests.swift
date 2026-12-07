@@ -103,33 +103,19 @@ final class GuestOSDetectorTests {
 
     @Test func vmGuestIsDecodedAndValidated() throws {
         let yaml = """
-        runners:
-          - name: runner-1
-            vm:
-              source:
-                type: local
-                name: golden
-              guest: linux
-            provisioner:
-              type: script
-              config:
-                run: "true"
-          - name: runner-2
-            vm:
-              source:
-                type: local
-                name: golden
-              guest: windows
-            provisioner:
-              type: script
-              config:
-                run: "true"
+        runnerTypes:
+          - { name: lin, vm: { source: { type: local, name: golden }, guest: linux } }
+          - { name: win, vm: { source: { type: local, name: golden }, guest: windows } }
+        script:
+          - { name: one, runnerType: lin, run: "true" }
+          - { name: two, runnerType: win, run: "true" }
         """
         let config = try Config.load(path: try writeTempFile(contents: yaml).path)
-        #expect(config.runners[0].vm.guestOverride == .linux)
-        #expect(config.runners[1].vm.guestOverride == nil)
+        let types = config.resolvedRunnerTypes
+        #expect(types[0].vm?.guestOverride == .linux)
+        #expect(types[1].vm?.guestOverride == nil)
         let errors = ConfigValidator().validate(config).filter { $0.severity == .error }.map(\.message)
-        #expect(errors == ["runner runner-2: vm.guest must be macos or linux, not 'windows'."])
+        #expect(errors == ["runnerType win: vm.guest must be macos or linux, not 'windows'."])
     }
 
     private func vm(_ source: Config.VMSource, ramGb: Int? = nil) -> Config.VM {

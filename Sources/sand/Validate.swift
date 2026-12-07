@@ -5,7 +5,7 @@ import Foundation
 struct Validate: ParsableCommand {
     @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
-    @Option(name: .long, help: "Check this Mac as serving only this runner type, runners entry or script entry. Repeat it to name more.")
+    @Option(name: .long, help: "Check this Mac as serving only this runner type or script entry. Repeat it to name more.")
     var only: [String] = []
     @Option(name: .long, help: "Check memory as for a Mac with this many GB, instead of this Mac. macOS and other apps are then counted at 2.5 GB.")
     var hostMemoryGb: Int?
@@ -46,7 +46,7 @@ struct Validate: ParsableCommand {
             print("- [\(issue.severity.rawValue)] \(issue.message)")
         }
         Self.notes(config).forEach { print("- [info] \($0)") }
-        if !failed, RouteTable.shown(for: config) {
+        if !failed {
             let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only, memory: RouteTable.memory(config, detector: detector))
             if !table.isEmpty {
                 print("")

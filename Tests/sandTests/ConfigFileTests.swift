@@ -12,23 +12,23 @@ import Testing
     }
 
     @Test func aTouchKeepsTheHashAndAChangeAltersIt() throws {
-        let url = try writeTempFile(contents: "runners: []\n")
+        let url = try writeTempFile(contents: "script: []\n")
         let first = try snapshot(url.path)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: url.path)
         #expect(try snapshot(url.path).sha256 == first.sha256)
-        try "runners: [] # changed\n".write(to: url, atomically: false, encoding: .utf8)
+        try "script: [] # changed\n".write(to: url, atomically: false, encoding: .utf8)
         #expect(try snapshot(url.path).sha256 != first.sha256)
     }
 
     @Test func anAtomicReplaceIsSeenAsAChange() throws {
-        let url = try writeTempFile(contents: "runners: []\n")
+        let url = try writeTempFile(contents: "script: []\n")
         let first = try snapshot(url.path)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".sand.yml.tmp")
-        try "pollInterval: 1m\nrunners: []\n".write(to: temporary, atomically: false, encoding: .utf8)
+        try "pollInterval: 1m\nscript: []\n".write(to: temporary, atomically: false, encoding: .utf8)
         #expect(rename(temporary.path, url.path) == 0)
         let second = try snapshot(url.path)
         #expect(second.sha256 != first.sha256)
-        #expect(second.data == Data("pollInterval: 1m\nrunners: []\n".utf8))
+        #expect(second.data == Data("pollInterval: 1m\nscript: []\n".utf8))
     }
 
     @Test func theHashIsTheSHA256OfTheBytes() {
@@ -43,17 +43,11 @@ import Testing
     }
 
     @Test func loadingTheBytesGivesTheSameConfigAndKeyIssuesAsLoadingThePath() throws {
-        let yaml = """
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
-                unknownKey: 1
-            """
+        let yaml = ConfigYAML.script(entryKeys: ["unknownKey: 1"])
         let url = try writeTempFile(contents: yaml)
         let fromPath = try Config.load(path: url.path)
         let fromBytes = try Config.loadForCommand(try snapshot(url.path))
-        #expect(fromBytes.runners.map(\.name) == fromPath.runners.map(\.name))
+        #expect(fromBytes.script.map(\.name) == fromPath.script.map(\.name))
         #expect(fromBytes.keyIssues == fromPath.keyIssues)
         #expect(!fromBytes.keyIssues.isEmpty)
     }

@@ -418,7 +418,7 @@ struct ToolCacheDisk: Sendable {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
         var seen = Set<String>()
-        let images = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).flatMap { vm -> [(cache: Config.ToolCache, platform: ToolCachePlatform, image: String)] in
+        let images = config.resolvedRunnerTypes.compactMap(\.vm).flatMap { vm -> [(cache: Config.ToolCache, platform: ToolCachePlatform, image: String)] in
             guard let platform = ToolCacheBuilds.platform(of: vm, guest: detector.guest(for: vm), facts: facts, detector: detector) else {
                 return []
             }

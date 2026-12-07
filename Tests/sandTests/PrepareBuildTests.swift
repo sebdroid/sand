@@ -4,7 +4,7 @@ import Testing
 @testable import sand
 
 /// sand prepare's build phase over a rig: the github image and, when asked, a second cache `apps` beside it, taken by
-/// warm runners entries that boot the rig's golden image.
+/// script entries that each keep one VM of the rig's golden image warm, on a type of their own named <entry>-vm.
 private struct PrepareRig {
     let rig: CycleRig
     let keyLoads = Box<[[GitHubAppKeys.Use]]>([])
@@ -33,21 +33,23 @@ private struct PrepareRig {
         ToolCacheFiles(image: appsImage(rig))
     }
 
-    static func runner(_ name: String, caches: String = "[apps, github]", guest: String = "macos", source: String = "golden") -> String {
-        """
-          - name: \(name)
-            vm: { source: { type: local, name: \(source) }, guest: \(guest), toolCaches: \(caches) }
-            provisioner: { type: script, config: { run: ./job.sh } }
-        """
+    static func entry(_ name: String, caches: String = "[apps, github]", guest: String = "macos", source: String = "golden") -> (type: String, entry: String) {
+        (
+            "  - { name: \(name)-vm, vm: { source: { type: local, name: \(source) }, guest: \(guest), toolCaches: \(caches) } }",
+            "  - { name: \(name), runnerType: \(name)-vm, run: ./job.sh }"
+        )
     }
 
-    func config(runners: [String] = [PrepareRig.runner("a")], apps: String = "{ tools: { add: { node: [\"24.*\"] } } }", extra: String = "") throws -> Config {
+    static func sections(_ entries: [(type: String, entry: String)]) -> String {
+        entries.isEmpty ? "" : (["runnerTypes:"] + entries.map(\.type) + ["script:"] + entries.map(\.entry)).joined(separator: "\n")
+    }
+
+    func config(entries: [(type: String, entry: String)] = [PrepareRig.entry("a")], apps: String = "{ tools: { add: { node: [\"24.*\"] } } }", extra: String = "") throws -> Config {
         try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
             toolCaches:
               apps: \(apps)
-            runners:
-            \(runners.joined(separator: "\n"))
+            \(PrepareRig.sections(entries))
             \(extra)
             """).path)
     }
@@ -142,7 +144,7 @@ struct PrepareBuildTests {
     @Test func onlyLimitsTheBuildsToTheCachesItsEntriesTake() async throws {
         let rig = try CycleRig()
         let p = PrepareRig(rig)
-        let config = try p.config(runners: [PrepareRig.runner("a", caches: "[github]"), PrepareRig.runner("b", caches: "[apps]")])
+        let config = try p.config(entries: [PrepareRig.entry("a", caches: "[github]"), PrepareRig.entry("b", caches: "[apps]")])
 
         let summary = try await p.prepare(config, only: ["b"]).run()
 
@@ -160,7 +162,7 @@ struct PrepareBuildTests {
 
         #expect(code == 0)
         #expect(rig.host.callCount("tart clone") == 0)
-        #expect(rig.lines.count("prepare: local source golden for a; skipping registry pull") == 1)
+        #expect(rig.lines.count("prepare: local source golden for a-vm; skipping registry pull") == 1)
         #expect(rig.lines.count("prepare complete") == 1)
         #expect(ServeLock.holder(root: p.root) == nil)
     }
@@ -170,7 +172,7 @@ struct PrepareBuildTests {
         try rig.serveUbuntu(os: nil, sudo: nil)
         rig.host.onExec("os=%s") { _ in succeeded("os=Linux\nversion=ubuntu 24.04\nsudo=yes\n") }
         let p = PrepareRig(rig)
-        let config = try p.config(runners: [PrepareRig.runner("a"), PrepareRig.runner("l", guest: "linux", source: "noble")])
+        let config = try p.config(entries: [PrepareRig.entry("a"), PrepareRig.entry("l", guest: "linux", source: "noble")])
 
         let summary = try await p.prepare(config).run()
 
@@ -205,18 +207,18 @@ struct PrepareBuildTests {
             """
         }
 
-        #expect(p.prepare(try p.config(runners: [], extra: type("[apps]"))).keyUses().isEmpty)
-        let adding = try p.config(runners: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[apps]"))
+        #expect(p.prepare(try p.config(entries: [], extra: type("[apps]"))).keyUses().isEmpty)
+        let adding = try p.config(entries: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[apps]"))
         #expect(p.prepare(adding).keyUses().map(\.source) == [.file("/dev/null")])
-        #expect(p.prepare(try p.config(runners: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[github]"))).keyUses().isEmpty)
+        #expect(p.prepare(try p.config(entries: [], apps: "{ actions: { add: [my-org/deploy@v3] } }", extra: type("[github]"))).keyUses().isEmpty)
         #expect(p.prepare(adding).keyUses(images: [rig.image]).isEmpty)
         #expect(p.prepare(adding).keyUses(images: [p.apps.image]).map(\.source) == [.file("/dev/null")])
 
         // A step's action is looked up on the runners' own server first, which matters only off github.com.
         let steps = "{ steps: [{ uses: widget-org/setup-widget@v2, with: { widget-version: 2.x } }] }"
-        #expect(p.prepare(try p.config(runners: [], apps: steps, extra: type("[apps]"))).keyUses().isEmpty)
+        #expect(p.prepare(try p.config(entries: [], apps: steps, extra: type("[apps]"))).keyUses().isEmpty)
         let ownServer = type("[apps]").replacingOccurrences(of: "appId: 1", with: "appId: 1\n    serverUrl: https://work.ghe.example")
-        #expect(p.prepare(try p.config(runners: [], apps: steps, extra: ownServer)).keyUses().map(\.source) == [.file("/dev/null")])
+        #expect(p.prepare(try p.config(entries: [], apps: steps, extra: ownServer)).keyUses().map(\.source) == [.file("/dev/null")])
     }
 
     // MARK: When prepare builds nothing
@@ -226,9 +228,9 @@ struct PrepareBuildTests {
         let rig = try CycleRig()
         let p = PrepareRig(rig)
         let run = try #require({ if case .held(let held) = ServeLock.shared(root: p.root) { return held }; return nil }())
-        let runners = warmHoldBothSlots ? [PrepareRig.runner("a"), PrepareRig.runner("b")] : [PrepareRig.runner("a")]
+        let entries = warmHoldBothSlots ? [PrepareRig.entry("a"), PrepareRig.entry("b")] : [PrepareRig.entry("a")]
 
-        let summary = try await p.prepare(try p.config(runners: runners)).run()
+        let summary = try await p.prepare(try p.config(entries: entries)).run()
 
         #expect(summary == .init(left: 2))
         #expect(summary.exitCode == 75)
@@ -248,11 +250,10 @@ struct PrepareBuildTests {
         let p = PrepareRig(rig)
         try rig.serveUbuntu()
         let run = try #require({ if case .held(let held) = ServeLock.shared(root: p.root) { return held }; return nil }())
-        let runners = (warmLeaveNoRoom ? ["u1", "u2"] : ["u1"]).map { PrepareRig.runner($0, caches: "[github]", guest: "linux", source: "noble") }
+        let entries = (warmLeaveNoRoom ? ["u1", "u2"] : ["u1"]).map { PrepareRig.entry($0, caches: "[github]", guest: "linux", source: "noble") }
         let config = try Config.load(path: writeTempFile(contents: """
             host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }
-            runners:
-            \(runners.joined(separator: "\n"))
+            \(PrepareRig.sections(entries))
             """).path)
         var prepare = p.prepare(config)
         prepare.host = HostFacts(physicalMb: 65_536, cores: 16)
@@ -294,7 +295,7 @@ struct PrepareBuildTests {
         try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).write(to: other.appendingPathComponent("config.json"))
         rig.host.place("by-hand", running: true)
         let p = PrepareRig(rig)
-        let config = try p.config(runners: [PrepareRig.runner("l", caches: "[github]", guest: "linux", source: "noble")])
+        let config = try p.config(entries: [PrepareRig.entry("l", caches: "[github]", guest: "linux", source: "noble")])
         var prepare = p.prepare(config)
         prepare.host = HostFacts(physicalMb: 10_240, cores: 8)
 
@@ -347,16 +348,16 @@ struct PrepareBuildTests {
         let p = PrepareRig(rig)
         let warm = WarmRecords.directory(stateDirectory: p.stateDirectory)
         try StateFile.prepare(warm, privateParent: true)
-        for vm in ["a", "b"] {
+        for vm in ["a-1", "b-1"] {
             try writeWarmRecord(warmRecord(vm: vm, name: "\(vm)-0a1b2"), in: warm)
             rig.host.place(vm, running: true)
         }
 
-        let summary = try await p.prepare(try p.config(runners: [PrepareRig.runner("a"), PrepareRig.runner("b")])).run()
+        let summary = try await p.prepare(try p.config(entries: [PrepareRig.entry("a"), PrepareRig.entry("b")])).run()
 
         #expect(summary == .init(left: 2) && summary.exitCode == 75)
-        #expect(rig.lines.count("prepare: a and b are VMs a stopped sand run left running, so no builder can boot; sand destroy removes them, or the next sand run takes them over") == 1)
-        #expect(rig.host.isRunning("a") && rig.host.isRunning("b"))
+        #expect(rig.lines.count("prepare: a-1 and b-1 are VMs a stopped sand run left running, so no builder can boot; sand destroy removes them, or the next sand run takes them over") == 1)
+        #expect(rig.host.isRunning("a-1") && rig.host.isRunning("b-1"))
     }
 
     // MARK: A run that waits to serve
@@ -396,7 +397,7 @@ struct PrepareBuildTests {
             try await Task.sleep(for: .seconds(60))
             return succeeded()
         } }
-        let config = try p.config(runners: [PrepareRig.runner("a", caches: "[github]")])
+        let config = try p.config(entries: [PrepareRig.entry("a", caches: "[github]")])
         let prepare = p.prepare(config)
         let running = Task { try await prepare.run() }
         try await waitUntil("the python step") { reached.get }

@@ -10,10 +10,10 @@ struct ToolCacheDoctorTests {
         let config = try Config.load(path: writeTempFile(contents: """
             host: { caches: { tools: \(rig.toolsRoot)\(token.map { ", dotComTokenPath: \($0)" } ?? "") } }
             toolCaches: { github: \(caches) }
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden }, toolCaches: [github] } }
+            script:
+              - { name: slot, runnerType: box, run: ./job.sh }
             """).path)
         let doctor = ToolCacheDoctor(
             disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1_000_000_000_000 },
@@ -33,10 +33,10 @@ struct ToolCacheDoctorTests {
         try lock.write(to: rig.files.lockFile)
         let config = try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: box, vm: { source: { type: local, name: golden }, toolCaches: [github] } }
+            script:
+              - { name: slot, runnerType: box, run: ./job.sh }
             """).path)
         func issues(reserve: Int64) -> [String] {
             ToolCacheDoctor(
@@ -373,8 +373,8 @@ struct ToolCacheDoctorTests {
 
     // MARK: Linux
 
-    // A warm runners entry of noble, the rig's Ubuntu 24.04 image, that takes github, with noble's facts where doctor
-    // reads them.
+    // A script entry that keeps one VM of noble, the rig's Ubuntu 24.04 image, warm on a type that takes github, with
+    // noble's facts where doctor reads them.
     private func linuxReport(_ rig: CycleRig, os: String? = "ubuntu 24.04", sudo: Bool? = true, hostOSBuild: String = "25A1") throws -> (lines: [String], issues: [ConfigValidationIssue]) {
         try rig.serveUbuntu(os: os, sudo: sudo)
         try rig.copyFacts(of: CycleRig.noble, to: rig.root.deletingLastPathComponent())
@@ -388,10 +388,10 @@ struct ToolCacheDoctorTests {
     private func linuxConfig(_ rig: CycleRig) throws -> Config {
         try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-              - name: u1
-                vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: u1-vm, vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] } }
+            script:
+              - { name: u1, runnerType: u1-vm, run: ./job.sh }
             """).path)
     }
 

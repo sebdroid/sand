@@ -16,9 +16,15 @@ extension ConfigEnum {
     }
 }
 
+struct RunnersSectionRemoved: Error, Equatable {
+    static let message = "runners is no longer read: move each entry to a runner type with a github or script entry, then remove the runners section. docs/moving-from-runners.md in the sand repository shows how."
+}
+
 extension Config {
     static func describeLoadError(_ error: Error) -> String {
         switch error {
+        case is RunnersSectionRemoved:
+            return RunnersSectionRemoved.message
         case let error as DecodingError:
             switch error {
             case let .keyNotFound(key, context):

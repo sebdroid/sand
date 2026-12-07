@@ -46,9 +46,9 @@ private func timedFromStart<T: Sendable>(
     @Test func keyFromACommandSignsATokenThatVerifies() async throws {
         let key = try generateRSAKey()
         let command = try catting(key.pem)
-        let keys = try await loadAppKeys([githubRunner(name: "mac-1", privateKeyCommand: command)])
-        let github = try #require(githubRunner(name: "mac-1", privateKeyCommand: command).provisioner.github)
-        let token = try GitHubAuth(app: .appId(1), key: #require(keys.holder(for: github))).token(now: Date())
+        let config = try ConfigYAML.load(ConfigYAML.githubWarm(key: "privateKeyCommand: \(ConfigYAML.list(command))"))
+        let keys = try await loadAppKeys(config)
+        let token = try GitHubAuth(app: .appId(1), key: #require(keys.holder(for: config.github[0].privateKeySource))).token(now: Date())
         #expect(try jwtVerifies(token, with: key.publicKey))
     }
 
@@ -205,29 +205,32 @@ private func timedFromStart<T: Sendable>(
         #expect(output == "op://Infra/GitHub App/private key|$HOME|~/x")
     }
 
-    @Test func runnersWithTheSameCommandRunItOnce() async throws {
+    @Test func entriesWithTheSameCommandRunItOnce() async throws {
         let key = try generateRSAKey()
         let pem = try writeTempFile(contents: key.pem, suffix: ".pem")
         let counter = try writeTempFile(contents: "", suffix: ".count")
         let command = ["/bin/sh", "-c", "echo run >> \"$1\"; /bin/cat \"$2\"", "sh", counter.path, pem.path]
-        let runners = [githubRunner(name: "mac-1", privateKeyCommand: command), githubRunner(name: "mac-2", privateKeyCommand: command)]
-        let keys = try await loadAppKeys(runners)
+        let config = try ConfigYAML.load(ConfigYAML.githubPair(key: "privateKeyCommand: \(ConfigYAML.list(command))"))
+        let keys = try await loadAppKeys(config)
         #expect(try String(contentsOf: counter, encoding: .utf8) == "run\n")
-        let first = try #require(runners[0].provisioner.github.flatMap { keys.holder(for: $0) })
-        let second = try #require(runners[1].provisioner.github.flatMap { keys.holder(for: $0) })
+        let first = try #require(keys.holder(for: config.github[0].privateKeySource))
+        let second = try #require(keys.holder(for: config.github[1].privateKeySource))
         #expect(first === second)
     }
 
-    @Test func sharedCommandFailureNamesEveryRunner() async {
-        let command = ["/bin/sh", "-c", "echo nope >&2; exit 44"]
-        let runners = [
-            githubRunner(name: "mac-1", privateKeyCommand: command),
-            githubRunner(name: "mac-2", privateKeyCommand: command),
-            githubRunner(name: "mac-3", privateKeyCommand: command)
-        ]
+    @Test func sharedCommandFailureNamesEveryEntry() async throws {
+        let key = "privateKeyCommand: \(ConfigYAML.list(["/bin/sh", "-c", "echo nope >&2; exit 44"]))"
+        let config = try ConfigYAML.load("""
+            runnerTypes:
+              - { name: box, vm: \(ConfigYAML.golden) }
+            github:
+              - { name: one, appId: 1, \(key), organizations: [a] }
+              - { name: two, appId: 1, \(key), organizations: [b] }
+              - { name: three, appId: 1, \(key), organizations: [c] }
+            """)
         let failure = await #expect(throws: GitHubAppKeys.LoadFailure.self) {
-            _ = try await loadAppKeys(runners)
+            _ = try await loadAppKeys(config)
         }
-        #expect(failure?.description == "runner mac-1: provisioner.config.privateKeyCommand: /bin/sh exited with status 44 (it wrote 5 bytes to standard error, not shown) (also used by mac-2, mac-3)")
+        #expect(failure?.description == "github one: privateKeyCommand: /bin/sh exited with status 44 (it wrote 5 bytes to standard error, not shown) (also used by github two, github three)")
     }
 }

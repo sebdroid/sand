@@ -4,25 +4,14 @@ import Testing
 
 @Suite(.removesTemporaryFolders)
 struct ConfigKeysTests {
-    private let runner = """
-    runners:
-      - name: slot
-        vm:
-          source:
-            type: local
-            name: golden
-        provisioner:
-          type: script
-          config:
-            run: "true"
-    """
+    private let minimal = "script: []\n"
 
     private func issues(_ yaml: String) throws -> [ConfigValidationIssue] {
         try Config.load(path: writeTempFile(contents: yaml).path).keyIssues
     }
 
     @Test func unknownTopLevelKeyWarnsWithTheClosestName() throws {
-        let found = try issues(runner + "\ngihub: []\n")
+        let found = try issues(minimal + "\ngihub: []\n")
         #expect(found == [.init(severity: .warning, message: "unknown key 'gihub'; did you mean 'github'?")])
     }
 
@@ -31,54 +20,18 @@ struct ConfigKeysTests {
         x-mac: &mac
           type: local
           name: golden
-        runners:
-          - name: slot
+        runnerTypes:
+          - name: box
             vm:
               source: *mac
-            provisioner:
-              type: script
-              config:
-                run: "true"
+        script:
+          - { name: slot, runnerType: box, run: "true" }
         """
         #expect(try issues(yaml).isEmpty)
     }
 
-    @Test func unknownKeyInARunnersEntryWarns() throws {
-        let yaml = runner + "\n    stopafter: 1\n    bogus: true\n"
-        #expect(try issues(yaml) == [
-            .init(severity: .warning, message: "runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'bogus'."),
-        ])
-    }
-
-    @Test func keysBelowARunnersEntryWarnWithTheirPath() throws {
-        let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source: { type: local, name: golden, refrsh: 1h }
-              hardware: { ramGB: 8 }
-            provisioner:
-              type: script
-              config: { run: "true", rnu: x }
-            healthCheck: { command: "true", intervl: 5 }
-          - name: hub
-            vm: { source: { type: local, name: golden } }
-            provisioner:
-              type: github
-              config: { appId: 1, organization: ios, privateKeyPath: /k.pem, runnerName: hub, runnerGrup: ci }
-        """
-        #expect(try issues(yaml) == [
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.source.refrsh'; did you mean 'vm.source.refresh'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.hardware.ramGB'; did you mean 'vm.hardware.ramGb'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'provisioner.config.rnu'; did you mean 'provisioner.config.run'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'healthCheck.intervl'; did you mean 'healthCheck.interval'?"),
-            .init(severity: .warning, message: "runner hub: unknown key 'provisioner.config.runnerGrup'; did you mean 'provisioner.config.runnerGroup'?"),
-        ])
-    }
-
     @Test func unknownKeysInTheNewSectionsAreErrorsWithTheirPath() throws {
-        let yaml = runner + """
+        let yaml = minimal + """
 
         defaults:
           vm:
@@ -137,7 +90,7 @@ struct ConfigKeysTests {
     }
 
     @Test func mergedAnchorKeysCountAsWritten() throws {
-        let yaml = runner + """
+        let yaml = minimal + """
 
         x-work: &work
           appId: 42
@@ -150,7 +103,7 @@ struct ConfigKeysTests {
     }
 
     @Test func keysTheMappingSetsItselfHideTheMergedOnes() throws {
-        let yaml = runner + """
+        let yaml = minimal + """
 
         x-base: &base
           vm: { source: { type: oci, image: ghcr.io/acme/old:1 }, hardwre: { ramGb: 8 } }
@@ -166,12 +119,12 @@ struct ConfigKeysTests {
     }
 
     @Test func validatorReportsKeyIssuesFirst() throws {
-        let config = try Config.load(path: writeTempFile(contents: runner + "\ngithb: []\n").path)
+        let config = try Config.load(path: writeTempFile(contents: minimal + "\ngithb: []\n").path)
         #expect(ConfigValidator().validate(config).first == .init(severity: .warning, message: "unknown key 'githb'; did you mean 'github'?"))
     }
 
     @Test func suggestionsNeedACloseName() {
-        #expect(ConfigKeys.closest(to: "Runners", in: ConfigKeys.topLevel) == "runners")
+        #expect(ConfigKeys.closest(to: "Script", in: ConfigKeys.topLevel) == "script")
         #expect(ConfigKeys.closest(to: "runnerType", in: ConfigKeys.topLevel) == "runnerTypes")
         #expect(ConfigKeys.closest(to: "vms", in: ["vm", "name"]) == nil)
         #expect(ConfigKeys.closest(to: "zzz", in: ConfigKeys.topLevel) == nil)
@@ -198,18 +151,16 @@ struct ConfigKeysTests {
         runnerTypes:
           - name: ubuntu
             vm: { source: { type: local, name: ubuntu }, runnerCache: false }
-        runners:
           - name: slot
             vm:
               source: { type: local, name: golden }
               runnerCach: linked
               cache: { host: /tmp/sand-cache, share: true }
-            provisioner: { type: script, config: { run: "true" } }
         """
         #expect(try issues(yaml) == [
             .init(severity: .error, message: "defaults: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.runnerCach'; did you mean 'vm.runnerCache'?"),
-            .init(severity: .error, message: "runner slot: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+            .init(severity: .error, message: "runnerType slot: unknown key 'vm.runnerCach'; did you mean 'vm.runnerCache'?"),
+            .init(severity: .error, message: "runnerType slot: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
         ])
         #expect(try issues("host: { caches: { runners: /tmp/c } }") == [
             .init(severity: .error, message: "unknown key 'host.caches.runners'; did you mean 'host.caches.runner'?")
@@ -236,12 +187,6 @@ struct ConfigKeysTests {
                   - { runnerType: box, parkAfter: 2 }
             script:
               - { name: agent, runnerType: box, run: agent start, parkAfter: 5 }
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden } }
-                provisioner: { type: script, config: { run: "true" } }
-                parkAfter: 4
-                parkFor: 2h
             """)
 
         #expect(found == [

@@ -14,4 +14,4 @@ write_config "$config" "$runner"
 trap 'cleanup_dir "$workdir"' EXIT
 
 "$SAND_BIN" destroy --config "$config"
-wait_for_vm_absent "$runner" 60
+wait_for_vm_absent "${runner}-1" 60

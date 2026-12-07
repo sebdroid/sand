@@ -402,7 +402,8 @@ struct ToolCacheSlotTests {
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
             control: RunnerControl(), vmName: config.name, logLabel: config.name, logLevel: .critical, logSink: nil,
             sshRetryDelays: [0.01], sshWaitInterval: 0.001, macOSSlots: slots, memory: memory, hostDisk: hostDisk,
-            guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, drain: drain, leftovers: leftovers, budget: budget,
+            guestDetector: GuestOSDetector(tartHome: rig.tartHome), observer: observer, drain: drain, leftovers: leftovers,
+            budget: budget ?? config.stopAfter.map { RunBudget(limit: $0) },
             parking: parking
         )
     }
@@ -414,7 +415,7 @@ struct ToolCacheSlotTests {
         rig.host.onStart("./job.sh") { _ in
             ProcessHandle(waitAsync: { throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: "agent failed", command: ["ssh"]) }, terminate: {})
         }
-        let unit = ParkUnit.runner("slot")
+        let unit = ParkUnit.script("slot")
         let parks = TypeParks(rules: [unit: .standard], file: nil, logger: Logger(label: "sand.park", minimumLevel: .critical))
         let backoff = HeldSleeps()
         let drain = WarmDrainHandle(
@@ -529,12 +530,7 @@ struct ToolCacheSlotTests {
 
     private func destroy(_ rig: CycleRig, stateDirectory: URL, made: MadeRegistrations = MadeRegistrations()) async throws {
         let config = try Config.load(path: writeTempFile(contents: """
-            runners:
-              - name: slot
-                vm: { source: { type: local, name: golden }, toolCache: { image: \(rig.image), build: true } }
-                provisioner:
-                  type: github
-                  config: { appId: 1, organization: ios, privateKeyPath: /dev/null, runnerName: slot }
+            \(ConfigYAML.githubWarm(vm: "{ source: { type: local, name: golden }, toolCache: { image: \(rig.image), build: true } }"))
             """).path)
         try await Destroy.destroy(
             config: config, validationErrors: [], tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)),
@@ -590,22 +586,22 @@ struct ToolCacheSlotTests {
         let rig = try CycleRig()
         let stateDirectory = rig.root.deletingLastPathComponent()
         let warm = WarmRecords.directory(stateDirectory: stateDirectory)
-        let record = try writeWarmRecord(warmRecord(scope: .organization("ios")), in: warm)
-        let slot = WarmVMLock(directory: warm, vm: "slot")
+        let record = try writeWarmRecord(warmRecord(vm: "box-warm1", name: "box-0a1b2", scope: .organization("acme")), in: warm)
+        let slot = WarmVMLock(directory: warm, vm: "box-warm1")
         #expect(slot.acquire() == .acquired)
         defer { slot.release() }
         guard case .held(let held) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
             throw CancellationError()
         }
         defer { held.release() }
-        rig.host.place("slot", running: true)
+        rig.host.place("box-warm1", running: true)
         rig.host.place(rig.builderVM, running: true)
         let made = MadeRegistrations()
 
         await #expect(throws: DestroyError.runLocked(pid: getpid())) {
             try await destroy(rig, stateDirectory: stateDirectory, made: made)
         }
-        #expect(rig.host.isRunning("slot"))
+        #expect(rig.host.isRunning("box-warm1"))
         #expect(rig.host.isListed(rig.builderVM))
         #expect(FileManager.default.fileExists(atPath: record.path))
         #expect(made.apps.isEmpty)

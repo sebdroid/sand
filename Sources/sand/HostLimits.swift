@@ -179,7 +179,7 @@ enum MemoryText {
 // start line, sand validate and sand doctor.
 struct MemoryPlan {
     struct Entry {
-        // A runner type or runners entry name; for a warm VM, the VM's name.
+        // A runner type's name; for a warm VM, the VM's name.
         let name: String
         // What sand doctor lists it under: a warm VM of a runner type under its type, and a script entry's under the
         // entry, as the route table names them.
@@ -217,31 +217,19 @@ struct MemoryPlan {
         var serverLeft: [Int: Int] = [:]
         for (index, route) in routes.enumerated() where Config.serves(route.name, only: only) {
             routeLeft[index] = route.maxRunners.map { $0 - route.warm }
-            if case let .runnerType(type, server, _) = route.source {
-                if let cap = route.typeMaxRunners {
-                    typeLeft[type] = (typeLeft[type] ?? cap) - route.warm
-                }
-                if let cap = route.serverMaxRunners {
-                    serverLeft[server] = (serverLeft[server] ?? cap) - route.warm
-                }
+            if let cap = route.typeMaxRunners {
+                typeLeft[route.source.type] = (typeLeft[route.source.type] ?? cap) - route.warm
+            }
+            if let cap = route.serverMaxRunners {
+                serverLeft[route.source.server] = (serverLeft[route.source.server] ?? cap) - route.warm
             }
         }
         var entries: [(index: Int, entry: Entry)] = []
         for (index, route) in routes.enumerated() where Config.serves(route.name, only: only) && route.isOnDemand {
-            let vm: Config.VM?
-            let label: String
-            switch route.source {
-            case let .runnerType(type, _, _):
-                vm = types[type].vm
-                label = "type \(route.name)"
-            case let .runner(runner):
-                vm = config.runners[runner].vm
-                label = "runners entry \(route.name)"
-            }
-            guard let vm else {
+            guard let vm = types[route.source.type].vm else {
                 continue
             }
-            entries.append((index, Entry(name: route.name, group: route.name, label: label, size: detector.memoryMb(for: vm), image: vm.source.resolvedSource, macOS: route.guest != .linux, count: 0)))
+            entries.append((index, Entry(name: route.name, group: route.name, label: "type \(route.name)", size: detector.memoryMb(for: vm), image: vm.source.resolvedSource, macOS: route.guest != .linux, count: 0)))
         }
         // The largest first, as an upper bound on what the caps and the two macOS slots let run at once. A route that
         // never fits beside the warm VMs runs nothing.
@@ -253,21 +241,16 @@ struct MemoryPlan {
                 continue
             }
             let route = routes[index]
-            var bounds = [routeLeft[index]]
-            if case let .runnerType(type, server, _) = route.source {
-                bounds += [typeLeft[type], serverLeft[server]]
-            }
-            let capped = bounds.compactMap { $0 }
+            let (type, server) = (route.source.type, route.source.server)
+            let capped = [routeLeft[index], typeLeft[type], serverLeft[server]].compactMap { $0 }
             var count = capped.isEmpty ? (entry.macOS ? Int.max : 0) : max(0, capped.min() ?? 0)
             if entry.macOS {
                 count = min(count, max(0, slotsLeft))
                 slotsLeft -= count
             }
             routeLeft[index] = routeLeft[index].map { $0 - count }
-            if case let .runnerType(type, server, _) = route.source {
-                typeLeft[type] = typeLeft[type].map { $0 - count }
-                serverLeft[server] = serverLeft[server].map { $0 - count }
-            }
+            typeLeft[type] = typeLeft[type].map { $0 - count }
+            serverLeft[server] = serverLeft[server].map { $0 - count }
             entries[position].entry.count = count
         }
         onDemand = entries.map(\.entry)
@@ -305,12 +288,7 @@ struct MemoryPlan {
     }
 
     static func vm(of route: RunnerRoute, config: Config) -> Config.VM? {
-        switch route.source {
-        case let .runnerType(type, _, _):
-            return config.resolvedRunnerTypes[type].vm
-        case let .runner(index):
-            return config.runners[index].vm
-        }
+        config.resolvedRunnerTypes[route.source.type].vm
     }
 
     var warmMb: Int {
@@ -518,10 +496,7 @@ struct CorePlan {
         warm = RunPlan(config: config, only: only, guest: guest).memoryReservers(guest: guest).map { ($0.config.name, detector.cpuCount(for: $0.config.vm)) }
         var seen = Set<String>()
         types = config.routes(guest: guest).filter { Config.serves($0.name, only: only) && $0.isOnDemand && seen.insert($0.name).inserted }.compactMap { route in
-            MemoryPlan.vm(of: route, config: config).map { vm in
-                let label = if case .runner = route.source { "runners entry \(route.name)" } else { "type \(route.name)" }
-                return (label, detector.cpuCount(for: vm))
-            }
+            MemoryPlan.vm(of: route, config: config).map { vm in ("type \(route.name)", detector.cpuCount(for: vm)) }
         }
     }
 

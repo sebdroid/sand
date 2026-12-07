@@ -63,8 +63,15 @@ private func runner(_ name: String, _ source: Config.VMSource) -> Config.RunnerC
     return Config.RunnerConfig(name: name, vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
 }
 
-private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
+// Each type gets a script entry of its own, so every type keeps a VM warm.
+private func issues(_ types: [(name: String, source: String)]) throws -> [ConfigValidationIssue] {
+    let yaml = "runnerTypes:\n" + types.map { "  - { name: \($0.name), vm: { source: \($0.source) } }\n" }.joined()
+        + "script:\n" + types.map { "  - { name: \($0.name)-slot, runnerType: \($0.name), run: \"true\" }\n" }.joined()
+    return ConfigValidator().validate(try Config.load(data: Data(yaml.utf8)))
+}
+
+private func ociText(refresh: String?) -> String {
+    "{ type: oci, image: \(image)" + (refresh.map { ", refresh: \($0)" } ?? "") + " }"
 }
 
 private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
@@ -78,7 +85,7 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
         imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil,
-        parking: ending.parking, parkEndsRun: ending.parkEndsRun
+        budget: RunBudget(limit: 1), parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
     #expect(await firstFailure(slot)?.hasPrefix("clone: ") == true)
     return await fake.calls
@@ -109,24 +116,22 @@ private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     #expect(await fake.count("pull") == 2)
 }
 
-@Test(.removesTemporaryFolders) func unsetRefreshOnALocalSourceDoesNotWarn() {
-    let unset = Config.VMSource(type: .local, image: nil, name: "golden", refresh: nil)
-    #expect(issues([runner("slot", unset)]).isEmpty)
-    #expect(ImageRefreshCoordinator(sources: [unset]) == nil)
-    let explicit = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "1h")
-    #expect(issues([runner("slot", explicit)]) == [
-        .init(severity: .warning, message: "runner slot: vm.source.refresh only applies to oci sources and is ignored for local sources."),
+@Test(.removesTemporaryFolders) func unsetRefreshOnALocalSourceDoesNotWarn() throws {
+    #expect(try issues([("slot", "{ type: local, name: golden }")]).isEmpty)
+    #expect(ImageRefreshCoordinator(sources: [Config.VMSource(type: .local, image: nil, name: "golden", refresh: nil)]) == nil)
+    #expect(try issues([("slot", "{ type: local, name: golden, refresh: 1h }")]) == [
+        .init(severity: .warning, message: "runnerType slot: vm.source.refresh only applies to oci sources and is ignored for local sources."),
     ])
 }
 
-@Test(.removesTemporaryFolders) func unsetRefreshNextToAnHourlyRunnerDoesNotWarn() {
-    #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: "1h"))]).isEmpty)
-    #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: "60m"))]).isEmpty)
+@Test(.removesTemporaryFolders) func unsetRefreshNextToAnHourlyRunnerDoesNotWarn() throws {
+    #expect(try issues([("a", ociText(refresh: nil)), ("b", ociText(refresh: "1h"))]).isEmpty)
+    #expect(try issues([("a", ociText(refresh: nil)), ("b", ociText(refresh: "60m"))]).isEmpty)
 }
 
 @Test(.removesTemporaryFolders, arguments: ["1d", "never"])
-func unsetRefreshNextToADifferentValueWarns(other: String) {
-    #expect(issues([runner("a", oci(refresh: nil)), runner("b", oci(refresh: other))]) == [
+func unsetRefreshNextToADifferentValueWarns(other: String) throws {
+    #expect(try issues([("a", ociText(refresh: nil)), ("b", ociText(refresh: other))]) == [
         .init(
             severity: .warning,
             message: "runners sharing image \(image) set different vm.source.refresh values (a: 1h, b: \(other)); they share one schedule, so the most frequent one applies to all of them."

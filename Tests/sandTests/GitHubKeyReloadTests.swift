@@ -81,7 +81,7 @@ private final class ReloadLogLines: @unchecked Sendable {
 }
 
 private func holder(initial: SecKey, source: FakeKeySource, interval: Duration = .seconds(300)) -> GitHubAppKeyHolder {
-    GitHubAppKeyHolder(source: .command(["/bin/echo"]), key: initial, setting: "provisioner.config.privateKeyCommand", minimumReloadInterval: interval) { _ async throws(GitHubAppKeyError) in
+    GitHubAppKeyHolder(source: .command(["/bin/echo"]), key: initial, setting: "privateKeyCommand", minimumReloadInterval: interval) { _ async throws(GitHubAppKeyError) in
         try await source.load()
     }
 }
@@ -118,7 +118,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
             "/orgs/org/actions/runners/registration-token"
         ])
         #expect(log.all.map(\.0) == [.info])
-        #expect(log.all.first?.1 == "GitHub rejected the App token (401); loaded a new key from provisioner.config.privateKeyCommand")
+        #expect(log.all.first?.1 == "GitHub rejected the App token (401); loaded a new key from privateKeyCommand")
     }
 
     @Test func concurrentRejectionsShareOneReload() async throws {
@@ -149,7 +149,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         #expect(error.map(isUnauthorized) == true)
         #expect(source.callCount == 1)
         #expect(log.all.map(\.0) == [.warning])
-        #expect(log.all.first?.1 == "GitHub rejected the App token (401); provisioner.config.privateKeyCommand gave the same key, so the key is not the cause")
+        #expect(log.all.first?.1 == "GitHub rejected the App token (401); privateKeyCommand gave the same key, so the key is not the cause")
     }
 
     @Test func failedReloadKeepsTheCurrentKeyAndLogsOneWarning() async throws {
@@ -165,7 +165,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         #expect(keys.current === initial)
         #expect(keys.currentGeneration == 0)
         #expect(log.all.map(\.0) == [.warning])
-        #expect(log.all.first?.1 == "GitHub rejected the App token (401) and loading the key again failed, so sand keeps the current key: provisioner.config.privateKeyCommand: /usr/local/bin/aws exited with status 255 (it wrote 80 bytes to standard error, not shown)")
+        #expect(log.all.first?.1 == "GitHub rejected the App token (401) and loading the key again failed, so sand keeps the current key: privateKeyCommand: /usr/local/bin/aws exited with status 255 (it wrote 80 bytes to standard error, not shown)")
     }
 
     @Test func keyIsLoadedAgainAtMostOnceEveryFiveMinutes() async throws {
@@ -194,7 +194,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         let rejected = keys.currentGeneration
         #expect(await keys.reload(rejectedGeneration: rejected).outcome == .replaced)
         let late = await keys.reload(rejectedGeneration: rejected)
-        #expect(late == GitHubAppKeyReloadResult(outcome: .replaced, ranHere: false, setting: "provisioner.config.privateKeyCommand"))
+        #expect(late == GitHubAppKeyReloadResult(outcome: .replaced, ranHere: false, setting: "privateKeyCommand"))
         #expect(late.logLine == nil)
         #expect(source.callCount == 1)
     }

@@ -33,7 +33,6 @@ func demandRoute(
         typeIndex: typeIndex,
         onDemand: onDemand,
         entry: entry,
-        runner: nil,
         title: "route \(index)",
         labels: labels,
         organizations: organizations,
@@ -282,14 +281,22 @@ struct JobRoutingTests {
     }
 
     @Test func routesComeOnlyFromRunnerTypesOfTheGivenEntries() throws {
-        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("fixtures")
-        let config = try Config.load(path: fixtures.appendingPathComponent("sample_runner_types_full_config.yml").path)
+        let config = try ConfigYAML.load("""
+            runnerTypes:
+              - { name: macos-26, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest } } }
+              - { name: ubuntu, vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }, maxRunners: 4 }
+            github:
+              - { name: dotcom, appId: 1, privateKeyPath: /dev/null, organizations: [my-org], runnerGroup: macos, offers: [macos-26, ubuntu] }
+              - { name: work, serverUrl: https://example.ghe.com, appId: 42, privateKeyPath: /dev/null, organizations: [ios, platform], offers: [macos-26, ubuntu] }
+            """)
         let all = config.routes()
-        #expect(all.contains { $0.source == .runner(0) })
 
         let both = DemandRoute.routes(config: config, entries: [0, 1], guest: { $0.guestOverride })
-        #expect(both.count == all.count - 1)
-        #expect(both.map(\.index) == Array(0..<(all.count - 1)))
+        #expect(both.map(\.index) == Array(all.indices))
+
+        let dotcom = DemandRoute.routes(config: config, entries: [0], guest: { $0.guestOverride })
+        #expect(!dotcom.isEmpty)
+        #expect(dotcom.allSatisfy { $0.entry == 0 && $0.organizations == ["my-org"] && $0.runnerGroup == "macos" })
 
         let work = DemandRoute.routes(config: config, entries: [1], guest: { $0.guestOverride })
         #expect(!work.isEmpty)

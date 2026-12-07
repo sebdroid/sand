@@ -14,7 +14,7 @@ extension Config {
     static func loadForCommand(_ snapshot: ConfigSnapshot) throws -> Config {
         do {
             return try load(data: snapshot.data)
-        } catch let error as DecodingError {
+        } catch where error is DecodingError || error is RunnersSectionRemoved {
             throw CommandFailure(problems: ["\(snapshot.path): \(describeLoadError(error))"])
         } catch {
             throw CommandFailure(problems: ["cannot read \(snapshot.path): \(fileErrorReason(error))"])

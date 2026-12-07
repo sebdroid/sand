@@ -17,20 +17,19 @@ printf 'key' >"$key_file"
 chmod 600 "$key_file"
 
 cat >"$config" <<EOF_CONFIG
-runners:
+runnerTypes:
   - name: ${runner}
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
-    provisioner:
-      type: github
-      config:
-        serverUrl: https://ghes.example.com/acme
-        appId: 1
-        organization: acme
-        privateKeyPath: ${key_file}
-        runnerName: ${runner}
+      guest: linux
+    maxRunners: 1
+github:
+  - serverUrl: https://ghes.example.com/acme
+    appId: 1
+    privateKeyPath: ${key_file}
+    organizations: [acme]
 EOF_CONFIG
 
 set +e
@@ -38,4 +37,4 @@ output=$("$SAND_BIN" validate --config "$config" 2>&1)
 status=$?
 set -e
 assert_eq 1 "$status"
-assert_match "provisioner.config.serverUrl must be the root of the instance without a path (got '/acme')" "$output"
+assert_match "github\[0\]: serverUrl must be the root of the instance without a path (got '/acme')" "$output"

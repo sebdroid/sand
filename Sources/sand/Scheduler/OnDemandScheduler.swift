@@ -728,8 +728,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         if let park = parked[route.parkUnit] {
             picked.parked = PickerPark(subject: "type \(route.typeName)", failures: park.failures, lastError: park.lastError, until: park.until)
         } else if let park = parked[route.listenUnit] {
-            let subject = "type \(route.typeName)" + (route.serverName.map { " on \($0)" } ?? "")
-            picked.parked = PickerPark(subject: subject, failures: park.failures, lastError: park.lastError, until: park.until)
+            picked.parked = PickerPark(subject: "type \(route.typeName) on \(route.serverName)", failures: park.failures, lastError: park.lastError, until: park.until)
         }
         if memory?.coreBudget != nil {
             picked.cores = environment.guestDetector.cpuCount(for: route.runnerConfig.vm)
@@ -1785,9 +1784,7 @@ private struct CapCounts {
     mutating func add(_ route: PickerRoute, _ amount: Int) {
         routes[route.index, default: 0] += amount
         types[route.type, default: 0] += amount
-        if let server = route.server {
-            servers[server, default: 0] += amount
-        }
+        servers[route.server, default: 0] += amount
     }
 
     // A Linux route with no cap never boots, so it never wants a poll either.
@@ -1797,7 +1794,7 @@ private struct CapCounts {
         }
         let routeRoom = route.maxRunners.map { routes[route.index, default: 0] < $0 } ?? true
         let typeRoom = route.typeMaxRunners.map { types[route.type, default: 0] < $0 } ?? true
-        let serverRoom = route.server.flatMap { server in route.serverMaxRunners.map { servers[server, default: 0] < $0 } } ?? true
+        let serverRoom = route.serverMaxRunners.map { servers[route.server, default: 0] < $0 } ?? true
         return routeRoom && typeRoom && serverRoom
     }
 }

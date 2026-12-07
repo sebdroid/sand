@@ -11,14 +11,13 @@ runner=$(unique_runner_name)
 config="$workdir/config.yml"
 log="$workdir/sand.log"
 
-# The script provisioner is the job: it marks which config booted the VM and runs for a while, so the reload
+# The script entry's command is the job: it marks which config booted the VM and runs for a while, so the reload
 # has a running job to wait for.
 write_reload_config() {
   local marker="$1"
   cat >"$config.tmp" <<EOF_CONFIG
-runners:
-  - name: ${runner}
-    stopAfter: null
+runnerTypes:
+  - name: ${runner}-vm
     vm:
       source:
         type: oci
@@ -30,16 +29,16 @@ runners:
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "${marker}" > /tmp/e2e_reload_marker
-          sleep 45
     healthCheck:
       command: "true"
       interval: 5
       delay: 1
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      echo "${marker}" > /tmp/e2e_reload_marker
+      sleep 45
 EOF_CONFIG
   mv "$config.tmp" "$config"
 }
@@ -62,7 +61,7 @@ line_number() {
 }
 
 cleanup() {
-  cleanup_runner "${sand_pid:-}" "$runner" "$config" "$workdir"
+  cleanup_runner "${sand_pid:-}" "${runner}-1" "$config" "$workdir"
 }
 trap cleanup EXIT
 
@@ -71,8 +70,8 @@ register_e2e_artifacts "$config" "$log"
 start_sand_run "$config" "$log" --watch-config
 pid_before=$sand_pid
 
-wait_for_vm_running "$runner" 180
-ip=$(vm_ip "$runner")
+wait_for_vm_running "${runner}-1" 180
+ip=$(vm_ip "${runner}-1")
 wait_for_vm_file "$ip" /tmp/e2e_reload_marker 120
 assert_eq "$(ssh_exec "$ip" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "first"
 
@@ -93,10 +92,10 @@ if [ -z "$finished" ] || [ -z "$restarted" ] || [ "$finished" -gt "$restarted" ]
   fail "the job did not finish before the restart"
 fi
 
-wait_for_vm_running "$runner" 180
-ip=$(vm_ip "$runner")
+wait_for_vm_running "${runner}-1" 180
+ip=$(vm_ip "${runner}-1")
 wait_for_vm_file "$ip" /tmp/e2e_reload_marker 120
 assert_eq "$(ssh_exec "$ip" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "second"
 
 stop_process "$sand_pid" TERM 60
-wait_for_vm_stopped_or_absent "$runner" 180
+wait_for_vm_stopped_or_absent "${runner}-1" 180

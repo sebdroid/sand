@@ -129,9 +129,6 @@ actor Drain: ReloadDrain {
 
     func completedRuns() async -> [String: Int] {
         var runs: [String: Int] = [:]
-        for handle in handles {
-            runs[handle.label] = await handle.completedRuns
-        }
         for (key, budget) in budgets {
             runs[key] = await budget.finished
         }
@@ -188,7 +185,6 @@ actor WarmDrainHandle {
     private(set) var phase: Phase = .idle
     private(set) var draining = false
     private(set) var purpose = DrainPurpose.reload
-    private(set) var completedRuns: Int
     private var parked: CheckedContinuation<Void, Error>?
 
     private var kind: WarmRegistrationKind?
@@ -217,7 +213,6 @@ actor WarmDrainHandle {
         control: RunnerControl,
         registrations: RunnerRegistrations?,
         registrationScope: (apiURL: String, app: GitHubApp, scope: RunnerScope)?,
-        completedRuns: Int = 0,
         leftovers: WarmLeftovers? = nil,
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
@@ -228,7 +223,6 @@ actor WarmDrainHandle {
         self.registrations = registrations
         self.registrationScope = registrationScope
         self.leftovers = leftovers
-        self.completedRuns = completedRuns
         self.clock = clock
         self.sleep = sleep
         self.logger = logger
@@ -330,10 +324,7 @@ actor WarmDrainHandle {
         drainedMark && lastJobSign == nil && !jobHeld
     }
 
-    func iterationFinished(counted: Bool) {
-        if counted {
-            completedRuns += 1
-        }
+    func iterationFinished() {
         iteration += 1
         kind = nil
         runnerName = nil

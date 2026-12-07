@@ -28,16 +28,6 @@ import Yams
         #expect(found.summary == "runner types added xl; removed linux; changed mac.")
     }
 
-    @Test func runnersEntriesAreNamedAndUnnamedOnesByPosition() {
-        let old = """
-            runners:
-              - { name: slot, vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: "true" } }, stopAfter: 1 }
-              - { name: "", vm: { source: { type: local, name: golden } }, provisioner: { type: script, config: { run: "true" } }, stopAfter: 1 }
-            """
-        let new = old.replacingOccurrences(of: "stopAfter: 1", with: "stopAfter: 2")
-        #expect(change(old, new).runners.changed == ["slot", "runner2"])
-    }
-
     @Test func serversAreNamedByNameThenServerUrlThenGithubDotCom() {
         let old = """
             github:
@@ -102,12 +92,14 @@ import Yams
     }
 
     @Test func aCommentALayoutChangeOrAnXKeyIsNoChange() {
-        let old = "runners:\n  - name: slot\n    vm: { source: { type: local, name: golden } }\n    provisioner: { type: script, config: { run: \"true\" } }\n"
+        let old = "runnerTypes:\n  - name: box\n    vm: { source: { type: local, name: golden } }\nscript:\n  - name: slot\n    runnerType: box\n    run: \"true\"\n"
         let new = """
             # the slot runner
             x-note: { anything: [1, 2] }
-            runners:
-              - { name: "slot", provisioner: { config: { run: "true" }, type: script }, vm: { source: { name: golden, type: local } } } # one run
+            runnerTypes:
+              - { vm: { source: { name: golden, type: local } }, name: "box" }
+            script:
+              - { run: "true", runnerType: box, name: "slot" } # one run
 
             """
         #expect(change(old, new).isEmpty)
@@ -144,7 +136,7 @@ import Yams
     func everyKeyOfAScriptEntryCountsAsAChangeToIt(_ edit: (String, String)) {
         let found = change(Self.script, Self.script.replacingOccurrences(of: edit.0, with: edit.1))
         #expect(!found.isEmpty)
-        #expect(found.runnerTypes.isEmpty && found.runners.isEmpty && found.servers.isEmpty)
+        #expect(found.runnerTypes.isEmpty && found.servers.isEmpty)
         #expect(found.script.changed == ["pool"] || found.script.added == ["pool2"], "\(found)")
     }
 
@@ -225,8 +217,8 @@ import Yams
     }
 
     @Test func aConfigThatDoesNotLoadIsAChange() {
-        #expect(change("runners: [\n", "runners: []\n").summary == "the content changed")
-        #expect(!change("runners: [\n", "runners: []\n").isEmpty)
+        #expect(change("script: [\n", "script: []\n").summary == "the content changed")
+        #expect(!change("script: [\n", "script: []\n").isEmpty)
     }
 }
 
@@ -352,46 +344,6 @@ import Yams
             appId: 42
             privateKeyCommand: [/usr/local/bin/key, work]
             organizations: [ios]
-        runners:
-          - name: mac-burst
-            vm:
-        \(vm(indent: 6))
-            provisioner:
-              type: github
-              config:
-                appId: 7
-                clientId: Iv1.def
-                organization: other-org
-                repository: tool
-                privateKeyPath: /tmp/other.pem
-                privateKeyCommand: [/usr/local/bin/key, other]
-                runnerName: mac-burst
-                extraLabels: [burst]
-                runnerGroup: burst
-                serverUrl: https://github.com
-                registration: jit
-            preRun: echo burst
-            postRun: echo burst done
-            stopAfter: 3
-            healthCheck: \(healthCheck)
-            warm: 1
-            maxRunners: 2
-            idleTimeout: 5m
-            parkAfter: 5
-            parkFor: 2h
-          - name: scripted
-            vm:
-        \(vm(indent: 6))
-            provisioner: { type: script, config: { run: echo hello } }
-            preRun: echo scripted
-            postRun: echo scripted done
-            stopAfter: 1
-            healthCheck: \(healthCheck)
-            warm: 1
-            maxRunners: 1
-            idleTimeout: 5m
-            parkAfter: never
-            parkFor: reload
         script:
           - name: pool
             runnerType: ubuntu
@@ -428,8 +380,6 @@ import Yams
         "runnerTypes": leaves(ConfigKeys.runnerType, [.key("runnerTypes"), .index(0)]),
         "github": leaves(ConfigKeys.githubServer, [.key("github"), .index(0)]).filter { $0.last?.description != ".overrides" }
             + leaves(ConfigKeys.override, [.key("github"), .index(0), .key("overrides"), .index(0)]),
-        "runners": leaves(ConfigKeys.runnerEntry(provisionerType: "github"), [.key("runners"), .index(0)])
-            + leaves(ConfigKeys.runnerEntry(provisionerType: "script"), [.key("runners"), .index(1)]),
         "script": leaves(ConfigKeys.scriptEntry, [.key("script"), .index(0)]),
         "host": leaves(ConfigKeys.host, [.key("host")]) + hostResources.map { [.key("host"), .key($0)] },
         "toolCaches": leaves(.dictionary(ConfigKeys.toolCache), [.key("toolCaches")]),
@@ -573,7 +523,7 @@ import Yams
 
     static let enumWords = Config.VMSource.SourceType.allCases.map(\.rawValue) + Config.Display.Unit.allCases.map(\.rawValue)
         + Config.DirectoryMount.Mode.allCases.map(\.rawValue) + Config.SSH.Verify.allCases.map(\.rawValue)
-        + Config.Provisioner.ProvisionerType.allCases.map(\.rawValue) + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
+        + GitHubProvisionerConfig.Registration.allCases.map(\.rawValue)
         + RunnerCacheMode.allCases.map(\.configText) + LiveCheck.allCases.map(\.rawValue) + [HostResource<HostConfig.Memory>.unlimitedText]
         + ["7", "true", "false", "x", "45s"]
 
@@ -603,7 +553,6 @@ import Yams
         #expect(config.toolCaches.entries == ["dotnet": .defined(every), "github": .empty])
         #expect(config.defaults?.vm?.toolCaches == ["dotnet", "github"])
         #expect(config.runnerTypes.first?.vm?.toolCaches == ["dotnet", "github"])
-        #expect(config.runners.map(\.vm.toolCaches) == [["dotnet", "github"], ["dotnet", "github"]])
         #expect(Self.sections["toolCaches"]?.count == 14)
     }
 

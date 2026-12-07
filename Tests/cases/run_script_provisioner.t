@@ -12,9 +12,9 @@ config="$workdir/config.yml"
 write_config "$config" "$runner"
 
 cleanup() {
-  cleanup_runner "" "$runner" "$config" "$workdir"
+  cleanup_runner "" "${runner}-1" "$config" "$workdir"
 }
 trap cleanup EXIT
 
 run_with_timeout "$SAND_E2E_TIMEOUT_SEC" "$SAND_BIN" run --config "$config"
-wait_for_vm_stopped_or_absent "$runner" 180
+wait_for_vm_stopped_or_absent "${runner}-1" 180

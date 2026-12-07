@@ -14,7 +14,7 @@ actor RunBudget {
         self.finished = finished
     }
 
-    // What a reload hands over for a runner type's count, next to the labels of runners entries.
+    // What a reload hands over for a runner type's count.
     static func key(runnerType name: String) -> String {
         "runnerType \(name)"
     }

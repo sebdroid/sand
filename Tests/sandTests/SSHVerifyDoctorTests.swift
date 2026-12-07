@@ -27,56 +27,43 @@ private final class VersionRunner: ProcessRunning, @unchecked Sendable {
 
 @Suite(.removesTemporaryFolders)
 struct SSHVerifyDoctorTests {
-    private func config(runners: [(String, String?)], types: [(String, String?)] = []) throws -> Config {
-        var yaml = "runners:\n"
-        for (name, verify) in runners {
+    private func config(_ types: [(String, String?)]) throws -> Config {
+        var yaml = "runnerTypes:\n"
+        for (name, verify) in types {
             yaml += """
               - name: \(name)
                 vm:
                   source: { type: local, name: golden }
                   ssh: { \(verify.map { "verify: \($0)" } ?? "user: admin") }
-                provisioner: { type: script, config: { run: run.sh } }
 
             """
-        }
-        if !types.isEmpty {
-            yaml += "runnerTypes:\n"
-            for (name, verify) in types {
-                yaml += """
-                  - name: \(name)
-                    vm:
-                      source: { type: local, name: golden }
-                      ssh: { \(verify.map { "verify: \($0)" } ?? "user: admin") }
-
-                """
-            }
         }
         return try Config.load(data: Data(yaml.utf8))
     }
 
     @Test func aConfigWithVerifyOffEverywhereNeedsNoTartCheck() throws {
-        let config = try config(runners: [("a", "off")], types: [("mac", "off")])
+        let config = try config([("a", "off"), ("mac", "off")])
         #expect(!SSHVerifyCheck.needsTart(config))
         #expect(SSHVerifyCheck.issues(config: config, tartVersion: nil).isEmpty)
     }
 
     @Test(arguments: ["2.27.3", "2.42.0", "3.0", "2.28.0\n"])
     func aTartWithAWorkingExecPasses(version: String) throws {
-        let config = try config(runners: [("a", "required"), ("b", nil)])
+        let config = try config([("a", "required"), ("b", nil)])
         #expect(SSHVerifyCheck.needsTart(config))
         #expect(SSHVerifyCheck.issues(config: config, tartVersion: version).isEmpty)
     }
 
     @Test func anOldTartIsAWarningWhenEveryEntryFallsBack() throws {
-        let config = try config(runners: [("a", nil), ("b", "off")], types: [("mac", "auto")])
+        let config = try config([("a", nil), ("b", "off"), ("mac", "auto")])
         #expect(SSHVerifyCheck.issues(config: config, tartVersion: "2.27.2") == [.init(
             severity: .warning,
-            message: "vm.ssh.verify: auto (runner a, runnerType mac) runs its setup with tart exec, which needs Tart 2.27.3 or later, but Tart 2.27.2 is older; each of their VMs will fall back to password login without a host key check."
+            message: "vm.ssh.verify: auto (runnerType a, runnerType mac) runs its setup with tart exec, which needs Tart 2.27.3 or later, but Tart 2.27.2 is older; each of their VMs will fall back to password login without a host key check."
         )])
     }
 
     @Test func anOldTartIsAnErrorWhenAnEntryRequiresTheSetup() throws {
-        let config = try config(runners: [("a", nil)], types: [("mac", "required")])
+        let config = try config([("a", nil), ("mac", "required")])
         #expect(SSHVerifyCheck.issues(config: config, tartVersion: "2.20.0") == [.init(
             severity: .error,
             message: "vm.ssh.verify: required (runnerType mac) runs its setup with tart exec, which needs Tart 2.27.3 or later, but Tart 2.20.0 is older; their VMs will not start."
@@ -84,7 +71,7 @@ struct SSHVerifyDoctorTests {
     }
 
     @Test func aVersionSandCannotReadCountsAsTooOld() throws {
-        let config = try config(runners: [("a", "required")])
+        let config = try config([("a", "required")])
         let unreadable = SSHVerifyCheck.issues(config: config, tartVersion: "dev-build")
         #expect(unreadable.map(\.severity) == [.error])
         #expect(unreadable.first?.message.contains("but tart --version printed 'dev-build', which sand cannot compare;") == true)
@@ -112,12 +99,8 @@ struct SSHVerifyDoctorTests {
 
     @Test func doctorChecksTartOnlyForAConfigThatUsesTheGuestAgent() async throws {
         func doctor(_ verify: String, version: String) async throws -> (issues: [ConfigValidationIssue], lines: [String], calls: [[String]]) {
-            let path = try writeTempFile(contents: """
-                runners:
-                  - name: a
-                    vm: { source: { type: local, name: golden }, ssh: { verify: \(verify) } }
-                    provisioner: { type: script, config: { run: run.sh } }
-                """, suffix: ".yml").path
+            let vm = "{ source: { type: local, name: golden }, ssh: { verify: \(verify) } }"
+            let path = try writeTempFile(contents: ConfigYAML.script(vm: vm, run: "run.sh"), suffix: ".yml").path
             let runner = VersionRunner(.success(succeeded(version + "\n")))
             var lines: [String] = []
             let issues = await SSHVerifyCheck.doctor(configPath: path, runner: runner) { lines.append($0) }

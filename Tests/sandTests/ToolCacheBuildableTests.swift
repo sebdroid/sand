@@ -6,22 +6,18 @@ import Testing
 struct ToolCacheBuildableTests {
     private static let host = HostFacts(physicalMb: 65_536, cores: 16)
 
-    // Warm runners entries that take the rig's github image, each one warm VM, and an on-demand type beside them.
+    // Script entries on types that take the rig's github image, each one warm VM, and an on-demand type beside them.
     private func config(_ rig: CycleRig, warm: [String] = ["a", "b"], linux: [String] = [], onDemandOnly: Bool = false) throws -> Config {
-        let entry = { (name: String, guest: String) in
-            """
-              - name: \(name)
-                vm: { source: { type: local, name: golden }, guest: \(guest), toolCaches: [\(onDemandOnly ? "" : "github")] }
-                provisioner: { type: script, config: { run: ./job.sh } }
-            """
-        }
+        let named = warm.map { ($0, "macos") } + linux.map { ($0, "linux") }
+        let caches = onDemandOnly ? "" : "github"
         return try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-            \((warm.map { entry($0, "macos") } + linux.map { entry($0, "linux") }).joined(separator: "\n"))
             runnerTypes:
               - name: od
                 vm: { source: { type: local, name: golden }, toolCaches: [github] }
+            \(named.map { "  - { name: \($0.0)-vm, vm: { source: { type: local, name: golden }, guest: \($0.1), toolCaches: [\(caches)] } }" }.joined(separator: "\n"))
+            script:
+            \(named.map { "  - { name: \($0.0), runnerType: \($0.0)-vm, run: ./job.sh }" }.joined(separator: "\n"))
             \(SchedulerFixture.defaultGitHub)
             """).path)
     }
@@ -30,7 +26,7 @@ struct ToolCacheBuildableTests {
         ToolCacheBuilds.unbuildable(config: config, only: [], guest: { $0.guestOverride }, facts: rig.facts, detector: GuestOSDetector(tartHome: rig.tartHome), host: Self.host, now: now)
     }
 
-    private static func noImage(_ names: String = "runner a, runner b") -> String {
+    private static func noImage(_ names: String = "script a, script b") -> String {
         "tool cache github has no image for macOS and cannot be built while sand serves this config: the warm macOS runners (\(names), 2 VMs) hold both macOS slots, and a build never takes a warm runner's slot. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count by one."
     }
 
@@ -46,13 +42,12 @@ struct ToolCacheBuildableTests {
         let rig = try CycleRig()
         let config = try Config.load(path: writeTempFile(contents: """
             \(rig.hostCaches)
-            runners:
-              - name: a
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
-              - name: b
-                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [] }
-                provisioner: { type: script, config: { run: ./job.sh } }
+            runnerTypes:
+              - { name: a-vm, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] } }
+              - { name: b-vm, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [] } }
+            script:
+              - { name: a, runnerType: a-vm, run: ./job.sh }
+              - { name: b, runnerType: b-vm, run: ./job.sh }
             """).path)
         #expect(unbuildable(rig, config).map(\.text) == [Self.noImage()])
     }
@@ -139,19 +134,14 @@ struct ToolCacheBuildableTests {
 
     // MARK: Linux
 
-    // Warm runners entries of noble, the rig's Ubuntu 24.04 image of 4 GB and 2 cores, that take github.
+    // Script entries u1, u2, ... on types of noble, the rig's Ubuntu 24.04 image of 4 GB and 2 cores, that take github.
     private func linuxConfig(_ rig: CycleRig, warm: Int, host: String) throws -> Config {
-        let runners = (1...warm).map { index in
-            """
-              - name: u\(index)
-                vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
-                provisioner: { type: script, config: { run: ./job.sh } }
-            """
-        }
-        return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, \(host) }\nrunners:\n\(runners.joined(separator: "\n"))\n".utf8))
+        let types = (1...warm).map { "  - { name: u\($0)-vm, vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] } }" }
+        let entries = (1...warm).map { "  - { name: u\($0), runnerType: u\($0)-vm, run: ./job.sh }" }
+        return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, \(host) }\nrunnerTypes:\n\(types.joined(separator: "\n"))\nscript:\n\(entries.joined(separator: "\n"))\n".utf8))
     }
 
-    private static let linuxNoMemory = "tool cache github has no image for Ubuntu 24.04 and cannot be built while sand serves this config: its builder needs 4.2 GB of memory, but the warm runners (runner u1, runner u2, 2 VMs) hold 8.4 of the 12 GB of memory for guests, and a build never takes a warm runner's room. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count."
+    private static let linuxNoMemory = "tool cache github has no image for Ubuntu 24.04 and cannot be built while sand serves this config: its builder needs 4.2 GB of memory, but the warm runners (script u1, script u2, 2 VMs) hold 8.4 of the 12 GB of memory for guests, and a build never takes a warm runner's room. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count."
 
     @Test func warmLinuxVMsThatLeaveTheBuilderNoMemoryGiveTheLinuxWarning() throws {
         let rig = try CycleRig()
@@ -166,7 +156,7 @@ struct ToolCacheBuildableTests {
         let rig = try CycleRig()
         try rig.serveUbuntu()
         #expect(unbuildable(rig, try linuxConfig(rig, warm: 2, host: "memory: unlimited, cores: { use: 4 }")).map(\.text) == [
-            "tool cache github has no image for Ubuntu 24.04 and cannot be built while sand serves this config: its builder needs 2 cores, but the warm runners (runner u1, runner u2, 2 VMs) hold 4 of the 4 cores for guests, and a build never takes a warm runner's room. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count.",
+            "tool cache github has no image for Ubuntu 24.04 and cannot be built while sand serves this config: its builder needs 2 cores, but the warm runners (script u1, script u2, 2 VMs) hold 4 of the 4 cores for guests, and a build never takes a warm runner's room. VMs boot without github and their setup actions download as before. To build it, stop sand, run sand prepare, and start sand again; or lower a warm count.",
         ])
         #expect(unbuildable(rig, try linuxConfig(rig, warm: 1, host: "memory: unlimited, cores: { use: 4 }")).isEmpty)
     }
