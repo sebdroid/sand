@@ -1,8 +1,9 @@
 import Darwin
 import Foundation
 
-// A short boot of an image whose macOS version sand does not know yet, before a tool cache's first build needs it: a
-// clone with no shares and no disks, the facts step every boot runs, then the clone is stopped and deleted.
+// A short boot of an image whose facts sand does not know yet, before a tool cache's build needs them: the macOS version
+// of a macOS image, and which Linux a Linux image runs, which names its tool cache images. A clone with no shares and
+// no disks, the facts step every boot runs, then the clone is stopped and deleted.
 struct ImageFactsBoot: Sendable {
     static let prefix = "sand-facts-"
 
@@ -57,11 +58,12 @@ struct ImageFactsBoot: Sendable {
         await coordinator.cleanup(reason: "facts boot ended")
         let facts = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector).flatMap { store.load($0) }
         let seconds = String(format: "%.0f", (ContinuousClock.now - started).seconds)
-        guard failure == nil, let facts, let version = facts.macOS else {
-            logger.warning("facts boot of image \(source) failed: \(failure ?? "the guest did not say its macOS version") (\(seconds)s); its first VM finds it out")
+        let linux = environment.guestDetector.guest(for: base.vm) == .linux
+        guard failure == nil, let facts, let system = linux ? facts.os : facts.macOS.map({ "macOS \($0)" }) else {
+            logger.warning("facts boot of image \(source) failed: \(failure ?? (linux ? "the guest did not say which Linux it runs" : "the guest did not say its macOS version")) (\(seconds)s); its first VM finds it out")
             return nil
         }
-        logger.info("facts boot of image \(source): macOS \(version), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown") (\(seconds)s)")
+        logger.info("facts boot of image \(source): \(system), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown") (\(seconds)s)")
         return facts
     }
 }

@@ -47,6 +47,7 @@ extension ToolCacheBuilds {
         let image: String
         // nil while there is no image yet.
         let rebuild: Rebuild?
+        var platform: ToolCachePlatform = .macOS
     }
 
     // Worked out offline, from the config, each image and its lock file, and the facts files. A served macOS version
@@ -57,12 +58,12 @@ extension ToolCacheBuilds {
     ) -> [Pending] {
         let served = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
             + config.routes(guest: guest).filter { $0.isOnDemand && Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
-        return targets(vms: served.map { ($0, nil) }, guest: guest, token: { _ in nil }).compactMap { target in
+        return targets(vms: served.map { ($0, nil) }, guest: guest, facts: facts, detector: detector, token: { _ in nil }).compactMap { target in
             let image = target.spec.image
             let name = target.spec.name
             let stem = ToolCacheFiles(image: image).stem
             guard let identity = toolCacheFileIdentity(image) else {
-                return Pending(name: name, stem: stem, image: image, rebuild: nil)
+                return Pending(name: name, stem: stem, image: image, rebuild: nil, platform: target.spec.platform)
             }
             guard case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: image).lockFile), lock.image.inode == identity.inode else {
                 return nil
@@ -80,7 +81,7 @@ extension ToolCacheBuilds {
             if let seconds = target.spec.refresh.seconds, now >= lock.checkedAt.addingTimeInterval(TimeInterval(seconds)) {
                 reasons.append("\(ToolCacheBuildSpec.durationText(TimeInterval(seconds))) since it was last checked")
             }
-            return reasons.isEmpty ? nil : Pending(name: name, stem: stem, image: image, rebuild: .init(reasons: reasons, builtAt: lock.builtAt, configChanged: changed))
+            return reasons.isEmpty ? nil : Pending(name: name, stem: stem, image: image, rebuild: .init(reasons: reasons, builtAt: lock.builtAt, configChanged: changed), platform: target.spec.platform)
         }
     }
 
@@ -114,6 +115,21 @@ extension ToolCacheBuilds {
             }
             return .init(name: pending.name, stem: pending.stem, kind: .rebuild(reasons: rebuild.reasons, builtAt: rebuild.builtAt, configChanged: rebuild.configChanged))
         }
+    }
+
+    // Whether the warm VMs of the config leave a builder of this VM no memory or no cores in the host budget, as an
+    // on-demand VM of it would never fit beside them.
+    static func warmLeavesNoBudget(config: Config, only: [String], detector: GuestOSDetector, host: HostFacts, builder: Config.VM) -> Bool {
+        if let limit = config.memoryLimit(on: host), case .known(let mb, _) = detector.memoryMb(for: builder) {
+            let plan = MemoryPlan(config: config, detector: detector, limit: limit, only: only)
+            if MemoryLimit.counted(mb) > plan.budgetMb - plan.warmMb {
+                return true
+            }
+        }
+        if let cores = config.coreLimit(on: host), let need = detector.cpuCount(for: builder) {
+            return need > cores.budget - CorePlan(config: config, detector: detector, host: host, only: only).warmCores
+        }
+        return false
     }
 
     // How many of the served warm VMs count as macOS, which together may hold both slots.

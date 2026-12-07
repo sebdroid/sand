@@ -303,8 +303,9 @@ extension ConfigValidator {
         return issues
     }
 
-    // Said per written cache: one no runner type takes, one only Linux types take, a hand-made image that is missing,
-    // and private actions that runners of several owners would clone.
+    // Said per written cache: one no runner type takes, a hand-made image that is missing or that Linux types take, a
+    // script that both macOS and Linux builders would run, and private actions that runners of several owners would
+    // clone.
     private func toolCacheUseIssues(_ config: Config, takers: [ToolCacheTaker]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let catalog = config.toolCacheCatalog
@@ -314,21 +315,24 @@ extension ConfigValidator {
             }
             let users = takers.filter { $0.vm.resolvedToolCaches.contains { $0.name == name } }
             let macOS = users.filter { guest(for: $0.vm) != .linux }
+            let linux = users.filter { guest(for: $0.vm) == .linux }
             if users.isEmpty {
                 issues.append(.init(severity: .warning, message: cache.builds
                     ? "toolCaches.\(name) is used by no macOS runner type; sand never builds it."
                     : "toolCaches.\(name) is taken by no runner type, so no VM clones its image."))
                 continue
             }
-            if macOS.isEmpty {
-                issues.append(.init(severity: .warning, message: "toolCaches.\(name) is taken only by Linux runner types, which get no tool cache yet"))
-                continue
+            if !cache.builds, !linux.isEmpty {
+                issues.append(.init(severity: .warning, message: "toolCaches.\(name).image is a macOS disk, so \(Self.prose(linux.map(\.label))) \(linux.count == 1 ? "boots" : "boot") without it; a Linux type takes only a cache sand builds."))
             }
-            if !cache.builds, !cache.image.contains(":"), !FileManager.default.fileExists(atPath: cache.image) {
+            if !cache.builds, !macOS.isEmpty, !cache.image.contains(":"), !FileManager.default.fileExists(atPath: cache.image) {
                 issues.append(.init(severity: .warning, message: "toolCaches.\(name).image \(cache.image) does not exist yet; macOS VMs boot without the tool cache until it does."))
             }
+            if cache.builds, !macOS.isEmpty, !linux.isEmpty, !(cache.definition.script ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append(.init(severity: .warning, message: "toolCaches.\(name).script runs in a macOS builder and in an Ubuntu builder, since both macOS and Linux runner types take the cache; make it work on both, reading SAND_TOOL_CACHE_PLATFORM, or give each a cache of its own."))
+            }
             var readers: [String] = []
-            for reader in macOS.flatMap(\.readers) where !readers.contains(reader.lowercased()) {
+            for reader in users.flatMap(\.readers) where !readers.contains(reader.lowercased()) {
                 readers.append(reader.lowercased())
             }
             if cache.builds, !(cache.definition.actions?.add ?? []).isEmpty, readers.count > 1 {

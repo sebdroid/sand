@@ -212,16 +212,23 @@ struct ToolCacheDriverInput: Codable, Sendable, Equatable {
     }
 
     let os: String
+    // RUNNER_TOOL_CACHE for the steps; without it, the volume's hostedtoolcache.
+    var toolCache: String? = nil
     let env: [String: String]
     let steps: [Step]
+
+    init(os: String, toolCache: String? = nil, env: [String: String], steps: [Step]) {
+        self.os = os
+        self.toolCache = toolCache
+        self.env = env
+        self.steps = steps
+    }
 }
 
 // The runner of the builder's platform, whose bundled Node runs the steps, as the runner itself would start them.
 // The builder never sees the runner tree that job VMs link to: only the one node binary each step needs goes into the
 // build's own share.
 struct ToolCacheRunnerTree: Sendable {
-    static let platform = ToolCachePlatform.macOS.runnerAsset
-
     let version: String
     // externals/<name>/bin/node, by <name>: node20, node24.
     let bundled: [String]
@@ -237,7 +244,8 @@ struct ToolCacheRunnerTree: Sendable {
 
     // The verified runner archive in host.caches.runner, as VMs get it, read from its unpacked tree when one is there
     // and streamed from the archive otherwise.
-    static func verified(folder: String) async throws -> ToolCacheRunnerTree {
+    static func verified(folder: String, for builder: ToolCachePlatform) async throws -> ToolCacheRunnerTree {
+        let platform = builder.runnerAsset
         let tarball: (path: String, version: String, digest: String)
         do {
             let release = try await GitHubRunnerVersionResolver().latestRelease()
@@ -298,8 +306,8 @@ struct ToolCachePreparedSteps: Sendable {
         steps.first?.action.using ?? ""
     }
 
-    func driverInput(env: [String: String]) -> ToolCacheDriverInput {
-        ToolCacheDriverInput(os: "macOS", env: env, steps: steps.map { step in
+    func driverInput(env: [String: String], platform: ToolCachePlatform, cache: String) -> ToolCacheDriverInput {
+        ToolCacheDriverInput(os: platform.runnerOS, toolCache: platform.buildToolFolder(for: cache), env: env, steps: steps.map { step in
             let inputs = step.check.inputs.filter { $0.value.token != true }.mapValues(\.value)
             let tokenInputs = step.check.inputs.filter { $0.value.token == true }.keys.sorted()
             return ToolCacheDriverInput.Step(

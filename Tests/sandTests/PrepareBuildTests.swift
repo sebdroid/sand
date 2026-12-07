@@ -12,7 +12,7 @@ private struct PrepareRig {
     init(_ rig: CycleRig) {
         self.rig = rig
         // Either builder may be the one that runs; only one runs at a time.
-        let builders = [rig.builderVM, ToolCacheBuildSpec.builderVM(image: appsImage(rig))]
+        let builders = [rig.image, appsImage(rig), rig.ubuntuImage, CycleRig.ubuntuImage(beside: appsImage(rig))].map { ToolCacheBuildSpec.builderVM(image: $0) }
         rig.answers.update { $0["shutdown -h now"] = { [host = rig.host] _ in
             for vm in builders where host.isRunning(vm) {
                 host.place(vm, running: false)
@@ -33,10 +33,10 @@ private struct PrepareRig {
         ToolCacheFiles(image: appsImage(rig))
     }
 
-    static func runner(_ name: String, caches: String = "[apps, github]", guest: String = "macos") -> String {
+    static func runner(_ name: String, caches: String = "[apps, github]", guest: String = "macos", source: String = "golden") -> String {
         """
           - name: \(name)
-            vm: { source: { type: local, name: golden }, guest: \(guest), toolCaches: \(caches) }
+            vm: { source: { type: local, name: \(source) }, guest: \(guest), toolCaches: \(caches) }
             provisioner: { type: script, config: { run: ./job.sh } }
         """
     }
@@ -165,15 +165,30 @@ struct PrepareBuildTests {
         #expect(ServeLock.holder(root: p.root) == nil)
     }
 
-    @Test func aLinuxImageGetsNoFactsBootAndNoBuild() async throws {
+    @Test func aLinuxImageGetsItsFactsBootFirstAndEachCacheBuildsForMacOSThenForUbuntu() async throws {
         let rig = try CycleRig()
-        try rig.serve(rig.golden, macOS: nil)
+        try rig.serveUbuntu(os: nil, sudo: nil)
+        rig.host.onExec("os=%s") { _ in succeeded("os=Linux\nversion=ubuntu 24.04\nsudo=yes\n") }
         let p = PrepareRig(rig)
+        let config = try p.config(runners: [PrepareRig.runner("a"), PrepareRig.runner("l", guest: "linux", source: "noble")])
 
-        let summary = try await p.prepare(try p.config(runners: [PrepareRig.runner("noble", guest: "linux")])).run()
+        let summary = try await p.prepare(config).run()
 
-        #expect(summary == .init())
-        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(summary == .init(built: 4))
+        let runs = rig.host.tartRunArguments
+        let vms = [ImageFactsBoot.vmName(CycleRig.noble), rig.builderVM, ToolCacheBuildSpec.builderVM(image: rig.ubuntuImage)]
+            + [appsImage(rig), CycleRig.ubuntuImage(beside: appsImage(rig))].map { ToolCacheBuildSpec.builderVM(image: $0) }
+        let order = try vms.map { vm in try #require(runs.firstIndex { $0.contains(vm) }) }
+        #expect(order == order.sorted() && runs.count == 5)
+        #expect(rig.lines.count("facts boot of image noble: ubuntu 24.04, sudo yes (") == 1)
+        #expect(rig.lines.count("prepare: tool cache github linux-arm64-ubuntu24.04 (Ubuntu 24.04) built in ") == 1)
+        #expect(rig.lines.count("prepare: tool cache apps linux-arm64-ubuntu24.04 (Ubuntu 24.04) built in ") == 1)
+        #expect(FileManager.default.fileExists(atPath: ToolCacheFiles(image: rig.ubuntuImage).lockFile))
+
+        let again = try await p.prepare(config).run()
+
+        #expect(again == .init(upToDate: 4))
+        #expect(rig.host.tartRunArguments.count == 5)
     }
 
     // MARK: GitHub App keys
@@ -242,6 +257,31 @@ struct PrepareBuildTests {
 
         rig.host.placeSuspended("other-tool")
         #expect(try await p.prepare(config).run() == .init(built: 2), "\(rig.lines.lines.suffix(20))")
+    }
+
+    // A Linux builder takes its memory in the host budget beside every VM that runs on this Mac, whoever started it.
+    @Test func runningVMsThatLeaveALinuxBuilderNoMemoryStopPrepareBeforeIt() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let other = rig.tartHome.appendingPathComponent("vms/by-hand")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).write(to: other.appendingPathComponent("config.json"))
+        rig.host.place("by-hand", running: true)
+        let p = PrepareRig(rig)
+        let config = try p.config(runners: [PrepareRig.runner("l", caches: "[github]", guest: "linux", source: "noble")])
+        var prepare = p.prepare(config)
+        prepare.host = HostFacts(physicalMb: 10_240, cores: 8)
+
+        let full = try await prepare.run()
+
+        let need = MemoryText.describe(MemoryLimit.counted(4_096))
+        let left = MemoryText.describe(8_192 - MemoryLimit.counted(4_096))
+        #expect(full == .init(left: 1) && full.exitCode == 75)
+        #expect(rig.lines.count("prepare: the VMs that run on this Mac (by-hand) leave \(left) of the host.memory budget, and a VM of noble needs \(need), so no builder can boot; stop one and run sand prepare again") == 1)
+        #expect(rig.host.callCount("tart clone") == 0)
+
+        rig.host.placeSuspended("by-hand")
+        #expect(try await prepare.run() == .init(built: 1), "\(rig.lines.lines.suffix(20))")
     }
 
     // Only images that are missing or due are left, each with a line, not the ones already in place.

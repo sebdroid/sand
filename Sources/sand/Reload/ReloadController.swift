@@ -845,7 +845,7 @@ actor ReloadController {
             return
         }
         guard let build = await builds.inSlot() else {
-            if needsEverySlot(target) {
+            if needsItsPlace(target, nil) {
                 for name in await builds.stopSuspended() {
                     await logStopForWarm(name)
                 }
@@ -895,8 +895,8 @@ actor ReloadController {
             return
         }
         if build.suspended {
-            if needsEverySlot(target) {
-                await logStopForWarm(build.name)
+            if needsItsPlace(target, build) {
+                await logStopForWarm(build)
                 await builds.stop(discard: false)
             } else if !wait.suspending {
                 logger.info("reload: the tool cache build of \(build.name) is suspended, and the new config still wants it as it is; the new process resumes it")
@@ -907,8 +907,8 @@ actor ReloadController {
         guard !wait.suspending, !build.suspending else {
             return
         }
-        if needsEverySlot(target) {
-            await logStopForWarm(build.name)
+        if needsItsPlace(target, build) {
+            await logStopForWarm(build)
             await builds.stop(discard: false)
             await startDrain(target, reason: reason)
             return
@@ -938,13 +938,18 @@ actor ReloadController {
         }
     }
 
-    private func needsEverySlot(_ target: ReloadTarget) -> Bool {
-        (builds?.warmMacOSVMs(target.config) ?? 0) >= MacOSSlots.capacity
+    private func needsItsPlace(_ target: ReloadTarget, _ build: ToolCacheBuilds.InSlot?) -> Bool {
+        builds?.warmLeavesNoPlace(build, by: target.config) ?? false
     }
 
-    private func logStopForWarm(_ name: String) async {
+    private func logStopForWarm(_ build: ToolCacheBuilds.InSlot) async {
+        await logStopForWarm(build.name, platform: build.platform)
+    }
+
+    private func logStopForWarm(_ name: String, platform: ToolCachePlatform = .macOS) async {
         let next = await builds?.startsAgain(name).map { "the next build starts again from an empty image, because \($0)" } ?? "its new image and build record stay, so sand prepare or a later idle moment picks it up"
-        logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners need its macOS slot; \(next)")
+        let need = platform == .macOS ? "need its macOS slot" : "leave its builder no memory or cores in the host budget"
+        logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners \(need); \(next)")
     }
 
     private func suspendAnswered(_ answer: ToolCacheSuspendControl.Answer, image: String) async {
@@ -956,7 +961,7 @@ actor ReloadController {
         case .suspended:
             // A change while the suspend was under way that needs every slot: the next tick stops the build, so a tick
             // already stopping it does not stop it twice.
-            guard !needsEverySlot(target) else {
+            guard !needsItsPlace(target, nil) else {
                 return
             }
             if buildWait?.notNow == true {

@@ -33,7 +33,12 @@ struct ToolCacheDownloads: Sendable {
     var token: @Sendable (String) async throws -> String? = { _ in nil }
 
     static func localName(_ item: Item) -> String {
-        String(ToolCacheBuildSpec.sha256Hex(Data(item.url.utf8)).prefix(16)) + "-" + item.fileName
+        prefix(item.url) + item.fileName
+    }
+
+    // What the name of every file downloaded from the URL starts with.
+    static func prefix(_ url: String) -> String {
+        String(ToolCacheBuildSpec.sha256Hex(Data(url.utf8)).prefix(16)) + "-"
     }
 
     func path(_ item: Item) -> URL {
@@ -110,10 +115,12 @@ struct ToolCacheDownloads: Sendable {
         }
     }
 
-    // Only the files the new lock file names stay.
-    func prune(keeping items: [Item]) {
+    // Only the files the new lock file names stay, and those downloaded from the URLs the cache's other images, which
+    // share the folder, still need.
+    func prune(keeping items: [Item], others: Set<String> = []) {
         let keep = Set(items.flatMap { [Self.localName($0), Self.localName($0) + ".sha256"] })
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !keep.contains(name) {
+        let kept = Set(others.map(Self.prefix))
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !keep.contains(name) && !kept.contains(String(name.prefix(17))) {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }

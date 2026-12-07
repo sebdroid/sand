@@ -7,8 +7,8 @@ struct ToolCacheBuildTarget: Sendable {
     let spec: ToolCacheBuildSpec
     // The GitHub hosts of the runners that use the image, in config order, for actions.add.
     var actionHosts: [ToolCacheActionHost] = []
-    // The images of every served macOS VM that takes the cache, in config order: their macOS versions decide what the
-    // image holds, and the builder boots from one of them.
+    // The images of every served VM of the image's platform that takes the cache, in config order: on macOS their
+    // macOS versions decide what the image holds, and the builder boots from one of them.
     var sources: [Config.VMSource] = []
     // Of those, the images only warm runners serve, whose first boot finds out their facts without a facts boot.
     var warmSources: Set<String> = []
@@ -131,7 +131,7 @@ struct ToolCacheBuildEnvironment: Sendable {
     var suspension: ToolCacheSuspension.Setup? = nil
     var readMinimum: @Sendable (_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String = ToolCacheBuildEnvironment.machOMinimum
     // The runner of the builder's platform in host.caches.runner, whose bundled Node runs a cache's steps.
-    var runner: @Sendable (_ folder: String) async throws -> ToolCacheRunnerTree = ToolCacheRunnerTree.verified
+    var runner: @Sendable (_ folder: String, _ platform: ToolCachePlatform) async throws -> ToolCacheRunnerTree = { try await ToolCacheRunnerTree.verified(folder: $0, for: $1) }
     let logger: Logger
 
     static func machOMinimum(_ path: String, _ tool: ToolCacheBuildSpec.Tool) throws -> String {
@@ -206,8 +206,8 @@ struct ToolCacheBuildEnvironment: Sendable {
     }
 }
 
-// Everything a build needs from the host, made before it takes a macOS slot: the plan, the checked downloads and
-// the folder the builder reads them from.
+// Everything a build needs from the host, made before it takes a place: the plan, the checked downloads and the folder
+// the builder reads them from.
 struct ToolCachePrepared: Sendable {
     let target: ToolCacheBuildTarget
     var plan: ToolCachePlan
@@ -221,7 +221,8 @@ struct ToolCachePrepared: Sendable {
     let archives: [String: String]
     let lists: ToolCacheBuilderGuest.ListSums
     let shareCheck: String
-    let baseMajor: Int
+    // The macOS major a macOS image is built on; nil for Linux, whose builder is any served image of its Ubuntu.
+    let baseMajor: Int?
     let startedAt: Date
     let downloadSeconds: Double
     var steps: ToolCachePreparedSteps? = nil
@@ -236,6 +237,9 @@ struct ToolCacheBuildCycle: Sendable {
     var renaming: @Sendable (String, UInt64) async throws -> Void = { _, _ in }
     // How the placer asks a build of sand run to give its place to a job.
     var control: ToolCacheSuspendControl? = nil
+    // The download URLs the cache's other images have ready, or nil while one of them downloads into the folder they
+    // share.
+    var otherDownloads: @Sendable () async -> Set<String>? = { [] }
     private let scopes = ScopeWarning()
 
     private var logger: Logger {
@@ -296,9 +300,15 @@ struct ToolCacheBuildCycle: Sendable {
                 throw ToolCacheBuildFailure(step: "resolve", reason: held.joined(separator: "; "))
             }
         }
-        let majors = target.servedMajors(facts: environment.facts, detector: environment.guestDetector, recorded: previous?.majors ?? [])
-        guard let newest = majors.max(), let oldest = majors.min() else {
-            throw ToolCacheBuildFailure(step: "facts", reason: "sand does not know the macOS version of any served image that takes \(target.spec.name) yet; a VM's first boot of one, or a facts boot, finds it out")
+        let platform = target.spec.platform
+        let macOS = platform == .macOS
+        let majors = macOS ? target.servedMajors(facts: environment.facts, detector: environment.guestDetector, recorded: previous?.majors ?? []) : []
+        var baseMajor: Int?
+        if macOS {
+            guard let newest = majors.max(), let oldest = majors.min() else {
+                throw ToolCacheBuildFailure(step: "facts", reason: "sand does not know the macOS version of any served image that takes \(target.spec.name) yet; a VM's first boot of one, or a facts boot, finds it out")
+            }
+            baseMajor = target.spec.buildsOnNewest ? newest : oldest
         }
         let resolver = resolver(token: dotComToken)
         var minimums = previous?.knownMinimums ?? [:]
@@ -337,7 +347,7 @@ struct ToolCacheBuildCycle: Sendable {
                 throw ToolCacheBuildFailure(step: "download \(item.fileName)", reason: error.localizedDescription, retryAfter: (error as? ToolCacheFetchError)?.retryAfter)
             }
         }
-        for tool in plan.tools where minimums[ToolCachePlan.minimumKey(tool.tool, tool.version)] == nil && tool.tool != .python {
+        for tool in plan.tools where macOS && minimums[ToolCachePlan.minimumKey(tool.tool, tool.version)] == nil && tool.tool != .python {
             guard let file = verified[tool.url] else {
                 continue
             }
@@ -347,7 +357,7 @@ struct ToolCacheBuildCycle: Sendable {
                 log(.warning, "cannot read the minimum macOS of \(tool.tool.title) \(tool.version) (\(error.localizedDescription)); every guest links it")
             }
         }
-        for line in plan.applyMinimums(minimums) {
+        for line in macOS ? plan.applyMinimums(minimums) : [] {
             log(.info, line)
         }
         let contentKey = plan.contentKey
@@ -398,9 +408,10 @@ struct ToolCacheBuildCycle: Sendable {
             try? FileManager.default.removeItem(at: share)
             throw ToolCacheBuildFailure(step: "share", reason: "cannot make \(share.path): \(fileErrorReason(error))")
         }
-        let baseMajor = target.spec.buildsOnNewest ? newest : oldest
         let stepsText = plan.steps.map { "; step \($0.number) \($0.uses) (\($0.sha.prefix(7)))" }.joined()
-        log(.info, "plan for macOS \(Self.majorsText(majors)): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined())\(stepsText); built on macOS \(baseMajor)")
+        let planned = baseMajor == nil ? "plan for \(platform.title)\(plan.toolset.map { " (\($0))" } ?? "")" : "plan for macOS \(Self.majorsText(majors))"
+        let builtOn = baseMajor.map { "; built on macOS \($0)" } ?? ""
+        log(.info, "\(planned): \(plan.toolSummary); action archives \(plan.release?.tag ?? "none")\(plan.added.map { "; added \($0.action) (\($0.sha.prefix(7)))" }.joined())\(stepsText)\(builtOn)")
         return ToolCachePrepared(
             target: target, plan: plan, contentKey: contentKey, token: token, share: share, items: items, verified: verified, archives: archives, lists: lists,
             shareCheck: shareCheck, baseMajor: baseMajor, startedAt: startedAt, downloadSeconds: Self.seconds(since: hostStarted), steps: steps
@@ -421,7 +432,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
         let runner: ToolCacheRunnerTree
         do {
-            runner = try await environment.runner(target.runnerCacheFolder)
+            runner = try await environment.runner(target.runnerCacheFolder, target.spec.platform)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -575,7 +586,7 @@ struct ToolCacheBuildCycle: Sendable {
             }
             try write([steps.driverNode], "\(folder)/node.txt")
             try write([ToolCacheStepsDriver.source], "\(folder)/\(ToolCacheStepsDriver.fileName)")
-            let input = String(decoding: ToolCacheBuildSpec.canonicalJSON(steps.driverInput(env: target.spec.env)), as: UTF8.self)
+            let input = String(decoding: ToolCacheBuildSpec.canonicalJSON(steps.driverInput(env: target.spec.env, platform: target.spec.platform, cache: target.spec.name)), as: UTF8.self)
             try write([input], "\(folder)/\(ToolCacheStepsDriver.inputName)")
         }
         try write(Self.checksLines(target.spec), ToolCacheBuilderGuest.checksList)
@@ -608,15 +619,16 @@ struct ToolCacheBuildCycle: Sendable {
         return commands + env
     }
 
-    // Each absolute path the steps asked for, as an id, the path in base64, and whether to list the executables in it.
-    // The report comes from the builder the steps ran in, so an id that could break the line is left out.
-    static func candidateLines(_ report: ToolCacheStepReport?) -> [String] {
+    // Each absolute path the steps asked for, as an id, the path on the volume in base64, and whether to list the
+    // executables in it. The report comes from the builder the steps ran in, so an id that could break the line is left
+    // out.
+    static func candidateLines(_ report: ToolCacheStepReport?, onVolume: (String) -> String = { $0 }) -> [String] {
         (report?.candidates ?? []).compactMap { candidate in
             guard !candidate.id.isEmpty, candidate.id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), candidate.value.hasPrefix("/"),
                   ["env", "path"].contains(candidate.kind) else {
                 return nil
             }
-            return "\(candidate.id) \(Data(candidate.value.utf8).base64EncodedString()) \(candidate.kind == "path" ? 1 : 0)"
+            return "\(candidate.id) \(Data(onVolume(candidate.value).utf8).base64EncodedString()) \(candidate.kind == "path" ? 1 : 0)"
         }
     }
 
@@ -883,6 +895,7 @@ struct ToolCacheBuildCycle: Sendable {
 
         let sealPickup = pickup?.sealerVM != nil
         let newImage: String
+        var disk: ToolCacheBuilderGuest.Disk?
         if let pickup {
             newImage = pickup.newImage
             if sealPickup {
@@ -895,11 +908,17 @@ struct ToolCacheBuildCycle: Sendable {
             await step("empty image")
             let maker = ToolCacheImageMaker(processRunner: environment.processRunner, attachment: environment.attachment, clone: environment.clone, timeout: environment.limits.diskutil)
             do {
-                switch try await maker.make(files, name: target.spec.name, at: newImage) {
-                case .template(let template):
-                    log(.info, "made the empty image \(newImage) from the template \(template)")
-                case .diskutil(let seconds):
-                    log(.info, "made the empty image \(newImage) (\(ToolCacheImageMaker.bytes / 1_000_000_000) GB, sparse) in \(String(format: "%.1f", seconds))s")
+                if target.spec.platform == .macOS {
+                    switch try await maker.make(files, name: target.spec.name, at: newImage) {
+                    case .template(let template):
+                        log(.info, "made the empty image \(newImage) from the template \(template)")
+                    case .diskutil(let seconds):
+                        log(.info, "made the empty image \(newImage) (\(ToolCacheImageMaker.bytes / 1_000_000_000) GB, sparse) in \(String(format: "%.1f", seconds))s")
+                    }
+                } else {
+                    let mark = try ToolCacheImageMaker.makeLinux(at: newImage)
+                    disk = .init(uuid: UUID().uuidString.lowercased(), mark: mark, bytes: ToolCacheImageMaker.linuxBytes)
+                    log(.info, "made the empty image \(newImage) (\(ToolCacheImageMaker.linuxBytes / 1_073_741_824) GiB, sparse), marked for this build")
                 }
             } catch let failure as ToolCacheImageMaker.Failure {
                 throw ToolCacheBuildFailure(step: "empty image", reason: failure.reason, hint: failure.hint)
@@ -911,6 +930,11 @@ struct ToolCacheBuildCycle: Sendable {
         )
         record.downloadSeconds += prepared.downloadSeconds
         record.writer = environment.writer
+        if let disk {
+            record.uuid = disk.uuid
+            record.diskMark = disk.mark
+            record.diskBytes = disk.bytes
+        }
         record.base = base.vm.source.resolvedSource
         record.baseImageKey = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector)
         record.majors = plan.majors
@@ -998,7 +1022,7 @@ struct ToolCacheBuildCycle: Sendable {
         let finished = writer.record
         let suggestions = ToolCacheSuggestions.make(
             cache: target.spec.name, env: target.spec.env, commands: target.spec.commands, mountPoint: target.spec.platform.mountPoint(for: target.spec.name),
-            report: facts.steps, checks: facts.checks
+            linux: target.spec.platform.guest == .linux, report: facts.steps, checks: facts.checks
         )
         let lock = makeLock(prepared, guest: facts, suggestions: suggestions, base: base, identity: identity, now: now, record: finished, runningSeconds: writer.runningSeconds)
         for line in suggestions.lines(cache: target.spec.name, report: facts.steps, entries: lock.toolCache ?? []) {
@@ -1024,10 +1048,24 @@ struct ToolCacheBuildCycle: Sendable {
         writer.clear()
 
         removeShares(prepared, record: finished, keep: nil)
-        ToolCacheDownloads(folder: files.downloads, fetcher: fetcher).prune(keeping: prepared.items.filter { item in
-            plan.added.contains { $0.url == item.url } || plan.steps.contains { $0.url == item.url } || !item.url.contains("/tarball/")
-        })
+        if let others = await otherDownloads() {
+            ToolCacheDownloads(folder: files.downloads, fetcher: fetcher).prune(keeping: prepared.items.filter { item in
+                plan.added.contains { $0.url == item.url } || plan.steps.contains { $0.url == item.url } || !item.url.contains("/tarball/")
+            }, others: others.union(recordedDownloads()))
+        }
         return lock
+    }
+
+    // What the lock files of the cache's other images name.
+    private func recordedDownloads() -> Set<String> {
+        let folder = target.files.folder
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return Set(names.filter { $0.hasSuffix(".lock.json") }.map { folder.appendingPathComponent($0).path }.filter { $0 != target.files.lockFile }.flatMap { path in
+            guard case .lock(let lock) = ToolCacheLock.read(path) else {
+                return [String]()
+            }
+            return lock.tools.map(\.url) + [lock.actions.release?.url].compactMap { $0 }
+        })
     }
 
     // MARK: Suspending for a job
@@ -1468,13 +1506,13 @@ struct ToolCacheBuildCycle: Sendable {
             facts.report = ToolCacheBuilderGuest.Report(stdout: report)
         } else {
             let started = ContinuousClock.now
-            // On a half-built image prepare may run diskutil verifyVolume twice, each with a wait of its own.
+            // On a half-built image prepare may check the volume twice, each with a wait of its own.
             let prepareLimit = limits.guestStep + (pickup ? 2 * ToolCacheBuilderGuest.verifyWait : 0)
             let prepareRun = try await detached(
-                ToolCacheBuildRecord.prepare, as: "prepare", ToolCacheBuilderGuest.command(.prepare, name: name, pickup: pickup), session: session, limit: prepareLimit, writer: writer
+                ToolCacheBuildRecord.prepare, as: "prepare", command(.prepare, pickup: pickup, disk: disk(writer.record)), session: session, limit: prepareLimit, writer: writer
             )
             if pickup, prepareRun.status == ToolCacheBuilderGuest.Exit.unverified.rawValue {
-                throw StartAgain(line: "tool cache build: the half-built image \(writer.record?.newImage ?? "") did not pass diskutil verifyVolume (\(Self.lastLine(prepareRun.stderr))); the build starts again from an empty image")
+                throw StartAgain(line: "tool cache build: the half-built image \(writer.record?.newImage ?? "") did not pass \(volumeCheck) (\(Self.lastLine(prepareRun.stderr))); the build starts again from an empty image")
             }
             let prepareOutput = try checked(prepareRun, step: "prepare")
             facts.report = ToolCacheBuilderGuest.Report(stdout: prepareOutput)
@@ -1486,17 +1524,21 @@ struct ToolCacheBuildCycle: Sendable {
             }
             refreshBlocker(session, writer: writer)
             let user = facts.report.first("user")?.split(separator: " ").first.map(String.init) ?? "unknown"
-            log(.info, "volume ready after \(DoctorJobs.describe(ContinuousClock.now - started)), owned by \(user) (uid \(facts.report.field("user", "uid") ?? "?")), Spotlight \(facts.report.first("spotlight") ?? "unknown")")
+            let detail = target.spec.platform == .macOS
+                ? "Spotlight \(facts.report.first("spotlight") ?? "unknown")"
+                : "\(facts.report.field("volume", "mounted") ?? "mounted") on \(facts.report.field("volume", "disk") ?? "its disk") with the UUID \(writer.record?.uuid ?? "?")"
+            log(.info, "volume ready after \(DoctorJobs.describe(ContinuousClock.now - started)), owned by \(user) (uid \(facts.report.field("user", "uid") ?? "?")), \(detail)")
             if let grew = facts.report.all("disk").first(where: { $0.hasPrefix("grew ") }) {
                 log(.info, "grew the builder's own disk (\(grew.dropFirst("grew ".count)))")
             }
             stdout = prepareOutput
         }
         let tools = prepared.plan.tools
-        let pythonAgain = kept["python"] == nil
+        // Only macOS keeps a Python version's framework on the builder's own disk until the python step copies it.
+        let pythonAgain = kept["python"] == nil && target.spec.platform == .macOS
         let again = tools.indices.filter { kept["tool \($0 + 1)"] == nil || (mode == .pickup && tools[$0].tool == .python && pythonAgain) }
         if pickup, !again.isEmpty {
-            let run = try await detached("cleanup", as: "cleanup", ToolCacheBuilderGuest.command(.cleanup, name: name, lines: again.map { $0 + 1 }), session: session, limit: limits.guestStep, writer: writer)
+            let run = try await detached("cleanup", as: "cleanup", command(.cleanup, lines: again.map { $0 + 1 }), session: session, limit: limits.guestStep, writer: writer)
             for entry in ToolCacheBuilderGuest.Report(stdout: try checked(run, step: "cleanup")).all("cleaned") {
                 log(.info, "removed what the stopped build left of \(entry) before it installs again")
             }
@@ -1508,7 +1550,7 @@ struct ToolCacheBuildCycle: Sendable {
                 continue
             }
             let step = "install \(tool.tool.title) \(tool.version)"
-            let output = try checked(try await detached(key, as: step, ToolCacheBuilderGuest.command(.tool, name: name, line: index + 1), session: session, limit: limits.tool, writer: writer), step: step)
+            let output = try checked(try await detached(key, as: step, command(.tool, line: index + 1), session: session, limit: limits.tool, writer: writer), step: step)
             stdout += output
             let report = ToolCacheBuilderGuest.Report(stdout: output)
             if let installed = report.first("installed") {
@@ -1520,14 +1562,14 @@ struct ToolCacheBuildCycle: Sendable {
             }
         }
         if tools.contains(where: { $0.tool == .python }) {
-            if !pythonAgain, let report = kept["python"] {
+            if let report = kept["python"], !pythonAgain {
                 stdout += report
             } else {
-                let output = try checked(try await detached("python", as: "python", ToolCacheBuilderGuest.command(.python, name: name), session: session, limit: limits.guestStep, writer: writer), step: "python")
+                let output = try checked(try await detached("python", as: "python", command(.python), session: session, limit: limits.guestStep, writer: writer), step: "python")
                 stdout += output
                 for line in ToolCacheBuilderGuest.Report(stdout: output).all("python") {
                     let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
-                    log(.info, "Python \(parts.first ?? "?") runs from the volume (\(parts.count > 3 ? parts[3] : "?"))")
+                    log(.info, "Python \(parts.first ?? "?") runs from \(target.spec.platform == .macOS ? "the volume" : target.spec.platform.jobToolFolder) (\(parts.count > 3 ? parts[3] : "?"))")
                 }
             }
         }
@@ -1544,7 +1586,7 @@ struct ToolCacheBuildCycle: Sendable {
                 facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: report).first(ToolCacheStepReport.reportKey))
             } else {
                 // The steps have no limit of their own beyond what is left of buildTimeout.
-                let run = try await detached("steps", as: "steps", ToolCacheBuilderGuest.command(.steps, name: name), session: session, limit: target.spec.buildTimeout, writer: writer)
+                let run = try await detached("steps", as: "steps", command(.steps), session: session, limit: target.spec.buildTimeout, writer: writer)
                 facts.steps = ToolCacheStepReport.decode(ToolCacheBuilderGuest.Report(stdout: run.stdout).first(ToolCacheStepReport.reportKey))
                 logSteps(facts.steps, prepared: steps)
                 guard run.status == 0 else {
@@ -1554,7 +1596,7 @@ struct ToolCacheBuildCycle: Sendable {
                     }
                     // The driver's own failure line names the step; any other is the builder script's.
                     throw ToolCacheBuildFailure(step: "steps", reason: run.status == ToolCacheBuilderGuest.Exit.steps.rawValue && last.hasPrefix("step ")
-                        ? "toolCaches.\(name) \(StepText.escaped(last))" : ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr))
+                        ? "toolCaches.\(name) \(StepText.escaped(last))" : ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr, guest: target.spec.platform.guest))
                 }
                 guard facts.steps != nil else {
                     throw ToolCacheBuildFailure(step: "steps", reason: "the steps ended, but the driver's report of them cannot be read")
@@ -1598,7 +1640,7 @@ struct ToolCacheBuildCycle: Sendable {
         if let report = keptActions {
             facts.stdout += report
         } else {
-            let actions = try checked(try await detached("actions", as: "actions", ToolCacheBuilderGuest.command(.actions, name: name, lists: lists), session: session, limit: limits.guestStep, writer: writer), step: "actions")
+            let actions = try checked(try await detached("actions", as: "actions", command(.actions, lists: lists), session: session, limit: limits.guestStep, writer: writer), step: "actions")
             facts.stdout += actions
             let actionReport = ToolCacheBuilderGuest.Report(stdout: actions)
             log(.info, "action archives: \(actionReport.field("actions", "repositories") ?? "0") repositories, \(actionReport.field("actions", "archives") ?? "0") archives")
@@ -1606,11 +1648,9 @@ struct ToolCacheBuildCycle: Sendable {
         if let delivered = facts.delivered {
             try await secret(ToolCacheBuilderGuest.scanFile, Self.tokenPatterns(delivered), ssh: session.ssh, step: "checks")
         }
-        let python = prepared.plan.tools.filter { $0.tool == .python }.map(\.version)
-        let checks = try await detached(
-            "checks", as: "checks", ToolCacheBuilderGuest.command(.checks, name: name, scan: facts.delivered != nil, python: python), session: session, limit: limits.guestStep,
-            writer: writer
-        )
+        // Only a macOS Python entry links into the framework sand's own step copied.
+        let python = target.spec.platform == .macOS ? prepared.plan.tools.filter { $0.tool == .python }.map(\.version) : []
+        let checks = try await detached("checks", as: "checks", command(.checks, scan: facts.delivered != nil, python: python), session: session, limit: limits.guestStep, writer: writer)
         let found = StepText.escaped(Self.lastLine(checks.stderr))
         switch checks.status {
         case ToolCacheBuilderGuest.Exit.link.rawValue:
@@ -1622,7 +1662,14 @@ struct ToolCacheBuildCycle: Sendable {
         default:
             facts.checks = ToolCacheChecks(report: ToolCacheBuilderGuest.Report(stdout: try checked(checks, step: "checks")))
         }
-        facts.stdout += try checked(try await detached("finish", as: "finish", ToolCacheBuilderGuest.command(.finish, name: name), session: session, limit: limits.guestStep, writer: writer), step: "finish")
+        let finished = try checked(try await detached("finish", as: "finish", command(.finish), session: session, limit: limits.guestStep, writer: writer), step: "finish")
+        if let uuid = writer.record?.uuid {
+            let read = ToolCacheBuilderGuest.Report(stdout: finished).first("uuid") ?? ""
+            guard read.lowercased() == uuid.lowercased() else {
+                throw ToolCacheBuildFailure(step: "finish", reason: "the volume's UUID reads \(read.isEmpty ? "as nothing" : StepText.escaped(read)) at the end, and sand formatted it with \(uuid)")
+            }
+        }
+        facts.stdout += finished
         facts.report = ToolCacheBuilderGuest.Report(stdout: facts.stdout)
         return facts
     }
@@ -1637,7 +1684,6 @@ struct ToolCacheBuildCycle: Sendable {
         _ prepared: ToolCachePrepared, base: Config.RunnerConfig, slot: String, coordinator: VMShutdownCoordinator, writer: ToolCacheBuildRecordWriter, facts: GuestFacts,
         pickup: Bool
     ) async throws -> GuestFacts {
-        let name = target.spec.name
         let vm = target.sealerVM
         guard let newImage = writer.record?.newImage else {
             throw ToolCacheBuildFailure(step: "sealer share", reason: "the build record is gone")
@@ -1651,7 +1697,9 @@ struct ToolCacheBuildCycle: Sendable {
         do {
             lists = try writeShare(
                 share, plan: prepared.plan, verified: prepared.verified, archives: prepared.archives, steps: nil, shareCheck: shareCheck,
-                candidates: Self.candidateLines(facts.steps)
+                candidates: Self.candidateLines(facts.steps) {
+                    ToolCacheSuggestions.onVolume($0, mountPoint: target.spec.platform.mountPoint(for: target.spec.name), linux: target.spec.platform.guest == .linux)
+                }
             )
         } catch {
             try? FileManager.default.removeItem(at: share)
@@ -1678,14 +1726,14 @@ struct ToolCacheBuildCycle: Sendable {
         try stopForARequest(at: "sealer boot")
         let limits = environment.limits
         let sealed = try await watchingSpace {
-            // On a half-built image prepare may run diskutil verifyVolume twice, each with a wait of its own.
+            // On a half-built image prepare may check the volume twice, each with a wait of its own.
             let limit = limits.guestStep + (pickup ? 2 * ToolCacheBuilderGuest.verifyWait : 0)
             let run = try await detached(
-                "sealer prepare", as: "sealer prepare", ToolCacheBuilderGuest.command(.prepare, name: name, pickup: pickup, seal: true, filesSum: lists.files), session: session, limit: limit,
+                "sealer prepare", as: "sealer prepare", command(.prepare, pickup: pickup, seal: true, filesSum: lists.files, disk: disk(writer.record)), session: session, limit: limit,
                 writer: writer
             )
             if pickup, run.status == ToolCacheBuilderGuest.Exit.unverified.rawValue {
-                throw StartAgain(line: "tool cache build: the half-built image \(newImage) did not pass diskutil verifyVolume (\(Self.lastLine(run.stderr))); the build starts again from an empty image")
+                throw StartAgain(line: "tool cache build: the half-built image \(newImage) did not pass \(volumeCheck) (\(Self.lastLine(run.stderr))); the build starts again from an empty image")
             }
             _ = try checked(run, step: "sealer prepare")
             return try await endSteps(prepared, session: session, writer: writer, facts: facts, lists: lists, keptActions: nil)
@@ -1925,9 +1973,32 @@ struct ToolCacheBuildCycle: Sendable {
 
     private func checked(_ run: StepRun, step: String) throws -> String {
         guard run.status == 0 else {
-            throw ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr))
+            throw ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: run.status, stderr: run.stderr, guest: target.spec.platform.guest))
         }
         return run.stdout
+    }
+
+    // A step's text for the builder of this image's platform.
+    private func command(
+        _ step: ToolCacheBuilderGuest.Step, line: Int? = nil, lines: [Int] = [], pickup: Bool = false, seal: Bool = false, filesSum: String? = nil,
+        lists: ToolCacheBuilderGuest.ListSums? = nil, scan: Bool = false, python: [String] = [], disk: ToolCacheBuilderGuest.Disk? = nil
+    ) -> String {
+        ToolCacheBuilderGuest.command(
+            step, name: target.spec.name, guest: target.spec.platform.guest, disk: disk, line: line, lines: lines, pickup: pickup, seal: seal, filesSum: filesSum, lists: lists,
+            scan: scan, python: python
+        )
+    }
+
+    // What the Linux builder proves the disk by, as the build record keeps it.
+    private func disk(_ record: ToolCacheBuildRecord?) -> ToolCacheBuilderGuest.Disk? {
+        guard let record, let uuid = record.uuid, let mark = record.diskMark, let bytes = record.diskBytes else {
+            return nil
+        }
+        return .init(uuid: uuid, mark: mark, bytes: bytes)
+    }
+
+    private var volumeCheck: String {
+        target.spec.platform == .macOS ? "diskutil verifyVolume" : "e2fsck -fn"
     }
 
     // One step, started detached in the builder in a process group of its own and polled until it leaves its exit
@@ -2058,7 +2129,7 @@ struct ToolCacheBuildCycle: Sendable {
         case is ToolCacheBuildFailure:
             return error
         case ProcessRunnerError.failed(let exitCode, _, let stderr, _):
-            return ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: exitCode, stderr: stderr))
+            return ToolCacheBuildFailure(step: step, reason: ToolCacheBuilderGuest.reason(exitCode: exitCode, stderr: stderr, guest: target.spec.platform.guest))
         case let timeout as TimeoutError:
             return ToolCacheBuildFailure(step: step, reason: "SSH to the builder did not answer within \(DoctorJobs.describe(.seconds(timeout.seconds)))")
         default:
@@ -2132,6 +2203,7 @@ struct ToolCacheBuildCycle: Sendable {
                 source: base.vm.source.resolvedSource,
                 vm: target.builderVM,
                 macOS: facts.first("macos"),
+                os: facts.first("os"),
                 user: facts.first("user")?.split(separator: " ").first.map(String.init),
                 uid: facts.field("user", "uid").flatMap(Int.init)
             ),
@@ -2150,8 +2222,10 @@ struct ToolCacheBuildCycle: Sendable {
             script: target.spec.scriptSHA256,
             sizes: .init(hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache")),
             platform: spec.platform.stem,
+            uuid: record?.uuid,
             majors: plan.majors,
             toolsets: Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) }),
+            toolset: plan.toolset,
             toolCache: entries,
             startedAt: record?.startedAt ?? prepared.startedAt,
             downloadSeconds: record?.downloadSeconds ?? prepared.downloadSeconds,

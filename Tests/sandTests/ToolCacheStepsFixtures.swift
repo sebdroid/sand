@@ -113,8 +113,8 @@ enum ActionFixtures {
     }
 
     /// A runner whose externals hold the given Node versions, each a small file standing in for node.
-    static func runner(bundled: [String] = ["node20", "node24"], version: String = "2.330.0") -> @Sendable (String) async throws -> ToolCacheRunnerTree {
-        { _ in
+    static func runner(bundled: [String] = ["node20", "node24"], version: String = "2.330.0") -> @Sendable (String, ToolCachePlatform) async throws -> ToolCacheRunnerTree {
+        { _, _ in
             ToolCacheRunnerTree(version: version, bundled: bundled) { node, destination in
                 try Data("#!/bin/sh\necho \(node)\n".utf8).write(to: destination)
             }

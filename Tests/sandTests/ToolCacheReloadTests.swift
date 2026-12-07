@@ -118,7 +118,35 @@ struct ToolCacheReloadTests {
         #expect(try unwanted(config(rig, warm: 1).replacingOccurrences(of: "toolCaches: [github]", with: "toolCaches: []")) == "the new config no longer uses it")
         #expect(try unwanted(config(rig, warm: 1, toolCaches: "toolCaches: { github: { tools: { remove: { go: [\"*\"] } } } }\n")) == "the new config changes what it holds")
         #expect(try unwanted(config(rig, warm: 1, source: "silver")) == "the new config no longer serves the image it is built from")
-        #expect(builds.warmMacOSVMs(try Config.load(data: Data(config(rig, warm: 2).utf8))) == 2)
+        #expect(builds.warmLeavesNoPlace(nil, by: try Config.load(data: Data(config(rig, warm: 2).utf8))))
+        #expect(!builds.warmLeavesNoPlace(build, by: try Config.load(data: Data(config(rig, warm: 1).utf8))))
+    }
+
+    // The host-budget form for a Linux build: the warm VMs the new config keeps leave its builder no memory.
+    @Test func aLinuxBuildsPlaceIsGoneWhenTheNewConfigsWarmVMsLeaveItsBuilderNoMemory() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let detector = GuestOSDetector(tartHome: rig.tartHome)
+        let builds = ToolCacheReloadBuilds(builds: rig.builds(), only: [], guest: { $0.guestOverride }, detector: detector, facts: rig.facts, host: HostFacts(physicalMb: 65_536, cores: 16))
+        func linux(warm: Int) throws -> Config {
+            let runners = (1...warm).map { index in
+                """
+                  - name: u\(index)
+                    vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
+                    provisioner: { type: script, config: { run: ./job.sh } }
+                """
+            }
+            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunners:\n\(runners.joined(separator: "\n"))\n".utf8))
+        }
+        var build = ToolCacheBuilds.InSlot(
+            image: rig.ubuntuImage, name: "github", fingerprint: rig.ubuntuSpec.fingerprint, base: "noble", running: 0, limit: 5_400, suspended: false, suspending: false,
+            blocker: ToolCacheBuildPlacer.noSuspension
+        )
+        build.platform = .ubuntu("24.04")
+
+        #expect(builds.unwanted(build, by: try linux(warm: 1)) == nil)
+        #expect(!builds.warmLeavesNoPlace(build, by: try linux(warm: 1)))
+        #expect(builds.warmLeavesNoPlace(build, by: try linux(warm: 2)))
     }
 
     // MARK: A reload during a build

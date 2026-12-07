@@ -150,4 +150,34 @@ struct ToolCacheImageMakerTests {
         #expect(disk.prepare(vm: "slot", config: vm(true), logger: logger).isEmpty)
         #expect(asked.get == 1)
     }
+
+    // MARK: Linux
+
+    @Test func theLinuxImageIsANewSparseFileOf64GiBHoldingOnlyTheMarkAndZeros() throws {
+        let path = try TemporaryFolders.make("linux").appendingPathComponent("linux-arm64-ubuntu24.04.new-abc.img").path
+
+        let value = try ToolCacheImageMaker.makeLinux(at: path)
+
+        #expect(value.count == 32 && value.allSatisfy(\.isHexDigit))
+        var info = stat()
+        #expect(stat(path, &info) == 0)
+        #expect(info.st_size == 68_719_476_736)
+        #expect(Int64(info.st_blocks) * 512 < 1_048_576)
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        defer { try? handle.close() }
+        let head = try #require(try handle.read(upToCount: 1_048_576))
+        #expect(head.prefix(54) == Data("SAND-TOOL-CACHE-EMPTY \(value)".utf8))
+        #expect(head.dropFirst(54).allSatisfy { $0 == 0 })
+        try handle.seek(toOffset: 68_719_476_736 - 1_048_576)
+        #expect(try #require(try handle.read(upToCount: 1_048_576)).allSatisfy { $0 == 0 })
+        #expect(try ToolCacheImageMaker.makeLinux(at: TemporaryFolders.make("linux").appendingPathComponent("other.img").path) != value)
+    }
+
+    @Test func theLinuxImageIsNeverMadeOverAFileThatIsThere() throws {
+        let path = try TemporaryFolders.make("linux").appendingPathComponent("linux-arm64-ubuntu24.04.new-abc.img").path
+        try Data("someone's".utf8).write(to: URL(fileURLWithPath: path))
+
+        #expect(throws: ToolCacheImageMaker.Failure.self) { try ToolCacheImageMaker.makeLinux(at: path) }
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == "someone's")
+    }
 }

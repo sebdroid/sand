@@ -1,8 +1,9 @@
 import Foundation
 
-// Starts tool cache builds and facts boots, one at a time, only while the Mac is idle and only in a macOS slot that no
-// VM holds and no warm runner is owed. The on-demand scheduler hands it what each pass knows of jobs and VMs; a config
-// with no on-demand route runs it on its own, every few seconds, with the warm runners' phases.
+// Starts tool cache builds and facts boots, one at a time, only while the Mac is idle for the platform they boot: a
+// macOS builder only in a macOS slot that no VM holds and no warm runner is owed, a Linux one only in room in the host
+// budget. The on-demand scheduler hands it what each pass knows of jobs and VMs; a config with no on-demand route runs it
+// on its own, every few seconds, with the warm runners' phases.
 actor ToolCacheBuildPlacer: RunnerObserver {
     typealias Sleep = @Sendable (Duration) async throws -> Void
 
@@ -13,13 +14,30 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     }
 
     // What one pass knows: the jobs a served on-demand macOS route could boot a VM for, those of them left waiting for a
-    // macOS slot, a server whose poll is too old to tell, the macOS VMs coming up, and the on-demand images prepared.
+    // macOS slot, a server whose poll is too old to tell, the macOS VMs coming up, and the on-demand images prepared;
+    // the same for Linux; and the jobs of either platform left waiting for memory or cores of the host budget.
     struct Demand: Sendable {
         var jobs: [QueuedJob] = []
         var waitingForSlot: [QueuedJob] = []
         var stalePoll: String? = nil
         var booting: [String] = []
         var prepared: Set<String> = []
+        var linuxJobs: [QueuedJob] = []
+        var waitingForBudget: [QueuedJob] = []
+        var linuxStalePoll: String? = nil
+        var linuxBooting: [String] = []
+
+        func jobs(_ guest: GuestOS) -> [QueuedJob] {
+            guest == .linux ? linuxJobs : jobs
+        }
+
+        // The jobs left waiting for what a builder of the platform holds: its memory and cores, and for macOS its slot.
+        func waiting(_ guest: GuestOS) -> [QueuedJob] {
+            guard guest == .macos else {
+                return waitingForBudget
+            }
+            return waitingForSlot + waitingForBudget.filter { job in !waitingForSlot.contains { $0.id == job.id } }
+        }
     }
 
     static let tickInterval: Duration = .seconds(5)
@@ -31,7 +49,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     static let noSuspension = "suspension is not proven on this Mac"
 
     private struct Build {
+        // The cache's name, and for a Linux build its Ubuntu version, as the lines name the build.
         let name: String
+        let guest: GuestOS
         let limit: TimeInterval
         let since: ContinuousClock.Instant
         let base: Base
@@ -49,6 +69,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     private struct UnderWay {
         let vm: String
         let what: String
+        let guest: GuestOS
         var build: Build?
     }
 
@@ -73,13 +94,13 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     private let linuxWarm: Set<String>
     let limitRefusals: MacOSLimitRefusals
     private let logger: Logger
-    private var window = ToolCacheIdle.Window()
+    private var windows: [GuestOS: ToolCacheIdle.Window] = [:]
     private var underWay: UnderWay?
     // A pass suspends while it reads Tart, so a pass asked for meanwhile runs once it ends, with the latest demand.
     private var passing = false
     private var passAgain: Demand?
     private var lastForeignCheck: ContinuousClock.Instant?
-    private var warmBooting: Set<String> = []
+    private var warmBooting: [GuestOS: Set<String>] = [:]
     private var wake: @Sendable () -> Void = {}
     // By what waits, the reason last said and when.
     private var said: [String: (key: String, at: ContinuousClock.Instant)] = [:]
@@ -141,14 +162,12 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     }
 
     func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {
-        guard !linuxWarm.contains(vm) else {
-            return
-        }
+        let guest: GuestOS = linuxWarm.contains(vm) ? .linux : .macos
         switch phase {
         case .booting, .started:
-            warmBooting.insert(vm)
+            warmBooting[guest, default: []].insert(vm)
         case .listening, .busy, .finished:
-            warmBooting.remove(vm)
+            warmBooting[guest]?.remove(vm)
         }
     }
 
@@ -172,22 +191,29 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     private func onePass(_ demand: Demand) async {
         let now = clock.instant()
         await recountForeign(now: now)
-        let snapshot = ToolCacheIdle.Snapshot(
-            jobs: demand.jobs.map(Self.describe), stalePoll: demand.stalePoll, booting: demand.booting + warmBooting.sorted(),
-            freePlaces: await slots.freeForOnDemand(), underWay: underWay?.what
-        )
+        var snapshots: [GuestOS: ToolCacheIdle.Snapshot] = [:]
+        for guest in [GuestOS.macos, .linux] {
+            snapshots[guest] = ToolCacheIdle.Snapshot(
+                jobs: demand.jobs(guest).map(Self.describe), stalePoll: guest == .linux ? demand.linuxStalePoll : demand.stalePoll,
+                booting: (guest == .linux ? demand.linuxBooting : demand.booting) + (warmBooting[guest] ?? []).sorted(),
+                freePlaces: guest == .linux ? await linuxPlaces() : await slots.freeForOnDemand(), underWay: underWay?.what, guest: guest
+            )
+        }
         if let underWay {
             if let build = underWay.build {
-                await tend(build, vm: underWay.vm, snapshot: snapshot, demand: demand, now: now)
+                await tend(build, vm: underWay.vm, snapshot: snapshots[.macos] ?? .init(freePlaces: 0), demand: demand, now: now)
             } else {
-                _ = window.verdict(snapshot: snapshot, now: now)
-                sayJobsWaiting(demand.waitingForSlot, for: underWay.what, now: now)
+                windows = [:]
+                sayJobsWaiting(demand.waiting(underWay.guest), for: underWay.what, guest: underWay.guest, now: now)
             }
             return
         }
-        let verdict = window.verdict(snapshot: snapshot, now: now)
+        var verdicts: [GuestOS: ToolCacheIdle.Verdict] = [:]
+        for (guest, snapshot) in snapshots {
+            verdicts[guest] = windows[guest, default: ToolCacheIdle.Window()].verdict(snapshot: snapshot, now: now)
+        }
         jobLines = [:]
-        await start(verdict, demand: demand, now: now)
+        await start(verdicts, demand: demand, now: now)
     }
 
     // A job's VM that Apple's limit refused while a builder of sand's own was suspended: the suspend freed no place, so
@@ -221,8 +247,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             await suspended(vm, now: now)
             return
         }
-        _ = window.verdict(snapshot: snapshot, now: now)
-        let jobs = demand.waitingForSlot
+        // A build under way breaks the idleness of both platforms.
+        windows = [:]
+        let jobs = demand.waiting(build.guest)
         guard !jobs.isEmpty, !build.asking else {
             if jobs.isEmpty {
                 jobLines = [:]
@@ -280,7 +307,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         underWay?.build?.notNow = false
         underWay?.build?.suspendedAt = now
         underWay?.build?.refusalsSeen = limitRefusals.seen
-        window = ToolCacheIdle.Window()
+        windows[.macos] = ToolCacheIdle.Window()
         jobLines = [:]
         wake()
     }
@@ -297,7 +324,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         var idle = snapshot
         idle.underWay = nil
-        switch window.verdict(snapshot: idle, now: now) {
+        switch windows[.macos, default: ToolCacheIdle.Window()].verdict(snapshot: idle, now: now) {
         case .busy(let reason):
             say(subject, Refusal(text: "to resume, " + reason.text, key: "resume " + reason.key), now: now)
             return
@@ -321,7 +348,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         build.control?.grantResume()
     }
 
-    private func start(_ verdict: ToolCacheIdle.Verdict, demand: Demand, now: ContinuousClock.Instant) async {
+    // Facts boots first, then ready images, each against its own platform's idleness. A place one platform refuses
+    // holds back the rest of that platform in this pass, and lets the other try.
+    private func start(_ verdicts: [GuestOS: ToolCacheIdle.Verdict], demand: Demand, now: ContinuousClock.Instant) async {
         await builds.endLongSuspensions()
         let facts = await builds.factsWanted
         let ready = await builds.readyImages
@@ -329,25 +358,33 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             said = [:]
             return
         }
+        var refused = Set<GuestOS>()
         for source in facts {
             let subject = "facts boot of image \(source.resolvedSource)"
+            let takers = bases.filter { $0.config.vm.source.resolvedSource == source.resolvedSource }
+            let guest = takers.first.flatMap { guestDetector.guest(for: $0.config.vm) } ?? .macos
+            let verdict = verdicts[guest] ?? .busy(.noPlace)
+            guard !refused.contains(guest) else {
+                continue
+            }
             guard ToolCacheIdle.allowsFactsBoot(verdict) else {
                 if case .busy(let reason) = verdict {
                     say(subject, Refusal(text: reason.text, key: reason.key), now: now)
                 }
                 continue
             }
-            guard let base = await firstReady(bases.filter { $0.config.vm.source.resolvedSource == source.resolvedSource }, demand: demand) else {
+            guard let base = await firstReady(takers, guest: guest, demand: demand) else {
                 say(subject, Refusal(text: "the image is not on this Mac yet", key: "image"), now: now)
                 continue
             }
             let vm = ImageFactsBoot.vmName(source)
-            if let refusal = await take(vm, base: base, space: nil) {
+            if let refusal = await take(vm, base: base, guest: guest, space: nil) {
                 say(subject, refusal, now: now)
-                return
+                refused.insert(guest)
+                continue
             }
             said[subject] = nil
-            underWay = UnderWay(vm: vm, what: "the facts boot of image \(source.resolvedSource)", build: nil)
+            underWay = UnderWay(vm: vm, what: "the facts boot of image \(source.resolvedSource)", guest: guest, build: nil)
             let builds = builds
             let config = base.config
             Task {
@@ -361,10 +398,18 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             guard let spec = await builds.spec(image) else {
                 continue
             }
-            let subject = "tool cache build of \(spec.name)"
+            let guest = spec.platform.guest
+            let verdict = verdicts[guest] ?? .busy(.noPlace)
+            guard !refused.contains(guest) else {
+                continue
+            }
+            let name = "\(spec.name)\(guest == .linux ? " for \(spec.platform.title)" : "")"
+            let subject = "tool cache build of \(name)"
             let first = builds.isFirstBuild(image)
-            // A first build may start without the window once suspension is proven, which needs the base's key.
-            let mayNeedKey: Bool = if case .settling = verdict { first && builds.suspension != nil } else { false }
+            // A first build may start without the window once suspension is proven, which needs the base's key, and only
+            // a macOS builder is suspended.
+            let suspends = builds.suspension != nil && guest == .macos
+            let mayNeedKey: Bool = if case .settling = verdict { first && suspends } else { false }
             guard ToolCacheIdle.allowsBuild(verdict, firstBuild: first, suspensionProven: false) || mayNeedKey else {
                 sayWaits(subject, verdict, now: now)
                 continue
@@ -372,9 +417,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             var chosen: Base?
             for source in await builds.baseSources(image) {
                 let takers = bases.filter { base in
-                    base.config.vm.source.resolvedSource == source && base.config.vm.resolvedToolCaches.contains { $0.builds && $0.image == image }
+                    base.config.vm.source.resolvedSource == source && base.config.vm.resolvedToolCaches.contains { $0.builds && $0.image(for: spec.platform) == image }
                 }
-                if let base = await firstReady(takers, demand: demand) {
+                if let base = await firstReady(takers, guest: guest, demand: demand) {
                     chosen = base
                     break
                 }
@@ -384,8 +429,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 continue
             }
             var proven = false
-            if let setup = builds.suspension {
-                let key = await setup.host.key(platform: guestDetector.guest(for: base.config.vm) ?? .macos, softnet: base.config.vm.run.softnet)
+            if let setup = builds.suspension, suspends {
+                let key = await setup.host.key(platform: guest, softnet: base.config.vm.run.softnet)
                 switch setup.store.verdict(for: key) {
                 case .proven:
                     proven = true
@@ -406,20 +451,24 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             }
             let vm = ToolCacheBuildSpec.builderVM(image: image)
             let builderMb: Int = if case .known(let mb, _) = guestDetector.memoryMb(for: base.config.vm) { mb } else { 4_096 }
-            if let refusal = await take(vm, base: base, space: await builds.space(image, builderMb: builderMb)) {
+            if let refusal = await take(vm, base: base, guest: guest, space: await builds.space(image, builderMb: builderMb)) {
                 say(subject, refusal, now: now)
-                return
+                refused.insert(guest)
+                continue
             }
             guard let claim = await builds.claim(image: image, by: vm) else {
                 await release(vm)
                 return
             }
             said[subject] = nil
-            underWay = UnderWay(vm: vm, what: "the tool cache build of \(spec.name)", build: Build(name: spec.name, limit: spec.buildTimeout, since: now, base: base, control: await builds.control(image)))
+            underWay = UnderWay(
+                vm: vm, what: "the tool cache build of \(name)", guest: guest,
+                build: Build(name: name, guest: guest, limit: spec.buildTimeout, since: now, base: base, control: await builds.control(image))
+            )
             let builds = builds
             let config = base.config
             Task {
-                await builds.build(claim, base: config, slot: "in a free macOS slot")
+                await builds.build(claim, base: config, slot: guest == .linux ? "in room in the host budget" : "in a free macOS slot")
                 await self.finished(vm)
             }
             return
@@ -447,11 +496,11 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             return
         }
         let vm = ToolCacheSuspension.Probe.vmName(key, source: base.config.vm.source.resolvedSource)
-        if let refusal = await take(vm, base: base, space: nil) {
+        if let refusal = await take(vm, base: base, guest: .macos, space: nil) {
             say(subject, refusal, now: now)
             return
         }
-        underWay = UnderWay(vm: vm, what: "the suspension probe for \(key.subject)", build: nil)
+        underWay = UnderWay(vm: vm, what: "the suspension probe for \(key.subject)", guest: .macos, build: nil)
         // Once another sand was found proving this key, the retries say nothing until one runs here.
         if probedElsewhere[key] == nil {
             logger.info("\(subject) waits while sand proves suspension on this Mac for \(key.subject) on a throwaway clone of \(base.config.vm.source.resolvedSource)")
@@ -471,10 +520,10 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         await finished(vm)
     }
 
-    // A builder or a facts boot pulls nothing inside the slot it takes. An on-demand image is ready once the scheduler
+    // A builder or a facts boot pulls nothing inside the place it takes. An on-demand image is ready once the scheduler
     // has prepared it; a warm runner's image, which its runner pulls, once Tart lists it.
-    private func firstReady(_ candidates: [Base], demand: Demand) async -> Base? {
-        for base in candidates where guestDetector.guest(for: base.config.vm) != .linux {
+    private func firstReady(_ candidates: [Base], guest: GuestOS, demand: Demand) async -> Base? {
+        for base in candidates where (guestDetector.guest(for: base.config.vm) ?? .macos) == guest {
             let source = base.config.vm.source
             if source.type == .local || demand.prepared.contains(Tart.normalizeOCI(source.resolvedSource)) {
                 return base
@@ -488,15 +537,17 @@ actor ToolCacheBuildPlacer: RunnerObserver {
 
     // MARK: What the builder takes
 
-    // The builder boots from the base's VM, so it takes what a VM of it would: a free slot, its memory and cores in the
-    // ledger, room beside what is in use outside sand's guests, and room on disk. A build holds what it writes there
-    // until it ends; a facts boot holds a boot's allowance.
-    private func take(_ vm: String, base: Base, space: ToolCacheBuilds.Space?) async -> Refusal? {
-        if countsForeign {
-            await countForeign()
-        }
-        guard await slots.takeBuilder(vm) else {
-            return Refusal(text: ToolCacheIdle.Reason.noPlace.text, key: "slot")
+    // The builder boots from the base's VM, so it takes what a VM of it would: a free slot for macOS, its memory and
+    // cores in the ledger, room beside what is in use outside sand's guests, and room on disk. A build holds what it
+    // writes there until it ends; a facts boot holds a boot's allowance.
+    private func take(_ vm: String, base: Base, guest: GuestOS, space: ToolCacheBuilds.Space?) async -> Refusal? {
+        if guest == .macos {
+            if countsForeign {
+                await countForeign()
+            }
+            guard await slots.takeBuilder(vm) else {
+                return Refusal(text: ToolCacheIdle.Reason.noPlace.text, key: "slot")
+            }
         }
         if let memory, let refusal = await takeMemory(vm, base: base, memory: memory) {
             await slots.release(.builder(vm))
@@ -510,13 +561,42 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         return nil
     }
 
-    private func takeMemory(_ vm: String, base: Base, memory: MemoryBudget) async -> Refusal? {
+    // What a VM of the base takes in the ledger, or nil while the memory size of its image cannot be read.
+    private func size(of base: Base, in memory: MemoryBudget) -> (mb: Int, cores: Int)? {
         var mb = 0
         if memory.limitsMemory {
             guard case .known(let size, _) = guestDetector.memoryMb(for: base.config.vm) else {
-                return Refusal(text: "sand cannot read the memory size of image \(base.config.vm.source.resolvedSource) yet", key: "memory size")
+                return nil
             }
             mb = MemoryLimit.counted(size)
+        }
+        return (mb, memory.coreBudget == nil ? 0 : guestDetector.cpuCount(for: base.config.vm) ?? 0)
+    }
+
+    // A Linux builder's place: room in the host budget for a VM of the smallest Linux base, so a full budget breaks the
+    // window as a full set of macOS slots does. A size sand cannot read yet is left to the take, which says why.
+    private func linuxPlaces() async -> Int {
+        guard let memory else {
+            return 1
+        }
+        let linux = bases.filter { guestDetector.guest(for: $0.config.vm) == .linux }
+        for base in linux {
+            guard let size = size(of: base, in: memory) else {
+                return 1
+            }
+            if await memory.hasRoom(mb: size.mb, cores: size.cores) {
+                return 1
+            }
+        }
+        return linux.isEmpty ? 1 : 0
+    }
+
+    private func takeMemory(_ vm: String, base: Base, memory: MemoryBudget) async -> Refusal? {
+        guard let size = size(of: base, in: memory) else {
+            return Refusal(text: "sand cannot read the memory size of image \(base.config.vm.source.resolvedSource) yet", key: "memory size")
+        }
+        let (mb, cores) = size
+        if memory.limitsMemory {
             if let live = await hostLive?.ceiling(warm: false), live.outsideMb != nil {
                 let view = await memory.view()
                 let room = view.freeMb - (view.budgetMb - live.mb)
@@ -525,7 +605,6 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 }
             }
         }
-        let cores = memory.coreBudget == nil ? 0 : guestDetector.cpuCount(for: base.config.vm) ?? 0
         guard await memory.takeOnDemand(vm, mb: mb, cores: cores) else {
             let view = await memory.view()
             if mb > view.freeMb {
@@ -622,7 +701,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         let left = max(1, Int(((build.limit - running) / 60).rounded(.up)))
         let window = DoctorJobs.describe(ToolCacheBuildCycle.quietWindow)
         sayEach(jobs, now: now) { job in
-            let subject = "a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name)"
+            let subject = "a queued job of \(Self.describe(job)) waits for \(Self.place(build.guest)) of the tool cache build of \(build.name)"
             if notNow {
                 return "\(subject), which cannot suspend now (\(reason)); sand asks again at its next polls, and stops the build part way when no moment to suspend it comes within \(window) of the first refusal"
             }
@@ -630,11 +709,16 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
     }
 
-    // A facts boot or the suspension probe takes minutes and holds its slot to the end.
-    private func sayJobsWaiting(_ jobs: [QueuedJob], for what: String, now: ContinuousClock.Instant) {
+    // A facts boot or the suspension probe takes minutes and holds its place to the end.
+    private func sayJobsWaiting(_ jobs: [QueuedJob], for what: String, guest: GuestOS, now: ContinuousClock.Instant) {
         sayEach(jobs, now: now) { job in
-            "a queued job of \(Self.describe(job)) waits for the macOS slot of \(what), which sand does not end for a job; it gives the slot back when it ends"
+            "a queued job of \(Self.describe(job)) waits for \(Self.place(guest)) of \(what), which sand does not end for a job; it gives \(guest == .linux ? "that room" : "the slot") back when it ends"
         }
+    }
+
+    // What a build or a facts boot of the platform holds that a job of the platform waits for.
+    static func place(_ guest: GuestOS) -> String {
+        guest == .linux ? "the room in the host budget" : "the macOS slot"
     }
 
     private func sayEach(_ jobs: [QueuedJob], now: ContinuousClock.Instant, _ line: (QueuedJob) -> String) {

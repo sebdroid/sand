@@ -49,6 +49,9 @@ final class CycleRig: Sendable {
         "go-1.27.4-darwin-arm64.tar.gz": "13.0", "ruby-3.4.7-darwin-arm64.tar.gz": "15.0",
     ])
     let golden = Config.VMSource(type: .local, image: nil, name: "golden")
+    // The UUID a Linux builder's prepare step was given, and one its finish step says instead.
+    let linuxUUID = Box<String?>(nil)
+    let linuxFinishUUID = Box<String?>(nil)
 
     var builderVM: String {
         ToolCacheBuildSpec.builderVM(image: image)
@@ -96,7 +99,7 @@ final class CycleRig: Sendable {
             ("export SAND_TOOL_CACHE_VOLUME=", ""),
         ]
         let calls = Box<[String: Int]>([:])
-        guest = DetachedGuest(host: host) { [answers] text in
+        guest = DetachedGuest(host: host) { [answers, linuxUUID, linuxFinishUUID] text in
             guard let (match, stdout) = guestAnswers.first(where: { text.contains($0.0) }) else {
                 return succeeded()
             }
@@ -104,14 +107,26 @@ final class CycleRig: Sendable {
             if let answer = answers.get[match] {
                 return try await answer(calls.get[match, default: 0])
             }
+            // A Linux builder's step reports what formatting and checking its disk found.
+            if text.contains("LSBLK=${SAND_TCB_LSBLK") {
+                if let line = text.split(separator: "\n").first(where: { $0.hasPrefix("SAND_TCB_UUID=") }) {
+                    linuxUUID.set(String(line.dropFirst("SAND_TCB_UUID=".count)))
+                }
+                if match == "SAND_TCB_STEP=prepare" {
+                    return succeeded("SAND_TCB volume mounted=formatted disk=/dev/vdb\nSAND_TCB user admin uid=1000 gid=1000\nSAND_TCB os ubuntu 24.04\nSAND_TCB share /home/admin/.sand-tcb/share\nSAND_TCB interface enp0s1\n")
+                }
+                if match == "SAND_TCB_STEP=finish" {
+                    return succeeded("SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB uuid \(linuxFinishUUID.get ?? linuxUUID.get ?? "")\nSAND_TCB unmounted\n")
+                }
+            }
             return succeeded(stdout)
         }
         host.onExec("shutdown -h now") { [host, answers, image] call in
             if let answer = answers.get["shutdown -h now"] {
                 return try await answer(call)
             }
-            let builder = ToolCacheBuildSpec.builderVM(image: image)
-            for vm in [builder, ToolCacheBuildSpec.sealerVM(builder: builder)] where host.isRunning(vm) {
+            let builders = [image, CycleRig.ubuntuImage(beside: image)].map { ToolCacheBuildSpec.builderVM(image: $0) }
+            for vm in builders + builders.map({ ToolCacheBuildSpec.sealerVM(builder: $0) }) where host.isRunning(vm) {
                 host.place(vm, running: false)
             }
             return succeeded()
@@ -243,6 +258,62 @@ final class CycleRig: Sendable {
 }
 
 extension CycleRig {
+    static let noble = Config.VMSource(type: .local, image: nil, name: "noble")
+
+    static func ubuntuImage(beside image: String) -> String {
+        ((image as NSString).deletingLastPathComponent as NSString).appendingPathComponent(ToolCachePlatform.ubuntu("24.04").imageName)
+    }
+
+    // The github image for Ubuntu 24.04 beside this rig's macOS one.
+    var ubuntuImage: String {
+        Self.ubuntuImage(beside: image)
+    }
+
+    // A served Ubuntu 24.04 image, noble, whose facts say passwordless sudo works, and GitHub's arm64 toolset for it
+    // with one Node version, whose Linux build it serves beside the darwin ones.
+    @discardableResult
+    func serveUbuntu(_ source: Config.VMSource = CycleRig.noble, os: String? = "ubuntu 24.04", sudo: Bool? = true) throws -> String {
+        let folder = tartHome.appendingPathComponent("vms").appendingPathComponent(source.name ?? "")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        let key = try #require(ImageFactsStore.key(for: source, detector: GuestOSDetector(tartHome: tartHome)))
+        _ = facts.update(key) { $0.os = os; $0.sudo = sudo }
+        let raw = "https://raw.githubusercontent.com/actions/runner-images/\(GitHubToolData.commit)/images/ubuntu/toolsets"
+        data.http.answer("https://api.github.com/repos/actions/runner-images/contents/images/ubuntu/toolsets?ref=\(GitHubToolData.commit)", json: [["name": "toolset-2404.json"], ["name": "toolset-2404-arm64.json"]])
+        data.http.answer("\(raw)/toolset-2404-arm64.json", json: ["toolcache": [
+            ["name": "Node", "url": "https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", "platform": "linux", "arch": "arm64", "versions": ["24.*"]],
+        ]])
+        let linux = "node-24.23.0-linux-arm64.tar.gz"
+        let url = "https://github.com/actions/node-versions/releases/download/24.23.0/\(linux)"
+        data.http.answer("https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", json: [
+            ["version": "24.23.0", "files": [GitHubToolData.manifestFile("node", "24.23.0"), ["filename": linux, "arch": "arm64", "platform": "linux", "download_url": url]]],
+            ["version": "22.23.5", "files": [GitHubToolData.manifestFile("node", "22.23.5")]],
+            ["version": "20.19.0", "files": [GitHubToolData.manifestFile("node", "20.19.0")]],
+        ])
+        data.http.answer(url, body: GitHubToolData.fileBody(linux))
+        return key
+    }
+
+    var ubuntuSpec: ToolCacheBuildSpec {
+        ToolCacheBuildSpec(.built(image), platform: .ubuntu("24.04"))!
+    }
+
+    var ubuntuTarget: ToolCacheBuildTarget {
+        ToolCacheBuildTarget(spec: ubuntuSpec, sources: [Self.noble])
+    }
+
+    // A Linux VM of noble that takes github.
+    var ubuntuBase: Config.RunnerConfig {
+        Config.RunnerConfig(
+            name: "noble",
+            vm: Config.VM(
+                source: Self.noble, hardware: nil, mounts: [], run: .default, diskSizeGb: 80, ssh: Config.SSH(user: "admin", password: "admin", port: 22, verify: .off),
+                guest: "linux", toolCache: .built(image)
+            ),
+            provisioner: .init(type: .script, script: .init(run: "./job.sh"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
+        )
+    }
+
     func fail(_ match: String, exitCode: Int32, stderr: String) {
         answers.update { $0[match] = { _ in throw ProcessRunnerError.failed(exitCode: exitCode, stdout: "", stderr: stderr, command: ["ssh"]) } }
     }
@@ -295,6 +366,113 @@ struct ToolCacheBuildCycleTests {
         #expect(rig.lines.count("tool cache build: guest shut down cleanly; builder VM \(vm) deleted") == 1)
         #expect(!rig.events.entries.contains { $0.contains(rig.sealerVM) })
         #expect(rig.lines.count("tool cache build: done in ") == 1)
+    }
+
+    // MARK: Linux
+
+    @Test func anUbuntuBuildFormatsTheMarkedDiskWithAFreshUUIDAndRecordsIt() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let cycle = ToolCacheBuildCycle(target: rig.ubuntuTarget, environment: rig.environment())
+
+        let prepared = try await cycle.prepare(previous: nil)
+        let lock = try await cycle.build(prepared, base: rig.ubuntuBase, slot: "in room in the host budget")
+
+        let vm = ToolCacheBuildSpec.builderVM(image: rig.ubuntuImage)
+        let run = try #require(rig.host.runArguments(vm))
+        let disk = try #require(run.firstIndex(of: "--disk").map { run[$0 + 1] })
+        #expect(disk.hasPrefix("\(rig.files.folder.path)/linux-arm64-ubuntu24.04.new-") && disk.hasSuffix(".img:caching=cached"))
+        #expect(!run.contains("--suspendable"))
+        let uuid = try #require(rig.linuxUUID.get)
+        #expect(UUID(uuidString: uuid) != nil && uuid == uuid.lowercased())
+        let prepare = try #require(rig.guest.texts.first { $0.hasPrefix("SAND_TCB_STEP=prepare\n") })
+        let mark = try #require(prepare.split(separator: "\n").first { $0.hasPrefix("SAND_TCB_DISK_MARK=") }).dropFirst("SAND_TCB_DISK_MARK=".count)
+        #expect(prepare.contains("\nSAND_TCB_DISK_BYTES=68719476736\n"))
+        let image = try FileHandle(forReadingFrom: URL(fileURLWithPath: rig.ubuntuImage))
+        #expect(try image.read(upToCount: 54) == Data("SAND-TOOL-CACHE-EMPTY \(mark)".utf8))
+        try image.close()
+        #expect(lock.uuid == uuid)
+        #expect(lock.platform == "linux-arm64-ubuntu24.04")
+        #expect(lock.builder.os == "ubuntu 24.04" && lock.builder.macOS == nil)
+        #expect(lock.toolset == "toolset-2404-arm64.json")
+        #expect(lock.majors == [] && lock.toolsets == [:])
+        #expect(lock.tools.map { "\($0.tool.rawValue) \($0.version)" } == ["node 24.23.0"])
+        #expect(lock.exported?.volume == "/mnt/sand-tool-cache/github")
+        #expect(rig.guest.texts.allSatisfy { !$0.contains("SAND_TCB_STEP=") || $0.contains("LSBLK=${SAND_TCB_LSBLK") })
+        #expect(rig.diskutil.calls.isEmpty)
+        #expect(rig.lines.count("tool cache build: plan for Ubuntu 24.04 (toolset-2404-arm64.json): Node 24.23.0; action archives v1.0.60") == 1)
+        #expect(rig.lines.count("tool cache build: done in ") == 1)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
+    }
+
+    @Test func anUbuntuBuildWhoseFinishReadsAnotherUUIDFailsAndLeavesNoImage() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        rig.linuxFinishUUID.set("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+        let cycle = ToolCacheBuildCycle(target: rig.ubuntuTarget, environment: rig.environment())
+        let prepared = try await cycle.prepare(previous: nil)
+
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: rig.ubuntuBase, slot: "in room in the host budget")
+        }
+
+        let uuid = try #require(rig.linuxUUID.get)
+        #expect(failure?.step == "finish")
+        #expect(failure?.reason == "the volume's UUID reads 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d at the end, and sand formatted it with \(uuid)")
+        #expect(!FileManager.default.fileExists(atPath: rig.ubuntuImage))
+        #expect(rig.leftovers.isEmpty)
+    }
+
+    // The macOS image and each Ubuntu image of a cache share its downloads folder, so a build keeps what the others
+    // recorded.
+    @Test func aBuildKeepsTheDownloadsOfTheCachesOtherImages() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        func names() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: rig.files.downloads.path))
+        }
+        _ = try await rig.build()
+        let macOS = try names()
+        let ubuntu = ToolCacheBuildCycle(target: rig.ubuntuTarget, environment: rig.environment())
+        _ = try await ubuntu.build(try await ubuntu.prepare(previous: nil), base: rig.ubuntuBase, slot: "in room in the host budget")
+        let both = try names()
+        #expect(both.isSuperset(of: macOS))
+        #expect(both.contains { $0.hasSuffix("-node-24.23.0-linux-arm64.tar.gz") })
+
+        _ = try await rig.build()
+        #expect(try names() == both)
+    }
+
+    // While another image of the cache downloads into the folder, a build that ends removes nothing from it.
+    @Test(arguments: [true, false])
+    func aBuildPrunesNothingWhileAnotherImageOfTheCacheDownloads(downloading: Bool) async throws {
+        let rig = try CycleRig()
+        try FileManager.default.createDirectory(at: rig.files.downloads, withIntermediateDirectories: true)
+        let part = rig.files.downloads.appendingPathComponent("0123456789abcdef-python-3.13.5-linux-24.04-arm64.tar.gz.part")
+        try Data("part".utf8).write(to: part)
+        var cycle = rig.cycle()
+        cycle.otherDownloads = { downloading ? nil : [] }
+
+        _ = try await cycle.build(try await cycle.prepare(previous: nil), base: rig.base, slot: "in the macOS slot of slot")
+
+        #expect(FileManager.default.fileExists(atPath: part.path) == downloading)
+    }
+
+    @Test func aLinuxProofThatRefusesTheDiskFailsTheBuildAndRemovesTheFile() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        rig.fail("SAND_TCB_STEP=prepare", exitCode: 22, stderr: "found 2 disks besides the one that holds /: /dev/vdb /dev/vdc; the builder takes one only when exactly one is attached")
+        let cycle = ToolCacheBuildCycle(target: rig.ubuntuTarget, environment: rig.environment())
+        let prepared = try await cycle.prepare(previous: nil)
+
+        let failure = await #expect(throws: ToolCacheBuildFailure.self) {
+            try await cycle.build(prepared, base: rig.ubuntuBase, slot: "in room in the host budget")
+        }
+
+        #expect(failure?.step == "prepare")
+        #expect(failure?.reason == "the attached disk is not provably the image sand made for this build, so the builder wrote nothing to it (found 2 disks besides the one that holds /: /dev/vdb /dev/vdc; the builder takes one only when exactly one is attached)")
+        #expect(rig.leftovers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.files.buildRecord))
     }
 
     @Test(arguments: [true, false])

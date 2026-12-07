@@ -20,6 +20,8 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var source: String
         var vm: String
         var macOS: String?
+        // A Linux builder's ID and VERSION_ID, such as ubuntu 24.04.
+        var os: String? = nil
         var user: String?
         var uid: Int?
     }
@@ -157,6 +159,8 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
     // The served macOS majors the union was worked out for, and per major the toolset file its plan came from.
     var majors: [Int]?
     var toolsets: [String: String]?
+    // An Ubuntu image's one toolset file.
+    var toolset: String?
     var toolCache: [Entry]?
     // How long the build took: the downloads before any slot, then from the empty image to the rename without time
     // suspended, against the limit that applied.

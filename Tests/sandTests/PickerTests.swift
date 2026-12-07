@@ -201,6 +201,8 @@ private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
     var same = PickerDecision(boots: boots, stops: decision.stops, waiting: decision.waiting, imageWaits: decision.imageWaits)
     same.wantMacOSSlot = decision.wantMacOSSlot
     same.waitingForMacOSSlot = decision.waitingForMacOSSlot
+    same.wantLinuxPlace = decision.wantLinuxPlace
+    same.waitingForBudget = decision.waitingForBudget
     return same
 }
 
@@ -401,6 +403,37 @@ struct PickerTests {
         #expect(decision.wantMacOSSlot.map(\.id) == [1, 8])
         #expect(decision.boots.map(\.job.id).sorted() == [1, 6])
         #expect(decision.waitingForMacOSSlot.map(\.id) == [8])
+    }
+
+    // A Linux job wants the room in the host budget a Linux build would take, not the macOS slot, and one left waiting
+    // for memory or cores waits for the budget.
+    @Test func aLinuxJobWantsTheRoomALinuxBuildWouldTakeAndNotTheMacOSSlot() {
+        let decision = pick(
+            routes: [route(0, memoryMb: 1_000), route(1, type: 1, macOS: false, maxRunners: 2, memoryMb: 6_000)],
+            jobs: [job(1, route: 1, age: 90), job(2, route: 1, age: 80), job(3, route: 0, age: 70)],
+            free: 0, memory: PickerMemory(budgetMb: 16_000, freeMb: 8_000)
+        )
+
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(decision.wantLinuxPlace.map(\.id) == [1, 2])
+        #expect(decision.waitingForBudget.map(\.id) == [2])
+        #expect(decision.wantMacOSSlot.map(\.id) == [3])
+        #expect(decision.waitingForMacOSSlot.map(\.id) == [3])
+    }
+
+    // A builder of either platform holds memory and cores, so a macOS job left waiting for them waits for the budget as
+    // a Linux job does, whatever the macOS slot.
+    @Test func aMacOSJobShortOfMemoryWaitsForTheBudget() {
+        let decision = pick(
+            routes: [route(0, memoryMb: 8_000), route(1, type: 1, macOS: false, maxRunners: 2, memoryMb: 6_000)],
+            jobs: [job(1, route: 0, age: 90), job(2, route: 1, age: 80)],
+            free: 1, memory: PickerMemory(budgetMb: 16_000, freeMb: 4_000)
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.waitingForBudget.map(\.id) == [1, 2])
+        #expect(decision.waitingForMacOSSlot.isEmpty)
+        #expect(decision.wantMacOSSlot.map(\.id) == [1])
     }
 
     // A job at its route's cap, or one no budget could ever fit, cannot boot whatever a build does, so it holds no

@@ -6,8 +6,10 @@ protocol ReloadBuilds: Sendable {
     func inSlot() async -> ToolCacheBuilds.InSlot?
     // Why the new config does not want the build as it is, or nil when it does.
     func unwanted(_ build: ToolCacheBuilds.InSlot, by config: Config) -> String?
-    // The new config's warm VMs that count as macOS, which together may need both slots.
-    func warmMacOSVMs(_ config: Config) -> Int
+    // Whether the new config's warm VMs leave the place a build of this image holds to none: both macOS slots for a
+    // macOS build, or for a Linux one the memory or cores of the host budget its builder needs. Without a build in a
+    // place, the macOS slots of a suspended builder.
+    func warmLeavesNoPlace(_ build: ToolCacheBuilds.InSlot?, by config: Config) -> Bool
     func suspend() async -> ToolCacheSuspendControl.Answer
     func stop(discard: Bool) async
     // Builders an earlier sand left suspended, stopped part way as a suspended build in a place is: the names stopped.
@@ -26,6 +28,10 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
     let builds: ToolCacheBuilds
     let only: [String]
     let guest: @Sendable (Config.VM) -> GuestOS?
+    // What the new config's Linux targets and the host budget's sizes are read with.
+    var detector: GuestOSDetector? = nil
+    var facts: ImageFactsStore? = nil
+    var host = HostFacts.thisMac
 
     func inSlot() async -> ToolCacheBuilds.InSlot? {
         await builds.inSlot()
@@ -34,7 +40,7 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
     // The redesign's three conditions: the image is still a target, with the same fingerprint, and the image the
     // builder boots from is still served for it.
     func unwanted(_ build: ToolCacheBuilds.InSlot, by config: Config) -> String? {
-        guard let target = ToolCacheBuilds.targets(config: config, only: only, guest: guest, token: { _ in nil }).first(where: { $0.image == build.image }) else {
+        guard let target = ToolCacheBuilds.targets(config: config, only: only, guest: guest, facts: facts, detector: detector, token: { _ in nil }).first(where: { $0.image == build.image }) else {
             return "the new config no longer uses it"
         }
         guard target.spec.fingerprint == build.fingerprint else {
@@ -46,8 +52,15 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
         return nil
     }
 
-    func warmMacOSVMs(_ config: Config) -> Int {
-        ToolCacheBuilds.warmMacOSVMs(config: config, only: only, guest: guest)
+    func warmLeavesNoPlace(_ build: ToolCacheBuilds.InSlot?, by config: Config) -> Bool {
+        guard let build, build.platform != .macOS else {
+            return ToolCacheBuilds.warmMacOSVMs(config: config, only: only, guest: guest) >= MacOSSlots.capacity
+        }
+        let (vms, warm) = ToolCacheBuilds.served(config: config, only: only, guest: guest)
+        guard let detector, let builder = (vms + warm).map(\.vm).first(where: { $0.source.resolvedSource == build.base && guest($0) == .linux }) else {
+            return false
+        }
+        return ToolCacheBuilds.warmLeavesNoBudget(config: config, only: only, detector: detector, host: host, builder: builder)
     }
 
     func suspend() async -> ToolCacheSuspendControl.Answer {

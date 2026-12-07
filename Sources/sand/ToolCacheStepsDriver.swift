@@ -253,14 +253,18 @@ function main(args, masker) {
   }
   const eventFile = path.join(work, 'event.json');
   fs.writeFileSync(eventFile, '{}');
-  const realVolume = fs.realpathSync(volume);
+  // The tool folder can be the volume's own, bound elsewhere, which its real path does not show.
+  const toolCache = config.toolCache || path.join(volume, 'hostedtoolcache');
+  const roots = [fs.realpathSync(volume)];
+  if (fs.existsSync(toolCache)) {
+    roots.push(fs.realpathSync(toolCache));
+  }
   for (const folder of [temp, workspace, path.dirname(workspace), filesFolder]) {
     const real = fs.realpathSync(folder);
-    if (real === realVolume || real.startsWith(realVolume + '/')) {
+    if (roots.some((root) => real === root || real.startsWith(root + '/'))) {
       throw new Error(folder + ' is on the cache volume, where a job would find what a step writes there');
     }
   }
-  const toolCache = path.join(volume, 'hostedtoolcache');
   const cacheEnv = {};
   for (const [name, value] of Object.entries(config.env)) {
     cacheEnv[name] = value.startsWith('${volume}') ? volume + value.slice('${volume}'.length) : value;

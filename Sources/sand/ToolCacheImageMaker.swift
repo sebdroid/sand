@@ -95,8 +95,9 @@ struct ToolCacheAttachment: Sendable {
     }
 }
 
-// The empty image a build fills: a clone of the operator's template when there is one, or else a new one from
-// diskutil. A volume a guest formats opens only in that guest, so the volume is always made on the host.
+// The empty image a build fills. For macOS a clone of the operator's template when there is one, or else a new one
+// from diskutil: a volume a macOS guest formats opens only in that guest, so it is always made on the host. For Linux a
+// marked empty file that the builder formats as ext4.
 struct ToolCacheImageMaker: Sendable {
     // An exact count of bytes: diskutil reads sizes in base ten, so no unit letter is ever passed.
     static let bytes: Int64 = 64_000_000_000
@@ -145,6 +146,27 @@ struct ToolCacheImageMaker: Sendable {
             return "\(path) has no GPT header at offset 512"
         }
         return nil
+    }
+
+    // The Linux builder formats the disk itself and proves it by its exact size and by the mark at byte 0.
+    static let linuxBytes: Int64 = 68_719_476_736
+
+    // The empty Linux image: a file that did not exist, made exactly linuxBytes long, with only the mark and a random
+    // value of this build written at its start, so the rest reads as zeros and takes no space. Returns the value.
+    static func makeLinux(at path: String) throws -> String {
+        let value = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+        let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else {
+            throw Failure(reason: "cannot make \(path): \(String(cString: strerror(errno)))", hint: nil)
+        }
+        defer { close(descriptor) }
+        let mark = Array((ToolCacheBuilderGuest.diskMarkPrefix + value).utf8)
+        guard ftruncate(descriptor, off_t(linuxBytes)) == 0, pwrite(descriptor, mark, mark.count, 0) == mark.count else {
+            let reason = String(cString: strerror(errno))
+            unlink(path)
+            throw Failure(reason: "cannot write \(path): \(reason)", hint: nil)
+        }
+        return value
     }
 
     // name is the cache's, which names the volume the guests look for.
