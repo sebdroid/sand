@@ -195,8 +195,8 @@ done
 # user-data.sh starts this from a folder only root can enter, and the run user's commands inherit the folder.
 files_dir=${files_dir:A}
 cd /
-# A formula named after a version is keg-only, so Homebrew links nothing of it into its bin. The opt path is there for
-# both kinds and stays the same across upgrades.
+# Homebrew links a formula named after a version into its bin when it finds no other sand installed, so the script
+# installs one with --skip-link. The opt path is there for both kinds and stays the same across upgrades.
 sand_formula=$tap/sand${sand_version:+@$sand_version}
 sand_target=$brew_prefix/opt/${sand_formula:t}/bin/sand
 
@@ -863,13 +863,30 @@ brew_left_all_in_place() {
   note "Homebrew ended with an error, but $sand_formula, tart and softnet are $state and tart's signature is valid; going on. See its lines above"
 }
 
+# An exact release stays out of Homebrew's bin, so the host's sand from the script is only /usr/local/bin/sand. brew
+# unlink acts on the keg that the formula's opt link names, so Homebrew's bin/sand is compared with that keg's. An
+# alias such as sand@1 has an opt link into another formula's rack, and its unlink would unlink that formula.
+unlink_versioned_sand() {
+  local opt
+  for opt in $brew_prefix/opt/sand@*(N); do
+    [[ ${opt:A:h:t} == ${opt:t} && $brew_prefix/bin/sand -ef $opt/bin/sand ]] || continue
+    note "unlinking ${opt:t} from $brew_prefix/bin"
+    as_brew unlink "${opt:t}" || die "brew unlink ${opt:t} failed; see the lines above"
+  done
+}
+
 # Installs only what is missing, so a re-run changes nothing that is installed, and upgrades only when asked. sand's
 # formula brings Tart and Softnet. Homebrew installs nothing that needs a newer release of a pinned formula, so only
 # --upgrade unpins, and finish pins again what a failed run left unpinned.
 install_with_brew() {
   local name hint=
-  local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=()
-  [[ -n $sand_version ]] || pins+=("$tap/sand")
+  local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=() skip_link=()
+  if [[ -n $sand_version ]]; then
+    skip_link=(--skip-link)
+    unlink_versioned_sand
+  else
+    pins+=("$tap/sand")
+  fi
   for name in "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet"; do
     brew_installed "$name" || missing+=("$name")
   done
@@ -892,7 +909,7 @@ install_with_brew() {
   if (( $#missing )); then
     note "installing ${(j:, :)missing} with Homebrew as $brew_user"
     (( upgrade )) || trust_taps
-    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
+    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install $skip_link "$sand_formula" || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
     for name in ${missing:#$sand_formula}; do
       brew_installed "$name" || left+=("$name")
     done
