@@ -43,19 +43,6 @@ EOF_CONFIG
   mv "$config.tmp" "$config"
 }
 
-wait_for_log_line() {
-  local pattern="$1"
-  local timeout="$2"
-  local start
-  start=$(date +%s)
-  until grep -q -- "$pattern" "$log"; do
-    if [ $(($(date +%s) - start)) -ge "$timeout" ]; then
-      fail "timed out waiting for '$pattern' in $log"
-    fi
-    sleep 1
-  done
-}
-
 line_number() {
   grep -n -- "$1" "$log" | head -1 | cut -d: -f1
 }
@@ -71,9 +58,8 @@ start_sand_run "$config" "$log" --watch-config
 pid_before=$sand_pid
 
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
-wait_for_vm_file "$ip" /tmp/e2e_reload_marker 120
-assert_eq "$(ssh_exec "$ip" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "first"
+wait_for_vm_file "${runner}-1" /tmp/e2e_reload_marker 120
+assert_eq "$(guest_exec "${runner}-1" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "first"
 
 write_reload_config second
 wait_for_log_line "draining for reload" 30
@@ -93,9 +79,8 @@ if [ -z "$finished" ] || [ -z "$restarted" ] || [ "$finished" -gt "$restarted" ]
 fi
 
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
-wait_for_vm_file "$ip" /tmp/e2e_reload_marker 120
-assert_eq "$(ssh_exec "$ip" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "second"
+wait_for_vm_file "${runner}-1" /tmp/e2e_reload_marker 120
+assert_eq "$(guest_exec "${runner}-1" "cat /tmp/e2e_reload_marker" 2>/dev/null || true)" "second"
 
 stop_process "$sand_pid" TERM 60
 wait_for_vm_stopped_or_absent "${runner}-1" 180

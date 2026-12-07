@@ -47,7 +47,7 @@ start_sand_run "$config" "$log"
 
 wait_for_vm_running "${runner}-1" 180
 
-tart stop "${runner}-1" >/dev/null 2>&1 || true
+tart stop "${runner}-1" >/dev/null || fail "tart stop ${runner}-1 failed"
 wait_for_vm_restarted "${runner}-1" 180
 
 stop_process "$sand_pid" TERM 60

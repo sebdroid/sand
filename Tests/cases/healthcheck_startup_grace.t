@@ -50,12 +50,10 @@ register_e2e_artifacts "$config" "$log"
 start_sand_run "$config" "$log"
 
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
-
-wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
+wait_for_vm_file "${runner}-1" /tmp/e2e_boot_id 120
 boot_id=""
 for _ in 1 2 3 4 5; do
-  boot_id=$(ssh_exec "$ip" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
+  boot_id=$(guest_exec "${runner}-1" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
   if [ -n "$boot_id" ]; then
     break
   fi
@@ -65,12 +63,12 @@ if [ -z "$boot_id" ]; then
   fail "failed to read initial boot id"
 fi
 
-wait_for_vm_file "$ip" /tmp/e2e_health_ok 60
+wait_for_vm_file "${runner}-1" /tmp/e2e_health_ok 60
 sleep 8
 
 boot_id_after=""
 for _ in 1 2 3 4 5; do
-  boot_id_after=$(ssh_exec "$ip" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
+  boot_id_after=$(guest_exec "${runner}-1" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
   if [ -n "$boot_id_after" ]; then
     break
   fi

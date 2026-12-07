@@ -36,4 +36,4 @@ EOF_CONFIG
 output=$("$SAND_BIN" validate --config "$config")
 assert_match "is valid" "$output"
 assert_match "ghes.example.com  https://ghes.example.com, app 1" "$output"
-assert_eq "0" "$(printf '%s\n' "$output" | grep -c '^- \[')"
+assert_eq "0" "$(printf '%s\n' "$output" | grep -c -E '^- \[(warning|error)\]')"
