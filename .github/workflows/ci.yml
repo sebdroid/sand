@@ -12,12 +12,61 @@ permissions:
 jobs:
   test:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: swift test
+      - run: sysctl -n hw.ncpu hw.memsize
+      - run: swift build --build-tests
+      - name: tests, with a sampler beside them
+        run: |
+          set +e
+          out="$RUNNER_TEMP/probe"
+          mkdir -p "$out"
+          (
+            n=0
+            while true; do
+              {
+                echo "== +$((n * 3))s $(date -u +%H:%M:%S) load $(sysctl -n vm.loadavg)"
+                ps -Ao pcpu,rss,state,comm -r | head -8
+                echo "test helpers: $(pgrep -f swiftpm-testing-helper | wc -l | tr -d ' ')  sand: $(pgrep -x sand | wc -l | tr -d ' ')  all processes: $(ps -A | wc -l | tr -d ' ')"
+              } >> "$out/sampler.log" 2>&1
+              n=$((n + 1))
+              sleep 3
+            done
+          ) &
+          sampler=$!
+          (
+            waited=0
+            for pause in 10 14 14 14; do
+              sleep "$pause"
+              waited=$((waited + pause))
+              pid=$(pgrep -o -f swiftpm-testing-helper)
+              [ -n "$pid" ] && sample "$pid" 2 -file "$out/sample-at-${waited}s.txt" > /dev/null 2>&1
+            done
+          ) &
+          sampling=$!
+          swift test --skip-build
+          status=$?
+          kill "$sampler" "$sampling" 2> /dev/null
+          echo "::group::sampler"
+          cat "$out/sampler.log"
+          echo "::endgroup::"
+          for f in "$out"/sample-at-*.txt; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"
+            grep -E "^ +[0-9]+ Thread_" "$f" | cut -c1-200
+            grep -n "Sort by top of stack" -A 45 "$f" | cut -c1-200
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: probe
+          path: ${{ runner.temp }}/probe/
+          if-no-files-found: warn
   release-build:
     runs-on: macos-26
     timeout-minutes: 30
