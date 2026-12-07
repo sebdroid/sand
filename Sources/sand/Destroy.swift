@@ -38,9 +38,13 @@ struct Destroy: AsyncParsableCommand {
     var logLevel: LogLevelOptions
 
     func run() async throws {
+        let allowedRoot = try RootCheck.check("destroy")
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand.destroy", minimumLevel: level, sink: logSink)
+        if let allowedRoot {
+            logger.warning(allowedRoot)
+        }
         try DependencyChecker.requireCommands(["tart"])
         let path = try Self.configPath(self.config, lookup: ConfigLookup(), logger: logger)
         let config = try Config.loadForCommand(path: path)

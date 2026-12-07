@@ -10,11 +10,14 @@ struct Sand: AsyncParsableCommand {
     )
 
     static func main() async {
-        let arguments = Array(CommandLine.arguments.dropFirst())
-        if let reply = SSHAskpass.reply(environment: ProcessInfo.processInfo.environment, arguments: arguments) {
+        await main(arguments: Array(CommandLine.arguments.dropFirst()), environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func main(arguments: [String], environment: [String: String]) async {
+        if let reply = SSHAskpass.reply(environment: environment, arguments: arguments) {
             Darwin.exit(SSHAskpass.respond(reply, to: .standardOutput))
         }
-        await main(nil)
+        await main(arguments)
     }
 
     // AsyncParsableCommand.main(_:) plus a catch for CommandFailure: the parser prints a message only with exit 1 or 64.
@@ -90,6 +93,7 @@ struct Run: AsyncParsableCommand {
         // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
         let stopRequests = PendingSignal(SIGUSR1)
         let hangups = PendingSignal(SIGHUP)
+        let allowedRoot = try RootCheck.check("run")
         let carry = ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
@@ -114,6 +118,9 @@ struct Run: AsyncParsableCommand {
         logger.info("=== sand run start ===")
         if carry != nil {
             logger.info("started by a reload")
+        }
+        if let allowedRoot {
+            logger.warning(allowedRoot)
         }
         try DependencyChecker.requireCommands(["tart", "ssh", "scp"])
         let guestDetector = GuestOSDetector()
