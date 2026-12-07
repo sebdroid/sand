@@ -275,11 +275,7 @@ struct AddressWaitTests {
         // apart from the VM ending.
         boot.host.onIP(wait: 90) { [host = boot.host] _ in
             while !(Task.isCancelled && host.runWaitCancelled(host.vmName)) {
-                if Task.isCancelled {
-                    await Task.yield()
-                } else {
-                    try? await Task.sleep(nanoseconds: 2_000_000)
-                }
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
             throw CancellationError()
         }
@@ -309,11 +305,7 @@ struct AddressWaitTests {
         boot.lookupsTake { _, _ in .zero }
         boot.host.onIP(wait: 90) { [host = boot.host] _ in
             while !(Task.isCancelled && host.runWaitCancelled(host.vmName)) {
-                if Task.isCancelled {
-                    await Task.yield()
-                } else {
-                    try? await Task.sleep(nanoseconds: 2_000_000)
-                }
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
             throw CancellationError()
         }

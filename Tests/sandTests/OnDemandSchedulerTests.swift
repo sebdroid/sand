@@ -431,7 +431,7 @@ struct OnDemandSchedulerTests {
         let open = Mutex(false)
         f.demand.holdPolls {
             while !open.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         f.demand.setJobs([f.job(7002)])
@@ -484,7 +484,7 @@ struct OnDemandSchedulerTests {
         let polling = Mutex(false)
         f.demand.holdPolls {
             while !polling.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         f.demand.setJobs([second])
@@ -857,7 +857,7 @@ struct OnDemandSchedulerTests {
                 return
             }
             while !open.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         f.manual.advance(by: .seconds(30))
@@ -883,7 +883,7 @@ struct OnDemandSchedulerTests {
         let open = Mutex(false)
         f.registrations.holdRegistration {
             while !open.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         f.demand.setJobs([f.job(7001)])

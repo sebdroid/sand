@@ -155,7 +155,7 @@ struct OnDemandCleanupTests {
         let open = Mutex(false)
         f.registrations.holdDeletes {
             while !open.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         let warmHost = FakeVMHost(vmName: "warm")

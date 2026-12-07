@@ -374,11 +374,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                 // A boot cancelled during the refused run still sees the run's end before this cancel, so the
                 // early end is what resolveIP reports.
                 while !(Task.isCancelled && lock.withLock({ earlyEndSeen.contains(name) })) {
-                    if Task.isCancelled {
-                        await Task.yield()
-                    } else {
-                        try? await Task.sleep(nanoseconds: 10_000_000)
-                    }
+                    await pauseIgnoringCancellation(for: .milliseconds(10))
                 }
                 throw CancellationError()
             }

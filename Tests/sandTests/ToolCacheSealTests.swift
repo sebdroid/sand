@@ -519,7 +519,7 @@ struct ToolCacheSealTests {
         rig.guest.groupStopping.withLock { $0 = {
             reached.set(true)
             while !gate.get {
-                try? await Task.sleep(for: .milliseconds(5))
+                await pauseIgnoringCancellation(for: .milliseconds(5))
             }
         } }
         let control = ToolCacheSuspendControl()
@@ -553,7 +553,7 @@ struct ToolCacheSealTests {
             }
             reached.set(true)
             while !gate.get {
-                try? await Task.sleep(for: .milliseconds(5))
+                await pauseIgnoringCancellation(for: .milliseconds(5))
             }
         }
         let control = ToolCacheSuspendControl()

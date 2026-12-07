@@ -49,6 +49,16 @@ func offThePool<T: Sendable>(within limit: Duration = .seconds(30), _ call: @esc
     return result.value
 }
 
+/// Task.sleep returns at once in a cancelled task, so a fake that must go on waiting after a cancel would keep its
+/// thread to itself and starve the test that is to let it go. This pauses on a Dispatch timer whatever the task's state.
+func pauseIgnoringCancellation(for duration: Duration) async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(duration / .nanoseconds(1)))) {
+            continuation.resume()
+        }
+    }
+}
+
 /// Opening a FIFO waits for its writer, which is often a task that has yet to start.
 func readFIFO(_ path: String, within limit: Duration = .seconds(30)) async -> String? {
     await offThePool(within: limit) {
