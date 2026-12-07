@@ -844,6 +844,25 @@ trust_taps() {
   done
 }
 
+# Homebrew fixes a formula's linkage in a sandbox, where macOS can refuse it a change to Tart's signed app that nothing
+# needed. Homebrew then reports an error, though it goes on and installs everything. So any Homebrew error is accepted
+# that leaves every opt link and Homebrew's tart command in place, after an upgrade nothing outdated, and Tart's app
+# signed with a certificate Apple issued, which an ad-hoc signature is not. codesign only reads, as Homebrew's owner.
+brew_left_all_in_place() {
+  local name outdated state=installed
+  for name in "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet"; do
+    brew_installed "$name" || return 1
+  done
+  [[ $brew_prefix/bin/tart -ef $brew_prefix/opt/tart/bin/tart ]] || return 1
+  if [[ ${1:-} == upgrade ]]; then
+    outdated=$(as_brew outdated --formula --quiet "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet") && [[ -z $outdated ]] || return 1
+    state="installed and up to date"
+  fi
+  sudo -u "$brew_user" -H env "PATH=$PATH" codesign --verify --strict -R='anchor apple generic' "$brew_prefix/opt/tart/libexec/tart.app" \
+    || return 1
+  note "Homebrew ended with an error, but $sand_formula, tart and softnet are $state and tart's signature is valid; going on. See its lines above"
+}
+
 # Installs only what is missing, so a re-run changes nothing that is installed, and upgrades only when asked. sand's
 # formula brings Tart and Softnet. Homebrew installs nothing that needs a newer release of a pinned formula, so only
 # --upgrade unpins, and finish pins again what a failed run left unpinned.
@@ -873,14 +892,15 @@ install_with_brew() {
   if (( $#missing )); then
     note "installing ${(j:, :)missing} with Homebrew as $brew_user"
     (( upgrade )) || trust_taps
-    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || die "brew install failed; see the lines above$hint"
+    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
     for name in ${missing:#$sand_formula}; do
       brew_installed "$name" || left+=("$name")
     done
-    (( ! $#left )) || as_brew install $left || die "brew install failed; see the lines above$hint"
+    (( ! $#left )) || as_brew install $left || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
   fi
   if (( upgrade )); then
-    as_brew upgrade "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet" || die "brew upgrade failed; see the lines above. What it upgraded stays, and what it unpinned is pinned again"
+    as_brew upgrade "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet" || brew_left_all_in_place upgrade \
+      || die "brew upgrade failed; see the lines above. What it upgraded stays, and what it unpinned is pinned again"
   fi
   as_brew pin $pins
   unpinned=()
