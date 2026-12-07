@@ -205,7 +205,7 @@ Every Mac with the same config gives its VMs the same names, so an agent named o
 
 A command that exits non-zero, or a `preRun` or `postRun` that fails, replaces the VM after a backoff that starts at 1 second and doubles up to 60 seconds while the same failure repeats. A clean run resets it. A command that exits 0 is replaced at once, so an agent that exits at once every time loops as fast as sand can clone and boot a VM. Keep an agent's idle timeout, such as Buildkite's `--disconnect-after-idle-timeout`, at a few minutes or more, or leave it out. Whether a failed CI job makes the agent exit non-zero depends on the agent.
 
-A script entry is [parked](#parked-runner-types) on its own by its runner type's `parkAfter` and `parkFor`, and its VM counts as working once its command exits 0 or the type's health check passes while it runs.
+A script entry is [parked](#parked-runner-types) on its own by its runner type's `parkAfter` and `parkFor`. Its VM counts as working, which also ends a park, once its command exits 0, or once the command has run for 5 minutes and the type's health check has passed while it runs. A command that exits non-zero sooner counts as failed even if it ran a job, so if your agent exits non-zero after a failed job, a `parkFor` interval keeps such a park short.
 
 ### Secrets
 

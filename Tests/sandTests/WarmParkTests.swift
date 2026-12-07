@@ -27,6 +27,10 @@ private final class ParkSleeps: Sendable {
         }
     }
 
+    var waiting: Int {
+        sleepers.withLock { $0.count }
+    }
+
     func endOldest() {
         sleepers.withLock { $0.isEmpty ? nil : $0.removeFirst() }?.continuation.resume()
     }
@@ -95,6 +99,21 @@ private func failing(_ error: ProcessRunnerError) -> ProcessHandle {
     ProcessHandle(waitAsync: { throw error }, terminate: {})
 }
 
+/// An agent that serves no job and exits once the health check has passed twice since it started, so its first pass
+/// was reported while it ran.
+private func exitsAfterTwoPasses(_ host: FakeVMHost, _ error: ProcessRunnerError) -> ProcessHandle {
+    let base = host.callCount("probe-health")
+    return ProcessHandle(
+        waitAsync: {
+            while host.callCount("probe-health") < base + 2 {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            throw error
+        },
+        terminate: {}
+    )
+}
+
 /// Warm loops over fakes that report to one park book with a manual clock and timers the test ends.
 private final class WarmParkHarness: Sendable {
     enum Kind {
@@ -109,6 +128,8 @@ private final class WarmParkHarness: Sendable {
     let log = EventLog()
     let manual = ManualDemandClock()
     let timers = ParkSleeps()
+    // A script VM's wait to count as working, which ends only when the test ends it.
+    let working = ParkSleeps()
     let parks: TypeParks
     let tartHome = TemporaryFolders.path("tart")
     let cache: URL
@@ -234,7 +255,8 @@ private final class WarmParkHarness: Sendable {
             budget: budget ?? stopAfter.map { RunBudget(limit: $0) },
             parking: WarmParking(parks: book ?? parks, unit: unit, listenUnit: listenUnit),
             limitRefusals: limitRefusals,
-            parkEndsRun: parkEndsRun
+            parkEndsRun: parkEndsRun,
+            scriptWorkingSleep: { [working] in try await working.sleep($0) }
         )
     }
 
@@ -514,17 +536,40 @@ struct WarmParkTests {
         #expect(h.lines.count("[warning] sand.park script entry buildkite is parked after 3 failed VMs in a row (last buildkite-1, script: exit 1: token rejected)") == 1)
     }
 
-    @Test func scriptHealthCheckPassIsASuccess() async throws {
-        let entry = ParkUnit.script("buildkite")
+    private static let buildkite = ParkUnit.script("buildkite")
+    private static let probing = Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0)
+
+    private static func passingProbes(_ host: FakeVMHost) {
+        host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n") }
+    }
+
+    @Test func aScriptHealthCheckPassAloneIsNoSuccess() async throws {
+        let entry = Self.buildkite
         let h = try WarmParkHarness(rules: [entry: .standard])
         let host = h.host("buildkite-1")
-        host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n") }
-        host.onStart("agent start") { [host] _ in
-            let base = host.callCount("probe-health")
-            // The first pass is reported before the next probe starts, so two passes mean the VM has succeeded.
+        Self.passingProbes(host)
+        host.onStart("agent start") { [host] _ in exitsAfterTwoPasses(host, exitFailure(1, stderr: "job failed")) }
+
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        try await h.waitForPark(entry)
+        await h.stop(task)
+
+        #expect(host.callCount("agent start") == 3)
+        #expect(h.lines.count("[warning] sand.park script entry buildkite is parked after 3 failed VMs in a row (last buildkite-1, script: exit 1: job failed)") == 1)
+    }
+
+    // Each agent exits 1 once its VM has lifted the park the test raised, so it fails after it counted as working.
+    @Test func aScriptVMThatRanLongEnoughWithAPassIsASuccess() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: .standard])
+        let host = h.host("buildkite-1")
+        Self.passingProbes(host)
+        let starts = Counter()
+        host.onStart("agent start") { [lines = h.lines] _ in
+            let lifts = starts.next()
             return ProcessHandle(
                 waitAsync: {
-                    while host.callCount("probe-health") < base + 2 {
+                    while lines.count("is no longer parked: buildkite-1 ran its command") < lifts {
                         try await Task.sleep(for: .milliseconds(2))
                     }
                     throw exitFailure(1, stderr: "job failed")
@@ -532,13 +577,131 @@ struct WarmParkTests {
                 terminate: {}
             )
         }
-        let probing = Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0)
 
-        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: probing))
-        try await waitUntil("four runs of the agent") { host.callCount("agent start") >= 4 }
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        for vm in 1...3 {
+            try await waitUntil("agent \(vm) and its wait") { host.callCount("agent start") == vm && h.working.waiting == 1 }
+            for other in ["x", "y", "z"] {
+                _ = await h.parks.failed(entry, vm: other, error: "refused")
+            }
+            #expect(await h.parks.park(of: entry) != nil)
+            h.working.endOldest()
+            try await waitUntil("the lift by agent \(vm)") { await h.parks.park(of: entry) == nil }
+        }
+        try await waitUntil("the VM after the third") { host.callCount("agent start") == 4 }
         await h.stop(task)
 
-        #expect(await h.parks.all().isEmpty)
+        #expect(h.lines.count("[info] sand.park script entry buildkite is no longer parked: buildkite-1 ran its command for 5m and passed its health check") == 3)
+        #expect(await h.parks.failed(entry, vm: "x", error: "e") == nil)
+        #expect(await h.parks.failed(entry, vm: "y", error: "e") == nil)
+    }
+
+    @Test func aWorkingScriptVMLiftsAParkWhileItRuns() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: .standard])
+        let host = h.host("buildkite-1")
+        Self.passingProbes(host)
+        let agent = LongRunningCommand()
+        host.onStart("agent start") { _ in agent.handle() }
+
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        try await waitUntil("the agent and its wait") { host.callCount("agent start") == 1 && h.working.waiting == 1 }
+        for vm in ["x", "y", "z"] {
+            _ = await h.parks.failed(entry, vm: vm, error: "refused")
+        }
+        #expect(await h.parks.park(of: entry) != nil)
+        h.working.endOldest()
+        try await waitUntil("the lift") { await h.parks.park(of: entry) == nil }
+
+        #expect(h.lines.count("[info] sand.park script entry buildkite is no longer parked: buildkite-1 ran its command for 5m and passed its health check") == 1)
+        #expect(!agent.terminated)
+        await h.stop(task)
+    }
+
+    // The first probe is held until the park is raised, so its pass comes while the VM is parked.
+    @Test func aPassBeforeTheWorkingTimeLiftsNoPark() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: .standard])
+        let host = h.host("buildkite-1")
+        let released = Health()
+        released.set(false)
+        host.onExec("probe-health") { _ in
+            while !released.passes {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            return succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n")
+        }
+        let agent = LongRunningCommand()
+        host.onStart("agent start") { _ in agent.handle() }
+
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        try await waitUntil("the agent, its wait and a held probe") {
+            host.callCount("agent start") == 1 && h.working.waiting == 1 && host.callCount("probe-health") == 1
+        }
+        for vm in ["x", "y", "z"] {
+            _ = await h.parks.failed(entry, vm: vm, error: "refused")
+        }
+        #expect(await h.parks.park(of: entry) != nil)
+        released.set(true)
+        let probes = host.callCount("probe-health")
+        try await waitUntil("three more passing probes") { host.callCount("probe-health") >= probes + 3 }
+
+        #expect(await h.parks.park(of: entry) != nil)
+        #expect(h.lines.count("no longer parked") == 0)
+        await h.stop(task)
+    }
+
+    @Test func aHealthCheckFailureAfterEarlyPassesCountsForAScript() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: .standard])
+        let host = h.host("buildkite-1")
+        let probes = Counter()
+        host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:\(probes.next() % 3 == 0 ? 1 : 0)\n") }
+        host.onStart("agent start") { _ in LongRunningCommand().handle() }
+
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        try await h.waitForPark(entry)
+        await h.stop(task)
+
+        #expect(host.callCount("tart clone") == 3)
+        #expect(h.lines.count("[warning] sand.park script entry buildkite is parked after 3 failed VMs in a row (last buildkite-1, health check: exit code 1)") == 1)
+    }
+
+    @Test func aStopBeforeTheWorkingTimeCountsNothing() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: ParkRule(after: 2, duration: nil)])
+        let host = h.host("buildkite-1")
+        Self.passingProbes(host)
+        let agent = LongRunningCommand()
+        host.onStart("agent start") { _ in agent.handle() }
+        #expect(await h.parks.failed(entry, vm: "x", error: "refused") == nil)
+
+        let task = h.start(h.runner(host, kind: .script("agent start"), unit: entry, healthCheck: Self.probing))
+        try await waitUntil("the agent and two passing probes") { host.callCount("agent start") == 1 && host.callCount("probe-health") >= 2 }
+        await h.stop(task)
+
+        #expect(await h.parks.park(of: entry) == nil)
+        #expect(await h.parks.failed(entry, vm: "y", error: "refused") != nil)
+    }
+
+    // The loop that parked its unit stops, and the other may have one VM past its park check.
+    @Test func twoLoopsOfAQuickFailingScriptStayParked() async throws {
+        let entry = Self.buildkite
+        let h = try WarmParkHarness(rules: [entry: .standard])
+        let hosts = [h.host("buildkite-1"), h.host("buildkite-2")]
+        for host in hosts {
+            Self.passingProbes(host)
+            host.onStart("agent start") { [host] _ in exitsAfterTwoPasses(host, exitFailure(1, stderr: "token rejected")) }
+        }
+
+        let tasks = hosts.map { h.start(h.runner($0, kind: .script("agent start"), unit: entry, healthCheck: Self.probing)) }
+        try await h.waitForPark(entry, waiters: 2)
+        for task in tasks {
+            await h.stop(task)
+        }
+
+        #expect(h.lines.count("no longer parked") == 0)
+        #expect(hosts.map { $0.callCount("agent start") }.reduce(0, +) <= 4)
     }
 
     @Test func aParkedWarmLoopIsQuietForADrain() async throws {
@@ -710,8 +873,16 @@ struct BoundedRunFailureTests {
         code == 0 ? ProcessHandle(waitAsync: { succeeded() }, terminate: {}) : failing(crashed)
     }
 
-    private func bounded(_ h: WarmParkHarness, _ host: FakeVMHost, unit: ParkUnit, stopAfter: Int, budget: RunBudget? = nil, parkEndsRun: Bool = true) -> Runner {
-        h.runner(host, kind: .script("run-agent"), unit: unit, stopAfter: stopAfter, budget: budget, parkEndsRun: parkEndsRun)
+    private func bounded(
+        _ h: WarmParkHarness,
+        _ host: FakeVMHost,
+        unit: ParkUnit,
+        stopAfter: Int,
+        budget: RunBudget? = nil,
+        parkEndsRun: Bool = true,
+        healthCheck: Config.HealthCheck = Config.HealthCheck(command: "probe-health", interval: 30, delay: 3_600)
+    ) -> Runner {
+        h.runner(host, kind: .script("run-agent"), unit: unit, healthCheck: healthCheck, stopAfter: stopAfter, budget: budget, parkEndsRun: parkEndsRun)
     }
 
     private func setup(_ runners: [Runner]) -> RunSetup {
@@ -732,6 +903,21 @@ struct BoundedRunFailureTests {
         #expect(h.lines.count("run did not complete (vm=slot): provisioner failed; it does not count toward stopAfter") == 3)
         #expect(h.lines.count("restart scheduled in 0.001s (provisioner failed)") == 2)
         #expect(h.lines.count("restart scheduled") == 2)
+    }
+
+    @Test func aBoundedScriptLoopWhoseAgentFailsWhileItsHealthCheckPassesExitsOneNamingThePark() async throws {
+        let unit = ParkUnit.script("pool")
+        let h = try WarmParkHarness(rules: [unit: .standard])
+        let host = h.host("slot")
+        host.onExec("probe-health") { _ in succeeded("__SAND_HEALTHCHECK_EXIT_CODE__:0\n") }
+        host.onStart("run-agent") { [host] _ in exitsAfterTwoPasses(host, Self.crashed) }
+        let probing = Config.HealthCheck(command: "probe-health", interval: 0.01, delay: 0)
+
+        await #expect(throws: CommandFailure(
+            problems: ["stopAfter: \(unit.label) is parked until a reload, and every other run has ended, so sand exits 1: \(unit.label) is parked after 3 failed VMs in a row (last slot, script: exit 1: agent crashed)"],
+            exitCode: EXIT_FAILURE
+        )) { try await setup([bounded(h, host, unit: unit, stopAfter: 5, healthCheck: probing)]).run() }
+        #expect(host.callCount("tart clone") == 3)
     }
 
     @Test(arguments: [ParkUnit.script("pool"), .runnerType(named: "t")])
