@@ -123,7 +123,7 @@ struct ToolCacheBuildableTests {
         )
         #expect(validate.filter { $0.message == Self.noImage() }.map(\.severity) == [.warning])
 
-        let doctor = ToolCacheDoctor(disk: ToolCacheDisk(detector: detector), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }).report(config)
+        let doctor = ToolCacheDoctor(disk: ToolCacheDisk(detector: detector), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }, host: Self.host).report(config)
         #expect(doctor.issues.filter { $0.message == Self.noImage() }.map(\.severity) == [.warning])
         #expect(!doctor.lines.contains { $0.contains("not built yet") })
 
@@ -240,8 +240,9 @@ struct ToolCacheBuildableTests {
 
     @Test func doctorSaysWhatAFirstBuildWaitsForWhenOneCanHappen() throws {
         let rig = try CycleRig()
-        let report = ToolCacheDoctor(disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 })
-            .report(try config(rig, warm: ["a"]))
+        let report = ToolCacheDoctor(
+            disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }, host: Self.host
+        ).report(try config(rig, warm: ["a"]))
         #expect(report.lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: true))"])
         #expect(ToolCacheDoctor.notBuiltYet(onDemand: true) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up, no job sand could boot a macOS VM for is queued and no other build or facts boot runs; or now with sand prepare while sand is stopped")
         #expect(report.issues.isEmpty)

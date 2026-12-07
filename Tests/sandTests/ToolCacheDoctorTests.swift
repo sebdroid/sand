@@ -4,6 +4,8 @@ import Testing
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheDoctorTests {
+    private static let host = HostFacts(physicalMb: 65_536, cores: 16)
+
     private func report(_ rig: CycleRig, caches: String = "{}", token: String? = nil) throws -> (lines: [String], issues: [ConfigValidationIssue]) {
         let config = try Config.load(path: writeTempFile(contents: """
             host: { caches: { tools: \(rig.toolsRoot)\(token.map { ", dotComTokenPath: \($0)" } ?? "") } }
@@ -13,7 +15,10 @@ struct ToolCacheDoctorTests {
                 vm: { source: { type: local, name: golden }, toolCaches: [github] }
                 provisioner: { type: script, config: { run: ./job.sh } }
             """).path)
-        let doctor = ToolCacheDoctor(disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1_000_000_000_000 })
+        let doctor = ToolCacheDoctor(
+            disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1_000_000_000_000 },
+            host: Self.host
+        )
         return doctor.report(config)
     }
 
@@ -36,7 +41,7 @@ struct ToolCacheDoctorTests {
         func issues(reserve: Int64) -> [String] {
             ToolCacheDoctor(
                 disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(),
-                capacity: { _ in 20_000_000_000 }, diskReserve: reserve
+                capacity: { _ in 20_000_000_000 }, diskReserve: reserve, host: Self.host
             ).report(config).issues.map(\.message).filter { $0.contains("free, less than") }
         }
         #expect(issues(reserve: 5_000_000_000).isEmpty)
@@ -362,7 +367,7 @@ struct ToolCacheDoctorTests {
         try rig.copyFacts(of: CycleRig.noble, to: rig.root.deletingLastPathComponent())
         let doctor = ToolCacheDoctor(
             disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), hostOSBuild: hostOSBuild), stateDirectory: rig.root.deletingLastPathComponent(),
-            capacity: { _ in 1_000_000_000_000 }
+            capacity: { _ in 1_000_000_000_000 }, host: Self.host
         )
         return doctor.report(try linuxConfig(rig))
     }
@@ -431,7 +436,8 @@ struct ToolCacheDoctorTests {
         try rig.copyFacts(of: CycleRig.noble, to: rig.root.deletingLastPathComponent())
         let doctor = { (build: String) in
             ToolCacheDoctor(
-                disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), hostOSBuild: build), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }
+                disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), hostOSBuild: build), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 },
+                host: Self.host
             ).report(try self.linuxConfig(rig)).lines
         }
         #expect(try doctor("25A1").last == "tool cache image \(rig.ubuntuImage): did not mount in VMs of image noble (no disk with the UUID 6f1c2a7e appeared within 30s); they boot without it until the image, the cache or this Mac's macOS changes")
