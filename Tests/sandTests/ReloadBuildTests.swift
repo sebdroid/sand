@@ -56,6 +56,11 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         if holdsAnswer.withLock({ $0 }) {
             await answerGate.wait()
         }
+        // A build answers at its next poll, and the controller asks again at once after a refusal for now. Answered
+        // at once, that loop would keep a one-thread pool to itself and the test would never look.
+        if case .notNow = state.withLock({ $0.answer }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         return state.withLock { current in
             if case .suspended = current.answer, let build = current.build {
                 current.build = .init(

@@ -453,7 +453,7 @@ struct ToolCacheBuildsTests {
                 if Task.isCancelled {
                     sawCancel.set(true)
                 }
-                try? await Task.sleep(for: .milliseconds(5))
+                await pauseIgnoringCancellation(for: .milliseconds(5))
             }
             throw CancellationError()
         }

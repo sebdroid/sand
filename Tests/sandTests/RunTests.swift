@@ -632,7 +632,7 @@ struct RunTests {
         warmHost.failTart("clone", times: 1)
         warmHost.onTart("clone") { _ in
             while !release.isSet {
-                try? await Task.sleep(for: .milliseconds(10))
+                await pauseIgnoringCancellation(for: .milliseconds(10))
             }
         }
         let setup = RunSetup(

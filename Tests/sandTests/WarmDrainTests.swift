@@ -25,11 +25,7 @@ final class Latch: Sendable {
     // For a fake's answer that must not come before the test opens the latch, also once its caller was cancelled.
     func hold() async {
         while !isOpen {
-            if Task.isCancelled {
-                await Task.yield()
-            } else {
-                try? await Task.sleep(for: .milliseconds(2))
-            }
+            await pauseIgnoringCancellation(for: .milliseconds(2))
         }
     }
 }
