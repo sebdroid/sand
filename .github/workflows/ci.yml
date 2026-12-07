@@ -5,28 +5,25 @@ on:
       - main
   pull_request:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request cancels its older runs, while each commit on main gets its own group, so a merge never cancels the last one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  test:
+  build-and-test:
+    name: build and test
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The runner indexes every file a build writes, which keeps its disk busy while the tests run.
+      # The runner indexes every file a build writes, which keeps its disk busy while the builds and tests run.
       - run: sudo mdutil -a -i off
-      - run: swift test
-  release-build:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - run: swift --version
-      - run: swift build -c release
+      - name: build the release configuration
+        run: swift build -c release --force-resolved-versions
       - run: .build/release/sand --help > /dev/null
+      - if: ${{ !cancelled() }}
+        run: swift test --force-resolved-versions
