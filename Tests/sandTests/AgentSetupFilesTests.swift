@@ -293,7 +293,7 @@ struct AgentSetupFilesTests {
         #expect(stop.upperBound < install.lowerBound)
     }
 
-    // sand and Tart come from the README's Install, whose three lines the guide repeats.
+    // sand and Tart come from the README's Install, whose lines the guide repeats.
     @Test func theGuideReadsTheTemplateFromACloneAndInstallsWithTheREADMEsThreeLines() throws {
         let clone = try Self.block(containing: "git clone")
 

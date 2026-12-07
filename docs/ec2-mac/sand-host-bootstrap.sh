@@ -838,6 +838,16 @@ brew_installed() {
 # formula needs its dependency Softnet from the same tap, which loads only once the tap itself is trusted, and sand's
 # formula brings both. Homebrew installs nothing that needs a newer release of a pinned formula, so only --upgrade
 # unpins, and finish pins again what a failed run left unpinned.
+# Homebrew loads a formula only from a tap it trusts. Naming one formula in full trusts that formula alone, and a
+# formula named after a version also loads the one without a version, so each tap is trusted as a whole.
+trust_taps() {
+  local name
+  for name in "$tart_tap" "$tap"; do
+    as_brew tap "$name"
+    as_brew trust "$name"
+  done
+}
+
 install_with_brew() {
   local name hint=
   local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=()
@@ -847,6 +857,7 @@ install_with_brew() {
   done
   if (( upgrade )); then
     note "upgrading $sand_formula, tart and softnet with Homebrew as $brew_user"
+    trust_taps
     as_brew update
     for name in $pins; do
       ! brew_installed "$name" || pinned+=("$name")
@@ -862,8 +873,7 @@ install_with_brew() {
   fi
   if (( $#missing )); then
     note "installing ${(j:, :)missing} with Homebrew as $brew_user"
-    as_brew tap "$tart_tap"
-    as_brew trust "$tart_tap"
+    (( upgrade )) || trust_taps
     [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || die "brew install failed; see the lines above$hint"
     for name in ${missing:#$sand_formula}; do
       brew_installed "$name" || left+=("$name")

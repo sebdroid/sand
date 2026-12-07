@@ -106,7 +106,7 @@ struct ReadmeExampleConfigTests {
         #expect(try Self.section("Install").contains("Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`"))
     }
 
-    // Homebrew loads Tart's dependency Softnet only from a trusted tap, so Install taps and trusts Tart's tap before it
+    // Homebrew loads a formula only from a trusted tap, so Install taps and trusts Tart's tap and sand's before it
     // installs sand, which brings Tart. It sets up nothing else; the DHCP lease is for a busy host only, and Caveats
     // points to it.
     @Test func theInstallTakesSandAndTartFromHomebrewAndLeavesTheDHCPLeaseToABusyHost() throws {
@@ -118,7 +118,7 @@ struct ReadmeExampleConfigTests {
         #expect(install.contains("On macOS 26 or later, install sand with Homebrew") && install.contains("On macOS 15, "))
         #expect(!install.contains("DHCP") && !install.contains("defaults write"))
         #expect(try Self.section("Caveats").contains("](docs/sizing.md#a-host-that-boots-many-vms-a-day)"))
-        #expect(try Self.readme().components(separatedBy: "brew trust").count == 2)
+        #expect(try Self.readme().components(separatedBy: "brew trust").count == 3)
     }
 
     // sand looks there itself without --config, and the folder also holds the key, so only the user may read it.

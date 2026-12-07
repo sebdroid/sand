@@ -30,11 +30,13 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
   ```
 
   If that agent is also running for another user, it stops when that user signs out.
-- Install sand and Tart as the README's Install describes, which on macOS 26 or later takes these three lines:
+- Install sand and Tart as the README's Install describes, which on macOS 26 or later takes these lines:
 
   ```sh
   brew tap openai/tools
   brew trust openai/tools
+  brew tap sebdroid/tap
+  brew trust sebdroid/tap
   brew install sebdroid/tap/sand
   ```
 
