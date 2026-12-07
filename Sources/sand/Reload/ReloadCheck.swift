@@ -8,7 +8,7 @@ struct StartCheck {
     let nothingToServe: String?
 
     init(_ config: Config, only: [String], validator: ConfigValidator) {
-        let issues = validator.validate(config)
+        let issues = validator.validate(config) + validator.validateMacOSGuests(config, only: only)
         warnings = issues.filter { $0.severity == .warning }
         errors = issues.filter { $0.severity == .error }
         unknownOnly = validator.validateOnly(only, config: config)
@@ -29,7 +29,9 @@ enum ReloadProblemKind: Sendable, Equatable {
 }
 
 enum ReloadVerdict: Sendable {
-    case valid(Config)
+    // The keys and secrets are the ones the check loaded, which a change that needs no reload puts in place of the
+    // running ones.
+    case valid(Config, keys: GitHubAppKeys = GitHubAppKeys(), secrets: ScriptInputs = ScriptInputs())
     case invalid(ReloadProblemKind, [String])
 
     var problems: [String] {
@@ -52,7 +54,7 @@ struct ReloadCheck: Sendable {
     func check(_ snapshot: ConfigSnapshot, holdsStateLock: Bool) async -> ReloadVerdict {
         let config: Config
         switch Self.fileChecks(snapshot, only: only, validator: ConfigValidator(detector: guestDetector)) {
-        case .valid(let checked):
+        case .valid(let checked, _, _):
             config = checked
         case let invalid:
             return invalid
@@ -62,12 +64,13 @@ struct ReloadCheck: Sendable {
             return .invalid(.environment, [DependencyChecker.missingMessage(missing)])
         }
         let detector = guestDetector
+        let loaded: (keys: GitHubAppKeys, secrets: ScriptInputs)
         do {
-            try await RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
+            loaded = try await RunSetup.preflight(config: config, only: only, guest: { detector.guest(for: $0) }, stateDirectory: stateDirectory, holdsStateLock: holdsStateLock, logger: logger)
         } catch {
             return .invalid(.environment, Self.describe(error))
         }
-        return .valid(config)
+        return .valid(config, keys: loaded.keys, secrets: loaded.secrets)
     }
 
     // The checks of the file itself: it loads, the validator, --only and nothing to serve pass, and it has no key sand
@@ -95,10 +98,12 @@ struct ReloadCheck: Sendable {
         return "\(line) (a reload refuses a config with a key \(who) does not know)"
     }
 
-    // A key file that lands after the config that names it comes right without a change to the config.
+    // A key or secret file that lands after the config that names it comes right without a change to the config.
     static func onlyKeyFileProblems(_ start: StartCheck, config: Config) -> Bool {
         let paths = config.runners.compactMap { $0.provisioner.github?.privateKeyPath } + config.github.compactMap(\.privateKeyPath)
+        let secretFiles = config.script.flatMap { entry in entry.secrets.compactMap { name, secret in secret.path.map { (name, $0) } } }
         let keyProblems = paths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.compactMap(ConfigValidator.privateKeyProblem)
+            + secretFiles.compactMap { name, path in ConfigValidator.secretFileProblem(path.trimmingCharacters(in: .whitespacesAndNewlines), name: name) }
         return !start.errors.isEmpty && start.unknownOnly.isEmpty && start.errors.allSatisfy { error in
             keyProblems.contains { error.message.hasSuffix($0) }
         }

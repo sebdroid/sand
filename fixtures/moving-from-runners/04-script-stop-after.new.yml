@@ -1,0 +1,19 @@
+defaults:
+  vm:
+    source: { type: oci, image: "ghcr.io/cirruslabs/ubuntu:latest" }
+    guest: linux
+    hardware: { ramGb: 4 }
+    ssh: { user: admin, password: admin, port: 22 }
+  healthCheck: { command: "true" }
+runnerTypes:
+  - { name: ubuntu-1, stopAfter: 1 }
+  - { name: ubuntu-2, stopAfter: 1 }
+script:
+  - name: runner-1
+    runnerType: ubuntu-1
+    run: |
+      echo "Hello World from runner 1"
+  - name: runner-2
+    runnerType: ubuntu-2
+    run: |
+      echo "Hello World from runner 2"

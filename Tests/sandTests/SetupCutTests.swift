@@ -76,7 +76,7 @@ struct SetupCutTests {
         let store = try #require(harness.store)
         let setup = GuestSSHSetup(
             tart: harness.tart,
-            ssh: harness.ssh(.auto, agentTimeout: "1s"),
+            ssh: harness.ssh(.auto, agentTimeout: "1h"),
             image: "golden-image",
             files: store,
             pollInterval: 0.001,
@@ -103,9 +103,9 @@ struct SetupCutTests {
     func aWarmVMWhoseSetupHangsIsRemovedWithOneErrorAndNoSSH(cut: SetupCut, verify: Config.SSH.Verify) async throws {
         let harness = try cut.harness()
         let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(verify, agentTimeout: "1s"), guest: .macos))
-        let reason = await earlyEndReason(harness.runner(config))
+        let failure = await firstFailure(harness.runner(config))
 
-        #expect(reason == .stageFailed("ssh verify"))
+        #expect(failure?.hasPrefix("boot: the VM could not be verified: ") == true)
         let errors = harness.log.lines(.error).filter { $0.contains(Self.gaveUp) }
         #expect(errors.count == 1)
         #expect(errors.first?.contains("VM \(harness.vm): \(Self.gaveUp) (\(cut.reason)); not using this VM") == true)
@@ -132,7 +132,7 @@ struct SetupCutTests {
         let harness = try VerifyHarness()
         let cut = SetupCut(script: .loginKey, steps: FakeGuest.steps(of: GuestScripts.loginKey).count, end: .endsWithoutResult)
         cut.apply(to: harness.guest)
-        let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.auto, agentTimeout: "1s"), guest: .macos), stopAfter: nil)
+        let config = harness.scriptConfig(vm: harness.vmConfig(ssh: harness.ssh(.auto, agentTimeout: "1h"), guest: .macos), stopAfter: nil)
         let runner = harness.runner(config, restartBackoff: RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.004, multiplier: 2))
         let run = Task { try await runner.run() }
         defer { run.cancel() }
@@ -172,7 +172,7 @@ struct SetupCutTests {
     private func expectGivenUp(_ harness: VerifyHarness, _ expected: String) async throws {
         let setup = GuestSSHSetup(
             tart: harness.tart,
-            ssh: harness.ssh(.auto, agentTimeout: "1s"),
+            ssh: harness.ssh(.auto, agentTimeout: "1h"),
             image: "golden-image",
             files: harness.store,
             pollInterval: 0.001,

@@ -167,9 +167,12 @@ struct SSHFileStore: Sendable, Equatable {
     }
 
     private static func ownedDirectory(_ url: URL, intermediate: Bool) throws {
-        let manager = FileManager.default
-        if !manager.fileExists(atPath: url.path) {
-            try manager.createDirectory(at: url, withIntermediateDirectories: intermediate, attributes: [.posixPermissions: directoryMode])
+        if intermediate {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        // VMs that boot at once make the same folders, so a folder another VM made first is a success.
+        if mkdir(url.path, directoryMode) != 0, errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {

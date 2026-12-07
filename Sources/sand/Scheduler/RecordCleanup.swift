@@ -88,6 +88,19 @@ enum RecordCleanup {
         state.runners.filter { $0.guest != GuestOS.linux.rawValue && runs($0, listed: listed) }.map(\.vm)
     }
 
+    // Every recorded VM that runs, Linux too, at the size in its own config.json, which is the size it runs with.
+    static func keptMemory(state: OnDemandState, listed: [Tart.ListedVM]?, detector: GuestOSDetector, logger: Logger) -> [(vm: String, mb: Int)] {
+        state.runners.filter { runs($0, listed: listed) }.map { ($0.vm, keptMemory(of: $0.vm, detector: detector, logger: logger)) }
+    }
+
+    static func keptMemory(of vm: String, detector: GuestOSDetector, logger: Logger) -> Int {
+        if let mb = detector.memoryMb(vmNamed: vm) {
+            return MemoryLimit.counted(mb)
+        }
+        logger.warning("cannot read the memory size of \(vm), which sand kept from before the restart; it is counted as 0")
+        return 0
+    }
+
     // A record with no name whose VM is missing, written so recently that a tart clone left by a killed sand
     // may still create the VM.
     static func mayStillBeCloned(_ record: OnDemandRecord, listed: [Tart.ListedVM]?, now: Date) -> Bool {

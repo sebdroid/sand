@@ -6,18 +6,45 @@ enum BootOutcome: Sendable {
     case sshNotReady
     // The VM could not be verified and must not be used: it is torn down and never reached over SSH.
     case untrusted(String)
+    // Apple's limit refused the VM while one of sand's builders was suspended and the other macOS VMs left a slot, so
+    // the fault is the suspend's and not the VM's.
+    case refusedBesideSuspendedBuilder
 }
 
-// What a fresh clone boots with: the vm.mounts shares, and the tool cache clone when there is one.
+// What a fresh clone boots with: the vm.mounts shares, and a clone of each tool cache it takes, in its order. A tool
+// cache builder instead gets the new image it fills, attached without sync=none so its writes reach the host's disk.
 struct BootAttachments: Sendable, Equatable {
     var mounts: [Tart.DirectoryMount] = []
-    var toolCache: ToolCacheDisk.Attached?
+    var toolCaches: [ToolCacheDisk.Attached] = []
+    var builderDisk: String?
+    var suspendable = false
+
+    var hasDisk: Bool {
+        !toolCaches.isEmpty || builderDisk != nil
+    }
 }
 
 private enum TartStart {
-    case resolved(tartRun: ProcessHandle, ip: String)
+    case ready(tartRun: ProcessHandle, ip: String, ssh: SSHClient)
     case endedEarly(ProcessHandle)
     case failed(Error)
+    // The VM had an address and its tart run was still going when the boot gave up on it.
+    case notReady(BootOutcome)
+
+    var gotFurther: Bool {
+        switch self {
+        case .ready, .notReady:
+            true
+        case .endedEarly, .failed:
+            false
+        }
+    }
+}
+
+private enum Watched<Value: Sendable>: Sendable {
+    case finished(Value)
+    case tartRunEnded
+    case cancelled
 }
 
 enum HealthCheckWait: Sendable {
@@ -25,6 +52,13 @@ enum HealthCheckWait: Sendable {
     // A failure ends the command once this returns, which it may put off while the runner holds a job.
     case endsCommandAfter(@Sendable (_ message: String) async -> Void)
     case ignored
+}
+
+// What a script entry's command gets before it runs: a prelude that exports its environment, which the log leaves
+// out, and the standard input the prelude reads the secrets from.
+struct CommandInput: Sendable {
+    let prelude: String
+    let standardInput: StandardInput
 }
 
 enum ProvisionerOutcome: Sendable {
@@ -56,6 +90,7 @@ struct VMLifecycle: Sendable {
     let vmLogger: Logger
     var sshFiles: SSHFileStore? = nil
     var runningVMs = RunningVMs.shared
+    var limitRefusals = MacOSLimitRefusals.shared
     var addressWait = AddressWait()
     private static let healthCheckExitMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
     static let hostKeyRejection = "the VM presented a host key other than the one sand pinned"
@@ -66,17 +101,21 @@ struct VMLifecycle: Sendable {
         case hostKeyRejected
     }
 
-    func prepareSource() async throws {
+    // refresh false takes the image as it is on Tart's disk, pulling it only when it is missing: a builder or a facts
+    // boot holds a macOS slot meanwhile.
+    func prepareSource(refresh: Bool = true) async throws {
         let vm = config.vm
         let source = vm.source.resolvedSource
         if vm.source.type == .oci {
             logger.info("prepare source \(source)")
             do {
-                if let imageRefresh {
+                if refresh, let imageRefresh {
                     try await imageRefresh.prepare(tart: tart, source: source, logger: logger)
                 } else {
                     try await tart.prepare(source: source)
                 }
+            } catch let refused as PullRefused {
+                throw refused
             } catch {
                 logger.error("prepare source \(source) failed: \(String(describing: error))")
                 throw error
@@ -89,6 +128,12 @@ struct VMLifecycle: Sendable {
     func cloneFresh(name: String, deleteLeftover: Bool) async throws -> BootAttachments {
         let vm = config.vm
         let source = vm.source.resolvedSource
+        var cloned = false
+        defer {
+            if !cloned {
+                runnerCache.trees?.release(vm: name)
+            }
+        }
         do {
             if try await tart.isRunning(name: name) {
                 logger.info("VM \(name) already running, stopping before boot")
@@ -121,6 +166,8 @@ struct VMLifecycle: Sendable {
             logger.error("clone VM \(name) from \(source) failed: \(String(describing: error))")
             throw error
         }
+        cloned = true
+        runnerCache.trees?.record(vm: name)
         await coordinator.activate(name: name, started: false)
         do {
             try await applyVMConfigIfNeeded(name: name, vm: vm)
@@ -128,44 +175,95 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
-        let disk = toolCache.prepare(vm: name, config: vm, logger: logger)
+        let disks = toolCache.prepare(vm: name, config: vm, facts: imageKey.flatMap { runnerCache.facts?.load($0) }, logger: logger)
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return BootAttachments(mounts: directoryMounts, toolCache: disk)
+        return BootAttachments(mounts: directoryMounts, toolCaches: disks)
     }
 
     func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
+        try await boot(name: name, attachments: attachments, startsAgainUnsuspendable: false).outcome
+    }
+
+    // Tart runs a Linux VM suspendable only when its config has a machine identifier, so a tool cache builder it refuses
+    // boots again without, and what Tart said comes back as the reason the build cannot be suspended.
+    func bootBuilder(name: String, attachments: BootAttachments) async throws -> (outcome: BootOutcome, suspendRefusal: String?) {
+        try await boot(name: name, attachments: attachments, startsAgainUnsuspendable: true)
+    }
+
+    static func suspendRefusal(_ stderr: String) -> String? {
+        stderr.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { $0.contains("machine identifier") }
+    }
+
+    private func boot(name: String, attachments: BootAttachments, startsAgainUnsuspendable: Bool) async throws -> (outcome: BootOutcome, suspendRefusal: String?) {
         var attachments = attachments
         var started = try await start(name: name, attachments: attachments)
-        // Tart ends at once when it refuses a disk image. Only a start without the disk that gets further shows the
-        // disk was the cause, so only then is the image left off for later boots.
-        if case let .endedEarly(refused) = started, let disk = attachments.toolCache {
+        var suspendRefusal: String?
+        // Tart ends at once when it refuses a disk image, and names the clone in what it says when it can. Only a start
+        // without the disk that gets further shows the disk was the cause, so only then is the image left off for later
+        // boots. When Tart names none of several clones, each is a suspect, and later boots attach one suspect at a time.
+        if case let .endedEarly(refused) = started, !attachments.toolCaches.isEmpty {
             var output: String?
             if !Task.isCancelled {
-                output = await tartRunOutput(refused)
+                output = await tartRunOutput(refused, name: name)
             }
             // A stop can land while the output is read, so the check is made again before starting again.
             if let output, !Task.isCancelled {
-                logger.warning("VM \(name) boots without the tool cache: tart run ended before the VM had an address with \(disk.path) attached (\(output)); starting \(name) again without it")
-                try? FileManager.default.removeItem(atPath: disk.path)
-                attachments.toolCache = nil
+                let named = attachments.toolCaches.filter { ToolCacheDisk.names(output, path: $0.path) }
+                let dropped = named.isEmpty ? attachments.toolCaches : named
+                let caches = dropped.count == 1 ? "the tool cache \(dropped[0].name)" : "the tool caches \(dropped.map(\.name).joined(separator: ", "))"
+                logger.warning("VM \(name) boots without \(caches): tart run ended before the VM was ready with \(dropped.map(\.path).joined(separator: ", ")) attached (\(output)); starting \(name) again without \(dropped.count == 1 ? "it" : "them")")
+                for disk in dropped {
+                    try? FileManager.default.removeItem(atPath: disk.path)
+                }
+                attachments.toolCaches.removeAll { disk in dropped.contains { $0.path == disk.path } }
                 started = try await start(name: name, attachments: attachments)
-                if case .resolved = started, toolCache.refusals.record(disk) {
-                    logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache for an hour, or until the file changes or sand starts again")
+                if started.gotFurther, !Task.isCancelled {
+                    if named.isEmpty, dropped.count > 1 {
+                        toolCache.refusals.suspect(dropped)
+                        logger.warning("tool cache images \(dropped.map(\.image).joined(separator: ", ")): Tart refused to start with them attached and did not say which it refused, so later VMs attach one of them at a time to find it")
+                    } else {
+                        for disk in dropped where toolCache.refusals.record(disk) {
+                            logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so \(disk.platform.title) VMs boot without the tool cache \(disk.name) for an hour, or until the file changes or sand starts again")
+                        }
+                    }
                 }
             } else {
                 await logTartRunExit(refused, name: name)
             }
+        } else if case let .endedEarly(refused) = started, let disk = attachments.builderDisk, !Task.isCancelled {
+            if startsAgainUnsuspendable, attachments.suspendable, let refusal = Self.suspendRefusal(await tartRunStderr(refused)), !Task.isCancelled {
+                logger.warning("tool cache build: Tart refused to run the builder \(name) suspendable (\(refusal)); starting it again without, so this build is not suspended for a job")
+                attachments.suspendable = false
+                suspendRefusal = refusal
+                started = try await start(name: name, attachments: attachments)
+            } else {
+                logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused, name: name)))")
+            }
         }
-        let tartRun: ProcessHandle
-        let ip: String
+        return (await outcome(started, name: name, attachments: attachments), suspendRefusal)
+    }
+
+    private func outcome(_ started: TartStart, name: String, attachments: BootAttachments) async -> BootOutcome {
         switch started {
-        case let .resolved(handle, address):
-            tartRun = handle
-            ip = address
-        case .endedEarly:
+        case let .ready(tartRun, ip, ssh):
+            await readFacts(name: name, ssh: ssh)
+            if !attachments.toolCaches.isEmpty {
+                toolCache.refusals.clearSuspects(attachments.toolCaches)
+                // Only macOS stops growing its own disk when another disk is attached.
+                let grow = attachments.toolCaches[0].platform == .macOS ? await growDisk(name: name, ssh: ssh) : nil
+                await linkToolCaches(name: name, disks: attachments.toolCaches, grow: grow, ssh: ssh)
+            }
+            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+        case let .notReady(outcome):
+            return outcome
+        case let .endedEarly(refused):
+            if !Task.isCancelled, await refusedBesideSuspendedBuilder(refused, name: name) {
+                logger.warning("VM \(name): Apple's limit of running macOS VMs refused it although a suspended tool cache build had left a macOS slot free, which does not count against its runner type; it boots again after the usual backoff")
+                return .refusedBesideSuspendedBuilder
+            }
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
             return .ipNotReady
         case let .failed(failure as AddressWaitFailure):
@@ -176,36 +274,86 @@ struct VMLifecycle: Sendable {
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
             return .ipNotReady
         }
-        logger.info("VM IP \(ip)")
-        await logVMStatusAfterBoot(name: name)
-        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
-        switch try await guestSSHSetup().run(vm: name) {
-        case .off, .skipped:
-            break
-        case .verified(let identity):
-            ssh.identity = identity
-        case .failed(let reason):
-            return .untrusted(reason)
-        }
-        switch await waitForSSH(ssh: ssh, name: name) {
-        case .ready:
-            break
-        case .notReady:
-            logger.debug("waitForSSH failed; scheduling restart")
-            return .sshNotReady
-        case .hostKeyRejected:
-            return .untrusted(Self.hostKeyRejection)
-        }
-        if attachments.toolCache != nil {
-            await linkToolCache(name: name, ssh: ssh)
-        }
-        return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
     }
 
     private func start(name: String, attachments: BootAttachments) async throws -> TartStart {
+        logRunOptions(name: name, options: runOptions(attachments))
+        logger.info("boot VM \(name)")
+        await coordinator.starting()
+        let tartRun: ProcessHandle
+        do {
+            tartRun = try startRun(name: name, attachments: attachments, logged: true)
+        } catch {
+            logger.error("tart run failed for \(name): \(String(describing: error))")
+            await coordinator.cleanup(reason: "tart run failed")
+            throw error
+        }
+        // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
+        let watchExit: () -> Void = {
+            _ = Task {
+                await logTartRunExit(tartRun, name: name)
+            }
+        }
+        if !attachments.hasDisk {
+            watchExit()
+        }
+        let ip: String
+        do {
+            ip = try await resolveIP(name: name, whileRunning: tartRun)
+        } catch Runner.RunnerError.vmExitedBeforeIP {
+            return .endedEarly(tartRun)
+        } catch where Task.isCancelled {
+            if attachments.hasDisk {
+                watchExit()
+            }
+            await coordinator.cleanup(reason: "cancelled while waiting for the VM's IP address")
+            throw CancellationError()
+        } catch {
+            if attachments.hasDisk {
+                watchExit()
+            }
+            return .failed(error)
+        }
+        // A clone keeps its image's MAC address, so tart ip can answer at once from a lease an earlier VM left, for a
+        // run that has already ended.
+        if await tartRun.hasEnded, !Task.isCancelled {
+            return .endedEarly(tartRun)
+        }
+        let reached: TartStart
+        do {
+            reached = try await reach(name: name, ip: ip, tartRun: tartRun)
+        } catch {
+            if attachments.hasDisk {
+                watchExit()
+            }
+            throw error
+        }
+        if attachments.hasDisk, reached.gotFurther {
+            watchExit()
+        }
+        return reached
+    }
+
+    // The tart run of a boot, and of a resume, which restores a suspended VM only when it runs with the same options.
+    func startRun(name: String, attachments: BootAttachments, logged: Bool = false) throws -> ProcessHandle {
+        let runOptions = runOptions(attachments)
+        if !logged {
+            logRunOptions(name: name, options: runOptions)
+        }
+        let tartRun = try tart.run(name: name, options: runOptions)
+        // Counted apart from the exit log, which a refused start never gets.
+        runningVMs.started(name)
+        _ = Task { [runningVMs] in
+            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+            runningVMs.stopped(name)
+        }
+        return tartRun
+    }
+
+    private func runOptions(_ attachments: BootAttachments) -> Tart.RunOptions {
         let vm = config.vm
         let softnetLists = SoftnetHostBlock.lists(for: vm.run)
-        let runOptions = Tart.RunOptions(
+        var runOptions = Tart.RunOptions(
             directoryMounts: attachments.mounts,
             noAudio: vm.hardware?.audio == false,
             noGraphics: vm.run.noGraphics,
@@ -215,72 +363,160 @@ struct VMLifecycle: Sendable {
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
             softnetBlock: softnetLists.block,
-            disks: attachments.toolCache.map { [$0.path] } ?? []
+            // Tart itself attaches Linux disks with caching=cached, which keeps ext4 from corruption.
+            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true, cached: $0.platform.guest == .linux) }
+                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false, cached: guestDetector.guest(for: vm) == .linux)] } ?? [])
         )
-        logRunOptions(name: name, options: runOptions)
-        logger.info("boot VM \(name)")
-        await coordinator.starting()
-        let tartRun: ProcessHandle
-        do {
-            tartRun = try tart.run(name: name, options: runOptions)
-        } catch {
-            logger.error("tart run failed for \(name): \(String(describing: error))")
-            await coordinator.cleanup(reason: "tart run failed")
-            throw error
-        }
-        // Counted apart from the exit log, which a refused start never gets.
-        runningVMs.started(name)
-        _ = Task { [runningVMs] in
-            _ = try? await tartRun.waitAsync(terminateOnCancel: false)
-            runningVMs.stopped(name)
-        }
-        // With a disk attached, an early end is boot's to report, so Tart's output is logged once.
-        let watchExit: () -> Void = {
-            _ = Task {
-                await logTartRunExit(tartRun, name: name)
-            }
-        }
-        if attachments.toolCache == nil {
-            watchExit()
-        }
-        do {
-            let ip = try await resolveIP(name: name, whileRunning: tartRun)
-            if attachments.toolCache != nil {
-                watchExit()
-            }
-            return .resolved(tartRun: tartRun, ip: ip)
-        } catch Runner.RunnerError.vmExitedBeforeIP {
-            return .endedEarly(tartRun)
-        } catch where Task.isCancelled {
-            if attachments.toolCache != nil {
-                watchExit()
-            }
-            await coordinator.cleanup(reason: "cancelled while waiting for the VM's IP address")
-            throw CancellationError()
-        } catch {
-            if attachments.toolCache != nil {
-                watchExit()
-            }
-            return .failed(error)
+        runOptions.suspendable = attachments.suspendable
+        return runOptions
+    }
+
+    // The host key and login key a resumed VM is reached with, set up again through the guest agent when the process
+    // that pinned them has gone: nil where vm.ssh.verify leaves keys unpinned.
+    func pin(name: String) async throws -> SSHIdentity? {
+        switch try await guestSSHSetup().run(vm: name) {
+        case .off, .skipped:
+            return nil
+        case .verified(let identity):
+            return identity
+        case .failed(let reason):
+            throw ToolCacheBuildFailure(step: "resume", reason: reason)
         }
     }
 
-    private func tartRunOutput(_ tartRun: ProcessHandle) async -> String {
+    // An address never counts once tart run has ended, so each step after it stops when the run ends. sand cancels a
+    // boot before it stops the VM, so an end seen while cancelled is a stop and not an early end.
+    private func reach(name: String, ip: String, tartRun: ProcessHandle) async throws -> TartStart {
+        logger.info("VM IP \(ip)")
+        await logVMStatusAfterBoot(name: name)
+        if await tartRun.hasEnded, !Task.isCancelled {
+            logger.warning("VM \(name): tart run ended right after the VM had an address: \(await tartRunOutput(tartRun, name: name))")
+            return .endedEarly(tartRun)
+        }
+        var ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: config.vm.ssh)
+        let setup = guestSSHSetup()
+        guard let verified = try await whileTartRuns(tartRun, name: name, cutShort: "stops the guest's SSH setup", { try await setup.run(vm: name) }) else {
+            return .endedEarly(tartRun)
+        }
+        switch verified {
+        case .off, .skipped:
+            break
+        case .verified(let identity):
+            ssh.identity = identity
+        case .failed(let reason):
+            return .notReady(.untrusted(reason))
+        }
+        let client = ssh
+        guard let wait = try await whileTartRuns(tartRun, name: name, cutShort: "stops waiting for SSH", { await waitForSSH(ssh: client, name: name) }) else {
+            return .endedEarly(tartRun)
+        }
+        switch wait {
+        case .ready:
+            return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
+        case .notReady:
+            logger.debug("waitForSSH failed; scheduling restart")
+            return .notReady(.sshNotReady)
+        case .hostKeyRejected:
+            return .notReady(.untrusted(Self.hostKeyRejection))
+        }
+    }
+
+    // The watch can lose the race to a step that returns at once, so the run is looked at again once the step is done.
+    private func whileTartRuns<Value: Sendable>(
+        _ tartRun: ProcessHandle,
+        name: String,
+        cutShort: String,
+        _ step: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value? {
+        let finished = try await withThrowingTaskGroup(of: Watched<Value>.self) { group -> Value? in
+            group.addTask {
+                .finished(try await step())
+            }
+            group.addTask {
+                _ = try? await tartRun.waitAsync(terminateOnCancel: false)
+                return Task.isCancelled ? .cancelled : .tartRunEnded
+            }
+            defer {
+                group.cancelAll()
+            }
+            while let watched = try await group.next() {
+                switch watched {
+                case let .finished(value):
+                    return value
+                case .tartRunEnded:
+                    return nil
+                case .cancelled:
+                    continue
+                }
+            }
+            return nil
+        }
+        if let finished {
+            let ended = await tartRun.hasEnded
+            if Task.isCancelled || !ended {
+                return finished
+            }
+        }
+        logger.warning("VM \(name): tart run ended, so sand \(cutShort): \(await tartRunOutput(tartRun, name: name))")
+        return nil
+    }
+
+    private func tartRunStderr(_ tartRun: ProcessHandle) async -> String {
+        do {
+            return try await tartRun.waitAsync(terminateOnCancel: false).stderr
+        } catch let ProcessRunnerError.failed(_, _, stderr, _) {
+            return stderr
+        } catch {
+            return ""
+        }
+    }
+
+    private func tartRunOutput(_ tartRun: ProcessHandle, name: String) async -> String {
         do {
             let result = try await tartRun.waitAsync(terminateOnCancel: false)
             return ProcessRunnerError.failed(exitCode: 0, stdout: "", stderr: result.stderr, command: ["tart"]).localizedDescription
         } catch {
+            await noteLimitRefusal(error.localizedDescription, name: name)
             return error.localizedDescription
         }
     }
 
-    // Never fails the boot: without the cache, the setup actions download as they always have.
-    private func linkToolCache(name: String, ssh: SSHClient) async {
+    // Never fails the boot: a guest that cannot grow keeps its image's disk size. nil when the step said nothing.
+    private func growDisk(name: String, ssh: SSHClient) async -> ToolCacheGuest.Grow? {
+        let started = ContinuousClock.now
+        let grow: ToolCacheGuest.Grow
+        do {
+            guard let said = ToolCacheGuest.Grow(stdout: try await execWithRetry(command: ToolCacheGuest.growScript, ssh: ssh, stage: "grow disk")?.stdout ?? "") else {
+                logger.debug("VM \(name) grow step printed nothing")
+                return nil
+            }
+            grow = said
+        } catch {
+            logger.debug("VM \(name) grow step did not run: \(String(describing: error))")
+            return nil
+        }
+        switch grow {
+        case let .grew(store, from, to):
+            logger.info("VM \(name) grew its disk: \(store) from \(Self.gigabytes(from)) to \(Self.gigabytes(to)) (\(String(format: "%.1f", (ContinuousClock.now - started).seconds))s)")
+        case .unchanged:
+            logger.debug("VM \(name) disk unchanged: nothing is left to grow into")
+        case .note(let note):
+            logger.warning("VM \(name) keeps its image's disk size: \(note)")
+        }
+        return grow
+    }
+
+    static func gigabytes(_ bytes: Int64?) -> String {
+        bytes.map { String(format: "%.1f GB", Double($0) / 1_000_000_000) } ?? "an unknown size"
+    }
+
+    // Never fails the boot: without a cache, the setup actions download as they always have.
+    private func linkToolCaches(name: String, disks: [ToolCacheDisk.Attached], grow: ToolCacheGuest.Grow?, ssh: SSHClient) async {
         let started = ContinuousClock.now
         let without = "VM \(name) tool cache is not available for this job"
         let stdout: String
         do {
-            stdout = try await execWithRetry(command: ToolCacheGuest.script, ssh: ssh, stage: "tool cache")?.stdout ?? ""
+            stdout = try await execWithRetry(command: ToolCacheGuest.command(disks.map(\.cache), guest: disks[0].platform.guest), ssh: ssh, stage: "tool cache")?.stdout ?? ""
         } catch {
             // A shutdown or a reload stopped the boot, so no job will miss the cache.
             if error is CancellationError || Task.isCancelled {
@@ -294,27 +530,76 @@ struct VMLifecycle: Sendable {
                 error.localizedDescription
             }
             logger.warning("\(without): \(reason); setup actions download as before")
+            recordToolCacheBoot(grow: grow, mounts: [:])
             return
         }
         let report = ToolCacheGuest.Report(stdout: stdout)
+        let mounts = Dictionary(disks.compactMap { disk in report.mounts[disk.name].map { (disk.image, (disk, $0)) } }, uniquingKeysWith: { first, _ in first })
+        let stored = recordToolCacheBoot(grow: grow, mounts: mounts.mapValues { ImageFacts.ToolCacheMount(result: $0.1, image: $0.0.stamp, hostOSBuild: toolCache.hostOSBuild) })
         guard let linked = report.linkedLine else {
             logger.warning("\(without): the guest step printed no summary; setup actions download as before")
             return
         }
-        let seconds = (ContinuousClock.now - started).seconds
-        logger.info("VM \(name) tool cache volume: \(report.mounted ?? "unknown")")
-        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
-        var folders = "VM \(name) tool cache folders: tools \(report.toolFolder ?? "unknown"), actions \(report.actionFolder ?? "unknown")"
-        if let appended = report.appended {
-            folders += "; exports appended to \(appended)"
+        let source = config.vm.source.resolvedSource
+        for unavailable in report.unavailable {
+            if unavailable.code == "not-mounted", stored, let disk = disks.first(where: { $0.name == unavailable.name }) {
+                let line = report.mounts[disk.name] ?? unavailable.detail
+                logger.warning("VM \(name): the tool cache \(disk.name) (\(disk.image)) did not mount in image \(source) (\(line)); this image boots without it until the image, the cache or this Mac's macOS changes")
+            } else {
+                logger.warning("VM \(name) tool cache \(unavailable.name) is not available for this job: \(ToolCacheGuest.unavailableReason(unavailable, guest: disks[0].platform.guest)); setup actions download as before")
+            }
         }
-        logger.info("\(folders)")
+        for cache in report.caches {
+            logger.debug("VM \(name) tool cache \(cache.name) volume: mounted=\(cache.fields["mounted"] ?? "unknown") waited=\(cache.fields["waited"] ?? "?")")
+            logger.info("VM \(name) tool cache \(cache.name): \(cache.linkedLine)")
+            let variables = cache.count("env")
+            let commands = cache.count("commands")
+            if variables + commands > 0 {
+                logger.info("VM \(name) tool cache \(cache.name): exported \(variables) variables and \(commands) commands")
+            }
+        }
+        let seconds = (ContinuousClock.now - started).seconds
+        logger.info("VM \(name) tool cache linked: \(linked) (\(String(format: "%.1f", seconds))s)")
+        if let tools = report.toolFolder {
+            var folders = "VM \(name) tool cache folders: tools \(tools), actions \(report.actionFolder ?? "unknown")"
+            if let appended = report.appended {
+                folders += "; exports appended to \(appended)"
+            }
+            logger.info("\(folders)")
+        }
         for note in report.notes {
-            logger.warning("VM \(name) tool cache: \(note)")
+            // Versions an older guest leaves out are expected, so they are said once per image and cache image.
+            if let disk = disks.first(where: { note.hasPrefix("tool cache \($0.name) left out for macOS ") }) {
+                let first = toolCache.leftOut.first("\(imageKey ?? source) \(disk.image) \(disk.stamp.inode) \(disk.stamp.modifiedSeconds).\(disk.stamp.modifiedNanoseconds)")
+                logger.log(first ? .info : .debug, "VM \(name) \(note)")
+                continue
+            }
+            logger.warning("VM \(name) \(note)")
         }
         if report.count("failed") > 0 {
             logger.warning("VM \(name) tool cache: \(report.count("failed")) entries could not be linked; those download as before")
         }
+    }
+
+    // What this boot showed about the image: whether its disk can grow, and how each cache volume fared. False when
+    // there is nowhere to keep it.
+    @discardableResult
+    private func recordToolCacheBoot(grow: ToolCacheGuest.Grow?, mounts: [String: ImageFacts.ToolCacheMount]) -> Bool {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return false
+        }
+        guard grow != nil || !mounts.isEmpty else {
+            return true
+        }
+        _ = store.update(key) { facts in
+            if let grow {
+                facts.grow = grow.fact
+            }
+            if !mounts.isEmpty {
+                facts.toolCacheMount = (facts.toolCacheMount ?? [:]).merging(mounts) { _, new in new }
+            }
+        }
+        return true
     }
 
     func runPreRun(ssh: SSHClient) async throws {
@@ -345,42 +630,86 @@ struct VMLifecycle: Sendable {
         logger.info("postRun finished")
     }
 
-    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot. Every
-    // failure here means no share and today's copy, never a VM without a runner.
+    // The share is attached when the VM starts, so its platform is guessed from what sand knows before boot, and the way
+    // it is attached comes from what earlier boots of the image showed. Every failure here means the copy, never a VM
+    // without a runner.
     func prepareRunnerShare(name: String) async throws -> RunnerShare? {
-        guard config.provisioner.type == .github, let cache = config.vm.cache, cache.sharesRunner else {
+        guard config.provisioner.type == .github, config.vm.runnerCache == .linked else {
             return nil
         }
         guard let guest = guestDetector.guest(for: config.vm) else {
-            logger.warning("vm.cache.share: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the share.")
+            logger.warning("runner cache: sand cannot tell whether \(name) boots macOS or Linux before it starts; copying the runner in instead. Set vm.guest to use the runner cache.")
             return nil
         }
-        if guest == .macos, let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
-            logger.warning("vm.cache.share: \(name) has the writable mount \(writable.hostPath), which a macOS guest sees on the same shared device as the runner, so a job might link a runner file into it and change it; copying the runner in instead")
-            return nil
+        let source = config.vm.source.resolvedSource
+        var attachment = RunnerShare.Attachment.ownTag
+        if let given = givenUpOwnTag() {
+            if given.mount == .defaultTag, guest == .macos {
+                // On the default tag the runner share would sit on the same device as the VM's writable folders.
+                if let writable = config.vm.mounts.first(where: { $0.mode != .ro }) {
+                    logger.warning("runner cache: VM \(name) cannot mount the runner cache on its own tag (\(given.message)) and has the writable mount \(writable.hostPath); sand copies the runner in rather than put the runner cache on the same device as a writable folder")
+                    return nil
+                }
+                attachment = .defaultTag
+            } else {
+                logger.warning("runner cache: VM \(name) cannot use the runner cache (\(given.message)); copying the runner in. sand copies for image \(source) until it changes")
+                return nil
+            }
         }
         let platform = RunnerRoute.platform(guest)
         do {
             try ensureDirectoryExists(runnerCacheDirectory)
             let tarball = try await resolveVerifiedTarball(platform: platform)
+            // Reserved before the unpack, so that another VM's prune cannot take the tree before this VM's clone exists.
+            runnerCache.trees?.reserve(vm: name, tree: RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest))
             let treePath = try await runnerCache.unpackedTree(directory: runnerCacheDirectory, tarball: tarball)
             try Task.checkCancellation()
-            let layout = cache.runnerShareLayout
-            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (layout \(layout.rawValue))")
-            return RunnerShare(guest: guest, platform: platform, version: tarball.version, treePath: treePath, layout: layout)
+            logger.info("runner \(tarball.version) shared read-only with \(name) from \(treePath) (\(attachment.label))")
+            return RunnerShare(vm: name, guest: guest, platform: platform, version: tarball.version, treePath: treePath, attachment: attachment)
         } catch where error is CancellationError || Task.isCancelled {
+            runnerCache.trees?.release(vm: name)
             throw CancellationError()
         } catch {
-            logger.warning("vm.cache.share: \(error.localizedDescription); copying the runner into \(name) instead")
+            runnerCache.trees?.release(vm: name)
+            logger.warning("runner cache: \(error.localizedDescription); copying the runner into \(name) instead")
             return nil
         }
     }
 
-    func installRunner(ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
+    private var imageKey: String? {
+        ImageFactsStore.key(for: config.vm.source, detector: guestDetector)
+    }
+
+    private func givenUpOwnTag() -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        return store.load(key)?.ownTagGivenUp(now: store.now(), sandVersion: store.sandVersion)
+    }
+
+    // Never fails the boot: what the guest says only informs later boots of the image.
+    private func readFacts(name: String, ssh: SSHClient) async {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return
+        }
+        do {
+            let output = try await execWithRetry(command: ImageFacts.stepCommand, ssh: ssh, stage: "image facts")?.stdout ?? ""
+            let facts = store.update(key) { $0.read(stepOutput: output) }
+            logger.debug("VM \(name) image facts: \(facts.macOS.map { "macOS \($0)" } ?? facts.os ?? "unknown"), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown")")
+        } catch {
+            logger.debug("VM \(name) image facts not read: \(String(describing: error))")
+        }
+    }
+
+    func installRunner(name: String, ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
         let platform = try await resolveRunnerPlatform(ssh: ssh)
+        if config.vm.runnerCache == .off {
+            try await downloadInGuest(name: name, platform: platform, ssh: ssh)
+            return RunnerInstall(platform: platform, assembled: true)
+        }
         if let share {
             if share.platform != platform {
-                logger.warning("vm.cache.share: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
+                logger.warning("runner cache: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
             } else if try await assembleFromShare(share, ssh: ssh) {
                 return RunnerInstall(platform: platform, assembled: true)
             }
@@ -398,7 +727,31 @@ struct VMLifecycle: Sendable {
     }
 
     private var runnerCacheDirectory: String {
-        config.vm.cache?.hostPath ?? Config.expandPath(Config.Cache.defaultHostPath)
+        config.vm.runnerCacheFolder
+    }
+
+    // The resolver keeps the last release it resolved, so the guest still gets a version and digest while the API is down.
+    private func downloadInGuest(name: String, platform: String, ssh: SSHClient) async throws {
+        let release: RunnerRelease
+        do {
+            release = try await runnerVersionResolver.latestRelease()
+        } catch {
+            logger.error("runnerCache false: cannot resolve the runner release for VM \(name): \(error.localizedDescription)")
+            throw error
+        }
+        let asset = RunnerAsset(platform: platform, version: release.version)
+        guard let digest = release.digests[asset.name] else {
+            throw RunnerCacheError.missingDigest(asset.name)
+        }
+        let started = ContinuousClock.now
+        do {
+            _ = try await execWithRetry(command: RunnerDownload.command(asset: asset, digest: digest), ssh: ssh, stage: "install runner")
+        } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
+            let failure = RunnerDownload.failure(vm: name, version: release.version, digest: digest, exitCode: exitCode, stderr: stderr)
+            logger.error("\(failure.line)")
+            throw failure
+        }
+        logger.info("VM \(name) downloaded runner \(release.version) from github.com in \(String(format: "%.1f", (ContinuousClock.now - started).seconds))s")
     }
 
     private func resolveVerifiedTarball(platform: String) async throws -> VerifiedTarball {
@@ -423,22 +776,91 @@ struct VMLifecycle: Sendable {
 
     // An ssh exit of 255 that outlasts the retries means SSH itself is down, and the copy would fail the same way.
     private func assembleFromShare(_ share: RunnerShare, ssh: SSHClient) async throws -> Bool {
+        let started = ContinuousClock.now
         do {
-            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, layout: share.layout), ssh: ssh, stage: "runner share")
-            logIfNonEmpty(label: "stdout (runner share)", text: result?.stdout ?? "")
-            logger.info("runner \(share.version) put together from the read-only share")
+            let result = try await execWithRetry(command: RunnerShare.assembleCommand(guest: share.guest, attachment: share.attachment), ssh: ssh, stage: "runner cache")
+            logIfNonEmpty(label: "stdout (runner cache)", text: result?.stdout ?? "")
+            logger.info("VM \(share.vm) runner linked from the runner cache (\(share.attachment.label)) in \(String(format: "%.1f", (ContinuousClock.now - started).seconds))s")
+            if share.attachment == .ownTag {
+                recordOwnTag(share, code: 0, message: "", storable: false)
+            } else {
+                recordDefaultTag(folderMissing: false, code: 0, message: "")
+            }
             return true
         } catch let ProcessRunnerError.failed(exitCode, _, stderr, _) where exitCode != 255 {
-            logger.warning("vm.cache.share: \(RunnerShare.reason(exitCode: exitCode, stderr: stderr)); copying the runner in instead")
+            let reason = RunnerShare.reason(exitCode: exitCode, stderr: stderr)
+            guard share.attachment == .ownTag else {
+                var line = "runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in"
+                if recordDefaultTag(folderMissing: exitCode == 3, code: exitCode, message: reason)?.mount == .copy {
+                    line += ". sand copies for image \(config.vm.source.resolvedSource) until it changes"
+                }
+                logger.warning("\(line)")
+                return false
+            }
+            await ownTagFailed(share, code: exitCode, reason: reason, ssh: ssh)
             return false
         }
+    }
+
+    // Only a failure the image causes is remembered: mount_virtiofs needing root or missing on macOS, or no
+    // passwordless sudo on Linux. A tag the guest does not see is the Mac's fault.
+    private func ownTagFailed(_ share: RunnerShare, code: Int32, reason: String, ssh: SSHClient) async {
+        let source = config.vm.source.resolvedSource
+        let storable: Set<Int32> = share.guest == .macos ? [8, 127] : [5]
+        if code == 7 {
+            let tags = await guestTags(ssh)
+            logger.warning("runner cache: VM \(share.vm) did not see the device \(RunnerShare.tag) (fs_tag not found); this is a fault on the Mac's side, so nothing is remembered about the image. Tags the guest sees: \(tags)")
+            recordOwnTag(share, code: code, message: reason, storable: false)
+            return
+        }
+        guard storable.contains(code) else {
+            var line = "runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in"
+            if code == 6, share.guest == .macos {
+                line += ". Tags the guest sees: \(await guestTags(ssh))"
+            }
+            logger.warning("\(line)")
+            recordOwnTag(share, code: code, message: reason, storable: false)
+            return
+        }
+        switch recordOwnTag(share, code: code, message: reason, storable: true)?.mount {
+        case .defaultTag:
+            logger.warning("runner cache: VM \(share.vm) cannot mount the runner cache on its own tag (\(reason)); image \(source) uses the shared folder on the default tag until it changes")
+        case .copy:
+            logger.warning("runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in. sand copies for image \(source) until it changes")
+        case .ownTag, nil:
+            logger.warning("runner cache: VM \(share.vm) cannot use the runner cache (\(reason)); copying the runner in")
+        }
+    }
+
+    @discardableResult
+    private func recordOwnTag(_ share: RunnerShare, code: Int32, message: String, storable: Bool) -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        let fallback: ImageFacts.RunnerCache.Mount = share.guest == .linux ? .copy : .defaultTag
+        return store.recordOwnTag(key, code: code, message: message, storedAs: storable ? fallback : nil)
+    }
+
+    @discardableResult
+    private func recordDefaultTag(folderMissing: Bool, code: Int32, message: String) -> ImageFacts.RunnerCache? {
+        guard let store = runnerCache.facts, let key = imageKey else {
+            return nil
+        }
+        return store.recordDefaultTag(key, folderMissing: folderMissing, code: code, message: message)
+    }
+
+    private func guestTags(_ ssh: SSHClient) async -> String {
+        let output = (try? await ssh.exec(command: RunnerShare.tagsCommand))?.stdout ?? ""
+        let tags = RunnerShare.tags(ioregOutput: output)
+        return tags.isEmpty ? "none" : tags.joined(separator: ", ")
     }
 
     func startHealthCheck(
         name vmName: String,
         state: HealthCheckState,
         identity: SSHIdentity?,
-        onFailure: @escaping @Sendable (String) async -> Void = { _ in }
+        onFailure: @escaping @Sendable (String) async -> Void = { _ in },
+        onPass: @escaping @Sendable () async -> Void = {}
     ) -> Task<Void, Never> {
         let healthCheck = config.healthCheck ?? .standard
         let ssh = config.vm.ssh
@@ -477,6 +899,8 @@ struct VMLifecycle: Sendable {
                             message = "vm missing"
                         case .stopped:
                             message = "vm stopped"
+                        case .suspended:
+                            message = "vm suspended"
                         case .running:
                             message = "vm running"
                         }
@@ -501,7 +925,10 @@ struct VMLifecycle: Sendable {
                     let exitCode = parseHealthCheckExitCode(output: output) ?? 1
                     self.logger.debug("healthCheck exit code \(exitCode)")
                     if exitCode == 0 {
-                        sawSuccess = true
+                        if !sawSuccess {
+                            sawSuccess = true
+                            await onPass()
+                        }
                         self.logger.debug("healthCheck success")
                     } else {
                         let filteredOutput = stripHealthCheckMarker(output: output)
@@ -557,10 +984,11 @@ struct VMLifecycle: Sendable {
         healthCheckState: HealthCheckState,
         secrets: [String] = [],
         lines: OutputLines? = nil,
+        input: CommandInput? = nil,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerSequenceOutcome {
         for command in commands {
-            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, lines: lines, healthCheckWait: healthCheckWait)
+            let outcome = await runCommand(command, ssh: ssh, healthCheckState: healthCheckState, secrets: secrets, lines: lines, input: input, healthCheckWait: healthCheckWait)
             switch outcome {
             case .completed:
                 continue
@@ -579,6 +1007,7 @@ struct VMLifecycle: Sendable {
         healthCheckState: HealthCheckState,
         secrets: [String],
         lines: OutputLines?,
+        input: CommandInput?,
         healthCheckWait: HealthCheckWait
     ) async -> ProvisionerOutcome {
         let displayCommand = Runner.redact(command, secrets: secrets)
@@ -589,7 +1018,7 @@ struct VMLifecycle: Sendable {
         let session = isRunnerCommand(command) ? RunnerSession(ssh: ssh) : nil
         let handle: ProcessHandle
         do {
-            handle = try ssh.start(command: command, lines: session?.lines(forwardingTo: lines) ?? lines)
+            handle = try ssh.start(command: (input?.prelude ?? "") + command, lines: session?.lines(forwardingTo: lines) ?? lines, standardInput: input?.standardInput)
         } catch {
             return .failed(error)
         }
@@ -604,8 +1033,8 @@ struct VMLifecycle: Sendable {
         case let .completed(result):
             let stdoutLabel = commandLabel.isEmpty ? "stdout" : "stdout (\(commandLabel))"
             let stderrLabel = commandLabel.isEmpty ? "stderr" : "stderr (\(commandLabel))"
-            logIfNonEmpty(label: stdoutLabel, text: result.stdout)
-            logIfNonEmpty(label: stderrLabel, text: result.stderr)
+            logIfNonEmpty(label: stdoutLabel, text: Runner.redact(result.stdout, secrets: secrets))
+            logIfNonEmpty(label: stderrLabel, text: Runner.redact(result.stderr, secrets: secrets))
             logger.info("\(labeledCommand) completed with exit code \(result.exitCode)")
             if isRunnerCommand(command) {
                 if result.exitCode == 0 {
@@ -618,7 +1047,7 @@ struct VMLifecycle: Sendable {
             return .completed(result)
         case let .failed(error):
             await control.clearProvisioningHandle(handle)
-            return .failed(error)
+            return .failed(Self.redacted(error, secrets: secrets))
         case let .healthCheckFailed(message):
             logger.warning("healthCheck failed; terminating provisioner command wait: \(message)")
             await control.terminateProvisioning()
@@ -677,6 +1106,44 @@ struct VMLifecycle: Sendable {
                 }
             }
             return .failed(ProcessRunnerError.invalidCommand)
+        }
+    }
+
+    // The error carries the command's output, which every log line and the message at exit print, so a secret the
+    // command echoed is taken out where the error is made.
+    static func redacted(_ error: Error, secrets: [String]) -> Error {
+        guard !secrets.isEmpty, case let .failed(exitCode, stdout, stderr, command)? = error as? ProcessRunnerError else {
+            return error
+        }
+        return ProcessRunnerError.failed(
+            exitCode: exitCode,
+            stdout: Runner.redact(stdout, secrets: secrets),
+            stderr: Runner.redact(stderr, secrets: secrets),
+            command: command.map { Runner.redact($0, secrets: secrets) }
+        )
+    }
+
+    static let drainCommandLimit: TimeInterval = 30
+
+    // A script entry's drain command, which a drain runs again until it exits 0. Only the first failure is a warning,
+    // since a command that finds nothing to stop yet is expected to fail.
+    func runDrainCommand(_ command: String, ssh: SSHClient, attempt: Int, limit: TimeInterval = drainCommandLimit) async -> Bool {
+        if attempt == 1 {
+            logger.info("run drain command")
+            logScript(command)
+        }
+        do {
+            _ = try await runWithTimeout(limit) { try await ssh.exec(command: command) }
+            logger.info("drain command exited 0; waiting for the script to exit")
+            return true
+        } catch {
+            let message = "drain command failed: \(String(describing: error)); it runs again every \(DoctorJobs.describe(WarmDrainHandle.scriptDrainInterval)) until it exits 0"
+            if attempt == 1 {
+                logger.warning(message)
+            } else {
+                logger.debug(message)
+            }
+            return false
         }
     }
 
@@ -765,7 +1232,7 @@ struct VMLifecycle: Sendable {
                 lastStatusError = nil
                 logger.debug("waitForSSH attempt \(attempt): VM status \(statusLabel(status))")
                 if status != .running {
-                    let reason = status == .missing ? "missing" : "stopped"
+                    let reason = statusLabel(status)
                     if status == .missing {
                         logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), restarting VM")
                         return .notReady
@@ -843,8 +1310,38 @@ struct VMLifecycle: Sendable {
             logIfNonEmpty(label: "tart run stderr", text: result.stderr)
             logger.info("tart run for \(name) exited with code 0")
         } catch {
+            await noteLimitRefusal(String(describing: error), name: name)
             logger.warning("tart run for \(name) exited: \(String(describing: error))")
         }
+    }
+
+    // With the macOS VMs Tart lists running beside the refused one, which tell a full Mac from a slot a suspend did not free.
+    private func noteLimitRefusal(_ text: String, name: String) async {
+        guard text.contains(MacOSLimitRefusals.marker) else {
+            return
+        }
+        limitRefusals.note(text, othersRunning: await macOSBeside(name)?.running)
+    }
+
+    private func refusedBesideSuspendedBuilder(_ tartRun: ProcessHandle, name: String) async -> Bool {
+        do {
+            _ = try await tartRun.waitAsync(terminateOnCancel: false)
+            return false
+        } catch {
+            guard String(describing: error).contains(MacOSLimitRefusals.marker), let beside = await macOSBeside(name) else {
+                return false
+            }
+            return beside.builderSuspended && beside.running < MacOSSlots.capacity
+        }
+    }
+
+    // nil when Tart could not list its VMs.
+    private func macOSBeside(_ name: String) async -> (running: Int, builderSuspended: Bool)? {
+        guard let listed = try? await tart.list() else {
+            return nil
+        }
+        let macOS = listed.filter { $0.name != name && guestDetector.guest(vmNamed: $0.name) != .linux }
+        return (macOS.filter(\.running).count, macOS.contains { $0.suspended && $0.name.hasPrefix(ToolCacheBuildSpec.builderPrefix) })
     }
 
     // One wait with one limit: in testing, asking the same VM again after `tart ip --wait` gave up never found an
@@ -975,7 +1472,8 @@ struct VMLifecycle: Sendable {
     }
 
     private func logRunOptions(name: String, options: Tart.RunOptions) {
-        logger.info("VM \(name) run options: noGraphics=\(options.noGraphics) noAudio=\(options.noAudio) noClipboard=\(options.noClipboard) nested=\(options.nested) rootDiskOpts=\(options.rootDiskOpts ?? "default")")
+        let suspendable = options.suspendable ? " suspendable=true" : ""
+        logger.info("VM \(name) run options: noGraphics=\(options.noGraphics) noAudio=\(options.noAudio) noClipboard=\(options.noClipboard) nested=\(options.nested) rootDiskOpts=\(options.rootDiskOpts ?? "default")\(suspendable)")
         if options.softnet {
             logger.info("VM \(name) softnet: allow=\(options.softnetAllow.joined(separator: ",")) block=\(options.softnetBlock.joined(separator: ","))")
         }
@@ -1006,6 +1504,8 @@ struct VMLifecycle: Sendable {
             return "stopped"
         case .running:
             return "running"
+        case .suspended:
+            return "suspended"
         }
     }
 

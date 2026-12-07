@@ -177,12 +177,16 @@ final class SchedulerFixture: Sendable {
     let registrations: FakeRegistrations
     let sessions: Sessions
     let slots: MacOSSlots
+    let memory: MemoryBudget?
     let directory: URL
+    let tartHome: URL
     let store: OnDemandStateStore
     let records: OnDemandRecords
     let config: Config
     let routes: [ScheduledRoute]
     let clients: [ScriptedDemand]
+    let parks: TypeParks?
+    let placer: ToolCacheBuildPlacer?
     let scheduler: OnDemandScheduler
 
     var demand: ScriptedDemand {
@@ -199,15 +203,26 @@ final class SchedulerFixture: Sendable {
         sleep: OnDemandScheduler.Sleep? = nil,
         listLimit: Duration = OnDemandScheduler.listLimit,
         reportLimit: Duration = RunnerControl.reportLimit,
-        sshFiles: SSHFileStore? = nil
+        sshFiles: SSHFileStore? = nil,
+        memory: MemoryBudget? = nil,
+        hostLive: HostLive? = nil,
+        hostDisk: HostDisk? = nil,
+        imageRefresh: ImageRefreshCoordinator? = nil,
+        coreSource: String = "",
+        toolCacheBuilds: ToolCacheBuilds? = nil,
+        parking: Bool = false,
+        sharedHost: FakeVMHost? = nil,
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
         let tartHome = directory.appendingPathComponent("tart")
+        self.tartHome = tartHome
+        self.memory = memory
         config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "CACHE", with: cache.path)).path)
         lines = try LogLines()
 
-        host = FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
+        host = sharedHost ?? FakeVMHost(vmName: "unused", tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
         sessions = Sessions(log: log)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
@@ -235,9 +250,18 @@ final class SchedulerFixture: Sendable {
                 clock: manual.clock
             )
         }
+        let (routes, slots, host, lines) = (routes, slots, host, lines)
+        let placer = toolCacheBuilds.map { builds in
+            ToolCacheBuildPlacer(
+                builds: builds, bases: ToolCacheBuildPlacer.bases(routes: routes), slots: slots, memory: memory, hostLive: hostLive, hostDisk: hostDisk,
+                tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk), guestDetector: GuestOSDetector(tartHome: tartHome), clock: manual.clock,
+                limitRefusals: limitRefusals, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: lines.sink)
+            )
+        }
+        self.placer = placer
         let environment = OnDemandEnvironment(
-            tart: Tart(processRunner: host, logger: quiet),
-            imageRefresh: nil,
+            tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk),
+            imageRefresh: imageRefresh,
             runnerVersionResolver: offlineRunnerVersionResolver(),
             runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
             provisioner: GitHubProvisioner(),
@@ -246,8 +270,11 @@ final class SchedulerFixture: Sendable {
             sshWaitInterval: 0.001,
             healthCheckProbeTimeout: 5,
             logger: { [lines] label in Logger(label: label, minimumLevel: .info, sink: lines.sink) },
-            sshFiles: sshFiles
+            sshFiles: sshFiles,
+            toolCachePlacer: placer
         )
+        let parks = parking ? TypeParks(rules: config.parkRules(only: []), clock: manual.clock, file: nil, logger: Logger(label: "sand.park", minimumLevel: .debug, sink: lines.sink)) : nil
+        self.parks = parks
         scheduler = OnDemandScheduler(
             routes: routes,
             clients: clients,
@@ -255,7 +282,12 @@ final class SchedulerFixture: Sendable {
             registrations: registrations,
             records: records,
             slots: slots,
+            memory: memory,
+            hostLive: hostLive,
+            hostDisk: hostDisk,
+            coreSource: coreSource,
             environment: environment,
+            parks: parks,
             topLevelPollInterval: .seconds(30),
             clock: manual.clock,
             sleep: sleep ?? { _ in try await Task.sleep(for: .seconds(3_600)) },
@@ -282,6 +314,16 @@ final class SchedulerFixture: Sendable {
         manual.advance(by: duration)
         await scheduler.tick()
         try await settlePolls()
+    }
+
+    /// Ticks in steps of one poll interval, so each step polls and the polls stay fresh, by default through the idle
+    /// window and the first poll it needs.
+    func idle(for duration: Duration = ToolCacheIdle.window + .seconds(30)) async throws {
+        var passed = Duration.zero
+        while passed < duration {
+            try await advance(.seconds(30))
+            passed += .seconds(30)
+        }
     }
 
     /// A tick during a pass only asks for another pass, so this also waits for the passes to finish.
@@ -344,6 +386,13 @@ final class SchedulerFixture: Sendable {
             scope: .organization("ios"), runnerName: runnerName, runnerId: runnerId, phase: phase,
             registrationGone: registrationGone, createdAt: date, phaseSince: date
         )
+    }
+
+    /// The config.json Tart keeps beside a local VM, giving the VM `mb` of memory.
+    func writeMemorySize(vm: String, mb: Int, os: String = "darwin") throws {
+        let url = tartHome.appendingPathComponent("vms/\(vm)/config.json")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"version":1,"os":"\#(os)","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
     }
 
     func recorded(_ vm: String) throws -> OnDemandRecord? {

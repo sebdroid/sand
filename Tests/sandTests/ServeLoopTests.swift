@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import Security
 import Synchronization
 import Testing
 @testable import sand
@@ -20,15 +21,18 @@ private final class LoopFixture: Sendable {
     let manual = ManualDemandClock()
     let controller: ReloadController
 
-    init() throws {
+    init(watch: Bool = false) throws {
         lines = try LogLines()
         replacer = FakeReplacer(log: log)
         let ticks = ticks
         controller = ReloadController(
             running: ReloadSamples.snapshot(ReloadSamples.first),
+            watch: watch,
             read: file.read,
             checker: checker,
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: manual.clock,
             sleep: { duration in
                 if duration == ReloadController.tickInterval {
@@ -39,7 +43,19 @@ private final class LoopFixture: Sendable {
         )
     }
 
-    func loop(replacement: SignalHandler.ReplaceOutcome? = nil, stopHangs: Bool = false, stopHeld: Bool = false, launchPath: String? = "/usr/local/bin/sand", makeFails: Bool = false, exits: Bool = true) -> ServeLoop {
+    func loop(
+        replacement: SignalHandler.ReplaceOutcome? = nil,
+        stopHangs: Bool = false,
+        stopHeld: Bool = false,
+        launchPath: String? = "/usr/local/bin/sand",
+        makeFails: Bool = false,
+        exits: Bool = true,
+        keys: GitHubAppKeys = GitHubAppKeys(),
+        secrets: ScriptInputs = ScriptInputs(),
+        parks: TypeParks? = nil,
+        parkFile: ParkFile? = nil,
+        serveLock: Int32? = nil
+    ) -> ServeLoop {
         ServeLoop(
             controller: controller,
             makeSetup: { [self] config, runs in
@@ -48,7 +64,9 @@ private final class LoopFixture: Sendable {
                     throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
-                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty)
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets, parks: parks,
+                        parkFile: all.isEmpty ? parkFile : nil
+                    )
                     all.append(setup)
                     return setup
                 }
@@ -63,6 +81,7 @@ private final class LoopFixture: Sendable {
             arguments: ["/usr/local/bin/sand", "run", "--config", ReloadSamples.path],
             environment: ["PATH": "/usr/bin:/bin"],
             stateDirectory: directory,
+            serveLock: serveLock,
             sleep: { _ in
                 if !stopHangs {
                     try await Task.sleep(for: .seconds(3_600))
@@ -73,6 +92,14 @@ private final class LoopFixture: Sendable {
             drainFinished: { [self] in drainsFinished.withLock { $0 += 1 } },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
+    }
+
+    // The file a run writes once a unit is parked until a reload.
+    func parkedFile() throws -> ParkFile {
+        let file = ParkFile(stateDirectory: directory, pid: 4242)
+        try file.write([.runner("slot"): Park(failures: 1, lastVM: "slot", lastError: "provisioner failed", since: Date(), until: nil, untilDate: nil)])
+        #expect(FileManager.default.fileExists(atPath: file.url.path))
+        return file
     }
 
     func setup(_ number: Int) -> FakeSetup? {
@@ -104,8 +131,26 @@ private final class LoopFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ServeLoopTests {
+    // The new image takes serve.lock over by its number, so no sand prepare can start between the two images.
+    @Test func aRestartPassesServeLockOnByItsDescriptor() async throws {
+        let f = try LoopFixture()
+        f.file.set(ReloadSamples.second)
+        let loop = f.loop(serveLock: 7)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        try await f.reload()
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+
+        let call = try #require(f.replacer.all.first)
+        #expect(call.inheriting == [7])
+        let carry = try #require(call.environment[ReloadCarry.variable].flatMap { try? JSONDecoder().decode(ReloadCarry.self, from: Data($0.utf8)) })
+        #expect(carry.serveLock == 7)
+        f.setup(2)?.finished.open()
+        try await running.value
+    }
+
     @Test func aRestartStopsThenClosesThenReplacesAndAFailedReplaceStartsAgainHere() async throws {
         let f = try LoopFixture()
         f.file.set(ReloadSamples.second)
@@ -118,6 +163,7 @@ struct ServeLoopTests {
         try await f.waitFor("the second setup") { f.setup(2) != nil }
         let order = ["make 1", "restart stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
         #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
+        #expect(f.log.count("close 1") == 1)
 
         let call = try #require(f.replacer.all.first)
         #expect(call.path == "/usr/local/bin/sand")
@@ -138,6 +184,61 @@ struct ServeLoopTests {
         f.setup(2)?.finished.open()
         try await running.value
         #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    @Test func aChangeThatNeedsNoReloadKeepsTheSetupItsCountsAndTakesItsKeysAndSecretsAndLiftsTheirParks() async throws {
+        let directory = try TemporaryFolders.make("loop-key")
+        let path = directory.appendingPathComponent("app.pem").path
+        let use = GitHubAppKeys.Use(source: .file(path), owners: [.server("github work")])
+        func load(_ key: GeneratedRSAKey) async throws -> GitHubAppKeys {
+            try Data(key.pem.utf8).write(to: URL(fileURLWithPath: path))
+            return try await GitHubAppKeys.load([use])
+        }
+        let token = directory.appendingPathComponent("token")
+        let scripted = ReloadSamples.config("""
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } }, stopAfter: 9 }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: \(token.path) } } }
+            """)
+        func secrets(_ value: String) async throws -> ScriptInputs {
+            try Data(value.utf8).write(to: token)
+            return try await ScriptInputs.load(config: scripted, only: [])
+        }
+        let first = try generateRSAKey()
+        let second = try generateRSAKey()
+        let keys = try await load(first)
+        let values = try await secrets("token-1")
+        let commented = "# the slot runner\n" + ReloadSamples.first
+        let parks = TypeParks(rules: [.script("pool"): ParkRule(after: 1, duration: nil)], file: nil, logger: Logger(label: "sand.park", minimumLevel: .critical))
+        #expect(await parks.failed(.script("pool"), vm: "pool-1", error: "script: exit 1: token rejected") != nil)
+        let f = try LoopFixture(watch: true)
+        f.checker.answer(commented, .valid(ReloadSamples.config(commented), keys: try await load(second), secrets: try await secrets("token-2")))
+        let loop = f.loop(keys: keys, secrets: values, parks: parks)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+        await f.setup(1)?.fakeDrain.setRuns(["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        f.file.set(commented)
+        f.ticks.fire()
+        try await f.waitFor("the change") { await f.controller.running == ReloadSamples.snapshot(commented) }
+
+        #expect(f.log.entries.filter { !$0.hasPrefix("run ") } == ["make 1"])
+        #expect(await f.setup(1)?.fakeDrain.events == [])
+        #expect(f.lines.count("running it without a reload") == 1)
+        let current = keys.holder(for: .file(path)).flatMap { SecKeyCopyPublicKey($0.current) }.flatMap { SecKeyCopyExternalRepresentation($0, nil) as Data? }
+        #expect(current == SecKeyCopyExternalRepresentation(second.publicKey, nil) as Data?)
+        #expect(values.holder(for: "pool")?.current.values == ["token-2"])
+        #expect(f.lines.count("loaded a new value from secrets.TOKEN.path of script pool") == 1)
+        #expect(await parks.park(of: .script("pool")) == nil)
+
+        // The runs counted before it, of a runners entry and of a runner type, still reach the next restart.
+        f.file.set(ReloadSamples.second)
+        try await f.waitFor("the tick to be taken") { f.ticks.waiting > 0 }
+        f.ticks.fire()
+        try await f.waitFor("the second setup") { f.setup(2) != nil }
+        #expect(f.setup(2)?.carriedRuns == ["slot": 2, RunBudget.key(runnerType: "agent"): 4])
+        f.setup(2)?.finished.open()
+        try await running.value
     }
 
     // A signal stops a key command that the setup is waiting for, so the failure must not exit before the shutdown does.
@@ -213,6 +314,21 @@ struct ServeLoopTests {
 
         try await running.value
         #expect(f.lines.count("drain to stop: done; VMs still run: slot, and may hold a job; the state file still records macos-27-od1 for the next start; exiting") == 1)
+    }
+
+    // A stopped sand serves nothing, so it gives serve.lock back and sand prepare may build while it waits.
+    @Test func aSandThatWaitsToBeStoppedGivesServeLockBack() async throws {
+        let f = try LoopFixture()
+        let released = Box(false)
+        var loop = f.loop(exits: false)
+        loop.releaseServeLock = { released.set(true) }
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        #expect(!released.get)
+        try await f.drainToStop()
+        try await f.waitFor("serve.lock to go back") { released.get }
+        running.cancel()
+        try await running.value
     }
 
     @Test func underASupervisorTheStoppedSandWaitsAndASignalFindsNothingLeftToStop() async throws {
@@ -478,6 +594,7 @@ struct ServeLoopTests {
         await f.setup(1)?.fakeDrain.set(DrainStatus(warmJobs: 1))
         #expect(loop.interrupt())
         try await f.waitFor("the drain to stop") { await f.setup(1)?.fakeDrain.events == ["begin stop"] }
+        try await f.waitFor("the drain's line") { f.lines.count("drain to stop: started by") == 1 }
 
         #expect(!loop.interrupt())
         #expect(f.lines.count("drain to stop: started by") == 1)
@@ -648,6 +765,74 @@ struct ServeLoopTests {
         try await running.value
         #expect(f.setup(2) == nil)
     }
+
+    // With stopAfter the work ends by itself: exit 1 when a unit is parked until a reload, 0 when every count is used.
+    @Test(arguments: [true, false])
+    func aBoundedRunThatEndsByItselfClosesTheSetupAndLeavesNoParkFile(parked: Bool) async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        f.setup(1)?.fails.withLock { $0 = parked }
+        f.setup(1)?.finished.open()
+
+        if parked {
+            await #expect(throws: ExitCode(EXIT_FAILURE)) { try await running.value }
+        } else {
+            try await running.value
+        }
+        #expect(f.log.count("close 1") == 1)
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    // The signal handler exits once the stop action returns, so that action closes the setup after the runners stop.
+    @Test func aSignalStopClosesTheSetupOnceAfterItsRunnersStop() async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+
+        await f.current.stop()
+        let order = ["stop 1", "close 1"].map { f.log.first($0) ?? -1 }
+        #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
+        await #expect(throws: CancellationError.self) { try await running.value }
+        #expect(f.log.count("close 1") == 1)
+    }
+
+    @Test func aSignalAfterTheWorkEndedFindsTheSetupClosedOnce() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop()
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        f.setup(1)?.finished.open()
+        try await running.value
+
+        await f.current.stop()
+        #expect(await !f.current.cutOffJobs)
+        #expect(f.log.count("stop 1") == 0)
+        #expect(f.log.count("close 1") == 1)
+    }
+
+    @Test func aSignalDuringTheReloadsRestartClosesTheSetupOnceAndStartsNoSecond() async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(replacement: .shutdownUnderway, stopHeld: true, parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.reload()
+        try await f.waitFor("the restart's stop") { f.log.count("restart stop 1") == 1 }
+
+        let signal = Task { await f.current.stop() }
+        f.setup(1)?.stopGate.open()
+        await signal.value
+        try await running.value
+        #expect(f.log.count("close 1") == 1)
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
+        #expect(f.setup(2) == nil)
+    }
 }
 
 @Suite(.removesTemporaryFolders) struct StartConfigTests {
@@ -708,7 +893,7 @@ struct ServeLoopTests {
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: try carry(yaml), logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?"])
+        #expect(start.warnings.map(\.message) == ["unknown key 'pollIntervall'; did you mean 'pollInterval'?", ConfigValidator.runnersSectionWarning])
     }
 
     @Test func aStartOnAFileWithAnUnknownKeyServesItWithAWarning() throws {
@@ -717,7 +902,7 @@ struct ServeLoopTests {
         let start = try Run.startConfig(path: path, only: [], validator: validator, carry: nil, logger: logger)
         #expect(start.snapshot.data == Data(yaml.utf8))
         #expect(start.rejected == nil)
-        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?")])
+        #expect(start.warnings == [ConfigValidationIssue(severity: .warning, message: "unknown key 'pollIntervall'; did you mean 'pollInterval'?"), .runnersSection])
         #expect(StartCheck(start.config, only: [], validator: validator).problems.isEmpty)
     }
 
@@ -796,6 +981,8 @@ struct ServeLoopTests {
             read: file.read,
             checker: ChildOnly(child: child(runner, restartArguments: Self.restartArguments)),
             launchPath: "/usr/local/bin/sand",
+            program: nil,
+            adopted: { _ in },
             clock: ManualDemandClock().clock,
             sleep: { _ in },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
@@ -863,7 +1050,7 @@ struct ServeLoopTests {
     // The running sand can be older than the program behind the launch path, and know fewer or other keys.
     @Test func aPassingValidateThatWarnsOfAnUnknownKeyIsAContentProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner slot: unknown key 'stopafter'; did you mean 'stopAfter'?\n")
         }
         let verdict = await child(runner, restartArguments: Self.restartArguments).check(ReloadSamples.snapshot(ReloadSamples.first))
         guard case .invalid(.content, let problems) = verdict else {
@@ -876,14 +1063,14 @@ struct ServeLoopTests {
 
     @Test func aPassingValidateWithAnotherWarningIsNoProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner slot: stopAfter is 0; sand will exit immediately.\n")
         }
         #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
     }
 
     @Test func aWarningWhoseRunnerNameHoldsTheUnknownKeyTextIsNoProblem() async {
         let runner = FakeValidate { _ in
-            succeeded("sand validate found issues:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
+            succeeded("Config is valid, with 1 warning:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")
         }
         #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
     }

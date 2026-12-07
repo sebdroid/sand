@@ -11,6 +11,7 @@ struct ReadmeExampleConfigTests {
         .deletingLastPathComponent()
     private static let runnerTypes = root.appendingPathComponent("fixtures/sample_runner_types_config.yml")
     private static let minimal = root.appendingPathComponent("fixtures/sample_runner_types_minimal_config.yml")
+    private static let script = root.appendingPathComponent("fixtures/sample_script_config.yml")
 
     private static func readme() throws -> String {
         try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
@@ -20,7 +21,7 @@ struct ReadmeExampleConfigTests {
         try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     }
 
-    // Each key path in the example points at a real key file, so validation sees what a reader's Mac would.
+    // Each key and secret path in the example points at a real file, so validation sees what a reader's Mac would.
     private static func loadWithKeys(_ path: URL) throws -> Config {
         try loadWithKeys(yaml: try String(contentsOf: path, encoding: .utf8))
     }
@@ -28,7 +29,7 @@ struct ReadmeExampleConfigTests {
     private static func loadWithKeys(yaml text: String) throws -> Config {
         let directory = try TemporaryFolders.make("readme-example")
         var yaml = text
-        for name in ["github-app.pem", "work-app.pem"] {
+        for name in ["github-app.pem", "work-app.pem", "buildkite-token"] {
             let key = directory.appendingPathComponent(name)
             try Data("key".utf8).write(to: key)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
@@ -37,7 +38,7 @@ struct ReadmeExampleConfigTests {
         return try Config.load(data: Data(yaml.utf8))
     }
 
-    @Test(arguments: [runnerTypes, minimal])
+    @Test(arguments: [runnerTypes, minimal, script])
     func theREADMEShowsTheFixtureAsItIs(_ path: URL) throws {
         let fixture = try String(contentsOf: path, encoding: .utf8)
         #expect(try Self.readme().contains("```yaml\n\(fixture)```\n"))
@@ -117,29 +118,82 @@ struct ReadmeExampleConfigTests {
         #expect(Self.blocks(quickStart).suffix(2).map { $0.filter { !$0.isEmpty } } == [["sand validate"], ["sand run"]])
     }
 
-    // The README describes only runner types and github entries; the older form lives on a page of its own that only
-    // how-sand-works links, where it says how a config is read.
+    // The README describes only runner types, github entries and script entries; the older form lives on a page of its
+    // own that only how-sand-works links, where it says how a config is read, and the README links only the page that
+    // moves a config off it. stopAfter appears only where it is set on a runner type, so the older stopAfter of an entry
+    // stays out.
     @Test func theREADMEShowsNoRunnersEntries() throws {
         let readme = try Self.readme()
+        let agents = try Self.subsection("Agents of other CI systems")
+        let outside = readme.replacingOccurrences(of: agents, with: "")
 
         for block in Self.yamlBlocks(readme) {
             #expect(!block.components(separatedBy: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("runners:") }, "\(block)")
         }
-        #expect(!readme.contains("provisioner") && !readme.contains("stopAfter") && !readme.contains("`runners`"))
+        #expect(!readme.contains("provisioner") && !readme.contains("`runners`"))
+        #expect(outside.count < readme.count && !outside.contains("stopAfter"))
+        #expect(agents.contains("Set `stopAfter: 50` on the runner type"))
+        #expect(!Self.yamlBlocks(agents).joined().contains("stopAfter"))
         #expect(!readme.contains("runners-entries.md"))
+        #expect(readme.components(separatedBy: "](docs/moving-from-runners.md)").count == 2)
+        #expect(try Self.page("docs/runners-entries.md").contains("](moving-from-runners.md)"))
         let finding = try #require(try Self.page("docs/how-sand-works.md").components(separatedBy: "\n## Finding the config\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         #expect(try Self.page("docs/how-sand-works.md").components(separatedBy: "](runners-entries.md)").count == 2)
         #expect(finding.contains("](runners-entries.md)"))
     }
 
-    // The provisioner block exists only in runners entries, so the page has to say that they are the older form and
-    // that a new config keeps the VM and the registration apart.
+    // The provisioner block exists only in runners entries, so the page has to say that they are the older form, that a
+    // new config keeps the VM and the registration apart, and, once, where a new config runs its own commands.
     @Test func theRunnersEntriesPageSaysItIsTheFormFromBeforeRunnerTypes() throws {
         let intro = try #require(try Self.page("docs/runners-entries.md").components(separatedBy: "\n## ").first)
 
         #expect(intro.hasPrefix("# Runners entries, the form from before runner types\n\nThis page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`"))
         #expect(intro.contains("which keep the VM and the GitHub registration apart"))
-        #expect(intro.contains("it is the only place where the `script` provisioner and `stopAfter` can be set"))
+        #expect(intro.contains("A new config runs its own commands with a top-level `script` entry in place of the `script` provisioner, and sets `stopAfter` on a runner type, as _How sand works_ describes under Script entries."))
+        #expect(try Self.page("docs/runners-entries.md").components(separatedBy: "Script entries").count == 2)
+        #expect(try Self.page("docs/how-sand-works.md").contains("\n## Script entries\n"))
+    }
+
+    // The page states the drain command's timings and what a job can read, so they must match the code.
+    @Test func theScriptEntriesPageGivesTheDrainTimingsTheCodeUsesAndWarnsAboutTheToken() throws {
+        let page = try Self.page("docs/how-sand-works.md")
+        let section = try #require(page.components(separatedBy: "\n## Script entries\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        #expect(WarmDrainHandle.scriptDrainInterval == .seconds(5) && VMLifecycle.drainCommandLimit == 30)
+        #expect(section.contains("It runs it again every 5 seconds, each time for at most 30 seconds, until it exits 0"))
+        #expect(section.components(separatedBy: "> [!WARNING]").count == 2)
+        #expect(section.contains("a job that runs as the same user can read it"))
+        #expect(section.contains("A restart does not keep it."))
+        #expect(section.contains("exits 128 + N even when the agent was idle"))
+        #expect(section.contains("the next start deletes a leftover script VM at once"))
+    }
+
+    private static func subsection(_ heading: String) throws -> String {
+        try #require(try readme().components(separatedBy: "\n### \(heading)\n").dropFirst().first?.components(separatedBy: "\n### ").first, "no section \(heading)")
+    }
+
+    // The section says what the reader sets and its one consequence; the detail is on the page it links.
+    @Test func theAgentsSectionIsShortAndItsExampleServesTwoVMsWithoutGitHub() throws {
+        let section = try Self.subsection("Agents of other CI systems")
+        let prose = section.components(separatedBy: "```yaml\n").enumerated().map { index, part in
+            index == 0 ? part : part.components(separatedBy: "```\n").dropFirst().joined()
+        }.joined()
+        let words = prose.split(whereSeparator: \.isWhitespace).count
+        #expect(words <= 220, "\(words) words")
+        #expect(section.contains("](docs/how-sand-works.md#script-entries)"))
+        for name in ["`warm`", "`drain`", "`command`", "`offers`", "not one job"] {
+            #expect(section.contains(name), "\(name)")
+        }
+
+        let config = try Self.loadWithKeys(Self.script)
+        #expect(ConfigValidator().validate(config).isEmpty)
+        #expect(Run.nothingToServe(config) == nil)
+        let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+        #expect(plan.warm.map(\.config.name) == ["buildkite-1", "buildkite-2"])
+        #expect(!plan.servesOnDemand)
+        let script = try #require(plan.warm.first?.config.provisioner.script)
+        #expect(script.run.hasPrefix("exec buildkite-agent start --disconnect-after-job "))
+        #expect(script.run.contains("--build-path"))
+        #expect(script.drain == "pkill -TERM -f '^buildkite-agent start'")
     }
 
     private static func yamlBlocks(_ text: String) -> [String] {
@@ -172,7 +226,7 @@ struct ReadmeExampleConfigTests {
             if keys["runnerTypes"] == nil && keys["runners"] == nil {
                 text += try Yams.dump(object: ["runnerTypes": [exampleType]])
             }
-            if keys["github"] == nil && keys["runners"] == nil {
+            if keys["github"] == nil && keys["runners"] == nil && keys["script"] == nil {
                 text += try Yams.dump(object: ["github": [exampleServer]])
             }
             return text

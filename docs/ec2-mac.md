@@ -35,6 +35,12 @@ Runner types need no host prefix, because sand names each runner after its type 
 This config boots Linux and macOS runners on demand for one organization on github.com. Both run on Softnet with `softnetBlockHost`, so jobs reach the internet but neither the instance metadata nor services on the Mac. Replace the client ID, the organization and the runner group with your own, and for GitHub Enterprise Server or GHE.com add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows. It is kept as [fixtures/sample_runner_types_ec2_mac.yml](../fixtures/sample_runner_types_ec2_mac.yml), where the tests validate it.
 
 ```yaml
+# A fault of the host, such as the Mac's DHCP server running out of leases, fails every type's VMs and parks them
+# until sand reloads. Nobody may be there to reload it, so uncomment these lines to let a parked type try again after
+# an hour.
+# defaults:
+#   parkFor: 1h
+
 runnerTypes:
   - name: ubuntu
     vm:
@@ -58,7 +64,7 @@ github:
 
 This config needs Softnet on the host, so set `SOFTNET=1` in step 4. The `softnetBlockHost` rules were tested with Linux and macOS guests, as the [notes on guest and host isolation](notes/guest-host-isolation.md#what-testing-showed) describe. The example gives no `hardware`, so each guest keeps its image's size: 4 cores and 8 GB for macOS, and 4 cores and 4 GB for Linux. [Sizing runners and hosts](sizing.md) says how to pick sizes and `maxRunners` for your instance.
 
-To give the VMs the unpacked runner from a read-only share rather than copying it into each one, add `cache: { host: ~/.cache/sand/actions-runner, share: true }` under `vm` in a `defaults` block. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section has the layouts, and `links` is the default.
+The VMs get the unpacked runner from a read-only share by default, rather than a copy in each one. Both types in the example set `guest`, which the share needs, and the Ubuntu image gives `admin` the passwordless `sudo` that the Linux mount needs. The README's [Sharing the unpacked runner](../README.md#sharing-the-unpacked-runner) section has the details.
 
 ## 2. Store the config and the key
 
@@ -320,7 +326,7 @@ These steps still need a person or another tool, because user data cannot do the
 | `install` | Installs Tart, sand and optionally Softnet, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
 | `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
-| `verify` | Runs `sand doctor --config ~/sand.yml`, checks the pf rules and the job, and waits for a VM that accepts SSH, or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
+| `verify` | Runs `sand doctor --config ~/sand.yml` and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
 | `stop` | Lets sand drain to a stop, then takes the job out and leaves it disabled, so that a reboot does not start it. `start` serves again, and `all` never runs `stop` |
 
 Open a shell on the instance and download the files at the commit you chose into one folder, because the script looks for the files it installs in its own folder. Set `FILES_SHA256` as in step 4, so that the files are checked against the commit you pinned:
@@ -360,7 +366,7 @@ To apply a change:
 
 | Change | What to run |
 | --- | --- |
-| A new `sand.yml` in the store | `--phase configure`. sand picks up the file within a few seconds, lets its running jobs finish and restarts itself on it. If the file is invalid, sand keeps its old config, and `start` and `verify` print why. |
+| A new `sand.yml` in the store | `--phase configure`. sand picks up the file within a few seconds. When it serves the same, sand runs it at once and keeps its VMs, and otherwise lets its running jobs finish and restarts itself on it. If the file is invalid, sand keeps its old config, and `start` and `verify` print why. |
 | A rotated key in the store, on the file route | `--phase configure`, then `--phase start --reload` |
 | A new sand release | `--phase install` with the new `--sand-tag` and `--sand-sha256`, then `--phase start --reload` |
 | New files from `docs/ec2-mac/` | Download the files at the new commit as above, run `--phase install`, then `--phase start`, adding `--restart` if the plist or `sand-launch.sh` changed |
@@ -369,7 +375,7 @@ To apply a change:
 
 `--reload` lets running jobs finish before sand restarts itself, as in [Reloading the config](../README.md#reloading-the-config), so the script can wait as long as the longest job. `--reload-timeout SEC` ends that wait, but not the reload. `--restart` stops sand's VMs and any job in them. When sand's files changed and you give neither option, `start` stops before it changes anything.
 
-`--phase stop` takes the steps under [Drain to a stop](headless-mac.md#drain-to-a-stop): it sends sand SIGUSR1, waits until sand has let its running jobs finish and stopped its VMs, and then takes the job out and disables it. It waits with no limit unless you give `--stop-timeout SEC`, and sand goes on draining when the script stops waiting. When sand ends during the drain and launchd does not start it again, the script loads the job again, so that a new sand takes up the VMs and finishes the drain. A stop that finds the job loaded with no process, as after a stop that was cut short, has no sand to drain, so it takes the job out and fails when a VM still runs. It refuses a sand too old to know SIGUSR1, and it fails with a message when a VM still runs once sand is done, since such a VM can hold a job. `--phase start` then deletes the request that sand kept, enables the job and loads it again. Unless you pass `--restart`, it refuses while sand still drains, or while VMs from its drain still run.
+`--phase stop` takes the steps under [Drain to a stop](headless-mac.md#drain-to-a-stop): it sends sand SIGUSR1, waits until sand has let its running jobs finish and stopped its VMs, and then takes the job out and disables it. It waits with no limit unless you give `--stop-timeout SEC`, and sand goes on draining when the script stops waiting. When sand ends during the drain and launchd does not start it again, the script loads the job again, so that a new sand takes up the VMs and finishes the drain. A stop that finds the job loaded with no process and no request has no sand to drain, so it takes the job out and fails when a VM still runs. With the request there, it waits instead for the sand that launchd starts again, which drains at once, to finish the drain. It refuses a sand too old to know SIGUSR1, and it fails with a message when a VM still runs once sand is done, since such a VM can hold a job. `--phase start` then deletes the request that sand kept, enables the job and loads it again. Unless you pass `--restart`, it refuses while sand still drains, or while VMs from its drain still run.
 
 Once the metadata service is off, leave out the store options, and `configure` keeps the files in place.
 
@@ -380,6 +386,12 @@ To keep no key file on the host, set `KEY_COMMAND=1` in user data (`--key-route 
 This is the example config with the key read from Secrets Manager, kept as [fixtures/sample_runner_types_ec2_mac_key_command.yml](../fixtures/sample_runner_types_ec2_mac_key_command.yml):
 
 ```yaml
+# A fault of the host, such as the Mac's DHCP server running out of leases, fails every type's VMs and parks them
+# until sand reloads. Nobody may be there to reload it, so uncomment these lines to let a parked type try again after
+# an hour.
+# defaults:
+#   parkFor: 1h
+
 runnerTypes:
   - name: ubuntu
     vm:

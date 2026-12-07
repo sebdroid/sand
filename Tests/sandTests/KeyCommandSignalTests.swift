@@ -88,13 +88,18 @@ struct KeyCommandSignalTests {
             process.standardInput = pty.secondary
         }
         try process.run()
+        var leftover: pid_t?
         defer {
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
+            if let leftover {
+                kill(leftover, SIGKILL)
+            }
         }
         let request = StopRequest(directory: directory.appendingPathComponent(".local/state/sand"))
         let sleepPid = try await readPid(pidFile)
+        leftover = sleepPid
         func logged(_ line: String) -> Bool {
             ((try? String(contentsOf: log, encoding: .utf8)) ?? "").contains(line)
         }
@@ -123,8 +128,8 @@ struct KeyCommandSignalTests {
         withExtendedLifetime(pty) {}
         let gone = try await eventually(every: .milliseconds(10)) { kill(sleepPid, 0) != 0 }
         #expect(gone, "the key command's sleep is still running")
-        if !gone {
-            kill(sleepPid, SIGKILL)
+        if gone {
+            leftover = nil
         }
     }
 
@@ -197,7 +202,7 @@ struct KeyCommandSignalTests {
             let groups = KeyCommandGroups { groups in
                 waitForEither(returned, orHeld: 1, in: groups)
             }
-            let running = try startGuardedSleep(in: folder, groups: groups)
+            let running = try await startGuardedSleep(in: folder, groups: groups)
             kill(getpid(), SIGTERM)
             _ = await running.value
             returned.set()
@@ -219,7 +224,7 @@ struct KeyCommandSignalTests {
                 }
                 waitForEither(returned, orHeld: 2, in: groups)
             }
-            let running = try startGuardedSleep(in: folder, groups: groups)
+            let running = try await startGuardedSleep(in: folder, groups: groups)
             kill(getpid(), SIGTERM)
             _ = await running.value
             exit(2)
@@ -330,9 +335,13 @@ struct PrepareProcessTests {
         let config = try config(in: directory, source: #"{ type: oci, image: "ghcr.io/acme/macos:1" }"#)
 
         let process = try sand(command + ["--config", config.path], home: directory, bin: bin)
+        var leftover: pid_t?
         defer {
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
+            }
+            if let leftover {
+                kill(leftover, SIGKILL)
             }
         }
         var pullPid: pid_t?
@@ -341,6 +350,7 @@ struct PrepareProcessTests {
             return pullPid != nil
         }
         let pull = try #require(pullPid)
+        leftover = pull
         kill(process.processIdentifier, SIGINT)
 
         try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
@@ -348,13 +358,13 @@ struct PrepareProcessTests {
         #expect(process.terminationStatus == 128 + SIGINT)
         let gone = try await eventually(every: .milliseconds(10)) { kill(pull, 0) != 0 }
         #expect(gone, "the pull is still running")
-        if !gone {
-            kill(pull, SIGKILL)
+        if gone {
+            leftover = nil
         }
     }
 
     // Scripts written for the upstream project call sand run --dry-run, which still works and says what replaced it.
-    @Test(arguments: [(["prepare"], false), (["run", "--dry-run"], true)])
+    @Test(arguments: [(["prepare", "--no-tool-caches"], false), (["run", "--dry-run"], true)])
     func theDryRunIsPrepareAndSaysSo(_ command: [String], noticed: Bool) async throws {
         let directory = try TemporaryFolders.make("prepare-alias")
         let bin = try fakeTart(in: directory, pidFile: directory.appendingPathComponent("pull.pid"))
@@ -380,7 +390,7 @@ struct PrepareProcessTests {
 }
 
 // With SIGTERM's default action, which an exit test's process may not inherit, the guards install as in sand doctor.
-private func startGuardedSleep(in folder: String, groups: KeyCommandGroups) throws -> Task<[UInt8]?, Never> {
+private func startGuardedSleep(in folder: String, groups: KeyCommandGroups) async throws -> Task<[UInt8]?, Never> {
     signal(SIGTERM, SIG_DFL)
     try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
     let fifo = folder + "/pid"
@@ -389,21 +399,24 @@ private func startGuardedSleep(in folder: String, groups: KeyCommandGroups) thro
     }
     let command = PrivateKeyCommand(killGrace: 1, groups: groups)
     let running = Task { try? await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
-    guard FileHandle(forReadingAtPath: fifo).map({ !$0.readDataToEndOfFile().isEmpty }) == true else {
+    guard await readFIFO(fifo)?.isEmpty == false else {
         exit(41)
     }
     return running
 }
 
-// Run from `beforeSignalExit`: once a command's caller has its result, the guard's exit never comes, so the caller's
-// own exit decides the status.
+// Run from `beforeSignalExit`, on the guard's Dispatch thread, so it polls there instead of waiting for a task that
+// needs one of the few shared threads. Once a command's caller has its result, the guard's exit never comes, so the
+// caller's own exit decides the status.
 private func waitForEither(_ returned: ReturnedFlag, orHeld count: Int, in groups: KeyCommandGroups) {
-    let settled = DispatchSemaphore(value: 0)
-    Task {
-        _ = try? await eventually { returned.isSet || groups.heldForExit >= count }
-        settled.signal()
+    let deadline = ContinuousClock.now + .seconds(30)
+    while !returned.isSet, groups.heldForExit < count, ContinuousClock.now < deadline {
+        usleep(2_000)
     }
-    settled.wait()
+    // A limit that ran out must not pass for the order the test checks.
+    guard returned.isSet || groups.heldForExit >= count else {
+        exit(43)
+    }
     while returned.isSet {
         pause()
     }

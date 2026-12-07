@@ -14,15 +14,25 @@ enum TartError: LocalizedError {
     }
 }
 
+struct PullRefused: Error, CustomStringConvertible {
+    let line: String
+
+    var description: String {
+        line
+    }
+}
+
 struct Tart: Sendable {
     enum VMStatus {
         case missing
         case stopped
         case running
+        case suspended
     }
     struct ListedVM: Sendable, Equatable {
         let name: String
         let running: Bool
+        var suspended = false
     }
 
     // Tart groups shares by tag. One unnamed share on a tag is the root of that tag's mount; several on one tag must
@@ -46,6 +56,18 @@ struct Tart: Sendable {
         }
     }
 
+    // sync=none suits a clone that dies with its VM. A disk whose writes must reach the host's disk goes without it.
+    struct Disk: Equatable, Sendable {
+        let path: String
+        let syncNone: Bool
+        var cached = false
+
+        var runArgument: String {
+            let options = (syncNone ? ["sync=none"] : []) + (cached ? ["caching=cached"] : [])
+            return options.isEmpty ? path : "\(path):\(options.joined(separator: ","))"
+        }
+    }
+
     struct RunOptions {
         let directoryMounts: [DirectoryMount]
         let noAudio: Bool
@@ -56,7 +78,9 @@ struct Tart: Sendable {
         var softnet: Bool = false
         var softnetAllow: [String] = []
         var softnetBlock: [String] = []
-        var disks: [String] = []
+        var disks: [Disk] = []
+        // tart run --suspendable, which tart suspend needs and which a resume repeats.
+        var suspendable = false
 
         static let `default` = RunOptions(directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false)
     }
@@ -74,8 +98,11 @@ struct Tart: Sendable {
 
     let processRunner: ProcessRunning
     let logger: Logger
+    // Refuses a pull that would leave less free than host.disk.reserve.
+    var pullGate: HostDisk?
 
-    init(processRunner: ProcessRunning, logger: Logger) {
+    init(processRunner: ProcessRunning, logger: Logger, pullGate: HostDisk? = nil) {
+        self.pullGate = pullGate
         self.processRunner = processRunner
         self.logger = logger
     }
@@ -88,7 +115,16 @@ struct Tart: Sendable {
     }
 
     func pull(source: String) async throws {
-        _ = try await run(arguments: ["pull", source], wait: true)
+        if let pullGate, let refusal = await pullGate.beginPull(source) {
+            throw PullRefused(line: refusal)
+        }
+        do {
+            _ = try await run(arguments: ["pull", source], wait: true)
+        } catch {
+            await pullGate?.endPull(source)
+            throw error
+        }
+        await pullGate?.endPull(source)
     }
 
     func clone(source: String, name: String) async throws {
@@ -140,6 +176,9 @@ struct Tart: Sendable {
         if options.nested {
             arguments.append("--nested")
         }
+        if options.suspendable {
+            arguments.append("--suspendable")
+        }
         if let rootDiskOpts = options.rootDiskOpts {
             arguments.append("--root-disk-opts=\(rootDiskOpts)")
         }
@@ -156,10 +195,9 @@ struct Tart: Sendable {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
         }
-        // sync=none: a clone dies with its VM, so nothing written to it needs to reach the host's disk.
         for disk in options.disks {
             arguments.append("--disk")
-            arguments.append("\(disk):sync=none")
+            arguments.append(disk.runArgument)
         }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)
@@ -205,6 +243,11 @@ struct Tart: Sendable {
         _ = try await run(arguments: arguments, wait: true)
     }
 
+    // Tart saves the VM's state to disk and its tart run ends; the next tart run of it restores that state.
+    func suspend(name: String) async throws {
+        _ = try await run(arguments: ["suspend", name], wait: true)
+    }
+
     func delete(name: String) async throws {
         _ = try await run(arguments: ["delete", name], wait: true)
     }
@@ -217,7 +260,7 @@ struct Tart: Sendable {
         guard let vm = try await list().first(where: { $0.name == name }) else {
             return .missing
         }
-        return vm.running ? .running : .stopped
+        return vm.running ? .running : vm.suspended ? .suspended : .stopped
     }
 
     func list() async throws -> [ListedVM] {
@@ -225,7 +268,7 @@ struct Tart: Sendable {
         guard let entries = try? JSONDecoder().decode([TartListEntry].self, from: Data((result?.stdout ?? "").utf8)) else {
             throw TartError.invalidListOutput
         }
-        return entries.map { ListedVM(name: $0.name, running: $0.running == true) }
+        return entries.map { ListedVM(name: $0.name, running: $0.running == true, suspended: $0.state == "suspended") }
     }
 
     func hasOCI(source: String) async throws -> Bool {
@@ -249,10 +292,12 @@ struct Tart: Sendable {
     private struct TartListEntry: Decodable {
         let name: String
         let running: Bool?
+        let state: String?
 
         private enum CodingKeys: String, CodingKey {
             case name = "Name"
             case running = "Running"
+            case state = "State"
         }
     }
 

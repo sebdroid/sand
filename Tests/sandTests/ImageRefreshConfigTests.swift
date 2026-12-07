@@ -23,7 +23,7 @@ private func load(refreshLine: String) throws -> Config.VMSource {
 }
 
 private func runner(_ name: String, _ source: Config.VMSource) -> Config.RunnerConfig {
-    let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     return Config.RunnerConfig(name: name, vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
 }
 
@@ -32,7 +32,7 @@ private func oci(_ image: String, refresh: String?) -> Config.VMSource {
 }
 
 private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners))
+    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
 }
 
 @Test(.removesTemporaryFolders) func refreshDefaultsToHourly() throws {

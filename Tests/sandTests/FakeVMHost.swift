@@ -10,8 +10,11 @@ import Testing
 /// in it, as Tart's VMDirectory.delete does, so a tool cache clone inside it goes with the VM.
 /// With `endTartRun`, a `tart run` the rule picks ends at once with tart's words on stderr, and `tart ip` for that VM
 /// waits until it is cancelled, as Tart does when it refuses an attached disk.
+/// `tart suspend` saves a tracked VM: its `tart run` ends and `tart list` shows it suspended until it runs again. A
+/// `tart run --suspendable` reports its own end, as a real process does.
 final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     typealias ExecHandler = @Sendable (_ call: Int) async throws -> ProcessResult
+    typealias CommandHandler = @Sendable (_ remote: String, _ call: Int) async throws -> ProcessResult
     typealias StartHandler = @Sendable (_ call: Int) -> ProcessHandle
     typealias LinesStartHandler = @Sendable (_ call: Int, _ lines: OutputLines?) -> ProcessHandle
     typealias TartHook = @Sendable (_ arguments: [String]) async -> Void
@@ -21,13 +24,15 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     let tartHome: URL?
     let log: EventLog?
     private let lock = NSLock()
-    private var execHandlers: [(match: String, handler: ExecHandler)] = []
+    private var execHandlers: [(match: String, handler: CommandHandler)] = []
     private var startHandlers: [(match: String, handler: LinesStartHandler)] = []
     private var ipHandlers: [Int: ExecHandler] = [:]
     private var tartHooks: [String: TartHook] = [:]
+    private var tartAnswers: [String: @Sendable ([String]) async throws -> ProcessResult] = [:]
     private var calls: [String: Int] = [:]
     private var vmRunning = false
     private var vms: [String: Bool] = [:]
+    private var suspendedVMs: Set<String> = []
     private var tartFailures: [String: (times: Int, stderr: String)] = [:]
     private var ociImages: Set<String>?
     private var tartRuns: [[String]] = []
@@ -39,6 +44,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     private var earlyEndSeen: Set<String> = []
     private var runWaitsCancelled: Set<String> = []
     private var execRemotes: [String] = []
+    private var inputs: [(remote: String, data: Data)] = []
+    private var sshArgumentLists: [[String]] = []
 
     init(vmName: String, tracksClones: Bool = false, tartHome: URL? = nil, log: EventLog? = nil) {
         self.vmName = vmName
@@ -95,7 +102,20 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         lock.withLock { vms[name] = running }
     }
 
+    /// Lists a VM that `tart suspend` saved and that does not run.
+    func placeSuspended(_ name: String) {
+        lock.withLock {
+            vms[name] = false
+            suspendedVMs.insert(name)
+        }
+    }
+
     func onExec(_ match: String, _ handler: @escaping ExecHandler) {
+        onExecCommand(match) { _, call in try await handler(call) }
+    }
+
+    /// The handler also gets the remote command, as ssh got it.
+    func onExecCommand(_ match: String, _ handler: @escaping CommandHandler) {
         lock.withLock { execHandlers.append((match, handler)) }
     }
 
@@ -106,6 +126,15 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
     /// The handler gets the command's line callback, so a fake run.sh can print lines.
     func onStart(_ match: String, withLines handler: @escaping LinesStartHandler) {
         lock.withLock { startHandlers.append((match, handler)) }
+    }
+
+    /// Answers every call of a tart subcommand, such as "ip" or "exec", in place of the fake, with its arguments.
+    func answerTart(_ subcommand: String, _ handler: @escaping @Sendable ([String]) async throws -> ProcessResult) {
+        lock.withLock { tartAnswers[subcommand] = handler }
+    }
+
+    func isSuspended(_ name: String) -> Bool {
+        lock.withLock { suspendedVMs.contains(name) }
     }
 
     /// Runs before the fake answers a tart subcommand, such as "pull" or "clone".
@@ -145,7 +174,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             return try await tart(arguments)
         }
         let remote = arguments.last ?? ""
-        let (handler, call) = lock.withLock { () -> (ExecHandler?, Int) in
+        let (handler, call) = lock.withLock { () -> (CommandHandler?, Int) in
             remotes.append(remote)
             execRemotes.append(remote)
             guard let entry = execHandlers.first(where: { remote.contains($0.match) }) else {
@@ -161,14 +190,42 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             }
             return succeeded()
         }
-        return try await handler(call)
+        return try await handler(remote, call)
     }
 
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
         try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil)
     }
 
+    /// A command run to its end with standard input records the input, as a started one does.
+    func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
+        if executable == "ssh", case .data(let data)? = standardInput {
+            lock.withLock { inputs.append((arguments.last ?? "", data)) }
+        }
+        return try await run(executable: executable, arguments: arguments, wait: wait)
+    }
+
+    /// The standard input of every ssh command started with one, with its remote command.
+    var standardInputs: [(remote: String, data: Data)] {
+        lock.withLock { inputs }
+    }
+
+    /// The arguments of every ssh command started, in order.
+    var startedSSHArguments: [[String]] {
+        lock.withLock { sshArgumentLists }
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
+        if executable == "ssh", case .data(let data)? = standardInput {
+            lock.withLock { inputs.append((arguments.last ?? "", data)) }
+        }
+        return try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
+    }
+
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
+        if executable == "ssh" {
+            lock.withLock { sshArgumentLists.append(arguments) }
+        }
         if executable == "tart" {
             let name = arguments.dropFirst().first ?? vmName
             log?.append("tart run \(name)")
@@ -184,18 +241,23 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                 }
                 endedEarly.remove(name)
                 vmRunning = true
+                suspendedVMs.remove(name)
                 if tracksClones {
                     vms[name] = true
                 }
                 return nil
             }
+            let reportsEnd = arguments.contains("--suspendable")
+            let ended: @Sendable () -> Bool = { [self] in !isRunning(name) }
             if let refusal {
+                let refusedEnded: @Sendable () -> Bool = { true }
                 return ProcessHandle(
                     waitAsync: { [self] in
                         lock.withLock { _ = earlyEndSeen.insert(name) }
                         throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: refusal, command: ["tart"] + arguments)
                     },
-                    terminate: {}
+                    terminate: {},
+                    hasEnded: reportsEnd ? refusedEnded : nil
                 )
             }
             return ProcessHandle(
@@ -210,7 +272,8 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                     }
                     return succeeded()
                 },
-                terminate: {}
+                terminate: {},
+                hasEnded: reportsEnd ? ended : nil
             )
         }
         let remote = arguments.last ?? ""
@@ -250,7 +313,18 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
         if let failure {
             throw ProcessRunnerError.failed(exitCode: 1, stdout: "", stderr: failure, command: ["tart"] + arguments)
         }
+        if let answer = lock.withLock({ tartAnswers[subcommand] }) {
+            return try await answer(arguments)
+        }
         switch subcommand {
+        case "suspend":
+            if tracksClones, let name {
+                lock.withLock {
+                    vms[name] = false
+                    suspendedVMs.insert(name)
+                }
+            }
+            return succeeded()
         case "pull":
             if let name {
                 lock.withLock { _ = ociImages?.insert(name) }
@@ -263,8 +337,11 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             fallthrough
         case "list":
             if tracksClones {
-                let listed = lock.withLock { vms.sorted { $0.key < $1.key } }
-                return succeeded("[" + listed.map { #"{"Name":"\#($0.key)","Running":\#($0.value)}"# }.joined(separator: ",") + "]")
+                let (listed, suspended) = lock.withLock { (vms.sorted { $0.key < $1.key }, suspendedVMs) }
+                return succeeded("[" + listed.map { vm in
+                    let state = vm.value ? "running" : suspended.contains(vm.key) ? "suspended" : "stopped"
+                    return #"{"Name":"\#(vm.key)","Running":\#(vm.value),"State":"\#(state)"}"#
+                }.joined(separator: ",") + "]")
             }
             let running = lock.withLock { vmRunning }
             return succeeded(#"[{"Name":"\#(vmName)","Running":\#(running)}]"#)
@@ -278,7 +355,10 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
             return succeeded()
         case "delete":
             if tracksClones, let name {
-                lock.withLock { vms[name] = nil }
+                lock.withLock {
+                    vms[name] = nil
+                    suspendedVMs.remove(name)
+                }
             }
             if let name, let directory = vmDirectory(name), FileManager.default.fileExists(atPath: directory.path) {
                 try FileManager.default.removeItem(at: directory)
@@ -294,11 +374,7 @@ final class FakeVMHost: ProcessRunning, @unchecked Sendable {
                 // A boot cancelled during the refused run still sees the run's end before this cancel, so the
                 // early end is what resolveIP reports.
                 while !(Task.isCancelled && lock.withLock({ earlyEndSeen.contains(name) })) {
-                    if Task.isCancelled {
-                        await Task.yield()
-                    } else {
-                        try? await Task.sleep(nanoseconds: 10_000_000)
-                    }
+                    await pauseIgnoringCancellation(for: .milliseconds(10))
                 }
                 throw CancellationError()
             }
@@ -344,14 +420,26 @@ func sshFailure(exitCode: Int32) -> ProcessRunnerError {
     .failed(exitCode: exitCode, stdout: "", stderr: "", command: ["ssh"])
 }
 
-func earlyEndReason(_ runner: Runner) async -> RestartReason? {
+// For a loop with a stopAfter that a test runs for one VM: its first failed VM parks it until a reload, which ends it
+// as when every loop sand serves is bounded.
+func firstFailureParking(_ vm: String, stopAfter: Int?) -> (parking: WarmParking?, parkEndsRun: Bool) {
+    guard stopAfter != nil else {
+        return (nil, false)
+    }
+    let unit = ParkUnit.runner(vm)
+    let parks = TypeParks(rules: [unit: ParkRule(after: 1, duration: nil)], file: nil, logger: Logger(label: "test", minimumLevel: .critical))
+    return (WarmParking(parks: parks, unit: unit), true)
+}
+
+// What the VM that ended a loop of firstFailureParking failed with, as its park records it.
+func firstFailure(_ runner: Runner, sourceLocation: SourceLocation = #_sourceLocation) async -> String? {
     do {
         try await runner.run()
-        Issue.record("expected the run to end early")
-    } catch Runner.RunnerError.iterationFailed(let reason) {
-        return reason
+        Issue.record("expected the run to end at its first failed VM", sourceLocation: sourceLocation)
+    } catch is BoundedRunParked {
+        return await runner.parking?.parks.all().values.first?.lastError
     } catch {
-        Issue.record("expected Runner.RunnerError.iterationFailed, got \(error)")
+        Issue.record("expected BoundedRunParked, got \(error)", sourceLocation: sourceLocation)
     }
     return nil
 }
@@ -385,7 +473,6 @@ func makeRunner(
         source: .init(type: .local, image: nil, name: "golden"),
         hardware: nil,
         mounts: [],
-        cache: nil,
         run: .default,
         diskSizeGb: diskSizeGb,
         ssh: ssh,
@@ -401,6 +488,7 @@ func makeRunner(
         stopAfter: stopAfter,
         healthCheck: healthCheck
     )
+    let ending = firstFailureParking(host.vmName, stopAfter: stopAfter)
     return Runner(
         tart: tart,
         github: github,
@@ -417,6 +505,8 @@ func makeRunner(
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
         sshWaitInterval: 0.001,
         healthCheckProbeTimeout: healthCheckProbeTimeout,
-        guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart"))
+        guestDetector: GuestOSDetector(tartHome: host.tartHome ?? TemporaryFolders.path("tart")),
+        parking: ending.parking,
+        parkEndsRun: ending.parkEndsRun
     )
 }

@@ -92,6 +92,11 @@ struct OnDemandKeyTests {
         #expect(setup.scheduler != nil)
         #expect(setup.runners.map(\.vmName) == ["mac"])
         #expect(try runs(counter) == 1)
+        let github = try #require(config.runners.first?.provisioner.github)
+        let holder = try #require(keys.holder(for: github))
+        #expect(setup.appKeys.holder(for: github) === holder)
+        let auth = try #require(try DoctorJobs.appAuth(.runner(github), keys: setup.appKeys) as? GitHubAuth)
+        #expect(auth.key === holder)
         setup.close()
     }
 
@@ -168,7 +173,9 @@ struct OnDemandKeyTests {
     @Test func theJobCheckSignsWithTheKeysTheKeyCheckLoaded() async throws {
         let (command, _, counter) = try countingCommand()
         let path = root.appendingPathComponent("sand.yml")
+        // The memory check reads this Mac's images and memory, which this test leaves alone.
         try Data("""
+            host: { memory: unlimited }
             runners:
               - name: mac
                 vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
@@ -189,7 +196,7 @@ struct OnDemandKeyTests {
             report: { lines.append($0) }
         )
 
-        #expect(issues.isEmpty)
+        #expect(issues == [.runnersSection])
         #expect(lines.all.contains("    organization ios: installation 1234, reachable"))
         #expect(fixture.sent("POST /app/installations/1234/access_tokens").count == 1)
         #expect(try runs(counter) == 1)

@@ -39,7 +39,6 @@ struct SoftnetRunOptionsTests {
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: run,
             diskSizeGb: nil,
             ssh: .standard
@@ -53,7 +52,7 @@ struct SoftnetRunOptionsTests {
             stopAfter: 1,
             healthCheck: nil
         )
-        return ConfigValidator().validate(Config(runners: [runner]))
+        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
     }
 
     @Test func defaultRunOptionsEmitNoSoftnetArguments() throws {

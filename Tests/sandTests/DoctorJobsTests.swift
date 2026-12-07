@@ -379,6 +379,39 @@ struct DoctorJobsTests {
         #expect(issues.isEmpty)
     }
 
+    @Test func aRunningSandRunsMemoryIsListedAndNotedOnAJobWhoseVMDoesNotFit() async throws {
+        let fixture = try organization()
+        let directory = try stateDirectory(pacedState())
+        let tartHome = directory.deletingLastPathComponent().appendingPathComponent("tart")
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+        for (path, mb) in [("vms/macos-27-od1", 12288), ("cache/OCIs/ghcr.io/cirruslabs/macos-27-xcode/latest", 8192)] {
+            let url = tartHome.appendingPathComponent(path).appendingPathComponent("config.json")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+        }
+        func lines(memory: (host: HostFacts, detector: GuestOSDetector)?) async -> [String] {
+            await DoctorJobs.run(
+                config: fixture.config,
+                session: fixture.session,
+                auth: { _ in MockAuth() },
+                guest: { $0.guestOverride },
+                clock: fixture.manual.clock,
+                stateDirectory: directory,
+                isRunning: { _ in true },
+                memory: memory
+            ).lines
+        }
+
+        let found = await lines(memory: (HostFacts(physicalMb: 16384 + 2048), GuestOSDetector(tartHome: tartHome)))
+
+        #expect(found.contains("    memory: sand run holds 12.6 of the 16 GB for guests (warm 0 GB; macos-27-od1 12.6 GB)"))
+        #expect(found.contains { $0.contains("-> macos-27 on work (ios), organization ios") && $0.hasSuffix("; needs 8.4 GB, 3.4 GB of 16 GB for guests free now") })
+
+        let roomy = await lines(memory: (HostFacts(physicalMb: 32768 + 2048), GuestOSDetector(tartHome: tartHome)))
+        #expect(!roomy.contains { $0.contains("for guests free now") })
+        #expect(await lines(memory: nil).allSatisfy { !$0.contains("memory") })
+    }
+
     @Test func endedDelaysAndBackoffsAreNotAddedToAJob() async throws {
         let fixture = try organization()
         var state = pacedState()
@@ -429,6 +462,45 @@ struct DoctorJobsTests {
 
         #expect(lines.last?.hasPrefix("- sand run state: cannot read ") == true)
         #expect(issues.map(\.severity) == [.warning])
+    }
+
+    // Read from the park files of the running sand run processes, so the note comes without an on-demand state file.
+    @Test func doctorJobsNotesAParkedType() async throws {
+        let matched = #"      ios/app job 456 "build" [self-hosted, macos-27], group none shown, 1h old -> macos-27 on work (ios), organization ios"#
+        let cases: [(ParkUnit, String)] = [
+            (.runnerType(named: "macos-27"), matched + "; type macos-27 is parked by sand run pid 4242 since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.route(typeNamed: "macos-27", server: "work"), matched + "; type macos-27 on work is parked by sand run pid 4242 since 07:58Z after 3 failed VMs in a row: install runner: download failed"),
+            (.route(typeNamed: "macos-27", server: "other"), matched),
+            (.runnerType(named: "ubuntu"), matched),
+        ]
+        for (unit, expected) in cases {
+            let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+            try ParkFile(stateDirectory: directory, pid: 4242).write([
+                unit: Park(failures: 3, lastVM: "macos-27-od2", lastError: "install runner: download failed", since: at(-2), until: nil, untilDate: nil),
+            ])
+
+            let (lines, issues) = await run(try organization(), state: directory, running: true)
+
+            #expect(lines.contains(expected), "\(unit): \(lines)")
+            #expect(!FileManager.default.fileExists(atPath: OnDemandStateStore.fileURL(directory: directory).path))
+            #expect(issues.isEmpty)
+        }
+
+        let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
+        try ParkFile(stateDirectory: directory, pid: 4242).write([
+            .runnerType(named: "macos-27"): Park(failures: 4, lastVM: "macos-27-od3", lastError: "boot: the VM got no IP address", since: at(-2), until: nil, untilDate: at(28)),
+        ])
+        let (timed, _) = await run(try organization(), state: directory, running: true)
+        #expect(timed.contains(matched + "; type macos-27 is parked by sand run pid 4242 since 07:58Z, until 08:28Z, after 4 failed VMs in a row: boot: the VM got no IP address"))
+        let (dead, _) = await run(try organization(), state: directory, running: false)
+        #expect(dead.contains(matched))
+
+        try ParkFile(stateDirectory: directory, pid: 4242).write([
+            .runnerType(named: "macos-27"): Park(failures: 3, lastVM: "macos-27-od2", lastError: "boot: the VM got no IP address", since: at(-2 - 2 * 24 * 60), until: nil, untilDate: nil),
+        ])
+        let (old, _) = await run(try organization(), state: directory, running: true)
+        #expect(old.contains(matched + "; type macos-27 is parked by sand run pid 4242 since 2027-01-13 07:58Z after 3 failed VMs in a row: boot: the VM got no IP address"))
     }
 
     @Test func aProcessIsRunningUnlessKillFindsNoSuchProcess() {

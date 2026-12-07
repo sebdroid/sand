@@ -146,6 +146,7 @@ actor ProcessHandle {
     private let command: [String]?
     private let waitAsyncBlock: (() async throws -> ProcessResult)?
     private let terminateBlock: (() -> Void)?
+    private let hasEndedBlock: (@Sendable () -> Bool)?
     private var cachedResult: Result<ProcessResult, Error>?
     private var waiters: [UUID: CheckedContinuation<ProcessResult, Error>] = [:]
     private var terminationHandlerInstalled = false
@@ -157,11 +158,13 @@ actor ProcessHandle {
         self.command = command
         self.waitAsyncBlock = nil
         self.terminateBlock = nil
+        self.hasEndedBlock = nil
     }
 
     init(
         waitAsync: @escaping () async throws -> ProcessResult,
-        terminate: @escaping () -> Void
+        terminate: @escaping () -> Void,
+        hasEnded: (@Sendable () -> Bool)? = nil
     ) {
         self.process = nil
         self.stdoutDrain = nil
@@ -169,6 +172,20 @@ actor ProcessHandle {
         self.command = nil
         self.waitAsyncBlock = waitAsync
         self.terminateBlock = terminate
+        self.hasEndedBlock = hasEnded
+    }
+
+    var hasEnded: Bool {
+        if let hasEndedBlock {
+            return hasEndedBlock()
+        }
+        if cachedResult != nil {
+            return true
+        }
+        guard let process else {
+            return false
+        }
+        return !process.isRunning
     }
 
     func waitAsync(terminateOnCancel: Bool = true) async throws -> ProcessResult {
@@ -315,6 +332,7 @@ protocol ProcessRunning: Sendable {
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle
 }
 
 extension ProcessRunning {
@@ -340,6 +358,10 @@ extension ProcessRunning {
 
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?) throws -> ProcessHandle {
         try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines)
     }
 }
 
@@ -381,7 +403,7 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
     }
 
     // Without a source the child shares sand's standard input, as it always has.
-    private func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments

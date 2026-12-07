@@ -1,0 +1,14 @@
+runnerTypes:
+  - name: buildkite-mac
+    vm:
+      source: { type: oci, image: ghcr.io/my-org/macos-buildkite:latest }
+      guest: macos
+
+script:
+  - name: buildkite
+    runnerType: buildkite-mac
+    warm: 2
+    secrets:
+      BUILDKITE_AGENT_TOKEN: { path: ~/.config/sand/buildkite-token }
+    run: exec buildkite-agent start --disconnect-after-job --name "$SAND_VM_NAME" --build-path "$HOME/builds" --tags queue=mac
+    drain: pkill -TERM -f '^buildkite-agent start'

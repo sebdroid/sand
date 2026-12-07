@@ -1,0 +1,5 @@
+runnerTypes:
+  - { name: ubuntu, vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux } }
+script:
+  - { name: off, runnerType: ubuntu, run: "true", warm: 0 }
+  - { name: on, runnerType: ubuntu, run: ./agent start }

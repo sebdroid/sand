@@ -1,6 +1,6 @@
 import Foundation
 
-struct GitHubProvisionerConfig: Decodable, Sendable {
+struct GitHubProvisionerConfig: Decodable, Equatable, Sendable {
     enum Registration: String, ConfigEnum, Sendable {
         case jit
         case token
@@ -95,13 +95,21 @@ struct GitHubProvisioner: Sendable {
         runnerToken: String,
         assembled: Bool = false
     ) -> [String] {
+        (assembled ? [] : extractCommands)
+            + configureCommands(config: config, host: host, runnerName: runnerName, runnerToken: runnerToken)
+            + [Self.tokenRunCommand]
+    }
+
+    static let tokenRunCommand = "~/actions-runner/run.sh"
+
+    // config.sh registers the runner from inside the VM, so its exit is GitHub's answer to the registration.
+    func configureCommands(config: GitHubProvisionerConfig, host: GitHubHost, runnerName: String, runnerToken: String) -> [String] {
         let labels = labelsString(extraLabels: config.extraLabels)
         let url = host.scopeURL(organization: config.organization, repository: config.repository)
         let runnerGroupArgument = config.runnerGroup.map { " --runnergroup \(Self.shellQuote($0))" } ?? ""
-        return (assembled ? [] : extractCommands) + [
+        return [
             "~/actions-runner/config.sh --url \(url) --name \(runnerName) --token \(runnerToken) --ephemeral --unattended --replace --labels \(labels)\(runnerGroupArgument)",
-            "echo \"Runner configured, starting ~/actions-runner/run.sh\"",
-            "~/actions-runner/run.sh"
+            "echo \"Runner configured, starting ~/actions-runner/run.sh\""
         ]
     }
 

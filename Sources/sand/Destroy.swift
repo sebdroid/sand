@@ -6,6 +6,7 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
     case stateUnreadable(String)
     case recordsLeft([String])
     case locksUnchecked([String])
+    case toolCacheBuilding(pid: Int32)
 
     var description: String {
         switch self {
@@ -17,6 +18,8 @@ enum DestroyError: LocalizedError, Equatable, CustomStringConvertible {
             return "these runners are still recorded: \(vms.joined(separator: ", ")); run sand destroy again once their jobs end"
         case .locksUnchecked(let vms):
             return "cannot tell whether a running sand holds these VMs: \(vms.joined(separator: ", ")); they were left alone"
+        case .toolCacheBuilding(let pid):
+            return "a tool cache build by pid \(pid) is running; stop sand first"
         }
     }
 
@@ -89,13 +92,14 @@ struct Destroy: AsyncParsableCommand {
         deadline: Duration = recordsDeadline,
         logger: Logger
     ) async throws {
-        let warmNames = validationErrors.isEmpty ? config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) : []
+        let warmNames = validationErrors.isEmpty ? config.runners.map(\.name) + config.warmRouteRunners().map(\.vmName) + config.scriptRunners().map(\.vmName) : []
         let warmDirectory = WarmRecords.directory(stateDirectory: stateDirectory)
         let warmScan = WarmRecords.scan(directory: warmDirectory, vms: Set(warmNames))
         let stateExists = OnDemandStateStore.fileExists(directory: stateDirectory)
         let shared = AppRegistrations(make: registrations)
         let apps = RecordCleanup.apps(config: config)
-        async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, registrations: shared, apps: apps, deadline: deadline, logger: logger)
+        let trees = RunnerTreeFiles.standard(stateDirectory: stateDirectory, tart: tart)
+        async let warmOutcome = destroyWarmRecords(names: warmNames, scan: warmScan, directory: warmDirectory, tart: tart, trees: trees, registrations: shared, apps: apps, deadline: deadline, logger: logger)
         var recordsError: DestroyError?
         var left: [String] = []
         if stateExists {
@@ -103,6 +107,7 @@ struct Destroy: AsyncParsableCommand {
                 left = try await destroyRecords(
                     config: config,
                     tart: tart,
+                    trees: trees,
                     directory: stateDirectory,
                     registrations: shared,
                     deadline: deadline,
@@ -121,7 +126,7 @@ struct Destroy: AsyncParsableCommand {
             }
         }
         var firstError: Error?
-        let destroyer = VMDestroyer(tart: tart, logger: logger)
+        let destroyer = VMDestroyer(tart: tart, logger: logger, runnerTrees: trees)
         for name in warmNames where !warm.keep.contains(name) {
             do {
                 try await destroyer.destroy(name: name)
@@ -133,6 +138,16 @@ struct Destroy: AsyncParsableCommand {
         }
         if recordsError == nil, warm.locked {
             recordsError = .runLocked(pid: warm.lockedBy)
+        }
+        // The image, its lock file and its downloads stay: deleting the image is how an operator asks for a rebuild. So
+        // does a half-built image whose builder is suspended, which its build record claims.
+        let toolCacheRoot = ToolCacheGuard.root(stateDirectory: stateDirectory)
+        var building: [ToolCacheGuard.Record] = []
+        if FileManager.default.fileExists(atPath: toolCacheRoot.path) {
+            building = await ToolCacheLeftovers(root: toolCacheRoot, tart: tart, attachment: .flockOnly, logger: logger).cleanAll(listed: nil) { _ in .claims }
+        }
+        if recordsError == nil, let build = building.first {
+            recordsError = .toolCacheBuilding(pid: build.pid)
         }
         left += warm.left
         if recordsError == nil, !left.isEmpty {
@@ -170,6 +185,7 @@ struct Destroy: AsyncParsableCommand {
         scan: WarmRecords.Scan,
         directory: URL,
         tart: Tart,
+        trees: RunnerTreeFiles,
         registrations: RunnerRegistrations,
         apps: Set<AppIdentity>,
         deadline: Duration,
@@ -240,7 +256,7 @@ struct Destroy: AsyncParsableCommand {
                     slots: nil,
                     records: store,
                     registrations: registrations,
-                    teardown: VMTeardown(tart: tart, logger: logger),
+                    teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
                     control: RunnerControl(),
                     delegate: SilentRunnerDelegate(),
                     clock: .system,
@@ -273,6 +289,7 @@ struct Destroy: AsyncParsableCommand {
     private static func destroyRecords(
         config: Config,
         tart: Tart,
+        trees: RunnerTreeFiles,
         directory: URL,
         registrations: RunnerRegistrations,
         deadline: Duration,
@@ -307,7 +324,7 @@ struct Destroy: AsyncParsableCommand {
                 slots: nil,
                 records: records,
                 registrations: registrations,
-                teardown: VMTeardown(tart: tart, logger: logger),
+                teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
                 control: RunnerControl(),
                 delegate: SilentRunnerDelegate(),
                 clock: .system,

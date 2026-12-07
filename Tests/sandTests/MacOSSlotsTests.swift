@@ -93,7 +93,6 @@ final class MacOSSlotsTests {
             source: .init(type: .oci, image: Self.image, name: nil),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard

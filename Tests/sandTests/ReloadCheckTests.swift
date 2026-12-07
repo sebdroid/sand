@@ -44,11 +44,62 @@ import Testing
     }
 
     @Test func aValidCandidatePasses() async {
-        guard case .valid(let config) = await checker().check(snapshot(Self.script), holdsStateLock: false) else {
+        guard case .valid(let config, _, _) = await checker().check(snapshot(Self.script), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }
         #expect(config.runners.map(\.name) == ["slot"])
+    }
+
+    @Test func aTypeLargerThanThisMacsMemoryStillPasses() async throws {
+        let root = Self.newRoot()
+        let yaml = try onDemand(root).replacingOccurrences(of: "vm: { source: { type: local, name: golden } }", with: "vm: { source: { type: local, name: golden }, hardware: { ramGb: 4096 } }")
+        #expect(yaml.contains("ramGb: 4096"))
+
+        guard case .valid = await checker(root).check(snapshot(yaml), holdsStateLock: false) else {
+            Issue.record("expected the candidate to pass")
+            return
+        }
+    }
+
+    // A token rotated at the source is read again at each reload, so one that cannot be read keeps the running config.
+    @Test func aCandidateWhoseSecretCannotBeReadIsRefusedAsAHostProblem() async throws {
+        let root = Self.newRoot()
+        let token = try writeTempFile(contents: "token\n")
+        let yaml = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } } }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { command: [/usr/bin/false] }, FILE: { path: \(token.path) } } }
+            """
+        let verdict = await checker(root).check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected a host problem, got \(verdict)")
+            return
+        }
+        #expect(problems.count == 1)
+        #expect(problems.first?.hasPrefix("script pool: secrets.TOKEN.command: /usr/bin/false exited with status 1") == true)
+
+        let fixed = yaml.replacingOccurrences(of: "[/usr/bin/false]", with: "[/bin/echo, rotated]")
+        guard case .valid = await checker(root).check(snapshot(fixed), holdsStateLock: false) else {
+            Issue.record("expected the fixed candidate to pass")
+            return
+        }
+    }
+
+    @Test func aCandidateWhoseSecretFileIsMissingIsRefusedAsAHostProblem() async throws {
+        let yaml = """
+            runnerTypes:
+              - { name: agent, vm: { source: { type: local, name: golden } } }
+            script:
+              - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: /nonexistent/token } } }
+            """
+        let verdict = await checker(Self.newRoot()).check(snapshot(yaml), holdsStateLock: false)
+        guard case .invalid(.environment, let problems) = verdict else {
+            Issue.record("expected a host problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[error] script pool: Secret TOKEN not found at /nonexistent/token."])
     }
 
     @Test func validatorErrorsComeBackAsTheTextsValidatePrints() async {
@@ -68,6 +119,15 @@ import Testing
             return
         }
         #expect(problems == ["[warning] unknown key 'pollIntervall'; did you mean 'pollInterval'? (a reload refuses a config with a key sand does not know)"])
+    }
+
+    @Test func theMemoryKeysTheHostSectionReplacedAreUnknownKeysThatARunningSandRefuses() async {
+        let verdict = await checker().check(snapshot(Self.script + "\nhostMemoryReserveGb: 4\nmemoryCheck: false\nhost: { memory: { reserve: 4GB } }\n"), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["hostMemoryReserveGb", "memoryCheck"].map { "[warning] unknown key '\($0)'. (a reload refuses a config with a key sand does not know)" })
     }
 
     @Test func anUnknownKeyInARunnersEntryIsAContentProblemNamingTheEntry() async {
@@ -91,7 +151,7 @@ import Testing
 
     @Test func aTopLevelKeyThatStartsWithXDashIsNoProblem() async {
         let yaml = "x-golden: &golden { source: { type: local, name: golden } }\n" + Self.script.replacingOccurrences(of: "{ source: { type: local, name: golden } }", with: "*golden")
-        guard case .valid(let config) = await checker().check(snapshot(yaml), holdsStateLock: false) else {
+        guard case .valid(let config, _, _) = await checker().check(snapshot(yaml), holdsStateLock: false) else {
             Issue.record("expected the candidate to pass")
             return
         }

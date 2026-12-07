@@ -36,7 +36,9 @@ struct RouteTableTests {
 
         let defaults = try #require(config.defaults)
         #expect(defaults.vm?.hardware?.cpuCores == 4)
-        #expect(defaults.vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(defaults.vm?.runnerCache == .linked)
+        #expect(defaults.vm?.runnerCacheFolder == "\(home)/.cache/sand/actions-runner")
+        #expect(config.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")
         #expect(defaults.vm?.ssh?.user == "admin")
         #expect(defaults.preRun == "echo \"before every VM\"")
         #expect(defaults.postRun == "echo \"after every VM\"")
@@ -46,6 +48,7 @@ struct RouteTableTests {
 
         let mac = config.runnerTypes[0]
         #expect(mac.name == "macos-26")
+        #expect(mac.runnerName == "mac-1-macos-26")
         #expect(mac.vm?.guest == "macos")
         #expect(mac.vm?.mounts?.first?.hostPath == "\(home)/.cache/sand/gha-cache")
         #expect(mac.vm?.run?.noGraphics == true)
@@ -80,6 +83,7 @@ struct RouteTableTests {
         #expect(line.warm == 1)
         #expect(line.maxRunners == 2)
         #expect(line.idleTimeout == "15m")
+        #expect(line.registration == .jit)
 
         let runner = config.runners[0]
         #expect(runner.warm == 1)
@@ -143,8 +147,56 @@ struct RouteTableTests {
         ])
     }
 
+    @Test func theFullFixturesTableEndsWithItsScriptEntryAndKeepsItsOtherRows() throws {
+        let config = try fixture("sample_runner_types_full_config.yml")
+        let text = try String(contentsOf: Self.fixtures.appendingPathComponent("sample_runner_types_full_config.yml"), encoding: .utf8)
+        let start = try #require(text.range(of: "\n# One entry per pool of agents"))
+        let end = try #require(text.range(of: "\n# Today's entries"))
+        var without = text
+        without.removeSubrange(start.lowerBound..<end.lowerBound)
+        let plain = try Config.load(path: writeTempFile(contents: without).path)
+        let rows = ["", "script", "  buildkite  ubuntu-agent  warm 1", "", "stopAfter", "  ubuntu-agent  50 runs, counted across buildkite"]
+
+        #expect(plain.script.isEmpty && !RouteTable.lines(plain, routes: plain.routes()).isEmpty)
+        #expect(RouteTable.lines(config, routes: config.routes()) == RouteTable.lines(plain, routes: plain.routes()) + rows)
+        #expect(RouteTable.lines(config, routes: config.routes(), only: ["buildkite"]) == ["Routes:"] + rows)
+    }
+
+    // One count serves all of a type's warm loops, so it is shown once with every loop that draws on it.
+    @Test func aTypesStopAfterIsShownOnceWithTheScriptEntriesAndWarmRoutesThatShareIt() throws {
+        let key = try writeTempFile(contents: "key", suffix: ".pem")
+        let config = try Config.load(data: Data("""
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden }, guest: linux }, stopAfter: 7 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: \(key.path), organizations: [acme], offers: [agent], overrides: [{ runnerType: agent, warm: 1, maxRunners: 1 }] }
+        script:
+          - { name: pool, runnerType: agent, run: x, warm: 2 }
+          - { name: other, runnerType: agent, run: y }
+          - { name: idle, runnerType: agent, run: z, warm: 0 }
+        """.utf8))
+        let lines = RouteTable.lines(config, routes: config.routes())
+
+        #expect(Array(lines.suffix(7)) == [
+            "script",
+            "  pool   agent  warm 2",
+            "  other  agent  warm 1",
+            "  idle   agent  warm 0",
+            "",
+            "stopAfter",
+            "  agent  7 runs, counted across pool, other, agent on work",
+        ])
+        #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty)
+    }
+
+    @Test func aConfigWithOnlyScriptEntriesShowsThemAlone() throws {
+        let config = try fixture("sample_script_config.yml")
+        #expect(RouteTable.shown(for: config))
+        #expect(RouteTable.lines(config, routes: config.routes()) == ["Routes:", "", "script", "  buildkite  buildkite-mac  warm 2"])
+    }
+
     @Test func todaysFixturesPrintNoTable() throws {
-        for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") {
+        for file in try FileManager.default.contentsOfDirectory(atPath: Self.fixtures.path) where file.hasSuffix(".yml") && !file.contains("runner_types") && !file.contains("script") {
             #expect(!RouteTable.shown(for: try fixture(file)), "\(file)")
         }
     }
@@ -192,8 +244,10 @@ struct RouteTableTests {
         """
         let config = try Config.load(path: writeTempFile(contents: yaml).path)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
-        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector).count == 1)
-        #expect(ConfigValidator().validateMacOSGuests(config, detector: detector, only: ["a", "b"]).isEmpty)
+        let validator = ConfigValidator(detector: detector)
+        #expect(validator.validateMacOSGuests(config).map(\.severity) == [.error])
+        #expect(validator.validateMacOSGuests(config, only: ["a", "b"]).isEmpty)
+        #expect(StartCheck(config, only: ["a", "b"], validator: validator).errors.isEmpty)
     }
 
     @Test func aWarmTypeRouteRunsAsTypeWarmOneWithTheRoutesExactLabels() throws {
@@ -213,7 +267,7 @@ struct RouteTableTests {
         #expect(github.appId == 111111)
         #expect(github.organization == "my-org" && github.repository == nil)
         #expect(github.runnerGroup == "macos-26")
-        #expect(github.runnerName == "macos-26")
+        #expect(github.runnerName == "mac-1-macos-26")
         #expect(github.registration == .jit)
         #expect(github.privateKeyPath?.hasSuffix("/.config/sand/dotcom.pem") == true)
         #expect(runner.config.vm.source.image == "ghcr.io/cirruslabs/macos-tahoe-xcode:latest")
@@ -222,6 +276,29 @@ struct RouteTableTests {
         #expect(runner.config.postRun == "echo \"macos-26 done\"")
         #expect(runner.config.healthCheck?.delay == 360)
         #expect(runner.config.stopAfter == nil)
+    }
+
+    @Test func aTargetSeveralEntriesListIsShownWithTheEntryThatBootsForIt() throws {
+        let config = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos } }
+          - { name: box, vm: { source: { type: local, name: other }, guest: macos } }
+        github:
+          - { name: burst, appId: 1, privateKeyPath: /k.pem, organizations: [ios, platform], offers: [box] }
+          - { name: steady, appId: 1, privateKeyPath: /k.pem, organizations: [IOS], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: other, appId: 1, privateKeyPath: /k.pem, organizations: [platform], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: night, appId: 3, privateKeyPath: /k3.pem, organizations: [tools], offers: [mac], overrides: [{ runnerType: mac, warm: 1 }] }
+          - { name: day, appId: 4, privateKeyPath: /k4.pem, organizations: [tools], offers: [box], overrides: [{ runnerType: box, warm: 1 }] }
+        """).path)
+
+        let lines = RouteTable.lines(config, routes: config.routes())
+        let start = try #require(lines.firstIndex(of: "shared targets"))
+        #expect(Array(lines[start...].prefix(4)) == [
+            "shared targets",
+            "  ios on github.com       burst boots VMs for its jobs; steady keeps warm runners only",
+            "  platform on github.com  burst boots VMs for its jobs; other keeps warm runners only",
+            "  tools on github.com     no entry boots VMs for its jobs; night and day keep warm runners only",
+        ])
     }
 
     @Test func warmTypeVMsAreNumberedPerTypeOverTheWholeFile() throws {

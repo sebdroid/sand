@@ -1,0 +1,11 @@
+runners:
+  - name: mac-a
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner:
+      type: github
+      config: { clientId: Iv23liAppA, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: mac-a }
+  - name: mac-b
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner:
+      type: github
+      config: { clientId: Iv23liAppB, organization: my-org, privateKeyPath: ~/.config/sand/other-app.pem, runnerName: mac-b }

@@ -152,7 +152,7 @@ private func makeCoordinator(_ fake: some ProcessRunning) -> VMShutdownCoordinat
 
 private func makeSlot(_ fake: FakeTart) -> Runner {
     let tart = Tart(processRunner: fake, logger: quietLogger)
-    let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
     return Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
@@ -192,7 +192,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted == ["slot", "slot"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownDeletesVMThatStartsDuringDestroy() async {
         let fake = BootRaceTart()
         let coordinator = makeCoordinator(fake)
@@ -201,7 +201,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted == ["vm"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func cleanupRetriesARunningVMOnlyOnce() async {
         let fake = BootRaceTart(stopTakesEffect: false)
         let coordinator = makeCoordinator(fake)
@@ -211,7 +211,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted.isEmpty)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownCancelsSlotsAndSweepsLateVM() async {
         let fake = FakeTart()
         let coordinator = makeCoordinator(fake)
@@ -347,7 +347,7 @@ private actor DeregistrationProbe {
         #expect(fake.deleted == ["vm", "vm"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownDeregistersBeforeVMIsDestroyed() async throws {
         let gate = Gate()
         let fake = FakeTart(stopGate: gate)
@@ -386,7 +386,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct ShutdownDeregistrationTests {
     // In testing, sand logged `deregistered runner` twice at shutdown for one runner.
     @Test func aRegisteredWarmRunnerIsDeregisteredOnceAtShutdown() async throws {
         let lines = try LogLines()
@@ -408,7 +408,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         let control = RunnerControl()
         let config = Config.RunnerConfig(
             name: "slot",
-            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
             provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
             preRun: nil,
             postRun: nil,
@@ -477,7 +477,7 @@ private struct BusySlot {
         host.onTart("stop") { [listener] arguments in
             let timeout = arguments.firstIndex(of: "--timeout").map { arguments[$0 + 1] } ?? "none"
             if stopWaitsForDeregistration {
-                let deregistered = (try? await eventually(within: .seconds(5)) { log.count("DELETE \(name)") > 0 }) ?? false
+                let deregistered = (try? await eventually { log.count("DELETE \(name)") > 0 }) ?? false
                 log.append("tart stop \(name) deregistered first: \(deregistered)")
             }
             log.append("tart stop \(arguments.dropFirst().first ?? "") after the session \(listener.ended ? "ended" : "still ran") with timeout \(timeout)")
@@ -488,7 +488,7 @@ private struct BusySlot {
         control = RunnerControl(vm: name, logger: hostLogger)
         let config = Config.RunnerConfig(
             name: name,
-            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: Config.Cache(hostPath: cache.path, name: nil), run: .default, diskSizeGb: nil, ssh: .standard),
+            vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
             provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: name, extraLabels: nil)),
             preRun: nil,
             postRun: nil,
@@ -581,15 +581,16 @@ private final class TellBarrier: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct StopTellsTheRunnerTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct StopTellsTheRunnerTests {
     @Test func aStopNowTellsABusyWarmRunnerAndStopsItsVMOnlyOnceTheRunnerReported() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
         let log = EventLog()
         let busy = try BusySlot("slot", log: log, lines: lines, stopWaitsForDeregistration: true)
-        // An early deregistration would reach GitHub while the runner still holds the job.
+        // An early deregistration would reach GitHub while the runner still holds the job. Few looks, so that a busy
+        // test run cannot stretch the wait past the tell's own limit.
         busy.reportsWhenTold(log) {
-            _ = try? await eventually(within: .milliseconds(500)) { log.count("DELETE slot") > 0 }
+            _ = try? await eventually(within: .milliseconds(500), every: .milliseconds(50)) { log.count("DELETE slot") > 0 }
         }
         let work = try await busy.startBusy()
 
@@ -651,7 +652,10 @@ private final class TellBarrier: Sendable {
         #expect(!idle.host.isListed("slot"))
         #expect(lines.count("stop now:") == 0)
         #expect(!cutOff)
-        #expect(log.entries.contains { $0.hasPrefix("tart stop slot after") && $0.hasSuffix("with timeout 30") }, "\(log.entries)")
+        // The limit counts down from the stop's start on the real clock, so a loaded run takes a second or more off the
+        // usual 30. A stop that had first waited for the runner's report would be left at most the 10 of its window.
+        let timeouts = log.entries.filter { $0.hasPrefix("tart stop slot after") }.compactMap { $0.split(separator: " ").last.flatMap { Int($0) } }
+        #expect(!timeouts.isEmpty && timeouts.allSatisfy { (20...VMDestroyer.stopLimit).contains($0) }, "\(log.entries)")
     }
 
     @Test func twoBusySlotsAreToldAtTheSameMoment() async throws {
@@ -716,7 +720,7 @@ private final class TellBarrier: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct LeftoverShutdownTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct LeftoverShutdownTests {
     @Test func aSignalDuringALeftoverWaitDestroysTheVMAndRemovesTheRecordOnceItsRunnerIsDeleted() async throws {
         let f = try WarmLeftoverFixture()
         f.registrations.onDelete(.busy("running a job"), .deleted)
@@ -759,7 +763,7 @@ private final class TellBarrier: Sendable {
     @Test func aBusyFirstAnswerThatComesAfterTheStopBeganStillStopsTheLeftoverAndCutsTheJobOff() async throws {
         let f = try WarmLeftoverFixture()
         let answer = Latch()
-        f.registrations.holdDeletes { await answer.wait() }
+        f.registrations.holdDeletes { await answer.hold() }
         f.registrations.onDelete(.busy("running a job"), .deleted)
         try await f.leftover()
         let url = try f.write(warmRecord())

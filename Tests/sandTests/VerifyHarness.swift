@@ -36,7 +36,7 @@ struct VerifyHarness {
             source: .init(type: .local, image: nil, name: "golden-image"),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: cache.path, name: nil),
+            runnerCache: .copy, runnerCacheFolder: cache.path,
             run: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: softnet),
             diskSizeGb: nil,
             ssh: ssh,
@@ -74,7 +74,8 @@ struct VerifyHarness {
     }
 
     func runner(_ config: Config.RunnerConfig, restartBackoff: RestartBackoffPolicy = RestartBackoffPolicy(baseDelay: 0.001, maxDelay: 0.001, multiplier: 1)) -> Runner {
-        Runner(
+        let ending = firstFailureParking(vm, stopAfter: config.stopAfter)
+        return Runner(
             tart: tart,
             github: nil,
             provisioner: GitHubProvisioner(),
@@ -90,7 +91,9 @@ struct VerifyHarness {
             sshRetryDelays: [0.001, 0.001],
             sshWaitInterval: 0.001,
             restartBackoff: restartBackoff,
-            sshFiles: store
+            sshFiles: store,
+            parking: ending.parking,
+            parkEndsRun: ending.parkEndsRun
         )
     }
 
@@ -157,6 +160,7 @@ final class RecordedEvents: OnDemandRunnerEvents, @unchecked Sendable {
         lock.withLock { failures.append("\(stage): \(error)") }
     }
     func refused(_ refusal: TartSizeRefusal) async {}
+    func pullRefused(_ refusal: PullRefused) async {}
     func healthCheckFailed(_ message: String) async {}
     func registering(name: String) async -> Bool { true }
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext {

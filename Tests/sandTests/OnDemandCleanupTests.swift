@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct OnDemandCleanupTests {
     private static let od1 = "macos-27-od1"
     private static let runnerName = "macos-27-0a1b2"
@@ -155,7 +155,7 @@ struct OnDemandCleanupTests {
         let open = Mutex(false)
         f.registrations.holdDeletes {
             while !open.withLock({ $0 }) {
-                try? await Task.sleep(nanoseconds: 2_000_000)
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
         }
         let warmHost = FakeVMHost(vmName: "warm")

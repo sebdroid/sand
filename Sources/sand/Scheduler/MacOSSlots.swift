@@ -10,10 +10,12 @@ actor MacOSSlots {
         case onDemand(String)
         case kept(String)
         case foreign(String)
+        // A tool cache build in a slot nobody else held, named after its builder VM.
+        case builder(String)
 
         var name: String {
             switch self {
-            case let .warm(name), let .onDemand(name), let .kept(name), let .foreign(name):
+            case let .warm(name), let .onDemand(name), let .kept(name), let .foreign(name), let .builder(name):
                 return name
             }
         }
@@ -88,7 +90,7 @@ actor MacOSSlots {
             if adoptedKept.remove(name) != nil, !pendingWarm.contains(name) {
                 restoreReservation(name)
             }
-        case .onDemand:
+        case .onDemand, .builder:
             held.removeAll { $0 == holder }
         }
         grantWaiting()
@@ -106,6 +108,29 @@ actor MacOSSlots {
         }
         held.append(.onDemand(name))
         return true
+    }
+
+    // A tool cache build takes only a slot that nobody holds, reserves, waits for or uses unknown to sand, as an
+    // on-demand boot does.
+    func takeBuilder(_ vm: String) -> Bool {
+        if held.contains(.builder(vm)) {
+            return true
+        }
+        guard freeForOnDemand() > 0 else {
+            return false
+        }
+        held.append(.builder(vm))
+        return true
+    }
+
+    // Every VM name a slot here stands for, a build's sealing builder with its first builder.
+    func heldNames() -> Set<String> {
+        Set(held.flatMap { holder -> [String] in
+            guard case .builder(let name) = holder else {
+                return [holder.name]
+            }
+            return [name, ToolCacheBuildSpec.sealerVM(builder: name)]
+        })
     }
 
     // A leftover VM of a warm entry that runs at start. It takes the entry's own warm slot when the entry's place in
@@ -139,8 +164,17 @@ actor MacOSSlots {
     }
 
     func setForeign(_ names: Set<String>) {
-        let heldNames = Set(held.map(\.name))
-        foreign = names.subtracting(heldNames).sorted()
+        foreign = names.subtracting(heldNames()).sorted()
+    }
+
+    // Whether a warm entry holds its slot or gets one once on-demand and kept VMs end, without waiting for another warm
+    // entry to end.
+    func isInLine(_ name: String) -> Bool {
+        if held.contains(.warm(name)) {
+            return true
+        }
+        let warmHeld = held.filter { if case .warm = $0 { true } else { false } }.count
+        return (pendingWarm.firstIndex(of: name) ?? pendingWarm.count) < capacity - warmHeld
     }
 
     func freeForOnDemand() -> Int {

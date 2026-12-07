@@ -9,13 +9,15 @@ struct DrainStatus: Sendable, Equatable {
     var leftoverJobs = 0
     // Recorded runners this process cannot act on, which stay for the next start. They never hold the drain up.
     var leftBehind = 0
+    // A tool cache build being suspended for a drain to stop, whose builder the stop that follows must not cut off.
+    var suspendingBuilds = 0
 
     var runningJobs: Int {
         warmJobs + onDemandJobs
     }
 
     var quiet: Bool {
-        runningJobs == 0 && waitingForGitHub == 0 && stopping == 0
+        runningJobs == 0 && waitingForGitHub == 0 && stopping == 0 && suspendingBuilds == 0
     }
 }
 
@@ -58,12 +60,16 @@ actor Drain: ReloadDrain {
 
     private let handles: [WarmDrainHandle]
     private let scheduler: OnDemandScheduler?
+    private let budgets: [String: RunBudget]
+    private let builds: ToolCacheBuilds?
     private(set) var draining = false
     private(set) var purpose = DrainPurpose.reload
 
-    init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil) {
+    init(handles: [WarmDrainHandle], scheduler: OnDemandScheduler? = nil, budgets: [String: RunBudget] = [:], builds: ToolCacheBuilds? = nil) {
         self.handles = handles
         self.scheduler = scheduler
+        self.budgets = budgets
+        self.builds = builds
     }
 
     // A drain to stop that begins during a reload's drain takes it over as it is, and is never called off or turned
@@ -75,6 +81,7 @@ actor Drain: ReloadDrain {
         }
         draining = true
         self.purpose = purpose
+        await builds?.cancelAll(reason: self.purpose.goal, suspend: self.purpose == .stop)
         await scheduler?.beginDrain(purpose: self.purpose)
         for handle in handles {
             await handle.drain(purpose: self.purpose)
@@ -96,10 +103,12 @@ actor Drain: ReloadDrain {
             return
         }
         await scheduler?.endDrain()
+        await builds?.endDrain()
     }
 
     func status() async -> DrainStatus {
         var status = await scheduler?.drainStatus() ?? DrainStatus()
+        status.suspendingBuilds = await builds?.suspending ?? 0
         for handle in handles {
             switch await handle.advance() {
             case .quiet:
@@ -122,6 +131,9 @@ actor Drain: ReloadDrain {
         var runs: [String: Int] = [:]
         for handle in handles {
             runs[handle.label] = await handle.completedRuns
+        }
+        for (key, budget) in budgets {
+            runs[key] = await budget.finished
         }
         return runs
     }
@@ -158,6 +170,11 @@ actor WarmDrainHandle {
     }
 
     static let retryInterval: Duration = .seconds(30)
+    // A drain command that finds no agent yet, such as one still starting, is run again this often until it exits 0,
+    // so the agent is told once, whenever it is ready.
+    static let scriptDrainInterval: Duration = .seconds(5)
+
+    typealias ScriptDrain = @Sendable (_ attempt: Int) async -> Bool
 
     nonisolated let label: String
     private let control: RunnerControl
@@ -188,6 +205,12 @@ actor WarmDrainHandle {
     private var registrationGone = false
     private var removalGivenUp = false
     private var iteration = 0
+    private var scriptDrain: ScriptDrain?
+    private var scriptDrainTask: Task<Void, Never>?
+    // The attempt that runs now, a task of its own so that a script that exits meanwhile can wait for its answer.
+    private var scriptDrainAttempt: Task<Bool, Never>?
+    // The script's drain command exited 0 in this iteration, so the script's exit is the drain's doing.
+    private(set) var scriptDrained = false
 
     init(
         label: String,
@@ -259,12 +282,14 @@ actor WarmDrainHandle {
         return true
     }
 
-    // The last point at which the loop stops for a drain: past it, the runner is removed by the stop rule.
-    func beginRegistering(_ kind: WarmRegistrationKind) -> Bool {
+    // The last point at which the loop stops for a drain: past it, the runner is removed by the stop rule, or a
+    // script is told to finish by its drain command when it has one.
+    func beginRegistering(_ kind: WarmRegistrationKind, scriptDrain: ScriptDrain? = nil) -> Bool {
         guard !draining else {
             return false
         }
         self.kind = kind
+        self.scriptDrain = kind == .script ? scriptDrain : nil
         phase = kind == .script ? .busy : .registering
         return true
     }
@@ -322,6 +347,12 @@ actor WarmDrainHandle {
         nextRetry = nil
         registrationGone = false
         removalGivenUp = false
+        scriptDrainTask?.cancel()
+        scriptDrainTask = nil
+        scriptDrainAttempt?.cancel()
+        scriptDrainAttempt = nil
+        scriptDrain = nil
+        scriptDrained = false
         phase = .idle
     }
 
@@ -334,11 +365,16 @@ actor WarmDrainHandle {
     func drain(purpose: DrainPurpose = .reload) async {
         draining = true
         self.purpose = purpose
+        startScriptDrain()
         await advanceStop()
     }
 
     func callOff() {
         draining = false
+        scriptDrainTask?.cancel()
+        scriptDrainTask = nil
+        scriptDrainAttempt?.cancel()
+        scriptDrainAttempt = nil
         let continuation = parked
         parked = nil
         continuation?.resume()
@@ -381,6 +417,69 @@ actor WarmDrainHandle {
         }
         removalGivenUp = true
         logger.warning("\(purpose.name): GitHub has not confirmed the removal of runner \(runnerName ?? label) for \(DoctorJobs.describe(Drain.removalLimit)); \(purpose.shutdown) stops it")
+    }
+
+    // MARK: Telling a script to finish
+
+    private func startScriptDrain() {
+        guard drainsScript, let scriptDrain, scriptDrainTask == nil else {
+            return
+        }
+        let sleep = sleep
+        scriptDrainTask = Task {
+            var attempt = 0
+            while self.drainsScript {
+                attempt += 1
+                let number = attempt
+                let task = self.beginScriptDrainAttempt { await scriptDrain(number) }
+                await self.settle(task)
+                guard self.drainsScript else {
+                    return
+                }
+                do {
+                    try await sleep(Self.scriptDrainInterval)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private var drainsScript: Bool {
+        draining && kind == .script && phase == .busy && !scriptDrained
+    }
+
+    private func beginScriptDrainAttempt(_ attempt: @escaping @Sendable () async -> Bool) -> Task<Bool, Never> {
+        let task = Task { await attempt() }
+        scriptDrainAttempt = task
+        return task
+    }
+
+    // An answer counts only while its attempt is still the current one: the end of the iteration and a called-off
+    // drain both drop the attempt.
+    private func settle(_ attempt: Task<Bool, Never>) async {
+        let succeeded = await withTaskCancellationHandler {
+            await attempt.value
+        } onCancel: {
+            attempt.cancel()
+        }
+        guard scriptDrainAttempt == attempt else {
+            return
+        }
+        scriptDrainAttempt = nil
+        if succeeded, draining {
+            scriptDrained = true
+        }
+    }
+
+    // Asked when the script's command has returned. An idle agent exits as soon as the drain command signals it, often
+    // before that command's own ssh returns, so an attempt still running is waited for.
+    func settleScriptDrain() async -> Bool {
+        if let scriptDrainAttempt {
+            logger.debug("the script exited while its drain command runs; waiting for the drain command")
+            await settle(scriptDrainAttempt)
+        }
+        return scriptDrained
     }
 
     // MARK: Stopping an idle runner

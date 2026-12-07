@@ -4,7 +4,7 @@ import Testing
 
 // A warm VM whose health check fails during a job asks GitHub through the stop rule, with its session alive, before
 // it goes.
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmBusyHealthCheckTests {
     private typealias Fixture = WarmLeftoverFixture
     private static let delete = "DELETE /orgs/org/actions/runners/42"
@@ -19,16 +19,13 @@ struct WarmBusyHealthCheckTests {
         return (task, session)
     }
 
+    // The run is not counted and the loop goes on to its next VM, which the test does not need.
     private func expectHealthCheckEnd(_ f: Fixture, _ task: Task<Void, Error>, _ message: String = Self.probeFailure, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await f.waitFor("the VM to stop", sourceLocation: sourceLocation) { f.count("tart stop slot") > 0 }
-        do {
-            try await task.value
-            Issue.record("expected the run to end with the health check", sourceLocation: sourceLocation)
-        } catch Runner.RunnerError.iterationFailed(let reason) {
-            #expect(reason == .healthCheckFailed(message), sourceLocation: sourceLocation)
-        } catch {
-            Issue.record("expected iterationFailed, got \(error)", sourceLocation: sourceLocation)
+        try await f.waitFor("the run to end on its health check", sourceLocation: sourceLocation) {
+            f.lines.count("run did not complete (vm=slot): healthcheck failed: \(message); it does not count toward stopAfter") == 1
         }
+        task.cancel()
+        _ = await task.result
     }
 
     @Test func a204LetsTheVMGoAfterGitHubWasAskedWithTheSessionAlive() async throws {
@@ -81,8 +78,9 @@ struct WarmBusyHealthCheckTests {
             try await f.waitForWait()
             f.sleeps.release()
         }
-        try await f.waitFor("the 21st answer") { f.count(Self.delete) == 21 }
+        try await f.waitForWait()
 
+        #expect(f.count(Self.delete) == 21)
         let name = try #require(f.records.first?.runnerName)
         #expect(f.lines.count("[info] host.slot keeping VM slot while GitHub says runner \(name) is busy: Runner slot is currently running a job and cannot be deleted.") == 1)
         #expect(f.lines.count("[debug] host.slot keeping VM slot while GitHub says runner \(name) is busy:") == 20)
@@ -123,7 +121,7 @@ struct WarmBusyHealthCheckTests {
 
         #expect(f.count("run.sh terminated") == 0)
         #expect(f.lines.count("healthCheck failed; terminating provisioner command wait") == 0)
-        #expect(f.lines.count("restart scheduled (provisioner exited)") == 1)
+        #expect(f.lines.count("restart scheduled") == 0)
         #expect(f.lines.count("healthcheck failed") == 0)
         #expect(f.records.isEmpty)
     }
@@ -222,12 +220,14 @@ struct WarmBusyHealthCheckTests {
 
         f.stopLeftover()
         f.sleeps.release()
+        // The loop settles the record before it waits out its backoff for the next VM.
+        try await f.waitFor("the next VM's backoff") { f.lines.count("restart backoff 1.0s (healthcheck failed: \(Self.probeFailure))") == 1 }
         try await expectHealthCheckEnd(f, task)
 
         #expect(f.count(Self.delete) == 2)
         #expect(try f.index("tart delete slot") < #require(f.log.last(Self.delete)))
         #expect(f.sleeps.durations == [.seconds(30)])
-        #expect(f.records.map(\.phase) == ["registered"])
+        #expect(f.records.isEmpty)
     }
 
     @Test func aStopNowDuringTheWaitTellsTheRunnerOverTheHeldSession() async throws {

@@ -4,9 +4,12 @@ enum RunnerReport: Sendable, Equatable {
     case phase(RunnerPhase)
     // Any recheck answer but queued: the slot is already released.
     case rechecked(JobRecheck)
-    case typeFailed(String)
+    // counts says which park count the failure feeds, if any.
+    case typeFailed(String, counts: ParkCount)
     // tart refused a size in the route's config: the route boots nothing more until a reload or a restart.
     case refused(TartSizeRefusal)
+    // The image had to be pulled and host.disk.reserve left no room: no failure of the type.
+    case pullRefused(String)
     // Listening for Jobs, which clears the type backoff.
     case markerSeen
     case listeningWithoutMarker
@@ -26,7 +29,8 @@ struct TrackedRunnerView: Sendable {
     let record: OnDemandRecord
 }
 
-// One on-demand runner's state from the scheduler's side: its phase, its record, its slot and every way it stops.
+// One on-demand runner's state from the scheduler's side: its phase, its record, its slot and memory, and every way it
+// stops.
 // The registration is always deleted before the VM is stopped, and a VM is gone only when Tart no longer lists it.
 actor TrackedRunner: OnDemandRunnerEvents {
     static let vetoWindow: Duration = .seconds(10)
@@ -42,6 +46,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
     private var recordWritten: Bool
     private var slot: MacOSSlots.Holder?
     private let slots: MacOSSlots?
+    private var memoryHolder: MemoryBudget.Holder?
+    private let memory: MemoryBudget?
     private let records: any RunnerRecordStore
     private let registrations: RunnerRegistrations
     private let teardown: VMTeardown
@@ -89,6 +95,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
         clock: DemandClock,
         retryInterval: Duration,
         waits: Bool = true,
+        memoryHolder: MemoryBudget.Holder? = nil,
+        memory: MemoryBudget? = nil,
         logger: Logger
     ) {
         vm = record.vm
@@ -105,6 +113,8 @@ actor TrackedRunner: OnDemandRunnerEvents {
         self.clock = clock
         self.retryInterval = retryInterval
         self.waits = waits
+        self.memoryHolder = memoryHolder
+        self.memory = memory
         self.logger = logger
     }
 
@@ -124,7 +134,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         }
         guard case .queued = answer else {
             // Reported before gone, since the scheduler forgets a runner once it is gone.
-            await releaseSlot()
+            await releaseHolds()
             await report(.rechecked(answer))
             await setPhase(.gone)
             return false
@@ -132,7 +142,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         stamp("cloning")
         guard await records.put(record) else {
             await records.discard(vm: vm)
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
             return false
         }
@@ -153,11 +163,20 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     func failed(stage: String, error: String) async {
+        // An image pull fails before the VM exists, which a registry outage would otherwise turn into a park.
+        await failed(stage: stage, error: error, counts: stage == "prepare" ? .uncounted : .vm)
+    }
+
+    func failedOutsideTheVM(stage: String, error: String) async {
+        await failed(stage: stage, error: error, counts: .uncounted)
+    }
+
+    private func failed(stage: String, error: String, counts: ParkCount) async {
         guard phase == .cloning || phase == .booting, !stopWanted, !shuttingDown else {
             return
         }
         logger.warning("\(vm) failed during \(stage): \(error)")
-        await report(.typeFailed("\(stage): \(error)"))
+        await report(.typeFailed("\(stage): \(error)", counts: counts))
         await destroy()
     }
 
@@ -170,6 +189,15 @@ actor TrackedRunner: OnDemandRunnerEvents {
         await destroy()
     }
 
+    // The scheduler logs the refusal once for its image, so the runner logs nothing and only goes.
+    func pullRefused(_ refusal: PullRefused) async {
+        guard phase == .cloning, !stopWanted, !shuttingDown else {
+            return
+        }
+        await report(.pullRefused(refusal.line))
+        await destroy()
+    }
+
     func healthCheckFailed(_ message: String) async {
         guard !shuttingDown else {
             return
@@ -177,12 +205,12 @@ actor TrackedRunner: OnDemandRunnerEvents {
         switch phase {
         case .cloning, .booting:
             logger.warning("health check of \(vm) failed: \(message)")
-            await report(.typeFailed("health check: \(message)"))
+            await report(.typeFailed("health check: \(message)", counts: .vm))
             await stopBooting()
         case .registering:
             logger.warning("health check of \(vm) failed: \(message); removing it when its registration answers")
             stopWanted = true
-            await report(.typeFailed("health check: \(message)"))
+            await report(.typeFailed("health check: \(message)", counts: .vm))
         case .starting, .listening, .busy:
             guard !record.registrationGone else {
                 return
@@ -306,12 +334,16 @@ actor TrackedRunner: OnDemandRunnerEvents {
         }
         switch phase {
         case .starting, .listening, .busy:
+            var listened = phase == .busy
+            if case .listening(_, true) = phase {
+                listened = true
+            }
             if jobSeen, exitCode == 0 {
                 await report(.finishedJob)
             } else if jobSeen {
                 logger.warning("run.sh on \(vm) ended (exit \(code)) after a job")
             } else {
-                await report(.typeFailed("run.sh ended (exit \(code)) without a job"))
+                await report(.typeFailed("run.sh ended (exit \(code)) without a job", counts: listened ? .uncounted : .listen))
             }
             if record.registrationGone {
                 await destroy()
@@ -336,7 +368,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
         case .chosen:
             stopWanted = true
             task?.cancel()
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
         case .cloning, .booting:
             await stopBooting()
@@ -580,7 +612,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             logger.warning("VM \(vm) is still listed after its teardown; retrying")
             return
         }
-        await releaseSlot()
+        await releaseHolds()
         // ssh to a stopped guest would otherwise wait out its keepalive.
         await control.terminateProvisioning()
         if pendingRegistration != nil {
@@ -660,7 +692,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             return
         case .chosen:
             task?.cancel()
-            await releaseSlot()
+            await releaseHolds()
             await setPhase(.gone)
             return
         case .cloning, .booting:
@@ -690,7 +722,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
             }
             return
         }
-        await releaseSlot()
+        await releaseHolds()
         await control.terminateProvisioning()
         if let registration = pendingRegistration {
             stamp("vmGone")
@@ -761,12 +793,16 @@ actor TrackedRunner: OnDemandRunnerEvents {
         record.phaseSince = clock.date()
     }
 
-    private func releaseSlot() async {
-        guard let slot else {
-            return
+    // Once the VM is gone, or was never made.
+    private func releaseHolds() async {
+        if let slot {
+            self.slot = nil
+            await slots?.release(slot)
         }
-        self.slot = nil
-        await slots?.release(slot)
+        if let memoryHolder {
+            self.memoryHolder = nil
+            await memory?.release(memoryHolder)
+        }
     }
 
     private func setPhase(_ next: RunnerPhase) async {

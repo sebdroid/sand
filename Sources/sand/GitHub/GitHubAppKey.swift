@@ -304,6 +304,19 @@ final class GitHubAppKeyHolder: @unchecked Sendable {
         }
     }
 
+    // A key loaded elsewhere, by a reload's check. A request signed with the old key that GitHub then rejects sees
+    // the new generation and is sent again with this key.
+    func adopt(_ new: SecKey) -> Bool {
+        lock.withLock {
+            guard !Self.samePublicKey(key, new) else {
+                return false
+            }
+            key = new
+            generation += 1
+            return true
+        }
+    }
+
     private func loadAgain() async -> GitHubAppKeyReload {
         let old = current
         let outcome: GitHubAppKeyReload
@@ -383,6 +396,7 @@ struct GitHubAppKeys: Sendable {
     }
 
     private var holders: [GitHubAppKeySource: GitHubAppKeyHolder] = [:]
+    private var owners: [GitHubAppKeySource: [Owner]] = [:]
 
     // runners entries first, then github entries, each in config order.
     static func uses(in config: Config) -> [Use] {
@@ -416,6 +430,7 @@ struct GitHubAppKeys: Sendable {
         for use in uses where keys.holders[use.source] == nil {
             do {
                 keys.holders[use.source] = try await GitHubAppKeyHolder.load(use.source, setting: use.setting)
+                keys.owners[use.source] = use.owners
             } catch {
                 throw LoadFailure(description: failureLine(for: use, error))
             }
@@ -429,11 +444,28 @@ struct GitHubAppKeys: Sendable {
         for use in uses where keys.holders[use.source] == nil {
             do {
                 keys.holders[use.source] = try await GitHubAppKeyHolder.load(use.source, setting: use.setting)
+                keys.owners[use.source] = use.owners
             } catch {
                 failed(Self.failureLine(for: use, error))
             }
         }
         return keys
+    }
+
+    // Takes each key `loaded` holds for a source these keys hold too, and returns, for each key that changed, the
+    // setting that names it and the entries that use it, which tell apart keys named by the same setting.
+    func adopt(_ loaded: GitHubAppKeys) -> [String] {
+        holders.compactMap { source, holder in
+            guard let new = loaded.holders[source], holder.adopt(new.current) else {
+                return nil
+            }
+            let entries = owners[source] ?? []
+            var named = "\(holder.setting) of \(entries.first?.label ?? "<unnamed>")"
+            if entries.count > 1 {
+                named += " (also used by \(entries.dropFirst().map(\.name).joined(separator: ", ")))"
+            }
+            return named
+        }.sorted()
     }
 
     func holder(for source: GitHubAppKeySource?) -> GitHubAppKeyHolder? {

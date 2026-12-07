@@ -71,45 +71,33 @@ struct HostSetupFilesTests {
         return true
     }
 
-    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory, environment: [String: String]? = nil) throws -> (status: Int32, output: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.currentDirectoryURL = folder
-        if let environment {
-            process.environment = environment
-        }
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, String(decoding: output, as: UTF8.self))
+    static func run(_ executable: String, _ arguments: [String], in folder: URL = directory, environment: [String: String]? = nil) async throws -> (status: Int32, output: String) {
+        let run = try await runChild(executable, arguments, in: folder, environment: environment, mergingErrors: true)
+        return (run.status, run.stdout)
     }
 
     // MARK: Every file
 
-    @Test func everyHostFileMatchesSHA256SUMSSinceUserDataRefusesTheFilesOtherwise() throws {
+    @Test func everyHostFileMatchesSHA256SUMSSinceUserDataRefusesTheFilesOtherwise() async throws {
         let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
         let listed = sums.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) }
         let names = listed.compactMap(\.last)
         let present = try FileManager.default.contentsOfDirectory(atPath: Self.directory.path)
             .filter { !$0.hasPrefix(".") && $0 != "SHA256SUMS" && $0 != "user-data.sh" }
-        let computed = try Self.run("/usr/bin/shasum", ["-a", "256"] + names)
+        let computed = try await Self.run("/usr/bin/shasum", ["-a", "256"] + names)
 
         #expect(computed.status == 0, "\(computed.output)")
         #expect(computed.output.split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) } == listed)
         #expect(Set(names) == Set(present))
     }
 
-    @Test func aHostScriptOrPlistThatDoesNotParseWouldStopTheHostSetup() throws {
+    @Test func aHostScriptOrPlistThatDoesNotParseWouldStopTheHostSetup() async throws {
         for script in ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh", "user-data.sh"] {
-            let result = try Self.run("/bin/zsh", ["-n", script])
+            let result = try await Self.run("/bin/zsh", ["-n", script])
             #expect(result.status == 0, "\(script): \(result.output)")
         }
         for plist in ["dev.sand.runner.plist", "dev.sand.pf-guest-imds.plist"] {
-            let result = try Self.run("/usr/bin/plutil", ["-lint", plist])
+            let result = try await Self.run("/usr/bin/plutil", ["-lint", plist])
             #expect(result.status == 0, "\(plist): \(result.output)")
         }
     }
@@ -144,7 +132,7 @@ struct HostSetupFilesTests {
         ([], ["run", "--watch-config", "--config", "@HOME@/sand.yml"]),
         (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/sand.yml", "prepare", "--log-level", "debug"]),
     ])
-    func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) throws {
+    func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) async throws {
         let folder = try TemporaryFolders.make("wrapper")
         let bin = folder.appendingPathComponent("bin")
         let home = folder.appendingPathComponent("home")
@@ -165,7 +153,7 @@ struct HostSetupFilesTests {
         let copy = folder.appendingPathComponent("sand-launch.sh")
         try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").write(to: copy, atomically: true, encoding: .utf8)
 
-        let result = try Self.run("/bin/zsh", [copy.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
+        let result = try await Self.run("/bin/zsh", [copy.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
 
         #expect(result.status == 0, "\(result.output)")
         let recorded = try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
@@ -304,38 +292,51 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(start, ["launchctl bootstrap system \"$runner_plist\"", "record_loaded \"$runner_label\""]))
     }
 
-    // has_warm_runner's glob '  '*'  warm '<1->'  max '* as a regular expression.
-    private static func warmRow(_ line: String) -> Bool {
-        line.range(of: "^  .*  warm 0*[1-9][0-9]*  max ", options: .regularExpression) != nil
-    }
-
     @Test func verifyWaitsForPollsInsteadOfAnSSHReadyLineWhenNoRunnerIsWarm() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
         #expect(Self.inOrder(bootstrap.body(of: "phase_verify"), ["if has_warm_runner \"$routes\"; then", "wait_for_ssh", "else", "wait_for_polls"]))
-        #expect(Self.inOrder(bootstrap.body(of: "has_warm_runner"), ["*$'\\n'Routes:*", "[[ $line != '  '*'  warm '<1->'  max '* ]] || return 0"]))
     }
 
-    @Test func theRoutesTableStillTellsVerifyWhetherARunnerIsWarm() throws {
-        let types = """
-            runnerTypes:
-              - { name: macos-27, vm: { source: { type: local, name: golden } } }
-            github:
-              - name: work
-                appId: 1
-                privateKeyPath: /dev/null
-                organizations: [ios]
-            """
-        let onDemand = try Config.load(path: writeTempFile(contents: types).path)
-        let warm = try Config.load(path: writeTempFile(contents: types + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]").path)
-        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
-        let onDemandTable = RouteTable.lines(onDemand, routes: onDemand.routes(guest: detector.guest(for:)))
-        let warmTable = RouteTable.lines(warm, routes: warm.routes(guest: detector.guest(for:)))
+    static let routeTypes = """
+        runnerTypes:
+          - { name: macos-27, vm: { source: { type: local, name: golden } } }
+          - { name: agent, vm: { source: { type: local, name: agent } } }
+        """
+    static let onDemandRoutes = """
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: /dev/null
+            organizations: [ios]
+        """
+    static let warmRoutes = onDemandRoutes + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]"
+    static let scriptEntries = """
+        script:
+          - { name: buildkite, runnerType: agent, warm: 2, run: exec buildkite-agent start }
+        """
 
-        #expect(RouteTable.shown(for: onDemand) && RouteTable.shown(for: warm))
-        #expect(onDemandTable.first == "Routes:" && warmTable.first == "Routes:")
-        #expect(onDemandTable.filter(Self.warmRow).isEmpty)
-        #expect(warmTable.filter(Self.warmRow).count == 1)
+    // verify reads the Routes table that sand validate prints, so each config's own table goes through the script's
+    // has_warm_runner, which says whether to wait for SSH to a warm VM or for polls.
+    @Test(arguments: [
+        ("only on-demand routes", [onDemandRoutes], false),
+        ("a warm route", [warmRoutes], true),
+        ("only script entries", [scriptEntries], true),
+        ("on-demand routes and script entries", [onDemandRoutes, scriptEntries], true),
+    ])
+    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, sections: [String], warm: Bool) async throws {
+        let config = try Config.load(path: writeTempFile(contents: ([Self.routeTypes] + sections).joined(separator: "\n")).path)
+        let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
+        let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)))
+        let routes = try TemporaryFolders.make("routes").appendingPathComponent("validate.txt")
+        try Data((["Config is valid.", ""] + table).joined(separator: "\n").utf8).write(to: routes)
+
+        let run = try await Self.runFunctions(["has_warm_runner"], setup: "", call: """
+            if has_warm_runner "$(<'\(routes.path)')"; then print -r -- ssh; else print -r -- polls; fi
+            """)
+
+        #expect(RouteTable.shown(for: config) && table.first == "Routes:", "\(name)")
+        #expect(run.status == 0 && run.output == (warm ? "ssh\n" : "polls\n"), "\(name): \(run.output)\n\(table.joined(separator: "\n"))")
     }
 
     @Test func aSignalStillRemovesTheWorkDirectoryThatCanHoldTheKey() throws {
@@ -397,7 +398,7 @@ struct HostSetupFilesTests {
     // lists $dir/pulling as a `tart pull` that sand runs, tart lists $dir/pulled as the images it has, and sleep runs the
     // scenario's `step` for each tick instead of waiting, while `date +%s` moves 10 seconds a tick, so a wait of hours
     // takes no time. A wait still going after 2000 ticks fails with status 3.
-    static func runFunctions(_ names: [String], setup: String, call: String, pullLimit: String? = nil) throws -> FunctionRun {
+    static func runFunctions(_ names: [String], setup: String, call: String, pullLimit: String? = nil) async throws -> FunctionRun {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let folder = try TemporaryFolders.make("functions")
         var lines = [
@@ -432,7 +433,7 @@ struct HostSetupFilesTests {
         ]
         let script = folder.appendingPathComponent("run.zsh")
         try Data(lines.joined(separator: "\n").utf8).write(to: script)
-        let result = try Self.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"])
+        let result = try await Self.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"])
         let ticks = (try? String(contentsOf: folder.appendingPathComponent("ticks"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         return FunctionRun(status: result.status, output: result.output, ticks: ticks, folder: folder)
     }
@@ -446,8 +447,8 @@ struct HostSetupFilesTests {
 
     // sand pulls every image itself at its first start, and a pull outlives the job's other steps, so configure leaves
     // the images alone and only checks the config.
-    @Test func theConfigurePhaseChecksTheConfigAndPullsNothing() throws {
-        let run = try Self.runFunctions(["phase_configure"], setup: """
+    @Test func theConfigurePhaseChecksTheConfigAndPullsNothing() async throws {
+        let run = try await Self.runFunctions(["phase_configure"], setup: """
             key_source=key config_source=config
             read_store() { :; }
             place_file() { print -r -- "place_file $*" >>$dir/calls; }
@@ -464,8 +465,8 @@ struct HostSetupFilesTests {
     // A first start can pull for longer than --verify-timeout, so verify waits through the pull, says once a minute
     // which image, and then gives the boot its own timeout. A refresh that failed with the image cached, and a failed
     // pull of an earlier sand, change nothing.
-    @Test func verifyWaitsThroughAPullWithoutCountingItAgainstItsTimeout() throws {
-        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+    @Test func verifyWaitsThroughAPullWithoutCountingItAgainstItsTimeout() async throws {
+        let run = try await Self.runFunctions(Self.verifyFunctions, setup: """
             logline 2025-12-01T00:00:00.000Z '[error] host.macos-26-warm1 prepare source \(Self.image) failed: an earlier sand'
             \(Self.started)
             logline 2026-02-01T00:00:00.000Z '[warning] host.macos-26-warm1 refresh image \(Self.image) failed: timed out; using cached image, retry after 300s'
@@ -482,7 +483,7 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(run.output.components(separatedBy: "\n"), ["still pulling \(Self.image) after 1m", "after 2m", "after 3m"]), "\(run.output)")
         #expect(!run.output.contains("after 4m") && !run.output.contains("not-from-sand"), "\(run.output)")
 
-        let polls = try Self.runFunctions(Self.verifyFunctions, setup: """
+        let polls = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
             print -r -- \(Self.image) >$dir/pulling
@@ -498,8 +499,8 @@ struct HostSetupFilesTests {
         ("wait_for_ssh $log_file", "[error] host.macos-26-warm1 prepare source \(image) failed: tart pull exited with status 1", "prepare source \(image) failed: tart pull exited with status 1"),
         ("wait_for_polls $log_file 30", "[warning] sand.scheduler prepare image \(image) failed: tart pull exited with status 1; retrying in 1m", "prepare image \(image) failed: tart pull exited with status 1; retrying in 1m"),
     ])
-    func verifyStopsAtOnceWithSandsLineWhenAPullFails(_ call: String, line: String, reported: String) throws {
-        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+    func verifyStopsAtOnceWithSandsLineWhenAPullFails(_ call: String, line: String, reported: String) async throws {
+        let run = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
             print -r -- \(Self.image) >$dir/pulling
@@ -517,9 +518,9 @@ struct HostSetupFilesTests {
         ("wait_for_ssh $log_file", "[error] host.macos-26-warm1 prepare source \(image) failed: tart pull exited with status 1"),
         ("wait_for_polls $log_file 30", "[warning] sand.scheduler prepare image \(image) failed: tart pull exited with status 1; retrying in 1m"),
     ])
-    func verifyPassesOnceSandHasPulledAnImageThatFailedBefore(_ call: String, line: String) throws {
+    func verifyPassesOnceSandHasPulledAnImageThatFailedBefore(_ call: String, line: String) async throws {
         let ready = call.hasPrefix("wait_for_ssh") ? "logline 2026-02-01T00:10:00.000Z '[info] host.macos-26-warm1 SSH ready after 12s'" : ":"
-        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+        let run = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
             logline 2026-02-01T00:01:00.000Z '\(line)'
@@ -532,9 +533,9 @@ struct HostSetupFilesTests {
     }
 
     // The limit counts each pull from its own start, and verify names each image that sand moves on to.
-    @Test func verifyCountsEachPullOnItsOwnWhenSandMovesToTheNextImage() throws {
+    @Test func verifyCountsEachPullOnItsOwnWhenSandMovesToTheNextImage() async throws {
         let next = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
-        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+        let run = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             print -r -- \(Self.image) >$dir/pulling
             step() { (( $1 != 10 )) || print -r -- \(next) >$dir/pulling; }
@@ -547,9 +548,9 @@ struct HostSetupFilesTests {
 
     // The scheduler runs `tart list` between two pulls, so a tick that finds no pull right after one waits a tick more
     // before the polls can pass, and does not pass while the next image is still to come.
-    @Test func verifyWaitsATickAfterAPullBeforeThePollsCanPass() throws {
+    @Test func verifyWaitsATickAfterAPullBeforeThePollsCanPass() async throws {
         let next = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
-        let run = try Self.runFunctions(Self.verifyFunctions, setup: """
+        let run = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             mkdir -p $dir/.local/state/sand && print -r -- 4242 >$dir/.local/state/sand/on-demand.lock
             print -r -- \(Self.image) >$dir/pulling
@@ -566,13 +567,13 @@ struct HostSetupFilesTests {
 
     // Waiting through pulls must not make verify wait for ever: a sand that never gets a VM still fails at the timeout,
     // and one pull fails at the fixed limit.
-    @Test func verifyStillTimesOutOnASandThatNeverGetsAVMAndOnAPullThatNeverEnds() throws {
-        let stuck = try Self.runFunctions(Self.verifyFunctions, setup: Self.started, call: "wait_for_ssh $log_file")
+    @Test func verifyStillTimesOutOnASandThatNeverGetsAVMAndOnAPullThatNeverEnds() async throws {
+        let stuck = try await Self.runFunctions(Self.verifyFunctions, setup: Self.started, call: "wait_for_ssh $log_file")
 
         #expect(stuck.status == 1 && stuck.ticks == 6, "\(stuck.output)")
         #expect(stuck.output.hasSuffix("die: no 'SSH ready' line from dev.sand.runner in \(stuck.folder.path)/sand.log after 60s\n"), "\(stuck.output)")
 
-        let pulling = try Self.runFunctions(Self.verifyFunctions, setup: """
+        let pulling = try await Self.runFunctions(Self.verifyFunctions, setup: """
             \(Self.started)
             print -r -- \(Self.image) >$dir/pulling
             """, call: "wait_for_ssh $log_file", pullLimit: "120")
@@ -580,6 +581,75 @@ struct HostSetupFilesTests {
         #expect(pulling.status == 1 && pulling.ticks == 12, "\(pulling.output)")
         #expect(pulling.output.hasSuffix("die: sand is still pulling \(Self.image) after 120s; check the host's network and free disk, then run --phase verify again\n"), "\(pulling.output)")
         #expect(try Self.readonlyValue("pull_limit", in: Script("sand-host-bootstrap.sh")) == "10800")
+    }
+
+    static let program = "/usr/local/bin/sand -> /opt/sand/1.2.0/sand"
+
+    static func runningLine(_ time: String, sha: String, inPlace: Bool = false) -> String {
+        let snapshot = ConfigSnapshot(path: "/Users/ec2-user/sand.yml", data: Data(sha.utf8))
+        let line = Run.runningConfigLine(snapshot, program: program, inPlace: inPlace)
+        return "logline \(time) '[info] sand \(line)'"
+    }
+
+    // Taking a config without a reload replaces no VM, so an idle warm runner logs no new "SSH ready" line and the one
+    // from before still counts. A start in sand's own process, or a reload's drain that was called off, replaces VMs,
+    // so it still needs a newer one.
+    @Test func verifyCountsAnSSHReadyLineFromBeforeAConfigTakenWithoutAReloadButNotFromBeforeARestartOrACallOff() async throws {
+        let ready = "logline 2026-02-01T00:05:00.000Z '[info] host.macos-26-warm1 SSH ready after 12s'"
+        let kept = try await Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second", inPlace: true))
+            """, call: "wait_for_ssh $log_file; print -r -- returned")
+
+        #expect(kept.status == 0 && kept.output.hasSuffix("returned\n") && kept.ticks == 0, "\(kept.output)")
+
+        let restarted = try await Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second"))
+            """, call: "wait_for_ssh $log_file")
+
+        #expect(restarted.status == 1 && restarted.ticks == 6, "\(restarted.output)")
+        #expect(restarted.output.hasSuffix("die: no 'SSH ready' line from dev.sand.runner in \(restarted.folder.path)/sand.log after 60s\n"), "\(restarted.output)")
+
+        // The drain before a call-off removed idle runners, which boot again after it.
+        let calledOff = try await Self.runFunctions(Self.verifyFunctions, setup: """
+            \(Self.started)
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            \(ready)
+            logline 2026-02-01T00:08:00.000Z '[info] sand.reload draining for reload: no new jobs; 0 running jobs finish first'
+            logline 2026-02-01T00:10:00.000Z '[info] sand.reload reload called off: /Users/ec2-user/sand.yml no longer changes what sand serves'
+            \(Self.runningLine("2026-02-01T00:10:00.000Z", sha: "second", inPlace: true))
+            step() { (( $1 != 2 )) || logline 2026-02-01T00:11:00.000Z '[info] host.macos-26-warm1 SSH ready after 15s'; }
+            """, call: "wait_for_ssh $log_file; print -r -- returned")
+
+        #expect(calledOff.status == 0 && calledOff.output.hasSuffix("returned\n") && calledOff.ticks == 2, "\(calledOff.output)")
+    }
+
+    // What runs, and whether the key file changed before sand last read it, come from a config taken without a reload
+    // as from a start.
+    @Test func whatRunsAndWhenTheKeysWereReadComeAlsoFromAConfigTakenWithoutAReload() async throws {
+        let setup = """
+            log_file=$dir/Library/Logs/sand.log
+            mkdir -p $dir/Library/Logs $dir/.config/sand
+            \(Self.runningLine("2026-02-01T00:00:01.000Z", sha: "first"))
+            : >$dir/.config/sand/github-app.pem
+            \(Self.runningLine("$(command date -u -v+1d +%Y-%m-%dT%H:%M:%S).000Z", sha: "second", inPlace: true))
+            user_file_sha() { print -r -- pem-sha; }
+            """
+        let functions = ["job_pid", "process_started", "utc_time", "job_started_at", "sand_log", "running_sand", "loaded_since", "changed_before", "running_state"]
+        let first = ConfigSnapshot(path: "", data: Data("first".utf8)).sha256
+        let second = ConfigSnapshot(path: "", data: Data("second".utf8)).sha256
+
+        let running = try await Self.runFunctions(functions, setup: setup, call: "running_sand")
+        #expect(running.status == 0 && running.output == "\(second) /opt/sand/1.2.0/sand\n", "\(running.output)")
+
+        let state = try await Self.runFunctions(functions, setup: setup, call: "running_state $'sand /opt/sand/1.2.0/sand none\\nsand.yml \(first)'")
+        #expect(state.status == 0, "\(state.output)")
+        #expect(state.output == "sand /opt/sand/1.2.0/sand none\nsand.yml \(second)\ngithub-app.pem pem-sha\n", "\(state.output)")
     }
 
     @Test func configureWithOnlyTheConfigSecretStopsBeforeAnyChangeWhenTheKeyFileIsMissingOnTheFileRoute() throws {
@@ -719,7 +789,7 @@ struct HostSetupFilesTests {
             "for entry in ${(f)1}; do",
             "sand.yml) lines+=(\"sand.yml $sha\") ;;",
             "*) lines+=(\"$entry\") ;;",
-            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(served_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
+            "done\n  if [[ $'\\n'$1$'\\n' != *$'\\n'\"sand.yml $sha\"$'\\n'* && $'\\n'$1 != *$'\\n'\"github-app.pem \"* ]] &&\n    since=$(job_started_at \"$runner_label\") && loaded=$(loaded_since \"$since\" \"$(sand_log)\") && changed_before \"$pem\" \"$loaded\"; then\n    lines+=(\"github-app.pem $(user_file_sha \"$run_user\" \"$pem\")\")\n  fi\n  print -r -- ${(F)lines}",
         ]))
         #expect(!state.contains { $0.contains("github-app.pem)") })
         // A rename or a copy that keeps the modification time would hide a new key from %m.
@@ -730,7 +800,7 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.contains("stat -L -f %m"))
         // Both times compare as text, so they need the same form.
         #expect(bootstrap.body(of: "utc_time").contains("  date -u -r \"$1\" +%Y-%m-%dT%H:%M:%S"))
-        #expect(bootstrap.body(of: "served_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
+        #expect(bootstrap.body(of: "loaded_since").contains { $0.contains("{ last = substr($1, 1, 19) }") })
     }
 
     @Test func verifySaysThatDoctorRunsTheKeyCommandAsTheRunUser() throws {
@@ -1118,6 +1188,30 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(stop, ["vms=$(running_vms) || die", "[[ -z $vms ]] || die \"$runner_label is stopped and disabled, but these VMs still run: $vms"]))
     }
 
+    // A config taken without a reload keeps the sand that got the signal, which logs its drain once it takes it, so
+    // only a start since the signal sends it again.
+    @Test func aConfigTakenWithoutAReloadIsNoStartThatLostTheSignal() async throws {
+        func run(_ lines: [String]) async throws -> Int32 {
+            let stubs = ["as_user() { \"$@\"; }", "sand_log() { print -r -- sand.log; }", "logline() { print -r -- \"$1 $2\" >>sand.log; }"] + lines
+            return try await Self.runFunctions(["started_without_drain"], stubs: stubs.joined(separator: "\n"), call: "started_without_drain 2026-02-01T00:01:00").status
+        }
+        let started = Self.runningLine("2026-02-01T00:00:00.000Z", sha: "first")
+        let drain = "logline 2026-02-01T00:03:00.000Z '[info] sand.reload drain to stop: started by SIGUSR1; no new jobs'"
+
+        #expect(try await run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second", inPlace: true)]) == 1)
+        #expect(try await run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second")]) == 0)
+        #expect(try await run([started, Self.runningLine("2026-02-01T00:02:00.000Z", sha: "second"), drain]) == 1)
+    }
+
+    // sand takes a config that serves the same at once, and drains for any other.
+    @Test func theNoteForAChangedConfigHoldsWhetherOrNotSandReloads() async throws {
+        let stubs = ["run_home=/home", "user_file_sha() { print -r -- sha; }", "sand_rejected() { return 1; }"].joined(separator: "\n")
+        let note = try await Self.runFunctions(["config_note"], stubs: stubs, call: "config_note")
+
+        #expect(note.status == 0)
+        #expect(note.output == "sand.yml changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish\n")
+    }
+
     // The states the stop waits for, each from the line sand writes for it.
     @Test func theDrainStateComesFromTheExactLinesSandWrites() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
@@ -1159,7 +1253,7 @@ struct HostSetupFilesTests {
     }
 
     // Runs the named functions of the setup script under zsh with the given stubs in their place, then `call`.
-    static func runFunctions(_ names: [String], stubs: String, call: String) throws -> (status: Int32, output: String) {
+    static func runFunctions(_ names: [String], stubs: String, call: String) async throws -> (status: Int32, output: String) {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let bodies = try names.map { name in
             let body = bootstrap.body(of: name)
@@ -1170,7 +1264,7 @@ struct HostSetupFilesTests {
         let script = folder.appendingPathComponent("run.zsh")
         let text = ["set -euo pipefail", "runner_label=dev.sand.runner", "run_user=runner", stubs] + bodies + [call]
         try Data(text.joined(separator: "\n").utf8).write(to: script)
-        return try run("/bin/zsh", ["-f", script.path], in: folder)
+        return try await run("/bin/zsh", ["-f", script.path], in: folder)
     }
 
     static let stopStubs = """
@@ -1180,13 +1274,14 @@ struct HostSetupFilesTests {
         job_pid() { return 1; }
         launchctl() { print -r -- "launchctl $*"; }
         unload_job() { print -r -- "unload_job $1"; }
+        as_user() { "$@"; }
+        stop_request() { print -r -- request; }
         """
 
-    // launchd may not start a disabled job again, as after a kill while a stop had disabled it, so a stop that waited
-    // for its process would never end. There is nothing to drain, so it takes the job out and looks for VMs as a stop
-    // of a job that is not loaded does.
-    @Test func stopWithTheJobLoadedButNoProcessTakesItOutAndEnds() throws {
-        let idle = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- ''; }", call: "phase_stop")
+    // A job with no process and no request has no sand to drain, and the sand that launchd starts again after its
+    // throttle would serve, so the stop takes it out and looks for VMs as a stop of a job that is not loaded does.
+    @Test func stopWithTheJobLoadedButNoProcessTakesItOutAndEnds() async throws {
+        let idle = try await Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- ''; }", call: "phase_stop")
 
         #expect(idle.status == 0, "\(idle.output)")
         #expect(idle.output == """
@@ -1198,7 +1293,7 @@ struct HostSetupFilesTests {
 
             """)
 
-        let busy = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- 'macos-od1'; }", call: "phase_stop")
+        let busy = try await Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: Self.stopStubs + "\nrunning_vms() { print -r -- 'macos-od1'; }", call: "phase_stop")
 
         #expect(busy.status == 1)
         #expect(Self.inOrder(busy.output.components(separatedBy: "\n"), [
@@ -1208,13 +1303,42 @@ struct HostSetupFilesTests {
         #expect(!busy.output.contains("run stop again in a moment"))
 
         let row = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n").first { $0.hasPrefix("| `stop`: `stop_unloaded` |") })
-        #expect(row.contains("With the job not loaded, or loaded with no process, which it takes out first,"))
-        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process, as after a stop that was cut short, has no sand to drain, so it takes the job out and fails when a VM still runs."))
+        #expect(row.contains("With the job not loaded, or loaded with no process and no request, which it takes out first,"))
+        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process and no request has no sand to drain, so it takes the job out and fails when a VM still runs."))
+    }
+
+    // launchd starts a loaded KeepAlive job again after its throttle even while it is disabled, and with the request
+    // there that sand drains at once, so the stop waits for it to finish the drain an earlier sand began instead of
+    // taking the job out under VMs that may still run its jobs.
+    @Test func stopWithTheJobLoadedButNoProcessWaitsForTheSandThatFinishesAnEarlierDrain() async throws {
+        let stubs = Self.stopStubs + """
+
+            restart_wait=45 stop_timeout=0
+            : >request
+            job_pid() { [[ -e started ]] || return 1; print -r -- 7; }
+            sleep() { : >started; }
+            job_started_at() { print -r -- 2026-02-01T00:00:00; }
+            drain_state() { print -r -- stopped; }
+            last_reload_line() { print -r -- 'drain to stop: done; 0 jobs'; }
+            running_vms() { print -r -- ''; }
+            """
+        let resumed = try await Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: stubs, call: "phase_stop")
+
+        #expect(resumed.status == 0, "\(resumed.output)")
+        #expect(resumed.output == """
+            launchctl disable system/dev.sand.runner
+            note: dev.sand.runner is loaded with no process, and request is there, so a sand ended during its drain; waiting for the sand that launchd starts again to finish it
+            note: sand: drain to stop: done; 0 jobs
+            unload_job dev.sand.runner
+            note: dev.sand.runner is stopped and disabled, so a reboot does not start it; run --phase start to serve again
+
+            """, "\(resumed.output)")
+        #expect(try Self.guide("ec2-mac.md").contains("With the request there, it waits instead for the sand that launchd starts again, which drains at once, to finish the drain."))
     }
 
     // launchd can start the sand of an enabled job between the look for its process and the disable, and that sand
     // is drained rather than taken out with a SIGTERM that would stop the VMs it waits on.
-    @Test func stopDrainsASandThatLaunchdStartedJustBeforeTheDisable() throws {
+    @Test func stopDrainsASandThatLaunchdStartedJustBeforeTheDisable() async throws {
         let stubs = """
             note() { print -r -- "note: $*"; }
             die() { print -r -- "die: $*"; exit 1; }
@@ -1225,7 +1349,7 @@ struct HostSetupFilesTests {
             running_vms() { print -r -- ''; }
             sand_pid() { exit 3; }
             """
-        let raced = try Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: stubs, call: "phase_stop")
+        let raced = try await Self.runFunctions(["phase_stop", "stop_unloaded"], stubs: stubs, call: "phase_stop")
 
         #expect(raced.status == 3, "\(raced.output)")
         #expect(raced.output == "launchctl disable system/dev.sand.runner\n")
@@ -1324,20 +1448,20 @@ struct HostSetupFilesTests {
     // A sand that gave up on its runners during a drain to a stop may have left VMs whose jobs still run, and the sand
     // that start brings up would stop them, so start and phase all refuse then as after any other drain.
     @Test(arguments: ["phase_start", "refuse_unasked_restart"])
-    func startAfterADrainThatGaveUpRefusesWhileVMsRun(phase: String) throws {
+    func startAfterADrainThatGaveUpRefusesWhileVMsRun(phase: String) async throws {
         let folder = try TemporaryFolders.make("start-home")
         let request = folder.appendingPathComponent("sand.yml")
         try Data().write(to: request)
         let functions = [phase, "refuse_vms_after_drain"]
         let refusal = "die: dev.sand.runner gave up on its runners during a drain, and these VMs still run: macos-od1; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\n"
 
-        let busy = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "macos-od1", request: request), call: phase)
+        let busy = try await Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "macos-od1", request: request), call: phase)
         #expect(busy.status == 1 && busy.output == refusal, "\(busy.output)")
 
-        let idle = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "", request: request), call: phase)
+        let idle = try await Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "", request: request), call: phase)
         #expect(idle.status == 0 && !idle.output.contains("die:"), "\(idle.output)")
 
-        let stopped = try Self.runFunctions(functions, stubs: Self.startStubs(drain: "stopped", vms: "macos-od1", request: request), call: phase)
+        let stopped = try await Self.runFunctions(functions, stubs: Self.startStubs(drain: "stopped", vms: "macos-od1", request: request), call: phase)
         #expect(stopped.status == 0 && !stopped.output.contains("die:"), "\(stopped.output)")
     }
 
@@ -1564,7 +1688,7 @@ struct HostSetupFilesTests {
             folder.appendingPathComponent("served")
         }
 
-        init() throws {
+        init() async throws {
             folder = try TemporaryFolders.make("user-data")
             let served = folder.appendingPathComponent("served")
             let bin = folder.appendingPathComponent("bin")
@@ -1576,10 +1700,10 @@ struct HostSetupFilesTests {
             for name in hostFiles.dropFirst() {
                 try Data("#!/bin/sh\n".utf8).write(to: served.appendingPathComponent(name))
             }
-            let sums = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256"] + hostFiles, in: served)
+            let sums = try await HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256"] + hostFiles, in: served)
             try #require(sums.status == 0, "\(sums.output)")
             try Data(sums.output.utf8).write(to: served.appendingPathComponent("SHA256SUMS"))
-            let sum = try HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256", "SHA256SUMS"], in: served)
+            let sum = try await HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256", "SHA256SUMS"], in: served)
             try #require(sum.status == 0, "\(sum.output)")
             filesSHA256 = String(sum.output.prefix(64))
             let curl = bin.appendingPathComponent("curl")
@@ -1603,7 +1727,7 @@ struct HostSetupFilesTests {
              "--runner-prefix", "ec2-example"]
         }
 
-        func run(_ userData: String) throws -> UserDataRun {
+        func run(_ userData: String) async throws -> UserDataRun {
             var lines = userData.components(separatedBy: "\n")
             for (line, local) in [
                 ("export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "export PATH=\(folder.path)/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
@@ -1620,7 +1744,7 @@ struct HostSetupFilesTests {
             }
             let script = folder.appendingPathComponent("user-data.sh")
             try Data(lines.joined(separator: "\n").utf8).write(to: script)
-            let result = try HostSetupFilesTests.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path])
+            let result = try await HostSetupFilesTests.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path])
             func read(_ name: String) -> String? {
                 try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
             }
@@ -1706,12 +1830,12 @@ struct HostSetupFilesTests {
     }
 
     @Test(arguments: UserDataChoice.all)
-    func userDataPassesTheSameOptionsWhetherAChoiceIsEditedInOrAssignedAboveIt(_ choice: UserDataChoice) throws {
-        let stubs = try UserDataStubs()
+    func userDataPassesTheSameOptionsWhetherAChoiceIsEditedInOrAssignedAboveIt(_ choice: UserDataChoice) async throws {
+        let stubs = try await UserDataStubs()
         var edited = try Self.filledUserData(stubs.filesSHA256)
         try choice.edit(&edited)
-        let byHand = try stubs.run(edited.text)
-        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256) + choice.assignments))
+        let byHand = try await stubs.run(edited.text)
+        let assigned = try await stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256) + choice.assignments))
 
         for run in [byHand, assigned] {
             if let options = choice.options {
@@ -1724,10 +1848,10 @@ struct HostSetupFilesTests {
         }
     }
 
-    @Test func userDataDefaultsToParameterStoreTheKeyFileAndTheMetadataBlockWithoutSoftnet() throws {
-        let stubs = try UserDataStubs()
-        let byHand = try stubs.run(try Self.filledUserData(stubs.filesSHA256).text)
-        let assigned = try stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256)))
+    @Test func userDataDefaultsToParameterStoreTheKeyFileAndTheMetadataBlockWithoutSoftnet() async throws {
+        let stubs = try await UserDataStubs()
+        let byHand = try await stubs.run(try Self.filledUserData(stubs.filesSHA256).text)
+        let assigned = try await stubs.run(try UserDataText().withAssignments(Self.requiredAssignments(stubs.filesSHA256)))
 
         for run in [byHand, assigned] {
             #expect(run.args == stubs.expectedArgs + ["--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
@@ -1735,8 +1859,8 @@ struct HostSetupFilesTests {
         }
     }
 
-    @Test func assignmentsAboveTheScriptWinOverEveryLineOfItsSettingsEvenWhenEmpty() throws {
-        let stubs = try UserDataStubs()
+    @Test func assignmentsAboveTheScriptWinOverEveryLineOfItsSettingsEvenWhenEmpty() async throws {
+        let stubs = try await UserDataStubs()
         var edited = try UserDataText()
         for (name, value) in [("FILES_REF", String(repeating: "f", count: 40)), ("FILES_SHA256", String(repeating: "0", count: 64)),
                               ("SAND_TAG", "v9.9.9-edited"), ("SAND_SHA256", String(repeating: "9", count: 64)),
@@ -1746,7 +1870,7 @@ struct HostSetupFilesTests {
         try edited.change("#SOFTNET=${SOFTNET-1}", to: "SOFTNET=${SOFTNET-1}")
         let assignments = ["REPO=example-org/sand-fork"] + Self.requiredAssignments(stubs.filesSHA256)
             + ["SECRETS_PREFIX=team/sand", "KEY_COMMAND=1", "SOFTNET=", "BLOCK_IMDS=0"]
-        let run = try stubs.run(edited.withAssignments(assignments))
+        let run = try await stubs.run(edited.withAssignments(assignments))
         var expected = stubs.expectedArgs
         expected[5] = "example-org/sand-fork"
 
@@ -1793,8 +1917,8 @@ struct HostSetupFilesTests {
     }
 
     @Test(arguments: UserDataRefusal.all)
-    func userDataRefusesWithOneLineThatNamesTheSettingBeforeItDownloadsAnything(_ refusal: UserDataRefusal) throws {
-        let stubs = try UserDataStubs()
+    func userDataRefusesWithOneLineThatNamesTheSettingBeforeItDownloadsAnything(_ refusal: UserDataRefusal) async throws {
+        let stubs = try await UserDataStubs()
         var text = try UserDataText()
         for setting in Self.requiredSettings(stubs.filesSHA256) where setting.name != refusal.unfilled {
             try text.fill(setting.name, setting.value)
@@ -1802,40 +1926,40 @@ struct HostSetupFilesTests {
         for change in refusal.changes {
             try text.change(change[0], to: change[1])
         }
-        let run = try stubs.run(refusal.assignments.isEmpty ? text.text : text.withAssignments(refusal.assignments))
+        let run = try await stubs.run(refusal.assignments.isEmpty ? text.text : text.withAssignments(refusal.assignments))
 
         #expect(run.status == 1)
         #expect(run.log == "user-data: \(refusal.message)\n")
         #expect(run.urls.isEmpty && run.args == nil)
     }
 
-    @Test func userDataSaysWhatToChangeWhenADownloadOrAChecksumFails() throws {
+    @Test func userDataSaysWhatToChangeWhenADownloadOrAChecksumFails() async throws {
         let base = "https://raw.githubusercontent.com/sebdroid/sand/\(Self.filesRef)/docs/ec2-mac"
         func lastLine(_ run: UserDataRun) -> String {
             run.log.split(separator: "\n").last.map(String.init) ?? ""
         }
 
-        let stubs = try UserDataStubs()
+        let stubs = try await UserDataStubs()
         let filled = try Self.filledUserData(stubs.filesSHA256).text
         try stubs.failDownload(of: "SHA256SUMS")
-        let sums = try stubs.run(filled)
+        let sums = try await stubs.run(filled)
         #expect(sums.status == 1 && sums.args == nil)
         #expect(lastLine(sums) == "user-data: could not download \(base)/SHA256SUMS; check REPO and FILES_REF, and that the instance reaches raw.githubusercontent.com on port 443")
 
-        let other = try UserDataStubs()
+        let other = try await UserDataStubs()
         try other.failDownload(of: "sand-launch.sh")
-        let file = try other.run(try Self.filledUserData(other.filesSHA256).text)
+        let file = try await other.run(try Self.filledUserData(other.filesSHA256).text)
         #expect(file.status == 1 && file.args == nil)
         #expect(lastLine(file) == "user-data: could not download \(base)/sand-launch.sh; check that the instance reaches raw.githubusercontent.com on port 443")
 
-        let mismatch = try UserDataStubs()
-        let wrongSum = try mismatch.run(try Self.filledUserData(String(repeating: "0", count: 64)).text)
+        let mismatch = try await UserDataStubs()
+        let wrongSum = try await mismatch.run(try Self.filledUserData(String(repeating: "0", count: 64)).text)
         #expect(wrongSum.status == 1 && wrongSum.args == nil && wrongSum.urls.count == 1)
         #expect(lastLine(wrongSum) == "user-data: SHA256SUMS at FILES_REF does not match FILES_SHA256; set FILES_SHA256 to the SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF")
 
-        let changed = try UserDataStubs()
+        let changed = try await UserDataStubs()
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: changed.served.appendingPathComponent("sand-pf-load.sh"))
-        let wrongFile = try changed.run(try Self.filledUserData(changed.filesSHA256).text)
+        let wrongFile = try await changed.run(try Self.filledUserData(changed.filesSHA256).text)
         #expect(wrongFile.status == 1 && wrongFile.args == nil)
         #expect(lastLine(wrongFile) == "user-data: the files at FILES_REF do not match its SHA256SUMS; set FILES_REF to a commit of REPO whose docs/ec2-mac files pass shasum -a 256 -c SHA256SUMS")
     }
@@ -1937,14 +2061,14 @@ struct HostSetupFilesTests {
     // Builds the user data the way Terraform would: <<- strips the smallest indent its lines share and fills ${...},
     // while file() returns the script as written. The result runs against the stubs, so the order of the join, the
     // shebang and every assignment are all checked by what the script then passes to the setup script.
-    @Test func theEC2GuidesTerraformExampleGivesUserDataThatStartsWithItsShebangAndSetsUpTheHost() throws {
+    @Test func theEC2GuidesTerraformExampleGivesUserDataThatStartsWithItsShebangAndSetsUpTheHost() async throws {
         let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.hasPrefix("hcl\n") && $0.contains("aws_instance") })
         let lines = block.components(separatedBy: "\n")
         let start = try #require(lines.firstIndex { $0.hasSuffix("sand_settings = <<-EOT") })
         let end = try #require(lines.indices.first { $0 > start && lines[$0].trimmingCharacters(in: .whitespaces) == "EOT" })
         let body = lines[(start + 1)..<end]
         let indent = body.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
-        let stubs = try UserDataStubs()
+        let stubs = try await UserDataStubs()
         let variables = ["var.sand_files_ref": Self.filesRef, "var.sand_files_sha256": stubs.filesSHA256, "var.sand_tag": "v0.0.0-example",
                          "var.sand_sha256": String(repeating: "5", count: 64), "var.region": "xx-example-1"]
         var settings = body.map { String($0.dropFirst(indent)) }.joined(separator: "\n") + "\n"
@@ -1956,7 +2080,7 @@ struct HostSetupFilesTests {
         let script = try String(contentsOf: Self.directory.appendingPathComponent("user-data.sh"), encoding: .utf8)
         let pieces = ["local.sand_settings": settings, "file(\"${path.module}/user-data.sh\")": script]
         let userData = try join.1.components(separatedBy: ", ").map { try #require(pieces[$0], "\($0)") }.joined()
-        let run = try stubs.run(userData)
+        let run = try await stubs.run(userData)
 
         #expect(settings.hasPrefix("#!/bin/zsh\nset -e\n"), "\(settings)")
         #expect(!settings.contains("${") && !settings.contains("REPLACE_ME"), "\(settings)")

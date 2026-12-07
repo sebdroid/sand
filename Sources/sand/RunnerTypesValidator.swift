@@ -6,7 +6,7 @@ extension ConfigValidator {
         if config.runnerTypes.isEmpty, !config.github.isEmpty {
             issues.append(.init(severity: .error, message: "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."))
         }
-        if config.github.isEmpty, !config.runnerTypes.isEmpty {
+        if config.github.isEmpty, config.script.isEmpty, !config.runnerTypes.isEmpty {
             issues.append(.init(severity: .error, message: "runnerTypes lists types, but github is empty; list the GitHub servers that offer them under github."))
         }
         if config.defaults != nil, config.runnerTypes.isEmpty {
@@ -14,19 +14,59 @@ extension ConfigValidator {
         }
         Self.checkDuration(config.pollInterval, key: "pollInterval", label: nil, issues: &issues)
         Self.checkDuration(config.defaults?.idleTimeout, key: "idleTimeout", label: "defaults", issues: &issues)
+        if let defaults = config.defaults {
+            issues += Self.parkIssues(after: defaults.parkAfter, for: defaults.parkFor, resolvedAfter: defaults.parkAfter, stopAfter: false).map { $0.labelled("defaults") }
+        }
         let routes = config.routes(guest: guest(for:))
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
         issues.append(contentsOf: validateCaps(config, routes: routes))
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
+        issues.append(contentsOf: validateScriptEntries(config, types: types))
+        issues.append(contentsOf: validateTypeStopAfter(config, routes: routes))
+        issues.append(contentsOf: Self.runnerDownloadIssues(config, types: types))
+        return issues
+    }
+
+    // With runnerCache false each guest downloads the runner from github.com and release-assets.githubusercontent.com,
+    // whatever server it registers with. Softnet lets guests reach public addresses unless a softnetBlock rule closes
+    // them, so only those rules can keep the download out.
+    static func runnerDownloadIssues(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+        var entries: [(label: String, vm: Config.VM, servers: [String?])] = []
+        let installing = config.runnerTypeIndicesInstallingRunner
+        for (index, type) in types.enumerated() {
+            guard installing.contains(index), let vm = type.vm, vm.runnerCache == .off else {
+                continue
+            }
+            let servers = config.github.filter { config.offeredTypeIndices($0).contains(index) }.map(\.serverUrl)
+            entries.append(("runner type \(type.name)", vm, servers))
+        }
+        for runner in config.runners where runner.provisioner.type == .github && runner.vm.runnerCache == .off {
+            entries.append(("runner \(runner.name)", runner.vm, [runner.provisioner.github?.serverUrl]))
+        }
+        var issues: [ConfigValidationIssue] = []
+        for entry in entries {
+            if entry.vm.run.softnet, !entry.vm.run.softnetBlock.isEmpty {
+                issues.append(.init(severity: .warning, message: "\(entry.label): runnerCache false needs github.com and release-assets.githubusercontent.com reachable; check that the vm.run.softnetBlock rules leave them open"))
+            }
+            var seen = Set<String>()
+            for serverUrl in entry.servers {
+                guard let host = try? GitHubHost(serverUrl: serverUrl), host != .dotCom,
+                      let name = URLComponents(string: host.webURL)?.host, seen.insert(name).inserted else {
+                    continue
+                }
+                issues.append(.init(severity: .warning, message: "\(entry.label): runnerCache false downloads the runner from github.com, not from \(name); guests that cannot reach github.com never get a runner"))
+            }
+        }
         return issues
     }
 
     func validateOnly(_ only: [String], config: Config) -> [ConfigValidationIssue] {
-        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name)
+        let known = config.runnerTypes.map(\.name) + config.runners.map(\.name) + config.script.map(\.name)
         let lowered = Set(known.map { $0.lowercased() })
+        let kinds = config.script.isEmpty ? "runner type or runners entry" : "runner type, runners entry or script entry"
         return only.filter { !lowered.contains($0.lowercased()) }.map { name in
-            .init(severity: .error, message: "--only: unknown runner type or runners entry '\(name)'; known: \(Self.list(known)).")
+            .init(severity: .error, message: "--only: unknown \(kinds) '\(name)'; known: \(Self.list(known)).")
         }
     }
 
@@ -37,8 +77,10 @@ extension ConfigValidator {
             let name = runner.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             owners[name] = owners[name] ?? "runner \(runner.name)"
         }
-        let cacheDirs = Self.runnerCacheDirs(runners: config.runners, types: types)
+        let cacheDirs = Self.runnerCacheDirs(config, types: types)
         let toolCacheImages = Self.toolCacheImages(runners: config.runners, types: types)
+        let toolCacheBuildImages = Self.toolCacheBuildImages(runners: config.runners, types: types)
+        let installing = config.runnerTypeIndicesInstallingRunner
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
             let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,7 +89,7 @@ extension ConfigValidator {
             if name.isEmpty {
                 typeIssues.append(.init(severity: .error, message: "name must not be empty."))
             } else {
-                if name.contains(where: { !($0.isASCII && ($0.isLetter || $0.isNumber)) && !"-_.".contains($0) }) {
+                if !Self.isPlainName(name) {
                     typeIssues.append(.init(severity: .error, message: "name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
                 }
                 if let builtIn = Self.builtInLabels.first(where: { $0.lowercased() == name.lowercased() }) {
@@ -62,15 +104,28 @@ extension ConfigValidator {
                     owners[name.lowercased()] = label
                 }
             }
+            if let runnerName = type.runnerName {
+                if runnerName.isEmpty {
+                    typeIssues.append(.init(severity: .error, message: "runnerName must not be empty when set."))
+                } else if !Self.isPlainName(runnerName) {
+                    typeIssues.append(.init(
+                        severity: .error,
+                        message: "runnerName may only contain letters, digits, '-', '_' and '.', since it is passed to config.sh on a command line."
+                    ))
+                } else if !installing.contains(index), config.script.contains(where: { config.scriptRunnerType($0) == index }) {
+                    typeIssues.append(.init(severity: .warning, message: "runnerName names no runner, since no github entry offers this type and its script entries register none."))
+                }
+            }
             if let maxRunners = type.maxRunners, maxRunners <= 0 {
                 typeIssues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
             }
             Self.checkDuration(type.idleTimeout, key: "idleTimeout", label: nil, issues: &typeIssues)
+            typeIssues += Self.parkIssues(after: type.parkAfter, for: type.parkFor, resolvedAfter: resolved.parkAfter, stopAfter: type.stopAfter != nil)
             if let vm = resolved.vm {
                 validateVM(vm, issues: &typeIssues)
-                validateRunnerCache(vm, github: true, issues: &typeIssues)
+                validateRunnerCache(vm, github: installing.contains(index), issues: &typeIssues)
                 validateMountsAvoidRunnerCache(vm.mounts, cacheDirs: cacheDirs, issues: &typeIssues)
-                validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, issues: &typeIssues)
+                validateMountsAvoidToolCache(vm.mounts, images: toolCacheImages, buildImages: toolCacheBuildImages, issues: &typeIssues)
             } else {
                 typeIssues.append(.init(severity: .error, message: "vm.source is required, here or in defaults.vm."))
             }
@@ -83,7 +138,8 @@ extension ConfigValidator {
             if let healthCheck = resolved.healthCheck {
                 validateHealthCheck(healthCheck, issues: &typeIssues)
             }
-            if !config.github.isEmpty, !config.github.contains(where: { config.offeredTypeIndices($0).contains(index) }) {
+            if !config.github.isEmpty, !config.github.contains(where: { config.offeredTypeIndices($0).contains(index) }),
+               !config.script.contains(where: { config.scriptRunnerType($0) == index }) {
                 typeIssues.append(.init(severity: .warning, message: "no github entry offers it."))
             }
             issues.append(contentsOf: typeIssues.map { $0.labelled(label) })
@@ -94,7 +150,6 @@ extension ConfigValidator {
     private func validateServers(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var names: [String: String] = [:]
-        var targetOwners: [String: String] = [:]
         let knownTypes = Self.list(config.runnerTypes.map(\.name))
         for (index, server) in config.github.enumerated() {
             let label = config.githubLabel(index)
@@ -115,10 +170,8 @@ extension ConfigValidator {
             if let keyPath = validatePrivateKeySource(path: server.privateKeyPath, command: server.privateKeyCommand, prefix: nil, issues: &serverIssues) {
                 validatePrivateKeyPermissions(keyPath, key: "privateKeyPath", issues: &serverIssues)
             }
-            var host: GitHubHost?
             do {
-                host = try GitHubHost(serverUrl: server.serverUrl)
-                if host?.webURL.hasPrefix("http://") == true {
+                if try GitHubHost(serverUrl: server.serverUrl).webURL.hasPrefix("http://") {
                     serverIssues.append(.init(severity: .warning, message: "serverUrl uses http; the GitHub App token and the runner configs are sent unencrypted."))
                 }
             } catch {
@@ -143,18 +196,6 @@ extension ConfigValidator {
                 }
                 if organizations.contains(parts[0].lowercased()) {
                     serverIssues.append(.init(severity: .warning, message: "repository '\(repository)' belongs to the listed organization \(parts[0]); its jobs get a repository runner."))
-                }
-            }
-            if let host {
-                for (kind, targets) in [("organization", server.organizations), ("repository", server.repositories)] {
-                    for target in targets {
-                        let key = "\(host.webURL) \(kind) \(target.lowercased())"
-                        if let other = targetOwners[key] {
-                            error("\(kind) '\(target)' on \(host.webURL) is also listed in \(other); a target belongs to one github entry.")
-                        } else {
-                            targetOwners[key] = label
-                        }
-                    }
                 }
             }
             if let runnerGroup = server.runnerGroup {
@@ -186,16 +227,54 @@ extension ConfigValidator {
             }
             serverIssues.append(contentsOf: validateOverrides(config, server: server, knownTypes: knownTypes))
 
-            let onDemand = routes.filter { if case .runnerType(_, index, _) = $0.source { return $0.isOnDemand } else { return false } }
+            let onDemand = routes.filter { route in
+                guard case let .runnerType(_, routeServer, override) = route.source, routeServer == index else {
+                    return false
+                }
+                return route.isOnDemand && override.flatMap { server.overrides[$0].registration } == nil
+            }
             if server.resolvedRegistration == .token {
                 if onDemand.isEmpty {
                     serverIssues.append(.init(severity: .warning, message: "registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
                 } else {
                     let names = Self.unique(onDemand.map(\.name))
-                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit.")
+                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for \(names.count == 1 ? "it" : "each").")
                 }
             }
             issues.append(contentsOf: serverIssues.map { $0.labelled(label) })
+        }
+        issues.append(contentsOf: validateSharedTargets(config, routes: routes))
+        return issues
+    }
+
+    // Two entries that boot VMs on demand for one target would both boot for its jobs. One App's demand client never
+    // reads another App's warm runners as supply, so beside an entry that boots on demand only the same App may stay.
+    private func validateSharedTargets(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        for shared in config.sharedTargets(routes: routes) {
+            guard let booting = shared.onDemand.first else {
+                continue
+            }
+            func place(_ index: Int) -> String {
+                let server = config.github[index]
+                let written = (shared.kind == .organization ? server.organizations : server.repositories).first { $0.lowercased() == shared.target.lowercased() }
+                let own = shared.throughOrganization.contains(index) ? ", whose organization this entry lists," : ""
+                let other = shared.throughOrganization.contains(booting) ? "served by \(config.githubLabel(booting)) through its organization" : "listed in \(config.githubLabel(booting))"
+                return "\(shared.kind.rawValue) '\(written ?? shared.target)' on \(shared.webURL)\(own) is also \(other)"
+            }
+            for index in shared.onDemand.dropFirst() {
+                issues.append(.init(
+                    severity: .error,
+                    message: "\(place(index)), and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry."
+                ).labelled(config.githubLabel(index)))
+            }
+            let app = config.github[booting].app
+            for index in shared.entries where !shared.onDemand.contains(index) && config.github[index].app != app {
+                issues.append(.init(
+                    severity: .error,
+                    message: "\(place(index)), which boots VMs on demand for it with another App; sand reads each App's queue on its own and would not count this entry's warm runners for those jobs, so use the same App here, or list the target in one entry."
+                ).labelled(config.githubLabel(index)))
+            }
         }
         return issues
     }
@@ -216,7 +295,11 @@ extension ConfigValidator {
             } else if typeIndex == nil {
                 issues.append(.init(severity: .error, message: "overrides[\(index)]: unknown runner type '\(type)'; known: \(knownTypes)."))
             } else if let typeIndex, !offered.contains(typeIndex) {
-                error("runner type '\(type)' is not offered here; offers lists \(Self.list(server.offers ?? [])).")
+                if let offers = server.offers {
+                    error("runner type '\(type)' is not offered here; offers lists \(Self.list(offers)).")
+                } else {
+                    error("runner type '\(type)' is kept for its script entries, so a server offers it only when its offers lists it.")
+                }
             }
             for (kind, named, listed) in [
                 ("organization", line.organizations ?? [], server.organizations),
@@ -252,8 +335,15 @@ extension ConfigValidator {
                     error("maxRunners (\(maxRunners)) must not be below warm (\(warm)).")
                 }
             }
+            if line.registration == .token {
+                if !line.keepsEveryVMWarm {
+                    error("registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit.")
+                } else if server.resolvedRegistration != .token {
+                    issues.append(.init(severity: .warning, message: "\(label): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
+                }
+            }
             Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
-            if line.idleTimeout != nil, warm > 0, (line.maxRunners ?? warm) <= warm {
+            if line.idleTimeout != nil, line.keepsEveryVMWarm {
                 issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this line keeps \(warm) warm and boots none on demand."))
             }
             if let typeIndex {
@@ -346,7 +436,30 @@ extension ConfigValidator {
         return issues
     }
 
+    // For the place that sets the keys; resolvedAfter is the parkAfter that applies there, its own or the one it takes.
+    static func parkIssues(after: String?, for duration: String?, resolvedAfter: String?, stopAfter: Bool) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        if let after, ParkRule(after: after, for: nil) == nil {
+            issues.append(.init(severity: .error, message: "parkAfter must be a whole number greater than 0 or never, not '\(after)'."))
+        }
+        if let duration, ParkRule(after: nil, for: duration) == nil {
+            issues.append(.init(severity: .error, message: "parkFor must be reload or an interval, not '\(duration)'. An interval is \(ConfigDuration.acceptedForms)"))
+        }
+        let never = ParkRule(after: resolvedAfter, for: nil).map { $0.after == nil } ?? false
+        if duration != nil, never {
+            issues.append(.init(severity: .warning, message: "parkFor has no effect, since parkAfter is never."))
+        }
+        if stopAfter, never {
+            issues.append(.init(severity: .warning, message: "parkAfter is never, so a failed run under stopAfter is tried again for as long as it fails, and sand runs until its stopAfter runs have finished."))
+        }
+        return issues
+    }
+
     private static let builtInLabels = ["self-hosted", "macOS", "Linux", "ARM64", "sand"]
+
+    static func isPlainName(_ name: String) -> Bool {
+        name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+    }
 
     static func checkDuration(_ value: String?, key: String, label: String?, issues: inout [ConfigValidationIssue]) {
         guard let value, ConfigDuration(value) == nil else {
@@ -358,6 +471,14 @@ extension ConfigValidator {
 
     static func list(_ names: [String]) -> String {
         names.isEmpty ? "none" : names.joined(separator: ", ")
+    }
+
+    // "a", "a and b", "a, b and c".
+    static func prose(_ names: [String]) -> String {
+        guard let last = names.last, names.count > 1 else {
+            return names.first ?? "none"
+        }
+        return names.dropLast().joined(separator: ", ") + " and " + last
     }
 
     static func unique(_ names: [String]) -> [String] {

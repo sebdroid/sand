@@ -1,0 +1,12 @@
+runnerTypes:
+  - name: mac
+    stopAfter: 5
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+  - name: mac2
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org, other-org]
+    overrides:
+      - { runnerType: mac, organizations: [my-org], warm: 1 }

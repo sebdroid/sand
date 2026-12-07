@@ -140,20 +140,20 @@ final class TickGate: Sendable {
 }
 
 final class FakeReplacer: ProcessReplacing, Sendable {
-    private let calls = Mutex<[(path: String, arguments: [String], environment: [String: String])]>([])
+    private let calls = Mutex<[(path: String, arguments: [String], environment: [String: String], inheriting: [Int32])]>([])
     private let log: EventLog
 
     init(log: EventLog) {
         self.log = log
     }
 
-    var all: [(path: String, arguments: [String], environment: [String: String])] {
+    var all: [(path: String, arguments: [String], environment: [String: String], inheriting: [Int32])] {
         calls.withLock { $0 }
     }
 
-    func replace(path: String, arguments: [String], environment: [String: String]) -> Int32 {
+    func replace(path: String, arguments: [String], environment: [String: String], inheriting: [Int32]) -> Int32 {
         log.append("replace")
-        calls.withLock { $0.append((path, arguments, environment)) }
+        calls.withLock { $0.append((path, arguments, environment, inheriting)) }
         return ENOENT
     }
 }
@@ -172,9 +172,28 @@ final class FakeSetup: RunningSetup, Sendable {
     private let log: EventLog
     private let stopHangs: Bool
     private let stopHeld: Bool
+    let appKeys: GitHubAppKeys
+    let scriptInputs: ScriptInputs
+    let parks: TypeParks?
+    let parkFile: ParkFile?
 
-    init(number: Int, config: Config, carriedRuns: [String: Int], log: EventLog, stopHangs: Bool = false, stopHeld: Bool = false) {
+    init(
+        number: Int,
+        config: Config,
+        carriedRuns: [String: Int],
+        log: EventLog,
+        stopHangs: Bool = false,
+        stopHeld: Bool = false,
+        keys: GitHubAppKeys = GitHubAppKeys(),
+        secrets: ScriptInputs = ScriptInputs(),
+        parks: TypeParks? = nil,
+        parkFile: ParkFile? = nil
+    ) {
         self.number = number
+        self.parkFile = parkFile
+        appKeys = keys
+        scriptInputs = secrets
+        self.parks = parks
         self.config = config
         self.carriedRuns = carriedRuns
         self.log = log
@@ -228,5 +247,6 @@ final class FakeSetup: RunningSetup, Sendable {
 
     func close() {
         log.append("close \(number)")
+        parkFile?.close()
     }
 }

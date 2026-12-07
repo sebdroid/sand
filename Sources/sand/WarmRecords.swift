@@ -351,8 +351,10 @@ actor WarmLeftovers {
     private let directory: URL
     private let registrations: WarmRecordRegistrations
     private let tart: Tart
+    private let runnerTrees: RunnerTreeFiles?
     private let coordinator: VMShutdownCoordinator?
     private let slots: MacOSSlots?
+    private let memory: MemoryBudget?
     private let waitsForMissingApp: Bool
     private let calls: StateFileCalls
     nonisolated let clock: DemandClock
@@ -362,6 +364,7 @@ actor WarmLeftovers {
     private let logger: Logger
 
     private var adopted: MacOSSlots.Holder?
+    private var adoptedMemory: MemoryBudget.Holder?
     private var entries: [URL: Entry] = [:]
     private var finished: Set<URL> = []
     private var reported: Set<String> = []
@@ -378,9 +381,12 @@ actor WarmLeftovers {
         directory: URL,
         registrations: WarmRecordRegistrations,
         tart: Tart,
+        runnerTrees: RunnerTreeFiles? = nil,
         coordinator: VMShutdownCoordinator?,
         slots: MacOSSlots?,
         adopted: MacOSSlots.Holder? = nil,
+        memory: MemoryBudget? = nil,
+        adoptedMemory: MemoryBudget.Holder? = nil,
         waitsForMissingApp: Bool = true,
         calls: StateFileCalls = .system,
         clock: DemandClock = .system,
@@ -394,9 +400,12 @@ actor WarmLeftovers {
         self.directory = directory
         self.registrations = registrations
         self.tart = tart
+        self.runnerTrees = runnerTrees
         self.coordinator = coordinator
         self.slots = slots
         self.adopted = adopted
+        self.memory = memory
+        self.adoptedMemory = adoptedMemory
         self.waitsForMissingApp = waitsForMissingApp
         self.calls = calls
         self.clock = clock
@@ -612,7 +621,7 @@ actor WarmLeftovers {
             slots: nil,
             records: store,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: logger),
+            teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: runnerTrees),
             control: RunnerControl(),
             delegate: SilentRunnerDelegate(),
             clock: clock,
@@ -695,7 +704,7 @@ actor WarmLeftovers {
             return false
         }
         if listed?.contains(where: { $0.name == vm }) ?? true {
-            guard await VMTeardown(tart: tart, logger: logger).destroy(vm) else {
+            guard await VMTeardown(tart: tart, logger: logger, runnerTrees: runnerTrees).destroy(vm) else {
                 return false
             }
         }
@@ -736,11 +745,14 @@ actor WarmLeftovers {
     }
 
     private func releaseAdoptedKept() async {
-        guard case .kept = adopted else {
-            return
+        if case .kept = adopted {
+            adopted = nil
+            await slots?.release(.kept(vm))
         }
-        adopted = nil
-        await slots?.release(.kept(vm))
+        if case .kept = adoptedMemory {
+            adoptedMemory = nil
+            await memory?.release(.kept(vm))
+        }
     }
 }
 

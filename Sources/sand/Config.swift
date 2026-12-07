@@ -2,27 +2,36 @@ import Foundation
 import Yams
 
 struct Config: Decodable, Sendable {
-    struct VM: Decodable, Sendable {
+    struct VM: Decodable, Equatable, Sendable {
         let source: VMSource
         let hardware: Hardware?
         let mounts: [DirectoryMount]
-        let cache: Cache?
+        let cache: LegacyRunnerCache?
         let run: RunOptions
         let diskSizeGb: Int?
         let ssh: SSH
         let guest: String?
-        let toolCache: ToolCache?
+        // vm.toolCaches as written; nil takes the default.
+        let toolCaches: [String]?
+        // The caches the list names, resolved against the toolCaches map when the config is loaded.
+        let resolvedToolCaches: [ToolCache]
+        let runnerCache: RunnerCacheMode
+        // host.caches.runner, filled in when the config is loaded, since the folder is one per Mac.
+        let runnerCacheFolder: String
 
         init(
             source: VMSource,
             hardware: Hardware?,
             mounts: [DirectoryMount],
-            cache: Cache?,
+            cache: LegacyRunnerCache? = nil,
+            runnerCache: RunnerCacheMode = .linked,
+            runnerCacheFolder: String = Config.expandPath(HostConfig.Caches.defaultRunner),
             run: RunOptions,
             diskSizeGb: Int?,
             ssh: SSH,
             guest: String? = nil,
-            toolCache: ToolCache? = nil
+            toolCaches: [String]? = nil,
+            resolvedToolCaches: [ToolCache] = []
         ) {
             self.source = source
             self.hardware = hardware
@@ -32,7 +41,10 @@ struct Config: Decodable, Sendable {
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
             self.guest = guest
-            self.toolCache = toolCache
+            self.toolCaches = toolCaches
+            self.resolvedToolCaches = resolvedToolCaches
+            self.runnerCache = runnerCache
+            self.runnerCacheFolder = runnerCacheFolder
         }
 
         var guestOverride: GuestOS? {
@@ -44,12 +56,23 @@ struct Config: Decodable, Sendable {
             self.source = try container.decode(VMSource.self, forKey: .source)
             self.hardware = try container.decodeIfPresent(Hardware.self, forKey: .hardware)
             self.mounts = try container.decodeIfPresent([DirectoryMount].self, forKey: .mounts) ?? []
-            self.cache = try container.decodeIfPresent(Cache.self, forKey: .cache)
+            self.cache = try container.decodeIfPresent(LegacyRunnerCache.self, forKey: .cache)
             self.run = try container.decodeIfPresent(RunOptions.self, forKey: .run) ?? .default
             self.diskSizeGb = try container.decodeIfPresent(Int.self, forKey: .diskSizeGb)
             self.ssh = try container.decodeIfPresent(SSH.self, forKey: .ssh) ?? .standard
             self.guest = try container.decodeIfPresent(String.self, forKey: .guest)
-            self.toolCache = try container.decodeIfPresent(ToolCache.self, forKey: .toolCache)
+            self.toolCaches = try container.decodeIfPresent([String].self, forKey: .toolCaches)
+            self.resolvedToolCaches = []
+            self.runnerCache = try container.decodeIfPresent(RunnerCacheMode.self, forKey: .runnerCache) ?? .linked
+            self.runnerCacheFolder = Config.expandPath(HostConfig.Caches.defaultRunner)
+        }
+
+        func with(runnerCacheFolder: String, toolCacheCatalog: ToolCacheCatalog) -> VM {
+            VM(
+                source: source, hardware: hardware, mounts: mounts, cache: cache, runnerCache: runnerCache, runnerCacheFolder: runnerCacheFolder,
+                run: run, diskSizeGb: diskSizeGb, ssh: ssh, guest: guest, toolCaches: toolCaches,
+                resolvedToolCaches: toolCacheCatalog.resolve(list: toolCaches)
+            )
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -61,33 +84,40 @@ struct Config: Decodable, Sendable {
             case diskSizeGb
             case ssh
             case guest
-            case toolCache
+            case toolCaches
+            case runnerCache
         }
     }
 
     // A vm map whose keys may all be left out. Each key is replaced as a whole when overlaid,
     // so the merge is one level deep.
-    struct PartialVM: Decodable, Sendable {
+    struct PartialVM: Decodable, Equatable, Sendable {
         let source: VMSource?
         let hardware: Hardware?
         let mounts: [DirectoryMount]?
-        let cache: Cache?
+        let cache: LegacyRunnerCache?
         let run: RunOptions?
         let diskSizeGb: Int?
         let ssh: SSH?
         let guest: String?
-        let toolCache: ToolCache?
+        let toolCaches: [String]?
+        let runnerCache: RunnerCacheMode?
+        let runnerCacheFolder: String?
+        let toolCacheCatalog: ToolCacheCatalog?
 
         init(
             source: VMSource? = nil,
             hardware: Hardware? = nil,
             mounts: [DirectoryMount]? = nil,
-            cache: Cache? = nil,
+            cache: LegacyRunnerCache? = nil,
+            runnerCache: RunnerCacheMode? = nil,
+            runnerCacheFolder: String? = nil,
             run: RunOptions? = nil,
             diskSizeGb: Int? = nil,
             ssh: SSH? = nil,
             guest: String? = nil,
-            toolCache: ToolCache? = nil
+            toolCaches: [String]? = nil,
+            toolCacheCatalog: ToolCacheCatalog? = nil
         ) {
             self.source = source
             self.hardware = hardware
@@ -97,7 +127,30 @@ struct Config: Decodable, Sendable {
             self.diskSizeGb = diskSizeGb
             self.ssh = ssh
             self.guest = guest
-            self.toolCache = toolCache
+            self.toolCaches = toolCaches
+            self.runnerCache = runnerCache
+            self.runnerCacheFolder = runnerCacheFolder
+            self.toolCacheCatalog = toolCacheCatalog
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                source: try container.decodeIfPresent(VMSource.self, forKey: .source),
+                hardware: try container.decodeIfPresent(Hardware.self, forKey: .hardware),
+                mounts: try container.decodeIfPresent([DirectoryMount].self, forKey: .mounts),
+                cache: try container.decodeIfPresent(LegacyRunnerCache.self, forKey: .cache),
+                runnerCache: try container.decodeIfPresent(RunnerCacheMode.self, forKey: .runnerCache),
+                run: try container.decodeIfPresent(RunOptions.self, forKey: .run),
+                diskSizeGb: try container.decodeIfPresent(Int.self, forKey: .diskSizeGb),
+                ssh: try container.decodeIfPresent(SSH.self, forKey: .ssh),
+                guest: try container.decodeIfPresent(String.self, forKey: .guest),
+                toolCaches: try container.decodeIfPresent([String].self, forKey: .toolCaches)
+            )
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case source, hardware, mounts, cache, run, diskSizeGb, ssh, guest, toolCaches, runnerCache
         }
 
         func overlaid(on base: PartialVM?) -> PartialVM {
@@ -109,11 +162,14 @@ struct Config: Decodable, Sendable {
                 hardware: hardware ?? base.hardware,
                 mounts: mounts ?? base.mounts,
                 cache: cache ?? base.cache,
+                runnerCache: runnerCache ?? base.runnerCache,
+                runnerCacheFolder: runnerCacheFolder ?? base.runnerCacheFolder,
                 run: run ?? base.run,
                 diskSizeGb: diskSizeGb ?? base.diskSizeGb,
                 ssh: ssh ?? base.ssh,
                 guest: guest ?? base.guest,
-                toolCache: toolCache ?? base.toolCache
+                toolCaches: toolCaches ?? base.toolCaches,
+                toolCacheCatalog: toolCacheCatalog ?? base.toolCacheCatalog
             )
         }
 
@@ -126,16 +182,19 @@ struct Config: Decodable, Sendable {
                 hardware: hardware,
                 mounts: mounts ?? [],
                 cache: cache,
+                runnerCache: runnerCache ?? .linked,
+                runnerCacheFolder: runnerCacheFolder ?? Config.expandPath(HostConfig.Caches.defaultRunner),
                 run: run ?? .default,
                 diskSizeGb: diskSizeGb,
                 ssh: ssh ?? .standard,
                 guest: guest,
-                toolCache: toolCache
+                toolCaches: toolCaches,
+                resolvedToolCaches: (toolCacheCatalog ?? ToolCacheCatalog()).resolve(list: toolCaches)
             )
         }
     }
 
-    struct VMSource: Decodable, Sendable {
+    struct VMSource: Decodable, Equatable, Sendable {
         enum SourceType: String, ConfigEnum, Sendable {
             case oci
             case local
@@ -228,14 +287,14 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Hardware: Decodable, Sendable {
+    struct Hardware: Decodable, Equatable, Sendable {
         let ramGb: Int?
         let cpuCores: Int?
         let display: Display?
         let audio: Bool?
     }
 
-    struct Display: Decodable, Sendable {
+    struct Display: Decodable, Equatable, Sendable {
         enum Unit: String, ConfigEnum, Sendable {
             case pt
             case px
@@ -247,7 +306,7 @@ struct Config: Decodable, Sendable {
         let refit: Bool?
     }
 
-    struct DirectoryMount: Decodable, Sendable {
+    struct DirectoryMount: Decodable, Equatable, Sendable {
         enum Mode: String, ConfigEnum, Sendable {
             case ro
             case rw
@@ -277,77 +336,18 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Cache: Decodable, Sendable {
-        static let defaultHostPath = "~/.cache/sand/actions-runner"
-
-        let hostPath: String
+    // vm.cache from before host.caches: host is read as host.caches.runner for one release, and name is ignored.
+    struct LegacyRunnerCache: Decodable, Equatable, Sendable {
+        let host: String?
         let name: String?
-        let share: Bool?
-        let shareLayout: RunnerShare.Layout?
 
-        var sharesRunner: Bool {
-            share == true
-        }
-
-        var runnerShareLayout: RunnerShare.Layout {
-            shareLayout ?? .links
-        }
-
-        init(hostPath: String, name: String?, share: Bool? = nil, shareLayout: RunnerShare.Layout? = nil) {
-            self.hostPath = hostPath
+        init(host: String?, name: String? = nil) {
+            self.host = host
             self.name = name
-            self.share = share
-            self.shareLayout = shareLayout
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.hostPath = try container.decode(String.self, forKey: .host)
-            self.name = try container.decodeIfPresent(String.self, forKey: .name)
-            self.share = try container.decodeIfPresent(Bool.self, forKey: .share)
-            self.shareLayout = try container.decodeIfPresent(RunnerShare.Layout.self, forKey: .shareLayout)
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case host
-            case name
-            case share
-            case shareLayout
         }
     }
 
-    // A disk image of tools and action archives. Each macOS VM gets its own copy-on-write clone of it.
-    struct ToolCache: Decodable, Sendable {
-        let image: String?
-        let enabled: Bool?
-
-        init(image: String?, enabled: Bool? = nil) {
-            self.image = image
-            self.enabled = enabled
-        }
-
-        var isEnabled: Bool {
-            enabled ?? (image != nil)
-        }
-
-        // The image a VM clones, or nil when the cache is off for it.
-        var activeImage: String? {
-            isEnabled ? image : nil
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.image = try container.decodeIfPresent(String.self, forKey: .image)
-            self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case image
-            case enabled
-        }
-    }
-
-    struct RunOptions: Decodable, Sendable {
+    struct RunOptions: Decodable, Equatable, Sendable {
         let noGraphics: Bool
         let noClipboard: Bool
         let nested: Bool
@@ -407,7 +407,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct SSH: Decodable, Sendable {
+    struct SSH: Decodable, Equatable, Sendable {
         enum Verify: String, ConfigEnum, Sendable {
             case auto
             case required
@@ -473,7 +473,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct HealthCheck: Decodable, Sendable {
+    struct HealthCheck: Decodable, Equatable, Sendable {
         static let defaultCommand = "echo healthcheck"
         static let standard = HealthCheck(command: defaultCommand)
         private static let defaultInterval: TimeInterval = 30
@@ -507,14 +507,35 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct Provisioner: Decodable, Sendable {
+    struct Provisioner: Decodable, Equatable, Sendable {
         enum ProvisionerType: String, ConfigEnum, Sendable {
             case script
             case github
         }
 
-        struct Script: Decodable, Sendable {
+        // A runners entry sets only run. A script entry also sets the rest, and its command reads its secrets from
+        // standard input, which is a pipe of its own rather than sand's.
+        struct Script: Decodable, Equatable, Sendable {
             let run: String
+            let secretNames: [String]
+            let drain: String?
+            let pipesInput: Bool
+
+            init(run: String, secretNames: [String] = [], drain: String? = nil, pipesInput: Bool = false) {
+                self.run = run
+                self.secretNames = secretNames
+                self.drain = drain
+                self.pipesInput = pipesInput
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.init(run: try container.decode(String.self, forKey: .run))
+            }
+
+            private enum CodingKeys: String, CodingKey {
+                case run
+            }
         }
 
         typealias GitHub = GitHubProvisionerConfig
@@ -548,7 +569,7 @@ struct Config: Decodable, Sendable {
         }
     }
 
-    struct RunnerConfig: Decodable, Sendable {
+    struct RunnerConfig: Decodable, Equatable, Sendable {
         let name: String
         let vm: VM
         let provisioner: Provisioner
@@ -559,6 +580,8 @@ struct Config: Decodable, Sendable {
         let warm: Int?
         let maxRunners: Int?
         let idleTimeout: String?
+        let parkAfter: String?
+        let parkFor: String?
 
         init(
             name: String,
@@ -570,7 +593,9 @@ struct Config: Decodable, Sendable {
             healthCheck: HealthCheck?,
             warm: Int? = nil,
             maxRunners: Int? = nil,
-            idleTimeout: String? = nil
+            idleTimeout: String? = nil,
+            parkAfter: String? = nil,
+            parkFor: String? = nil
         ) {
             self.name = name
             self.vm = vm
@@ -582,10 +607,17 @@ struct Config: Decodable, Sendable {
             self.warm = warm
             self.maxRunners = maxRunners
             self.idleTimeout = idleTimeout
+            self.parkAfter = parkAfter
+            self.parkFor = parkFor
         }
 
         var resolvedWarm: Int {
             warm ?? 1
+        }
+
+        // A runners entry does not read defaults, which resolve only into runner types.
+        var park: ParkRule? {
+            ParkRule(after: parkAfter, for: parkFor)
         }
 
         var resolvedMaxRunners: Int {
@@ -601,7 +633,10 @@ struct Config: Decodable, Sendable {
     let defaults: Defaults?
     let runnerTypes: [RunnerType]
     let github: [GitHubServer]
+    let script: [ScriptEntry]
     let pollInterval: String?
+    let host: HostConfig?
+    let toolCaches: ToolCacheMap
     // The keys sand does not know, from ConfigKeys.
     let keyIssues: [ConfigValidationIssue]
 
@@ -610,14 +645,20 @@ struct Config: Decodable, Sendable {
         defaults: Defaults? = nil,
         runnerTypes: [RunnerType] = [],
         github: [GitHubServer] = [],
+        script: [ScriptEntry] = [],
         pollInterval: String? = nil,
+        host: HostConfig? = nil,
+        toolCaches: ToolCacheMap = ToolCacheMap(),
         keyIssues: [ConfigValidationIssue] = []
     ) {
         self.runners = runners
         self.defaults = defaults
         self.runnerTypes = runnerTypes
         self.github = github
+        self.script = script
         self.pollInterval = pollInterval
+        self.host = host
+        self.toolCaches = toolCaches
         self.keyIssues = keyIssues
     }
 
@@ -628,7 +669,10 @@ struct Config: Decodable, Sendable {
             defaults: try container.decodeIfPresent(Defaults.self, forKey: .defaults),
             runnerTypes: try container.decodeIfPresent([RunnerType].self, forKey: .runnerTypes) ?? [],
             github: try container.decodeIfPresent([GitHubServer].self, forKey: .github) ?? [],
-            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval)
+            script: try container.decodeIfPresent([ScriptEntry].self, forKey: .script) ?? [],
+            pollInterval: try container.decodeIfPresent(String.self, forKey: .pollInterval),
+            host: try container.decodeIfPresent(HostConfig.self, forKey: .host),
+            toolCaches: try container.decodeIfPresent(ToolCacheMap.self, forKey: .toolCaches) ?? ToolCacheMap()
         )
     }
 
@@ -637,7 +681,23 @@ struct Config: Decodable, Sendable {
         case defaults
         case runnerTypes
         case github
+        case script
         case pollInterval
+        case host
+        case toolCaches
+    }
+
+    // The map with the built-in github and the folders of host.caches, as loaded.
+    var toolCacheCatalog: ToolCacheCatalog {
+        Self.toolCacheCatalog(host: host, toolCaches: toolCaches)
+    }
+
+    private static func toolCacheCatalog(host: HostConfig?, toolCaches: ToolCacheMap) -> ToolCacheCatalog {
+        ToolCacheCatalog(
+            entries: toolCaches.entries,
+            root: host?.caches?.tools ?? Config.expandPath(HostConfig.Caches.defaultTools),
+            dotComTokenPath: host?.caches?.dotComTokenPath
+        )
     }
 
     static func load(path: String) throws -> Config {
@@ -660,7 +720,42 @@ struct Config: Decodable, Sendable {
         return URLComponents(string: host.webURL)?.host
     }
 
+    // host.caches.runner, or for one release the vm.cache.host the VMs give, which validation requires to be one path.
+    var runnerCacheFolderSetting: (key: String, path: String)? {
+        if let runner = host?.caches?.runner {
+            return ("host.caches.runner", runner)
+        }
+        return legacyRunnerCacheHosts.first.map { ("vm.cache.host", $0) }
+    }
+
+    // Only VMs that install a runner count: a script runner's vm.cache was always ignored, and a defaults block counts
+    // through the types that inherit it.
+    var legacyRunnerCacheHosts: [String] {
+        var seen = Set<String>()
+        return vmsInstallingRunner(types: resolvedRunnerTypes).compactMap { $0.cache?.host }.filter { seen.insert($0).inserted }
+    }
+
     private func expanded(keyIssues: [ConfigValidationIssue]) -> Config {
+        var host = host
+        if var caches = host?.caches {
+            caches.runner = caches.runner.map(Config.expandPath)
+            caches.tools = caches.tools.map(Config.expandPath)
+            caches.dotComTokenPath = caches.dotComTokenPath.map(Config.expandPath)
+            host?.caches = caches
+        }
+        let runnerCacheFolder = Config.expandPath(
+            host?.caches?.runner ?? legacyRunnerCacheHosts.first ?? HostConfig.Caches.defaultRunner
+        )
+        let toolCaches = ToolCacheMap(entries: self.toolCaches.entries.mapValues { entry in
+            guard var definition = entry.definition else {
+                return entry
+            }
+            definition.image = definition.image.map(Config.expandPath)
+            return .defined(definition)
+        })
+        let catalog = Self.toolCacheCatalog(host: host, toolCaches: toolCaches)
+        let expandVM = { (vm: VM) in self.expandVM(vm).with(runnerCacheFolder: runnerCacheFolder, toolCacheCatalog: catalog) }
+        let expandPartialVM = { (vm: PartialVM) in self.expandPartialVM(vm, runnerCacheFolder: runnerCacheFolder, toolCacheCatalog: catalog) }
         let expandedRunners = runners.map { runner in
             RunnerConfig(
                 name: runner.name,
@@ -672,7 +767,9 @@ struct Config: Decodable, Sendable {
                 healthCheck: runner.healthCheck,
                 warm: runner.warm,
                 maxRunners: runner.maxRunners,
-                idleTimeout: runner.idleTimeout
+                idleTimeout: runner.idleTimeout,
+                parkAfter: runner.parkAfter,
+                parkFor: runner.parkFor
             )
         }
         let expandedDefaults = defaults.map { defaults in
@@ -682,19 +779,25 @@ struct Config: Decodable, Sendable {
                 postRun: defaults.postRun,
                 healthCheck: defaults.healthCheck,
                 extraLabels: defaults.extraLabels,
-                idleTimeout: defaults.idleTimeout
+                idleTimeout: defaults.idleTimeout,
+                parkAfter: defaults.parkAfter,
+                parkFor: defaults.parkFor
             )
         }
         let expandedTypes = runnerTypes.map { type in
             RunnerType(
                 name: type.name,
+                runnerName: type.runnerName,
                 vm: type.vm.map(expandPartialVM),
                 preRun: type.preRun,
                 postRun: type.postRun,
                 healthCheck: type.healthCheck,
                 extraLabels: type.extraLabels,
                 maxRunners: type.maxRunners,
-                idleTimeout: type.idleTimeout
+                idleTimeout: type.idleTimeout,
+                stopAfter: type.stopAfter,
+                parkAfter: type.parkAfter,
+                parkFor: type.parkFor
             )
         }
         let expandedGitHub = github.map { server in
@@ -708,22 +811,28 @@ struct Config: Decodable, Sendable {
             defaults: expandedDefaults,
             runnerTypes: expandedTypes,
             github: expandedGitHub,
+            script: script.map { $0.expanded() },
             pollInterval: pollInterval,
+            host: host,
+            toolCaches: toolCaches,
             keyIssues: keyIssues
         )
     }
 
-    private func expandPartialVM(_ vm: PartialVM) -> PartialVM {
+    private func expandPartialVM(_ vm: PartialVM, runnerCacheFolder: String, toolCacheCatalog: ToolCacheCatalog) -> PartialVM {
         PartialVM(
             source: vm.source,
             hardware: vm.hardware,
             mounts: vm.mounts.map(expandMounts),
             cache: vm.cache.map(expandCache),
+            runnerCache: vm.runnerCache,
+            runnerCacheFolder: runnerCacheFolder,
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
             ssh: vm.ssh,
             guest: vm.guest,
-            toolCache: vm.toolCache.map(expandToolCache)
+            toolCaches: vm.toolCaches,
+            toolCacheCatalog: toolCacheCatalog
         )
     }
 
@@ -731,12 +840,8 @@ struct Config: Decodable, Sendable {
         mounts.map { DirectoryMount(hostPath: Config.expandPath($0.hostPath), name: $0.name, mode: $0.mode) }
     }
 
-    private func expandCache(_ cache: Cache) -> Cache {
-        Cache(hostPath: Config.expandPath(cache.hostPath), name: cache.name, share: cache.share, shareLayout: cache.shareLayout)
-    }
-
-    private func expandToolCache(_ toolCache: ToolCache) -> ToolCache {
-        ToolCache(image: toolCache.image.map(Config.expandPath), enabled: toolCache.enabled)
+    private func expandCache(_ cache: LegacyRunnerCache) -> LegacyRunnerCache {
+        LegacyRunnerCache(host: cache.host.map(Config.expandPath), name: cache.name)
     }
 
     private func expandVM(_ vm: VM) -> VM {
@@ -745,11 +850,13 @@ struct Config: Decodable, Sendable {
             hardware: vm.hardware,
             mounts: expandMounts(vm.mounts),
             cache: vm.cache.map(expandCache),
+            runnerCache: vm.runnerCache,
+            runnerCacheFolder: vm.runnerCacheFolder,
             run: vm.run,
             diskSizeGb: vm.diskSizeGb,
             ssh: vm.ssh,
             guest: vm.guest,
-            toolCache: vm.toolCache.map(expandToolCache)
+            toolCaches: vm.toolCaches
         )
     }
 
@@ -795,6 +902,30 @@ extension Config.Provisioner {
             expanded.privateKeyPath = github.privateKeyPath.map(Config.expandPath)
             expanded.privateKeyCommand = github.privateKeyCommand.map(Config.expandProgram)
             return Config.Provisioner(type: type, script: nil, github: expanded)
+        }
+    }
+}
+
+// vm.runnerCache: the strings linked and copy, or the YAML boolean false.
+enum RunnerCacheMode: String, Sendable, Equatable, CaseIterable, Decodable {
+    case linked
+    case copy
+    case off
+
+    var configText: String {
+        self == .off ? "false" : rawValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let text = try? container.decode(String.self)
+        if let text, text != Self.off.rawValue, let mode = Self(rawValue: text) {
+            self = mode
+        } else if let text, text.lowercased() == "false", (try? container.decode(Bool.self)) == false {
+            // YAML 1.1 also reads off and no as false, which would read as "no shared cache" rather than a download.
+            self = .off
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "expected linked, copy or false, found \(text ?? "a value that is not text")")
         }
     }
 }

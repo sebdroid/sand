@@ -77,14 +77,14 @@ struct Run: AsyncParsableCommand {
     // Kept for scripts written for the upstream project, which has no sand prepare.
     @Flag(name: .long, help: ArgumentHelp(visibility: .hidden))
     var dryRun: Bool = false
-    @Option(name: .long, help: "Serve only this runner type or runners entry. Repeat it to name more.")
+    @Option(name: .long, help: "Serve only this runner type, runners entry or script entry. Repeat it to name more.")
     var only: [String] = []
-    @Flag(name: .long, help: "Check the config file every few seconds and reload when its content changes. Running jobs finish first.")
+    @Flag(name: .long, help: "Check the config file every few seconds and reload when a change to it changes what sand serves or finds a newer sand at the same path. Running jobs finish first.")
     var watchConfig: Bool = false
 
     mutating func run() async throws {
         if dryRun {
-            try await Prepare.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: true)
+            try await Prepare.prepare(config: config, only: only, logLevel: logLevel, fromDryRun: true, toolCaches: false)
             return
         }
         // First, so a SIGUSR1 or SIGHUP during start is kept for the drain to stop or the reload instead of ending sand.
@@ -93,6 +93,7 @@ struct Run: AsyncParsableCommand {
         let carry = ReloadCarry.take()
         let launchPath = LaunchPath.current()
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
+        let runningProgram = launchPath.map { RunningProgram(path: $0) }
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
@@ -133,15 +134,21 @@ struct Run: AsyncParsableCommand {
         }
         let processRunner = SystemProcessRunner()
 
-        // The bootstrap script reads what runs from this line.
-        let started: @Sendable (ConfigSnapshot) -> Void = { snapshot in
-            logger.info("running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)")
-        }
-        started(snapshot)
+        let running = Self.runningLines(logger, program: program)
+        running.started(snapshot)
         let only = only
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
         Self.sweepSSHFiles(sshFiles, logger: logger)
+        // Before anything boots, so that sand prepare never builds beside a run that serves.
+        let serveWait = ServeWait(root: ToolCacheGuard.root(stateDirectory: stateDirectory), logger: logger)
+        let serveBox = ServeLockBox()
+        guard let waiting = await current.start({ serveBox.set(try await serveWait.take(carried: carry?.serveLock)) }) else {
+            await signalHandler.waitForShutdown()
+            return
+        }
+        _ = await waiting.result
+        let serveLock = serveBox.get
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -150,6 +157,8 @@ struct Run: AsyncParsableCommand {
                 child: launchPath.map { ChildValidate(launchPath: $0, only: only, directory: stateDirectory, processRunner: processRunner, restartArguments: restartArguments) }
             ),
             launchPath: launchPath ?? restartArguments.first ?? "sand",
+            program: runningProgram,
+            adopted: running.adopted,
             rejected: start.rejected,
             logger: reloadLogger
         )
@@ -175,6 +184,9 @@ struct Run: AsyncParsableCommand {
                     keys: keys,
                     carriedRuns: carriedRuns,
                     sshFiles: sshFiles,
+                    toolCacheHTTP: SystemToolCacheHTTP(),
+                    toolCacheAttachment: .system,
+                    configPath: snapshot.path,
                     logger: logger
                 )
             },
@@ -186,8 +198,10 @@ struct Run: AsyncParsableCommand {
             arguments: restartArguments,
             environment: ProcessInfo.processInfo.environment,
             stateDirectory: stateDirectory,
-            started: started,
+            serveLock: serveLock?.descriptor,
+            started: running.started,
             drainFinished: { signalHandler.drainFinished() },
+            releaseServeLock: { serveLock?.release() },
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)
@@ -195,7 +209,21 @@ struct Run: AsyncParsableCommand {
         signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
         signalHandler.atExit { loop.removeRequestFromTerminal() }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
-        withExtendedLifetime((hangups, stopRequests)) {}
+        withExtendedLifetime((hangups, stopRequests, serveLock)) {}
+    }
+
+    // docs/ec2-mac/sand-host-bootstrap.sh reads what runs and when keys were loaded from both forms, and counts only a
+    // start, which replaces every VM, before it waits for a newer "SSH ready". Taking a config without a reload replaces
+    // no VM, so its words come in front, where the script's cuts ignore them.
+    static func runningLines(_ logger: Logger, program: String) -> (started: @Sendable (ConfigSnapshot) -> Void, adopted: @Sendable (ConfigSnapshot) -> Void) {
+        (
+            started: { logger.info("\(runningConfigLine($0, program: program))") },
+            adopted: { logger.info("\(runningConfigLine($0, program: program, inPlace: true))") }
+        )
+    }
+
+    static func runningConfigLine(_ snapshot: ConfigSnapshot, program: String, inPlace: Bool = false) -> String {
+        "\(inPlace ? "without a reload: " : "")running config \(snapshot.path) sha256 \(snapshot.sha256); program \(program)"
     }
 
     struct StartConfig {
@@ -221,10 +249,6 @@ struct Run: AsyncParsableCommand {
         return (start, location, location.restartArguments(arguments))
     }
 
-    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
-    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
-    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
-    // them, and handed to the controller so it does not log them a second time.
     /// Removes the per-VM SSH files of this process's predecessor in a reload and of every sand that was killed.
     static func sweepSSHFiles(_ store: SSHFileStore, logger: Logger) {
         for folder in store.sweep() {
@@ -232,6 +256,10 @@ struct Run: AsyncParsableCommand {
         }
     }
 
+    // The config sand starts on. A process started by a reload whose file no longer passes the reload's own checks
+    // serves the content the reload checked, so a file broken during the restart cannot leave the host without sand,
+    // and a key sand does not know cannot slip past the reload. The file's problems are logged as the reload logs
+    // them, and handed to the controller so it does not log them a second time.
     static func startConfig(path: String, only: [String], validator: ConfigValidator, carry: ReloadCarry?, logger: Logger) throws -> StartConfig {
         var file: ConfigSnapshot?
         do {
@@ -287,15 +315,23 @@ struct Run: AsyncParsableCommand {
         return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 
-    // Runner types left here are ones no github entry offers, or ones --only leaves out.
+    // Runner types left here are ones no github entry offers, or ones --only leaves out. A script entry is served
+    // by its own name, and only while it keeps a VM running.
     static func nothingToServe(_ config: Config, only: [String] = []) -> String? {
         let servesRoute = config.routes().contains { Config.serves($0.name, only: only) }
-        guard !servesRoute, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
+        let servesScript = config.script.contains { $0.resolvedWarm > 0 && Config.serves($0.name, only: only) }
+        guard !servesRoute, !servesScript, !config.runners.contains(where: { Config.serves($0.name, only: only) }) else {
             return nil
         }
         let types = config.runnerTypes.map(\.name).filter { Config.serves($0, only: only) }
         let entries = only.isEmpty ? "this config has no runners entries" : "--only names no runners entry"
-        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
+        guard !config.script.isEmpty else {
+            return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), and \(entries). sand validate shows how the config resolves."
+        }
+        let scripts = only.isEmpty ? "no script entry keeps a VM running" : "--only names no script entry that keeps a VM running"
+        let users = config.script.filter { entry in types.contains { $0.lowercased() == entry.runnerType.lowercased() } }.map(\.name)
+        let byName = users.isEmpty ? "" : " Script entries are served by their own names: \(ConfigValidator.list(users))."
+        return "Nothing to serve: no github entry offers \(ConfigValidator.list(types)), \(entries), and \(scripts).\(byName) sand validate shows how the config resolves."
     }
 
     // Every runner that holds a job is told to stop at the same moment, before anything is cut, and gets until the
@@ -309,11 +345,14 @@ struct Run: AsyncParsableCommand {
         _ work: Task<Void, Error>,
         slots: [WarmSlot],
         scheduler: OnDemandScheduler? = nil,
+        builds: ToolCacheBuilds? = nil,
         reportLimit: Duration = RunnerControl.reportLimit,
         logger: Logger? = nil,
         sparingLeftovers: Bool = false
     ) async -> Bool {
         let deadline = ContinuousClock.now + reportLimit
+        // A build holds no job, so it is cancelled and cleaned up at once, well inside the stop's limit.
+        await builds?.cancelAll(reason: "the stop")
         if sparingLeftovers {
             for slot in slots {
                 await slot.coordinator.spareLeftovers()

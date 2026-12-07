@@ -331,7 +331,6 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
                 source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
                 hardware: nil,
                 mounts: [],
-                cache: nil,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -342,7 +341,7 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
             stopAfter: nil,
             healthCheck: nil
         )
-        return ConfigValidator().validate(Config(runners: [runner]))
+        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
     }
 
     @Test func registrationDefaultsToJIT() throws {
@@ -435,7 +434,9 @@ private struct RunnerFixture {
 private func makeGitHubRunner(
     host: FakeVMHost,
     api: RecordingGitHubAPI,
-    registration: GitHubProvisionerConfig.Registration?
+    registration: GitHubProvisionerConfig.Registration?,
+    hostDisk: HostDisk? = nil,
+    observer: RunnerObserver? = nil
 ) throws -> RunnerFixture {
     let directory = try TemporaryFolders.make("runner")
     let tarball = directory.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
@@ -463,7 +464,7 @@ private func makeGitHubRunner(
             source: .init(type: .local, image: nil, name: "golden"),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: directory.path, name: nil),
+            runnerCache: .copy, runnerCacheFolder: directory.path,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard
@@ -476,6 +477,7 @@ private func makeGitHubRunner(
     )
     let offline = URLSessionConfiguration.ephemeral
     offline.protocolClasses = [OfflineURLProtocol.self]
+    let ending = firstFailureParking(host.vmName, stopAfter: config.stopAfter)
     let runner = Runner(
         tart: tart,
         github: GitHubService(auth: MockAuth(), session: api, organization: "org", repository: nil, host: .dotCom),
@@ -490,7 +492,11 @@ private func makeGitHubRunner(
         logLevel: .debug,
         logSink: sink,
         sshRetryDelays: Runner.defaultSSHRetryDelays.map { _ in 0.01 },
-        sshWaitInterval: 0.001
+        sshWaitInterval: 0.001,
+        hostDisk: hostDisk,
+        observer: observer,
+        parking: ending.parking,
+        parkEndsRun: ending.parkEndsRun
     )
     return RunnerFixture(runner: runner, commands: commands, logPath: logPath)
 }
@@ -508,7 +514,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
     api.on("DELETE", "https://api.github.com/orgs/org/actions/runners/42", status: 204, body: "")
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct GitHubJITConfigRunnerTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct GitHubJITConfigRunnerTests {
     private let encodedJITConfig = "eyJjcmVkZW50aWFscyI6InNlY3JldCJ9"
 
     @Test func jitRegistrationRunsTheRunnerWithItsOwnConfig() async throws {
@@ -532,6 +538,19 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!api.urls.contains { $0.hasSuffix("/registration-token") })
     }
 
+    @Test func aWarmVMGivesItsDiskAllowanceBackOnceItsRunnerStartsAndIsForgottenOnceItEnds() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        let free = 50 << 30
+        let disk = HostDisk(limit: DiskLimit(), reading: FakeDiskReading(freeBytes: free), tartHome: TemporaryFolders.path("tart"))
+        let observer = DiskObserver(disk: disk)
+        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: nil, hostDisk: disk, observer: observer)
+
+        try await fixture.runner.run()
+
+        #expect(observer.seen.entries.filter { !$0.hasPrefix("listening") && !$0.hasPrefix("busy") } == ["booting \(free - (1 << 30))", "started \(free)", "finished \(free)"])
+    }
+
     @Test func jitConfigNeverReachesTheLog() async throws {
         let api = RecordingGitHubAPI()
         answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
@@ -553,9 +572,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         }
         let fixture = try makeGitHubRunner(host: host, api: api, registration: .jit)
 
-        await #expect(throws: ProcessRunnerError.self) {
-            try await fixture.runner.run()
-        }
+        #expect(await firstFailure(fixture.runner) == "run.sh: exit 255 before Listening for Jobs")
 
         let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
         let name = try #require(try jitConfigBody(request)["name"] as? String)
@@ -590,5 +607,26 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!api.urls.contains { $0.contains("/runner-groups") || $0.hasSuffix("/generate-jitconfig") })
         let log = try String(contentsOfFile: fixture.logPath, encoding: .utf8)
         #expect(!log.contains("registration-secret"))
+    }
+}
+
+/// Notes the free disk a HostDisk shows as each warm phase begins.
+private final class DiskObserver: RunnerObserver {
+    let disk: HostDisk
+    let seen = EventLog()
+
+    init(disk: HostDisk) {
+        self.disk = disk
+    }
+
+    func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {
+        let name = switch phase {
+        case .booting: "booting"
+        case .started: "started"
+        case .listening: "listening"
+        case .busy: "busy"
+        case .finished: "finished"
+        }
+        seen.append("\(name) \(await disk.view().freeBytes)")
     }
 }

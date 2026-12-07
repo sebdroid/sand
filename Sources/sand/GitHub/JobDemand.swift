@@ -62,6 +62,7 @@ struct QueuedJob: Sendable, Equatable, Hashable {
 struct DemandRoute: Sendable, Equatable {
     let index: Int
     let typeIndex: Int
+    let onDemand: Bool
     let entry: Int?
     let runner: Int?
     let title: String
@@ -87,6 +88,7 @@ struct DemandRoute: Sendable, Equatable {
             return DemandRoute(
                 index: index,
                 typeIndex: typeIndex,
+                onDemand: route.isOnDemand,
                 entry: entry,
                 runner: runner,
                 title: route.title,

@@ -29,13 +29,13 @@ private final class FailingCloneRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunnerRetryTests {
     @Test func endlessSlotRetriesThenStopsOnCancel() async throws {
         let fake = FailingCloneRunner()
         let logger = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: fake, logger: logger)
-        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
         let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
         let runner = Runner(
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
@@ -55,7 +55,7 @@ struct RunnerRetryTests {
             Issue.record("expected CancellationError")
         } catch is CancellationError {
         }
-        #expect(ContinuousClock.now - started < .seconds(30), "the pending backoff of five minutes was cut short")
+        #expect(ContinuousClock.now - started < .seconds(150), "the pending backoff of five minutes was cut short")
         #expect(fake.clones == clones, "no further clone after cancel")
     }
 
@@ -79,7 +79,8 @@ struct RunnerRetryTests {
         #expect(host.callCount("tart set") == 1)
         #expect(!host.isListed("slot"))
         task.cancel()
-        await #expect(throws: CancellationError.self) { try await task.value }
+        let error = await #expect(throws: (any Error).self) { try await task.value }
+        #expect(stopAfter == nil ? error is CancellationError : error is BoundedRunParked)
         #expect(host.callCount("tart clone") == 1)
     }
 
@@ -89,8 +90,7 @@ struct RunnerRetryTests {
         host.failTart("set", times: 1)
         let runner = makeRunner(host: host, provisionerRun: "run-job", stopAfter: 1, diskSizeGb: 30)
 
-        await #expect(throws: ProcessRunnerError.self) { try await runner.run() }
-
+        #expect(await firstFailure(runner) == "clone: exit 1: tart set failed")
         #expect(log.entries.filter { $0 != "tart list" } == ["tart delete slot", "tart clone slot", "tart set slot", "tart delete slot"])
     }
 

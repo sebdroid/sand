@@ -1,0 +1,6 @@
+runners:
+  - name: ec2-1-mac
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner:
+      type: github
+      config: { clientId: Iv23liExampleClient0, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: ec2-1-mac, extraLabels: [mac] }

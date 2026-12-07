@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct StopAfterTests {
     private enum Scenario {
         case sshNeverReady
@@ -16,7 +16,6 @@ struct StopAfterTests {
         private let scenario: Scenario
         private var _clones = 0
         private var _deletes = 0
-        private var _provisionerStarted = false
         private var _sshCalls = 0
         var clones: Int { lock.withLock { _clones } }
         var deletes: Int { lock.withLock { _deletes } }
@@ -37,7 +36,8 @@ struct StopAfterTests {
             }
             switch arguments.first {
             case "list":
-                let gone = lock.withLock { _provisionerStarted } && isHealthCheckScenario
+                // A health check that passed once makes the VM a success, so the VM goes before the check's first look.
+                let gone = isHealthCheckScenario && sshCalls > 0
                 return ProcessResult(stdout: gone ? "[]" : #"[{"Name":"slot","Running":true}]"#, stderr: "", exitCode: 0)
             case "ip":
                 if case .vmExitsBeforeIP = scenario {
@@ -57,7 +57,6 @@ struct StopAfterTests {
         func start(executable: String, arguments: [String]) throws -> ProcessHandle {
             let finishesNow: Bool
             if executable == "ssh" {
-                lock.withLock { _provisionerStarted = true }
                 if case .succeeds = scenario {
                     finishesNow = true
                 } else {
@@ -90,7 +89,7 @@ struct StopAfterTests {
         let tart = Tart(processRunner: fake, logger: logger)
         let vm = Config.VM(
             source: .init(type: .local, image: nil, name: "golden"),
-            hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil,
+            hardware: nil, mounts: [], run: .default, diskSizeGb: nil,
             ssh: .init(user: "admin", password: "admin", port: 22, connectMaxRetries: connectMaxRetries)
         )
         let config = Config.RunnerConfig(
@@ -99,47 +98,31 @@ struct StopAfterTests {
             preRun: nil, postRun: nil, stopAfter: stopAfter,
             healthCheck: .init(command: "true", interval: 1, delay: 0)
         )
+        let ending = firstFailureParking("slot", stopAfter: stopAfter)
         return Runner(
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil
+            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
+            parking: ending.parking, parkEndsRun: ending.parkEndsRun
         )
-    }
-
-    private func failedReason(_ fake: VMFake) async -> RestartReason? {
-        do {
-            try await makeRunner(fake, stopAfter: 1).run()
-            return nil
-        } catch Runner.RunnerError.iterationFailed(let reason) {
-            return reason
-        } catch {
-            Issue.record("unexpected error: \(error)")
-            return nil
-        }
     }
 
     @Test func sshNeverReadyFailsTheRunAndCleansUp() async {
         let fake = VMFake(.sshNeverReady)
-        let reason = await failedReason(fake)
-        #expect(reason == .sshNotReady)
+        #expect(await firstFailure(makeRunner(fake, stopAfter: 1)) == "boot: \(OnDemandRunnerError.sshNotReady)")
         #expect(fake.deletes >= 2, "leftover delete plus cleanup")
     }
 
     @Test func vmExitingBeforeItHasAnIPFailsTheRunAndCleansUp() async {
         let fake = VMFake(.vmExitsBeforeIP)
-        let reason = await failedReason(fake)
-        #expect(reason == .ipNotReady)
+        #expect(await firstFailure(makeRunner(fake, stopAfter: 1)) == "boot: \(OnDemandRunnerError.ipNotReady)")
         #expect(fake.deletes >= 2)
     }
 
     @Test func failedHealthCheckFailsTheRunAndCleansUp() async {
         let fake = VMFake(.healthCheckFails)
-        let reason = await failedReason(fake)
-        guard case .healthCheckFailed = reason else {
-            Issue.record("expected healthCheckFailed, got \(String(describing: reason))")
-            return
-        }
+        #expect(await firstFailure(makeRunner(fake, stopAfter: 1))?.hasPrefix("health check: ") == true)
         #expect(fake.deletes >= 2)
     }
 

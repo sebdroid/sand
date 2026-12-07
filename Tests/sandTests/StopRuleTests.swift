@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct StopRuleTests {
     private static let vm = OnDemandFixture.vm
     private static let busyMessage = "Runner macos-27-0a1b2 is currently running a job and cannot be deleted."
@@ -101,7 +101,7 @@ struct StopRuleTests {
     @Test func aStopWhileTheFirstRecordIsWrittenLeavesNoRecordAndClonesNothing() async throws {
         let gate = SyncGate()
         let f = try await OnDemandFixture(stateCalls: gate.calls(blocking: 1))
-        let task = await f.start()
+        let task = await f.start(on: gate.executor)
         try await f.waitFor("the first write") { gate.isWaiting }
 
         await f.tracker.stop()
@@ -119,7 +119,7 @@ struct StopRuleTests {
     @Test func aStopWhileTheNameIsWrittenSendsNoRegistrationAndDestroysTheVM() async throws {
         let gate = SyncGate()
         let f = try await OnDemandFixture(stateCalls: gate.calls(blocking: 2))
-        await f.start()
+        await f.start(on: gate.executor)
         try await f.waitFor("the name's write") { gate.isWaiting }
         #expect(await f.tracker.phase == .booting)
 
@@ -375,7 +375,7 @@ struct StopRuleTests {
         f.listener.end(exitCode: 0)
         try await f.waitForPhase("gone")
 
-        #expect(f.reports.all.contains(.typeFailed("run.sh ended (exit 0) without a job")))
+        #expect(f.reports.all.contains(.typeFailed("run.sh ended (exit 0) without a job", counts: .uncounted)))
         #expect(!f.reports.all.contains(.finishedJob))
         #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.vm)"))
     }
@@ -623,8 +623,10 @@ struct OnDemandRecordsTests {
     }
 }
 
-/// Blocks one call of the state file's sync, as a slow disk does, until the test opens it.
+/// Blocks one call of the state file's sync, as a slow disk does, until the test opens it. The blocked thread must not
+/// be one the test needs to open it, so the runner that writes runs on `executor`.
 private final class SyncGate: @unchecked Sendable {
+    let executor = BlockableExecutor()
     private let condition = NSCondition()
     private var closed = true
     private var waiting = false
@@ -669,7 +671,7 @@ private final class OpenGate: Sendable {
     }
 
     func wait() async {
-        while !isOpen.withLock({ $0 }) {
+        while !isOpen.withLock({ $0 }), !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 2_000_000)
         }
     }

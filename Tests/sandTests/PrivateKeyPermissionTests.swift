@@ -15,7 +15,7 @@ struct PrivateKeyPermissionTests {
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
             mounts: [],
-            cache: Config.Cache(hostPath: "/tmp/sand-cache", name: nil),
+            runnerCache: .copy, runnerCacheFolder: "/tmp/sand-cache",
             run: .default,
             diskSizeGb: nil,
             ssh: .standard
@@ -37,7 +37,7 @@ struct PrivateKeyPermissionTests {
             stopAfter: nil,
             healthCheck: nil
         )
-        return ConfigValidator().validate(Config(runners: [runner]))
+        return ConfigValidator().validate(Config(runners: [runner])).withoutRunnersSectionWarning
     }
 
     @Test func worldReadableKeyWarns() throws {

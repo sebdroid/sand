@@ -45,6 +45,18 @@ struct DecisionPagesTests {
         #expect(plist[keepAlive + 1] == "<true/>")
     }
 
+    @Test func whyRubyGoesToItsFixedPathHasItsSourcesInTheReferences() throws {
+        let guest = try Self.section("### How a VM uses it", of: "docs/how-sand-works.md")
+        #expect(guest.contains("GitHub's builds have that path compiled in and `ruby/setup-ruby` on macOS looks only there"))
+        let references = try Self.section("## References", of: "docs/how-sand-works.md")
+        for source in [
+            "https://github.com/ruby/ruby-builder/blob/master/.github/workflows/build.yml",
+            "https://github.com/ruby/setup-ruby/blob/master/common.js",
+        ] {
+            #expect(references.contains("](\(source))"), "\(source)")
+        }
+    }
+
     @Test func theIsolationGuideShowsTheBuiltInRulesAsSandPassesThem() throws {
         let guide = try Self.read(Self.isolation)
         let block = "```yaml\nsoftnetBlock: \(Self.quoted(SoftnetHostBlock.block))\nsoftnetAllow: \(Self.quoted(SoftnetHostBlock.allow))\n```\n"
@@ -99,7 +111,7 @@ struct DecisionPagesTests {
         #expect(guide.contains("`tart refuses vm.hardware.ramGb: \"<Tart's message>\"`"))
     }
 
-    @Test(arguments: pages + ["README.md", "docs/signed-in-mac.md", "docs/headless-mac.md", "docs/ec2-mac.md", "docs/key-stores.md", "docs/how-sand-works.md", "docs/runners-entries.md"])
+    @Test(arguments: pages + ["README.md", "docs/signed-in-mac.md", "docs/headless-mac.md", "docs/ec2-mac.md", "docs/key-stores.md", "docs/how-sand-works.md", "docs/runners-entries.md", "docs/moving-from-runners.md"])
     func everyLinkToThisRepositoryLeadsToAFileAndHeadingThatExist(_ page: String) throws {
         let markdown = try Self.read(page)
         let directory = Self.root.appendingPathComponent(page).deletingLastPathComponent()

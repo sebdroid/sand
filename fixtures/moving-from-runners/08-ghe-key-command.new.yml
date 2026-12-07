@@ -1,0 +1,10 @@
+runnerTypes:
+  - name: mac
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+github:
+  - serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleClient0
+    privateKeyCommand: [/usr/bin/true]
+    organizations: [platform]
+    overrides:
+      - { runnerType: mac, warm: 1 }

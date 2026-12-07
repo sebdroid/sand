@@ -27,7 +27,7 @@ struct RunnerCapacityTests {
 
     private func messages(_ entries: String...) throws -> [String] {
         let config = try Config.load(path: writeTempFile(contents: "runners:\n" + entries.joined()).path)
-        return ConfigValidator().validate(config).map(\.message)
+        return ConfigValidator().validate(config).withoutRunnersSectionWarning.map(\.message)
     }
 
     @Test func newKeysDecodeAndDefaultToTodaysWarmRunner() throws {

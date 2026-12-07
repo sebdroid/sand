@@ -283,26 +283,35 @@ final class OnDemandFixture: Sendable {
     let tracker: TrackedRunner
     let runner: OnDemandRunner
     let job: QueuedJob
+    let limitRefusals: MacOSLimitRefusals
+    // The Tart home the VM's guest detector reads, where the source image's config.json goes.
+    let detectorHome: URL
     private let healthy = HealthFlag()
 
-    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `share`, `shareLayout`,
-    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers.
+    /// `cache` is a runner cache folder, by default one holding a fake verified macOS archive. `runnerCache`,
+    /// `guest` and `mounts` go into the VM's config, and `uname` is what the guest answers. `facts` and `trees` are what the
+    /// runner cache records about images and the trees VMs use.
     init(
         healthCheckDelay: TimeInterval = 3_600,
         recheck: JobRecheck? = nil,
         stateCalls: StateFileCalls = .system,
         cache: URL? = nil,
-        share: Bool? = nil,
-        shareLayout: RunnerShare.Layout? = nil,
+        runnerCache: RunnerCacheMode = .copy,
         guest: String? = nil,
         mounts: [Config.DirectoryMount] = [],
         uname: String = "Darwin\narm64\n",
         tartHome: URL? = nil,
         toolCache: Config.ToolCache? = nil,
-        logSink: LogFileSink? = nil
+        facts: ImageFactsStore? = nil,
+        trees: RunnerTreeFiles? = nil,
+        runnerVersionResolver: GitHubRunnerVersionResolver? = nil,
+        logSink: LogFileSink? = nil,
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
     ) async throws {
+        self.limitRefusals = limitRefusals
         let directory = TemporaryFolders.path("on-demand")
         let cache = try cache ?? verifiedRunnerCache(in: directory)
+        detectorHome = directory.appendingPathComponent("tart")
 
         host = FakeVMHost(vmName: Self.vm, tracksClones: true, tartHome: tartHome, log: log)
         registrations = FakeRegistrations(log: log)
@@ -323,7 +332,8 @@ final class OnDemandFixture: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: mounts,
-                cache: Config.Cache(hostPath: cache.path, name: nil, share: share, shareLayout: shareLayout),
+                runnerCache: runnerCache,
+                runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard,
@@ -336,14 +346,14 @@ final class OnDemandFixture: Sendable {
             stopAfter: nil,
             healthCheck: Config.HealthCheck(command: Self.healthCommand, interval: 0.01, delay: healthCheckDelay)
         )
-        let lifecycle = VMLifecycle(
+        var lifecycle = VMLifecycle(
             tart: tart,
             config: config,
             imageRefresh: nil,
-            runnerVersionResolver: offlineRunnerVersionResolver(),
-            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }),
-            guestDetector: GuestOSDetector(tartHome: directory.appendingPathComponent("tart")),
-            coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
+            runnerVersionResolver: runnerVersionResolver ?? offlineRunnerVersionResolver(),
+            runnerCache: RunnerCache(download: { _ in throw URLError(.notConnectedToInternet) }, trees: trees, facts: facts),
+            guestDetector: GuestOSDetector(tartHome: detectorHome),
+            coordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger, runnerTrees: trees), logger: logger),
             control: control,
             toolCache: ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome ?? TemporaryFolders.path("tart"))),
             sshRetryDelays: [0.01],
@@ -352,6 +362,7 @@ final class OnDemandFixture: Sendable {
             logger: logSink.map { Logger(label: "host.\(Self.vm)", minimumLevel: .debug, sink: $0) } ?? logger,
             vmLogger: logger
         )
+        lifecycle.limitRefusals = limitRefusals
 
         store = try OnDemandStateStore.open(directory: directory.appendingPathComponent("sand"), calls: stateCalls)
         records = OnDemandRecords(store: store, state: OnDemandState(pid: getpid()), logger: logger)
@@ -375,7 +386,7 @@ final class OnDemandFixture: Sendable {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: logger),
+            teardown: VMTeardown(tart: tart, logger: logger, runnerTrees: trees),
             control: control,
             delegate: reports,
             clock: manual.clock,
@@ -395,8 +406,8 @@ final class OnDemandFixture: Sendable {
     }
 
     @discardableResult
-    func start() async -> Task<Void, Never> {
-        let task = Task { [runner] in await runner.run() }
+    func start(on executor: (any TaskExecutor)? = nil) async -> Task<Void, Never> {
+        let task = Task(executorPreference: executor) { [runner] in await runner.run() }
         await tracker.attach(task)
         return task
     }

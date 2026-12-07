@@ -38,6 +38,32 @@ struct StandardInputTests {
         #expect(FileManager.default.contents(atPath: copy) == bytes)
     }
 
+    // A script entry's secrets go to ssh this way, so start has to feed and close the pipe as run does.
+    @Test func startFeedsTheChildAndClosesThePipe() async throws {
+        let handle = try SystemProcessRunner().start(
+            executable: "sh",
+            arguments: ["-c", "IFS= read -r a && IFS= read -r b && echo \"$b $a\" && cat"],
+            environment: [:],
+            outputLimit: nil,
+            lines: nil,
+            standardInput: .data(Data("one\ntwo\n".utf8))
+        )
+        let result = try await handle.waitAsync()
+        #expect(result.stdout == "two one\n")
+    }
+
+    @Test func aChildThatExitsBeforeReadingDoesNotEndSandWithSIGPIPE() async throws {
+        let handle = try SystemProcessRunner().start(
+            executable: "true",
+            arguments: [],
+            environment: [:],
+            outputLimit: nil,
+            lines: nil,
+            standardInput: .data(Data(repeating: UInt8(ascii: "x"), count: 1_000_000))
+        )
+        #expect(try await handle.waitAsync().exitCode == 0)
+    }
+
     @Test func inputLargerThanAPipeBufferArrivesWhole() async throws {
         let bytes = Data(repeating: UInt8(ascii: "x"), count: 300_000)
         let result = try await SystemProcessRunner().run(

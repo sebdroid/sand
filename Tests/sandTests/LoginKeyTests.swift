@@ -105,7 +105,6 @@ struct LoginKeyConfigTests {
             source: .init(type: .local, image: nil, name: "golden"),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: Config.SSH(user: user, password: password, port: 22, verify: verify)

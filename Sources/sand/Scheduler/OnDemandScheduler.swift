@@ -14,6 +14,8 @@ struct OnDemandEnvironment: Sendable {
     var healthCheckProbeTimeout: TimeInterval = Runner.defaultHealthCheckProbeTimeout
     let logger: @Sendable (_ label: String) -> Logger
     var sshFiles: SSHFileStore? = nil
+    var toolCachePlacer: ToolCacheBuildPlacer? = nil
+    var toolCacheAttachment: ToolCacheAttachment = .flockOnly
 }
 
 // Reads every client's queue, runs the picker, boots and stops on-demand runners, and keeps their delays and
@@ -28,6 +30,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     static let staleIntervals = 2.5
     static let shutdownDeleteLimit: Duration = .seconds(10)
     static let imageRetry: Duration = .seconds(60)
+    static let pullRecheck: Duration = .seconds(30)
     static let delayReloadLimit: Duration = .seconds(600)
     static let backoffReloadLimit: Duration = .seconds(300)
     static let listLimit: Duration = .seconds(30)
@@ -65,6 +68,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         var appErrorAt: ContinuousClock.Instant?
         var drainRemovingSince: ContinuousClock.Instant?
         var drainRemovalGivenUp = false
+        // The memory and cores the runner's VM holds in the ledger.
+        var memoryMb = 0
+        var cores = 0
+        // Its reports to the park book; none for a runner a sand before this one started.
+        var ticket: ParkTicket?
     }
 
     private struct IdleStopCost {
@@ -97,9 +105,19 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private let apps: Set<AppIdentity>
     private let typeNames: [TypeKey: String]
     private let slots: MacOSSlots
+    // nil while host.memory is unlimited.
+    private let memory: MemoryBudget?
+    // nil while host.memory.liveCheck is off or host.memory is unlimited.
+    private let hostLive: HostLive?
+    // Why the core budget is what it is, for reasons.
+    private let coreSource: String
+    // nil while host.disk is unlimited.
+    private let hostDisk: HostDisk?
+    private var pullsRefused: Set<String> = []
     private let records: OnDemandRecords
     private let registrations: RunnerRegistrations
     private let environment: OnDemandEnvironment
+    private let parks: TypeParks?
 
     nonisolated var sshFiles: SSHFileStore? {
         environment.sshFiles
@@ -130,6 +148,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var guests: [Int: GuestOS] = [:]
     private var imageReady: Set<String> = []
     private var imagesPrepared: Set<String> = []
+    // Images that left Tart's cache after they were ready, until a pull of their own shows their size again.
+    private var pulledAgain: Set<String> = []
     private var nextPrepare: [String: ContinuousClock.Instant] = [:]
     private var imagesToPrepare: [Config.VMSource] = []
     private var imageWaits: [PickerDecision.ImageWait] = []
@@ -144,6 +164,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var cleanedUp = false
     private var shutdownTask: Task<Void, Never>?
     private var lastForeignCheck: ContinuousClock.Instant?
+    private var warnedForeignSizes: Set<String> = []
+    private var placerWoken = false
 
     init(
         routes: [ScheduledRoute],
@@ -153,7 +175,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         apps: Set<AppIdentity>? = nil,
         records: OnDemandRecords,
         slots: MacOSSlots,
+        memory: MemoryBudget? = nil,
+        hostLive: HostLive? = nil,
+        hostDisk: HostDisk? = nil,
+        coreSource: String = "",
         environment: OnDemandEnvironment,
+        parks: TypeParks? = nil,
         topLevelPollInterval: Duration,
         clock: DemandClock = .system,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
@@ -174,7 +201,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         self.registrations = registrations
         self.records = records
         self.slots = slots
+        self.memory = memory
+        self.hostLive = hostLive
+        self.hostDisk = hostDisk
+        self.coreSource = coreSource
         self.environment = environment
+        self.parks = parks
         self.topLevelPollInterval = topLevelPollInterval
         self.clock = clock
         self.sleep = sleep
@@ -195,6 +227,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     var runnerPhases: [String: RunnerPhase] {
         runners.mapValues(\.view.phase)
+    }
+
+    var runnerCores: [String: Int] {
+        runners.mapValues(\.cores)
     }
 
     // MARK: Running
@@ -353,12 +389,16 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     endedTakes.append((pickerRunner(vm, tracked, routeIndex: routeIndex, phase: .gone), tracked.client))
                 }
                 runners[vm] = nil
+                await hostDisk?.forget(vm)
                 if let client = tracked.client {
                     clients[client].poked = true
                 }
             }
-            if phase == .busy, let cost, let route {
-                await refund(cost, route: route, vm: vm)
+            if phase == .busy {
+                await tracked.ticket?.succeeded("took a job")
+                if let cost, let route {
+                    await refund(cost, route: route, vm: vm)
+                }
             }
         case .rechecked(let answer):
             if let job = tracked.job, let client = tracked.client {
@@ -370,9 +410,22 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                     holdScope(ScopeKey(apiURL: route.apiURL, scope: tracked.scope), hold)
                 }
             }
-        case .typeFailed(let error):
+        case let .typeFailed(error, counts):
             if let route {
                 await typeFailed(route.type, error: error)
+            }
+            _ = await tracked.ticket?.failed(error, counts: counts)
+        case .pullRefused(let line):
+            // The image left Tart's cache and the disk has no room to pull it: the preparer tries again, and the
+            // route's jobs wait for it as for a first pull.
+            if let route {
+                let key = Tart.normalizeOCI(route.source.resolvedSource)
+                if pullsRefused.insert(key).inserted {
+                    logger.info(line)
+                }
+                imageReady.remove(key)
+                imagesPrepared.remove(key)
+                nextPrepare[key] = clock.instant() + Self.pullRecheck
             }
         case .refused(let refusal):
             if let route, refusedRoutes[route.index] == nil {
@@ -383,6 +436,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             if let route {
                 await clearTypeBackoff(route.type, by: vm)
             }
+            await tracked.ticket?.succeeded("printed Listening for Jobs")
         case .listeningWithoutMarker:
             if let route, warnedWithoutMarker.insert(route.type).inserted {
                 logger.warning("run.sh on \(vm) printed no 'Listening for Jobs' within 2m; idle time counts from now")
@@ -462,14 +516,22 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let free = await slots.freeForOnDemand()
         let holders = await slots.holders()
+        let memoryView = await memory?.view()
+        let live = memoryView == nil ? nil : await hostLive?.ceiling(warm: false)
+        if let hostDisk {
+            let booting = Set(runners.filter { [.chosen, .cloning, .booting, .registering, .starting].contains($0.value.view.phase) }.keys)
+            await hostDisk.syncOnDemand(booting: booting, alive: Set(runners.keys))
+        }
+        let diskView = await hostDisk?.view(runnerCaches: routes.filter(\.served).map(\.runnerConfig.vm.runnerCacheFolder))
         let canRecord = await records.canRecord
+        let parked = await parks?.all() ?? [:]
         guard !shuttingDown else {
             return
         }
         let now = clock.instant()
         marks = marks.filter { !$0.value.pollSeen || $0.value.earliest > now }
         endedTakes.removeAll { $0.runner.take.map { $0.until < now } ?? true }
-        let pickerRoutes = routes.map(pickerRoute)
+        let pickerRoutes = routes.map { pickerRoute($0, parked: parked) }
         var jobs: [PickerJob] = []
         var jobClients: [Int: Int] = [:]
         var busyNames = Set<String>()
@@ -518,7 +580,17 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             blockedScopes: blocked,
             notBefore: marks.mapValues { (until: $0.pollSeen ? $0.earliest : now + .seconds(86_400), reason: $0.reason) },
             busyRunnerNames: busyNames,
-            canRecord: canRecord
+            canRecord: canRecord,
+            memory: memoryView.flatMap { view in
+                guard self.memory?.limitsMemory == true else {
+                    return nil
+                }
+                var memory = PickerMemory(view, ceilingMb: live?.mb, outsideMb: live?.outsideMb)
+                memory.reserveMb = hostLive?.limit.reserveMb ?? 0
+                return memory
+            },
+            disk: diskView,
+            cores: memoryView.flatMap { PickerCores($0, source: coreSource) }
         )
         let decision = Picker.pick(input)
         imageWaits = decision.imageWaits
@@ -526,6 +598,52 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         logWaiting(decision.waiting)
         await applyStops(decision.stops)
         await applyBoots(decision.boots, jobClients: jobClients)
+        await placeToolCacheBuild(decision, routes: pickerRoutes, now: now)
+    }
+
+    // The placer starts a build or a facts boot only while the Mac is idle for its platform: no job a served on-demand
+    // route of the platform could boot a VM for, as a poll of each of their servers no older than two poll intervals
+    // shows, no VM of the platform coming up, and for macOS a slot nobody holds or is owed. A client that does not want
+    // to poll, because every route it serves is at a cap, or whose routes are all parked or refused, has no job sand
+    // could boot for, so its old poll holds nothing back.
+    private func placeToolCacheBuild(_ decision: PickerDecision, routes pickerRoutes: [PickerRoute], now: ContinuousClock.Instant) async {
+        guard let placer = environment.toolCachePlacer, !draining, !shuttingDown else {
+            return
+        }
+        if !placerWoken {
+            placerWoken = true
+            await placer.setWake { [weak self] in
+                self?.requestStep()
+            }
+        }
+        func stale(macOS: Bool) -> String? {
+            let routes = Set(pickerRoutes.filter { $0.served && $0.onDemand && $0.countsAsMacOS == macOS && $0.parked == nil && $0.refused == nil }.map(\.index))
+            return clients.first { client in
+                guard client.wants, !client.routes.isDisjoint(with: routes) else {
+                    return false
+                }
+                guard let last = client.snapshot?.lastSuccessfulPoll else {
+                    return true
+                }
+                return now - last > client.source.pollInterval * 2
+            }?.source.server
+        }
+        let comingUp: [RunnerPhase] = [.chosen, .cloning, .booting, .registering, .starting]
+        func booting(macOS: Bool) -> [String] {
+            runners.filter { _, tracked in
+                comingUp.contains(tracked.view.phase) && (tracked.routeIndex.flatMap { routesByIndex[$0] }.map(countsAsMacOS) ?? true) == macOS
+            }.keys.sorted() + warmRunners.filter { _, warm in
+                (warm.phase == .booting || warm.phase == .starting) && (routesByIndex[warm.info.routeIndex].map(countsAsMacOS) ?? true) == macOS
+            }.keys.sorted()
+        }
+        var demand = ToolCacheBuildPlacer.Demand(
+            jobs: decision.wantMacOSSlot, waitingForSlot: decision.waitingForMacOSSlot, stalePoll: stale(macOS: true), booting: booting(macOS: true), prepared: imageReady
+        )
+        demand.linuxJobs = decision.wantLinuxPlace
+        demand.waitingForBudget = decision.waitingForBudget
+        demand.linuxStalePoll = stale(macOS: false)
+        demand.linuxBooting = booting(macOS: false)
+        await placer.pass(demand)
     }
 
     // The take is noted with the first view that shows busy, so no pass sees one without the other, unless a
@@ -554,7 +672,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     private func pickerRunner(_ vm: String, _ tracked: Tracked, routeIndex: Int, phase: RunnerPhase? = nil) -> PickerRunner {
-        PickerRunner(
+        var runner = PickerRunner(
             id: vm,
             routeIndex: routeIndex,
             runnerName: tracked.view.record.runnerName,
@@ -566,10 +684,27 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             startedAt: tracked.startedAt,
             take: tracked.take
         )
+        runner.memoryMb = tracked.memoryMb
+        runner.cores = tracked.cores
+        return runner
     }
 
-    private func pickerRoute(_ route: ScheduledRoute) -> PickerRoute {
-        PickerRoute(
+    private func pickerRoute(_ route: ScheduledRoute, parked: [ParkUnit: Park]) -> PickerRoute {
+        let key = Tart.normalizeOCI(route.source.resolvedSource)
+        // Read in every pass, so a pull that changes an image's size is seen at once.
+        let size = memory == nil ? nil : environment.guestDetector.memoryMb(for: route.runnerConfig.vm)
+        if size == .notPulled, imageReady.contains(key), !pulledAgain.contains(key) {
+            // Tart prunes its OCI cache by itself when a clone or a pull needs room, and `tart prune` does it by hand.
+            logger.info("image \(route.source.resolvedSource) is no longer in Tart's cache; pulling it again")
+            imageReady.remove(key)
+            imagesPrepared.remove(key)
+            nextPrepare[key] = nil
+            pulledAgain.insert(key)
+        } else if case .known = size {
+            pulledAgain.remove(key)
+        }
+        let imageReady = route.source.type == .local || imageReady.contains(key)
+        var picked = PickerRoute(
             index: route.index,
             title: route.title,
             typeName: route.typeName,
@@ -581,7 +716,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             countsAsMacOS: countsAsMacOS(route),
             served: route.served,
             onDemand: route.onDemand,
-            imageReady: route.source.type == .local || imageReady.contains(Tart.normalizeOCI(route.source.resolvedSource)),
+            imageReady: imageReady,
             warm: route.warm,
             maxRunners: route.maxRunners,
             typeMaxRunners: route.typeMaxRunners,
@@ -589,6 +724,30 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             idleTimeout: route.idleTimeout,
             refused: refusedRoutes[route.index]
         )
+        picked.runnerCache = route.runnerConfig.vm.runnerCacheFolder
+        if let park = parked[route.parkUnit] {
+            picked.parked = PickerPark(subject: "type \(route.typeName)", failures: park.failures, lastError: park.lastError, until: park.until)
+        } else if let park = parked[route.listenUnit] {
+            let subject = "type \(route.typeName)" + (route.serverName.map { " on \($0)" } ?? "")
+            picked.parked = PickerPark(subject: subject, failures: park.failures, lastError: park.lastError, until: park.until)
+        }
+        if memory?.coreBudget != nil {
+            picked.cores = environment.guestDetector.cpuCount(for: route.runnerConfig.vm)
+        }
+        switch size {
+        case .known(let mb, _):
+            picked.memoryMb = MemoryLimit.counted(mb)
+        case .notPulled:
+            // Still missing after a pull of its own, so the file is not where Tart keeps it.
+            if imageReady {
+                picked.memoryUnreadable = environment.guestDetector.configURL(for: route.source)?.path ?? route.source.resolvedSource
+            }
+        case .unreadable(let path):
+            picked.memoryUnreadable = path
+        case nil:
+            break
+        }
+        return picked
     }
 
     // Unknown counts as macOS, and a guest once known is kept.
@@ -652,8 +811,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private func logWaiting(_ waiting: [PickerDecision.Waiting]) {
         var current: [Int: String] = [:]
         for entry in waiting {
-            current[entry.jobID] = entry.reason
-            if lastWaiting[entry.jobID] == entry.reason {
+            let identity = entry.key ?? entry.reason
+            current[entry.jobID] = identity
+            if lastWaiting[entry.jobID] == identity {
                 logger.debug("job \(entry.jobID): \(entry.reason)")
             } else {
                 logger.info("job \(entry.jobID): \(entry.reason)")
@@ -751,6 +911,20 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             if boot.usesMacOSSlot, !(await slots.takeOnDemand(vm)) {
                 continue
             }
+            // The next pass explains the wait.
+            if let memory, boot.memoryMb != nil || boot.cores != nil, !(await memory.takeOnDemand(vm, mb: boot.memoryMb ?? 0, cores: boot.cores ?? 0)) {
+                if boot.usesMacOSSlot {
+                    await slots.release(.onDemand(vm))
+                }
+                continue
+            }
+            if let hostDisk, await hostDisk.admitBoot(vm, warm: false, runnerCache: route.runnerConfig.vm.runnerCacheFolder) != .fits {
+                if boot.usesMacOSSlot {
+                    await slots.release(.onDemand(vm))
+                }
+                await memory?.release(.onDemand(vm))
+                continue
+            }
             taken.insert(vm.lowercased())
             logger.info("\(boot.reason); VM \(vm)")
             await start(vm: vm, route: route, boot: boot, client: client)
@@ -770,7 +944,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let source = clients[index].source
         let date = clock.date()
         let hostLogger = environment.logger("host.\(vm)")
-        let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"))
+        let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(vm)"), pullGate: hostDisk)
         let control = RunnerControl(vm: vm, logger: hostLogger)
         let record = OnDemandRecord(
             vm: vm,
@@ -795,15 +969,17 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             slots: slots,
             records: records,
             registrations: registrations,
-            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles),
+            teardown: VMTeardown(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles, runnerTrees: environment.runnerCache.trees),
             control: control,
             delegate: self,
             clock: clock,
             retryInterval: source.pollInterval,
+            memoryHolder: memory != nil && (boot.memoryMb != nil || boot.cores != nil) ? .onDemand(vm) : nil,
+            memory: memory,
             logger: hostLogger
         )
-        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles)
-        let lifecycle = VMLifecycle(
+        let destroyer = VMDestroyer(tart: tart, logger: hostLogger, sshFiles: environment.sshFiles, runnerTrees: environment.runnerCache.trees)
+        var lifecycle = VMLifecycle(
             tart: tart,
             config: route.runnerConfig,
             imageRefresh: environment.imageRefresh?.refreshes(route.source) == true ? environment.imageRefresh : nil,
@@ -812,7 +988,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             guestDetector: environment.guestDetector,
             coordinator: VMShutdownCoordinator(destroyer: destroyer, logger: hostLogger),
             control: control,
-            toolCache: ToolCacheDisk(detector: environment.guestDetector),
+            toolCache: ToolCacheDisk(detector: environment.guestDetector, attachment: environment.toolCacheAttachment),
             sshRetryDelays: environment.sshRetryDelays,
             sshWaitInterval: environment.sshWaitInterval,
             healthCheckProbeTimeout: environment.healthCheckProbeTimeout,
@@ -820,6 +996,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             vmLogger: environment.logger("vm.\(vm)"),
             sshFiles: environment.sshFiles
         )
+        lifecycle.limitRefusals = environment.toolCachePlacer?.limitRefusals ?? .shared
         let isOrganization: Bool
         if case .organization = boot.scope {
             isOrganization = true
@@ -851,7 +1028,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             job: boot.job,
             scope: boot.scope,
             startedAt: clock.instant(),
-            view: TrackedRunnerView(phase: .chosen, record: record)
+            view: TrackedRunnerView(phase: .chosen, record: record),
+            memoryMb: memory == nil ? 0 : boot.memoryMb ?? 0,
+            cores: memory == nil ? 0 : boot.cores ?? 0,
+            ticket: parks.map { ParkTicket(parks: $0, unit: route.parkUnit, listenUnit: route.listenUnit, vm: vm) }
         )
         let task = Task { await runner.run() }
         await tracker.attach(task)
@@ -1010,11 +1190,18 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     // MARK: Foreign VMs and images
 
-    // Running macOS VMs this process did not start count against the slots of on-demand boots only. Every boot
-    // lists them first, so a tick needs to list only to notice that a foreign VM ended, at most once per tick.
+    // Running VMs this process did not start count against the slots, when macOS, and the memory of on-demand boots
+    // only. Every boot lists them first, so a tick needs to list only to notice that a foreign VM ended, at most once
+    // per tick.
     private func checkForeignVMs(now: ContinuousClock.Instant) async {
-        guard countsForeignVMs, lastForeignCheck.map({ now - $0 >= Self.tickInterval }) ?? true,
-              await slots.holders().contains(where: { if case .foreign = $0 { true } else { false } }) else {
+        guard countsForeignVMs, lastForeignCheck.map({ now - $0 >= Self.tickInterval }) ?? true else {
+            return
+        }
+        var anyForeign = await slots.holders().contains { if case .foreign = $0 { true } else { false } }
+        if !anyForeign, let memory {
+            anyForeign = await memory.hasForeign
+        }
+        guard anyForeign else {
             return
         }
         lastForeignCheck = now
@@ -1026,7 +1213,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     }
 
     private var countsForeignVMs: Bool {
-        routes.contains { $0.served && $0.onDemand && countsAsMacOS($0) }
+        routes.contains { $0.served && $0.onDemand && (memory != nil || countsAsMacOS($0)) }
     }
 
     private func listCountingForeign() async throws -> [Tart.ListedVM] {
@@ -1039,10 +1226,26 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let held = heldBefore.union(await heldNames())
         let ours = oursBefore.union(runners.keys).union(warmRunners.keys)
-        let foreign = listed.filter { vm in
-            vm.running && !held.contains(vm.name) && !ours.contains(vm.name) && environment.guestDetector.guest(vmNamed: vm.name) != .linux
+        let foreign = listed.filter { vm in vm.running && !held.contains(vm.name) && !ours.contains(vm.name) }
+        await slots.setForeign(Set(foreign.filter { environment.guestDetector.guest(vmNamed: $0.name) != .linux }.map(\.name)))
+        if let memory {
+            var sizes: [String: Int] = [:]
+            var cores: [String: Int] = [:]
+            for vm in foreign {
+                if memory.coreBudget != nil {
+                    cores[vm.name] = environment.guestDetector.cpuCount(vmNamed: vm.name) ?? 0
+                }
+                if let mb = environment.guestDetector.memoryMb(vmNamed: vm.name) {
+                    sizes[vm.name] = MemoryLimit.counted(mb)
+                } else {
+                    sizes[vm.name] = 0
+                    if warnedForeignSizes.insert(vm.name).inserted {
+                        logger.warning("cannot read the memory size of \(vm.name), which sand did not start; it is counted as 0")
+                    }
+                }
+            }
+            await memory.setForeign(sizes, cores: cores)
         }
-        await slots.setForeign(Set(foreign.map(\.name)))
         return listed
     }
 
@@ -1068,13 +1271,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
     }
 
+    // The ledger leaves out the names it holds itself when it is told about foreign VMs.
     private func heldNames() async -> Set<String> {
-        Set(await slots.holders().compactMap { holder -> String? in
-            if case .foreign = holder {
-                return nil
-            }
-            return holder.name
-        })
+        await slots.heldNames()
     }
 
     // Images are pulled one at a time outside any slot, so a first pull of a large image holds no slot. Every due
@@ -1117,7 +1316,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         var found = false
         for source in sources where !Task.isCancelled {
             let key = Tart.normalizeOCI(source.resolvedSource)
-            if !imageReady.contains(key), (try? await environment.tart.hasOCI(source: source.resolvedSource)) == true {
+            if !imageReady.contains(key), !pulledAgain.contains(key), (try? await environment.tart.hasOCI(source: source.resolvedSource)) == true {
                 imageReady.insert(key)
                 found = true
             }
@@ -1160,6 +1359,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             } else {
                 try await tart.prepare(source: image)
             }
+            pullsRefused.remove(key)
             imageReady.insert(key)
             imagesPrepared.insert(key)
             if case .every(let interval) = source.refreshPolicy {
@@ -1167,6 +1367,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             } else {
                 nextPrepare[key] = nil
             }
+        } catch let refused as PullRefused {
+            // Not a failure: the next try comes sooner and logs nothing new.
+            if pullsRefused.insert(key).inserted {
+                logger.info(refused.line)
+            }
+            nextPrepare[key] = clock.instant() + Self.pullRecheck
         } catch {
             guard !Task.isCancelled else {
                 return
@@ -1411,6 +1617,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         }
         let now = clock.instant()
         let counted = Set(await slots.holders())
+        let countedMemory = Dictionary(
+            (await memory?.view().holders ?? []).filter { $0.kind == .kept }.map { ($0.name, (mb: $0.mb, cores: $0.cores)) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let recorded = state.runners.filter { runners[$0.vm] == nil }
         if !recorded.isEmpty {
             logger.info("cleaning up \(recorded.count) recorded on-demand runners")
@@ -1422,11 +1632,30 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             let hostLogger = environment.logger("host.\(record.vm)")
             let tart = Tart(processRunner: environment.tart.processRunner, logger: environment.logger("tart.\(record.vm)"))
             var slot: MacOSSlots.Holder?
-            if counted.contains(.kept(record.vm)) {
+            // A VM that no longer runs gives back what start counted for it, since a tracker that starts without its
+            // VM never reaches the release.
+            if counted.contains(.kept(record.vm)), !runs {
+                await slots.release(.kept(record.vm))
+            } else if counted.contains(.kept(record.vm)) {
                 slot = .kept(record.vm)
             } else if runs, record.guest != GuestOS.linux.rawValue {
                 await slots.addKept(record.vm)
                 slot = .kept(record.vm)
+            }
+            var memoryHolder: MemoryBudget.Holder?
+            var memoryMb = 0
+            var keptCores = 0
+            if let memory {
+                if countedMemory[record.vm] != nil, !runs {
+                    await memory.release(.kept(record.vm))
+                } else if let counted = countedMemory[record.vm] {
+                    (memoryHolder, memoryMb, keptCores) = (.kept(record.vm), counted.mb, counted.cores)
+                } else if runs {
+                    memoryMb = RecordCleanup.keptMemory(of: record.vm, detector: environment.guestDetector, logger: logger)
+                    keptCores = memory.coreBudget == nil ? 0 : environment.guestDetector.cpuCount(vmNamed: record.vm) ?? 0
+                    await memory.addKept(record.vm, mb: memoryMb, cores: keptCores)
+                    memoryHolder = .kept(record.vm)
+                }
             }
             let tracker = TrackedRunner(
                 record: record,
@@ -1436,11 +1665,13 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 slots: slots,
                 records: records,
                 registrations: registrations,
-                teardown: VMTeardown(tart: tart, logger: hostLogger),
+                teardown: VMTeardown(tart: tart, logger: hostLogger, runnerTrees: environment.runnerCache.trees),
                 control: RunnerControl(),
                 delegate: self,
                 clock: clock,
                 retryInterval: client.map { clients[$0].source.pollInterval } ?? topLevelPollInterval,
+                memoryHolder: memoryHolder,
+                memory: memory,
                 logger: hostLogger
             )
             var tracked = Tracked(
@@ -1450,7 +1681,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 job: nil,
                 scope: record.scope,
                 startedAt: now,
-                view: TrackedRunnerView(phase: phase, record: record)
+                view: TrackedRunnerView(phase: phase, record: record),
+                memoryMb: memoryMb,
+                cores: keptCores
             )
             if RecordCleanup.needsRequest(record), !apps.contains(RecordCleanup.app(of: record)) {
                 tracked.appMissing = true

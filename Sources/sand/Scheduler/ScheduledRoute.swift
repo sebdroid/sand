@@ -22,6 +22,9 @@ struct ScheduledRoute: Sendable {
     let runnerGroup: String?
     let nameBase: String
     let extraLabels: [String]
+    // The count its VMs feed, and the one a VM whose run.sh never listened feeds instead.
+    let parkUnit: ParkUnit
+    let listenUnit: ParkUnit
 
     var source: Config.VMSource {
         runnerConfig.vm.source
@@ -34,7 +37,7 @@ struct ScheduledRoute: Sendable {
             let served = Config.serves(route.name, only: only)
             let idleTimeout = Duration.seconds(ConfigDuration(route.idleTimeout)?.seconds ?? ConfigDuration(Config.defaultIdleTimeout)?.seconds ?? 300)
             switch route.source {
-            case let .runnerType(typeIndex, serverIndex, _):
+            case let .runnerType(typeIndex, serverIndex, override):
                 let type = types[typeIndex]
                 let server = config.github[serverIndex]
                 guard let vm = type.vm else {
@@ -49,11 +52,11 @@ struct ScheduledRoute: Sendable {
                     repository: nil,
                     privateKeyPath: server.privateKeyPath,
                     privateKeyCommand: server.privateKeyCommand,
-                    runnerName: type.name,
+                    runnerName: type.runnerName,
                     extraLabels: extraLabels,
                     runnerGroup: route.runnerGroup,
                     serverUrl: server.serverUrl,
-                    registration: server.registration
+                    registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
                 )
                 return ScheduledRoute(
                     index: index,
@@ -79,11 +82,15 @@ struct ScheduledRoute: Sendable {
                         preRun: type.preRun,
                         postRun: type.postRun,
                         stopAfter: nil,
-                        healthCheck: type.healthCheck
+                        healthCheck: type.healthCheck,
+                        parkAfter: type.parkAfter,
+                        parkFor: type.parkFor
                     ),
                     runnerGroup: route.runnerGroup,
-                    nameBase: type.name,
-                    extraLabels: extraLabels
+                    nameBase: type.runnerName,
+                    extraLabels: extraLabels,
+                    parkUnit: .runnerType(named: type.name),
+                    listenUnit: .route(typeNamed: type.name, server: route.server)
                 )
             case let .runner(runnerIndex):
                 let runner = config.runners[runnerIndex]
@@ -110,7 +117,9 @@ struct ScheduledRoute: Sendable {
                     runnerConfig: runner,
                     runnerGroup: github.runnerGroup,
                     nameBase: github.runnerName,
-                    extraLabels: github.extraLabels ?? []
+                    extraLabels: github.extraLabels ?? [],
+                    parkUnit: .runner(runner.name),
+                    listenUnit: .runner(runner.name)
                 )
             }
         }

@@ -4,7 +4,7 @@ To load the App's private key from a secrets manager or the macOS Keychain rathe
 
 ## How sand runs the command
 
-sand runs the command when `sand run` starts, before any VM boots, and again at each [reload](../README.md#reloading-the-config), which is how it picks up a rotated key. If the command fails at a reload, sand keeps serving with the key it has and tries again every minute. Between reloads, it runs the command only when GitHub rejects the App's token, at most once every five minutes.
+sand runs the command when `sand run` starts, before any VM boots, and again each time it checks a changed config file or a SIGHUP [reload](../README.md#reloading-the-config), which is how it picks up a rotated key. A changed file that serves the same takes the new key without a restart. If the command fails then, sand keeps serving with the key it has and tries again every minute. Otherwise, it runs the command only when GitHub rejects the App's token, at most once every five minutes.
 
 The command gets sand's environment, an empty standard input and 60 seconds to finish, and it runs in the home folder. When it ends, sand also stops anything it left running. It may print the PEM key, or the same key as one hex or base64 string.
 

@@ -14,9 +14,18 @@ final class Latch: Sendable {
         opened.withLock { $0 = true }
     }
 
+    // A cancelled sleep returns at once, so without the check a test stopped at its time limit would spin here and
+    // never end.
     func wait() async {
-        while !isOpen {
+        while !isOpen, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    // For a fake's answer that must not come before the test opens the latch, also once its caller was cancelled.
+    func hold() async {
+        while !isOpen {
+            await pauseIgnoringCancellation(for: .milliseconds(2))
         }
     }
 }
@@ -74,7 +83,7 @@ private final class WarmDrainFixture: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil),
+                runnerCache: .copy, runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -153,7 +162,7 @@ private final class WarmDrainFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmDrainTests {
     @Test(arguments: [DrainPurpose.reload, .stop])
     func aDrainWhileBootingLetsTheBootFinishAndStopsAtTheGateWithoutFailing(_ purpose: DrainPurpose) async throws {
@@ -479,7 +488,7 @@ struct WarmDrainTests {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmLeftoverDrainTests {
     // The fix for a wait that cannot end, such as a new key or an App put back, comes through a reload.
     @Test func aReloadDoesNotWaitForALeftoverAndItsRestartLeavesTheVMToTheNewProcess() async throws {

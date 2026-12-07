@@ -11,10 +11,13 @@ extension Config {
         let healthCheck: HealthCheck?
         let extraLabels: [String]?
         let idleTimeout: String?
+        let parkAfter: String?
+        let parkFor: String?
     }
 
     struct RunnerType: Decodable, Sendable {
         let name: String
+        let runnerName: String?
         let vm: PartialVM?
         let preRun: String?
         let postRun: String?
@@ -22,18 +25,27 @@ extension Config {
         let extraLabels: [String]?
         let maxRunners: Int?
         let idleTimeout: String?
+        let stopAfter: Int?
+        // Kept as written, so parkAfter takes a number or the word never.
+        let parkAfter: String?
+        let parkFor: String?
 
         init(
             name: String,
+            runnerName: String? = nil,
             vm: PartialVM?,
             preRun: String? = nil,
             postRun: String? = nil,
             healthCheck: HealthCheck? = nil,
             extraLabels: [String]? = nil,
             maxRunners: Int? = nil,
-            idleTimeout: String? = nil
+            idleTimeout: String? = nil,
+            stopAfter: Int? = nil,
+            parkAfter: String? = nil,
+            parkFor: String? = nil
         ) {
             self.name = name
+            self.runnerName = runnerName
             self.vm = vm
             self.preRun = preRun
             self.postRun = postRun
@@ -41,29 +53,36 @@ extension Config {
             self.extraLabels = extraLabels
             self.maxRunners = maxRunners
             self.idleTimeout = idleTimeout
+            self.stopAfter = stopAfter
+            self.parkAfter = parkAfter
+            self.parkFor = parkFor
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.init(
                 name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+                runnerName: try container.decodeIfPresent(String.self, forKey: .runnerName),
                 vm: try container.decodeIfPresent(PartialVM.self, forKey: .vm),
                 preRun: try container.decodeIfPresent(String.self, forKey: .preRun),
                 postRun: try container.decodeIfPresent(String.self, forKey: .postRun),
                 healthCheck: try container.decodeIfPresent(HealthCheck.self, forKey: .healthCheck),
                 extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
                 maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
-                idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+                idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout),
+                stopAfter: try container.decodeIfPresent(Int.self, forKey: .stopAfter),
+                parkAfter: try container.decodeIfPresent(String.self, forKey: .parkAfter),
+                parkFor: try container.decodeIfPresent(String.self, forKey: .parkFor)
             )
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout
+            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter, parkAfter, parkFor
         }
     }
 
-    struct GitHubServer: Decodable, Sendable {
-        struct Override: Decodable, Sendable {
+    struct GitHubServer: Decodable, Equatable, Sendable {
+        struct Override: Decodable, Equatable, Sendable {
             let runnerType: String
             let organizations: [String]?
             let repositories: [String]?
@@ -72,6 +91,7 @@ extension Config {
             let warm: Int?
             let maxRunners: Int?
             let idleTimeout: String?
+            let registration: GitHubProvisionerConfig.Registration?
 
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -83,10 +103,16 @@ extension Config {
                 warm = try container.decodeIfPresent(Int.self, forKey: .warm)
                 maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
                 idleTimeout = try container.decodeIfPresent(String.self, forKey: .idleTimeout)
+                registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
             }
 
             private enum CodingKeys: String, CodingKey {
-                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout
+                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout, registration
+            }
+
+            var keepsEveryVMWarm: Bool {
+                let warm = warm ?? 0
+                return warm > 0 && (maxRunners ?? warm) <= warm
             }
 
             // Setting either target list narrows the line to what it names; leaving both out covers the server's.
@@ -155,8 +181,9 @@ extension Config {
         }
     }
 
-    struct ResolvedRunnerType: Sendable {
+    struct ResolvedRunnerType: Equatable, Sendable {
         let name: String
+        let runnerName: String
         let vm: VM?
         let preRun: String?
         let postRun: String?
@@ -164,19 +191,30 @@ extension Config {
         let extraLabels: [String]
         let maxRunners: Int?
         let idleTimeout: String
+        let stopAfter: Int?
+        let parkAfter: String?
+        let parkFor: String?
+
+        var park: ParkRule? {
+            ParkRule(after: parkAfter, for: parkFor)
+        }
     }
 
     var resolvedRunnerTypes: [ResolvedRunnerType] {
         runnerTypes.map { type in
             ResolvedRunnerType(
                 name: type.name,
+                runnerName: type.runnerName ?? type.name,
                 vm: (type.vm ?? PartialVM()).overlaid(on: defaults?.vm).resolved,
                 preRun: type.preRun ?? defaults?.preRun,
                 postRun: type.postRun ?? defaults?.postRun,
                 healthCheck: type.healthCheck ?? defaults?.healthCheck,
                 extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
                 maxRunners: type.maxRunners,
-                idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout
+                idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout,
+                stopAfter: type.stopAfter,
+                parkAfter: type.parkAfter ?? defaults?.parkAfter,
+                parkFor: type.parkFor ?? defaults?.parkFor
             )
         }
     }
@@ -201,11 +239,38 @@ extension Config {
         runnerTypes.firstIndex { $0.name.lowercased() == name.lowercased() }
     }
 
+    // Without offers a server offers every type but those script entries use, so that a job never lands on a VM made
+    // for another CI system's agent.
     func offeredTypeIndices(_ server: GitHubServer) -> [Int] {
         guard let offers = server.offers else {
-            return Array(runnerTypes.indices)
+            let kept = scriptTypeIndices
+            return runnerTypes.indices.filter { !kept.contains($0) }
         }
         let offered = Set(offers.compactMap(runnerTypeIndex(named:)))
         return runnerTypes.indices.filter(offered.contains)
+    }
+
+    var scriptTypeIndices: Set<Int> {
+        Set(script.compactMap(scriptRunnerType))
+    }
+
+    // A type that only script entries use installs no Actions runner, so the runner cache keys mean nothing for it.
+    var runnerTypeIndicesInstallingRunner: Set<Int> {
+        Set(github.flatMap(offeredTypeIndices))
+    }
+
+    func vmsInstallingRunner(types: [ResolvedRunnerType]) -> [VM] {
+        let installing = runnerTypeIndicesInstallingRunner
+        return runners.filter { $0.provisioner.type == .github }.map(\.vm)
+            + types.enumerated().filter { installing.contains($0.offset) }.compactMap(\.element.vm)
+    }
+
+    var typesKeptForScripts: [(type: String, entries: [String])] {
+        guard github.contains(where: { $0.offers == nil }) else {
+            return []
+        }
+        return scriptTypeIndices.sorted().map { index in
+            (runnerTypes[index].name, script.filter { scriptRunnerType($0) == index }.map(\.name))
+        }
     }
 }

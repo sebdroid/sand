@@ -1,24 +1,32 @@
 import Foundation
-import Yams
 
-// What differs between two configs at the level an operator reads in a log line. Nodes are compared, so a comment or
-// a change of quoting or layout is no change.
+// What differs in what sand serves between two configs: the one comparison that both names a change in the log and
+// decides whether a changed file needs a reload. Decoded configs are compared, so comments, layout, quoting and `x-`
+// keys are no change, and `defaults` counts only through the runner types it resolves into. Every entry is compared
+// as a whole, so a key added to one later counts without a change here. Entries that `--only` leaves out count too,
+// script entries among them: the scheduler matches each job against every route of the file, and the record cleanup
+// uses every App in it.
 struct ConfigChange: Equatable, Sendable {
     struct Group: Equatable, Sendable {
         var added: [String] = []
         var removed: [String] = []
         var changed: [String] = []
+        // Route order numbers the warm VMs and orders the slots, so a move alone is a change.
+        var reordered = false
 
         var isEmpty: Bool {
-            added.isEmpty && removed.isEmpty && changed.isEmpty
+            added.isEmpty && removed.isEmpty && changed.isEmpty && !reordered
         }
 
         func describe(_ title: String) -> String? {
             guard !isEmpty else {
                 return nil
             }
-            let parts = [("added", added), ("removed", removed), ("changed", changed)].compactMap { label, names in
+            var parts = [("added", added), ("removed", removed), ("changed", changed)].compactMap { label, names in
                 names.isEmpty ? nil : "\(label) \(names.joined(separator: ", "))"
+            }
+            if reordered {
+                parts.append("order changed")
             }
             return "\(title) \(parts.joined(separator: "; "))"
         }
@@ -27,12 +35,14 @@ struct ConfigChange: Equatable, Sendable {
     var runnerTypes = Group()
     var runners = Group()
     var servers = Group()
-    var defaults = false
+    var script = Group()
+    var toolCaches = Group()
     var pollInterval = false
+    var host = false
     var unreadable = false
 
     var isEmpty: Bool {
-        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && !defaults && !pollInterval && !unreadable
+        runnerTypes.isEmpty && runners.isEmpty && servers.isEmpty && script.isEmpty && toolCaches.isEmpty && !pollInterval && !host && !unreadable
     }
 
     var summary: String {
@@ -43,50 +53,70 @@ struct ConfigChange: Equatable, Sendable {
             runnerTypes.describe("runner types"),
             runners.describe("runners entries"),
             servers.describe("servers"),
-            defaults ? "defaults changed" : nil,
-            pollInterval ? "pollInterval changed" : nil
+            script.describe("script entries"),
+            toolCaches.describe("tool caches"),
+            pollInterval ? "pollInterval changed" : nil,
+            host ? "host changed" : nil
         ].compactMap { $0 }
         guard !parts.isEmpty else {
-            return "no change to runner types, runners entries, servers or defaults"
+            return "no change to what sand serves"
         }
         return parts.joined(separator: ". ") + "."
     }
 
     static func between(old: Data, new: Data) -> ConfigChange {
-        guard let oldNode = compose(old), let newNode = compose(new) else {
+        guard let old = try? Config.load(data: old), let new = try? Config.load(data: new) else {
             return ConfigChange(unreadable: true)
         }
+        return between(old: old, new: new)
+    }
+
+    // keyIssues is left out: a reload refuses a config with an unknown key before it compares.
+    static func between(old: Config, new: Config) -> ConfigChange {
         var change = ConfigChange()
-        change.runnerTypes = compare(oldNode["runnerTypes"], newNode["runnerTypes"]) { node, _ in node["name"]?.string ?? "" }
-        change.runners = compare(oldNode["runners"], newNode["runners"]) { node, index in
-            let name = node["name"]?.string ?? ""
-            return name.isEmpty ? "runner\(index + 1)" : name
+        change.runnerTypes = compare(old.resolvedRunnerTypes, new.resolvedRunnerTypes) { type, _ in type.name }
+        change.runners = compare(old.runners, new.runners) { runner, index in
+            runner.name.isEmpty ? "runner\(index + 1)" : runner.name
         }
-        change.servers = compare(oldNode["github"], newNode["github"]) { node, _ in
-            node["name"]?.string ?? node["serverUrl"]?.string ?? "github.com"
+        change.servers = compare(old.github, new.github) { server, _ in
+            server.name ?? server.serverUrl ?? "github.com"
         }
-        change.defaults = oldNode["defaults"] != newNode["defaults"]
-        change.pollInterval = oldNode["pollInterval"] != newNode["pollInterval"]
+        change.script = compare(old.script, new.script) { entry, index in
+            entry.name.isEmpty ? "script[\(index)]" : entry.name
+        }
+        change.toolCaches = compare(served(old.toolCaches), served(new.toolCaches)) { cache, _ in cache.name }
+        change.pollInterval = old.pollInterval != new.pollInterval
+        change.host = (old.host ?? HostConfig()) != (new.host ?? HostConfig())
         return change
     }
 
-    // An empty file composes to no node at all, which reads as an empty mapping.
-    private static func compose(_ data: Data) -> Node? {
-        guard let text = String(data: data, encoding: .utf8) else {
-            return nil
+    // A map has no order, so the caches are compared sorted by name.
+    private struct ToolCacheChange: Equatable {
+        let name: String
+        let entry: Config.ToolCacheEntry
+    }
+
+    // Every config has the built-in cache, as it is when the map leaves it out, so an entry for it changes its
+    // definition, and only false takes it away.
+    private static func served(_ map: ToolCacheMap) -> [ToolCacheChange] {
+        var entries = map.entries
+        let builtIn = Config.ToolCacheCatalog.builtIn
+        switch entries[builtIn] {
+        case .off?:
+            entries[builtIn] = nil
+        case nil:
+            entries[builtIn] = .empty
+        default:
+            break
         }
-        do {
-            return try Yams.compose(yaml: text) ?? .mapping(Node.Mapping([]))
-        } catch {
-            return nil
-        }
+        return entries.sorted { $0.key < $1.key }.map { ToolCacheChange(name: $0.key, entry: $0.value) }
     }
 
     // Entries keep the order of the new config; one whose key repeats is told apart by its position.
-    private static func compare(_ old: Node?, _ new: Node?, key: (Node, Int) -> String) -> Group {
-        func entries(_ node: Node?) -> [(String, Node)] {
+    private static func compare<Entry: Equatable>(_ old: [Entry], _ new: [Entry], key: (Entry, Int) -> String) -> Group {
+        func entries(_ list: [Entry]) -> [(String, Entry)] {
             var seen: [String: Int] = [:]
-            return (node?.sequence.map(Array.init) ?? []).enumerated().map { index, entry in
+            return list.enumerated().map { index, entry in
                 let name = key(entry, index)
                 seen[name, default: 0] += 1
                 return (seen[name]! > 1 ? "\(name) (\(seen[name]!))" : name, entry)
@@ -97,9 +127,9 @@ struct ConfigChange: Equatable, Sendable {
         let beforeByName = Dictionary(before, uniquingKeysWith: { first, _ in first })
         let afterNames = Set(after.map(\.0))
         var group = Group()
-        for (name, node) in after {
+        for (name, entry) in after {
             if let previous = beforeByName[name] {
-                if previous != node {
+                if previous != entry {
                     group.changed.append(name)
                 }
             } else {
@@ -107,6 +137,8 @@ struct ConfigChange: Equatable, Sendable {
             }
         }
         group.removed = before.map(\.0).filter { !afterNames.contains($0) }
+        let kept = Set(beforeByName.keys).intersection(afterNames)
+        group.reordered = before.map(\.0).filter(kept.contains) != after.map(\.0).filter(kept.contains)
         return group
     }
 }

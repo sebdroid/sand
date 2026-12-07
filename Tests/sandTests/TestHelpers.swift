@@ -4,17 +4,22 @@ import Synchronization
 import Testing
 @testable import sand
 
-/// The limit only catches a hang: it is far beyond what any wait here needs, so a busy machine makes a passing test
-/// slower, never a failure.
+/// The limit only catches a hang, so a busy machine must make a passing test slower, never a failure. The suite starts
+/// every test at once, and a loaded run lasts longer than any fixed limit, so the limit counts only the pauses the
+/// waiter asked for, not how late a pause ended or how long a check took. A check that awaits an actor waits for a
+/// thread as long as the awaited work does, so on a busy machine its time measures the load, not the work.
 func eventually(within limit: Duration = .seconds(30), every interval: Duration = .milliseconds(2), _ condition: () async throws -> Bool) async throws -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while !(try await condition()) {
-        guard ContinuousClock.now < deadline else {
+    var had = Duration.zero
+    while true {
+        if try await condition() {
+            return true
+        }
+        guard had < limit else {
             return false
         }
         try await Task.sleep(for: interval)
+        had += interval
     }
-    return true
 }
 
 func waitUntil(
@@ -27,6 +32,64 @@ func waitUntil(
     guard try await eventually(within: limit, every: interval, condition) else {
         Issue.record("timed out waiting for \(what)", sourceLocation: sourceLocation)
         throw CancellationError()
+    }
+}
+
+/// Swift's shared pool has a fixed number of threads, one on a small machine, so a call that blocks until a task does
+/// something must not hold one. This runs the call on a thread of its own and waits for it without holding one. Nil if
+/// the call has not returned within the limit; it may then go on blocking its thread, but no test waits for it.
+func offThePool<T: Sendable>(within limit: Duration = .seconds(30), _ call: @escaping @Sendable () -> T) async -> T? {
+    let result = ThreadResult<T>()
+    Thread.detachNewThread {
+        result.set(call())
+    }
+    guard (try? await eventually(within: limit, every: .milliseconds(5), { result.value != nil })) == true else {
+        return nil
+    }
+    return result.value
+}
+
+/// Task.sleep returns at once in a cancelled task, so a fake that must go on waiting after a cancel would keep its
+/// thread to itself and starve the test that is to let it go. This pauses on a Dispatch timer whatever the task's state.
+func pauseIgnoringCancellation(for duration: Duration) async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(duration / .nanoseconds(1)))) {
+            continuation.resume()
+        }
+    }
+}
+
+/// Opening a FIFO waits for its writer, which is often a task that has yet to start.
+func readFIFO(_ path: String, within limit: Duration = .seconds(30)) async -> String? {
+    await offThePool(within: limit) {
+        FileHandle(forReadingAtPath: path).map { String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) }
+    } ?? nil
+}
+
+private final class ThreadResult<T: Sendable>: Sendable {
+    private let state = Mutex<T?>(nil)
+
+    var value: T? {
+        state.withLock { $0 }
+    }
+
+    func set(_ value: T) {
+        state.withLock { $0 = value }
+    }
+}
+
+/// Runs jobs on Dispatch threads, which Dispatch adds to while some are blocked, unlike Swift's shared pool. A test
+/// whose fake blocks a thread inside sand until the test lets it go runs sand's task here, so the test's own tasks still
+/// get a thread.
+final class BlockableExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "sand.tests.blockable", attributes: .concurrent)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        let executor = asUnownedTaskExecutor()
+        queue.async {
+            job.runSynchronously(on: executor)
+        }
     }
 }
 
@@ -244,7 +307,6 @@ func githubRunner(name: String, privateKeyPath: String? = nil, privateKeyCommand
             source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
             hardware: nil,
             mounts: [],
-            cache: nil,
             run: .default,
             diskSizeGb: nil,
             ssh: .standard
@@ -268,4 +330,49 @@ let testKeyPEM: String = {
 
 func loadAppKeys(_ runners: [Config.RunnerConfig]) async throws(GitHubAppKeys.LoadFailure) -> GitHubAppKeys {
     try await GitHubAppKeys.load(GitHubAppKeys.uses(in: Config(runners: runners)))
+}
+
+extension Config.VM {
+    // A VM that lists one tool cache, as a config that names it in vm.toolCaches loads.
+    init(
+        source: Config.VMSource,
+        hardware: Config.Hardware?,
+        mounts: [Config.DirectoryMount],
+        runnerCache: RunnerCacheMode = .linked,
+        runnerCacheFolder: String = Config.expandPath(HostConfig.Caches.defaultRunner),
+        run: Config.RunOptions,
+        diskSizeGb: Int?,
+        ssh: Config.SSH,
+        guest: String? = nil,
+        toolCache: Config.ToolCache?
+    ) {
+        self.init(
+            source: source, hardware: hardware, mounts: mounts, runnerCache: runnerCache, runnerCacheFolder: runnerCacheFolder,
+            run: run, diskSizeGb: diskSizeGb, ssh: ssh, guest: guest,
+            toolCaches: toolCache.map { [$0.name] }, resolvedToolCaches: toolCache.map { [$0] } ?? []
+        )
+    }
+}
+
+extension Config.ToolCache {
+    // An image made by hand, which sand uses as it is.
+    static func handMade(_ image: String, name: String = "tools") -> Config.ToolCache {
+        Config.ToolCache(name: name, definition: .init(image: image), image: image)
+    }
+
+    // An image sand builds, from GitHub's list unless the definition says otherwise.
+    static func built(_ image: String, name: String = "github", definition: Config.ToolCacheDefinition = .init()) -> Config.ToolCache {
+        Config.ToolCache(name: name, definition: definition, image: image)
+    }
+}
+
+extension ConfigValidationIssue {
+    static let runnersSection = ConfigValidationIssue(severity: .warning, message: ConfigValidator.runnersSectionWarning)
+}
+
+extension [ConfigValidationIssue] {
+    // Every config with a runners section gets this one warning, which the tests of an entry's own rules leave out.
+    var withoutRunnersSectionWarning: [ConfigValidationIssue] {
+        filter { $0 != .runnersSection }
+    }
 }

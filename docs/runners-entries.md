@@ -1,10 +1,10 @@
 # Runners entries, the form from before runner types
 
-This page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`, as the [README](../README.md) shows, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block, and it is the only place where the `script` provisioner and `stopAfter` can be set.
+This page is for a config that already has `runners` entries, the form from before runner types. Such a config keeps working unchanged. A new config uses `runnerTypes` and `github`, as the [README](../README.md) shows, which keep the VM and the GitHub registration apart. A `runners` entry describes both in one place, with the registration in its `provisioner` block. A new config runs its own commands with a top-level `script` entry in place of the `script` provisioner, and sets `stopAfter` on a runner type, as _How sand works_ describes under Script entries. [Moving from runners entries to runner types](moving-from-runners.md) shows each kind of entry in the newer form and how to switch a Mac over, and every command that checks the config warns once about a `runners` section with that page's path.
 
 ## An entry
 
-An entry has a `name`, a `vm` and a `provisioner`, and it takes `preRun`, `postRun` and `healthCheck` as a runner type does. Its `vm` takes every key that a runner type's `vm` takes, `vm.toolCache` included. An entry keeps one VM warm unless it sets `warm`:
+An entry has a `name`, a `vm` and a `provisioner`, and it takes `preRun`, `postRun` and `healthCheck` as a runner type does. Its `vm` takes every key that a runner type's `vm` takes, `vm.toolCaches` included. An entry keeps one VM warm unless it sets `warm`:
 
 ```yaml
 runners:
@@ -97,13 +97,15 @@ runners:
       command: "true"
 ```
 
-A running `script` command counts as a running job when sand stops now, so sand exits 128 + N. sand sends the command no signal before it stops the VM. `sand validate` refuses `vm.cache.share` on such an entry, because it installs no Actions runner.
+A running `script` command counts as a running job when sand stops now, so sand exits 128 + N. sand sends the command no signal before it stops the VM.
 
 ## Stopping after a number of runs
 
-Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: sand stops its other runners as a shutdown would and exits 1. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
+Set `stopAfter: N` on an entry to stop it after `N` runs instead of booting fresh VMs forever. A run that ends early, because the VM gets no IP address, SSH never becomes ready, or a health check or stage fails, does not count: the entry boots a fresh VM after the restart backoff and tries the run again, and the failure counts toward its `parkAfter` as for an entry without `stopAfter`. When the config also has on-demand routes, `sand run` keeps serving them after every `stopAfter` entry has finished. `stopAfter` keeps counting the runs that completed before a reload.
 
 Once every `stopAfter` entry has finished and nothing else is served, sand exits 0. The launch agent of _Running sand when you sign in_ then leaves it stopped until your next sign-in or Start, and `launchctl kickstart gui/$(id -u)/dev.sand.agent` starts it again.
+
+When every warm entry has `stopAfter`, nothing boots on demand, and an entry is parked until a reload, because its VMs failed `parkAfter` times in a row or its VM can never fit on this Mac, sand exits 1 once the others have finished, with one line that names the entry. The launch agent then starts sand again, at most once every 30 seconds, and each start runs the other entries' runs over again from 0 before the entry parks again, until the config changes.
 
 ## Warm and on-demand entries
 
@@ -112,6 +114,10 @@ Once every `stopAfter` entry has finished and nothing else is served, sand exits
 | `warm` | VMs the entry keeps booted and registered. `0` boots a VM only when a job for its one target is queued. | `1` |
 | `maxRunners` | The most VMs at once, warm ones included. A value above `warm` boots the rest on demand. | `1` |
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
+| `parkAfter` | How many failed VMs in a row park the entry, or `never`. | `3` |
+| `parkFor` | How long a park lasts: `reload`, or an interval such as `30m`. | `reload` |
+
+An entry whose VMs keep failing is parked like a runner type, as [How sand works](how-sand-works.md#parked-runner-types) describes, but it never takes `parkAfter` or `parkFor` from `defaults`.
 
 A warm entry's VM is named after the entry, and an on-demand one `<name>-od<n>`. `sand validate` refuses an entry whose name could clash with the VM names of a runner type, such as `macos-26-od1`.
 
@@ -119,7 +125,7 @@ A warm entry's VM is named after the entry, and an on-demand one `<name>-od<n>`.
 
 - `sand run --only <name>` and `sand prepare --only <name>` take an entry's `name` as they take a runner type's.
 - A start and `sand validate` only warn about a key that sand does not know anywhere in an entry, so that files that load today keep loading. A reload refuses a config with such a key, so while the running config has one, every reload is refused until you fix it.
-- In the check of more than two warm macOS VMs, an entry whose guest sand cannot tell is not counted. When more than two warm VMs boot macOS, the warm entries take the slots first, in config order, before the warm VMs of runner types.
+- In the check of more than two warm macOS VMs, an entry whose guest sand cannot tell counts as macOS, as a runner type's does, but only toward the warning that asks for `vm.guest`, never toward the error. When more than two warm VMs turn out to boot macOS, the warm entries take the slots first, in config order, before the warm VMs of runner types.
 - A config with only warm entries takes the lock on `~/.local/state/sand/on-demand.json` only when the file exists, and then only to clean up what an earlier run left.
 - `sand doctor --jobs` reads the queue of every server and App that an entry with a GitHub provisioner names, with the `github` entry of the same server and App when there is one.
 - On an EC2 Mac, put `@RUNNER_PREFIX@` in `name` and `runnerName`, and the setup replaces it with the host's `RUNNER_PREFIX`, so that names are unique across hosts.

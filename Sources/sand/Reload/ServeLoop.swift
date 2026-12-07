@@ -30,6 +30,14 @@ struct LeftBehind: Sendable, Equatable {
 protocol RunningSetup: Sendable {
     var reloadDrain: ReloadDrain { get }
     var holdsStateLock: Bool { get }
+    // The keys the setup signs with and the values its script entries' VMs get, which a config change that needs no
+    // reload replaces in place.
+    var appKeys: GitHubAppKeys { get }
+    var scriptInputs: ScriptInputs { get }
+    // The parks of failed VMs, of which a new script secret loaded in place lifts its entry's.
+    var parks: TypeParks? { get }
+    // The tool cache build a reload settles before its drain.
+    var reloadBuilds: ReloadBuilds? { get }
     func run() async throws
     // True when the stop cut off a job, or work that may have been one.
     func stop(_ work: Task<Void, Error>) async -> Bool
@@ -40,6 +48,14 @@ protocol RunningSetup: Sendable {
 }
 
 extension RunningSetup {
+    var parks: TypeParks? {
+        nil
+    }
+
+    var reloadBuilds: ReloadBuilds? {
+        nil
+    }
+
     func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
         await stop(work)
     }
@@ -51,12 +67,16 @@ extension RunSetup: RunningSetup {
         drain
     }
 
+    var appKeys: GitHubAppKeys {
+        keys
+    }
+
     func stop(_ work: Task<Void, Error>) async -> Bool {
-        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger)
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, builds: toolCacheBuilds, logger: stopLogger)
     }
 
     func stopForRestart(_ work: Task<Void, Error>) async -> Bool {
-        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, logger: stopLogger, sparingLeftovers: true)
+        await Run.stopRunners(work, slots: warmSlots, scheduler: scheduler, builds: toolCacheBuilds, logger: stopLogger, sparingLeftovers: true)
     }
 
     // After the stop. A warm VM a killed sand left running is not this process's, so only a list finds it.
@@ -126,11 +146,15 @@ struct ServeLoop: Sendable {
     let arguments: [String]
     let environment: [String: String]
     let stateDirectory: URL
+    // serve.lock's descriptor, which the new image of a reload keeps.
+    var serveLock: Int32? = nil
     var cleanupLimit: Duration = ServeLoop.cleanupLimit
     var sleep: Sleep = { try await Task.sleep(for: $0) }
     let started: @Sendable (ConfigSnapshot) -> Void
     var exitsAfterStop: @Sendable () -> Bool = { isatty(STDIN_FILENO) == 1 && getppid() != 1 }
     var drainFinished: @Sendable () -> Void = {}
+    // A sand that waits to be stopped serves nothing, so it gives serve.lock back and sand prepare may build.
+    var releaseServeLock: @Sendable () -> Void = {}
     let logger: Logger
 
     private var stopRequest: StopRequest {
@@ -201,27 +225,37 @@ struct ServeLoop: Sendable {
             if controller.stopRequested {
                 await setup.reloadDrain.begin(.stop)
             }
+            let close = Self.closeOnce(setup)
             let work = Task { try await setup.run() }
-            await current.set { await setup.stop(work) }
-            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, work: work) {
+            await current.set {
+                let cutOff = await setup.stop(work)
+                close()
+                return cutOff
+            }
+            switch await controller.serve(drain: setup.reloadDrain, holdsStateLock: setup.holdsStateLock, keys: setup.appKeys, secrets: setup.scriptInputs, parks: setup.parks, builds: setup.reloadBuilds, work: work) {
             case .ended:
                 let result = await work.result
+                await current.set {
+                    close()
+                    return false
+                }
                 await waitForShutdown()
+                close()
                 try result.get()
                 return
             case .stop(let workEnded):
                 let result = workEnded ? await work.result : nil
-                try await endDrainToStop(setup, work: work, result: result)
+                try await endDrainToStop(setup, close: close, work: work, result: result)
                 return
             case .restart(let target):
                 carriedRuns = await setup.reloadDrain.completedRuns()
-                let (stopping, stopped) = await stop(setup, work: work, forRestart: true)
+                let (stopping, stopped) = await stop(setup, close: close, work: work, forRestart: true)
                 if controller.stopRequested {
                     logger.info("drain to stop: \((controller.stopSignal ?? .sigusr1).rawValue) during the reload's restart; sand stops once its VMs have stopped, without restarting")
-                    try await endStopped(setup, stopping: stopping, stopped: stopped, result: nil)
+                    try await endStopped(setup, close: close, stopping: stopping, stopped: stopped, result: nil)
                     return
                 }
-                setup.close()
+                close()
                 if let launchPath, replace(target, runs: carriedRuns, launchPath: launchPath) == .shutdownUnderway {
                     await waitForShutdown()
                     return
@@ -238,15 +272,26 @@ struct ServeLoop: Sendable {
         }
     }
 
-    private func endDrainToStop(_ setup: any RunningSetup, work: Task<Void, Error>, result: Result<Void, Error>?) async throws {
-        let (stopping, stopped) = await stop(setup, work: work)
-        try await endStopped(setup, stopping: stopping, stopped: stopped, result: result)
+    // A signal ends the process without returning here, so the stop action it runs closes the setup too, once its runners
+    // have stopped.
+    private static func closeOnce(_ setup: any RunningSetup) -> @Sendable () -> Void {
+        let first = FirstResult()
+        return {
+            if first.take() {
+                setup.close()
+            }
+        }
+    }
+
+    private func endDrainToStop(_ setup: any RunningSetup, close: @escaping @Sendable () -> Void, work: Task<Void, Error>, result: Result<Void, Error>?) async throws {
+        let (stopping, stopped) = await stop(setup, close: close, work: work)
+        try await endStopped(setup, close: close, stopping: stopping, stopped: stopped, result: result)
     }
 
     // Logs what the stop left and exits; or, unless sand runs from a terminal, waits to be stopped and keeps the request
     // for the next start. The lock goes back only once the runners have stopped, or in the foreground when sand gives up
     // on them and exits.
-    private func endStopped(_ setup: any RunningSetup, stopping: Task<Bool, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
+    private func endStopped(_ setup: any RunningSetup, close: @Sendable () -> Void, stopping: Task<Bool, Never>, stopped: Bool, result: Result<Void, Error>?) async throws {
         controller.drainEnded()
         let exits = exitsAfterStop()
         if exits {
@@ -266,7 +311,7 @@ struct ServeLoop: Sendable {
             drainFinished()
         }
         let left = stopped ? await setup.leftBehind() : LeftBehind()
-        setup.close()
+        close()
         await current.set { false }
         await waitForShutdown()
         guard stopped else {
@@ -274,6 +319,7 @@ struct ServeLoop: Sendable {
         }
         logger.info("drain to stop: done; \(Self.describe(left)); \(exits ? "exiting" : "waiting to be stopped, since a supervisor would start sand again")")
         guard exits else {
+            releaseServeLock()
             await controller.stayStopped()
             return
         }
@@ -296,9 +342,13 @@ struct ServeLoop: Sendable {
 
     // False when the runners had not stopped within the limit, as the shutdown watchdog counts it. A signal shutdown
     // during the stop waits for this same stop.
-    private func stop(_ setup: any RunningSetup, work: Task<Void, Error>, forRestart: Bool = false) async -> (stopping: Task<Bool, Never>, stopped: Bool) {
+    private func stop(_ setup: any RunningSetup, close: @escaping @Sendable () -> Void, work: Task<Void, Error>, forRestart: Bool = false) async -> (stopping: Task<Bool, Never>, stopped: Bool) {
         let stopping = Task { forRestart ? await setup.stopForRestart(work) : await setup.stop(work) }
-        await current.set { await stopping.value }
+        await current.set {
+            let cutOff = await stopping.value
+            close()
+            return cutOff
+        }
         let sleep = sleep
         let limit = cleanupLimit
         let sleeper = Task { try? await sleep(limit) }
@@ -331,13 +381,14 @@ struct ServeLoop: Sendable {
             logger.error("cannot keep the checked config for the new process in \(stateDirectory.path): \(fileErrorReason(error))")
             return nil
         }
-        let carry = ReloadCarry(file: file.path, sha256: target.snapshot.sha256, runs: runs)
+        let carry = ReloadCarry(file: file.path, sha256: target.snapshot.sha256, runs: runs, serveLock: serveLock)
         var environment = environment
         environment[ReloadCarry.variable] = carry.encoded()
         let replacer = replacer
         let arguments = arguments
+        let inheriting = serveLock.map { [$0] } ?? []
         let outcome = guardReplacement {
-            replacer.replace(path: launchPath, arguments: arguments, environment: environment)
+            replacer.replace(path: launchPath, arguments: arguments, environment: environment, inheriting: inheriting)
         }
         if case .failed(let code) = outcome {
             carry.remove()

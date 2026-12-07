@@ -3,10 +3,13 @@ import Testing
 @testable import sand
 
 let ownerExampleYAML = """
+host:
+  caches: { runner: ~/.cache/sand/actions-runner }
+
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
-    cache: { host: ~/.cache/sand/actions-runner }
+    runnerCache: copy
   healthCheck:
     command: pgrep -fl /Users/admin/actions-runner/run.sh
 
@@ -61,7 +64,8 @@ struct RunnerTypesConfigTests {
         #expect(config.github[0].offers == ["macos-27", "macos-26", "ubuntu"])
         #expect(config.github[1].overrides.map(\.runnerType) == ["macos-27", "macos-15"])
         #expect(config.github[1].overrides[1].warm == 1)
-        #expect(config.defaults?.vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(config.host?.caches?.runner == "\(home)/.cache/sand/actions-runner")
+        #expect(config.defaults?.vm?.runnerCache == .copy)
         #expect(config.pollInterval(for: config.github[0]) == "30s")
         #expect(config.pollInterval(for: config.github[1]) == "15s")
         #expect(config.runners.map(\.name) == ["lint"])
@@ -71,7 +75,8 @@ struct RunnerTypesConfigTests {
         let types = try load(ownerExampleYAML).resolvedRunnerTypes
         #expect(types[0].vm?.source.image == "ghcr.io/cirruslabs/macos-27-xcode:latest")
         #expect(types[0].vm?.hardware?.ramGb == 8)
-        #expect(types[0].vm?.cache?.hostPath == "\(home)/.cache/sand/actions-runner")
+        #expect(types[0].vm?.runnerCacheFolder == "\(home)/.cache/sand/actions-runner")
+        #expect(types[0].vm?.runnerCache == .copy)
         #expect(types[0].healthCheck?.command == "pgrep -fl /Users/admin/actions-runner/run.sh")
         #expect(types[0].idleTimeout == "5m")
         #expect(types[3].vm?.guest == "linux")
@@ -197,5 +202,53 @@ struct RunnerTypesConfigTests {
             let config = try load(yaml)
             #expect(ConfigValidator().validate(config) == [.init(severity: .error, message: "runners must not be empty.")])
         }
+    }
+
+    @Test func runnerNameNamesTheRunnersOfEveryRouteAndLeavesTheLabelAlone() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, runnerName: ec2-1-mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other } } }
+        github:
+          - name: one
+            appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios]
+            overrides: [{ runnerType: mac, warm: 1 }]
+          - name: two
+            serverUrl: https://example.ghe.com
+            appId: 2
+            privateKeyPath: /k2.pem
+            organizations: [platform]
+        """)
+
+        #expect(config.resolvedRunnerTypes.map(\.runnerName) == ["ec2-1-mac", "box"])
+        let warm = try #require(config.warmRouteRunners().first)
+        #expect(warm.vmName == "mac-warm1")
+        #expect(warm.config.provisioner.github?.runnerName == "ec2-1-mac")
+        let scheduled = try ScheduledRoute.routes(config: config)
+        #expect(scheduled.map(\.typeName) == ["mac", "box", "mac", "box"])
+        #expect(scheduled.map(\.nameBase) == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
+        #expect(scheduled.map { $0.runnerConfig.provisioner.github?.runnerName } == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
+        #expect(config.routes().allSatisfy { $0.labels.contains($0.name) && !$0.labels.contains("ec2-1-mac") })
+    }
+
+    @Test func aLinesRegistrationReplacesTheEntrysForItsVMs() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, vm: { source: { type: local, name: other } } }
+        github:
+          - appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios, platform]
+            overrides:
+              - { runnerType: mac, organizations: [ios], warm: 1, registration: token }
+              - { runnerType: mac, organizations: [platform], warm: 1 }
+              - { runnerType: box, registration: jit }
+        """)
+
+        #expect(config.warmRouteRunners().map { $0.config.provisioner.github?.registration } == [.token, nil])
+        #expect(try ScheduledRoute.routes(config: config).map { $0.runnerConfig.provisioner.github?.registration } == [.token, nil, .jit])
     }
 }

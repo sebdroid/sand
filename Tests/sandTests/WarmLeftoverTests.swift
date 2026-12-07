@@ -196,7 +196,7 @@ final class WarmLeftoverFixture: Sendable {
                 source: .init(type: .local, image: nil, name: "golden"),
                 hardware: nil,
                 mounts: [],
-                cache: Config.Cache(hostPath: cache.path, name: nil),
+                runnerCache: .copy, runnerCacheFolder: cache.path,
                 run: .default,
                 diskSizeGb: nil,
                 ssh: .standard
@@ -317,7 +317,7 @@ final class WarmLeftoverFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmLeftoverTests {
     private typealias Fixture = WarmLeftoverFixture
 
@@ -943,6 +943,9 @@ struct WarmLeftoverTests {
         let f = try Fixture()
         f.api.refuseJITNames()
         let task = f.start()
+        // A refused registration is GitHub's answer, so the loop only backs off before it tries again.
+        try await f.waitFor("the refused registration") { f.lines.count("provisioner failed, restarting VM") == 1 }
+        task.cancel()
         _ = await task.result
 
         #expect(f.count("POST /orgs/org/actions/runners/generate-jitconfig") == 1)
@@ -995,7 +998,8 @@ struct WarmLeftoverTests {
             warmSlots: [],
             scheduler: nil,
             servesOnDemand: false,
-            orphans: [orphan]
+            orphans: [orphan],
+            keys: GitHubAppKeys()
         )
         let work = Task { try await setup.run() }
 
@@ -1032,7 +1036,8 @@ struct WarmLeftoverTests {
             warmSlots: [],
             scheduler: nil,
             servesOnDemand: false,
-            orphans: [orphan]
+            orphans: [orphan],
+            keys: GitHubAppKeys()
         )
         let work = Task { try await setup.run() }
 

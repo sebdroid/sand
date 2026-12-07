@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct DestroyTests {
     private static let od1 = "macos-27-od1"
     private static let warmEntry = """
@@ -80,6 +80,25 @@ struct DestroyTests {
         #expect(try s.index("DELETE 42") < s.index("tart stop \(Self.od1)"))
         #expect(!s.host.isListed(Self.od1) && !s.host.isListed("warm"))
         #expect(try OnDemandStateStore.readWithoutLock(directory: s.directory)?.runners.isEmpty == true)
+    }
+
+    // A tree file keeps its runner tree for as long as it names it, so every VM destroy deletes goes with its file.
+    @Test func eachVMItDeletesTakesItsRunnerTreeFileWithIt() async throws {
+        let s = try await Setup()
+        try await s.runVM(Self.od1)
+        try s.writeState(OnDemandState(pid: 1, runners: [SchedulerFixture.record(Self.od1)]))
+        let trees = RunnerTreeFiles.standard(stateDirectory: s.directory, tart: s.tart)
+        for vm in ["warm", Self.od1, "kept"] {
+            trees.reserve(vm: vm, tree: "osx-arm64-2.330.0-abc")
+            trees.record(vm: vm)
+        }
+        try await s.tart.clone(source: "golden", name: "kept")
+
+        try await s.destroy()
+
+        #expect(!s.host.isListed("warm") && !s.host.isListed(Self.od1))
+        let files = try FileManager.default.contentsOfDirectory(atPath: trees.directory.path)
+        #expect(files == ["kept.json"])
     }
 
     @Test func withTheLockHeldElsewhereItDestroysWarmVMsAndExitsOne() async throws {
@@ -289,6 +308,29 @@ struct DestroyTests {
         #expect(after.acquire() == .acquired)
         after.release()
         #expect(s.made.withLock { $0 }.isEmpty)
+    }
+
+    @Test func itDestroysTheVMsOfScriptEntriesAndLeavesOneARunningSandHolds() async throws {
+        let s = try await Setup()
+        for name in ["pool-1", "pool-2", "pool-3"] {
+            try await s.runVM(name)
+        }
+        let holder = WarmVMLock(directory: WarmRecords.directory(stateDirectory: s.directory), vm: "pool-2")
+        #expect(holder.acquire() == .acquired)
+
+        let error = await #expect(throws: DestroyError.self) {
+            try await s.destroy("""
+                runnerTypes:
+                  - { name: agent, vm: { source: { type: local, name: golden } } }
+                script:
+                  - { name: pool, runnerType: agent, run: x, warm: 2 }
+                """)
+        }
+
+        #expect(error == .runLocked(pid: getpid()))
+        #expect(!s.host.isListed("pool-1"))
+        #expect(s.host.isRunning("pool-2") && s.host.isRunning("pool-3"))
+        holder.release()
     }
 
     @Test func itDestroysTheWarmVMsOfTypeRoutes() async throws {

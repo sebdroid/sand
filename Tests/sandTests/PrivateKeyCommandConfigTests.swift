@@ -25,7 +25,7 @@ struct PrivateKeyCommandConfigTests {
     }
 
     private func issues(path: String? = nil, command: [String]? = nil) -> [ConfigValidationIssue] {
-        ConfigValidator().validate(Config(runners: [githubRunner(name: "mac-1", privateKeyPath: path, privateKeyCommand: command)]))
+        ConfigValidator().validate(Config(runners: [githubRunner(name: "mac-1", privateKeyPath: path, privateKeyCommand: command)])).withoutRunnersSectionWarning
     }
 
     @Test func blockListDecodes() throws {

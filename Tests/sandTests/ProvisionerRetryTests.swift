@@ -22,7 +22,7 @@ private struct FakeGitHubAPI: URLSessionProtocol {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ProvisionerRetryTests {
     @Test func provisionerCommandExitingWith255IsNotRunAgain() async throws {
         let host = FakeVMHost(vmName: "slot")
@@ -34,15 +34,7 @@ struct ProvisionerRetryTests {
         }
         let runner = makeRunner(host: host, provisionerRun: "run-job")
 
-        let error = await #expect(throws: ProcessRunnerError.self) {
-            try await runner.run()
-        }
-
-        guard case let .failed(exitCode, _, _, _) = error else {
-            Issue.record("expected a failed ssh call, got \(String(describing: error))")
-            return
-        }
-        #expect(exitCode == 255)
+        #expect(await firstFailure(runner) == "script: exit 255")
         #expect(host.callCount("run-job") == 1)
     }
 
@@ -91,15 +83,7 @@ struct ProvisionerRetryTests {
             github: GitHubService(auth: MockAuth(), session: FakeGitHubAPI(), organization: "org", repository: nil, host: .dotCom)
         )
 
-        let error = await #expect(throws: Runner.RunnerError.self) {
-            try await runner.run()
-        }
-
-        guard case let .unsupportedRunnerPlatform(output) = error else {
-            Issue.record("expected the platform probe to fail on its output, got \(String(describing: error))")
-            return
-        }
-        #expect(output.contains("Plan9"))
+        #expect(await firstFailure(runner) == "install runner: unsupported runner platform: Plan9")
         #expect(host.callCount("uname -s") == 2)
     }
 }

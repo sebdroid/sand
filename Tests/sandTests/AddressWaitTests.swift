@@ -80,11 +80,11 @@ struct AddressWaitTests {
         }
 
         // A boot run apart, so a test can act while it waits and see a boot that never ends as a failure, not a hang.
-        func start(_ lifecycle: VMLifecycle) -> (task: Task<Void, Never>, ended: Ended) {
+        func start(_ lifecycle: VMLifecycle, attachments: BootAttachments = BootAttachments()) -> (task: Task<Void, Never>, ended: Ended) {
             let ended = Ended()
             let task = Task { [host] in
                 do {
-                    ended.set(.success(try await lifecycle.boot(name: host.vmName, attachments: BootAttachments())))
+                    ended.set(.success(try await lifecycle.boot(name: host.vmName, attachments: attachments)))
                 } catch {
                     ended.set(.failure(error))
                 }
@@ -275,11 +275,7 @@ struct AddressWaitTests {
         // apart from the VM ending.
         boot.host.onIP(wait: 90) { [host = boot.host] _ in
             while !(Task.isCancelled && host.runWaitCancelled(host.vmName)) {
-                if Task.isCancelled {
-                    await Task.yield()
-                } else {
-                    try? await Task.sleep(nanoseconds: 2_000_000)
-                }
+                await pauseIgnoringCancellation(for: .milliseconds(2))
             }
             throw CancellationError()
         }
@@ -299,5 +295,33 @@ struct AddressWaitTests {
         #expect(boot.clock.sleeps.isEmpty)
         #expect(boot.lines.count("[warning]") == 0)
         #expect(!boot.host.isRunning(boot.host.vmName))
+    }
+
+    // With a disk attached, the boot logs how `tart run` ended only once the address wait is over, so a cancel of a
+    // tool cache builder's boot logs it too.
+    @Test func aCancelledBuilderBootStillLogsHowTartRunEnded() async throws {
+        let boot = try Boot()
+        defer { boot.lines.remove() }
+        boot.lookupsTake { _, _ in .zero }
+        boot.host.onIP(wait: 90) { [host = boot.host] _ in
+            while !(Task.isCancelled && host.runWaitCancelled(host.vmName)) {
+                await pauseIgnoringCancellation(for: .milliseconds(2))
+            }
+            throw CancellationError()
+        }
+        let lifecycle = boot.lifecycle()
+        await lifecycle.coordinator.activate(name: boot.host.vmName, started: false)
+        let (task, ended) = boot.start(lifecycle, attachments: BootAttachments(builderDisk: "/private/tmp/cache.new-x.img"))
+        try await waitUntil("the lookup") { boot.lookups.arguments.count == 1 }
+        #expect(boot.lines.count("tart run for \(boot.host.vmName) exited") == 0)
+
+        task.cancel()
+
+        try await waitUntil("the boot to end") { ended.result != nil }
+        guard case .failure(let error) = ended.result, error is CancellationError else {
+            Issue.record("expected the boot to end cancelled, got \(String(describing: ended.result))")
+            return
+        }
+        try await waitUntil("the exit of tart run to be logged") { boot.lines.count("tart run for \(boot.host.vmName) exited") == 1 }
     }
 }

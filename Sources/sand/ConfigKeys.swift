@@ -2,14 +2,20 @@ import Foundation
 import Yams
 
 // Decoding ignores keys it does not know, so a mistyped key would silently fall back to its default.
-// This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types,
-// and warnings at the top level and anywhere in runners entries, so files that load today keep loading.
+// This walks the raw YAML instead: unknown keys are errors in the sections that resolve runner types and in host,
+// where a typo would turn a limit off, and warnings at the top level and anywhere in runners entries, so files that
+// load today keep loading.
 indirect enum ConfigKeys: Sendable {
     case map([String: ConfigKeys])
+    // A map whose keys are the operator's own names, such as environment variables, each value checked against one schema.
+    case dictionary(ConfigKeys)
     case list(ConfigKeys)
     case value
+    // A key sand no longer reads: an error wherever it is written, with what replaced it. {path} in the message
+    // becomes the key's path, for keys under a map of the operator's own names.
+    case retired(String)
 
-    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "pollInterval"]
+    static let topLevel = ["runners", "defaults", "runnerTypes", "github", "script", "pollInterval", "host", "toolCaches"]
 
     static let vm = ConfigKeys.map([
         "source": .map(["type": .value, "image": .value, "name": .value, "refresh": .value]),
@@ -21,7 +27,13 @@ indirect enum ConfigKeys: Sendable {
             "audio": .value,
         ]),
         "mounts": .list(.map(["host": .value, "name": .value, "mode": .value])),
-        "cache": .map(["host": .value, "name": .value, "share": .value, "shareLayout": .value]),
+        "cache": .map([
+            "host": .value,
+            "name": .value,
+            "share": .retired("vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+            "shareLayout": .retired("vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
+        ]),
+        "runnerCache": .value,
         "run": .map([
             "noGraphics": .value,
             "noClipboard": .value,
@@ -41,7 +53,34 @@ indirect enum ConfigKeys: Sendable {
             "verify": .value,
             "agentTimeout": .value,
         ]),
-        "toolCache": .map(["image": .value, "enabled": .value]),
+        "toolCache": .retired("vm.toolCache is now a toolCaches entry keyed by its name; list the name in vm.toolCaches, or rely on the built-in github cache"),
+        "toolCaches": .value,
+    ])
+
+    // env and commands are the operator's own names, and the tool names are free keys too; the validator checks them.
+    static let toolCache = ConfigKeys.map([
+        "from": .value,
+        "tools": .map(["add": .value, "remove": .value]),
+        "actions": .map([
+            "add": .value,
+            "remove": .value,
+            "dotComTokenPath": .retired("{path} is now host.caches.dotComTokenPath"),
+        ]),
+        "steps": .list(.map(["uses": .value, "with": .value])),
+        "script": .value,
+        "env": .value,
+        "commands": .value,
+        "refresh": .value,
+        "buildTimeout": .value,
+        "image": .value,
+    ])
+
+    // Each resource is a map of its limits or the word unlimited. Keys for more than limits can sit beside them.
+    static let host = ConfigKeys.map([
+        "memory": .map(["use": .value, "reserve": .value, "liveCheck": .value]),
+        "cores": .map(["use": .value, "reserve": .value]),
+        "disk": .map(["use": .value, "reserve": .value]),
+        "caches": .map(["runner": .value, "tools": .value, "dotComTokenPath": .value]),
     ])
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
@@ -78,6 +117,8 @@ indirect enum ConfigKeys: Sendable {
             "warm": .value,
             "maxRunners": .value,
             "idleTimeout": .value,
+            "parkAfter": .value,
+            "parkFor": .value,
         ])
     }
 
@@ -88,10 +129,13 @@ indirect enum ConfigKeys: Sendable {
         "healthCheck": healthCheck,
         "extraLabels": .value,
         "idleTimeout": .value,
+        "parkAfter": .value,
+        "parkFor": .value,
     ])
 
     static let runnerType = ConfigKeys.map([
         "name": .value,
+        "runnerName": .value,
         "vm": vm,
         "preRun": .value,
         "postRun": .value,
@@ -99,6 +143,18 @@ indirect enum ConfigKeys: Sendable {
         "extraLabels": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
+        "stopAfter": .value,
+        "parkAfter": .value,
+        "parkFor": .value,
+    ])
+
+    static let scriptEntry = ConfigKeys.map([
+        "name": .value,
+        "runnerType": .value,
+        "run": .value,
+        "warm": .value,
+        "secrets": .dictionary(.map(["path": .value, "command": .value])),
+        "drain": .value,
     ])
 
     // overrides lines are checked on their own, so their messages can name the line and its type.
@@ -129,6 +185,7 @@ indirect enum ConfigKeys: Sendable {
         "warm": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
+        "registration": .value,
     ])
 
     static func issues(yaml: String) -> [ConfigValidationIssue] {
@@ -153,6 +210,8 @@ indirect enum ConfigKeys: Sendable {
                 }
             case "defaults":
                 issues += check(value, defaults, label: "defaults", severity: .error)
+            case "host":
+                issues += check(value, host, label: nil, severity: .error, path: "host")
             case "runnerTypes":
                 for (index, node) in items(value).enumerated() {
                     let label = scalar(node, "name").map { "runnerType \($0)" } ?? "runnerTypes[\(index)]"
@@ -169,6 +228,17 @@ indirect enum ConfigKeys: Sendable {
                         issues += check(line, override, label: "\(label): overrides[\(lineIndex)]\(type)", severity: .error)
                     }
                 }
+            case "script":
+                for (index, node) in items(value).enumerated() {
+                    let label = scalar(node, "name").map { "script \($0)" } ?? "script[\(index)]"
+                    issues += check(node, scriptEntry, label: label, severity: .error)
+                }
+            case "toolCaches":
+                if value.sequence != nil {
+                    issues.append(.init(severity: .error, message: "toolCaches is now a map keyed by the cache's name: write <name>: { ... }"))
+                } else {
+                    issues += check(value, .dictionary(toolCache), label: nil, severity: .error, path: "toolCaches")
+                }
             default:
                 break
             }
@@ -176,13 +246,21 @@ indirect enum ConfigKeys: Sendable {
         return issues
     }
 
-    private static func check(_ node: Node, _ schema: ConfigKeys, label: String, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
+    private static func check(_ node: Node, _ schema: ConfigKeys, label: String?, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
         switch schema {
         case .value:
             return []
+        case let .retired(text):
+            let message = text.replacingOccurrences(of: "{path}", with: path)
+            return [.init(severity: .error, message: label.map { "\($0): \(message)" } ?? message)]
         case let .list(element):
             return items(node).enumerated().flatMap { index, item in
                 check(item, element, label: label, severity: severity, path: "\(path)[\(index)]")
+            }
+        case let .dictionary(element):
+            let prefix = path.isEmpty ? "" : "\(path)."
+            return (pairs(node) ?? []).flatMap { key, value in
+                check(value, element, label: label, severity: severity, path: prefix + key)
             }
         case let .map(known):
             guard let entries = pairs(node) else {

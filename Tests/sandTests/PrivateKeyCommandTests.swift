@@ -26,6 +26,22 @@ private func waitUntilGone(_ pid: pid_t, sourceLocation: SourceLocation = #_sour
     try await waitUntil("process \(pid) to be gone", every: .milliseconds(10), sourceLocation: sourceLocation) { kill(pid, 0) != 0 }
 }
 
+// Counted from when the command has started, so a slow spawn on a busy machine is not counted, and well inside the
+// suite's time limit.
+private let stoppedWithin: Duration = .seconds(90)
+
+private func timedFromStart<T: Sendable>(
+    until started: @escaping @Sendable () -> Bool,
+    sourceLocation: SourceLocation = #_sourceLocation,
+    _ command: @escaping @Sendable () async -> T
+) async throws -> (result: T, took: Duration) {
+    let task = Task { await command() }
+    try await waitUntil("the command to start", every: .milliseconds(10), sourceLocation: sourceLocation, started)
+    let begun = ContinuousClock.now
+    let result = await task.value
+    return (result, ContinuousClock.now - begun)
+}
+
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct PrivateKeyCommandTests {
     @Test func keyFromACommandSignsATokenThatVerifies() async throws {
         let key = try generateRSAKey()
@@ -114,11 +130,12 @@ private func waitUntilGone(_ pid: pid_t, sourceLocation: SourceLocation = #_sour
     @Test func timeLimitStopsTheWholeProcessGroup() async throws {
         let pidFile = try writeTempFile(contents: "", suffix: ".pid")
         let runner = PrivateKeyCommand(timeLimit: 2, killGrace: 1)
-        let started = ContinuousClock.now
-        let error = await loadError(["/bin/sh", "-c", "/bin/sleep 600 & echo $! > \"$1\"; wait", "sh", pidFile.path], runner: runner)
+        let (error, took) = try await timedFromStart(until: { (try? Data(contentsOf: pidFile))?.isEmpty == false }) {
+            await loadError(["/bin/sh", "-c", "/bin/sleep 600 & echo $! > \"$1\"; wait", "sh", pidFile.path], runner: runner)
+        }
         #expect(error == .timedOut(program: "/bin/sh", seconds: 2))
         #expect(error?.description == "/bin/sh did not finish within 2s and was stopped")
-        #expect(ContinuousClock.now - started < .seconds(60))
+        #expect(took < stoppedWithin)
         let pid = try #require(pid_t(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         try await waitUntilGone(pid)
     }
@@ -126,11 +143,11 @@ private func waitUntilGone(_ pid: pid_t, sourceLocation: SourceLocation = #_sour
     @Test func commandThatIgnoresSIGTERMIsKilledAfterTheGrace() async throws {
         let trapped = try TemporaryFolders.make("trap").appendingPathComponent("set").path
         let runner = PrivateKeyCommand(timeLimit: 1, killGrace: 0.3)
-        let started = ContinuousClock.now
-        let error = await loadError(["/bin/sh", "-c", "trap '' TERM; : > \"$1\"; /bin/sleep 300", "sh", trapped], runner: runner)
-        #expect(FileManager.default.fileExists(atPath: trapped))
+        let (error, took) = try await timedFromStart(until: { FileManager.default.fileExists(atPath: trapped) }) {
+            await loadError(["/bin/sh", "-c", "trap '' TERM; : > \"$1\"; /bin/sleep 300", "sh", trapped], runner: runner)
+        }
         #expect(error == .timedOut(program: "/bin/sh", seconds: 1))
-        #expect(ContinuousClock.now - started < .seconds(60))
+        #expect(took < stoppedWithin)
         #expect(PrivateKeyCommand.defaultTimeLimit == 60)
         #expect(GitHubAppKeyError.timedOut(program: "/usr/local/bin/aws", seconds: 60).description == "/usr/local/bin/aws did not finish within 60s and was stopped")
     }
@@ -151,10 +168,10 @@ private func waitUntilGone(_ pid: pid_t, sourceLocation: SourceLocation = #_sour
             try await runCommand(["/bin/sh", "-c", ": > \"$1\"; exec /bin/sleep 600", "sh", marker], runner: PrivateKeyCommand(killGrace: 1))
         }
         try await waitUntil("the command to start", every: .milliseconds(10)) { FileManager.default.fileExists(atPath: marker) }
-        let started = ContinuousClock.now
+        let begun = ContinuousClock.now
         task.cancel()
         let result = await task.result
-        #expect(ContinuousClock.now - started < .seconds(60))
+        #expect(ContinuousClock.now - begun < stoppedWithin)
         #expect(throws: GitHubAppKeyError.cancelled(program: "/bin/sh")) { try result.get() }
     }
 

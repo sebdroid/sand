@@ -40,4 +40,30 @@ struct SizingExampleConfigTests {
         let guide = try String(contentsOf: Self.guide, encoding: .utf8)
         #expect(guide.contains("| All guests | \(memory.reduce(0, +)) MiB | \(cores.reduce(0, +)) | 180 GB |"))
     }
+
+    @Test func theExampleFitsA24GBMacWithTheDefaultReserveAtOnePointZeroFiveTimesEachVM() throws {
+        let config = try Config.load(path: Self.fixture.path)
+        let limit = try #require(config.memoryLimit(on: HostFacts(physicalMb: 24576)))
+        let plan = MemoryPlan(config: config, detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")), limit: limit)
+
+        #expect(config.host == nil)
+        #expect(plan.budgetMb == 22528)
+        #expect(plan.mostAtOnce == 2 * 2151 + 2 * 6452)
+        #expect(plan.mostAtOnce <= plan.budgetMb)
+        #expect(plan.issues.isEmpty)
+    }
+
+    @Test func aScriptEntryOnTheExampleAddsItsTypesSizeOutsideTheTypesCap() throws {
+        let yaml = try String(contentsOf: Self.fixture, encoding: .utf8).replacingOccurrences(of: "    runnerGroup: sand\n", with: "    runnerGroup: sand\n    offers: [ubuntu, macos-26]\n")
+            + "\nscript:\n  - { name: pool, runnerType: ubuntu, run: x }\n"
+        let config = try Config.load(data: Data(yaml.utf8))
+        let limit = try #require(config.memoryLimit(on: HostFacts(physicalMb: 24576)))
+        let plan = MemoryPlan(config: config, detector: GuestOSDetector(tartHome: TemporaryFolders.path("tart")), limit: limit)
+
+        #expect(plan.warm.map(\.name) == ["pool-1"])
+        #expect(plan.mostAtOnce == 3 * 2151 + 2 * 6452)
+        #expect(plan.onDemand.map(\.count) == [2, 2])
+        let guide = try String(contentsOf: Self.guide, encoding: .utf8)
+        #expect(guide.contains("Each warm VM of a `script` entry adds its runner type's sizes on top, outside the type's `maxRunners`."))
+    }
 }

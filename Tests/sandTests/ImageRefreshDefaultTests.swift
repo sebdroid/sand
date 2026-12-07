@@ -59,28 +59,28 @@ private func oci(refresh: String?) -> Config.VMSource {
 }
 
 private func runner(_ name: String, _ source: Config.VMSource) -> Config.RunnerConfig {
-    let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     return Config.RunnerConfig(name: name, vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
 }
 
 private func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
-    ConfigValidator().validate(Config(runners: runners))
+    ConfigValidator().validate(Config(runners: runners)).withoutRunnersSectionWarning
 }
 
 private func firstRunCommands(source: Config.VMSource) async -> [[String]] {
     let fake = RecordingTart(cached: [image])
     let tart = Tart(processRunner: fake, logger: quiet)
     let imageRefresh = ImageRefreshCoordinator(sources: [source])
+    let ending = firstFailureParking("slot", stopAfter: 1)
     let slot = Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(), config: runner("slot", source),
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-        imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil
+        imageRefresh: imageRefresh?.refreshes(source) == true ? imageRefresh : nil,
+        parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
-    await #expect(throws: RecordingTart.Failure.clone) {
-        try await slot.run()
-    }
+    #expect(await firstFailure(slot)?.hasPrefix("clone: ") == true)
     return await fake.calls
 }
 

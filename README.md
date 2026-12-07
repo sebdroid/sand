@@ -89,8 +89,8 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | --- | --- |
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
-| `sand run --only <name>` | Serves only the named runner type. Repeat it to name more. |
-| `sand prepare` | Checks the config and pulls the missing images it names without booting a VM. It takes `--only` as `run` does. |
+| `sand run --only <name>` | Serves only the named runner type or script entry. Repeat it to name more. |
+| `sand prepare` | Checks the config, pulls the missing images it names, then builds the tool caches the config needs while no `sand run` serves on this Mac. It boots only tool cache builders and short facts VMs. It takes `--only` as `run` does, and `--no-tool-caches` to only pull. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
@@ -105,7 +105,8 @@ Every command takes `--config <path>`. Without it, sand looks for the config in 
 | 0 | Success, including a `run` that drained to a stop, or that was stopped by SIGTERM or SIGINT while no job was running, once the stop finished. |
 | 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
-| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 75 | `prepare` left builds or pulls: a `sand run` serves or waits to serve, the macOS slots are full, running VMs leave a Linux builder no room in the host budget, or a pull would leave less than `host.disk.reserve` free. |
+| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use, or a secret of a script entry. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
 | 128 + N | Stopped by signal N while a job was running, while sand was still starting, during `prepare`, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 
 On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub registrations before it exits. It gives up on the cleanup after 45 seconds, and one more signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
@@ -119,8 +120,9 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/sand.yml`. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
-| Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, and the files a reload hands over | `~/.local/state/sand/` |
-| Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `vm.cache.host` names |
+| Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, what sand learned about each image, the tool cache build locks and failed attempts, and whether this Mac can suspend a builder | `~/.local/state/sand/` |
+| Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `host.caches.runner` names |
+| The tool cache images that sand builds, their `.lock.json` and their downloads | `~/.cache/sand/tool-cache/<name>/`, or `host.caches.tools` |
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
@@ -157,7 +159,7 @@ To write the log to a file as well, pass `--log-file <path>` or set `SAND_LOG_FI
 > [!WARNING]
 > Only a sand whose `sand run --help` lists `--watch-config` can reload. An older sand stops at once on SIGHUP, and the jobs it was running are lost.
 
-With `--watch-config`, sand checks the config file every 5 seconds and reloads when its content changes:
+With `--watch-config`, sand checks the config file every 5 seconds and reloads when a change to it changes what sand serves:
 
 ```sh
 sand run --watch-config
@@ -167,7 +169,7 @@ SIGHUP makes sand reload once, even when the file has not changed, which is how 
 
 sand first checks the new config the way a start would, and if the check fails, it logs why and keeps serving the config it has. Unlike a start, a reload refuses a config with a key sand does not know, so while the running config has one, every reload is refused until you fix it.
 
-When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. The command line and environment stay as sand started with them, so changing those needs a full restart. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
+When the check passes, sand takes no new jobs, lets running jobs finish and restarts itself in the same process, while queued jobs wait. Changing a runner type, a `github` or `script` entry, `pollInterval` or the `host` section, even only moving an entry, changes what sand serves. A change that serves the same, such as a new comment, applies at once without a restart, unless a newer sand is installed at the same path, and sand takes in place any GitHub App key or `script` secret that its check read anew. The command line and environment stay as sand started with them, so changing those needs a full restart. A tool cache build that the new config still wants is suspended for the restarted sand to resume. When the new config's warm runners need its slot, sand stops it part way instead, also when it is already suspended, and picks it up later, and when it cannot be suspended now, sand keeps serving until the build ends, and SIGHUP stops the build part way and reloads at once. [How sand works](docs/how-sand-works.md#reloading-the-config) covers the edge cases.
 
 ## Draining to a stop
 
@@ -182,15 +184,15 @@ These are the ways to end or change a running sand:
 | --- | --- | --- |
 | Drain to a stop | SIGUSR1, or the first SIGINT (Control-C) | Finishes, and then sand stops its VMs and exits 0, or under launchd waits and serves nothing |
 | Reload | SIGHUP, or a changed config with `--watch-config` | Finishes, and then sand restarts itself on the config |
-| Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running |
+| Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running. A script entry's command always counts as a running job |
 | Quit | SIGQUIT (Control-\\) | Goes on in its VM. sand exits 131 at once without cleaning up |
-| Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM |
+| Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM, except a script entry's VM, which it removes at once |
 
 sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts while the file is there, after a crash or a reboot, drains at once and serves nothing. A sand started from a terminal deletes the file by itself. Under launchd, Drain to a stop in [docs/signed-in-mac.md](docs/signed-in-mac.md#drain-to-a-stop) and [docs/headless-mac.md](docs/headless-mac.md#drain-to-a-stop), and `--phase stop` in [docs/ec2-mac.md](docs/ec2-mac.md#changing-a-running-host), send the signal and delete the file before sand starts again. [How sand works](docs/how-sand-works.md#draining-to-a-stop) covers the log lines and the edge cases.
 
 ## Configuration
 
-The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. A config written before runner types keeps working, and [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it to them.
 
 ### VM source
 
@@ -215,7 +217,7 @@ vm:
     name: expo-runner
 ```
 
-`vm.guest` is `macos` or `linux`. Without it, sand reads the guest from the configuration that Tart keeps for the image or VM. A Mac runs at most two macOS VMs at a time, so further macOS VMs wait for a free slot, and sand counts a VM whose guest it cannot tell as macOS.
+`vm.guest` is `macos` or `linux`. Without it, sand reads the guest from the configuration that Tart keeps for the image or VM. A Mac runs at most two macOS VMs at a time, so further macOS VMs wait for a free slot, and sand counts a VM whose guest it cannot tell as macOS. A config that keeps more than two VMs warm that are known to boot macOS is an error.
 
 ### GitHub App
 
@@ -235,6 +237,10 @@ When registering the App, the **minimum required permissions** are each of these
 - Repository permission `Actions`: read-only, to be able to read the queue of waiting jobs. Every route that boots VMs on demand needs it, and a runner type boots its VMs on demand unless an override keeps them warm.
 - Organization permission `Self-hosted runners`: read and write, to be able to register a runner for each VM in an organization listed under `organizations`, remove the runner when the VM goes, and look up its runner group. It covers the whole organization, whatever repositories the App is installed on.
 - Repository permission `Administration`: read and write, to be able to do the same for a repository listed under `repositories`.
+
+When a tool cache's `actions.add` names an action in a private repository that the App is installed on, the App also needs:
+
+- Repository permission `Contents`: read-only, to be able to download that action into the tool cache.
 
 `sand doctor --jobs` asks for `Actions` even when every route keeps its VMs warm. GitHub adds the repository permission `Metadata` (read-only) by itself.
 
@@ -274,7 +280,6 @@ Define each kind of VM once under `runnerTypes` and each GitHub server once unde
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
-    cache: { host: ~/.cache/sand/actions-runner }
   healthCheck:
     command: pgrep -fl /Users/admin/actions-runner/run.sh
 
@@ -307,11 +312,11 @@ github:
       - { runnerType: macos-15, organizations: [ios], warm: 1 }
 ```
 
-Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
+Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. A type that a `script` entry uses is the exception: a server offers it only when its `offers` lists it. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
 
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
-`sand validate` prints every route with its targets, labels, warm VMs and caps. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+`sand validate` prints every route with its targets, labels, warm VMs, caps and memory. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
 
 ### Health check
 
@@ -325,6 +330,33 @@ healthCheck:
 ```
 
 Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
+
+A runner type whose VMs fail three times in a row is parked until the config is reloaded or sand restarts, and `sand doctor` shows it. [How sand works](docs/how-sand-works.md#parked-runner-types) says what counts and how `parkAfter` and `parkFor` change it.
+
+### Agents of other CI systems
+
+A `script` entry keeps fresh VMs of a runner type running your own command over SSH in place of an Actions runner. When the command exits, sand throws the VM away and boots a new one. With an agent that takes one job and exits, such as Buildkite's, sand becomes a pool of clean VMs for that CI system:
+
+```yaml
+runnerTypes:
+  - name: buildkite-mac
+    vm:
+      source: { type: oci, image: ghcr.io/my-org/macos-buildkite:latest }
+      guest: macos
+
+script:
+  - name: buildkite
+    runnerType: buildkite-mac
+    warm: 2
+    secrets:
+      BUILDKITE_AGENT_TOKEN: { path: ~/.config/sand/buildkite-token }
+    run: exec buildkite-agent start --disconnect-after-job --name "$SAND_VM_NAME" --build-path "$HOME/builds" --tags queue=mac
+    drain: pkill -TERM -f '^buildkite-agent start'
+```
+
+`warm` is how many VMs run the command at once, here `buildkite-1` and `buildkite-2`, and the image needs the agent installed with its service off. Each secret is read on the Mac from a file, or from a `command` as the App key can be, and reaches the command as an environment variable without appearing in a command line or the log. `drain` runs in the VM when sand drains or reloads, until it exits 0, so that the agent finishes its job first.
+
+Set `stopAfter: 50` on the runner type to stop its warm VMs after 50 runs, and sand exits 0 once nothing else is left to serve. A run is one VM whose command exited, not one job. No server may boot such a type on demand, so keep it out of each server's `offers`. [How sand works](docs/how-sand-works.md#script-entries) covers failures, stops and the agent's side.
 
 ### On-demand runners
 
@@ -341,30 +373,54 @@ sand records its on-demand VMs in `~/.local/state/sand/on-demand.json`, so a sec
 
 While sand keeps a VM, warm or on demand, because GitHub calls its runner busy or cannot be reached, it logs how long it has waited every 10 minutes, and from 6 hours on, GitHub's default job timeout, it also warns once an hour and names `tart delete <vm>`.
 
+### Host limits
+
+sand boots a VM only when its memory, cores and disk fit what this Mac can spare, warm VMs, `script` entries' VMs and the tool cache builder included. A job that does not fit waits in GitHub's queue, and the log names the limit.
+
+```yaml
+host:
+  memory: { use: 20GB, reserve: 2GB, liveCheck: all }
+  cores: { reserve: 2 }
+  disk: { reserve: 5GB }
+```
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `host.memory.use` | The most memory sand's VMs are given together, as a size such as `20GB` or a share such as `85%`. | None |
+| `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `2GB` |
+| `host.memory.liveCheck` | Which boots check what macOS and other apps use now: `all`, `onDemand` or `off`. | `all` |
+| `host.cores.use`, `host.cores.reserve` | The same for cores, as whole numbers or shares. | None |
+| `host.disk.use` | The most disk sand's images, VMs and caches take. A Linux VM's tool caches are not counted yet. | None |
+| `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `5GB` |
+
+A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`. `host.memory: unlimited` turns the limit off, and `unlimited` does the same for cores and disk. With the defaults, a 24 GB Mac runs two macOS guests of 8 GB but not a 4 GB Linux guest beside them, and a 16 GB Mac runs one. `sand doctor` shows how many of each type fit. To choose the limits, read [Sizing runners and hosts](docs/sizing.md#host-limits).
+
 ### Checking the job queue
 
 `sand doctor --jobs` reads each server's queue once, the way `sand run` does, and changes nothing on GitHub. It prints each App installation's permissions next to the ones sand needs, and each queued job with the route it would get or the reason it gets none. It exits 1 when a server cannot be reached or an installation is missing, suspended or short of a permission, but not for a job that no route matches, because other runners' jobs share the queue. It also warns when one round through the watched repositories takes longer than five minutes, because a queued job can wait that long before sand sees it.
 
 ### Runner download and cache
 
-sand downloads the Actions runner on the Mac, checks it against the SHA-256 digest that GitHub publishes for the release, and copies it into each VM over `scp`, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
+sand downloads the Actions runner on the Mac and checks it against the SHA-256 digest that GitHub publishes for the release, so a job never gets write access to the runner that later VMs use. It looks for a new release once a day.
 
-The cache is `vm.cache.host`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached.
+The cache is one folder for the whole Mac, `host.caches.runner`, which defaults to `~/.cache/sand/actions-runner`. sand keeps the three newest versions for each platform there and uses the newest one when GitHub cannot be reached. For one release, `vm.cache.host` still names it, with a warning, as long as every VM gives the same folder.
+
+```yaml
+host:
+  caches:
+    runner: ~/.cache/sand/actions-runner
+```
 
 #### Sharing the unpacked runner
 
-With `vm.cache.share`, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder, instead of copying the archive in and unpacking it there:
+By default, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder on a mount tag of its own, instead of copying the archive in and unpacking it there, so the runner starts listening sooner. `vm.runnerCache` sets it for a runner type:
 
 ```yaml
 vm:
-  guest: macos
-  cache:
-    host: ~/.cache/sand/actions-runner
-    share: true
-    shareLayout: links   # links (the default), mixed or copy
+  runnerCache: linked   # linked (the default), copy or false
 ```
 
-The runner then starts listening sooner, most of all with the default `links` layout. The share needs `vm.guest`, so that sand knows the guest before it boots, and a Linux guest also needs virtiofs and passwordless `sudo`. A macOS VM with a writable `vm.mounts` folder gets no share. Whenever the share cannot be used, sand copies the runner in as before and logs a warning that starts with `vm.cache.share:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes each layout, what the guest needs and what testing measured.
+With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. With `false`, the Mac keeps no runner for that type: each VM downloads it from github.com and checks it against the SHA-256 digest sand looked up, so guests must reach github.com and release-assets.githubusercontent.com. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. If a guest cannot mount the runner cache, sand uses the shared folder on the default tag or copies the runner in, and after two boots in a row fail the same way because of the image, remembers that for a week or until the image or sand changes. A VM with a writable `vm.mounts` folder gets the copy rather than the default tag. Each such line in the log starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes the mount, the fallback and what testing measured.
 
 ### SSH host keys and logins
 
@@ -381,7 +437,7 @@ vm:
     agentTimeout: 2m  # the default; how long sand waits for the agent and for each setup step
 ```
 
-With `auto`, sand turns password login off inside each VM once the login key works, and from then on connects only with that key and checks the pinned host key. When the image has no agent, or the agent's user has no passwordless `sudo`, sand logs one warning and runs that VM with the password as before, after waiting up to `agentTimeout` for the agent. For such an image, set `verify: off`. `required` removes a VM that cannot be verified instead of falling back. A VM that presents another host key during a job gets no new connection from sand, and is removed once GitHub lets its runner go, not at once.
+With `auto`, sand turns password login off inside each VM once the login key works, and from then on connects only with that key and checks the pinned host key. When the image has no agent, or the agent's user has no passwordless `sudo`, sand logs one warning and runs that VM with the password as before, after waiting up to `agentTimeout` for the agent. For such an image, set `verify: off`. A VM that Tart does not report as running once the agent wait is over is removed instead, since its address may be left over from an earlier VM. `required` removes a VM that cannot be verified instead of falling back. A VM that presents another host key during a job gets no new connection from sand, and is removed once GitHub lets its runner go, not at once.
 
 > [!WARNING]
 > Until the setup turns password login off, a VM accepts the image's password from anything that can reach it, and on the Cirrus Labs images that user has passwordless `sudo`. Only an image built with password login off closes that window.
@@ -443,11 +499,13 @@ github:
   - { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem, organizations: [my-org] }
 ```
 
-In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `vm.cache.host`, because a job could then replace the runner that later VMs use. With `vm.cache.share` on, that is an error, and so is a writable mount inside the cache.
+In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A mount without `mode` is read-write, so later jobs see the files that earlier jobs leave there, and `sand validate` warns about it. It also warns when a writable mount contains the runner cache in `host.caches.runner`, because a job could then replace the runner that later VMs use. With `vm.runnerCache: linked`, the default, that is an error, and so is a writable mount inside the cache.
 
 ### Caching
 
-Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. Tools are different: every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a folder of tools read-only and copy it in before the runner starts:
+Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. sand keeps two caches. The [runner cache](#runner-download-and-cache) is the Actions runner itself, which every VM takes unless you turn it off. A tool cache is a disk image of the tools and action archives that jobs set up, either GitHub's list, built in as `github`, or one you define. sand builds it while the Mac is idle and gives each VM its own copy-on-write clone. Each runner type takes the tool caches its `vm.toolCaches` lists, or `github` when it sets no list.
+
+Where you would rather share a folder of tools yourself, mount it read-only and copy it in before the runner starts:
 
 ```yaml
 runnerTypes:
@@ -471,17 +529,41 @@ github:
 
 #### Tool cache disk
 
-A tool cache disk gives every macOS VM a set of tools and action archives without that copy. sand clones a disk image for each VM, attaches the clone, and links what is on it into the guest's tool cache before the job starts, so the setup actions find their tools there:
+Tool caches are defined once under `toolCaches`, keyed by name, and a runner type takes them with `vm.toolCaches`. Each has one image for macOS VMs and one for each Ubuntu version your Linux VMs run, and sand links what is on a VM's copy into its tool cache before the job. The built-in `github` holds the tools and action archives that GitHub puts on its own runners:
 
 ```yaml
+toolCaches:
+  github:                                    # built in: GitHub's own list, in ~/.cache/sand/tool-cache/github/
+    tools: { add: { python: ["3.10.*"] } }   # on top of GitHub's own list; remove takes tools out
+    actions: { add: ["ruby/setup-ruby@v1"] } # action archives on top of GitHub's own
+    refresh: 7d                              # how often sand checks GitHub's list again, or never
 defaults:
   vm:
-    toolCache:
-      image: ~/.cache/sand/tool-cache.img   # a disk image with one APFS volume named SandToolCache
-      enabled: true                         # on when image is set; false turns it off for a type
+    toolCaches: [github]
 ```
 
-A job writes only to its own VM's clone, which goes with the VM, so no job can change what the next one gets. Every job can read everything on the image, though, so put nothing there that some repository using the runners may not see. The image has to be on the same volume as `~/.tart`, because sand clones it without copying it, and while the image is missing, VMs boot without it. Linux guests are not covered. With the disk attached, the Tart guest agent does not grow the guest's own disk at boot, so the guest keeps its image's disk size, even when `diskSizeGb` is larger. sand does not build the image yet, and [How sand works](docs/how-sand-works.md#the-tool-cache-disk) says how to make one.
+Write `github: false` under `toolCaches` to turn the built-in off. A cache of your own is built the same way, from the Python, Node, Go and Ruby versions in `tools.add` and the actions in `actions.add`. It starts empty, so it holds only what you list.
+
+sand builds a cache only while the Mac is idle, and never in a warm runner's place. Apart from the case of `steps` and `script` below, a running build is never ended for a job. When a job needs its place, sand suspends the build if this Mac has shown it can for that kind of builder, and resumes it once the Mac is idle again, or stops a macOS build part way when Apple's limit still refuses the job's VM (a cache with `steps` or a `script` then starts again from an empty image); otherwise the job waits for the build to end, at most the cache's `buildTimeout` (90 minutes by default), so on a busy Mac you may lower it. A build may be suspended as often as jobs need its place, and one suspended for more than 24 hours in all is ended and tried again later. Suspending a builder needs passwordless sudo in its image, which sand uses after a resume to check its address, clock and shared folder. If your warm runners hold both macOS slots, or leave a Linux builder no memory or cores in the host budget, sand cannot build that image while it serves, and says so: stop sand, run `sand prepare` and start sand again. VMs that boot before the image exists run without it. Delete the image to have sand build it again. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `steps`, `script` or by hand, that some repository using the runners may not see.
+
+For a tool GitHub publishes no build for, such as Java, .NET or the Android SDK, fill a cache with its setup action, written as in a workflow, or with a `script`. sand runs JavaScript actions only, with the runner's own Node, and never in a job; pin a 40-hex sha to keep an action fixed. Use `tools` for Python and Ruby on macOS: their setup actions install outside the cache. A cache for .NET, where `${volume}` is the cache's mount point:
+
+```yaml
+toolCaches:
+  dotnet:
+    steps: [{ uses: actions/setup-dotnet@v6.1.0, with: { dotnet-version: 8.0.x } }]
+    env: { DOTNET_INSTALL_DIR: "${volume}/dotnet", DOTNET_CHECK_LATEST: "false" }
+    commands: { dotnet: "${volume}/dotnet/dotnet" }
+defaults:
+  vm:
+    toolCaches: [github, dotnet]
+```
+
+A job's own `setup-dotnet` step then finds the SDK there and skips the download. What the steps add to PATH or the environment while building never reaches a job: sand prints what they asked for after each build and suggests lines for tool locations such as `DOTNET_ROOT`. The `script` runs after the steps, with what they added. sand then seals the image in a fresh builder that runs neither and is never suspended: a job that needs its place stops it, and the next build seals the image again without running them. A download does not survive a pause, so while the steps or script run, sand suspends the build only at a moment when they hold no network connection, and after a minute without one stops it part way, to start again from an empty image. `sand prepare` builds such a cache with no job in the way. A token in `host.caches.dotComTokenPath` reaches builder VMs that run steps, so use a fine-grained token with no permissions, and since every action of a build runs as one user with sudo, keep in one cache only steps you trust alike.
+
+A VM that takes several caches gets a clone of each, and when two hold the same tool version the guest image's own wins, then the cache listed first, so list a cache you trust less after the others. A cache gives jobs only the tool versions its build recorded, the `env` you write for it and the `commands` you name in it, which sand adds at the end of PATH, so a program the image already has wins. A cache's `env` cannot set names that change how the runner, shells or programs start, such as `NODE_OPTIONS`, `BASH_ENV` or `DYLD_*`, and proxy and certificate names get a warning. With a cache attached, sand grows a macOS guest's disk before the job in place of Tart's agent, which needs passwordless sudo in the image; the default `github` cache is left off images without it, or whose disk cannot grow. A Linux VM gets a cache, mounted at `/mnt/sand-tool-cache/<name>`, only once a boot of its image has shown Ubuntu with passwordless sudo, which the mount needs. `sand validate` and `sand doctor` say which Ubuntu image each Linux type takes, or why it boots without one.
+
+If you would rather make the image yourself for macOS VMs, set a cache's `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
 
 ## Caveats
 
@@ -497,10 +579,12 @@ These files are kept in the repository. The tests check that a page that shows o
 | --- | --- | --- |
 | `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
 | `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
+| `fixtures/sample_script_config.yml` | The script entry example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
+| `fixtures/moving-from-runners/` | Each kind of entry of the older form beside the same setup in runner types | `docs/moving-from-runners.md` |
 | `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
 | `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | `docs/headless-mac.md` |
 | `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |

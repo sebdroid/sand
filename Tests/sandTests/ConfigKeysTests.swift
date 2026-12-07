@@ -111,6 +111,31 @@ struct ConfigKeysTests {
         ])
     }
 
+    @Test func aRunnerTypesRunnerNameIsAKnownKey() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, runnerName: ec2-1-mac, vm: { source: { type: local, name: golden } } }
+          - { name: box, runnername: ec2-1-box, vm: { source: { type: local, name: golden } } }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "runnerType box: unknown key 'runnername'; did you mean 'runnerName'?"),
+        ])
+    }
+
+    @Test func anOverridesLinesRegistrationIsAKnownKey() throws {
+        let yaml = """
+        github:
+          - name: work
+            appId: 42
+            overrides:
+              - { runnerType: mac, warm: 1, registration: token }
+              - { runnerType: box, warm: 1, registraton: token }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "github work: overrides[1] (box): unknown key 'registraton'; did you mean 'registration'?"),
+        ])
+    }
+
     @Test func mergedAnchorKeysCountAsWritten() throws {
         let yaml = runner + """
 
@@ -164,53 +189,65 @@ struct ConfigKeysTests {
         }
     }
 
-    @Test func cacheShareIsAKnownKey() throws {
+    @Test func theRunnerCacheKeysAreKnownAndTheShareKeysAreRetiredEverywhere() throws {
         let yaml = """
-        runners:
-          - name: slot
-            vm:
-              source:
-                type: local
-                name: golden
-              cache:
-                host: /tmp/sand-cache
-                %@: true
-            provisioner:
-              type: script
-              config:
-                run: "true"
-        """
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "share")) == [])
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "shared")) == [
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.shared'; did you mean 'vm.cache.share'?")
-        ])
-    }
-
-    @Test func cacheShareLayoutIsKnownWhereverShareIs() throws {
-        let yaml = """
+        host:
+          caches: { runner: /tmp/sand-cache }
         defaults:
-          vm: { cache: { host: /tmp/sand-cache, share: true, %@: copy } }
+          vm: { runnerCache: copy, cache: { shareLayout: copy } }
         runnerTypes:
           - name: ubuntu
-            vm:
-              source: { type: local, name: ubuntu }
-              cache: { host: /tmp/sand-cache, share: true, %@: links }
+            vm: { source: { type: local, name: ubuntu }, runnerCache: false }
         runners:
           - name: slot
             vm:
               source: { type: local, name: golden }
-              cache: { host: /tmp/sand-cache, share: true, %@: mixed }
+              runnerCach: linked
+              cache: { host: /tmp/sand-cache, share: true }
             provisioner: { type: script, config: { run: "true" } }
         """
-        let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "%@", with: "shareLayout")).path)
-        #expect(config.keyIssues == [])
-        #expect(config.defaults?.vm?.cache?.shareLayout == .copy)
-        #expect(config.runnerTypes.first?.vm?.cache?.shareLayout == .links)
-        #expect(config.runners.first?.vm.cache?.shareLayout == .mixed)
-        #expect(try issues(yaml.replacingOccurrences(of: "%@", with: "sharelayout")) == [
-            .init(severity: .error, message: "defaults: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
-            .init(severity: .error, message: "runnerType ubuntu: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
-            .init(severity: .warning, message: "runner slot: unknown key 'vm.cache.sharelayout'; did you mean 'vm.cache.shareLayout'?"),
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "defaults: vm.cache.shareLayout is gone: links is now vm.runnerCache: linked; mixed and copy were removed"),
+            .init(severity: .warning, message: "runner slot: unknown key 'vm.runnerCach'; did you mean 'vm.runnerCache'?"),
+            .init(severity: .error, message: "runner slot: vm.cache.share is now vm.runnerCache: linked (the default) or copy"),
+        ])
+        #expect(try issues("host: { caches: { runners: /tmp/c } }") == [
+            .init(severity: .error, message: "unknown key 'host.caches.runners'; did you mean 'host.caches.runner'?")
+        ])
+    }
+
+    @Test func parkKeysAreKnownWhereAccepted() throws {
+        let found = try issues("""
+            defaults:
+              parkAfter: 3
+              parkFor: reload
+            runnerTypes:
+              - name: box
+                vm: { source: { type: local, name: golden } }
+                parkAfter: never
+                parkFor: 30m
+            github:
+              - name: work
+                appId: 1
+                privateKeyPath: /k.pem
+                organizations: [acme]
+                parkFor: 1h
+                overrides:
+                  - { runnerType: box, parkAfter: 2 }
+            script:
+              - { name: agent, runnerType: box, run: agent start, parkAfter: 5 }
+            runners:
+              - name: slot
+                vm: { source: { type: local, name: golden } }
+                provisioner: { type: script, config: { run: "true" } }
+                parkAfter: 4
+                parkFor: 2h
+            """)
+
+        #expect(found == [
+            .init(severity: .error, message: "github work: unknown key 'parkFor'."),
+            .init(severity: .error, message: "github work: overrides[0] (box): unknown key 'parkAfter'."),
+            .init(severity: .error, message: "script agent: unknown key 'parkAfter'."),
         ])
     }
 }
@@ -223,7 +260,7 @@ struct PartialVMTests {
         let base = Config.PartialVM(
             hardware: Config.Hardware(ramGb: 8, cpuCores: 4, display: nil, audio: nil),
             mounts: [Config.DirectoryMount(hostPath: "/a", name: nil, mode: .ro)],
-            cache: Config.Cache(hostPath: "/cache", name: nil),
+            runnerCache: .copy, runnerCacheFolder: "/cache",
             diskSizeGb: 80
         )
         let overlay = Config.PartialVM(
@@ -236,7 +273,8 @@ struct PartialVMTests {
         #expect(vm?.hardware?.ramGb == 16)
         #expect(vm?.hardware?.cpuCores == nil)
         #expect(vm?.mounts.map(\.hostPath) == ["/a"])
-        #expect(vm?.cache?.hostPath == "/cache")
+        #expect(vm?.runnerCache == .copy)
+        #expect(vm?.runnerCacheFolder == "/cache")
         #expect(vm?.diskSizeGb == 80)
         #expect(vm?.guest == "macos")
         #expect(vm?.run.noGraphics == true)

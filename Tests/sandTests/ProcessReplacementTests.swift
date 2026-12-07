@@ -61,6 +61,17 @@ import Testing
         #expect(ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil }) == nil)
     }
 
+    // A runner type's count travels beside the entries' labels. A sand that knows no such key looks up only its labels,
+    // so the extra key is passed over, and a type that is renamed starts counting again.
+    @Test func aRunnerTypesCountIsCarriedUnderItsOwnKey() {
+        let carry = ReloadCarry(file: "/x/reload-carry.yml", sha256: "abc", runs: [RunBudget.key(runnerType: "agent"): 3, "slot": 1])
+        var environment = [ReloadCarry.variable: carry.encoded()]
+        #expect(carry.encoded().contains(#""runnerType agent":3"#))
+        let taken = ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil })
+        #expect(taken?.runs["runnerType agent"] == 3)
+        #expect(taken?.runs["slot"] == 1 && taken?.runs["runnerType other"] == nil)
+    }
+
     @Test func aVariableThatDoesNotDecodeIsStillUnset() {
         var environment = [ReloadCarry.variable: "not json"]
         #expect(ReloadCarry.take(get: { environment[$0] }, unset: { environment[$0] = nil }) == nil)
@@ -152,8 +163,7 @@ import Testing
             let groups = KeyCommandGroups(guardsSignals: false)
             let command = PrivateKeyCommand(killGrace: 1, groups: groups)
             let running = Task { try await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
-            let text = FileHandle(forReadingAtPath: fifo).map { String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) } ?? ""
-            guard let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            guard let text = await readFIFO(fifo), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 exit(41)
             }
             let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60, keyCommands: groups) {}
