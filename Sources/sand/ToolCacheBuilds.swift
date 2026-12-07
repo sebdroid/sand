@@ -728,8 +728,7 @@ actor ToolCacheBuilds {
         state.phase = .building(holder)
         state.prepared = nil
         state.held?.builderStarts()
-        // A Linux builder is never suspended, so a job that needs its room waits for it.
-        state.control = suspension == nil || state.target.spec.platform != .macOS ? nil : ToolCacheSuspendControl()
+        state.control = suspension == nil ? nil : ToolCacheSuspendControl()
         targets[image] = state
         return Claim(image: image, prepared: prepared)
     }
@@ -912,17 +911,25 @@ actor ToolCacheBuilds {
         }
     }
 
-    // Each suspended build of this process stops part way, the one in a place and one an earlier sand left: its builder
-    // goes with its saved state, and its new image and build record stay for the next build to pick up, as after a stop
-    // of a running build, with no backoff. Returns the names of the builds it stopped.
-    func stopSuspended() async -> [String] {
-        var stopped: [String] = []
+    // A suspended build that was stopped part way.
+    struct Stopped: Sendable, Equatable {
+        let name: String
+        let platform: ToolCachePlatform
+    }
+
+    // Each suspended build of this process that `stops` names, by its platform and the image its builder boots from,
+    // stops part way, the one in a place and one an earlier sand left: its builder goes with its saved state, and its
+    // new image and build record stay for the next build to pick up, as after a stop of a running build, with no
+    // backoff. Returns the builds it stopped.
+    func stopSuspended(where stops: @Sendable (ToolCachePlatform, _ base: String) -> Bool) async -> [Stopped] {
+        var stopped: [Stopped] = []
         for image in order {
             guard let state = targets[image] else {
                 continue
             }
+            let build = Stopped(name: state.target.spec.name, platform: state.target.spec.platform)
             if let task = state.buildTask {
-                guard let control = state.control else {
+                guard let control = state.control, stops(build.platform, state.base ?? "") else {
                     continue
                 }
                 let first = control.stopSuspended()
@@ -930,15 +937,18 @@ actor ToolCacheBuilds {
                     await task.value
                 }
                 if first {
-                    stopped.append(state.target.spec.name)
+                    stopped.append(build)
                 }
                 continue
             }
             if case .building = state.phase {
                 continue
             }
+            guard let record = ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord), record.suspended, stops(build.platform, record.base) else {
+                continue
+            }
             if await stopLeftSuspended(image) {
-                stopped.append(state.target.spec.name)
+                stopped.append(build)
             }
         }
         return stopped

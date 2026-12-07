@@ -845,10 +845,8 @@ actor ReloadController {
             return
         }
         guard let build = await builds.inSlot() else {
-            if needsItsPlace(target, nil) {
-                for name in await builds.stopSuspended() {
-                    await logStopForWarm(name)
-                }
+            for stopped in await builds.stopSuspended(leavingNoPlace: target.config) {
+                await logStopForWarm(stopped.name, platform: stopped.platform)
             }
             await startDrain(target, reason: reason)
             return
@@ -946,7 +944,7 @@ actor ReloadController {
         await logStopForWarm(build.name, platform: build.platform)
     }
 
-    private func logStopForWarm(_ name: String, platform: ToolCachePlatform = .macOS) async {
+    private func logStopForWarm(_ name: String, platform: ToolCachePlatform) async {
         let next = await builds?.startsAgain(name).map { "the next build starts again from an empty image, because \($0)" } ?? "its new image and build record stay, so sand prepare or a later idle moment picks it up"
         let need = platform == .macOS ? "need its macOS slot" : "leave its builder no memory or cores in the host budget"
         logger.info("reload: stopping the tool cache build of \(name) part way, because the new config's warm runners \(need); \(next)")
@@ -961,7 +959,7 @@ actor ReloadController {
         case .suspended:
             // A change while the suspend was under way that needs every slot: the next tick stops the build, so a tick
             // already stopping it does not stop it twice.
-            guard !needsItsPlace(target, nil) else {
+            guard !needsItsPlace(target, await builds?.inSlot()) else {
                 return
             }
             if buildWait?.notNow == true {

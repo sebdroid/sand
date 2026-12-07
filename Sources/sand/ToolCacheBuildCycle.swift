@@ -1079,6 +1079,9 @@ struct ToolCacheBuildCycle: Sendable {
         if let blocker = ToolCacheSuspension.blocker(suspension.store.verdict(for: key), key: key) {
             return blocker
         }
+        if let refused = suspension.refusals.reason(source: base.vm.source.resolvedSource, key: key) {
+            return "Tart refused to run an earlier builder of image \(base.vm.source.resolvedSource) suspendable: \(refused)"
+        }
         let facts = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector).flatMap { environment.facts?.load($0) }
         guard facts?.sudo == true else {
             return "the facts of image \(base.vm.source.resolvedSource) do not say passwordless sudo works in it"
@@ -1120,16 +1123,22 @@ struct ToolCacheBuildCycle: Sendable {
     }
 
     private func suspendTarget(_ record: ToolCacheBuildRecord, session: BuilderSession, key: ToolCacheSuspension.Key) -> ToolCacheSuspension.Builder? {
-        guard let check = record.shareCheck, let address = record.guestAddress else {
+        guard let check = record.shareCheck, let address = record.guestAddress, let sharePath = record.sharePath ?? Self.defaultSharePath(key.platform) else {
             return nil
         }
         return ToolCacheSuspension.Builder(
             vm: session.vm, platform: key.platform, softnet: key.network == .softnet, ssh: session.base.vm.ssh, identity: session.ssh.identity, address: address,
-            shareCheck: check, sharePath: record.sharePath ?? Self.defaultSharePath, interface: record.guestInterface
+            shareCheck: check, sharePath: sharePath, interface: record.guestInterface
         )
     }
 
-    static let defaultSharePath = "/Volumes/My Shared Files"
+    // Where a builder whose prepare step did not say has its share: macOS mounts it in one place, while a Linux builder
+    // mounts it under its user's home, so one whose step did not say is not suspended.
+    static func defaultSharePath(_ platform: GuestOS) -> String? {
+        platform == .macos ? "/Volumes/My Shared Files" : nil
+    }
+
+    static let noSharePath = "its prepare step did not say where the builder has its share mounted"
 
     private func builderMb(_ base: Config.RunnerConfig) -> Int {
         if case .known(let mb, _) = environment.guestDetector.memoryMb(for: base.vm) {
@@ -1156,6 +1165,10 @@ struct ToolCacheBuildCycle: Sendable {
         if let blocker = verdictBlocker(session) {
             control.setBlocker(blocker)
             control.answer(.refused(blocker))
+            return nil
+        }
+        if writer.record?.sharePath == nil, Self.defaultSharePath(key.platform) == nil {
+            control.answer(.refused(Self.noSharePath))
             return nil
         }
         guard let pid, ToolCacheSuspension.Scripts.stoppable(pid), let record = writer.record, record.suspendable,
@@ -1362,6 +1375,9 @@ struct ToolCacheBuildCycle: Sendable {
         guard let suspension = environment.suspension, let share = record.share, let check = record.shareCheck else {
             throw ToolCacheBuildStopped(reason: "nothing to resume")
         }
+        guard let sharePath = record.sharePath ?? Self.defaultSharePath(key.platform) else {
+            throw ToolCacheBuildStopped(reason: Self.noSharePath)
+        }
         let vm = record.builderVM
         await step("resume")
         let attachments = BootAttachments(
@@ -1370,7 +1386,7 @@ struct ToolCacheBuildCycle: Sendable {
         await coordinator.activate(name: vm, started: true)
         let builder = ToolCacheSuspension.Builder(
             vm: vm, platform: key.platform, softnet: key.network == .softnet, ssh: base.vm.ssh, identity: nil, address: record.guestAddress ?? "",
-            shareCheck: check, sharePath: record.sharePath ?? Self.defaultSharePath, interface: record.guestInterface
+            shareCheck: check, sharePath: sharePath, interface: record.guestInterface
         )
         let suspended = record.suspendedAt.map { DoctorJobs.describe(.seconds(Int(max(0, environment.now().timeIntervalSince($0))))) } ?? "a while"
         let order = ToolCacheSuspension.Order(tart: environment.tart, setup: suspension, logger: logger)
@@ -1814,7 +1830,17 @@ struct ToolCacheBuildCycle: Sendable {
         blocker: String?, writer: ToolCacheBuildRecordWriter, step name: String, seals: Bool = false
     ) async throws -> BuilderSession {
         await step(name)
-        switch try await lifecycle.boot(name: vm, attachments: attachments) {
+        let (outcome, suspendRefusal) = try await lifecycle.bootBuilder(name: vm, attachments: attachments)
+        var attachments = attachments
+        var blocker = blocker
+        if let suspendRefusal {
+            attachments.suspendable = false
+            blocker = "Tart refused to run the builder suspendable: \(suspendRefusal)"
+            if let key {
+                environment.suspension?.refusals.record(suspendRefusal, source: base.vm.source.resolvedSource, key: key)
+            }
+        }
+        switch outcome {
         case let .ready(handle, ip, readySSH):
             try note { try writer.update { $0.guestAddress = ip } }
             return BuilderSession(

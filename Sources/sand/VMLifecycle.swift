@@ -184,8 +184,23 @@ struct VMLifecycle: Sendable {
     }
 
     func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
+        try await boot(name: name, attachments: attachments, startsAgainUnsuspendable: false).outcome
+    }
+
+    // Tart runs a Linux VM suspendable only when its config has a machine identifier, so a tool cache builder it refuses
+    // boots again without, and what Tart said comes back as the reason the build cannot be suspended.
+    func bootBuilder(name: String, attachments: BootAttachments) async throws -> (outcome: BootOutcome, suspendRefusal: String?) {
+        try await boot(name: name, attachments: attachments, startsAgainUnsuspendable: true)
+    }
+
+    static func suspendRefusal(_ stderr: String) -> String? {
+        stderr.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { $0.contains("machine identifier") }
+    }
+
+    private func boot(name: String, attachments: BootAttachments, startsAgainUnsuspendable: Bool) async throws -> (outcome: BootOutcome, suspendRefusal: String?) {
         var attachments = attachments
         var started = try await start(name: name, attachments: attachments)
+        var suspendRefusal: String?
         // Tart ends at once when it refuses a disk image, and names the clone in what it says when it can. Only a start
         // without the disk that gets further shows the disk was the cause, so only then is the image left off for later
         // boots. When Tart names none of several clones, each is a suspect, and later boots attach one suspect at a time.
@@ -219,8 +234,19 @@ struct VMLifecycle: Sendable {
                 await logTartRunExit(refused, name: name)
             }
         } else if case let .endedEarly(refused) = started, let disk = attachments.builderDisk, !Task.isCancelled {
-            logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused, name: name)))")
+            if startsAgainUnsuspendable, attachments.suspendable, let refusal = Self.suspendRefusal(await tartRunStderr(refused)), !Task.isCancelled {
+                logger.warning("tool cache build: Tart refused to run the builder \(name) suspendable (\(refusal)); starting it again without, so this build is not suspended for a job")
+                attachments.suspendable = false
+                suspendRefusal = refusal
+                started = try await start(name: name, attachments: attachments)
+            } else {
+                logger.warning("tool cache build: tart run ended before the builder was ready with \(disk) attached (\(await tartRunOutput(refused, name: name)))")
+            }
         }
+        return (await outcome(started, name: name, attachments: attachments), suspendRefusal)
+    }
+
+    private func outcome(_ started: TartStart, name: String, attachments: BootAttachments) async -> BootOutcome {
         switch started {
         case let .ready(tartRun, ip, ssh):
             await readFacts(name: name, ssh: ssh)
@@ -433,6 +459,16 @@ struct VMLifecycle: Sendable {
         }
         logger.warning("VM \(name): tart run ended, so sand \(cutShort): \(await tartRunOutput(tartRun, name: name))")
         return nil
+    }
+
+    private func tartRunStderr(_ tartRun: ProcessHandle) async -> String {
+        do {
+            return try await tartRun.waitAsync(terminateOnCancel: false).stderr
+        } catch let ProcessRunnerError.failed(_, _, stderr, _) {
+            return stderr
+        } catch {
+            return ""
+        }
     }
 
     private func tartRunOutput(_ tartRun: ProcessHandle, name: String) async -> String {

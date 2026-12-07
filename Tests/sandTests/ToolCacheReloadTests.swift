@@ -149,6 +149,46 @@ struct ToolCacheReloadTests {
         #expect(builds.warmLeavesNoPlace(build, by: try linux(warm: 2)))
     }
 
+    // A Linux builder an earlier sand left suspended is stopped part way only when the new config's warm VMs leave it
+    // no room, and its new image and record stay for the next build.
+    @Test func aLinuxBuilderLeftSuspendedIsStoppedWhenTheNewConfigsWarmVMsLeaveItNoMemory() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let files = ToolCacheFiles(image: rig.ubuntuImage)
+        let newImage = files.newImage("x")
+        try Data().write(to: URL(fileURLWithPath: newImage))
+        let builder = ToolCacheBuildSpec.builderVM(image: rig.ubuntuImage)
+        var record = ToolCacheBuildRecord(
+            fingerprint: rig.ubuntuSpec.fingerprint, contentKey: "k", builderVM: builder, base: "noble", platform: "linux-arm64-ubuntu24.04", majors: [],
+            newImage: newImage, stepsDone: ["prepare"], stepRunning: "tool 1", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
+        )
+        record.suspended = true
+        try record.write(to: files.buildRecord)
+        rig.host.placeSuspended(builder)
+        let all = ToolCacheBuilds(targets: [rig.target, rig.ubuntuTarget], environment: rig.environment(), root: rig.root)
+        let builds = ToolCacheReloadBuilds(
+            builds: all, only: [], guest: { $0.guestOverride }, detector: GuestOSDetector(tartHome: rig.tartHome), facts: rig.facts, host: HostFacts(physicalMb: 65_536, cores: 16)
+        )
+        func linux(warm: Int) throws -> Config {
+            let runners = (1...warm).map { index in
+                """
+                  - name: u\(index)
+                    vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
+                    provisioner: { type: script, config: { run: ./job.sh } }
+                """
+            }
+            return try Config.load(data: Data("host: { caches: { tools: \(rig.toolsRoot) }, memory: { use: 12GB } }\nrunners:\n\(runners.joined(separator: "\n"))\n".utf8))
+        }
+
+        #expect(await builds.stopSuspended(leavingNoPlace: try linux(warm: 1)).isEmpty)
+        #expect(rig.host.isListed(builder))
+
+        #expect(await builds.stopSuspended(leavingNoPlace: try linux(warm: 2)) == [.init(name: "github", platform: .ubuntu("24.04"))])
+        #expect(!rig.host.isListed(builder))
+        #expect(ToolCacheBuildRecord.read(files.buildRecord)?.suspended == false)
+        #expect(FileManager.default.fileExists(atPath: newImage))
+    }
+
     // MARK: A reload during a build
 
     @Test func aReloadSuspendsAWantedBuildDrainsAtOnceAndTheNewProcessResumesIt() async throws {
