@@ -241,15 +241,17 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.matches("bootpd -dict( |$)"))
     }
 
-    // Homebrew loads Tart's dependency Softnet only from a trusted tap, so a page trusts a tap only inside a block of the
-    // README's three lines, in their order.
-    static let brewLines = ["brew tap openai/tools", "brew trust openai/tools", "brew install sebdroid/tap/sand"]
+    // Homebrew loads a formula only from a trusted tap, and a formula named after a version also loads the one without a
+    // version, so a page trusts both taps as wholes, and only inside a block of the README's lines, in their order.
+    static let brewLines = [
+        "brew tap openai/tools", "brew trust openai/tools", "brew tap sebdroid/tap", "brew trust sebdroid/tap", "brew install sebdroid/tap/sand",
+    ]
 
     static func trustsOnlyInBrewLines(_ text: String) -> Bool {
         let blocks = codeBlocks(text).filter { block in
             block.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == ["sh"] + brewLines
         }
-        return text.components(separatedBy: "brew trust").count - 1 == blocks.count
+        return text.components(separatedBy: "brew trust").count - 1 == blocks.count * brewLines.filter { $0.hasPrefix("brew trust") }.count
     }
 
     // Only a host that boots more than about 253 VMs a day needs the lease, so the sizing page is the only one that sets
@@ -514,7 +516,8 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(try Script("sand-host-bootstrap.sh").body(of: "phase_install"), ["check_install_options", "install_with_brew"]))
     }
 
-    static let brewFunctions = ["as_brew", "brew_installed", "install_with_brew"]
+    static let brewFunctions = ["as_brew", "brew_installed", "trust_taps", "install_with_brew"]
+    static let trustCalls = ["tap openai/tools", "trust openai/tools", "tap sebdroid/tap", "trust sebdroid/tap"]
 
     // Every brew call as the shell saw it, without the sudo and env in front, which each one must have, as the user that
     // owns Homebrew.
@@ -529,13 +532,13 @@ struct HostSetupFilesTests {
     // sudo records the call, fails it when $dir/fail names its brew command, and sends the run SIGTERM when $dir/signal
     // does. installed lists the formulae whose command is in place, and an install puts in place each one it names, and
     // with sand's formula tart and softnet too.
-    static func brewSetup(version: String = "", upgrade: Bool = false, installed: [String] = [], owner: String? = nil) throws -> String {
+    static func brewSetup(version: String = "", upgrade: Bool = false, installed: [String] = [], owner: String? = nil, tap: String = "sebdroid/tap") throws -> String {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let formula = try #require(bootstrap.lines.first { $0.hasPrefix("sand_formula=") })
         let target = try #require(bootstrap.lines.first { $0.hasPrefix("sand_target=") })
         return """
             brew_prefix=$dir/homebrew brew=$dir/homebrew/bin/brew tart_tap=\(try Self.readonlyValue("tart_tap", in: bootstrap))
-            tap=sebdroid/tap sand_version=\(version) upgrade=\(upgrade ? 1 : 0) unpinned=() brew_user=\(owner ?? "$run_user")
+            tap=\(tap) sand_version=\(version) upgrade=\(upgrade ? 1 : 0) unpinned=() brew_user=\(owner ?? "$run_user")
             \(formula)
             \(target)
             place() { mkdir -p $brew_prefix/opt/$1/bin && print -r -- '#!/bin/sh' >$brew_prefix/opt/$1/bin/${1%@*} && chmod 755 $brew_prefix/opt/$1/bin/${1%@*}; }
@@ -557,27 +560,46 @@ struct HostSetupFilesTests {
     // As the script's own traps do, so that a run that ends early pins again what it unpinned.
     static let brewTraps = "stop_disabled=0 explained=1 last_note=\ntrap 'finish $?' EXIT ZERR\ntrap 'exit 143' TERM"
 
-    // A first install takes the three commands the README shows, as the prefix owner, then pins what must not move on
+    // A first install takes the commands the README shows, as the prefix owner, then pins what must not move on
     // its own. Tart and Softnet stay pinned; a formula named after a version never changes, so only the newest one is.
-    @Test func aFirstInstallTapsAndTrustsTartsTapThenInstallsTheFormulaAndPinsAsHomebrewsOwner() async throws {
+    @Test func aFirstInstallTapsAndTrustsBothTapsThenInstallsTheFormulaAndPinsAsHomebrewsOwner() async throws {
         let other = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(owner: "someone-else"), call: "install_with_brew")
         #expect(other.status == 0 && other.output.contains("note: installing sebdroid/tap/sand, openai/tools/tart, openai/tools/softnet with Homebrew as someone-else"), "\(other.output)")
-        #expect(Self.brewCalls(other, owner: "someone-else") == [
-            "tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
+        #expect(Self.brewCalls(other, owner: "someone-else") == Self.trustCalls + [
+            "install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
         ])
 
         let newest = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(), call: "install_with_brew; print -r -- $sand_target")
         #expect(newest.status == 0, "\(newest.output)")
-        #expect(Self.brewCalls(newest) == [
-            "tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
+        #expect(Self.brewCalls(newest) == Self.trustCalls + [
+            "install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
         ])
         #expect(newest.output.hasSuffix("\(newest.folder.path)/homebrew/opt/sand/bin/sand\n"), "\(newest.output)")
 
         let version = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["sand", "tart", "softnet"]),
                                                   call: "install_with_brew; print -r -- $sand_target")
         #expect(version.status == 0, "\(version.output)")
-        #expect(Self.brewCalls(version) == ["tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+        #expect(Self.brewCalls(version) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
         #expect(version.output.hasSuffix("\(version.folder.path)/homebrew/opt/sand@1.2.3/bin/sand\n"), "\(version.output)")
+
+        let clean = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3"), call: "install_with_brew")
+        #expect(clean.status == 0, "\(clean.output)")
+        #expect(Self.brewCalls(clean) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let otherTap = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(tap: "other/tap"), call: "install_with_brew")
+        #expect(otherTap.status == 0, "\(otherTap.output)")
+        #expect(Self.brewCalls(otherTap) == [
+            "tap openai/tools", "trust openai/tools", "tap other/tap", "trust other/tap", "install other/tap/sand", "pin openai/tools/tart openai/tools/softnet other/tap/sand",
+        ])
+    }
+
+    // Homebrew's own line says why; the script's line says which step it was.
+    @Test(arguments: ["tap", "trust"])
+    func aTapOrTrustThatFailsStopsTheInstallWithALineThatNamesIt(_ step: String) async throws {
+        let run = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup() + "\nprint -r -- \(step) >$dir/fail", call: "install_with_brew")
+
+        #expect(run.status == 1 && run.output.hasSuffix("die: brew \(step) openai/tools failed; see the lines above\n"), "\(run.output)")
+        #expect(!Self.brewCalls(run).contains { $0.hasPrefix("install") })
     }
 
     @Test func aRerunInstallsAndUpgradesNothingThatIsInstalledAndUpgradeUnpinsUpgradesAndPinsAgain() async throws {
@@ -589,11 +611,11 @@ struct HostSetupFilesTests {
         let pins = "openai/tools/tart openai/tools/softnet sebdroid/tap/sand"
         let upgrade = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(upgrade: true, installed: all), call: "install_with_brew")
         #expect(upgrade.status == 0, "\(upgrade.output)")
-        #expect(Self.brewCalls(upgrade) == ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
+        #expect(Self.brewCalls(upgrade) == Self.trustCalls + ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
 
         let version = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", upgrade: true, installed: ["sand@1.2.3", "tart", "softnet"]),
                                                   call: "install_with_brew")
-        #expect(Self.brewCalls(version) == [
+        #expect(Self.brewCalls(version) == Self.trustCalls + [
             "update", "unpin openai/tools/tart openai/tools/softnet", "upgrade sebdroid/tap/sand@1.2.3 openai/tools/tart openai/tools/softnet",
             "pin openai/tools/tart openai/tools/softnet",
         ])
@@ -606,7 +628,7 @@ struct HostSetupFilesTests {
         let run = try await Self.runFunctions(Self.brewFunctions + ["finish"], setup: try Self.brewSetup(upgrade: true, installed: ["sand", "tart", "softnet"], owner: "someone-else")
                                               + "\n\(Self.brewTraps)\nprint -r -- upgrade >$dir/\(how)", call: "install_with_brew")
 
-        #expect(Self.brewCalls(run, owner: "someone-else") == ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
+        #expect(Self.brewCalls(run, owner: "someone-else") == Self.trustCalls + ["update", "unpin \(pins)", "upgrade sebdroid/tap/sand openai/tools/tart openai/tools/softnet", "pin \(pins)"])
         if how == "fail" {
             #expect(run.status == 1 && run.output.hasSuffix("die: brew upgrade failed; see the lines above. What it upgraded stays, and what it unpinned is pinned again\n"), "\(run.output)")
         } else {
@@ -621,19 +643,19 @@ struct HostSetupFilesTests {
         let pinned = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: all) + "\nprint -r -- install >$dir/fail",
                                                  call: "install_with_brew")
         #expect(pinned.status == 1 && pinned.output.hasSuffix("die: brew install failed; see the lines above; when it names a pinned formula, run again with --upgrade, which lets tart and softnet move too\n"), "\(pinned.output)")
-        #expect(Self.brewCalls(pinned) == ["tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand@1.2.3"])
+        #expect(Self.brewCalls(pinned) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3"])
 
         let upgrade = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", upgrade: true, installed: all), call: "install_with_brew")
         #expect(upgrade.status == 0, "\(upgrade.output)")
-        #expect(Self.brewCalls(upgrade) == [
-            "update", "unpin openai/tools/tart openai/tools/softnet", "tap openai/tools", "trust openai/tools", "install sebdroid/tap/sand@1.2.3",
+        #expect(Self.brewCalls(upgrade) == Self.trustCalls + [
+            "update", "unpin openai/tools/tart openai/tools/softnet", "install sebdroid/tap/sand@1.2.3",
             "upgrade sebdroid/tap/sand@1.2.3 openai/tools/tart openai/tools/softnet", "pin openai/tools/tart openai/tools/softnet",
         ])
 
         let missing = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(installed: ["sand"]), call: "install_with_brew")
         #expect(missing.status == 0, "\(missing.output)")
-        #expect(Self.brewCalls(missing) == [
-            "tap openai/tools", "trust openai/tools", "install openai/tools/tart openai/tools/softnet", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
+        #expect(Self.brewCalls(missing) == Self.trustCalls + [
+            "install openai/tools/tart openai/tools/softnet", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
         ])
     }
 

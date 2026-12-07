@@ -19,10 +19,12 @@ On macOS 26 or later, install sand with Homebrew, which brings Tart and Softnet:
 ```sh
 brew tap openai/tools
 brew trust openai/tools
+brew tap sebdroid/tap
+brew trust sebdroid/tap
 brew install sebdroid/tap/sand
 ```
 
-Tart and its dependency Softnet come from the `openai/tools` tap, and Homebrew refuses to load Softnet from a tap you have not trusted. `brew install sebdroid/tap/sand@<version>`, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew does not link a formula named after a version, so its command is `/opt/homebrew/opt/sand@<version>/bin/sand`. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
+Homebrew loads a formula only from a tap you have trusted. Tart and its dependency Softnet come from the `openai/tools` tap, and sand from `sebdroid/tap`. `brew install sebdroid/tap/sand@<version>` in place of the last line, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew does not link a formula named after a version, so its command is `/opt/homebrew/opt/sand@<version>/bin/sand`. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
 
 On macOS 15, Softnet's formula does not install, and so neither does Tart's, so install both by hand. Pick a Tart release on [Tart's releases page](https://github.com/openai/tart/releases), and set its version and the SHA-256 that the page shows next to `tart.tar.gz`. This block puts `tart.app` in `/Applications` and a two-line `tart` in `/usr/local/bin` that runs it, where the launchd job and the launch agent find it:
 
