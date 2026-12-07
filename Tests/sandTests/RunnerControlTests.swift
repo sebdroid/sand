@@ -255,10 +255,12 @@ struct RunnerControlTests {
         try await waitUntil("the session to be ended") { listener.terminated }
     }
 
-    // A real child process, so the cancel has the effect a cancelled wait has on ssh.
+    // A real child process, so the cancel has the effect a cancelled wait has on ssh. It outlasts any test, however
+    // busy the machine, so only an end sand makes counts.
     @Test(arguments: [true, false])
     func aCancelledWaitEndsTheSessionUnlessAStopHoldsIt(held: Bool) async throws {
-        let child = try SystemProcessRunner().start(executable: "sleep", arguments: ["30"])
+        let child = try SystemProcessRunner().start(executable: "sleep", arguments: ["3600"])
+        defer { Task { await child.terminate() } }
         let waiting = Latch()
         let watched = ProcessHandle(
             waitAsync: {
