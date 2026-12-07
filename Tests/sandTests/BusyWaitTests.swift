@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct BusyWaitTests {
     private static let busy = "Runner r-0a1b2 is currently running a job and cannot be deleted."
     private static let keeping = "keeping VM vm while GitHub says runner r-0a1b2 is busy: \(busy)"

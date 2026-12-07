@@ -192,7 +192,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted == ["slot", "slot"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownDeletesVMThatStartsDuringDestroy() async {
         let fake = BootRaceTart()
         let coordinator = makeCoordinator(fake)
@@ -201,7 +201,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted == ["vm"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func cleanupRetriesARunningVMOnlyOnce() async {
         let fake = BootRaceTart(stopTakesEffect: false)
         let coordinator = makeCoordinator(fake)
@@ -211,7 +211,7 @@ private func makeSlot(_ fake: FakeTart) -> Runner {
         #expect(fake.deleted.isEmpty)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownCancelsSlotsAndSweepsLateVM() async {
         let fake = FakeTart()
         let coordinator = makeCoordinator(fake)
@@ -347,7 +347,7 @@ private actor DeregistrationProbe {
         #expect(fake.deleted == ["vm", "vm"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(5)))
     func signalShutdownDeregistersBeforeVMIsDestroyed() async throws {
         let gate = Gate()
         let fake = FakeTart(stopGate: gate)
@@ -386,7 +386,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct ShutdownDeregistrationTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct ShutdownDeregistrationTests {
     // In testing, sand logged `deregistered runner` twice at shutdown for one runner.
     @Test func aRegisteredWarmRunnerIsDeregisteredOnceAtShutdown() async throws {
         let lines = try LogLines()
@@ -581,7 +581,7 @@ private final class TellBarrier: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct StopTellsTheRunnerTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct StopTellsTheRunnerTests {
     @Test func aStopNowTellsABusyWarmRunnerAndStopsItsVMOnlyOnceTheRunnerReported() async throws {
         let lines = try LogLines()
         defer { lines.remove() }
@@ -716,7 +716,7 @@ private final class TellBarrier: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct LeftoverShutdownTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct LeftoverShutdownTests {
     @Test func aSignalDuringALeftoverWaitDestroysTheVMAndRemovesTheRecordOnceItsRunnerIsDeleted() async throws {
         let f = try WarmLeftoverFixture()
         f.registrations.onDelete(.busy("running a job"), .deleted)

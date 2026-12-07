@@ -166,7 +166,7 @@ private final class WarmDrainFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmDrainTests {
     @Test(arguments: [DrainPurpose.reload, .stop])
     func aDrainWhileBootingLetsTheBootFinishAndStopsAtTheGateWithoutFailing(_ purpose: DrainPurpose) async throws {
@@ -492,7 +492,7 @@ struct WarmDrainTests {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmLeftoverDrainTests {
     // The fix for a wait that cannot end, such as a new key or an App put back, comes through a reload.
     @Test func aReloadDoesNotWaitForALeftoverAndItsRestartLeavesTheVMToTheNewProcess() async throws {

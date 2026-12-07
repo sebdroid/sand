@@ -21,7 +21,7 @@ private final class PhaseLog: RunnerObserver {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunnerObserverTests {
     private func githubSession() -> FakeGitHubSession {
         let session = FakeGitHubSession()

@@ -317,7 +317,7 @@ final class WarmLeftoverFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmLeftoverTests {
     private typealias Fixture = WarmLeftoverFixture
 

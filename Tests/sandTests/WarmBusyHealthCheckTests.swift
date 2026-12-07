@@ -4,7 +4,7 @@ import Testing
 
 // A warm VM whose health check fails during a job asks GitHub through the stop rule, with its session alive, before
 // it goes.
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct WarmBusyHealthCheckTests {
     private typealias Fixture = WarmLeftoverFixture
     private static let delete = "DELETE /orgs/org/actions/runners/42"

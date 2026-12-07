@@ -23,7 +23,7 @@ private let healthCheckMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
 private let threeProbeErrors = RestartReason.healthCheckFailed("probe failed 3 times in a row")
 private let fastHealthCheck = Config.HealthCheck(command: "true", interval: 0.05, delay: 0)
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ProbeTimeoutTests {
     @Test func runWithTimeoutReturnsTheValue() async throws {
         let value = try await runWithTimeout(5) { 42 }

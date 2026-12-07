@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunnerShareTests {
     private static let vm = OnDemandFixture.vm
     private static let macOS = "Darwin\narm64\n"

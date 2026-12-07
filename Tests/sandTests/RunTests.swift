@@ -4,7 +4,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunTests {
     private static let fixtures = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()

@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import sand
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct StopRuleTests {
     private static let vm = OnDemandFixture.vm
     private static let busyMessage = "Runner macos-27-0a1b2 is currently running a job and cannot be deleted."

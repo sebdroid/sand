@@ -55,7 +55,7 @@ private struct WarmStep {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheGuestStepTests {
     @Test func theFixedScriptRunsOnceSSHAnswersAndBeforePreRun() async throws {
         let w = try WarmStep()

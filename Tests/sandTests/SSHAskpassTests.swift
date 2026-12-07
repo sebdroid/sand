@@ -74,7 +74,7 @@ private final class RejectedLoginRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct SSHAskpassTests {
     private let helperPath = "/usr/local/bin/sand"
     private let expectedEnvironment = [

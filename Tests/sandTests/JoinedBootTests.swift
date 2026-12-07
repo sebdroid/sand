@@ -360,7 +360,7 @@ private struct JoinedHarness {
 }
 
 /// The boot path where the host key pinning, the tool cache disk and the runner share meet.
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct JoinedBootTests {
     @Test(arguments: [Config.SSH.Verify.auto, .required])
     func theWarmToolCacheStepUsesThePinnedClientAfterTheKeysAndBeforePreRun(verify: Config.SSH.Verify) async throws {

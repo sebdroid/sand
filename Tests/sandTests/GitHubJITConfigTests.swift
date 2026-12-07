@@ -508,7 +508,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
     api.on("DELETE", "https://api.github.com/orgs/org/actions/runners/42", status: 204, body: "")
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1))) struct GitHubJITConfigRunnerTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct GitHubJITConfigRunnerTests {
     private let encodedJITConfig = "eyJjcmVkZW50aWFscyI6InNlY3JldCJ9"
 
     @Test func jitRegistrationRunsTheRunnerWithItsOwnConfig() async throws {

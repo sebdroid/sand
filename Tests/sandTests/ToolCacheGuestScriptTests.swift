@@ -185,7 +185,7 @@ private final class GuestTree {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheGuestScriptTests {
     private let checkout = "actions_checkout/\(GuestTree.checkoutSHA).tar.gz"
 

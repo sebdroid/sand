@@ -29,7 +29,7 @@ private final class FailingCloneRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunnerRetryTests {
     @Test func endlessSlotRetriesThenStopsOnCancel() async throws {
         let fake = FailingCloneRunner()

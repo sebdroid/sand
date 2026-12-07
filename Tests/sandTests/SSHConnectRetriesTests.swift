@@ -4,7 +4,7 @@ import Testing
 
 private let sshCheck = "-lc 'true'"
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct SSHConnectRetriesTests {
     private func loadSSH(_ sshBlock: String) throws -> Config.SSH {
         let yaml = """

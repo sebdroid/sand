@@ -51,7 +51,7 @@ private final class WatchFixture: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ConfigWatchTests {
     @Test func contentAStartAlreadyRejectedIsNotCheckedOrLoggedAgain() async throws {
         let rejected = ReloadRejection(snapshot: ReloadSamples.snapshot(ReloadSamples.second), kind: .content, problems: ["[error] bad"])

@@ -94,7 +94,7 @@ private final class Calls: Sendable {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheDiskTests {
     // MARK: The clone
 

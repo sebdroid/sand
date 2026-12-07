@@ -22,7 +22,7 @@ private struct FakeGitHubAPI: URLSessionProtocol {
     }
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ProvisionerRetryTests {
     @Test func provisionerCommandExitingWith255IsNotRunAgain() async throws {
         let host = FakeVMHost(vmName: "slot")

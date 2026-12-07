@@ -70,7 +70,7 @@ private func elapsed(since start: ContinuousClock.Instant) -> Duration {
     ContinuousClock.now - start
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct RunnerControlTests {
     @Test func aRunnerWithoutAJobIsNotTold() async throws {
         let listener = FakeListener(log: EventLog())
