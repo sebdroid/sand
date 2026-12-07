@@ -488,6 +488,7 @@ struct ToolCacheReloadTests {
         environment.now = { now.get }
         let placed = try Placed(build, environment: environment)
         await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
         let busy = ToolCacheBuildPlacer.Demand(jobs: [job(1)])
 
         now.set(Date(timeIntervalSince1970: 1_000_399))

@@ -16,7 +16,6 @@ struct StopAfterTests {
         private let scenario: Scenario
         private var _clones = 0
         private var _deletes = 0
-        private var _provisionerStarted = false
         private var _sshCalls = 0
         var clones: Int { lock.withLock { _clones } }
         var deletes: Int { lock.withLock { _deletes } }
@@ -37,7 +36,8 @@ struct StopAfterTests {
             }
             switch arguments.first {
             case "list":
-                let gone = lock.withLock { _provisionerStarted } && isHealthCheckScenario
+                // A health check that passed once makes the VM a success, so the VM goes before the check's first look.
+                let gone = isHealthCheckScenario && sshCalls > 0
                 return ProcessResult(stdout: gone ? "[]" : #"[{"Name":"slot","Running":true}]"#, stderr: "", exitCode: 0)
             case "ip":
                 if case .vmExitsBeforeIP = scenario {
@@ -57,7 +57,6 @@ struct StopAfterTests {
         func start(executable: String, arguments: [String]) throws -> ProcessHandle {
             let finishesNow: Bool
             if executable == "ssh" {
-                lock.withLock { _provisionerStarted = true }
                 if case .succeeds = scenario {
                     finishesNow = true
                 } else {

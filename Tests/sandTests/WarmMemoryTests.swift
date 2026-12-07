@@ -364,7 +364,11 @@ struct WarmLiveMemoryTests {
         let reading = FakeHostReading(outsideMb: 16384)
         let memory = MemoryBudget(budgetMb: 22528, warmReservations: [("a", 8602)])
         let log = EventLog()
-        let work = Task { [runner = runner(FakeVMHost(vmName: "a", log: log), memory: memory, live: live(reading))] in try await runner.run() }
+        let gate = Gate()
+        defer { gate.open() }
+        let host = FakeVMHost(vmName: "a", log: log)
+        host.onStart("run-a") { _ in gate.handle() }
+        let work = Task { [runner = runner(host, memory: memory, live: live(reading))] in try await runner.run() }
 
         try await waitUntil("the wait") { lines.count("waiting before boot") == 1 }
         let reads = reading.readCount
@@ -378,6 +382,7 @@ struct WarmLiveMemoryTests {
         #expect(await memory.view().holders == held)
         #expect(lines.count("waiting before boot") == 1)
         #expect(lines.count("memory in use outside sand's guests dropped; a boots after") == 1)
+        gate.open()
         _ = try await work.value
     }
 
