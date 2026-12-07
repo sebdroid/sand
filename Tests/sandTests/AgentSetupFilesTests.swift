@@ -75,7 +75,8 @@ struct AgentSetupFilesTests {
         #expect(exitTimeOut > 45)
     }
 
-    // The PATH is how the agent finds a Tart from Homebrew, as the guide says.
+    // The PATH is how the agent finds a Tart from Homebrew, and Tart runs the first softnet on it, so the setuid one in
+    // /usr/local/bin comes before Homebrew's, as the guide says.
     @Test func thePlistRunsSandItselfAndLogsWhereTheREADMESays() throws {
         let plist = try Self.plist()
         let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
@@ -83,10 +84,10 @@ struct AgentSetupFilesTests {
         #expect(plist["ProgramArguments"] as? [String] == ["@SAND@", "run", "@WATCH_CONFIG@", "--config", "@CONFIG@"])
         #expect(environment["SAND_LOG_FILE"] == "@HOME@/Library/Logs/sand.log")
         #expect(environment["HOME"] == "@HOME@")
-        #expect(environment["PATH"]?.hasPrefix("@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:") == true)
+        #expect(environment["PATH"]?.hasPrefix("@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:") == true)
         #expect(plist["StandardOutPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
         #expect(plist["StandardErrorPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
-        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed."))
+        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's"))
     }
 
     @Test func theGuideShowsThePlistAsItIs() throws {
@@ -117,7 +118,7 @@ struct AgentSetupFilesTests {
         let home = "/Users/some one"
         for (index, watch) in watches.enumerated() {
             let file = folder.appendingPathComponent("agent-\(index).plist")
-            let script = "HOME='\(home)'\nCONFIG=\"$HOME/.config/sand/config.yml\"\nSAND=/usr/local/bin/sand\nWATCH='\(watch)'\n\(command) > '\(file.path)'\n"
+            let script = "HOME='\(home)'\nCONFIG=\"$HOME/.config/sand/config.yml\"\nSAND=/opt/homebrew/bin/sand\nWATCH='\(watch)'\n\(command) > '\(file.path)'\n"
             let render = try await HostSetupFilesTests.run("/bin/zsh", ["-f", "-c", script], in: Self.docs.deletingLastPathComponent())
             #expect(render.status == 0, "\(render.output)")
             let lint = try await HostSetupFilesTests.run("/usr/bin/plutil", ["-lint", file.path], in: folder)
@@ -126,7 +127,7 @@ struct AgentSetupFilesTests {
             let flag = watch.hasPrefix("s|") ? ["--watch-config"] : []
 
             #expect(lint.status == 0, "\(lint.output)")
-            #expect(plist["ProgramArguments"] as? [String] == ["/usr/local/bin/sand", "run"] + flag + ["--config", "\(home)/.config/sand/config.yml"])
+            #expect(plist["ProgramArguments"] as? [String] == ["/opt/homebrew/bin/sand", "run"] + flag + ["--config", "\(home)/.config/sand/config.yml"])
             #expect((plist["EnvironmentVariables"] as? [String: String])?["SAND_LOG_FILE"] == "\(home)/Library/Logs/sand.log")
             #expect(text.firstMatch(of: /@[A-Z_]+@/) == nil)
         }
@@ -259,7 +260,7 @@ struct AgentSetupFilesTests {
         #expect(writes.count >= 5)
         #expect(!writes.contains { $0.range(of: #"(^|[\s"'=>])/(usr|opt|Library|Applications)/"#, options: .regularExpression) != nil }, "\(writes)")
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
-        #expect(guide.contains("so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
+        #expect(guide.contains("so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
         #expect(!guide.contains("DHCP lease line"))
         #expect(guide.contains("install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
     }
@@ -292,11 +293,11 @@ struct AgentSetupFilesTests {
         #expect(stop.upperBound < install.lowerBound)
     }
 
-    // Tart comes from the README's Install, which takes the fully qualified formula.
-    @Test func theGuideReadsTheTemplateFromACloneAndTrustsNoTap() throws {
+    // sand and Tart come from the README's Install, whose three lines the guide repeats.
+    @Test func theGuideReadsTheTemplateFromACloneAndInstallsWithTheREADMEsThreeLines() throws {
         let clone = try Self.block(containing: "git clone")
 
-        #expect(!(try Self.guide()).contains("brew trust"))
+        #expect(try Self.block(containing: "brew trust").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == HostSetupFilesTests.brewLines)
         #expect(clone.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == ["git clone https://github.com/sebdroid/sand.git && cd sand"])
     }
 
@@ -326,7 +327,8 @@ struct AgentSetupFilesTests {
     @Test func theAgentReadsTheConfigTheQuickStartSavedAndSandFromTheREADMEsInstall() throws {
         let guide = try Self.guide()
 
-        #expect(try Self.block(containing: "CONFIG=").filter { !$0.isEmpty } == ["CONFIG=~/.config/sand/config.yml", "SAND=/usr/local/bin/sand"])
+        #expect(try Self.block(containing: "CONFIG=").filter { !$0.isEmpty } == ["CONFIG=~/.config/sand/config.yml", "SAND=/opt/homebrew/bin/sand"])
+        #expect(guide.contains("After the README's install by hand, set `SAND=/usr/local/bin/sand` instead"))
         #expect(guide.contains("sand finds `~/.config/sand/config.yml` by itself"))
         #expect(!guide.contains("~/sand.yml"))
         #expect(guide.contains("by its full path, because the agent does not read your shell's profile"))

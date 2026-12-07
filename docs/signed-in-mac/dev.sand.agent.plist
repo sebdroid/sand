@@ -21,7 +21,7 @@
 		<key>HOME</key>
 		<string>@HOME@</string>
 		<key>PATH</key>
-		<string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>SAND_LOG_FILE</key>
 		<string>@HOME@/Library/Logs/sand.log</string>
 	</dict>

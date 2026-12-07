@@ -72,11 +72,11 @@ struct ReadmeExampleConfigTests {
         try #require(try readme().components(separatedBy: "\n## \(heading)\n").dropFirst().first?.components(separatedBy: "\n## ").first, "no section \(heading)")
     }
 
-    // Every setup takes sand from this block, and the launchd wrapper and the setup script run /usr/local/bin/sand, so
-    // the link moves in one rename once the checked binary is in its tag's folder. A pasted block runs every line even
-    // after one fails, so each command has to stop the ones after it by itself.
+    // On macOS 15 sand comes from this block, and the launchd wrapper runs /usr/local/bin/sand, so the link moves in one
+    // rename once the checked binary is in its tag's folder. A pasted block runs every line even after one fails, so each
+    // command has to stop the ones after it by itself.
     @Test func aFailedChecksumStopsTheInstall() throws {
-        let install = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("shasum") } })
+        let install = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("sand-macos-arm64") } })
         let download = try #require(install.firstIndex { $0.contains("curl ") })
         let link = try #require(install.firstIndex { $0.contains("sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand") })
 
@@ -90,16 +90,35 @@ struct ReadmeExampleConfigTests {
         #expect(try Self.section("Install").contains("first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`"))
     }
 
-    // A fully qualified install trusts only that formula, so the reader never has to trust the whole tap. Install sets
-    // up Tart and sand and nothing else; the DHCP lease is for a busy host only, and Caveats points to it.
-    @Test func theInstallTakesTartFromHomebrewAndLeavesTheDHCPLeaseToABusyHost() throws {
-        let install = try Self.section("Install")
-        let tart = try #require(Self.blocks(install).first)
+    // On macOS 15 Tart's formula does not install, so Install takes Tart from its release archive, checked as sand is, and
+    // runs it through the two-line script that the setup script used to install, in /usr/local/bin, which the launchd
+    // job's and the launch agent's PATH both search.
+    @Test func onMacOS15TartComesFromItsCheckedReleaseArchive() throws {
+        let tart = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("tart.tar.gz") } })
+        let download = try #require(tart.firstIndex { $0.contains("curl ") })
+        let last = try #require(tart.firstIndex { $0.contains("sudo install -m 755 tart /usr/local/bin/tart") })
 
-        #expect(tart.filter { !$0.isEmpty } == ["brew install openai/tools/tart"])
+        #expect(download < last && tart[download..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(tart)")
+        #expect(HostSetupFilesTests.inOrder(tart, [
+            "TART_VERSION=", "TART_SHA256=", "/tart.tar.gz\" &&", "shasum -a 256 -c -", "tar -xzf tart.tar.gz", "sudo mv tart.app /Applications/",
+            "printf '#!/bin/sh\\nexec /Applications/tart.app/Contents/MacOS/tart \"$@\"\\n' > tart &&",
+        ]), "\(tart)")
+        #expect(try Self.section("Install").contains("Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`"))
+    }
+
+    // Homebrew loads Tart's dependency Softnet only from a trusted tap, so Install taps and trusts Tart's tap before it
+    // installs sand, which brings Tart. It sets up nothing else; the DHCP lease is for a busy host only, and Caveats
+    // points to it.
+    @Test func theInstallTakesSandAndTartFromHomebrewAndLeavesTheDHCPLeaseToABusyHost() throws {
+        let install = try Self.section("Install")
+        let brew = try #require(Self.blocks(install).first)
+
+        #expect(brew.filter { !$0.isEmpty } == HostSetupFilesTests.brewLines)
+        #expect(install.contains("first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`"))
+        #expect(install.contains("On macOS 26 or later, install sand with Homebrew") && install.contains("On macOS 15, "))
         #expect(!install.contains("DHCP") && !install.contains("defaults write"))
         #expect(try Self.section("Caveats").contains("](docs/sizing.md#a-host-that-boots-many-vms-a-day)"))
-        #expect(try !Self.readme().contains("brew trust"))
+        #expect(try Self.readme().components(separatedBy: "brew trust").count == 2)
     }
 
     // sand looks there itself without --config, and the folder also holds the key, so only the user may read it.

@@ -9,16 +9,16 @@
 # that an assignment the shell cannot run stops the script instead of leaving that setting at its default.
 set -euo pipefail
 
-# The repository that holds the host files and the sand release.
+# The repository that holds the host files.
 REPO=${REPO-sebdroid/sand}
 # A full commit SHA of REPO that contains docs/ec2-mac/.
 FILES_REF=${FILES_REF-REPLACE_ME}
 # The SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF.
 FILES_SHA256=${FILES_SHA256-REPLACE_ME}
-# The sand release to install.
-SAND_TAG=${SAND_TAG-REPLACE_ME}
-# The SHA-256 of that release's sand-macos-arm64, which the release page shows next to it.
-SAND_SHA256=${SAND_SHA256-REPLACE_ME}
+# The Homebrew tap whose sand formula installs sand, Tart and Softnet.
+TAP=${TAP-sebdroid/tap}
+# One exact sand release, such as 1.2.3, from the tap's sand@1.2.3. Left out or empty, the newest release.
+#SAND_VERSION=${SAND_VERSION-1.2.3}
 # The region of the parameters or secrets.
 REGION=${REGION-REPLACE_ME}
 # A name unique to this host, which replaces @RUNNER_PREFIX@ in the config.
@@ -47,7 +47,7 @@ if [[ -z ${KEY_FILE+set}${KEY_COMMAND+set} ]]; then
   #KEY_COMMAND=1
 fi
 
-# Installs Softnet for runners that set vm.run.softnet, which needs macOS 26 or later.
+# Installs Softnet in /usr/local/bin, owned by root with the setuid bit, for runners that set vm.run.softnet.
 #SOFTNET=${SOFTNET-1}
 # Installs the pf rules that keep guests away from instance metadata, and sand will not start without them.
 BLOCK_IMDS=${BLOCK_IMDS-1}
@@ -62,7 +62,7 @@ fail() {
   exit 1
 }
 
-for name in REPO FILES_REF FILES_SHA256 SAND_TAG SAND_SHA256 REGION RUNNER_PREFIX; do
+for name in REPO FILES_REF FILES_SHA256 TAP REGION RUNNER_PREFIX; do
   [[ -n ${(P)name} && ${(P)name} != REPLACE_ME ]] || fail "set $name before launching"
 done
 for name in KEY_FILE KEY_COMMAND SOFTNET BLOCK_IMDS; do
@@ -90,8 +90,10 @@ done
 shasum -a 256 -c SHA256SUMS || fail "the files at FILES_REF do not match its SHA256SUMS; set FILES_REF to a commit of REPO whose docs/ec2-mac files pass shasum -a 256 -c SHA256SUMS"
 chmod 755 sand-host-bootstrap.sh sand-launch.sh sand-pf-load.sh
 
-args=(--phase all --files-dir "$dir" --repo "$REPO" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
-      --region "$REGION" --runner-prefix "$RUNNER_PREFIX")
+args=(--phase all --files-dir "$dir" --tap "$TAP" --region "$REGION" --runner-prefix "$RUNNER_PREFIX")
+if [[ -n ${SAND_VERSION:-} ]]; then
+  args+=(--sand-version "$SAND_VERSION")
+fi
 if [[ -n ${SSM_PREFIX:-} ]]; then
   args+=(--ssm-prefix "$SSM_PREFIX")
 elif [[ -n ${SECRETS_PREFIX:-} ]]; then
