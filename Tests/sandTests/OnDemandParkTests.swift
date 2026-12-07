@@ -63,11 +63,14 @@ struct OnDemandParkTests {
     }
 
     /// The VM fails `seconds.count` times, and after each failure the clock moves past the type's backoff.
-    private func failVMs(_ f: SchedulerFixture, backoffs seconds: [Int], from first: Int = 1) async throws {
+    private func failVMs(_ f: SchedulerFixture, backoffs seconds: [Int], from first: Int = 1, beforeTheLastBackoffEnds: () -> Void = {}) async throws {
         for (offset, wait) in seconds.enumerated() {
             let failure = first + offset
             try await f.waitFor("failure \(failure)") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == failure }
             try await f.waitForPhase(Self.od1, nil)
+            if offset == seconds.count - 1 {
+                beforeTheLastBackoffEnds()
+            }
             try await f.advance(.seconds(wait))
         }
     }
@@ -170,9 +173,11 @@ struct OnDemandParkTests {
         f.clients[0].setJobs([workJob])
 
         await f.scheduler.step()
-        try await failVMs(f, backoffs: [10])
-        f.clients[0].setJobs([])
-        f.clients[1].setJobs([homeJob])
+        // The jobs change before the backoff ends, or the scheduler may boot once more for the first server's job.
+        try await failVMs(f, backoffs: [10]) {
+            f.clients[0].setJobs([])
+            f.clients[1].setJobs([homeJob])
+        }
         try await f.advance(.seconds(30))
         try await failVMs(f, backoffs: [20, 40], from: 2)
         #expect(await parks.park(of: Self.type)?.failures == 3)
