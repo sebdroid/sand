@@ -252,12 +252,12 @@ final class ConfigValidator {
     }
 
     // What sand already takes on disk against host.disk.use, read on this Mac.
-    static func diskIssues(_ config: Config, only: [String] = [], detector: GuestOSDetector, reading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
+    static func diskIssues(_ config: Config, only: [String] = [], detector: GuestOSDetector, facts: ImageFactsStore?, reading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
         let total = reading.totalBytes(at: detector.tartHome.deletingLastPathComponent()) ?? 0
         guard hostIssues(config).isEmpty, let use = config.diskLimit(totalBytes: total)?.useBytes else {
             return []
         }
-        let caches = HostDisk.caches(config: config, only: only, guest: { detector.guest(for: $0) })
+        let caches = HostDisk.caches(config: config, only: only, detector: detector, facts: facts)
         let held = HostDisk.heldBeforeBoots(caches: caches, reading: reading, tartHome: detector.tartHome)
         guard held.totalBytes >= use else {
             return []

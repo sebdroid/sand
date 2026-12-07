@@ -113,7 +113,7 @@ actor HostDisk {
     nonisolated let limit: DiskLimit
     nonisolated let tartHome: URL
     private let reading: DiskReading
-    private let caches: [URL]
+    private let caches: @Sendable () -> [URL]
     private let recheck: Duration
     private let lifetime: Duration
     private var pending: [String: (bytes: Int, warm: Bool)] = [:]
@@ -123,7 +123,7 @@ actor HostDisk {
     private var vms: [String: Bool] = [:]
     private var measured: (at: ContinuousClock.Instant, imagesBytes: Int, cachesBytes: Int)?
 
-    init(limit: DiskLimit, reading: DiskReading, tartHome: URL, caches: [URL] = [], recheck: Duration = HostDisk.recheckInterval, lifetime: Duration = HostDisk.holdingsLifetime) {
+    init(limit: DiskLimit, reading: DiskReading, tartHome: URL, caches: @escaping @Sendable () -> [URL] = { [] }, recheck: Duration = HostDisk.recheckInterval, lifetime: Duration = HostDisk.holdingsLifetime) {
         self.limit = limit
         self.reading = reading
         self.tartHome = tartHome
@@ -135,27 +135,51 @@ actor HostDisk {
     static let unlimitedLine = "host.disk is unlimited, so sand does not check free space before it boots or pulls"
 
     // nil while host.disk is unlimited. The caches are each served VM's runner cache folder and tool cache image, and
-    // for an image sand builds, its downloads and its empty template.
-    static func make(config: Config, only: [String], guest: (Config.VM) -> GuestOS?, reading: DiskReading, tartHome: URL) -> HostDisk? {
-        let total = reading.totalBytes(at: existing(tartHome)) ?? 0
+    // for an image sand builds, its downloads and its empty template. They are found again with each measure, since a
+    // Linux VM's image is known only once a boot of its image recorded its Ubuntu version.
+    static func make(config: Config, only: [String], detector: GuestOSDetector, facts: ImageFactsStore?, reading: DiskReading) -> HostDisk? {
+        let total = reading.totalBytes(at: existing(detector.tartHome)) ?? 0
         guard let limit = config.diskLimit(totalBytes: total) else {
             return nil
         }
-        return HostDisk(limit: limit, reading: reading, tartHome: tartHome, caches: caches(config: config, only: only, guest: guest))
+        return HostDisk(limit: limit, reading: reading, tartHome: detector.tartHome, caches: { caches(config: config, only: only, detector: detector, facts: facts) })
     }
 
-    static func caches(config: Config, only: [String], guest: (Config.VM) -> GuestOS?) -> [URL] {
+    static func caches(config: Config, only: [String], detector: GuestOSDetector, facts: ImageFactsStore?) -> [URL] {
+        let guest = { (vm: Config.VM) in detector.guest(for: vm) }
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map(\.config.vm)
         let onDemand = config.routes(guest: guest).filter { Config.serves($0.name, only: only) }.compactMap { MemoryPlan.vm(of: $0, config: config) }
         let paths = (warm + onDemand).flatMap { vm -> [String] in
-            // Linux guests get no tool cache yet.
-            let caches = guest(vm) == .linux ? [] : vm.resolvedToolCaches.flatMap { cache -> [String] in
-                let built = cache.builds ? ToolCacheFiles(image: cache.image) : nil
-                return [cache.image, built?.downloads.path, built?.template].compactMap { $0 }
+            let platform = ToolCacheBuilds.platform(of: vm, guest: guest(vm), facts: facts, detector: detector)
+            let caches = vm.resolvedToolCaches.flatMap { cache -> [String] in
+                if guest(vm) == .linux {
+                    return linuxPaths(of: cache, platform: platform)
+                }
+                guard let platform, let image = cache.image(for: platform) else {
+                    return []
+                }
+                let built = cache.builds ? ToolCacheFiles(image: image) : nil
+                return [image, built?.downloads.path, platform == .macOS ? built?.template : nil].compactMap { $0 }
             }
             return [vm.runnerCache == .off ? nil : vm.runnerCacheFolder].compactMap { $0 } + caches
         }
         return Set(paths).sorted().map { URL(fileURLWithPath: $0) }
+    }
+
+    // A Linux VM's facts name only the Ubuntu version of its image's current key, and are missing until a boot records
+    // them, such as after a refresh, so every Ubuntu image already in a built cache's folder counts as well.
+    private static func linuxPaths(of cache: Config.ToolCache, platform: ToolCachePlatform?) -> [String] {
+        guard cache.builds else {
+            return []
+        }
+        let files = ToolCacheFiles(image: cache.image)
+        let prefix = ToolCachePlatform.ubuntu("").stem
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []
+        let onDisk = names.filter { name in
+            name.hasPrefix(prefix) && name.hasSuffix(".img") && ToolCachePlatform.isUbuntuVersion(String(name.dropFirst(prefix.count).dropLast(4)))
+        }.map { files.folder.appendingPathComponent($0).path }
+        let images = onDisk + [platform.flatMap { cache.image(for: $0) }].compactMap { $0 }
+        return images.isEmpty ? [] : images + [files.downloads.path]
     }
 
     // What sand takes before it boots anything: the cached images and the caches.
@@ -172,7 +196,7 @@ actor HostDisk {
         if let use = limit.useBytes {
             line += "; host.disk.use \(DiskText.describe(use)), sand takes \(DiskText.describe(view.takenBytes)) now (\(view.holdings.parts))"
         } else if measured {
-            let held = Self.heldBeforeBoots(caches: caches, reading: reading, tartHome: tartHome)
+            let held = Self.heldBeforeBoots(caches: caches(), reading: reading, tartHome: tartHome)
             line += "; no budget; cached images take \(DiskText.describe(held.imagesBytes)) and caches \(DiskText.describe(held.cachesBytes))"
         }
         return line
@@ -406,7 +430,7 @@ actor HostDisk {
     private func holdings() -> DiskHoldings {
         let now = ContinuousClock.now
         if measured.map({ $0.at.duration(to: now) >= lifetime }) ?? true {
-            let held = Self.heldBeforeBoots(caches: caches, reading: reading, tartHome: tartHome)
+            let held = Self.heldBeforeBoots(caches: caches(), reading: reading, tartHome: tartHome)
             measured = (now, held.imagesBytes, held.cachesBytes)
         }
         // A build's sealing builder runs in the place of its first builder, under a name of its own.

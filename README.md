@@ -390,7 +390,7 @@ host:
 | `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `2GB` |
 | `host.memory.liveCheck` | Which boots check what macOS and other apps use now: `all`, `onDemand` or `off`. | `all` |
 | `host.cores.use`, `host.cores.reserve` | The same for cores, as whole numbers or shares. | None |
-| `host.disk.use` | The most disk sand's images, VMs and caches take. A Linux VM's tool caches are not counted yet. | None |
+| `host.disk.use` | The most disk sand's images, VMs and caches take. | None |
 | `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `5GB` |
 
 A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`. `host.memory: unlimited` turns the limit off, and `unlimited` does the same for cores and disk. With the defaults, a 24 GB Mac runs two macOS guests of 8 GB but not a 4 GB Linux guest beside them, and a 16 GB Mac runs one. `sand doctor` shows how many of each type fit. To choose the limits, read [Sizing runners and hosts](docs/sizing.md#host-limits).
