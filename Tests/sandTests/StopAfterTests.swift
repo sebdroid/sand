@@ -36,7 +36,8 @@ struct StopAfterTests {
             }
             switch arguments.first {
             case "list":
-                // A health check that passed once makes the VM a success, so the VM goes before the check's first look.
+                // The VM goes once SSH has answered, so the check's first look finds it gone and the run fails on the
+                // health check.
                 let gone = isHealthCheckScenario && sshCalls > 0
                 return ProcessResult(stdout: gone ? "[]" : #"[{"Name":"slot","Running":true}]"#, stderr: "", exitCode: 0)
             case "ip":
