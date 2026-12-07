@@ -14,7 +14,7 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         var answer: ToolCacheSuspendControl.Answer = .suspended(running: 360)
         var ended = "done in 9m 12s"
         // Builders an earlier sand left suspended.
-        var leftSuspended: [String] = []
+        var leftSuspended: [ToolCacheBuilds.Stopped] = []
         var startsAgain: String?
         var events: [String] = []
     }
@@ -60,7 +60,7 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
             if case .suspended = current.answer, let build = current.build {
                 current.build = .init(
                     image: build.image, name: build.name, fingerprint: build.fingerprint, base: build.base, running: build.running, limit: build.limit, suspended: true,
-                    suspending: false, blocker: build.blocker
+                    suspending: false, blocker: build.blocker, platform: build.platform
                 )
             }
             if case .stopped = current.answer {
@@ -78,11 +78,14 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         }
     }
 
-    func stopSuspended() -> [String] {
+    func stopSuspended(leavingNoPlace config: Config) -> [ToolCacheBuilds.Stopped] {
         state.withLock { current in
-            current.events.append("stopSuspended")
-            defer { current.leftSuspended = [] }
-            return current.leftSuspended
+            let stopped = current.leftSuspended.filter { $0.platform == .macOS ? current.warm >= MacOSSlots.capacity : current.leavesNoBudget }
+            if !stopped.isEmpty {
+                current.events.append("stopSuspended")
+            }
+            current.leftSuspended.removeAll { stopped.contains($0) }
+            return stopped
         }
     }
 
@@ -220,8 +223,8 @@ struct ReloadBuildTests {
         #expect(f.lines.count("reload: suspending") == 0)
     }
 
-    // A Linux build is never suspended: it is stopped part way when the new config's warm VMs leave its builder no room
-    // in the host budget, and waited for otherwise.
+    // A Linux build that cannot be suspended now is stopped part way when the new config's warm VMs leave its builder no
+    // room in the host budget, and waited for otherwise.
     @Test(arguments: [true, false])
     func aLinuxBuildIsStoppedPartWayOnlyWhenTheNewConfigsWarmVMsLeaveItsBuilderNoRoom(leavesNoBudget: Bool) async throws {
         let f = try await BuildReload(watch: true)
@@ -239,6 +242,23 @@ struct ReloadBuildTests {
         #expect(f.lines.count("[info] sand.reload reload: stopping the tool cache build of github part way, because the new config's warm runners leave its builder no memory or cores in the host budget; its new image and build record stay, so sand prepare or a later idle moment picks it up") == (leavesNoBudget ? 1 : 0))
         #expect(f.lines.count("[info] sand.reload \(waiting)") == (leavesNoBudget ? 0 : 1))
         #expect(f.lines.count("macOS slot") == 0)
+    }
+
+    // A suspended Linux builder holds no macOS slot, so warm macOS VMs that need both leave it for the new process.
+    @Test func aLinuxBuildTheReloadSuspendsDrainsAtOnceWhateverTheWarmMacOSVMsNeed() async throws {
+        let f = try await BuildReload(watch: true)
+        var build = FakeReloadBuilds.build()
+        build.platform = .ubuntu("24.04")
+        f.builds.set {
+            $0.build = build
+            $0.warm = 2
+        }
+        await f.change()
+        try await waitUntil("the drain") { await f.drainEvents == ["begin"] }
+
+        #expect(f.builds.events == ["hold", "suspend"])
+        #expect(f.lines.count("[info] sand.reload \(suspending)") == 1)
+        #expect(f.lines.count("stopping the tool cache build") == 0)
     }
 
     @Test(arguments: ["the new config no longer uses it", "the new config changes what it holds", "the new config no longer serves the image it is built from"])
@@ -315,7 +335,7 @@ struct ReloadBuildTests {
     func aBuilderAnEarlierSandLeftSuspendedIsStoppedOnlyWhenTheWarmVMsNeedEverySlot(warm: Int) async throws {
         let f = try await BuildReload(watch: true)
         f.builds.set {
-            $0.leftSuspended = ["github"]
+            $0.leftSuspended = [.init(name: "github", platform: .macOS)]
             $0.warm = warm
         }
         await f.change()
@@ -323,6 +343,22 @@ struct ReloadBuildTests {
         #expect(await f.drainEvents == ["begin"])
         #expect(f.builds.events == (warm == 2 ? ["stopSuspended"] : []))
         #expect(f.lines.count("[info] sand.reload \(stoppingForWarm)") == (warm == 2 ? 1 : 0))
+    }
+
+    // A Linux builder an earlier sand left suspended holds its state and its new image, so it stops part way once the
+    // new config's warm VMs leave it no room in the host budget for good.
+    @Test(arguments: [false, true])
+    func aLinuxBuilderAnEarlierSandLeftSuspendedIsStoppedWhenTheWarmVMsLeaveItNoRoom(leavesNoBudget: Bool) async throws {
+        let f = try await BuildReload(watch: true)
+        f.builds.set {
+            $0.leftSuspended = [.init(name: "github", platform: .ubuntu("24.04"))]
+            $0.leavesNoBudget = leavesNoBudget
+        }
+        await f.change()
+
+        #expect(await f.drainEvents == ["begin"])
+        #expect(f.builds.events == (leavesNoBudget ? ["stopSuspended"] : []))
+        #expect(f.lines.count("[info] sand.reload reload: stopping the tool cache build of github part way, because the new config's warm runners leave its builder no memory or cores in the host budget") == (leavesNoBudget ? 1 : 0))
     }
 
     @Test func aSIGHUPDuringTheWaitStopsTheBuildPartWayAndDrainsAtOnce() async throws {

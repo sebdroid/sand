@@ -3,7 +3,8 @@ import Testing
 @testable import sand
 
 /// A build of sand run that may be suspended: the rig's builder answers the order of a suspend and a resume, the
-/// order's pauses move a clock of their own, and the build's running time is counted on a clock the test moves.
+/// order's pauses move a clock of their own, and the build's running time is counted on a clock the test moves. A Linux
+/// one builds the rig's Ubuntu 24.04 image on noble, which the test serves first.
 final class SuspendBuild: Sendable {
     static let epoch: Double = 1_800_000_000
     static let proven = ToolCacheSuspension.Proven(
@@ -15,13 +16,16 @@ final class SuspendBuild: Sendable {
     let ahead = Box(Duration.zero)
     let start = ContinuousClock.now
     let store: ToolCacheSuspension.Store
-    let key = ToolCacheSuspension.Key(hostOSBuild: ToolCacheDisk.systemOSBuild, tartVersion: "2.42.0", sandVersion: "test", platform: .macos, network: .nat, daemon: false)
+    let platform: GuestOS
+    let key: ToolCacheSuspension.Key
     let shareReads = Box<[String]>([])
     // The check value the builder holds, in place of its build record's.
     let checkValue = Box<(@Sendable () -> String)?>(nil)
 
-    init(_ rig: CycleRig, verdict: ToolCacheSuspension.Verdict = .proven) {
+    init(_ rig: CycleRig, verdict: ToolCacheSuspension.Verdict = .proven, platform: GuestOS = .macos) {
         self.rig = rig
+        self.platform = platform
+        key = ToolCacheSuspension.Key(hostOSBuild: ToolCacheDisk.systemOSBuild, tartVersion: "2.42.0", sandVersion: "test", platform: platform, network: .nat, daemon: false)
         store = ToolCacheSuspension.Store(path: rig.root.appendingPathComponent("suspend.json"))
         switch verdict {
         case .proven:
@@ -31,15 +35,17 @@ final class SuspendBuild: Sendable {
         case .unknown:
             break
         }
-        let files = rig.files
+        let files = ToolCacheFiles(image: platform == .linux ? rig.ubuntuImage : rig.image)
         let order = order
         let reads = shareReads
         let held = checkValue
         @Sendable func check() -> String {
             held.get?().trimmingCharacters(in: .whitespacesAndNewlines) ?? ToolCacheBuildRecord.read(files.buildRecord)?.shareCheck ?? ""
         }
-        rig.host.onExecCommand("in/share-check") { _, _ in
-            succeeded("\(check())\n\(Int(Self.epoch + order.get.seconds) - 40)\n")
+        // A probe's prepare step says where the guest has the share, as the real one does.
+        let share = platform == .linux ? "/home/admin/.sand-tcb/share" : "/Volumes/My Shared Files"
+        rig.host.onExecCommand("in/share-check") { remote, _ in
+            succeeded("\(check())\n\(Int(Self.epoch + order.get.seconds) - 40)\n" + (remote.contains("echo \"share $S\"") ? "share \(share)\n" : ""))
         }
         rig.host.onExecCommand("sand-tool-cache-build/share-check") { _, _ in
             let next = reads.get.first
@@ -47,6 +53,7 @@ final class SuspendBuild: Sendable {
             return succeeded(next ?? "\(check())\n")
         }
         rig.host.onExecCommand("ps -A -o pgid") { _, _ in succeeded("stopped 2\n") }
+        rig.host.onExecCommand(ToolCacheSuspension.Scripts.renewed) { _, _ in succeeded("0\n") }
         rig.host.onStart(" -s ") { _ in
             ProcessHandle(waitAsync: { succeeded(String(format: "%.3f\n", Self.epoch + order.get.seconds)) }, terminate: {})
         }
@@ -75,11 +82,19 @@ final class SuspendBuild: Sendable {
     }
 
     func cycle(_ control: ToolCacheSuspendControl?) -> ToolCacheBuildCycle {
-        ToolCacheBuildCycle(target: rig.target, environment: environment(), control: control)
+        ToolCacheBuildCycle(target: platform == .linux ? rig.ubuntuTarget : rig.target, environment: environment(), control: control)
+    }
+
+    var image: String {
+        platform == .linux ? rig.ubuntuImage : rig.image
+    }
+
+    var builderVM: String {
+        ToolCacheBuildSpec.builderVM(image: image)
     }
 
     var record: ToolCacheBuildRecord? {
-        ToolCacheBuildRecord.read(rig.files.buildRecord)
+        ToolCacheBuildRecord.read(ToolCacheFiles(image: image).buildRecord)
     }
 
     /// The first tool step runs until the gate opens.
@@ -117,10 +132,11 @@ final class SuspendBuild: Sendable {
 
     func build(_ control: ToolCacheSuspendControl?) -> Task<ToolCacheLock, Error> {
         let cycle = cycle(control)
-        let base = rig.base
+        let base = platform == .linux ? rig.ubuntuBase : rig.base
+        let slot = platform == .linux ? "in room in the host budget" : "in a free macOS slot"
         return Task {
             let prepared = try await cycle.prepare(previous: nil)
-            return try await cycle.build(prepared, base: base, slot: "in a free macOS slot")
+            return try await cycle.build(prepared, base: base, slot: slot)
         }
     }
 }
@@ -486,8 +502,8 @@ struct ToolCacheSuspendBuildTests {
 
         init(_ build: SuspendBuild, environment: ToolCacheBuildEnvironment? = nil) throws {
             let rig = build.rig
-            // The ledger counts the builder's memory, which the base's hardware gives.
-            let base = Config.RunnerConfig(
+            // The ledger counts the builder's memory, which the base's hardware gives, and noble's config.json for Linux.
+            let base = build.platform == .linux ? rig.ubuntuBase : Config.RunnerConfig(
                 name: "slot",
                 vm: Config.VM(
                     source: rig.golden, hardware: .init(ramGb: 4, cpuCores: nil, display: nil, audio: nil), mounts: [], run: .default, diskSizeGb: 80,
@@ -495,7 +511,8 @@ struct ToolCacheSuspendBuildTests {
                 ),
                 provisioner: rig.base.provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil
             )
-            builds = ToolCacheBuilds(targets: [rig.target], environment: environment ?? build.environment(), root: rig.root)
+            let target = build.platform == .linux ? rig.ubuntuTarget : rig.target
+            builds = ToolCacheBuilds(targets: [target], environment: environment ?? build.environment(), root: rig.root)
             placer = ToolCacheBuildPlacer(
                 builds: builds, bases: [.init(config: base, onDemand: false)], slots: slots, memory: memory,
                 tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)), guestDetector: GuestOSDetector(tartHome: rig.tartHome),
@@ -1059,5 +1076,404 @@ extension ToolCacheSuspendBuildTests {
             healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
         \(SchedulerFixture.defaultGitHub)
         """
+    }
+}
+
+// MARK: Linux builders
+
+private func linuxJob(_ id: Int) -> QueuedJob {
+    QueuedJob(
+        id: id, runId: id, runAttempt: 1, repository: "ios/server", name: "test", workflowName: "ci", labels: ["self-hosted", "linux"], runnerGroupId: nil,
+        runnerGroupName: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000), htmlUrl: nil
+    )
+}
+
+private func waitingForBudget(_ job: QueuedJob) -> ToolCacheBuildPlacer.Demand {
+    var demand = ToolCacheBuildPlacer.Demand()
+    demand.linuxJobs = [job]
+    demand.waitingForBudget = [job]
+    return demand
+}
+
+/// The check for a stopped step's connections, run under /bin/sh with stand-ins for sudo, ps and ss: the step's group
+/// holds one established connection while `held`.
+private final class LinuxConnections: Sendable {
+    let bin: URL
+    let held = Box(true)
+    let runs = Box(0)
+
+    init(_ rig: CycleRig) throws {
+        bin = try TemporaryFolders.make("linux-connections").appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let flag = bin.deletingLastPathComponent().appendingPathComponent("held")
+        try tool("sudo", "[ \"$1\" = -n ] || exit 2\nshift\nexec \"$@\"")
+        try tool("ps", "[ \"$*\" = '-A -o pid=,pgid=' ] || exit 2\nprintf '  901 \(DetachedGuest.pid)\\n  700   700\\n'")
+        try tool("ss", """
+            [ "$*" = '-tnp state established' ] || exit 2
+            echo 'Recv-Q Send-Q Local Address:Port  Peer Address:Port Process'
+            [ -f '\(flag.path)' ] && echo '0      0      10.0.2.15:43210     140.82.112.3:443  users:(("curl",pid=901,fd=5))'
+            echo '0      0      10.0.2.15:22        10.0.2.2:52000    users:(("sshd",pid=700,fd=4))'
+            """)
+        let bin = bin
+        let held = held
+        let runs = runs
+        rig.host.onExecCommand("ss -tnp state established") { remote, _ in
+            if held.get {
+                FileManager.default.createFile(atPath: flag.path, contents: nil)
+            } else {
+                try? FileManager.default.removeItem(at: flag)
+            }
+            runs.update { $0 += 1 }
+            // A login shell here would set PATH again, past the stand-ins.
+            let login = "/bin/bash -lc "
+            #expect(remote.hasPrefix(login))
+            let run = try await runChild("/bin/sh", ["-c", "/bin/sh -c " + remote.dropFirst(login.count)], environment: ["PATH": "\(bin.path):/usr/bin:/bin"])
+            guard run.status == 0 else {
+                throw ProcessRunnerError.failed(exitCode: run.status, stdout: run.stdout, stderr: run.stderr, command: ["ssh"])
+            }
+            return succeeded(run.stdout)
+        }
+    }
+
+    private func tool(_ name: String, _ body: String) throws {
+        let url = bin.appendingPathComponent(name)
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+}
+
+extension ToolCacheSuspendBuildTests {
+    private static let noIdentifier = "Error: Linux VMs without a machine identifier cannot be suspended or resumed"
+
+    @Test func aLinuxBuilderOfAProvenKeyIsSuspendedAndResumedInTheLinuxOrder() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let control = ToolCacheSuspendControl()
+        let task = build.build(control)
+        try await waitUntil("the step runs and may be suspended") { reached.get && control.blocker == nil }
+        #expect(rig.host.runArguments(build.builderVM)?.contains("--suspendable") == true)
+
+        #expect(isSuspended(await control.requestSuspend()))
+        #expect(rig.host.isSuspended(build.builderVM))
+        #expect(build.record?.suspended == true)
+        let suspendedAt = rig.host.execCommands.count
+
+        control.grantResume()
+        try await waitUntil("the resume") { build.record?.suspended == false && !control.isSuspended }
+        gate.set(true)
+        let lock = try await task.value
+
+        let after = Array(rig.host.execCommands.dropFirst(suspendedAt))
+        let checks = after.indices.filter { after[$0].contains("in/share-check") }
+        let renew = try #require(after.firstIndex { $0.contains("sudo -n networkctl renew") })
+        let renewed = try #require(after.firstIndex { $0.contains(ToolCacheSuspension.Scripts.renewed) })
+        let share = try #require(after.firstIndex { $0.contains("'/home/admin/.sand-tcb/share/sand-tool-cache-build/share-check'") })
+        let resume = try #require(after.firstIndex { $0.contains("sudo -n kill -CONT -- -\(DetachedGuest.pid)") })
+        #expect(checks.count == 2)
+        #expect(checks.first.map { $0 < renew } == true && checks.last.map { renew < $0 && $0 < renewed } == true)
+        #expect(renewed < share && share < resume)
+        #expect(rig.host.remoteCommands.filter { $0.contains("/bin/sh -s at ") }.count == 1)
+        #expect(!rig.host.remoteCommands.contains { $0.contains("ipconfig") || $0.contains("zsh") || $0.contains("mount_virtiofs") })
+        #expect(lock.suspends == 1 && lock.platform == "linux-arm64-ubuntu24.04")
+        #expect(rig.lines.count("[info] host.slot tool cache build of github resumed after ") == 1)
+    }
+
+    @Test func aSuspendedLinuxBuilderGivesItsMemoryBackAndResumesOnlyOnceTheBudgetHasRoomWithNoSlotTaken() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let placed = try Placed(build)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
+        await placed.pass()
+        try await waitUntil("the step runs and may be suspended") {
+            guard reached.get, let control = await placed.builds.control(build.image) else {
+                return false
+            }
+            return control.blocker == nil
+        }
+        let holding = await placed.memory.view().holders
+        #expect(holding.map(\.name) == [build.builderVM])
+
+        await placed.pass(waitingForBudget(linuxJob(1)))
+        try await waitUntil("the suspend") { await placed.memory.view().holders.isEmpty }
+        #expect(rig.host.isSuspended(build.builderVM))
+        #expect(await placed.slots.holders().isEmpty)
+        #expect(rig.lines.count("a queued job of ios/server (self-hosted, linux) waits for the room in the host budget of the tool cache build of github for Ubuntu 24.04 while sand suspends the build") == 1)
+        #expect(rig.lines.count("to free its room in the host budget for a queued job of ios/server (self-hosted, linux); it resumes when the Mac is idle again") == 1)
+
+        // The job's VM takes the room the builder gave back.
+        #expect(await placed.memory.takeOnDemand("ios-server-1", mb: 6_000))
+        await placed.pass(after: .seconds(1))
+        await placed.pass(after: .seconds(300))
+        #expect(rig.host.isSuspended(build.builderVM))
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github for Ubuntu 24.04 waits: to resume, the host budget has no room for a Linux builder") == 1)
+
+        // The window starts once the room is free again.
+        await placed.memory.release(.onDemand("ios-server-1"))
+        await placed.pass(after: .seconds(1))
+        #expect(rig.host.isSuspended(build.builderVM))
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the resume") { build.record?.suspended == false }
+        #expect(await placed.memory.view().holders == holding)
+        #expect(await placed.slots.holders().isEmpty)
+
+        gate.set(true)
+        try await waitUntil("the build to end") { await placed.memory.view().holders.isEmpty }
+        #expect(FileManager.default.fileExists(atPath: build.image))
+        #expect(await placed.slots.holders().isEmpty)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // Apple's limit counts macOS VMs only, so a refusal at it says nothing of a suspended Linux builder.
+    @Test func aRefusalAtApplesLimitLeavesASuspendedLinuxBuilderSuspended() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let placed = try Placed(build)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
+        await placed.pass()
+        try await waitUntil("the step runs and may be suspended") {
+            guard reached.get, let control = await placed.builds.control(build.image) else {
+                return false
+            }
+            return control.blocker == nil
+        }
+        await placed.pass(waitingForBudget(linuxJob(1)))
+        try await waitUntil("the suspend") { await placed.memory.view().holders.isEmpty && rig.host.isSuspended(build.builderVM) }
+
+        placed.refusals.note("Error: VZErrorDomain Code=6 VirtualMachineLimitExceeded")
+        await placed.refusals.refusedBesideSuspendedBuilder()
+        await placed.pass(after: .seconds(1))
+
+        #expect(rig.host.isSuspended(build.builderVM))
+        #expect(build.record?.suspended == true)
+        #expect(build.store.verdict(for: build.key) == .proven)
+        #expect(rig.lines.count(ToolCacheBuildPlacer.freesNoSlot) == 0)
+        await placed.pass(after: .seconds(300))
+        try await waitUntil("the resume") { build.record?.suspended == false }
+        gate.set(true)
+        try await waitUntil("the build to end") { await placed.memory.view().holders.isEmpty }
+        #expect(FileManager.default.fileExists(atPath: build.image))
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aLinuxBuilderTartRefusesToRunSuspendableBootsWithoutAndTheWaitingJobIsToldWhy() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        rig.host.endTartRun(stderr: Self.noIdentifier) { $0.contains("--suspendable") }
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let placed = try Placed(build)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
+        await placed.pass()
+        let reason = "Tart refused to run the builder suspendable: \(Self.noIdentifier)"
+        try await waitUntil("the step runs") {
+            guard reached.get, let control = await placed.builds.control(build.image) else {
+                return false
+            }
+            return control.blocker == reason
+        }
+        #expect(rig.host.runCount(build.builderVM) == 2)
+        #expect(rig.host.runArguments(build.builderVM)?.contains("--suspendable") == false)
+        #expect(rig.lines.count("[warning] host.slot tool cache build: Tart refused to run the builder \(build.builderVM) suspendable (\(Self.noIdentifier)); starting it again without, so this build is not suspended for a job") == 1)
+
+        await placed.pass(waitingForBudget(linuxJob(1)))
+
+        #expect(rig.lines.count("a queued job of ios/server (self-hosted, linux) waits for the room in the host budget of the tool cache build of github for Ubuntu 24.04, which sand does not end for a job and cannot suspend now (\(reason)); it runs at most ") == 1)
+        #expect(rig.host.callCount("tart suspend") == 0)
+        #expect(build.store.verdict(for: build.key) == .proven)
+        gate.set(true)
+        try await waitUntil("the build to end") { await placed.memory.view().holders.isEmpty }
+        #expect(FileManager.default.fileExists(atPath: build.image))
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // The refusal is kept for the image the builder boots from, so a later build of it boots once, without asking again.
+    @Test func aLaterBuilderOfAnImageTartRefusedToRunSuspendableBootsWithoutAsking() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        rig.host.endTartRun(stderr: Self.noIdentifier) { $0.contains("--suspendable") }
+        let build = SuspendBuild(rig, platform: .linux)
+        let environment = build.environment()
+        let control = Box(ToolCacheSuspendControl())
+        let blockers = Box<[String?]>([])
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { _ in
+            blockers.update { $0.append(control.get.blocker) }
+            return succeeded("SAND_TCB installed Tool 1.0 4\n")
+        } }
+        for _ in 1...2 {
+            control.set(ToolCacheSuspendControl())
+            let cycle = ToolCacheBuildCycle(target: rig.ubuntuTarget, environment: environment, control: control.get)
+            _ = try await cycle.build(try await cycle.prepare(previous: nil), base: rig.ubuntuBase, slot: "in room in the host budget")
+        }
+
+        #expect(rig.host.runCount(build.builderVM) == 3)
+        #expect(rig.host.runArguments(build.builderVM)?.contains("--suspendable") == false)
+        #expect(rig.lines.count("Tart refused to run the builder \(build.builderVM) suspendable") == 1)
+        #expect(blockers.get == [
+            "Tart refused to run the builder suspendable: \(Self.noIdentifier)", "Tart refused to run an earlier builder of image noble suspendable: \(Self.noIdentifier)",
+        ])
+    }
+
+    // A Linux builder mounts its share under its user's home, so one whose prepare step did not say where is not
+    // suspended rather than told to read a macOS path.
+    @Test func aLinuxBuilderWhoseShareIsNotKnownIsNotSuspended() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        rig.answers.update { $0["SAND_TCB_STEP=prepare"] = { _ in
+            succeeded("SAND_TCB volume mounted=formatted disk=/dev/vdb\nSAND_TCB user admin uid=1000 gid=1000\nSAND_TCB os ubuntu 24.04\nSAND_TCB interface enp0s1\n")
+        } }
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let placed = try Placed(build)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
+        await placed.pass()
+        try await waitUntil("the step runs and may be suspended") {
+            guard reached.get, let control = await placed.builds.control(build.image) else {
+                return false
+            }
+            return control.blocker == nil
+        }
+
+        await placed.pass(waitingForBudget(linuxJob(1)))
+
+        try await waitUntil("the refusal") {
+            rig.lines.count("cannot suspend now (\(ToolCacheBuildCycle.noSharePath)); it runs at most ") == 1
+        }
+        #expect(rig.host.callCount("tart suspend") == 0)
+        #expect(rig.host.isRunning(build.builderVM))
+        gate.set(true)
+        try await waitUntil("the build to end") { await placed.memory.view().holders.isEmpty }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aLinuxScriptHoldingAConnectionGoesOnAndWithNoQuietMomentWithin60SecondsTheBuildStopsPartWay() async throws {
+        let rig = try CycleRig(toolCache: .init(script: "curl -fsSLO https://example.com/sdk.zip && unzip sdk.zip"))
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, platform: .linux)
+        let connections = try LinuxConnections(rig)
+        let reached = Box(false)
+        let gate = Box(false)
+        rig.answers.update { $0["export SAND_TOOL_CACHE_VOLUME="] = { _ in
+            reached.set(true)
+            while !gate.get {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return succeeded()
+        } }
+        let control = ToolCacheSuspendControl()
+        let task = build.build(control)
+        try await waitUntil("the script runs and may be suspended") { reached.get && control.blocker == nil }
+        let held = "the script step holds a network connection"
+
+        let first = await control.requestSuspend()
+        #expect(first == .notNow(held))
+
+        let commands = rig.host.execCommands
+        let stop = try #require(commands.firstIndex { $0.contains("sudo -n kill -STOP -- -\(DetachedGuest.pid)") })
+        let check = try #require(commands.firstIndex { $0.contains("sudo -n ss -tnp state established") })
+        let resume = try #require(commands.firstIndex { $0.contains("sudo -n kill -CONT -- -\(DetachedGuest.pid)") })
+        #expect(stop < check && check < resume)
+        #expect(!commands.contains { $0.contains("lsof") })
+        #expect(!rig.host.isSuspended(build.builderVM))
+        #expect(connections.runs.get == 1)
+
+        build.ahead.set(.seconds(60))
+        #expect(await control.requestSuspend() == .stopped(held))
+        try await build.ended(task, gate: gate)
+        await #expect(throws: ToolCacheBuildStopped.self) {
+            try await task.value
+        }
+
+        #expect(connections.runs.get == 2)
+        #expect(rig.host.callCount("tart suspend") == 0)
+        #expect(build.record?.stepRunning == "script")
+        #expect(!rig.host.isListed(build.builderVM))
+        #expect(rig.lines.count("[warning] host.slot tool cache build of github: the script step still held a network connection 1m after sand first had to refuse to suspend it") == 1)
+        gate.set(true)
+    }
+
+    @Test func aLinuxKeyIsProvenOnAThrowawayCloneInRoomOfTheHostBudget() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, verdict: .unknown, platform: .linux)
+        let root = rig.root
+        @Sendable func probeCheck() -> String {
+            let folder = root.appendingPathComponent("probe")
+            let vm = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.first ?? ""
+            return (try? String(contentsOf: folder.appendingPathComponent(vm).appendingPathComponent("share/share-check"), encoding: .utf8)) ?? ""
+        }
+        build.checkValue.set(probeCheck)
+        let gate = Box(false)
+        let reached = Box(false)
+        let counted = Box(0)
+        rig.host.onExecCommand("probe.count\"; [ -f") { _, _ in
+            reached.set(true)
+            while !gate.get {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            counted.update { $0 += 3 }
+            return succeeded("ok \(counted.get)\n")
+        }
+        rig.host.onExecCommand("echo ok") { _, _ in succeeded("ok\n") }
+        let placed = try Placed(build)
+        await placed.builds.start()
+        try await waitUntil("the host work") { await placed.builds.readyImages.count == 1 }
+        let probe = ToolCacheSuspension.Probe.vmName(build.key, source: "noble")
+
+        await placed.pass()
+        try await waitUntil("the probe runs") { reached.get }
+        #expect(await placed.memory.view().holders.map(\.name) == [probe])
+        #expect(await placed.slots.holders().isEmpty)
+        await placed.pass(waitingForBudget(linuxJob(1)))
+        #expect(rig.lines.count("a queued job of ios/server (self-hosted, linux) waits for the room in the host budget of the suspension probe for Linux builders on NAT, which sand does not end for a job; it gives that room back when it ends") == 1)
+        gate.set(true)
+        try await waitUntil("the probe to end") { build.store.verdict(for: build.key) != .unknown }
+
+        #expect(build.store.verdict(for: build.key) == .proven)
+        #expect(rig.host.runCount(probe) == 3)
+        #expect(rig.host.runArguments(probe)?.contains("--suspendable") == true)
+        #expect(rig.host.execCommands.filter { $0.contains("sudo -n networkctl renew") }.count == 2)
+        #expect(rig.host.remoteCommands.filter { $0.contains("/bin/sh -s at ") }.count == 2)
+        #expect(rig.lines.count("[info] host.slot suspension proven on this Mac for Linux builders on NAT (2 cycles,") == 1)
+        try await waitUntil("the probe's room") { await placed.memory.view().holders.isEmpty }
+        #expect(!rig.host.isListed(probe))
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func doctorAndValidateListTheLinuxKeysTheBuildersUseAfterTheMacOSOnes() throws {
+        let rig = try CycleRig()
+        let build = SuspendBuild(rig)
+        var linux = build.key
+        linux.platform = .linux
+        build.store.markUnavailable(linux, reason: "cycle 1: after the resume, the guest's address could not be renewed", now: Date())
+        var linuxSoftnet = linux
+        linuxSoftnet.network = .softnet
+        build.store.record(.init(key: linuxSoftnet, proven: SuspendBuild.proven, unavailable: nil, at: Date()))
+        let config = try Config.load(path: writeTempFile(contents: """
+            \(rig.hostCaches)
+            runners:
+              - name: server
+                vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
+                provisioner: { type: script, config: { run: ./job.sh } }
+              - name: plain
+                vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [github] }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            """).path)
+
+        let lines = ToolCacheSuspension.statusLines(config: config, guest: { $0.guestOverride }, store: build.store, sandVersion: "test")
+
+        #expect(lines == [
+            ToolCacheSuspension.provenLine(build.key, SuspendBuild.proven),
+            "suspension is unavailable on this Mac for Linux builders on NAT: cycle 1: after the resume, the guest's address could not be renewed; builds run to their end and a job that needs their place waits",
+        ])
     }
 }

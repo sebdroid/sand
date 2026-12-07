@@ -12,8 +12,9 @@ protocol ReloadBuilds: Sendable {
     func warmLeavesNoPlace(_ build: ToolCacheBuilds.InSlot?, by config: Config) -> Bool
     func suspend() async -> ToolCacheSuspendControl.Answer
     func stop(discard: Bool) async
-    // Builders an earlier sand left suspended, stopped part way as a suspended build in a place is: the names stopped.
-    func stopSuspended() async -> [String]
+    // Builders an earlier sand left suspended whose place the new config's warm VMs leave to none, stopped part way as a
+    // suspended build in a place is: the builds stopped.
+    func stopSuspended(leavingNoPlace config: Config) async -> [ToolCacheBuilds.Stopped]
     func hold() async
     func releaseHold() async
     // The reload that asked the build to suspend no longer waits for it.
@@ -56,8 +57,13 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
         guard let build, build.platform != .macOS else {
             return ToolCacheBuilds.warmMacOSVMs(config: config, only: only, guest: guest) >= MacOSSlots.capacity
         }
+        return warmLeavesNoRoom(base: build.base, by: config)
+    }
+
+    // Whether the new config's warm VMs leave a Linux builder of this base image no memory or cores in the host budget.
+    private func warmLeavesNoRoom(base: String, by config: Config) -> Bool {
         let (vms, warm) = ToolCacheBuilds.served(config: config, only: only, guest: guest)
-        guard let detector, let builder = (vms + warm).map(\.vm).first(where: { $0.source.resolvedSource == build.base && guest($0) == .linux }) else {
+        guard let detector, let builder = (vms + warm).map(\.vm).first(where: { $0.source.resolvedSource == base && guest($0) == .linux }) else {
             return false
         }
         return ToolCacheBuilds.warmLeavesNoBudget(config: config, only: only, detector: detector, host: host, builder: builder)
@@ -71,8 +77,11 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
         await builds.stopInSlot(discard: discard)
     }
 
-    func stopSuspended() async -> [String] {
-        await builds.stopSuspended()
+    func stopSuspended(leavingNoPlace config: Config) async -> [ToolCacheBuilds.Stopped] {
+        let macOS = warmLeavesNoPlace(nil, by: config)
+        return await builds.stopSuspended { platform, base in
+            platform == .macOS ? macOS : warmLeavesNoRoom(base: base, by: config)
+        }
     }
 
     func hold() async {

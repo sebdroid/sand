@@ -201,7 +201,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         if let underWay {
             if let build = underWay.build {
-                await tend(build, vm: underWay.vm, snapshot: snapshots[.macos] ?? .init(freePlaces: 0), demand: demand, now: now)
+                await tend(build, vm: underWay.vm, snapshot: snapshots[build.guest] ?? .init(freePlaces: 0), demand: demand, now: now)
             } else {
                 windows = [:]
                 sayJobsWaiting(demand.waiting(underWay.guest), for: underWay.what, guest: underWay.guest, now: now)
@@ -221,7 +221,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // suspended on this Mac again until sand, Tart or macOS changes.
     private func stopSuspendedBuilds() async {
         stoppingSuspended += 1
-        let stopped = await builds.stopSuspended()
+        // What calls for this is a macOS slot, which a suspended Linux builder does not hold.
+        let stopped = await builds.stopSuspended { platform, _ in platform == .macOS }.map(\.name)
         stoppingSuspended -= 1
         guard !stopped.isEmpty else {
             return
@@ -235,8 +236,9 @@ actor ToolCacheBuildPlacer: RunnerObserver {
 
     // MARK: A build under way
 
-    // A job that needs the build's slot gets it by a suspend when the build can be suspended now, and otherwise waits
-    // for the build's end. A suspended build is the one build, and resumes once the Mac has been idle for the window.
+    // A job that needs the build's place gets it by a suspend when the build can be suspended now, and otherwise waits
+    // for the build's end. A suspended build is the one build, and resumes once its platform has been idle for the
+    // window.
     private func tend(_ build: Build, vm: String, snapshot: ToolCacheIdle.Snapshot, demand: Demand, now: ContinuousClock.Instant) async {
         if build.suspendedAt != nil {
             await resumeWhenIdle(build, vm: vm, snapshot: snapshot, now: now)
@@ -244,7 +246,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         // A reload suspended it, and was called off: the slot is free, and the build resumes as after a job's suspend.
         if !build.asking, build.control?.isSuspended == true {
-            await suspended(vm, now: now)
+            await suspended(vm, guest: build.guest, now: now)
             return
         }
         // A build under way breaks the idleness of both platforms.
@@ -268,7 +270,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             underWay?.build?.asking = true
             let what = control.isSealing ? "stops the sealing part way" : "suspends the build"
             for job in jobs where !build.notNow {
-                logger.info("a queued job of \(Self.describe(job)) waits for the macOS slot of the tool cache build of \(build.name) while sand \(what)")
+                logger.info("a queued job of \(Self.describe(job)) waits for \(Self.place(build.guest)) of the tool cache build of \(build.name) while sand \(what)")
             }
             Task {
                 let answer = await control.requestSuspend()
@@ -287,9 +289,10 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         underWay?.build?.asking = false
         switch answer {
         case .suspended(let running):
-            await suspended(vm, now: now)
+            await suspended(vm, guest: build.guest, now: now)
             let job = jobs.first.map { " for a queued job of \(Self.describe($0))" } ?? ""
-            logger.info("tool cache build of \(build.name) suspended after \(DoctorJobs.describe(.seconds(Int(running)))) to free a macOS slot\(job); it resumes when the Mac is idle again")
+            let freed = build.guest == .linux ? "its room in the host budget" : "a macOS slot"
+            logger.info("tool cache build of \(build.name) suspended after \(DoctorJobs.describe(.seconds(Int(running)))) to free \(freed)\(job); it resumes when the Mac is idle again")
         case .refused(let reason):
             underWay?.build?.refused = (reason, now)
             sayJobsWaiting(jobs, build: build, reason: reason, now: now)
@@ -301,13 +304,15 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
     }
 
-    private func suspended(_ vm: String, now: ContinuousClock.Instant) async {
-        await slots.release(.builder(vm))
+    private func suspended(_ vm: String, guest: GuestOS, now: ContinuousClock.Instant) async {
+        if guest == .macos {
+            await slots.release(.builder(vm))
+        }
         await memory?.release(.onDemand(vm))
         underWay?.build?.notNow = false
         underWay?.build?.suspendedAt = now
         underWay?.build?.refusalsSeen = limitRefusals.seen
-        windows[.macos] = ToolCacheIdle.Window()
+        windows[guest] = ToolCacheIdle.Window()
         jobLines = [:]
         wake()
     }
@@ -317,14 +322,14 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             return
         }
         let subject = "tool cache build of \(build.name)"
-        if limitRefusals.seen > build.refusalsSeen {
+        if build.guest == .macos, limitRefusals.seen > build.refusalsSeen {
             underWay?.build?.refusalsSeen = limitRefusals.seen
             builds.suspension?.store.markUnavailable(platform: .macos, reason: Self.freesNoSlot, now: Date())
             logger.warning("a macOS VM was refused at Apple's limit in a slot the suspended tool cache build of \(build.name) freed, so sand records \(Self.freesNoSlot) and suspends no more macOS builders on this Mac until sand, Tart or macOS changes")
         }
         var idle = snapshot
         idle.underWay = nil
-        switch windows[.macos, default: ToolCacheIdle.Window()].verdict(snapshot: idle, now: now) {
+        switch windows[build.guest, default: ToolCacheIdle.Window()].verdict(snapshot: idle, now: now) {
         case .busy(let reason):
             say(subject, Refusal(text: "to resume, " + reason.text, key: "resume " + reason.key), now: now)
             return
@@ -334,11 +339,16 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         case .idle:
             break
         }
-        guard await builds.mayResume, await slots.takeBuilder(vm) else {
+        guard await builds.mayResume else {
+            return
+        }
+        if build.guest == .macos, await !slots.takeBuilder(vm) {
             return
         }
         if let memory, let refusal = await takeMemory(vm, base: build.base, memory: memory) {
-            await slots.release(.builder(vm))
+            if build.guest == .macos {
+                await slots.release(.builder(vm))
+            }
             say(subject, Refusal(text: "to resume, " + refusal.text, key: "resume " + refusal.key), now: now)
             return
         }
@@ -406,10 +416,8 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             let name = "\(spec.name)\(guest == .linux ? " for \(spec.platform.title)" : "")"
             let subject = "tool cache build of \(name)"
             let first = builds.isFirstBuild(image)
-            // A first build may start without the window once suspension is proven, which needs the base's key, and only
-            // a macOS builder is suspended.
-            let suspends = builds.suspension != nil && guest == .macos
-            let mayNeedKey: Bool = if case .settling = verdict { first && suspends } else { false }
+            // A first build may start without the window once suspension is proven, which needs the base's key.
+            let mayNeedKey: Bool = if case .settling = verdict { first && builds.suspension != nil } else { false }
             guard ToolCacheIdle.allowsBuild(verdict, firstBuild: first, suspensionProven: false) || mayNeedKey else {
                 sayWaits(subject, verdict, now: now)
                 continue
@@ -429,7 +437,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 continue
             }
             var proven = false
-            if let setup = builds.suspension, suspends {
+            if let setup = builds.suspension {
                 let key = await setup.host.key(platform: guest, softnet: base.config.vm.run.softnet)
                 switch setup.store.verdict(for: key) {
                 case .proven:
@@ -496,11 +504,11 @@ actor ToolCacheBuildPlacer: RunnerObserver {
             return
         }
         let vm = ToolCacheSuspension.Probe.vmName(key, source: base.config.vm.source.resolvedSource)
-        if let refusal = await take(vm, base: base, guest: .macos, space: nil) {
+        if let refusal = await take(vm, base: base, guest: key.platform, space: nil) {
             say(subject, refusal, now: now)
             return
         }
-        underWay = UnderWay(vm: vm, what: "the suspension probe for \(key.subject)", guest: .macos, build: nil)
+        underWay = UnderWay(vm: vm, what: "the suspension probe for \(key.subject)", guest: key.platform, build: nil)
         // Once another sand was found proving this key, the retries say nothing until one runs here.
         if probedElsewhere[key] == nil {
             logger.info("\(subject) waits while sand proves suspension on this Mac for \(key.subject) on a throwaway clone of \(base.config.vm.source.resolvedSource)")

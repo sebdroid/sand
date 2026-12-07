@@ -200,6 +200,26 @@ enum ToolCacheSuspension {
         var host: Host
         var timing = Timing()
         var tartHome: URL = GuestOSDetector().tartHome
+        var refusals = Refusals()
+    }
+
+    // What Tart said when it refused to run a builder suspendable, by the image it boots from and the key, so later
+    // builders of that image boot without asking while this sand runs.
+    final class Refusals: Sendable {
+        private struct Booted: Hashable {
+            let source: String
+            let key: Key
+        }
+
+        private let said = Mutex<[Booted: String]>([:])
+
+        func reason(source: String, key: Key) -> String? {
+            said.withLock { $0[Booted(source: source, key: key)] }
+        }
+
+        func record(_ reason: String, source: String, key: Key) {
+            said.withLock { $0[Booted(source: source, key: key)] = reason }
+        }
     }
 
     // MARK: Guest commands
@@ -1270,9 +1290,12 @@ extension ToolCacheSuspension {
             } catch {
                 throw Failure(reason: "the probe's loop did not start: \(Order.lastLine(error))")
             }
+            guard let sharePath = Scripts.guestPath(value("share")) ?? ToolCacheBuildCycle.defaultSharePath(key.platform) else {
+                throw Failure(reason: ToolCacheBuildCycle.noSharePath)
+            }
             var builder = Builder(
                 vm: vm, platform: key.platform, softnet: key.network == .softnet, ssh: base.vm.ssh, identity: ssh.identity, address: ip, shareCheck: check,
-                sharePath: Scripts.guestPath(value("share")) ?? ToolCacheBuildCycle.defaultSharePath, interface: Scripts.interface(value("interface"))
+                sharePath: sharePath, interface: Scripts.interface(value("interface"))
             )
             let order = Order(tart: environment.tart, setup: setup, logger: environment.logger)
             var run = tartRun
@@ -1347,16 +1370,18 @@ extension ToolCacheSuspension {
         config: Config, guest: (Config.VM) -> GuestOS?, store: Store, hostOSBuild: String = ToolCacheDisk.systemOSBuild,
         sandVersion: String = ImageFactsStore.runningSandVersion, tartVersion: String? = nil
     ) -> [String] {
-        var places: [Network] = []
-        for vm in config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm) where guest(vm) != .linux && vm.resolvedToolCaches.contains(where: \.builds) {
-            let network: Network = vm.run.softnet ? .softnet : .nat
-            if !places.contains(network) {
-                places.append(network)
+        var places: [(platform: GuestOS, network: Network)] = []
+        for platform in [GuestOS.macos, .linux] {
+            for vm in config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm) where (guest(vm) ?? .macos) == platform && vm.resolvedToolCaches.contains(where: \.builds) {
+                let network: Network = vm.run.softnet ? .softnet : .nat
+                if !places.contains(where: { $0 == (platform, network) }) {
+                    places.append((platform, network))
+                }
             }
         }
         let entries = store.entries()
-        return places.compactMap { network in
-            guard let entry = entries.first(where: { $0.key.platform == .macos && $0.key.network == network }) else {
+        return places.compactMap { platform, network in
+            guard let entry = entries.first(where: { $0.key.platform == platform && $0.key.network == network }) else {
                 return nil
             }
             let same = entry.key.hostOSBuild == hostOSBuild && entry.key.sandVersion == sandVersion && entry.key.devices == devices

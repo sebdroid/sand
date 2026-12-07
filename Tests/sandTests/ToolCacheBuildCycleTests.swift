@@ -132,10 +132,12 @@ final class CycleRig: Sendable {
             return succeeded()
         }
         spec = ToolCacheBuildSpec(.built(image, definition: toolCache))!
+        definition = toolCache
         try serve(golden, macOS: "26.1")
     }
 
     let spec: ToolCacheBuildSpec
+    let definition: Config.ToolCacheDefinition
 
     // The images whose macOS versions the build covers, golden at first.
     let sources = Box<[Config.VMSource]>([.init(type: .local, image: nil, name: "golden")])
@@ -295,7 +297,7 @@ extension CycleRig {
     }
 
     var ubuntuSpec: ToolCacheBuildSpec {
-        ToolCacheBuildSpec(.built(image), platform: .ubuntu("24.04"))!
+        ToolCacheBuildSpec(.built(image, definition: definition), platform: .ubuntu("24.04"))!
     }
 
     var ubuntuTarget: ToolCacheBuildTarget {

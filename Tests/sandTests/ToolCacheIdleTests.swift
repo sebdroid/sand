@@ -361,6 +361,46 @@ struct ToolCacheIdleTests {
         await placed.builds.cancelAll(reason: "the stop")
     }
 
+    // A suspended build holds no place, but it is still the one build: the other platform's build waits for its end.
+    @Test func aSuspendedLinuxBuildIsTheOneBuildAndResumesBeforeTheMacOSBuildStarts() async throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let build = SuspendBuild(rig, platform: .linux)
+        let (reached, gate) = build.holdFirstTool()
+        let memory = MemoryBudget(budgetMb: 16_000, warmReservations: [])
+        let builds = ToolCacheBuilds(targets: [rig.target, rig.ubuntuTarget], environment: build.environment(), root: rig.root)
+        let placed = PlacerRig(rig, builds: builds, bases: [rig.base, rig.ubuntuBase], memory: memory)
+        await builds.start()
+        try await waitUntil("the host work of both") { await builds.readyImages.count == 2 }
+        let busy = ToolCacheBuildPlacer.Demand(jobs: [job(1)])
+        await placed.pass(busy)
+        try await waitUntil("the Linux build runs and may be suspended") {
+            guard reached.get, let control = await builds.control(build.image) else {
+                return false
+            }
+            return control.blocker == nil
+        }
+        var linux = ToolCacheBuildPlacer.Demand()
+        linux.linuxJobs = [linuxJob(1)]
+        linux.waitingForBudget = [linuxJob(1)]
+        await placed.pass(linux)
+        try await waitUntil("the suspend") { await memory.view().holders.isEmpty && rig.host.isSuspended(build.builderVM) }
+
+        await placed.pass(after: .seconds(1))
+        await placed.pass(after: .seconds(600))
+        #expect(await builds.phase(rig.image) == .ready)
+        #expect(await placed.slots.holders().isEmpty)
+        try await waitUntil("the Linux build resumes") { build.record?.suspended == false }
+        #expect(await memory.view().holders.map(\.name) == [build.builderVM])
+        await placed.pass(after: .seconds(600))
+        #expect(await builds.phase(rig.image) == .ready)
+        #expect(rig.host.runCount(rig.builderVM) == 0)
+
+        gate.set(true)
+        try await waitUntil("the Linux build to end") { await memory.view().holders.isEmpty }
+        await builds.cancelAll(reason: "the stop")
+    }
+
     @Test func onItsOwnAVMSandDidNotStartGivesItsSlotBackWhenItEnds() async throws {
         let rig = try CycleRig()
         let slots = MacOSSlots(warmReservations: ["w1"])
