@@ -35,6 +35,54 @@ func waitUntil(
     }
 }
 
+/// Swift's shared pool has a fixed number of threads, one on a small machine, so a call that blocks until a task does
+/// something must not hold one. This runs the call on a thread of its own and waits for it without holding one. Nil if
+/// the call has not returned within the limit; it may then go on blocking its thread, but no test waits for it.
+func offThePool<T: Sendable>(within limit: Duration = .seconds(30), _ call: @escaping @Sendable () -> T) async -> T? {
+    let result = ThreadResult<T>()
+    Thread.detachNewThread {
+        result.set(call())
+    }
+    guard (try? await eventually(within: limit, every: .milliseconds(5), { result.value != nil })) == true else {
+        return nil
+    }
+    return result.value
+}
+
+/// Opening a FIFO waits for its writer, which is often a task that has yet to start.
+func readFIFO(_ path: String, within limit: Duration = .seconds(30)) async -> String? {
+    await offThePool(within: limit) {
+        FileHandle(forReadingAtPath: path).map { String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) }
+    } ?? nil
+}
+
+private final class ThreadResult<T: Sendable>: Sendable {
+    private let state = Mutex<T?>(nil)
+
+    var value: T? {
+        state.withLock { $0 }
+    }
+
+    func set(_ value: T) {
+        state.withLock { $0 = value }
+    }
+}
+
+/// Runs jobs on Dispatch threads, which Dispatch adds to while some are blocked, unlike Swift's shared pool. A test
+/// whose fake blocks a thread inside sand until the test lets it go runs sand's task here, so the test's own tasks still
+/// get a thread.
+final class BlockableExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "sand.tests.blockable", attributes: .concurrent)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        let executor = asUnownedTaskExecutor()
+        queue.async {
+            job.runSynchronously(on: executor)
+        }
+    }
+}
+
 enum TestHelperError: Error {
     case invalidTokenPartsCount
     case invalidPayload

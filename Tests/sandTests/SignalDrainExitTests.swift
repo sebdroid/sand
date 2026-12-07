@@ -281,8 +281,7 @@ private func output(_ result: ExitTest.Result?) -> String {
             let handler = SignalHandler(signals: [SIGINT, SIGTERM], quit: SIGQUIT, logger: quiet, timeout: 60) {}
             let command = PrivateKeyCommand()
             Task { _ = try? await command.run(program: "/bin/sh", arguments: ["-c", "trap '' TERM; echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
-            guard let text = FileHandle(forReadingAtPath: fifo).map({ String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) }),
-                  let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            guard let text = await readFIFO(fifo), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 exit(41)
             }
             let watcher = Process()
@@ -322,7 +321,7 @@ private func output(_ result: ExitTest.Result?) -> String {
                 _ = try? await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo])
                 returned.set()
             }
-            guard FileHandle(forReadingAtPath: fifo).map({ !$0.readDataToEndOfFile().isEmpty }) == true else {
+            guard await readFIFO(fifo)?.isEmpty == false else {
                 exit(41)
             }
             groups.stopAllForExit(grace: 0)

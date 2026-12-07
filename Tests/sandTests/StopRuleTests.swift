@@ -101,7 +101,7 @@ struct StopRuleTests {
     @Test func aStopWhileTheFirstRecordIsWrittenLeavesNoRecordAndClonesNothing() async throws {
         let gate = SyncGate()
         let f = try await OnDemandFixture(stateCalls: gate.calls(blocking: 1))
-        let task = await f.start()
+        let task = await f.start(on: gate.executor)
         try await f.waitFor("the first write") { gate.isWaiting }
 
         await f.tracker.stop()
@@ -119,7 +119,7 @@ struct StopRuleTests {
     @Test func aStopWhileTheNameIsWrittenSendsNoRegistrationAndDestroysTheVM() async throws {
         let gate = SyncGate()
         let f = try await OnDemandFixture(stateCalls: gate.calls(blocking: 2))
-        await f.start()
+        await f.start(on: gate.executor)
         try await f.waitFor("the name's write") { gate.isWaiting }
         #expect(await f.tracker.phase == .booting)
 
@@ -623,8 +623,10 @@ struct OnDemandRecordsTests {
     }
 }
 
-/// Blocks one call of the state file's sync, as a slow disk does, until the test opens it.
+/// Blocks one call of the state file's sync, as a slow disk does, until the test opens it. The blocked thread must not
+/// be one the test needs to open it, so the runner that writes runs on `executor`.
 private final class SyncGate: @unchecked Sendable {
+    let executor = BlockableExecutor()
     private let condition = NSCondition()
     private var closed = true
     private var waiting = false

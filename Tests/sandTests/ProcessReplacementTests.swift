@@ -163,8 +163,7 @@ import Testing
             let groups = KeyCommandGroups(guardsSignals: false)
             let command = PrivateKeyCommand(killGrace: 1, groups: groups)
             let running = Task { try await command.run(program: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 600", "sh", fifo]) }
-            let text = FileHandle(forReadingAtPath: fifo).map { String(decoding: $0.readDataToEndOfFile(), as: UTF8.self) } ?? ""
-            guard let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            guard let text = await readFIFO(fifo), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 exit(41)
             }
             let handler = SignalHandler(signals: [SIGTERM], logger: Logger(label: "signal.test", minimumLevel: .critical), timeout: 60, keyCommands: groups) {}
