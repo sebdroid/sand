@@ -78,21 +78,23 @@ struct DecisionPagesTests {
         #expect(SoftnetHostBlock.ineffectiveAllows(run(portless)) == portless)
     }
 
-    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
-    // The release and checksum are the setup script's, so both routes install the same Softnet.
-    @Test func theHardeningPageInstallsTheSetupScriptsSoftnetOnlyAfterItsChecksum() throws {
-        let block = try #require(HostSetupFilesTests.codeBlocks(try Self.read(Self.isolation)).first { $0.contains("softnet.tar.gz") }).components(separatedBy: "\n")
+    // Homebrew's softnet has no setuid bit, so the page gives it to the file behind the formula's links as the setup
+    // script's --softnet does, through a copy that root owns, since the prefix owner could have put a link to another file
+    // there. A pasted block runs every line even after one fails, so each line stops the ones after it.
+    @Test func theHardeningPageGivesHomebrewsSoftnetTheSetuidBitAsTheSetupScriptDoes() throws {
+        let block = try #require(HostSetupFilesTests.codeBlocks(try Self.read(Self.isolation)).first { $0.contains("opt/softnet/bin/softnet") })
+            .components(separatedBy: "\n").dropFirst().filter { !$0.isEmpty }
         let bootstrap = try HostSetupFilesTests.Script("sand-host-bootstrap.sh")
-        let version = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_version=") }?.dropFirst("softnet_version=".count))
-        let sha = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_sha256=") }?.dropFirst("softnet_sha256=".count))
-        let start = try #require(block.firstIndex { $0.contains("cd \"$(mktemp -d)\"") })
-        let end = try #require(block.firstIndex { $0.contains("sudo install -m 4755 ") })
+        let prefix = try HostSetupFilesTests.readonlyValue("brew_prefix", in: bootstrap)
 
-        #expect(start < end && block[start..<end].allSatisfy { $0.hasSuffix(" &&") }, "\(block)")
-        #expect(HostSetupFilesTests.inOrder(block, [
-            "https://github.com/openai/softnet/releases/download/\(version)/softnet.tar.gz &&",
-            "echo \"\(sha)  softnet.tar.gz\" | shasum -a 256 -c - &&", "tar -xzf ",
-            "sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet",
+        #expect(block.dropFirst().dropLast().allSatisfy { $0.hasSuffix(" &&") }, "\(block)")
+        #expect(block.map { $0.trimmingCharacters(in: .whitespaces) } == [
+            "SOFTNET=$(realpath \(prefix)/opt/softnet/bin/softnet) &&", "COPY=$(mktemp) && cat \"$SOFTNET\" > \"$COPY\" &&", "sudo chown root:wheel \"$COPY\" &&",
+            "sudo chmod 4755 \"$COPY\" &&", "sudo mv -f \"$COPY\" \"$SOFTNET\"",
+        ], "\(block)")
+        #expect(HostSetupFilesTests.inOrder(bootstrap.body(of: "setuid_softnet"), [
+            "local real=$brew_prefix/opt/softnet/bin/softnet", "real=${real:A}", "as_user cat \"$real\" >\"$work/softnet\"", "chown root:wheel \"$work/softnet\"",
+            "chmod 4755 \"$work/softnet\"", "mv -f \"$work/softnet\" \"$real\"",
         ]))
     }
 

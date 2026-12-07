@@ -22,20 +22,17 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 
 ## Installing Softnet
 
-If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
+If a runner in your config sets `vm.run.softnet`, the Mac needs Softnet, which needs macOS 26 or later. Homebrew installs it with Tart, as the README's [Install](../README.md#install) does, but without the setuid bit through which `softnet` runs as root. Give the file behind Homebrew's links the bit, and again after every Softnet upgrade, which brings a new file without it. This block sets the bit on a copy that root owns and renames it over that file, so `sudo` changes no file in `/opt/homebrew` itself:
 
 ```sh
-(
-  cd "$(mktemp -d)" &&
-  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
-  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf softnet.tar.gz softnet &&
-  sudo install -d -m 755 /usr/local/bin &&
-  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
-)
+SOFTNET=$(realpath /opt/homebrew/opt/softnet/bin/softnet) &&
+  COPY=$(mktemp) && cat "$SOFTNET" > "$COPY" &&
+  sudo chown root:wheel "$COPY" &&
+  sudo chmod 4755 "$COPY" &&
+  sudo mv -f "$COPY" "$SOFTNET"
 ```
 
-Each command runs only when the one before it worked, so a download that fails the check installs nothing. The setup script installs the same release with `--softnet`.
+The setup script does the same with `--softnet`, on every run of its install phase, and takes the bit off the softnet that an older release left. The user that owns `/opt/homebrew` can replace that file before the bit is set again, so give Softnet the bit only on a Mac where that user may act as root, such as an EC2 Mac, where it is `ec2-user`.
 
 ## Softnet runners
 
@@ -91,7 +88,7 @@ Installing the GitHub App on some repositories does not keep other repositories'
 
 Anyone who can read the key can act as the GitHub App, and anyone who can change the config can run a command as sand's user through `privateKeyCommand`. Keep `~/.config/sand` at mode 700 and the key at 400, both owned by the user sand runs as, as the setup guides do. The folder at 700 keeps other users out of a config saved in it, and the headless guide installs the launchd job's `~/sand.yml`, which sits outside it, at 600. `sand validate` warns when other users can access the key or change a config that sets `privateKeyCommand`. The launchd job's env file can hold a store's credentials, so the wrapper refuses to read it unless the run user owns it with mode 600 or 400.
 
-Anyone who can change sand, the wrapper or a launchd plist can run code on the Mac, so every folder above them must be owned by root and writable only by root. The setup script checks all of these folders on every run, before it installs anything, and this command shows them:
+Anyone who can change the wrapper, a launchd plist or the link `/usr/local/bin/sand` can run code on the Mac, so every folder above them must be owned by root and writable only by root. The setup script checks all of these folders on every run, before it installs anything, and this command shows them:
 
 ```sh
 stat -f '%Su %Sp %N' /usr /usr/local /usr/local/bin /usr/local/libexec /usr/local/libexec/sand /usr/local/etc /usr/local/etc/sand \
@@ -99,6 +96,8 @@ stat -f '%Su %Sp %N' /usr /usr/local /usr/local/bin /usr/local/libexec /usr/loca
 ```
 
 Each line should name `root` and show no `w` in the last six characters of its mode. A folder that does not exist yet makes `stat` print an error, which is fine, because the script skips it too.
+
+sand, Tart and Softnet from Homebrew sit in `/opt/homebrew`, and the user that owns it can change them. The setup script needs that user to be the one sand runs as, which without `--softnet` gains nothing from it, since sand already runs with that user's rights. With `--softnet` that user decides what runs as root, as the section [Installing Softnet](#installing-softnet) explains.
 
 ## References
 

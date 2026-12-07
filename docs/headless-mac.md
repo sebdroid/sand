@@ -13,9 +13,17 @@ A CI job in a VM can reach services that listen on the Mac itself, such as a dev
   git clone https://github.com/sebdroid/sand.git && cd sand
   ```
 
-- Install Tart and sand as the README's Install describes, or leave both to the setup script with the steps under [Using the bootstrap script instead](#using-the-bootstrap-script-instead).
+- Install Tart and sand as the README's Install describes, or leave both to the setup script with the steps under [Using the bootstrap script instead](#using-the-bootstrap-script-instead). The wrapper starts sand as `/usr/local/bin/sand`, which the README's install by hand links. After the install with Homebrew, link it to the formula's own path, which stays the same across upgrades:
+
+  ```sh
+  sudo install -d -m 755 /usr/local/bin &&
+    sudo ln -s /opt/homebrew/opt/sand/bin/sand /usr/local/bin/sand.new &&
+    sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand
+  ```
+
+  For a `sand@<version>` formula, link `/opt/homebrew/opt/sand@<version>/bin/sand` instead.
 - Register the GitHub App and put its key and the config in `~/.config/sand/`, as the README's Quick start does, but leave out its last two commands, `sand validate` and `sand run`. Step 2 moves the key and config to the run user and checks the config as that user. A `sand run` of your own would pull the images into your home rather than the run user's, and over SSH Tart has no unlocked keychain to start a VM with. If the config and key are in Parameter Store or Secrets Manager, skip this, because step 2 can fetch them.
-- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
+- If a runner in your config sets `vm.run.softnet`, give Softnet the setuid bit with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
 
 Set this once, in the shell you use for every step:
 
@@ -39,7 +47,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 | VMs and images | `/Users/runner/.tart` |
 | launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
 | Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
-| sand, as the README's Install puts it | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand` |
+| sand | `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand` after the install with Homebrew, or to `/usr/local/libexec/sand/<tag>/sand` after the install by hand |
 
 ## 1. Create the run user
 
@@ -178,7 +186,7 @@ watch=()
 exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
 ```
 
-The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, where the README's Install puts sand, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, the link that Before you start describes, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
 
 Install the wrapper:
 
@@ -260,13 +268,11 @@ sand serves once `sand.log` shows `SSH ready after` for a warm runner, or, with 
 
 ## Using the bootstrap script instead
 
-If you would rather have a script install Tart, sand and the job, use the EC2 setup's bootstrap script, which is written for any Apple silicon Mac. Its install phase does the README's Install and steps 3 and 4, and also shortens the DHCP lease to 10 minutes. It installs Tart from its GitHub release into `/Applications` rather than with Homebrew, and refuses a first install with less than 50 GB of free disk. Do not install Tart with Homebrew as well, because the job's `PATH` puts `/opt/homebrew/bin` before `/usr/local/bin`, so the job would run Homebrew's Tart rather than the script's. Set the release as the README's Install does, check out its tag in your clone, so that the script matches the release, and read `docs/ec2-mac/sand-host-bootstrap.sh` before you run it as root. After step 1, run the install phase:
+If you would rather have a script install Tart, sand and the job, use the EC2 setup's bootstrap script, which is written for any Apple silicon Mac with macOS 26 or later. Its install phase does the README's Install with Homebrew, the link under Before you start and steps 3 and 4, and also shortens the DHCP lease to 10 minutes. It runs Homebrew as the run user and stops unless the run user owns `/opt/homebrew`, as `ec2-user` does on an EC2 Mac, so where another account owns Homebrew, install by hand instead. It refuses a first install with less than 50 GB of free disk. Check out a release tag in your clone, and read `docs/ec2-mac/sand-host-bootstrap.sh` before you run it as root. Without `--sand-version` the script installs the newest sand, so pass the release you checked out, such as `--sand-version 1.2.3` for `v1.2.3`, to keep sand and the script on one release. After step 1, run the install phase, adding `--softnet` for Softnet runners:
 
 ```sh
-SAND_TAG=<tag>
-SAND_SHA256=<the SHA-256 the release page shows next to sand-macos-arm64>
-git checkout "$SAND_TAG"
-sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-tag "$SAND_TAG" --sand-sha256 "$SAND_SHA256"
+git checkout <tag>
+sudo docs/ec2-mac/sand-host-bootstrap.sh --phase install --user "$SAND_USER" --sand-version <version>
 ```
 
 Then do step 2, and start the job with the start phase:
@@ -342,7 +348,9 @@ On a host that the bootstrap script set up, its `stop` and `start` phases do the
 
 ## Upgrade
 
-To upgrade or roll back, run the README's Install block with the other release, or the script's install phase with the other `--sand-tag` and `--sand-sha256`. Then reload, which lets running jobs finish on the old version, or restart while the host is idle if the warning under Reload applies.
+To upgrade, run `brew upgrade sebdroid/tap/sand` as the user that owns Homebrew, or after the install by hand, the README's Install block with the other release. An upgrade can bring a new Softnet, which has no setuid bit until you give it one again as under [Installing Softnet](guest-host-isolation.md#installing-softnet). To roll back, install `sand@<version>` and link it as under Before you start. The script keeps sand, Tart and Softnet pinned, so on a host it set up, run its install phase with `--upgrade`, or with another `--sand-version`, adding `--upgrade` when Homebrew refuses to install it next to a pinned Tart. With `--softnet` the script gives a new Softnet the bit itself. Then reload, which lets running jobs finish on the old version, or restart while the host is idle if the warning under Reload applies.
+
+A host that the script set up before it used Homebrew moves to it with the install phase of a script that uses Homebrew, with `--softnet` again if it had Softnet, and then a reload. The script now refuses macOS older than 26 in every phase, so a host on macOS 15 moves to macOS 26 first, or keeps the script from the commit that set it up. Once sand runs from Homebrew's, the script removes the Tart, Softnet and sand it installed before.
 
 ## Uninstall
 
@@ -352,7 +360,7 @@ sudo rm /Library/LaunchDaemons/dev.sand.runner.plist
 sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand
 ```
 
-The run user's home keeps the config, the key, the logs and the VM images, and a shorter DHCP lease, if you set one, stays in place. A host set up with the bootstrap script also has Tart in `/Applications/tart.app` and `/usr/local/bin/tart`, and the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /Applications/tart.app /usr/local/bin/tart /var/db/sand-bootstrap`.
+After the install with Homebrew, remove sand as the user that owns Homebrew with `brew uninstall sebdroid/tap/sand`, or `sebdroid/tap/sand@<version>`, and Tart and Softnet with `brew uninstall openai/tools/tart openai/tools/softnet`. The run user's home keeps the config, the key, the logs and the VM images, and a shorter DHCP lease, if you set one, stays in place. A host set up with the bootstrap script also has the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /var/db/sand-bootstrap`. A host it set up before it used Homebrew, or a Mac with Tart from the README's install by hand, can also have Tart and Softnet outside Homebrew. Remove them with `sudo rm -rf /Applications/tart.app /usr/local/bin/tart /usr/local/bin/softnet`.
 
 ## Logs
 
@@ -390,7 +398,7 @@ An EC2 Mac is a Mac that nobody signs in to, and its first boot can run this pag
 1. [Write the config](ec2-mac.md#1-write-the-config) on your own machine.
 2. [Store the config and the key](ec2-mac.md#2-store-the-config-and-the-key) in Parameter Store or Secrets Manager, and never in user data.
 3. [Create the instance role](ec2-mac.md#3-create-the-instance-role) that reads them.
-4. [Fill in user data](ec2-mac.md#4-fill-in-user-data) with your release, region, store and options.
+4. [Fill in user data](ec2-mac.md#4-fill-in-user-data) with the commit of the host files, your region, store and options, and `SAND_VERSION` for one exact release.
 5. [Launch the instance](ec2-mac.md#5-launch-the-instance) on a Dedicated Host, and read `/var/log/sand-bootstrap.log` until it ends with `verify done`.
 
 Both scripts only automate sections of these pages, so you can take some of their steps by hand and leave the rest, for example only the launchd job and the key fetch. This table names each step of the two scripts and the section that does it by hand:
@@ -402,16 +410,19 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `user-data.sh`: the download | Downloads `SHA256SUMS` at `FILES_REF`, checks it against `FILES_SHA256`, then downloads and checks every file it lists | [Running the phases by hand](ec2-mac.md#running-the-phases-by-hand) |
 | `user-data.sh`: `--phase all` | Runs the phases below with the settings as options, all but `stop` | Running the phases by hand |
 | `prepare` | Checks that it runs as root on Apple silicon, and that the run user and its home exist | [Step 1](#1-create-the-run-user) |
+| `require_macos` | Refuses macOS older than 26 before it changes anything, because Tart's formula needs Softnet's | `sw_vers -productVersion`. An older Mac takes the README's [Install](../README.md#install) by hand |
+| `require_brew` | For `install` and `all`, refuses unless `/opt/homebrew/bin/brew` exists and the run user owns `/opt/homebrew` | `stat -f %Su /opt/homebrew` names the run user |
 | `require_root_only_dir` | Refuses to install under a folder that anyone but root can write | [Who can read the config and key](guest-host-isolation.md#who-can-read-the-config-and-key) |
 | `remove_stale_work_dirs`, `record_jobs_loaded_elsewhere`, `refuse_unasked_restart` | Keeps its own records in `/var/db/sand-bootstrap`, and with `--phase all` stops before installing when `start` would have to restart a running sand | Script only |
-| `install`: `check_install_options` | Needs the release's tag and SHA-256, and refuses to leave out `--block-imds` once the metadata block's job is installed | Script only |
+| `install`: `check_install_options` | Checks the format of `--tap` and `--sand-version`, and refuses to leave out `--block-imds` once the metadata block's job is installed, or `--softnet` once softnet has the setuid bit | Script only |
 | `install`: `check_disk` | Refuses a first install with less than 50 GB free | `df -g /System/Volumes/Data`, whose `Available` column shows the free space in GB |
-| `install`: `install_tart` | Installs Tart 2.42.0 from its release into `/Applications`, started through `/usr/local/bin/tart` | The README's Install, with Homebrew |
-| `install`: `install_softnet` | Installs Softnet 0.26.0 with the SUID bit, with `--softnet` | [Installing Softnet](guest-host-isolation.md#installing-softnet) |
-| `install`: `install_sand` | Installs sand in `/usr/local/libexec/sand/<tag>`, linked from `/usr/local/bin/sand` | The README's Install |
+| `install`: `install_with_brew` | As the run user, taps and trusts `openai/tools` and installs the `sand` formula, or `sand@<version>` with `--sand-version`, which brings Tart and Softnet. It installs only what is missing, upgrades only with `--upgrade`, and pins Tart, Softnet and the newest `sand`, also when a failed upgrade ends the run | The README's Install, with Homebrew |
+| `install`: `setuid_softnet` | With `--softnet`, puts a copy owned by root with the setuid bit in place of the file that `/opt/homebrew/opt/softnet/bin/softnet` leads to, and takes the bit off an older release's softnet | [Installing Softnet](guest-host-isolation.md#installing-softnet) |
+| `install`: `link_sand` | Points `/usr/local/bin/sand` at `/opt/homebrew/opt/sand/bin/sand`, or at `sand@<version>`'s, in one rename | [Before you start](#before-you-start) |
 | `install`: `set_dhcp_lease` | Shortens the DHCP lease to 10 minutes, which a Mac that boots more than about 253 VMs a day needs | [A host that boots many VMs a day](sizing.md#a-host-that-boots-many-vms-a-day) |
 | `install`: `install_runner_job` | Installs the wrapper and the launchd job's plist | [Step 3](#3-install-the-wrapper) and [step 4](#4-install-and-start-the-launchd-job) |
 | `install`: `install_pf_rules` | Installs the metadata block's rules, loader and job, with `--block-imds` | [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand) |
+| `retire_old_install` | At the end of `install`, `start` and `verify`, removes the tag folders in `/usr/local/libexec/sand`, Tart in `/Applications`, `/usr/local/bin/tart` and `/usr/local/bin/softnet` that the script installed before it used Homebrew, once no sand runs from them | [Uninstall](#uninstall) |
 | `configure`: `read_store`, `find_aws_cli`, `fetch_parameter`, `fetch_secret` | Reads the config and key from the store with the AWS CLI, or stops when the file it would leave in place is missing | [If the config and key are in Parameter Store or Secrets Manager](#if-the-config-and-key-are-in-parameter-store-or-secrets-manager) |
 | `configure`: `fill_runner_prefix` | Replaces `@RUNNER_PREFIX@` in the config | The `sed` line in that block |
 | `configure`: `check_key_route` | Stops when the config names its key in another way than `--key-route` says | Check that the config names the key with `privateKeyPath` when step 2 installs a key file, and with `privateKeyCommand` when it does not |

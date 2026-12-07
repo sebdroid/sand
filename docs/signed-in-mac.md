@@ -10,7 +10,7 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
 
 - It starts when you sign in, not at boot, so after a restart sand waits until you sign in again.
 - It stops when you sign out, and a job that is still running fails.
-- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, installing Softnet and removing an older setup.
+- The agent runs as you and writes only to your home folder, so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host, giving Softnet its setuid bit and removing an older setup.
 - macOS may ask whether sand may use the local network, which it never asks a daemon. See [The local network question](#the-local-network-question) for what to look for.
 
 ## Before you start
@@ -30,8 +30,16 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
   ```
 
   If that agent is also running for another user, it stops when that user signs out.
-- Install Tart and sand, and put the key and config in place, as the README's Install and Quick start describe. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
-- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
+- Install sand and Tart as the README's Install describes, which on macOS 26 or later takes these three lines:
+
+  ```sh
+  brew tap openai/tools
+  brew trust openai/tools
+  brew install sebdroid/tap/sand
+  ```
+
+- Put the key and config in place as the README's Quick start describes. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
+- If a runner in your config sets `vm.run.softnet`, give Softnet the setuid bit with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
 - Stop any `sand run` that is still open in a Terminal window from the Quick start, with Control-C. While it runs, it holds the record of on-demand runners, so the agent's sand would exit and launchd would start it again every 30 seconds.
 - Clone this repository and stay in its folder, because the agent's template is in it:
 
@@ -43,10 +51,12 @@ Set these in the shell you use for the steps. If you open a new Terminal window,
 
 ```sh
 CONFIG=~/.config/sand/config.yml
-SAND=/usr/local/bin/sand
+SAND=/opt/homebrew/bin/sand
 ```
 
-If you would rather install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
+After the README's install by hand, set `SAND=/usr/local/bin/sand` instead, and for a `sand@<version>` formula, `SAND=/opt/homebrew/opt/sand@<version>/bin/sand`.
+
+On macOS 15, to install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
 
 ```sh
 (
@@ -66,7 +76,7 @@ Every file in this table but sand is in your own home folder, such as `/Users/yo
 | --- | --- |
 | Config | `~/.config/sand/config.yml` |
 | GitHub App key | `~/.config/sand/github-app.pem` |
-| sand | `/usr/local/libexec/sand/<tag>/sand`, linked from `/usr/local/bin/sand`, or `~/.local/bin/sand` |
+| sand | `/opt/homebrew/bin/sand` from Homebrew, `/usr/local/libexec/sand/<tag>/sand` linked from `/usr/local/bin/sand` by hand, or `~/.local/bin/sand` |
 | Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
 | sand's log | `~/Library/Logs/sand.log` |
 | What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
@@ -231,7 +241,7 @@ sand takes no new jobs, lets the running ones finish and restarts itself, as the
 
 ## Upgrade
 
-To upgrade or roll back, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. An upgrade can bring a new Softnet, which has no setuid bit until you give it one again as under [Installing Softnet](guest-host-isolation.md#installing-softnet). After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
 ## Sign out and fast user switching
 
@@ -247,7 +257,7 @@ launchctl bootout gui/$(id -u)/dev.sand.agent
 rm ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
 
-This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
+This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run `brew uninstall sebdroid/tap/sand`, or after the install by hand, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
 
 ## References
 

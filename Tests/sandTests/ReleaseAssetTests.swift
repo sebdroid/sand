@@ -25,25 +25,16 @@ import Testing
         #expect(workflow.contains(">> \"$GITHUB_STEP_SUMMARY\""))
     }
 
-    @Test(arguments: ["README.md", "docs/signed-in-mac.md", "docs/ec2-mac.md", "docs/ec2-mac/sand-host-bootstrap.sh"])
+    @Test(arguments: ["README.md", "docs/signed-in-mac.md"])
     func everyInstallDownloadsTheReleasedBinary(_ path: String) throws {
         let text = try Self.read(path)
         let asset = try Self.asset()
-        let downloads = text.components(separatedBy: "\n").filter { $0.contains("releases/download/$SAND_TAG/") || $0.contains("releases/download/$sand_tag/") }
+        let downloads = text.components(separatedBy: "\n").filter { $0.contains("releases/download/$SAND_TAG/") }
 
         #expect(!downloads.isEmpty)
         for line in downloads {
             #expect(line.contains("/\(asset)\""), "\(line)")
         }
         #expect(!text.contains("\(asset).tar.gz"))
-    }
-
-    @Test func theSetupScriptChecksTheBinaryAgainstSandSHA256() throws {
-        let bootstrap = try Self.read("docs/ec2-mac/sand-host-bootstrap.sh")
-
-        #expect(bootstrap.contains("  --sand-sha256 SHA     expected SHA-256 of that tag's sand-macos-arm64, as its release page shows it\n"))
-        #expect(bootstrap.contains("fetch \"https://github.com/$repo/releases/download/$sand_tag/sand-macos-arm64\" \"$sand_sha256\" \"$work/sand-macos-arm64\"\n"))
-        #expect(bootstrap.contains("install_root_file 755 \"$work/sand-macos-arm64\" \"$dir/sand\"\n"))
-        #expect(!bootstrap.contains("sand.tar.gz"))
     }
 }

@@ -8,7 +8,7 @@ This page is the reference for [First boot on an EC2 Mac](headless-mac.md#first-
 ## Before you start
 
 - Pick an Apple silicon type from [Amazon EC2 Mac instances](https://aws.amazon.com/ec2/instance-types/mac/), with enough memory for the host and its VMs. `mac1.metal` is Intel, and Tart needs Apple silicon.
-- Use an Amazon macOS AMI. Softnet needs macOS 26 or later. Amazon's macOS AMIs include the AWS CLI, which the setup uses to read the stores, so a custom AMI needs it too, installed as the key store guide describes.
+- Use an Amazon macOS AMI with macOS 26 or later. The setup installs Tart with Homebrew, and Tart's formula needs Softnet's, which runs only there. The setup runs Homebrew as `ec2-user` and stops unless `ec2-user` owns `/opt/homebrew`. Amazon's macOS AMIs include Homebrew and the AWS CLI, which the setup uses to read the stores, so a custom AMI needs both, with the AWS CLI installed as the key store guide describes.
 - Have your GitHub App's private key ready, as the README's [GitHub App](../README.md#github-app) section describes.
 
 ## Files
@@ -17,8 +17,8 @@ sand runs as `ec2-user`, and its files are where the headless page's [Files](hea
 
 | File | Path |
 | --- | --- |
-| Tart | `/Applications/tart.app`, started through `/usr/local/bin/tart` |
-| Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet` |
+| Tart, Softnet and sand | Homebrew's, in `/opt/homebrew`. sand starts through `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand`, or with `SAND_VERSION` to `/opt/homebrew/opt/sand@<version>/bin/sand` |
+| Softnet with the setuid bit, with `SOFTNET=1` | The file that `/opt/homebrew/opt/softnet/bin/softnet` leads to, owned by root |
 | launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |
 | pf rules and log of the metadata block | `/usr/local/etc/sand/guest-imds.pf`, `/var/log/sand-pf-guest-imds.log` |
 | Log of user data and the bootstrap script | `/var/log/sand-bootstrap.log` |
@@ -138,11 +138,11 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `REPO` | The repository that holds the host files and the sand release. | `sebdroid/sand` |
+| `REPO` | The repository that holds the host files. | `sebdroid/sand` |
 | `FILES_REF` | A full commit SHA of `REPO` that contains `docs/ec2-mac/`. | **Required.** |
 | `FILES_SHA256` | The SHA-256 of `docs/ec2-mac/SHA256SUMS` at that commit. | **Required.** |
-| `SAND_TAG` | The sand release to install. | **Required.** |
-| `SAND_SHA256` | The SHA-256 of that release's `sand-macos-arm64`, which the release page shows next to it. | **Required.** |
+| `TAP` | The Homebrew tap whose `sand` formula installs sand, Tart and Softnet. | `sebdroid/tap` |
+| `SAND_VERSION` | One exact sand release, such as `1.2.3`, from the tap's `sand@1.2.3`. Without it, the newest release. | Not set |
 | `REGION` | The region of the parameters or secrets. | **Required.** |
 | `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
 | `SSM_PREFIX` | Reads `PREFIX/sand.yml` and `PREFIX/github-app-private-key` from Parameter Store. | `/sand/prod` |
@@ -151,23 +151,22 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 | `CONFIG_SECRET` | Reads `sand.yml` from this Secrets Manager secret, by name or ARN. | Not set |
 | `KEY_FILE` | `1` writes the key to `~/.config/sand/github-app.pem` for the config's `privateKeyPath`. | `1` |
 | `KEY_COMMAND` | `1` writes no key file, for a config that names the key with `privateKeyCommand`. | Not set |
-| `SOFTNET` | `1` installs Softnet. | Not set |
+| `SOFTNET` | `1` gives Softnet the setuid bit that Tart needs to run it. | Not set |
 | `BLOCK_IMDS` | `1` installs the pf rules that keep guests away from instance metadata, and sand will not start without them. | `1` |
 
 Give exactly one store, which is `SSM_PREFIX`, `SECRETS_PREFIX`, or `KEY_SECRET` and `CONFIG_SECRET`, and exactly one key route. `KEY_FILE`, `KEY_COMMAND`, `SOFTNET` and `BLOCK_IMDS` take `1` for on, and `0` or nothing for off. The script checks all of this before it downloads anything, and when something is wrong it stops with one line in `/var/log/sand-bootstrap.log` that names the setting to change.
 
-The four pinned values come from one release. Set its tag and run this block, which prints them as assignments:
+`FILES_REF` and `FILES_SHA256` come from one release. Set its tag and run this block, which prints them as assignments, with the `SAND_VERSION` that installs the same release:
 
 ```sh
 SAND_TAG=<tag>
 set -o pipefail
 FILES_REF=$(git ls-remote --exit-code https://github.com/sebdroid/sand "refs/tags/$SAND_TAG" "refs/tags/$SAND_TAG^{}" | tail -n 1 | cut -f1) &&
 FILES_SHA256=$(curl -fsSL "https://raw.githubusercontent.com/sebdroid/sand/$FILES_REF/docs/ec2-mac/SHA256SUMS" | shasum -a 256 | cut -c1-64) &&
-SAND_SHA256=$(curl -fsSL "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" | shasum -a 256 | cut -c1-64) &&
-printf '%s\n' "SAND_TAG=$SAND_TAG" "FILES_REF=$FILES_REF" "FILES_SHA256=$FILES_SHA256" "SAND_SHA256=$SAND_SHA256"
+printf '%s\n' "FILES_REF=$FILES_REF" "FILES_SHA256=$FILES_SHA256" "SAND_VERSION=${SAND_TAG#v}"
 ```
 
-It prints no assignments if the tag does not exist or a download fails. Check that `SAND_SHA256` matches the digest the release page shows next to `sand-macos-arm64`.
+It prints no assignments if the tag does not exist or the download fails. Leave `SAND_VERSION` out to install the newest release instead.
 
 ## 5. Launch the instance
 
@@ -238,8 +237,6 @@ locals {
     set -e
     FILES_REF=${var.sand_files_ref}
     FILES_SHA256=${var.sand_files_sha256}
-    SAND_TAG=${var.sand_tag}
-    SAND_SHA256=${var.sand_sha256}
     REGION=${var.region}
     RUNNER_PREFIX=ec2-1
     SSM_PREFIX=/sand/prod
@@ -298,11 +295,11 @@ User data can set up the host with no one signed in only when all of this is in 
   | `KEY_COMMAND=1` | The key, wherever the config's `privateKeyCommand` reads it |
 
 - The config names the key as the route expects, `privateKeyPath` for `KEY_FILE` and `privateKeyCommand` for `KEY_COMMAND`.
-- A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings and an AMI with macOS 26 or later.
-- The instance is on a Dedicated Host, with an Amazon macOS AMI on Apple silicon or another AMI that has the AWS CLI, as listed under [Before you start](#before-you-start).
-- The four pinned values come from one release, as step 4 shows.
+- A config with `vm.run.softnet`, such as the example in step 1, has `SOFTNET=1` in the settings.
+- The instance is on a Dedicated Host, with an Amazon macOS AMI with macOS 26 or later on Apple silicon, or another AMI that has Homebrew owned by `ec2-user` and the AWS CLI, as listed under [Before you start](#before-you-start).
+- `FILES_REF` and `FILES_SHA256` come from one release, as step 4 shows.
 - The user data stays under 16 KB. The script is about 6 KB, and every setting at its longest, with secrets named by ARN, adds about 3 KB.
-- The metadata service is on with tokens required, and the instance can reach GitHub and the AWS endpoints on port 443.
+- The metadata service is on with tokens required, and the instance can reach GitHub, Homebrew and the AWS endpoints on port 443.
 
 The first boot takes a while, because a Mac instance is slow to start, and sand then pulls the images it needs when it first starts. While `verify` waits for a VM or for the polls, it waits through a pull, says once a minute which image sand is still pulling, and stops when a pull fails. A pull that runs after `verify` has passed shows only in `sand.log`. You can tell that it worked without signing in:
 
@@ -323,7 +320,7 @@ These steps still need a person or another tool, because user data cannot do the
 
 | Phase | What it does |
 | --- | --- |
-| `install` | Installs Tart, sand and optionally Softnet, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
+| `install` | Installs sand, Tart and Softnet with Homebrew as the run user and pins them, gives Softnet the setuid bit with `--softnet`, links `/usr/local/bin/sand` to sand, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
 | `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
 | `verify` | Runs `sand doctor --config ~/sand.yml` and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
@@ -343,8 +340,7 @@ echo "$FILES_SHA256  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256
 Go on only when every line printed `OK`, and read `sand-host-bootstrap.sh` before you run it as root. Run the phases from that folder:
 
 ```sh
-sudo ./sand-host-bootstrap.sh --phase install \
-  --sand-tag <tag> --sand-sha256 <sha-256> --user ec2-user --block-imds
+sudo ./sand-host-bootstrap.sh --phase install --user ec2-user --block-imds
 sudo ./sand-host-bootstrap.sh --phase configure \
   --region <region> --ssm-prefix /sand/prod --runner-prefix ec2-1
 sudo ./sand-host-bootstrap.sh --phase start
@@ -353,11 +349,11 @@ sudo ./sand-host-bootstrap.sh --phase verify
 
 On a host that user data set up, the files are already in `/var/db/sand-bootstrap/files`. Only root can enter that folder, so run the script by its full path, for example `sudo /var/db/sand-bootstrap/files/sand-host-bootstrap.sh --phase verify`.
 
-For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret`. Add `--softnet` to the install phase for Softnet runners. The `configure` phase logs which AWS CLI it uses, looking first in `/usr/local/bin` and `/opt/homebrew/bin`.
+For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret`. Add `--softnet` to the install phase for Softnet runners, and `--sand-version <version>` for one exact release. The `configure` phase runs the AWS CLI as the run user and logs which one it uses, looking first in `/usr/local/bin` and `/opt/homebrew/bin`.
 
 ## Changing a running host
 
-Run any phase again, or `--phase all`, with the options you used before. A re-run downloads nothing that is already installed, leaves files that already match alone, and does not touch a running sand.
+Run any phase again, or `--phase all`, with the options you used before. A re-run installs nothing that is already installed, upgrades nothing without `--upgrade`, leaves files that already match alone, and does not touch a running sand.
 
 > [!IMPORTANT]
 > Only a sand whose `sand run --help` lists `--watch-config` can reload. With an older sand, a new `sand.yml` needs `--restart`, and the script refuses `--reload`, because SIGHUP would stop that sand at once and lose its jobs.
@@ -368,7 +364,8 @@ To apply a change:
 | --- | --- |
 | A new `sand.yml` in the store | `--phase configure`. sand picks up the file within a few seconds. When it serves the same, sand runs it at once and keeps its VMs, and otherwise lets its running jobs finish and restarts itself on it. If the file is invalid, sand keeps its old config, and `start` and `verify` print why. |
 | A rotated key in the store, on the file route | `--phase configure`, then `--phase start --reload` |
-| A new sand release | `--phase install` with the new `--sand-tag` and `--sand-sha256`, then `--phase start --reload` |
+| A new sand release | `--phase install --upgrade`, which also upgrades Tart and Softnet, or `--phase install` with the new `--sand-version`, then `--phase start --reload` |
+| A host that the script set up before it used Homebrew | Move it to macOS 26 or later first, since the script refuses an older macOS in every phase; a host that stays on macOS 15 keeps the script from the commit that set it up. Then download the files at a commit whose script uses Homebrew as above, run `--phase install`, with `--softnet` if the host had Softnet, then `--phase start --reload`. Once sand runs from Homebrew's, the script removes the Tart, Softnet and sand it installed before |
 | New files from `docs/ec2-mac/` | Download the files at the new commit as above, run `--phase install`, then `--phase start`, adding `--restart` if the plist or `sand-launch.sh` changed |
 | `~/.config/sand/env` | A restart as under [Stop and restart](headless-mac.md#stop-and-restart), because the script does not track this file |
 | Taking the host out of service, or a reboot | `--phase stop`, then `--phase start` to serve again |
@@ -567,7 +564,7 @@ shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds
 | User data is readable by anything on the instance | [AWS, Instance metadata and user data](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html) |
 | Secrets Manager adds a hyphen and six random characters to each ARN | [AWS Secrets Manager, IAM policies](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_iam-policies.html) |
 | A customer managed KMS key also needs `kms:Decrypt` | [Parameter Store access](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Secrets Manager policy examples](https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_examples.html) |
-| The AWS CLI comes with Amazon's macOS AMIs | [AWS, macOS AMI default packages](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html#macos-ami-default-packages) |
+| The AWS CLI and Homebrew come with Amazon's macOS AMIs | [AWS, macOS AMI default packages](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html#macos-ami-default-packages) |
 | What the token, hop limit and endpoint options do | [AWS, Configure instance metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html) |
 | User data and the key pair arrive through the metadata service | [AWS, Instance metadata options for new instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html) |
 | The metadata service's IPv6 address is `fd00:ec2::254` | [AWS, Access instance metadata](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html) |
