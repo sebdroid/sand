@@ -130,4 +130,58 @@ struct ConfigFileSafetyTests {
     @Test func pathOnlyConfigDoesNotWarn() throws {
         #expect(ConfigFileSafety.issues(for: try config(command: nil), at: try configFile(mode: 0o666)).isEmpty)
     }
+
+    private var me: String {
+        String(cString: getpwuid(getuid()).pointee.pw_name)
+    }
+
+    private func scriptConfig(_ secrets: String, entry: String = "deploy") throws -> Config {
+        try ConfigYAML.load(ConfigYAML.script(entry, entryKeys: ["secrets: \(secrets)"]))
+    }
+
+    // The guides keep the run user's config at mode 600, so chown root would leave that user unable to read it.
+    @Test func asRootTheAdviceKeepsTheRunUsersConfigReadable() throws {
+        let path = try configFile(mode: 0o600)
+        let result = ConfigFileSafety.issues(for: try config(command: ["/bin/echo"]), at: path, euid: 0)
+        #expect(result == [.init(
+            severity: .warning,
+            message: "\(path) is owned by \(me) and sets privateKeyCommand, which sand runs as root; run sand as \(me), for example with sudo -u \(me) -H, or give root's sand its own copy of the config, owned by root with mode 600."
+        )])
+        #expect(result.first?.message.contains("chown root") == false)
+    }
+
+    @Test func aScriptSecretCommandWarnsWhenOthersCanChangeTheConfig() throws {
+        let path = try configFile(mode: 0o664)
+        let result = ConfigFileSafety.issues(for: try scriptConfig("{ TOKEN: { command: [/bin/echo, x] } }"), at: path)
+        #expect(result.count == 1)
+        #expect(result.first?.message.hasPrefix("\(path) can be changed by other users (mode 664) and sets secrets.TOKEN.command of script deploy, which sand runs as ") == true)
+        #expect(result.first?.message.hasSuffix("; run chmod 600 \(path).") == true)
+    }
+
+    @Test func aScriptSecretCommandWarnsWhenAnotherUserOwnsTheConfig() throws {
+        let path = try configFile(mode: 0o600)
+        let result = ConfigFileSafety.issues(for: try scriptConfig("{ TOKEN: { command: [/bin/echo, x] } }"), at: path, euid: getuid() + 1)
+        #expect(result.count == 1)
+        #expect(result.first?.message.hasPrefix("\(path) is owned by \(me) and sets secrets.TOKEN.command of script deploy, which sand runs as ") == true)
+        #expect(result.first?.message.contains("; run chown ") == true)
+    }
+
+    @Test func theFirstEntryAndSecretWithACommandAreNamed() throws {
+        let yaml = ConfigYAML.script("first", entryKeys: ["secrets: { KEY: { path: /dev/null } }"])
+            + "  - { name: second, runnerType: box, run: \"true\", secrets: { ZED: { command: [/bin/echo] }, BETA: { command: [/bin/echo] }, ALPHA: { path: /dev/null } } }\n"
+        let result = ConfigFileSafety.issues(for: try ConfigYAML.load(yaml), at: try configFile(mode: 0o666))
+        #expect(result.first?.message.contains(" and sets secrets.BETA.command of script second, ") == true, "\(result)")
+    }
+
+    @Test func aScriptSecretFromAFileDoesNotWarn() throws {
+        #expect(ConfigFileSafety.issues(for: try scriptConfig("{ TOKEN: { path: /dev/null } }"), at: try configFile(mode: 0o666)).isEmpty)
+    }
+
+    @Test func bothKindsOfCommandGiveOneLineNamingPrivateKeyCommand() throws {
+        let yaml = ConfigYAML.githubWarm(key: "privateKeyCommand: [/bin/echo]")
+            + "script:\n  - { name: deploy, runnerType: box, run: \"true\", secrets: { TOKEN: { command: [/bin/echo] } } }\n"
+        let result = ConfigFileSafety.issues(for: try ConfigYAML.load(yaml), at: try configFile(mode: 0o664))
+        #expect(result.count == 1)
+        #expect(result.first?.message.contains(" and sets privateKeyCommand, which sand runs as ") == true)
+    }
 }
