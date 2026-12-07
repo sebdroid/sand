@@ -43,10 +43,17 @@ enum TemporaryFolders {
     @discardableResult
     static func removingAfterwards(_ body: () async throws -> Void) async throws -> [URL] {
         let registry = Registry()
-        defer { registry.removeAll() }
-        try await $current.withValue(registry) {
-            try await body()
+        let result: Result<Void, any Error>
+        do {
+            try await $current.withValue(registry) {
+                try await body()
+            }
+            result = .success(())
+        } catch {
+            result = .failure(error)
         }
+        await registry.removeAllOffThePool()
+        try result.get()
         return registry.all
     }
 
@@ -63,9 +70,35 @@ enum TemporaryFolders {
 
         func removeAll() {
             for url in all {
-                makeWritable(url)
-                try? FileManager.default.removeItem(at: url)
+                remove(url)
             }
+        }
+
+        // Removing a tree waits on the disk, and Swift's shared pool has only as many threads as the Mac has cores.
+        // Unlike offThePool, this waits for as long as the removal takes.
+        func removeAllOffThePool() async {
+            guard !all.isEmpty else {
+                return
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                Thread.detachNewThread {
+                    self.removeAll()
+                    continuation.resume()
+                }
+            }
+        }
+
+        // Most folders are writable, so the walk that makes a folder writable is only for what a first try leaves.
+        private func remove(_ url: URL) {
+            if (try? FileManager.default.removeItem(at: url)) != nil {
+                return
+            }
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                return
+            }
+            makeWritable(url)
+            try? FileManager.default.removeItem(at: url)
         }
 
         // A test can leave a folder it made read-only, which would keep its contents from being removed.
