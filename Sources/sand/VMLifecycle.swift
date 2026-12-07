@@ -261,17 +261,17 @@ struct VMLifecycle: Sendable {
             return outcome
         case let .endedEarly(refused):
             if !Task.isCancelled, await refusedBesideSuspendedBuilder(refused, name: name) {
-                logger.warning("VM \(name): Apple's limit of running macOS VMs refused it although a suspended tool cache build had left a macOS slot free, which does not count against its runner type; it boots again after the usual backoff")
+                logger.warning("VM \(name): Apple's limit of running macOS VMs refused it although a suspended tool cache build had left a macOS slot free, which does not count against its runner type")
                 return .refusedBesideSuspendedBuilder
             }
-            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
+            logger.warning("resolve VM IP failed: \(String(describing: Runner.RunnerError.vmExitedBeforeIP))")
             return .ipNotReady
         case let .failed(failure as AddressWaitFailure):
             let status = (try? await tart.status(name: name)).map { " while Tart reported it \(statusLabel($0))" } ?? ""
-            logger.warning("VM \(name) has no IP address after \(AddressWait.label(failure.waited))\(status), so sand replaces it: \(String(describing: failure.cause))")
+            logger.warning("VM \(name) has no IP address after \(AddressWait.label(failure.waited))\(status): \(String(describing: failure.cause))")
             return .ipNotReady
         case let .failed(error):
-            logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
+            logger.warning("resolve VM IP failed: \(String(describing: error))")
             return .ipNotReady
         }
     }
@@ -414,7 +414,6 @@ struct VMLifecycle: Sendable {
         case .ready:
             return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
         case .notReady:
-            logger.debug("waitForSSH failed; scheduling restart")
             return .notReady(.sshNotReady)
         case .hostKeyRejected:
             return .notReady(.untrusted(Self.hostKeyRejection))
@@ -1222,7 +1221,7 @@ struct VMLifecycle: Sendable {
                 let statusLabel = lastStatus.map(statusLabel) ?? "unknown"
                 let statusErrorLabel = lastStatusError ?? "none"
                 let sshErrorLabel = lastSSHError ?? "none"
-                logger.warning("SSH not ready after \(maxRetries) attempts (lastStatus=\(statusLabel), statusError=\(statusErrorLabel), sshError=\(sshErrorLabel)), restarting VM")
+                logger.warning("SSH not ready after \(maxRetries) attempts (lastStatus=\(statusLabel), statusError=\(statusErrorLabel), sshError=\(sshErrorLabel))")
                 return .notReady
             }
             attempt += 1
@@ -1234,12 +1233,12 @@ struct VMLifecycle: Sendable {
                 if status != .running {
                     let reason = statusLabel(status)
                     if status == .missing {
-                        logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), restarting VM")
+                        logger.warning("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), so SSH is not ready")
                         return .notReady
                     }
                     stoppedChecks += 1
                     if stoppedChecks >= 5 {
-                        logger.warning("VM \(vmName) not running (\(reason)) after \(stoppedChecks) checks, restarting VM")
+                        logger.warning("VM \(vmName) not running (\(reason)) after \(stoppedChecks) checks while waiting for SSH, so SSH is not ready")
                         return .notReady
                     }
                     logger.info("VM \(vmName) not running (\(reason)) while waiting for SSH (attempt \(attempt)), retrying")

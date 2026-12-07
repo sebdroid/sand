@@ -84,6 +84,29 @@ struct SSHConnectRetriesTests {
         #expect(log.components(separatedBy: "SSH login rejected for admin@10.0.0.2").count - 1 == 1)
     }
 
+    @Test(arguments: [
+        (nil, "SSH not ready after 10 attempts ("),
+        ("[]", "VM slot not running (missing) while waiting for SSH (attempt 1), so SSH is not ready"),
+        (#"[{"Name":"slot","Running":false}]"#, "VM slot not running (stopped) after 5 checks while waiting for SSH, so SSH is not ready"),
+    ] as [(String?, String)])
+    func anSSHWaitThatEndsTheRunPromisesNoRestart(listed: String?, line: String) async throws {
+        let logPath = try TemporaryFolders.make("log").appendingPathComponent("sand.log").path
+        let host = FakeVMHost(vmName: "slot")
+        host.onExec(sshCheck) { _ in throw sshFailure(exitCode: 255) }
+        if let listed {
+            host.answerTart("list") { _ in succeeded(listed) }
+        }
+        let ssh = Config.SSH(user: "admin", password: "admin", port: 22, connectMaxRetries: 10)
+        let runner = makeRunner(host: host, provisionerRun: "run-job", ssh: ssh, logLevel: .debug, logSink: try LogFileSink(path: logPath))
+
+        #expect(await firstFailure(runner) == "boot: \(OnDemandRunnerError.sshNotReady)")
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        #expect(log.components(separatedBy: line).count - 1 == 1, "\(log)")
+        #expect(!log.contains("restarting"), "\(log)")
+        #expect(!log.contains("scheduling restart"), "\(log)")
+        #expect(!log.contains("restart scheduled"), "\(log)")
+    }
+
     @Test(arguments: [nil, 1] as [Int?])
     func stopRunnersDuringTheSSHWaitCancelsTheSlotAndDeletesTheVM(stopAfter: Int?) async throws {
         let host = FakeVMHost(vmName: "slot")
