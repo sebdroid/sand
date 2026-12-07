@@ -759,7 +759,7 @@ private final class TellBarrier: Sendable {
     @Test func aBusyFirstAnswerThatComesAfterTheStopBeganStillStopsTheLeftoverAndCutsTheJobOff() async throws {
         let f = try WarmLeftoverFixture()
         let answer = Latch()
-        f.registrations.holdDeletes { await answer.wait() }
+        f.registrations.holdDeletes { await answer.hold() }
         f.registrations.onDelete(.busy("running a job"), .deleted)
         try await f.leftover()
         let url = try f.write(warmRecord())

@@ -669,7 +669,7 @@ private final class OpenGate: Sendable {
     }
 
     func wait() async {
-        while !isOpen.withLock({ $0 }) {
+        while !isOpen.withLock({ $0 }), !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 2_000_000)
         }
     }

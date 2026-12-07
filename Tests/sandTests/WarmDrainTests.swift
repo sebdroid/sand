@@ -14,9 +14,22 @@ final class Latch: Sendable {
         opened.withLock { $0 = true }
     }
 
+    // A cancelled sleep returns at once, so without the check a test stopped at its time limit would spin here and
+    // never end.
     func wait() async {
-        while !isOpen {
+        while !isOpen, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    // For a fake's answer that must not come before the test opens the latch, also once its caller was cancelled.
+    func hold() async {
+        while !isOpen {
+            if Task.isCancelled {
+                await Task.yield()
+            } else {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
         }
     }
 }
