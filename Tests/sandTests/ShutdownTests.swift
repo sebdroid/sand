@@ -652,7 +652,10 @@ private final class TellBarrier: Sendable {
         #expect(!idle.host.isListed("slot"))
         #expect(lines.count("stop now:") == 0)
         #expect(!cutOff)
-        #expect(log.entries.contains { $0.hasPrefix("tart stop slot after") && $0.hasSuffix("with timeout 30") }, "\(log.entries)")
+        // The limit counts down from the stop's start on the real clock, so a loaded run takes a second or more off the
+        // usual 30. A stop that had first waited for the runner's report would be left at most the 10 of its window.
+        let timeouts = log.entries.filter { $0.hasPrefix("tart stop slot after") }.compactMap { $0.split(separator: " ").last.flatMap { Int($0) } }
+        #expect(!timeouts.isEmpty && timeouts.allSatisfy { (20...VMDestroyer.stopLimit).contains($0) }, "\(log.entries)")
     }
 
     @Test func twoBusySlotsAreToldAtTheSameMoment() async throws {
