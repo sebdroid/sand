@@ -184,7 +184,8 @@ enum ParkText {
         "\(unit.label): its park of \(DoctorJobs.describe(duration)) ended; it boots again, and its next failure parks it again (\(failedVMs(failures)) so far)"
     }
 
-    // how is "printed Listening for Jobs", "took a job", "passed its health check" or "'s command exited 0".
+    // how is "printed Listening for Jobs", "took a job", "ran its command for 5m and passed its health check" or
+    // "'s command exited 0".
     static func lifted(_ unit: ParkUnit, vm: String, how: String) -> String {
         "\(unit.label) is no longer parked: \(vm)\(how.hasPrefix("'") ? "" : " ")\(how)"
     }

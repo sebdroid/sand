@@ -71,6 +71,7 @@ struct Runner: Sendable {
     private let vmLogger: Logger
     private let restartBackoff: RestartBackoff
     private let lifecycle: VMLifecycle
+    private let scriptWorkingSleep: WarmLeftovers.Sleep
     static let defaultSSHRetryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
     static let defaultSSHWaitInterval: TimeInterval = 1
     // ConnectTimeout only covers the TCP connect and the ssh handshake, not authentication or the command.
@@ -79,6 +80,9 @@ struct Runner: Sendable {
     static let sleep: WarmLeftovers.Sleep = { duration in try await Task.sleep(for: duration) }
     // How long run.sh may take to exit once its runner has said the job ended and GitHub has let the runner go.
     static let jobEndGrace: Duration = .seconds(30)
+    // A refused agent can retry for minutes before it exits, and a health check pass cannot tell that from work, so a
+    // script VM whose command has not exited 0 works only once the command has run this long.
+    static let scriptWorkingAfter: Duration = .seconds(300)
 
     var sshFiles: SSHFileStore? {
         lifecycle.sshFiles
@@ -143,10 +147,13 @@ struct Runner: Sendable {
         toolCacheAttachment: ToolCacheAttachment = .flockOnly,
         parking: WarmParking? = nil,
         limitRefusals: MacOSLimitRefusals = .shared,
-        parkEndsRun: Bool = false
+        parkEndsRun: Bool = false,
+        // The suspending clock stops while the Mac sleeps, as the guest and its command do.
+        scriptWorkingSleep: @escaping WarmLeftovers.Sleep = { duration in try await Task.sleep(for: duration, clock: .suspending) }
     ) {
         self.parking = parking
         self.parkEndsRun = parkEndsRun
+        self.scriptWorkingSleep = scriptWorkingSleep
         self.tart = tart
         self.scriptInput = scriptInput
         self.budget = budget
@@ -555,10 +562,11 @@ struct Runner: Sendable {
         }
         let healthCheckState = HealthCheckState()
         logger.debug("healthCheck task preparing (vm=\(name))")
-        // A script's agent that runs long enough for its first probe to pass has shown that its VM works.
-        let passTicket = provisionerConfig.type == .script ? attempt.ticket : nil
+        let work = provisionerConfig.type == .script
+            ? attempt.ticket.map { ScriptWork(ticket: $0, how: "ran its command for \(DoctorJobs.describe(Self.scriptWorkingAfter)) and passed its health check") }
+            : nil
         let healthCheckTask = lifecycle.startHealthCheck(name: name, state: healthCheckState, identity: ssh.identity, onPass: {
-            await passTicket?.succeeded("passed its health check")
+            work?.passed()
         })
         await control.setHealthCheckTask(healthCheckTask)
         func stopHealthCheck(_ task: Task<Void, Never>) async {
@@ -584,7 +592,9 @@ struct Runner: Sendable {
                 attempt.enter(.script)
                 let values = scriptInput.current
                 let input = values.commandInput(vm: name, names: script.secretNames)
+                work?.commandStarted(after: Self.scriptWorkingAfter, sleep: scriptWorkingSleep)
                 let outcome = await lifecycle.runCommands([script.run], ssh: ssh, healthCheckState: healthCheckState, secrets: values.values, input: input, healthCheckWait: .endsCommand)
+                await work?.end()
                 if let drain, await drain.settleScriptDrain() {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): the script exited after its drain command")
                 }
@@ -1021,6 +1031,64 @@ private final class Flag: Sendable {
 
     func clear() {
         state.withLock { $0 = false }
+    }
+}
+
+// A script VM's report that it works, made once its command has run long enough and its health check has passed. Once
+// end() returns no report is left in flight, so a failure recorded after it either counts or finds the VM latched as
+// working, and is never counted and then cleared.
+private final class ScriptWork: Sendable {
+    private struct State {
+        var passed = false
+        var ranLong = false
+        var ended = false
+        var timer: Task<Void, Never>?
+        var report: Task<Void, Never>?
+    }
+
+    private let ticket: ParkTicket
+    private let how: String
+    private let state = Mutex(State())
+
+    init(ticket: ParkTicket, how: String) {
+        self.ticket = ticket
+        self.how = how
+    }
+
+    func commandStarted(after: Duration, sleep: @escaping WarmLeftovers.Sleep) {
+        state.withLock { state in
+            state.timer = Task { [self] in
+                guard (try? await sleep(after)) != nil else {
+                    return
+                }
+                mark { $0.ranLong = true }
+            }
+        }
+    }
+
+    func passed() {
+        mark { $0.passed = true }
+    }
+
+    func end() async {
+        let (timer, report) = state.withLock { state in
+            state.ended = true
+            return (state.timer, state.report)
+        }
+        timer?.cancel()
+        await report?.value
+    }
+
+    private func mark(_ change: (inout State) -> Void) {
+        state.withLock { state in
+            guard !state.ended else {
+                return
+            }
+            change(&state)
+            if state.passed, state.ranLong, state.report == nil {
+                state.report = Task { [ticket, how] in await ticket.succeeded(how) }
+            }
+        }
     }
 }
 
