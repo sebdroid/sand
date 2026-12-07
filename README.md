@@ -19,10 +19,14 @@ On macOS 26 or later, install sand with Homebrew, which brings Tart and Softnet:
 ```sh
 brew tap openai/tools
 brew trust openai/tools
+brew tap sebdroid/tap
+brew trust sebdroid/tap
 brew install sebdroid/tap/sand
 ```
 
-Tart and its dependency Softnet come from the `openai/tools` tap, and Homebrew refuses to load Softnet from a tap you have not trusted. `brew install sebdroid/tap/sand@<version>`, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew does not link a formula named after a version, so its command is `/opt/homebrew/opt/sand@<version>/bin/sand`. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
+With a current Homebrew, the install can end with `Error: Failed to fix install linkage` for Tart, which still leaves everything installed. `tart --version` printing a version and `brew list sebdroid/tap/sand` listing sand's files confirm it.
+
+Homebrew loads a formula only from a tap you have trusted. Tart and its dependency Softnet come from the `openai/tools` tap, and sand from `sebdroid/tap`. `brew install sebdroid/tap/sand@<version>` in place of the last line, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew links a formula named after a version into your `PATH` only when no other sand is installed, so use its own path, `/opt/homebrew/opt/sand@<version>/bin/sand`. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
 
 On macOS 15, Softnet's formula does not install, and so neither does Tart's, so install both by hand. Pick a Tart release on [Tart's releases page](https://github.com/openai/tart/releases), and set its version and the SHA-256 that the page shows next to `tart.tar.gz`. This block puts `tart.app` in `/Applications` and a two-line `tart` in `/usr/local/bin` that runs it, where the launchd job and the launch agent find it:
 
@@ -814,4 +818,5 @@ Build sand with `swift build` and run the unit tests with `swift test`. The end-
 | The Cirrus Labs Linux images turn off cloud-init's data sources, so nothing makes new host keys for each clone | [Cirrus Labs Linux image templates, `99_cirruslabs.cfg`](https://github.com/cirruslabs/linux-image-templates/blob/main/99_cirruslabs.cfg) |
 | Softnet's formula runs only on macOS 26 or later, and Tart's formula depends on it | [`openai/homebrew-tools`, `Formula/softnet.rb` and `Formula/tart.rb`](https://github.com/openai/homebrew-tools/tree/main/Formula) |
 | Tart from its release archive has to run as `tart.app/Contents/MacOS/tart`, so that macOS picks up its provisioning profile | [Tart's quick start, manual installation](https://github.com/openai/tart/blob/main/docs/quick-start.md) |
+| A sandboxed Homebrew step does not keep the session's App Management right, so macOS refuses it a change inside an app bundle that has run | [Homebrew issue 24367](https://github.com/Homebrew/brew/issues/24367) |
 | The Cirrus Labs Linux images give the `admin` user the password `admin` and passwordless `sudo` | [Cirrus Labs Linux image templates, cloud-init `user-data`](https://github.com/cirruslabs/linux-image-templates/blob/main/cloud-init/user-data.distro-with-admin-group) |

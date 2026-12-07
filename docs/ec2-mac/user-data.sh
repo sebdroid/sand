@@ -15,7 +15,7 @@ REPO=${REPO-sebdroid/sand}
 FILES_REF=${FILES_REF-REPLACE_ME}
 # The SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF.
 FILES_SHA256=${FILES_SHA256-REPLACE_ME}
-# The Homebrew tap whose sand formula installs sand, Tart and Softnet.
+# The Homebrew tap whose sand formula installs sand, Tart and Softnet. The script trusts it as a whole.
 TAP=${TAP-sebdroid/tap}
 # One exact sand release, such as 1.2.3, from the tap's sand@1.2.3. Left out or empty, the newest release.
 #SAND_VERSION=${SAND_VERSION-1.2.3}

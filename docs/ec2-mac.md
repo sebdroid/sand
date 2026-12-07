@@ -141,7 +141,7 @@ _Note on Session Manager:_ the instance allows no inbound connections, so attach
 | `REPO` | The repository that holds the host files. | `sebdroid/sand` |
 | `FILES_REF` | A full commit SHA of `REPO` that contains `docs/ec2-mac/`. | **Required.** |
 | `FILES_SHA256` | The SHA-256 of `docs/ec2-mac/SHA256SUMS` at that commit. | **Required.** |
-| `TAP` | The Homebrew tap whose `sand` formula installs sand, Tart and Softnet. | `sebdroid/tap` |
+| `TAP` | The Homebrew tap whose `sand` formula installs sand, Tart and Softnet. The script trusts it as a whole. | `sebdroid/tap` |
 | `SAND_VERSION` | One exact sand release, such as `1.2.3`, from the tap's `sand@1.2.3`. Without it, the newest release. | Not set |
 | `REGION` | The region of the parameters or secrets. | **Required.** |
 | `RUNNER_PREFIX` | A name unique to this host, such as `ec2-1`. | **Required.** |
