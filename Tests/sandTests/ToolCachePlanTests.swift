@@ -397,7 +397,8 @@ struct ToolCachePlanTests {
         let lock = try await rig.build()
         let stamp = try #require(ToolCacheDisk.stamp(of: rig.image))
 
-        let cache = ToolCacheDisk.guestCache(.built(rig.image), stamp: stamp)
+        let built = Config.ToolCache.built(rig.image)
+        let cache = ToolCacheDisk.guestCache(built, lock: ToolCacheDisk.lock(of: built, image: rig.image, stamp: stamp), platform: .macOS)
 
         #expect(cache.entries?.contains("node/24.23.0/arm64@13.5") == true)
         #expect(cache.entries?.contains("Ruby/3.4.7/arm64@15.0") == true)

@@ -1,9 +1,10 @@
 import Foundation
 
-// The guest half of the tool cache disks: one fixed script that sand runs over SSH once the VM answers and before
-// preRun, after a `set --` line naming the caches sand attached. Every outside effect comes from a variable with a
-// default, so a test can point the script at a folder of its own: SAND_TC_ROOT prefixes every absolute path, and HOME,
-// the sudo and diskutil commands, the wait for the volumes and the login shell can be replaced.
+// The guest half of the tool cache disks: one fixed script per guest system that sand runs over SSH once the VM
+// answers and before preRun, after a `set --` line naming the caches sand attached. The two share one body and differ
+// only in the blocks below. Every outside effect comes from a variable with a default, so a test can point the script
+// at a folder of its own: SAND_TC_ROOT prefixes every absolute path, and HOME, sudo, ln, the platform's mount commands,
+// the wait for the volumes and the login shell can be replaced.
 enum ToolCacheGuest {
     static let marker = ".sand-tool-cache"
 
@@ -28,13 +29,16 @@ enum ToolCacheGuest {
         let frameworks: [String]
         let env: [String: String]
         let commands: [String: String]
+        // The UUID of a Linux image's ext4 volume, which the guest mounts it by.
+        let uuid: String?
 
-        init(name: String, entries: [String]?, frameworks: [String] = [], env: [String: String] = [:], commands: [String: String] = [:]) {
+        init(name: String, entries: [String]?, frameworks: [String] = [], env: [String: String] = [:], commands: [String: String] = [:], uuid: String? = nil) {
             self.name = name
             self.entries = entries
             self.frameworks = frameworks
             self.env = env
             self.commands = commands
+            self.uuid = uuid
         }
     }
 
@@ -50,6 +54,9 @@ enum ToolCacheGuest {
                 words.append("all")
             }
             words += cache.frameworks.filter(isWord).flatMap { ["framework", $0] }
+            if let uuid = cache.uuid, UUID(uuidString: uuid) != nil {
+                words += ["uuid", uuid]
+            }
             words += cache.env.keys.sorted().filter { name in
                 let value = cache.env[name] ?? ""
                 return isWord(name) && (value.isEmpty || isWord(value))
@@ -59,8 +66,8 @@ enum ToolCacheGuest {
         return "set --" + words.map { " '\($0)'" }.joined()
     }
 
-    static func command(_ caches: [Cache]) -> String {
-        arguments(caches) + "\n" + script
+    static func command(_ caches: [Cache], guest: GuestOS = .macos) -> String {
+        arguments(caches) + "\n" + script(guest)
     }
 
     private static func isWord(_ text: String) -> Bool {
@@ -79,19 +86,33 @@ enum ToolCacheGuest {
     // GitHub's Ruby builds load Homebrew libraries by absolute path, and which ones differs from build to build. Base
     // macOS may lack otool, so grep reads the paths out of the files. The builder and the job guest share this text.
     static let rubyFormulas = #"""
+\#(rubyNames)
 RUBY_LIBS='/opt/homebrew/opt/[A-Za-z0-9@._+-]*/[A-Za-z0-9@._+/-]*\.dylib'
 # The Homebrew formulas the Ruby build in $1 loads, or with a second argument those missing under $R. A path that
 # is only text in a file, not a load command, counts as needed all the same.
 ruby_formulas() {
-  {
-    grep -aoh "$RUBY_LIBS" "$1/bin/ruby" "$1/lib/"*.dylib
-    find "$1/lib/ruby" -name '*.bundle' -type f -exec grep -aoh "$RUBY_LIBS" {} +
-  } 2> /dev/null | sort -u | while IFS= read -r lib; do
+  ruby_names "$1" "$RUBY_LIBS" .dylib .bundle 2> /dev/null | sort -u | while IFS= read -r lib; do
     [ -n "${2:-}" ] && [ -e "$R$lib" ] && continue
     f=${lib#/opt/homebrew/opt/}
     printf '%s\n' "${f%%/*}"
   done | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
+\#(listing)
+"""#
+
+    // What the files of the Ruby build in $1 name that matches $2: its binary, its own libraries ending in $3 and its
+    // extensions ending in $4. A cache's steps or script may leave anything on the volume, so grep reads only regular
+    // files, never a link or a FIFO it would follow or wait on.
+    static let rubyNames = #"""
+ruby_names() {
+  for f in "$1/bin/ruby" "$1/lib/"*$3; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -aoh "$2" "$f"
+  done
+  find "$1/lib/ruby" -name "*$4" -type f -exec grep -aoh "$2" {} +
+}
+"""#
+
+    static let listing = #"""
 # "a b c" as "a, b and c".
 listed() { printf '%s' "$1" | sed 's| |, |g; s|\(.*\), |\1 and |'; }
 """#
@@ -248,15 +269,240 @@ resolve() {
 }
 """#
 
-    static let script = #"""
+    // What differs between the guest systems, each block shell text that the shared body places where it needs it.
+    struct Blocks: Sendable {
+        // The platform's commands and helpers, and the values the body reads: VOLS, which a cache's name follows to
+        // make its mount point under $R; GUARDED, the folders of a volume that must not be links; PIP_INTO, an example
+        // of installing into a cached tool.
+        let setup: String
+        // all_ready, true once every cache could be mounted, and mount_cache, which mounts the cache $1 at $V, sets
+        // how, and reports a cache it could not mount.
+        let mount: String
+        // base, the folder the default tool and archive folders go in.
+        let folders: String
+        // runs_here, whether a listed entry's minimum lets it run in this guest.
+        let minimums: String
+        // link_python, which links the Python versions of the cache $c.
+        let python: String
+        // rtc, where Ruby goes, and ruby_lacks, what the Ruby build in $1 needs that this guest does not have.
+        let ruby: String
+        // What runs once every cache is linked.
+        let finish: String
+    }
+
+    static func script(_ guest: GuestOS) -> String {
+        body(guest == .linux ? linuxBlocks : macOSBlocks)
+    }
+
+    static let macOSBlocks = Blocks(
+        setup: #"""
+DISKUTIL=${SAND_TC_DISKUTIL:-diskutil}
+SW_VERS=${SAND_TC_SW_VERS:-sw_vers}
+VOLS=$R/Volumes/SandToolCache-
+GUARDED='hostedtoolcache Library Library/Frameworks actionarchivecache'
+PIP_INTO="Python's framework"
+\#(rubyFormulas)
+# diskutil can wait on a dialog nobody sees, so it gets an alarm.
+limit() { /usr/bin/perl -e '$s = shift @ARGV; alarm $s; exec @ARGV or exit 127' "$@"; }
+"""#,
+        mount: #"""
+all_ready() { for a in $caches; do arrived "$a" || return 1; done; return 0; }
+mount_cache() {
+  how=by-itself
+  out=
+  if ! arrived "$1"; then
+    how=diskutil
+    if ! out=$(limit 60 "$DISKUTIL" mount "SandToolCache-$1" 2>&1); then
+      how=sudo-diskutil
+      out=$(limit 60 "$SUDO" -n "$DISKUTIL" mount "SandToolCache-$1" 2>&1)
+    fi
+  fi
+  arrived "$1" && return 0
+  last=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr -d '\r')
+  say "mount=$1 failed: ${last:-SandToolCache-$1 did not appear within ${WAIT}s}"
+  say "cache $1 unavailable not-mounted SandToolCache-$1 did not appear within ${WAIT}s, and diskutil mount did not mount it"
+  return 1
+}
+"""#,
+        folders: #"""
+if [ -d "$R/Users/runner" ]; then base=$R/Users/runner; else base=$HOME; fi
+"""#,
+        minimums: #"""
+# An entry runs on this guest when its minimum macOS is not newer than the guest's, by major and minor. A guest whose
+# version cannot be read links every entry, as before.
+macos=$("$SW_VERS" -productVersion 2> /dev/null | head -n 1 | tr -cd '0-9.')
+runs_here() {
+  [ -n "$macos" ] || return 0
+  need_major=${1%%.*}
+  need_minor=0
+  case $1 in *.*) need_minor=${1#*.}; need_minor=${need_minor%%.*} ;; esac
+  have_major=${macos%%.*}
+  have_minor=0
+  case $macos in *.*) have_minor=${macos#*.}; have_minor=${have_minor%%.*} ;; esac
+  [ "${have_major:-0}" -gt "${need_major:-0}" ] || { [ "${have_major:-0}" -eq "${need_major:-0}" ] && [ "${have_minor:-0}" -ge "${need_minor:-0}" ]; }
+}
+"""#,
+        python: #"""
+frameworks_of() {
+  if lists_all "$1"; then
+    for d in "$(vol "$1")/Library/Frameworks/$2/Versions"/*; do
+      [ "${d##*/}" != Current ] && [ -d "$d" ] && printf '%s\n' "${d##*/}"
+    done
+  else
+    values "$1" framework | awk -F / -v f="$2" '$1 == f { print $2 }'
+  fi
+}
+
+# Python's macOS builds are installer packages: the framework lives in /Library/Frameworks, and the tool cache entry
+# only links into it. A framework version the guest already has wins, and so do the entries that use it; with several
+# caches each version comes from the first that has it. Only Python.framework and PythonT.framework go onto the
+# guest's system-wide framework path, and only the versions sand's own Python step installed.
+framework_of() {
+  for archdir in "$1"/*; do
+    [ -d "$archdir" ] || continue
+    target=$(readlink "$archdir/bin" 2> /dev/null) || continue
+    case $target in
+      /Library/Frameworks/*.framework/Versions/*)
+        rest=${target#/Library/Frameworks/}
+        v=${rest#*/Versions/}
+        printf '%s/%s\n' "${rest%%/*}" "${v%%/*}"
+        return 0
+        ;;
+    esac
+  done
+  return 0
+}
+fwg=$R/Library/Frameworks
+pytc=$R/Users/runner/hostedtoolcache
+owners=' '
+made_fw=
+python_checked=
+python_ok() {
+  if [ -z "$python_checked" ]; then
+    python_checked=no
+    if [ ! -d "$R/Users/runner" ]; then
+      note "tool cache: python skipped: /Users/runner does not exist, and setup-python on macOS looks only in /Users/runner/hostedtoolcache"
+    elif ! "$SUDO" -n /usr/bin/id -u > /dev/null 2>&1; then
+      note "tool cache: python skipped: sudo -n does not work for this user, and linking a framework into /Library/Frameworks needs it"
+    elif ! mkdir -p "$pytc/Python" 2> /dev/null; then
+      note "tool cache: python skipped: cannot make $pytc/Python"
+    else
+      python_checked=yes
+    fi
+  fi
+  [ "$python_checked" = yes ]
+}
+link_python() {
+  if is_linked Library || is_linked Library/Frameworks; then
+    return 0
+  fi
+  fwv=$V/Library/Frameworks
+  refused=0
+  wanted=0
+  for fw in Python.framework PythonT.framework; do
+    allowed=$(frameworks_of "$c" "$fw")
+    for vdir in "$fwv/$fw"/Versions/*; do
+      [ "${vdir##*/}" != Current ] && [ -d "$vdir" ] || continue
+      if printf '%s\n' "$allowed" | grep -qxF "${vdir##*/}"; then wanted=1; else refused=1; fi
+    done
+  done
+  [ "$refused" = 0 ] || note "tool cache $c: Python framework skipped; only frameworks sand's own Python step installed are linked"
+  pythons=$(entries_of "$c" | sed -n 's|^Python/\([^/]*\)/.*|\1|p' | sort -u)
+  [ "$wanted" = 1 ] || [ -n "$pythons" ] || return 0
+  python_ok || return 0
+  for fw in Python.framework PythonT.framework; do
+    allowed=$(frameworks_of "$c" "$fw")
+    [ -n "$allowed" ] && [ -d "$fwv/$fw" ] || continue
+    if ! present "$fwg/$fw"; then
+      whole=1
+      for vdir in "$fwv/$fw"/Versions/*; do
+        [ "${vdir##*/}" != Current ] && [ -d "$vdir" ] || continue
+        printf '%s\n' "$allowed" | grep -qxF "${vdir##*/}" || whole=0
+      done
+      for o in $available; do
+        [ "$o" != "$c" ] && [ -d "$(vol "$o")/Library/Frameworks/$fw" ] && [ -n "$(frameworks_of "$o" "$fw")" ] && whole=0
+      done
+      if [ "$whole" = 1 ]; then
+        if "$SUDO" -n mkdir -p "$fwg" > /dev/null 2>&1 && "$SUDO" -n ln -s "$fwv/$fw" "$fwg/$fw" > /dev/null 2>&1; then
+          for v in $allowed; do
+            [ -d "$fwv/$fw/Versions/$v" ] || continue
+            owners="$owners$fw/$v=$c "
+            frameworks=$((frameworks + 1))
+          done
+        else
+          failed=$((failed + 1))
+        fi
+        continue
+      fi
+      if ! "$SUDO" -n mkdir -p "$fwg/$fw/Versions" > /dev/null 2>&1; then
+        failed=$((failed + 1))
+        continue
+      fi
+      made_fw="$made_fw $fw"
+    fi
+    for v in $allowed; do
+      [ -d "$fwv/$fw/Versions/$v" ] || continue
+      if present "$fwg/$fw/Versions/$v"; then
+        case $(readlink "$fwg/$fw/Versions/$v" 2> /dev/null) in
+          "$V"/*) owners="$owners$fw/$v=$c "; kept=$((kept + 1)) ;;
+          "$VOLS"*) shadowed=$((shadowed + 1)) ;;
+          *) owners="$owners$fw/$v=image "; kept=$((kept + 1)) ;;
+        esac
+      elif "$SUDO" -n ln -s "$fwv/$fw/Versions/$v" "$fwg/$fw/Versions/$v" > /dev/null 2>&1; then
+        owners="$owners$fw/$v=$c "
+        frameworks=$((frameworks + 1))
+      else
+        failed=$((failed + 1))
+      fi
+    done
+  done
+  for version in $pythons; do
+    verdir=$V/hostedtoolcache/Python/$version
+    [ -d "$verdir" ] || continue
+    if present "$pytc/Python/$version"; then
+      taken "$pytc/Python/$version"
+      continue
+    fi
+    owner=$(framework_of "$verdir")
+    if [ -n "$owner" ]; then
+      case $(printf '%s' "$owners" | tr ' ' '\n' | awk -F = -v k="$owner" '$1 == k { print $2; exit }') in
+        "$c") ;;
+        image) kept=$((kept + 1)); continue ;;
+        "") failed=$((failed + 1)); continue ;;
+        *) shadowed=$((shadowed + 1)); continue ;;
+      esac
+    fi
+    link "$verdir" "$pytc/Python/$version" && python=$((python + 1))
+  done
+}
+"""#,
+        ruby: #"""
+# GitHub's Ruby builds have /Users/runner/hostedtoolcache/Ruby/<version>/arm64 compiled in, and ruby/setup-ruby on
+# macOS looks only there, whatever folder the login shell names.
+rtc=$R/Users/runner/hostedtoolcache/Ruby
+ruby_lacks() { m=$(ruby_formulas "$1" missing); [ -z "$m" ] || printf 'Homebrew %s' "$(listed "$m")"; }
+"""#,
+        finish: #"""
+for fw in $made_fw; do
+  newest=$(ls "$fwg/$fw/Versions" 2> /dev/null | grep -v '^Current$' | sort -t . -k 1,1n -k 2,2n | tail -n 1)
+  [ -n "$newest" ] || continue
+  "$SUDO" -n ln -sfh "$newest" "$fwg/$fw/Versions/Current" > /dev/null 2>&1
+  for top in Headers Resources "${fw%.framework}"; do
+    "$SUDO" -n ln -sfh "Versions/Current/$top" "$fwg/$fw/$top" > /dev/null 2>&1
+  done
+done
+"""#
+    )
+
+    static func body(_ platform: Blocks) -> String {
+        #"""
 set -u
 umask 022
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 R=${SAND_TC_ROOT:-}
 SUDO=${SAND_TC_SUDO:-sudo}
-DISKUTIL=${SAND_TC_DISKUTIL:-diskutil}
-SW_VERS=${SAND_TC_SW_VERS:-sw_vers}
+LN=${SAND_TC_LN:-ln}
 WAIT=${SAND_TC_WAIT:-30}
 LOGIN_SHELL=${SAND_TC_LOGIN_SHELL:-/bin/bash}
 : "${HOME:?}"
@@ -270,13 +516,12 @@ say() { printf 'SAND_TC %s\n' "$*"; }
 note() { say "note $*"; }
 stop() { code=$1; shift; printf '%s\n' "$*" >&2; exit "$code"; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
-\#(rubyFormulas)
-# diskutil can wait on a dialog nobody sees, so it gets an alarm.
-limit() { /usr/bin/perl -e '$s = shift @ARGV; alarm $s; exec @ARGV or exit 127' "$@"; }
+\#(platform.setup)
 
 # The caches sand attached, in the VM's order, and one line in spec per value each gives: the tool-cache entries its
-# lock file records, or "all" for an image sand did not build, the Python frameworks sand's own step installed, its
-# env and its commands. sand checked every value on the Mac to characters without spaces or quotes.
+# lock file records, or "all" for an image sand did not build, the Python frameworks sand's own step installed, the
+# UUID a Linux guest mounts it by, its env and its commands. sand checked every value on the Mac to characters without
+# spaces or quotes.
 caches=
 spec=
 c=
@@ -284,20 +529,20 @@ while [ $# -gt 0 ]; do
   case $1 in
     cache) [ $# -ge 2 ] || break; c=$2; caches="$caches $2"; shift 2 ;;
     all) spec="$spec$c all$NL"; shift ;;
-    entry | framework) [ $# -ge 2 ] || break; spec="$spec$c $1 $2$NL"; shift 2 ;;
+    entry | framework | uuid) [ $# -ge 2 ] || break; spec="$spec$c $1 $2$NL"; shift 2 ;;
     env | command) [ $# -ge 3 ] || break; spec="$spec$c $1 $2 $3$NL"; shift 3 ;;
     *) shift ;;
   esac
 done
 values() { printf '%s' "$spec" | sed -n "s/^$1 $2 //p"; }
 lists_all() { printf '%s' "$spec" | grep -qx "$1 all"; }
-vol() { printf '%s/Volumes/SandToolCache-%s' "$R" "$1"; }
+vol() { printf '%s%s' "$VOLS" "$1"; }
 # An empty folder at the mount point is not the volume.
 arrived() { a=$(vol "$1"); [ -f "$a/.sand-tool-cache" ] || [ -d "$a/hostedtoolcache" ] || [ -d "$a/actionarchivecache" ]; }
-all_arrived() { for a in $caches; do arrived "$a" || return 1; done; return 0; }
+\#(platform.mount)
 
 waited=0
-while ! all_arrived && [ "$waited" -lt "$WAIT" ]; do
+while ! all_ready && [ "$waited" -lt "$WAIT" ]; do
   sleep 1
   waited=$((waited + 1))
 done
@@ -305,21 +550,7 @@ done
 available=
 for c in $caches; do
   V=$(vol "$c")
-  how=by-itself
-  out=
-  if ! arrived "$c"; then
-    how=diskutil
-    if ! out=$(limit 60 "$DISKUTIL" mount "SandToolCache-$c" 2>&1); then
-      how=sudo-diskutil
-      out=$(limit 60 "$SUDO" -n "$DISKUTIL" mount "SandToolCache-$c" 2>&1)
-    fi
-  fi
-  if ! arrived "$c"; then
-    last=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr -d '\r')
-    say "mount=$c failed: ${last:-SandToolCache-$c did not appear within ${WAIT}s}"
-    say "cache $c unavailable not-mounted SandToolCache-$c did not appear within ${WAIT}s, and diskutil mount did not mount it"
-    continue
-  fi
+  mount_cache "$c" || continue
   say "mount=$c ok"
   M=$V/.sand-tool-cache
   if [ ! -f "$M" ]; then
@@ -339,7 +570,7 @@ for c in $caches; do
   # Files on the volume belong to the user that built it; another user can read them but cannot install into them.
   builder=$(sed -n 's/^uid=//p' "$M" 2> /dev/null | head -n 1 | tr -cd '0-9')
   if [ -n "$builder" ] && [ "$builder" != "$(id -u)" ]; then
-    note "tool cache $c was built by uid $builder and this job runs as uid $(id -u), so it can read the cached tools but not install into them, such as pip into Python's framework"
+    note "tool cache $c was built by uid $builder and this job runs as uid $(id -u), so it can read the cached tools but not install into them, such as pip into $PIP_INTO"
   fi
   available="$available $c"
   spec="$spec$c mounted $how$NL"
@@ -357,7 +588,7 @@ named_agent=$(named AGENT)
 named_ac=$(named AC)
 login_path=$(named PATH)
 
-if [ -d "$R/Users/runner" ]; then base=$R/Users/runner; else base=$HOME; fi
+\#(platform.folders)
 tc=${named_tc:-$named_agent}
 append_tc=0
 if [ -z "$tc" ]; then
@@ -481,7 +712,7 @@ t_kept=0
 t_shadowed=0
 t_failed=0
 link() {
-  if ln -s "$1" "$2" 2> /dev/null; then
+  if "$LN" -s "$1" "$2" 2> /dev/null; then
     return 0
   fi
   failed=$((failed + 1))
@@ -491,7 +722,7 @@ link() {
 taken() {
   case $(readlink "$1" 2> /dev/null) in
     "$V"/*) kept=$((kept + 1)) ;;
-    "$R/Volumes/SandToolCache-"*) shadowed=$((shadowed + 1)) ;;
+    "$VOLS"*) shadowed=$((shadowed + 1)) ;;
     *) kept=$((kept + 1)) ;;
   esac
 }
@@ -505,19 +736,7 @@ entries_of() {
     values "$1" usable
   fi
 }
-# An entry runs on this guest when its minimum macOS is not newer than the guest's, by major and minor. A guest whose
-# version cannot be read links every entry, as before.
-macos=$("$SW_VERS" -productVersion 2> /dev/null | head -n 1 | tr -cd '0-9.')
-runs_here() {
-  [ -n "$macos" ] || return 0
-  need_major=${1%%.*}
-  need_minor=0
-  case $1 in *.*) need_minor=${1#*.}; need_minor=${need_minor%%.*} ;; esac
-  have_major=${macos%%.*}
-  have_minor=0
-  case $macos in *.*) have_minor=${macos#*.}; have_minor=${have_minor%%.*} ;; esac
-  [ "${have_major:-0}" -gt "${need_major:-0}" ] || { [ "${have_major:-0}" -eq "${need_major:-0}" ] && [ "${have_minor:-0}" -ge "${need_minor:-0}" ]; }
-}
+\#(platform.minimums)
 # The listed entries this guest can run go to spec as usable; the others are named in one note per cache.
 sort_entries() {
   left=
@@ -537,15 +756,6 @@ $(values "$1" entry)
 EOF
   [ -z "$left" ] || note "tool cache $1 left out for macOS $macos: ${left#, }"
 }
-frameworks_of() {
-  if lists_all "$1"; then
-    for d in "$(vol "$1")/Library/Frameworks/$2/Versions"/*; do
-      [ "${d##*/}" != Current ] && [ -d "$d" ] && printf '%s\n' "${d##*/}"
-    done
-  else
-    values "$1" framework | awk -F / -v f="$2" '$1 == f { print $2 }'
-  fi
-}
 holding() {
   n=0
   for o in $available; do
@@ -553,130 +763,8 @@ holding() {
   done
   echo "$n"
 }
-
-# Python's macOS builds are installer packages: the framework lives in /Library/Frameworks, and the tool cache entry
-# only links into it. A framework version the guest already has wins, and so do the entries that use it; with several
-# caches each version comes from the first that has it. Only Python.framework and PythonT.framework go onto the
-# guest's system-wide framework path, and only the versions sand's own Python step installed.
-framework_of() {
-  for archdir in "$1"/*; do
-    [ -d "$archdir" ] || continue
-    target=$(readlink "$archdir/bin" 2> /dev/null) || continue
-    case $target in
-      /Library/Frameworks/*.framework/Versions/*)
-        rest=${target#/Library/Frameworks/}
-        v=${rest#*/Versions/}
-        printf '%s/%s\n' "${rest%%/*}" "${v%%/*}"
-        return 0
-        ;;
-    esac
-  done
-  return 0
-}
-fwg=$R/Library/Frameworks
-pytc=$R/Users/runner/hostedtoolcache
-owners=' '
-made_fw=
-python_checked=
-python_ok() {
-  if [ -z "$python_checked" ]; then
-    python_checked=no
-    if [ ! -d "$R/Users/runner" ]; then
-      note "tool cache: python skipped: /Users/runner does not exist, and setup-python on macOS looks only in /Users/runner/hostedtoolcache"
-    elif ! "$SUDO" -n /usr/bin/id -u > /dev/null 2>&1; then
-      note "tool cache: python skipped: sudo -n does not work for this user, and linking a framework into /Library/Frameworks needs it"
-    elif ! mkdir -p "$pytc/Python" 2> /dev/null; then
-      note "tool cache: python skipped: cannot make $pytc/Python"
-    else
-      python_checked=yes
-    fi
-  fi
-  [ "$python_checked" = yes ]
-}
-link_python() {
-  fwv=$V/Library/Frameworks
-  refused=0
-  wanted=0
-  for fw in Python.framework PythonT.framework; do
-    allowed=$(frameworks_of "$c" "$fw")
-    for vdir in "$fwv/$fw"/Versions/*; do
-      [ "${vdir##*/}" != Current ] && [ -d "$vdir" ] || continue
-      if printf '%s\n' "$allowed" | grep -qxF "${vdir##*/}"; then wanted=1; else refused=1; fi
-    done
-  done
-  [ "$refused" = 0 ] || note "tool cache $c: Python framework skipped; only frameworks sand's own Python step installed are linked"
-  pythons=$(entries_of "$c" | sed -n 's|^Python/\([^/]*\)/.*|\1|p' | sort -u)
-  [ "$wanted" = 1 ] || [ -n "$pythons" ] || return 0
-  python_ok || return 0
-  for fw in Python.framework PythonT.framework; do
-    allowed=$(frameworks_of "$c" "$fw")
-    [ -n "$allowed" ] && [ -d "$fwv/$fw" ] || continue
-    if ! present "$fwg/$fw"; then
-      whole=1
-      for vdir in "$fwv/$fw"/Versions/*; do
-        [ "${vdir##*/}" != Current ] && [ -d "$vdir" ] || continue
-        printf '%s\n' "$allowed" | grep -qxF "${vdir##*/}" || whole=0
-      done
-      for o in $available; do
-        [ "$o" != "$c" ] && [ -d "$(vol "$o")/Library/Frameworks/$fw" ] && [ -n "$(frameworks_of "$o" "$fw")" ] && whole=0
-      done
-      if [ "$whole" = 1 ]; then
-        if "$SUDO" -n mkdir -p "$fwg" > /dev/null 2>&1 && "$SUDO" -n ln -s "$fwv/$fw" "$fwg/$fw" > /dev/null 2>&1; then
-          for v in $allowed; do
-            [ -d "$fwv/$fw/Versions/$v" ] || continue
-            owners="$owners$fw/$v=$c "
-            frameworks=$((frameworks + 1))
-          done
-        else
-          failed=$((failed + 1))
-        fi
-        continue
-      fi
-      if ! "$SUDO" -n mkdir -p "$fwg/$fw/Versions" > /dev/null 2>&1; then
-        failed=$((failed + 1))
-        continue
-      fi
-      made_fw="$made_fw $fw"
-    fi
-    for v in $allowed; do
-      [ -d "$fwv/$fw/Versions/$v" ] || continue
-      if present "$fwg/$fw/Versions/$v"; then
-        case $(readlink "$fwg/$fw/Versions/$v" 2> /dev/null) in
-          "$V"/*) owners="$owners$fw/$v=$c "; kept=$((kept + 1)) ;;
-          "$R/Volumes/SandToolCache-"*) shadowed=$((shadowed + 1)) ;;
-          *) owners="$owners$fw/$v=image "; kept=$((kept + 1)) ;;
-        esac
-      elif "$SUDO" -n ln -s "$fwv/$fw/Versions/$v" "$fwg/$fw/Versions/$v" > /dev/null 2>&1; then
-        owners="$owners$fw/$v=$c "
-        frameworks=$((frameworks + 1))
-      else
-        failed=$((failed + 1))
-      fi
-    done
-  done
-  for version in $pythons; do
-    verdir=$V/hostedtoolcache/Python/$version
-    [ -d "$verdir" ] || continue
-    if present "$pytc/Python/$version"; then
-      taken "$pytc/Python/$version"
-      continue
-    fi
-    owner=$(framework_of "$verdir")
-    if [ -n "$owner" ]; then
-      case $(printf '%s' "$owners" | tr ' ' '\n' | awk -F = -v k="$owner" '$1 == k { print $2; exit }') in
-        "$c") ;;
-        image) kept=$((kept + 1)); continue ;;
-        "") failed=$((failed + 1)); continue ;;
-        *) shadowed=$((shadowed + 1)); continue ;;
-      esac
-    fi
-    link "$verdir" "$pytc/Python/$version" && python=$((python + 1))
-  done
-}
-
-# GitHub's Ruby builds have /Users/runner/hostedtoolcache/Ruby/<version>/arm64 compiled in, and ruby/setup-ruby on
-# macOS looks only there, whatever folder the login shell names.
-rtc=$R/Users/runner/hostedtoolcache/Ruby
+\#(platform.python)
+\#(platform.ruby)
 ruby_checked=
 link_ruby() {
   rubies=$(entries_of "$c" | sed -n 's|^Ruby/\([^/]*\)/.*|\1|p' | sort -u)
@@ -685,7 +773,7 @@ link_ruby() {
     ruby_checked=yes
     if ! made "$rtc"; then
       ruby_checked=no
-      note "tool cache: ruby skipped: /Users/runner/hostedtoolcache/Ruby cannot be made or written to, and ruby/setup-ruby looks only there"
+      note "tool cache: ruby skipped: ${rtc#"$R"} cannot be made or written to, and ruby/setup-ruby looks only there"
     fi
   fi
   [ "$ruby_checked" = yes ] || return 0
@@ -697,8 +785,8 @@ link_ruby() {
       continue
     fi
     # Linked all the same: a download by setup-ruby would need the same libraries.
-    missing=$(ruby_formulas "$verdir/arm64" missing)
-    [ -z "$missing" ] || note "tool cache $c: ruby $version needs Homebrew $(listed "$missing"), which this guest does not have"
+    lacks=$(ruby_lacks "$verdir/arm64")
+    [ -z "$lacks" ] || note "tool cache $c: ruby $version needs $lacks, which this guest does not have"
     link "$verdir" "$rtc/$version" && tools=$((tools + 1))
   done
 }
@@ -752,7 +840,7 @@ for c in $available; do
   failed=0
   seen=' '
   linked=' '
-  for d in hostedtoolcache Library Library/Frameworks actionarchivecache; do
+  for d in $GUARDED; do
     if [ -L "$V/$d" ]; then
       linked="$linked$d "
       note "tool cache $c: $d is a link, which could lead out of the volume; nothing under it was linked"
@@ -777,7 +865,7 @@ for c in $available; do
     done << EOF
 $(entries_of "$c")
 EOF
-    is_linked Library || is_linked Library/Frameworks || link_python
+    link_python
     link_ruby
   fi
   is_linked actionarchivecache || link_actions
@@ -791,15 +879,7 @@ EOF
   t_shadowed=$((t_shadowed + shadowed))
   t_failed=$((t_failed + failed))
 done
-
-for fw in $made_fw; do
-  newest=$(ls "$fwg/$fw/Versions" 2> /dev/null | grep -v '^Current$' | sort -t . -k 1,1n -k 2,2n | tail -n 1)
-  [ -n "$newest" ] || continue
-  "$SUDO" -n ln -sfh "$newest" "$fwg/$fw/Versions/Current" > /dev/null 2>&1
-  for top in Headers Resources "${fw%.framework}"; do
-    "$SUDO" -n ln -sfh "Versions/Current/$top" "$fwg/$fw/$top" > /dev/null 2>&1
-  done
-done
+\#(platform.finish)
 
 # The commands folder is emptied of its links at every boot, then gets one link per command, to the file it leads to.
 if [ -d "$BIN" ] || [ -n "$given" ]; then
@@ -811,7 +891,7 @@ fi
 set -f
 while read -r lower c cmd file; do
   [ -n "$lower" ] || continue
-  if ! ln -s "$file" "$BIN/$cmd" 2> /dev/null; then
+  if ! "$LN" -s "$file" "$BIN/$cmd" 2> /dev/null; then
     t_failed=$((t_failed + 1))
     note "tool cache $c: command $cmd could not be linked into $BIN"
     continue
@@ -839,6 +919,7 @@ say "folder actions $ac"
 [ -z "$appended" ] || say "appended $appended"
 exit 0
 """#
+    }
 
     struct Report: Equatable, Sendable {
         struct CacheLine: Equatable, Sendable {
@@ -927,8 +1008,8 @@ exit 0
         }
     }
 
-    static func unavailableReason(_ cache: Report.Unavailable) -> String {
-        let volume = volumeName(for: cache.name)
+    static func unavailableReason(_ cache: Report.Unavailable, guest: GuestOS = .macos) -> String {
+        let volume = guest == .linux ? "at \(linuxMountPoint(for: cache.name))" : volumeName(for: cache.name)
         switch cache.code {
         case "not-mounted":
             return "the volume \(volume) is not mounted in the guest"

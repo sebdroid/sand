@@ -45,6 +45,11 @@ private struct ToolCacheHost {
         Logger(label: "host.slot", minimumLevel: .debug, sink: lines.sink)
     }
 
+    /// The lines logged, without their times.
+    var said: [String] {
+        lines.lines.map { String($0.split(separator: " ", maxSplits: 1).last ?? "") }
+    }
+
     var disk: ToolCacheDisk {
         ToolCacheDisk(detector: GuestOSDetector(tartHome: tartHome))
     }
@@ -197,7 +202,7 @@ struct ToolCacheDiskTests {
         #expect(h.lines.count("contains ':', which Tart reads as the start of disk options; move TART_HOME") == 1)
     }
 
-    @Test func aLinuxGuestOrAnOptOutGetsNoCloneAndNoLine() throws {
+    @Test func aLinuxGuestOfAnImageNoBootHasShownOrAnOptOutGetsNoCloneAndNoLineAboveDebug() throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let calls = Calls()
@@ -211,17 +216,19 @@ struct ToolCacheDiskTests {
         let failing = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in EXDEV }
         #expect(failing.prepare(vm: "slot", config: h.vm(guest: "linux"), logger: h.logger).isEmpty)
         #expect(calls.value == 0)
-        #expect(h.lines.lines.isEmpty)
+        #expect(h.lines.lines.count == 3)
+        #expect(h.lines.count("[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out") == 3)
     }
 
-    @Test func aVMWhoseOwnConfigSaysLinuxGetsNoCloneAndNoLine() throws {
+    @Test func aVMWhoseOwnConfigSaysLinuxGetsNoCloneAndNoLineAboveDebug() throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         try Data(#"{"os": "linux"}"#.utf8).write(to: h.tartHome.appendingPathComponent("vms/slot/config.json"))
 
         #expect(h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger).isEmpty)
         #expect(!h.exists(h.clone("slot")))
-        #expect(h.lines.lines.isEmpty)
+        #expect(h.lines.lines == h.lines.lines.filter { $0.contains("[debug] host.slot VM slot boots without tool caches: ") })
+        #expect(h.lines.lines.count == 1)
     }
 
     @Test func aReadOnlyImageGivesAWritableCloneAndTheImageStaysReadOnly() async throws {
@@ -430,8 +437,141 @@ struct ToolCacheDiskTests {
         ))
         lock.image.inode += 1
         try lock.write(to: ToolCacheFiles(image: h.image).lockFile)
-        #expect(ToolCacheDisk.guestCache(cache, stamp: stamp).entries == nil)
-        #expect(ToolCacheDisk.guestCache(.handMade(h.image), stamp: stamp).entries == nil)
+        #expect(ToolCacheDisk.lock(of: cache, image: h.image, stamp: stamp) == nil)
+        #expect(ToolCacheDisk.guestCache(cache, lock: nil, platform: .macOS).entries == nil)
+        #expect(ToolCacheDisk.lock(of: .handMade(h.image), image: h.image, stamp: stamp) == nil)
+    }
+
+    // MARK: Linux guests
+
+    private static let ubuntu = ImageFacts(os: "ubuntu 24.04", sudo: true)
+    private static let uuid = "0B6C3F5E-2A41-4C8E-9D17-5E0F7A3B9C21"
+
+    /// A cache sand builds, with its Ubuntu 24.04 image beside where its macOS image goes, and a lock file for that
+    /// image as it is now unless the test says otherwise.
+    private func linuxCache(_ name: String, in folder: URL, uuid: String? = ToolCacheDiskTests.uuid, inodeOffset: UInt64 = 0, toolCache: [ToolCacheLock.Entry] = []) throws -> (cache: Config.ToolCache, image: String) {
+        let cache = Config.ToolCache.built(folder.appendingPathComponent("\(name)/macos-arm64.img").path, name: name)
+        let image = try #require(cache.image(for: .ubuntu("24.04")))
+        try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try ToolCacheHost.sectors("ext4 \(name)").write(to: URL(fileURLWithPath: image))
+        let stamp = try #require(ToolCacheDisk.stamp(of: image))
+        var lock = ToolCacheLock(
+            fingerprint: "f", contentKey: "c", image: .init(inode: stamp.inode + inodeOffset, bytes: stamp.size), builtAt: Date(), checkedAt: Date(),
+            writer: .init(pid: 1, config: nil), builder: .init(source: "noble", vm: "b"), defaults: .init(value: "github"),
+            tools: [], removed: [], skipped: [], actions: .init(release: nil, removed: [], added: [], skipped: [])
+        )
+        lock.platform = ToolCachePlatform.ubuntu("24.04").stem
+        lock.uuid = uuid
+        lock.toolCache = toolCache
+        try lock.write(to: ToolCacheFiles(image: image).lockFile)
+        return (cache, image)
+    }
+
+    private func linuxVM(_ caches: [Config.ToolCache]) -> Config.VM {
+        Config.VM(source: source(), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard, guest: "linux", toolCaches: caches.map(\.name), resolvedToolCaches: caches)
+    }
+
+    @Test func aLinuxVMWithAnImageAndALockCarryingAUUIDGetsOneClonePerCacheInOrder() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let folder = try TemporaryFolders.make("caches")
+        let dotnet = try linuxCache("dotnet", in: folder, toolCache: [.init(entry: "node/24.23.0/arm64", minimumOS: "13.5", madeBy: "steps")])
+        let github = try linuxCache("github", in: folder, toolCache: [.init(entry: "Python/3.13.5/arm64", madeBy: "tools")])
+
+        let attached = h.disk.prepare(vm: "slot", config: linuxVM([dotnet.cache, github.cache]), facts: Self.ubuntu, logger: h.logger)
+
+        #expect(attached.map(\.name) == ["dotnet", "github"])
+        #expect(attached.map(\.path) == ["dotnet", "github"].map { h.tartHome.appendingPathComponent("vms/slot/sand-tool-cache-\($0).img").path })
+        #expect(attached.map(\.image) == [dotnet.image, github.image])
+        #expect(attached.allSatisfy { $0.platform == .ubuntu("24.04") })
+        #expect(h.text(attached[0].path) == "ext4 dotnet" && h.text(attached[1].path) == "ext4 github")
+        // No minimum and no framework reaches a Linux guest, and the UUID is in the form udev names the disk by.
+        #expect(attached[0].cache == ToolCacheGuest.Cache(name: "dotnet", entries: ["node/24.23.0/arm64"], uuid: Self.uuid.lowercased()))
+        #expect(attached[1].cache == ToolCacheGuest.Cache(name: "github", entries: ["Python/3.13.5/arm64"], uuid: Self.uuid.lowercased()))
+        #expect(h.lines.count("[info] host.slot VM slot tool cache dotnet: \(attached[0].path) cloned from \(dotnet.image)") == 1)
+    }
+
+    @Test func aLinuxCloneIsPassedToTartCachedAndAMacOSOneIsNot() {
+        #expect(Tart.Disk(path: "/t/vms/slot/sand-tool-cache-github.img", syncNone: true, cached: true).runArgument == "/t/vms/slot/sand-tool-cache-github.img:sync=none,caching=cached")
+        #expect(Tart.Disk(path: "/t/vms/slot/sand-tool-cache-github.img", syncNone: true).runArgument == "/t/vms/slot/sand-tool-cache-github.img:sync=none")
+        #expect(Tart.Disk(path: "/images/new.img", syncNone: false, cached: true).runArgument == "/images/new.img:caching=cached")
+    }
+
+    @Test(arguments: [
+        (nil as ImageFacts?, "VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out"),
+        (ImageFacts(os: "debian 12", sudo: true), "VM slot boots without tool caches: Linux tool caches need an Ubuntu guest, and image golden is debian 12"),
+        (ImageFacts(os: "ubuntu 24.04", sudo: false), "VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
+        (ImageFacts(os: "ubuntu 24.04"), "VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
+    ])
+    func aLinuxImageThatIsNotKnownToBeUbuntuWithSudoGetsNoCacheAndOneDebugLine(facts: ImageFacts?, line: String) throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
+        let calls = Calls()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in calls.add(); return 0 }
+
+        #expect(disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: facts, logger: h.logger).isEmpty)
+        #expect(calls.value == 0)
+        #expect(h.said == ["[debug] host.slot \(line)"])
+    }
+
+    @Test func aHandMadeImageIsAMacOSDiskThatALinuxVMLeavesOffWhileItsOtherCacheAttaches() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
+
+        let attached = h.disk.prepare(vm: "slot", config: linuxVM([.handMade(h.image), github.cache]), facts: Self.ubuntu, logger: h.logger)
+
+        #expect(attached.map(\.name) == ["github"])
+        #expect(!h.exists(h.clone("slot")))
+        #expect(h.lines.count("[debug] host.slot VM slot boots without the tool cache tools: its image \(h.image) is a macOS disk, which Ubuntu 24.04 guests cannot use") == 1)
+        #expect(h.lines.count("[warning]") == 0)
+    }
+
+    @Test(arguments: [
+        (nil as String?, UInt64(0), "the lock file of IMAGE records no volume UUID, which a Linux guest mounts it by"),
+        ("not-a-uuid", 0, "the lock file of IMAGE records no volume UUID, which a Linux guest mounts it by"),
+        (ToolCacheDiskTests.uuid, 1, "no lock file describes its image IMAGE as it is now, so a guest would not know what to mount"),
+    ])
+    func aLockWithoutAUUIDOrForAnotherInodeLeavesTheLinuxCacheOffWithOneDebugLine(uuid: String?, inodeOffset: UInt64, reason: String) throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"), uuid: uuid, inodeOffset: inodeOffset)
+        let calls = Calls()
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome)) { _, _ in calls.add(); return 0 }
+
+        #expect(disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: Self.ubuntu, logger: h.logger).isEmpty)
+        #expect(calls.value == 0)
+        #expect(h.said == ["[debug] host.slot VM slot boots without the tool cache github: \(reason.replacingOccurrences(of: "IMAGE", with: github.image))"])
+    }
+
+    @Test func aLinuxImageWithNoLockFileOrNotBuiltYetIsLeftOffAtDebug() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
+        try FileManager.default.removeItem(atPath: ToolCacheFiles(image: github.image).lockFile)
+
+        #expect(h.disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: Self.ubuntu, logger: h.logger).isEmpty)
+        try FileManager.default.removeItem(atPath: github.image)
+        #expect(h.disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: Self.ubuntu, logger: h.logger).isEmpty)
+        #expect(h.said == [
+            "[debug] host.slot VM slot boots without the tool cache github: no lock file describes its image \(github.image) as it is now, so a guest would not know what to mount",
+            "[debug] host.slot VM slot boots without the tool cache github: its image for linux-arm64-ubuntu24.04 is not built yet",
+        ])
+    }
+
+    @Test func aMacOSVMTakesTheMacOSImageAndNotTheLinuxOneBesideIt() throws {
+        let h = try ToolCacheHost()
+        try h.makeVMDirectory("slot")
+        let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
+        try ToolCacheHost.sectors("apfs").write(to: URL(fileURLWithPath: github.cache.image))
+
+        let attached = try #require(h.disk.prepare(vm: "slot", config: vm([github.cache]), logger: h.logger).first)
+
+        #expect(attached.image == github.cache.image)
+        #expect(attached.platform == .macOS)
+        #expect(attached.cache.uuid == nil)
+        #expect(h.text(attached.path) == "apfs")
     }
 
     // MARK: tart run
@@ -466,7 +606,7 @@ struct ToolCacheDiskTests {
         #expect(h.lines.count("VM slot tool cache tools: \(h.clone("slot")) cloned from \(h.image)") == 1)
     }
 
-    @Test func aLinuxWarmVMGetsNoCloneNoDiskAndNoWarning() async throws {
+    @Test func aLinuxWarmVMOfAnImageNoBootHasShownGetsNoCloneNoDiskAndNoLineAboveDebug() async throws {
         let h = try ToolCacheHost()
         let host = FakeVMHost(vmName: "slot", tartHome: h.tartHome)
         let cloned = Mutex(false)
@@ -479,7 +619,8 @@ struct ToolCacheDiskTests {
 
         #expect(host.runArguments("slot")?.contains("--disk") == false)
         #expect(!cloned.withLock { $0 })
-        #expect(h.lines.count("tool cache") == 0)
+        #expect(h.lines.count("tool cache") == 1)
+        #expect(h.lines.count("[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out") == 1)
     }
 
     @Test(arguments: [false, true])

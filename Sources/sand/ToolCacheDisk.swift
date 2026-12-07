@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import Synchronization
 
-// Each macOS VM gets its own copy-on-write clone of the tool cache image, inside the VM's Tart directory. Tart
-// deletes that whole directory with the VM, so every path that deletes a VM deletes its clone too, and the image
+// Each VM gets its own copy-on-write clone of the tool cache image of its platform, inside the VM's Tart directory.
+// Tart deletes that whole directory with the VM, so every path that deletes a VM deletes its clone too, and the image
 // itself is never attached to a VM.
 struct ToolCacheDisk: Sendable {
     typealias Clone = @Sendable (_ source: String, _ destination: String) -> Int32
@@ -16,12 +16,14 @@ struct ToolCacheDisk: Sendable {
         let image: String
         let stamp: Stamp
         var cache: ToolCacheGuest.Cache
+        var platform: ToolCachePlatform
 
-        init(path: String, image: String, stamp: Stamp, cache: ToolCacheGuest.Cache = .init(name: "tools", entries: nil)) {
+        init(path: String, image: String, stamp: Stamp, cache: ToolCacheGuest.Cache = .init(name: "tools", entries: nil), platform: ToolCachePlatform = .macOS) {
             self.path = path
             self.image = image
             self.stamp = stamp
             self.cache = cache
+            self.platform = platform
         }
 
         var name: String {
@@ -156,31 +158,60 @@ struct ToolCacheDisk: Sendable {
     // still attach. A guest whose system cannot be told counts as macOS. facts are what earlier boots of the VM's image
     // showed, nil when none has booted yet.
     func prepare(vm: String, config: Config.VM, facts: ImageFacts? = nil, logger: Logger) -> [Attached] {
-        guard !config.resolvedToolCaches.isEmpty, guest(of: vm, config: config) != .linux else {
+        guard !config.resolvedToolCaches.isEmpty, let platform = platform(of: vm, config: config, facts: facts, logger: logger) else {
             return []
         }
         var attached: [Attached] = []
         var suspectTaken = false
         for cache in config.resolvedToolCaches {
             let implicit = config.toolCaches == nil && cache.name == Config.ToolCacheCatalog.builtIn
-            if let disk = attach(vm: vm, cache: cache, implicit: implicit, config: config, facts: facts, suspectTaken: &suspectTaken, logger: logger) {
+            if let disk = attach(vm: vm, cache: cache, platform: platform, implicit: implicit, config: config, facts: facts, suspectTaken: &suspectTaken, logger: logger) {
                 attached.append(disk)
             }
         }
         return attached
     }
 
-    private func attach(vm: String, cache: Config.ToolCache, implicit: Bool, config: Config.VM, facts: ImageFacts?, suspectTaken: inout Bool, logger: Logger) -> Attached? {
-        let image = cache.image
+    // A Linux guest takes the image of its Ubuntu version and mounts it with sudo, so whether it gets one comes from
+    // what earlier boots of its image showed.
+    private func platform(of vm: String, config: Config.VM, facts: ImageFacts?, logger: Logger) -> ToolCachePlatform? {
+        guard guest(of: vm, config: config) == .linux else {
+            return .macOS
+        }
+        let without = "VM \(vm) boots without tool caches"
+        let source = config.source.resolvedSource
+        switch facts?.toolCachePlatform(guest: .linux) {
+        case nil:
+            logger.debug("\(without): sand does not know yet which Linux image \(source) is; this boot finds out")
+            return nil
+        case let .unsupported(id, version):
+            logger.debug("\(without): Linux tool caches need an Ubuntu guest, and image \(source) is \(id) \(version)")
+            return nil
+        case let .supported(platform):
+            guard facts?.sudo == true else {
+                logger.debug("\(without): image \(source) has no passwordless sudo, which a Linux guest needs to mount them")
+                return nil
+            }
+            return platform
+        }
+    }
+
+    private func attach(vm: String, cache: Config.ToolCache, platform: ToolCachePlatform, implicit: Bool, config: Config.VM, facts: ImageFacts?, suspectTaken: inout Bool, logger: Logger) -> Attached? {
         let source = config.source.resolvedSource
         let skip = "VM \(vm) boots without the tool cache \(cache.name)"
+        // Nothing builds Linux images yet, so what keeps one off a Linux VM is said at debug.
+        let linux = platform.guest == .linux
+        guard let image = cache.image(for: platform) else {
+            logger.debug("\(skip): its image \(cache.image) is a macOS disk, which \(platform.title) guests cannot use")
+            return nil
+        }
         if cache.builds, ToolCacheBuildSpec(cache) == nil {
             logger.debug("\(skip): only its steps would fill it, and sand does not run steps yet")
             return nil
         }
         // With a cache disk attached, Tart's agent no longer grows the guest's own disk and sand's grow step needs
         // passwordless sudo, so the default takes only images known to grow, and never shrinks a VM's disk.
-        if implicit {
+        if implicit, !linux {
             let without = "VM \(vm) boots without the default github tool cache"
             guard facts?.sudo != nil else {
                 logger.debug("\(without): sand does not know yet whether image \(source) can grow its own disk with a cache attached; this boot finds out")
@@ -194,7 +225,7 @@ struct ToolCacheDisk: Sendable {
         guard let stamp = Self.stamp(of: image) else {
             if cache.builds {
                 let state = building.isBuilding(image) ? "is being built" : "is not built yet"
-                logger.log(implicit ? .info : .warning, "\(skip): its image for \(ToolCachePlatform.macOS.stem) \(state)")
+                logger.log(linux ? .debug : implicit ? .info : .warning, "\(skip): its image for \(platform.stem) \(state)")
             } else {
                 logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
             }
@@ -227,6 +258,17 @@ struct ToolCacheDisk: Sendable {
             logger.debug("\(skip): it did not mount in image \(source) (\(failure)), and neither that image, the cache nor this Mac's macOS has changed since")
             return nil
         }
+        let lock = Self.lock(of: cache, image: image, stamp: stamp)
+        if linux {
+            guard let lock else {
+                logger.debug("\(skip): no lock file describes its image \(image) as it is now, so a guest would not know what to mount")
+                return nil
+            }
+            guard Self.volumeUUID(lock) != nil else {
+                logger.debug("\(skip): the lock file of \(image) records no volume UUID, which a Linux guest mounts it by")
+                return nil
+            }
+        }
         let destination = clonePath(vm: vm, name: cache.name, image: image)
         guard !destination.contains(":") else {
             logger.warning("\(skip): the clone path \(destination) contains ':', which Tart reads as the start of disk options; move TART_HOME")
@@ -252,21 +294,41 @@ struct ToolCacheDisk: Sendable {
             suspectTaken = true
         }
         logger.info("VM \(vm) tool cache \(cache.name): \(destination) cloned from \(image)")
-        return Attached(path: destination, image: image, stamp: stamp, cache: Self.guestCache(cache, stamp: stamp))
+        return Attached(path: destination, image: image, stamp: stamp, cache: Self.guestCache(cache, lock: lock, platform: platform), platform: platform)
+    }
+
+    // The lock file of an image sand built, when it describes the image as it is.
+    static func lock(of cache: Config.ToolCache, image: String, stamp: Stamp) -> ToolCacheLock? {
+        guard cache.builds, case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: image).lockFile), lock.image.inode == stamp.inode else {
+            return nil
+        }
+        return lock
+    }
+
+    // In the form /dev/disk/by-uuid names it, so the guest's path and mount source cannot hold anything else.
+    static func volumeUUID(_ lock: ToolCacheLock) -> String? {
+        lock.uuid.flatMap(UUID.init(uuidString:)).map { $0.uuidString.lowercased() }
     }
 
     // An image whose lock file describes it gives the guest only the entries and Python frameworks that lock file
-    // records, each entry with the oldest macOS that runs it. Any other image is the operator's own, used as it is.
-    static func guestCache(_ cache: Config.ToolCache, stamp: Stamp) -> ToolCacheGuest.Cache {
+    // records, on macOS each entry with the oldest macOS that runs it. Any other image is the operator's own, used as
+    // it is. Linux has no frameworks and no minimums, and mounts the volume by its UUID.
+    static func guestCache(_ cache: Config.ToolCache, lock: ToolCacheLock?, platform: ToolCachePlatform) -> ToolCacheGuest.Cache {
         var entries: [String]?
         var frameworks: [String] = []
-        if cache.builds, case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: cache.image).lockFile), lock.image.inode == stamp.inode {
-            entries = lock.toolCache.map { list in list.map { entry in entry.minimumOS.map { "\(entry.entry)@\($0)" } ?? entry.entry } }
+        var uuid: String?
+        if let lock {
+            let macOS = platform == .macOS
+            entries = lock.toolCache.map { list in list.map { entry in (macOS ? entry.minimumOS : nil).map { "\(entry.entry)@\($0)" } ?? entry.entry } }
                 ?? lock.tools.map { "\($0.tool.folder)/\($0.version)/\(ToolCacheBuildSpec.architecture)" }
-            let pythons = lock.tools.filter { $0.tool == .python }.map { $0.version.split(separator: ".").prefix(2).joined(separator: ".") }
-            frameworks = Array(Set(pythons)).sorted().map { "Python.framework/\($0)" }
+            if macOS {
+                let pythons = lock.tools.filter { $0.tool == .python }.map { $0.version.split(separator: ".").prefix(2).joined(separator: ".") }
+                frameworks = Array(Set(pythons)).sorted().map { "Python.framework/\($0)" }
+            } else {
+                uuid = volumeUUID(lock)
+            }
         }
-        return ToolCacheGuest.Cache(name: cache.name, entries: entries, frameworks: frameworks, env: cache.definition.env ?? [:], commands: cache.definition.commands ?? [:])
+        return ToolCacheGuest.Cache(name: cache.name, entries: entries, frameworks: frameworks, env: cache.definition.env ?? [:], commands: cache.definition.commands ?? [:], uuid: uuid)
     }
 
     // tart clone has just written the VM's own config, which says its system even when the source's cannot be read.

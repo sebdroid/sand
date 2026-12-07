@@ -77,15 +77,17 @@ private struct BootRig {
     let refusals = ToolCacheRefusals()
     let leftOut = ToolCacheSaidOnce()
     let key: String
+    let guest: String
 
-    init() throws {
+    init(guest: String = "macos") throws {
+        self.guest = guest
         tartHome = try TemporaryFolders.make("tart")
         images = try TemporaryFolders.make("images")
         lines = try LogLines()
         host = FakeVMHost(vmName: "slot", tartHome: tartHome)
         let golden = tartHome.appendingPathComponent("vms/golden")
         try FileManager.default.createDirectory(at: golden, withIntermediateDirectories: true)
-        try Data(#"{"os": "darwin"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
+        try Data(#"{"os": "\#(guest == "linux" ? "linux" : "darwin")"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
         facts = ImageFactsStore(directory: try TemporaryFolders.make("facts"), sandVersion: "1")
         key = try #require(ImageFactsStore.key(for: .init(type: .local, image: nil, name: "golden"), detector: GuestOSDetector(tartHome: tartHome)))
     }
@@ -112,7 +114,7 @@ private struct BootRig {
 
     func lifecycle(_ caches: [Config.ToolCache], listed: Bool = true) -> VMLifecycle {
         makeLifecycle(
-            host: host, control: RunnerControl(), guest: "macos", toolCaches: caches, listed: listed, disk: disk,
+            host: host, control: RunnerControl(), guest: guest, toolCaches: caches, listed: listed, disk: disk,
             runnerCache: RunnerCache(facts: facts), logger: Logger(label: "host.slot", minimumLevel: .debug, sink: lines.sink)
         )
     }
@@ -235,7 +237,7 @@ struct ToolCacheGuestStepTests {
         }
     }
 
-    @Test func aLinuxGuestGetsNoStep() async throws {
+    @Test func aLinuxGuestOfAnImageNoBootHasShownGetsNoStep() async throws {
         let w = try WarmStep()
         w.onStep { succeeded(summary) }
 
@@ -243,7 +245,8 @@ struct ToolCacheGuestStepTests {
 
         #expect(w.stepCommands.isEmpty)
         #expect(w.log.first("grow step") == nil)
-        #expect(w.lines.count("tool cache") == 0)
+        #expect(w.lines.count("tool cache") == 1)
+        #expect(w.lines.count("[debug] host.slot VM slot boots without tool caches: ") == 1)
     }
 
     @Test func aVMThatBootsWithoutTheCloneGetsNoStep() async throws {
@@ -388,6 +391,55 @@ struct ToolCacheGuestStepTests {
         try Data(count: 1_024).write(to: URL(fileURLWithPath: a.image))
         try await r.boot([a])
         #expect(r.lines.count("[info] \(line)") == 2)
+    }
+
+    @Test func aLinuxGuestGetsItsClonesCachedNoGrowStepTheLinuxStepAndItsMountsKeptInTheFacts() async throws {
+        let r = try BootRig(guest: "linux")
+        _ = r.facts.update(r.key) { $0 = ImageFacts(os: "ubuntu 24.04", sudo: true) }
+        let uuids = ["5d1e8a52-93a0-4f1b-b6c4-0e7d2f9a1c33", "a7c2e4f6-1b3d-4e5f-8a9b-0c1d2e3f4a5b"]
+        var caches: [Config.ToolCache] = []
+        for (name, uuid) in zip(["a", "b"], uuids) {
+            let cache = Config.ToolCache.built(r.images.appendingPathComponent("\(name)/macos-arm64.img").path, name: name)
+            let image = try #require(cache.image(for: .ubuntu("24.04")))
+            try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try Data(count: 512).write(to: URL(fileURLWithPath: image))
+            let stamp = try #require(ToolCacheDisk.stamp(of: image))
+            var lock = ToolCacheLock(
+                fingerprint: "f", contentKey: "c", image: .init(inode: stamp.inode, bytes: stamp.size), builtAt: Date(), checkedAt: Date(),
+                writer: .init(pid: 1, config: nil), builder: .init(source: "golden", vm: "b"), defaults: .init(value: "github"),
+                tools: [], removed: [], skipped: [], actions: .init(release: nil, removed: [], added: [], skipped: [])
+            )
+            lock.uuid = uuid
+            try lock.write(to: ToolCacheFiles(image: image).lockFile)
+            caches.append(cache)
+        }
+        let images = try caches.map { try #require($0.image(for: .ubuntu("24.04"))) }
+        r.host.onExec("grow_root") { _ in succeeded("SAND_TC disk unchanged\n") }
+        r.host.onExec("SAND_TC_ROOT") { _ in
+            succeeded("""
+                SAND_TC mount=a ok
+                SAND_TC mount=b failed: mount: /mnt/sand-tool-cache/b: wrong fs type, bad option, bad superblock on /dev/vdc
+                SAND_TC cache b unavailable not-mounted the disk with the UUID \(uuids[1]) did not mount at /mnt/sand-tool-cache/b
+                SAND_TC cache a mounted=uuid waited=0s tools=0 python=0 frameworks=0 actions=0 kept=0 shadowed=0 failed=0 env=0 commands=0
+                SAND_TC linked tools=0 python=0 frameworks=0 actions=0 kept=0 shadowed=0 failed=0
+
+                """)
+        }
+
+        try await r.boot(caches)
+
+        let clones = zip(caches, images).map { r.clone($0.name, image: $1) }
+        #expect(r.host.runArguments("slot")?.suffix(4) == ["--disk", "\(clones[0]):sync=none,caching=cached", "--disk", "\(clones[1]):sync=none,caching=cached"])
+        #expect(!r.host.execCommands.contains { $0.contains("grow_root") })
+        let step = try #require(r.host.execCommands.first { $0.contains("SAND_TC_ROOT") })
+        #expect(step.contains("'\"'\"'uuid'\"'\"' '\"'\"'\(uuids[0])'\"'\"'"))
+        #expect(step.contains("/dev/disk/by-uuid/") && !step.contains("diskutil"))
+        let facts = try #require(r.facts.load(r.key))
+        #expect(facts.grow == nil)
+        #expect(facts.toolCacheMount?[images[0]]?.result == "ok")
+        #expect(facts.toolCacheMount?[images[1]]?.result == "mount: /mnt/sand-tool-cache/b: wrong fs type, bad option, bad superblock on /dev/vdc")
+        #expect(r.lines.count("[warning] host.slot VM slot: the tool cache b (\(images[1])) did not mount in image golden (mount: /mnt/sand-tool-cache/b: wrong fs type, bad option, bad superblock on /dev/vdc); this image boots without it until the image, the cache or this Mac's macOS changes") == 1)
+        #expect(try r.prepare(caches, facts: facts) == ["a"])
     }
 
     @Test func aGuestThatGrowsKeepsOkInTheFacts() async throws {
