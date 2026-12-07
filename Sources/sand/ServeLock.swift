@@ -87,7 +87,9 @@ final class ServeLock: @unchecked Sendable {
     }
 
     // The lock a reload's earlier image held, passed on by its descriptor number. The inherit action clears
-    // FD_CLOEXEC, so it is set again at once, also when the number is no longer that file and the run takes it again.
+    // FD_CLOEXEC, so it is set again at once. An open descriptor that is no longer serve.lock, or cannot hold it, is
+    // closed, so that it keeps no lock beside the one the run takes again. One that is not open is left alone, since
+    // another thread may open that number at any moment.
     static func adopt(descriptor: Int32, root: URL) -> ServeLock? {
         guard descriptor > 2, fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
             return nil
@@ -97,6 +99,7 @@ final class ServeLock: @unchecked Sendable {
         var named = stat()
         guard fstat(descriptor, &held) == 0, stat(path, &named) == 0, held.st_dev == named.st_dev, held.st_ino == named.st_ino,
               flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            close(descriptor)
             return nil
         }
         return ServeLock(descriptor: descriptor, path: path, exclusive: false)
@@ -153,7 +156,10 @@ final class ServeLock: @unchecked Sendable {
             if exclusive {
                 ftruncate(descriptor, 0)
             }
-            // Closing, not LOCK_UN, so that a copy a reload's new image inherited keeps it.
+            // A child being spawned holds a copy of the descriptor until its exec, which closing alone would leave holding
+            // the lock. LOCK_UN frees it for every copy. That relies on a reload replacing this process's image, so that
+            // no copy of the descriptor ever has to keep the lock after a release.
+            flock(descriptor, LOCK_UN)
             close(descriptor)
         }
     }
