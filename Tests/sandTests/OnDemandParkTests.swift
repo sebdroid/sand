@@ -175,7 +175,6 @@ struct OnDemandParkTests {
         // The next tick plans from the last poll, which still lists the first server's job. The recheck stops that
         // boot before it clones: a clone that fails after its boot was called off is not counted as a failure.
         f.clients[0].setJobs([])
-        f.clients[0].setRecheck(.gone, forJob: workJob.job.id)
         f.clients[1].setJobs([homeJob])
         try await f.advance(.seconds(30))
         try await failVMs(f, backoffs: [20, 40], from: 2)
