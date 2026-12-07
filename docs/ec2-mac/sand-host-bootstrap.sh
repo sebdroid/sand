@@ -32,7 +32,7 @@ phases:
 options:
   --user NAME           account that runs sand and tart (default ec2-user); Homebrew runs as the user that
                         owns /opt/homebrew
-  --tap OWNER/TAP       Homebrew tap whose sand formula installs sand (default sebdroid/tap)
+  --tap OWNER/TAP       Homebrew tap whose sand formula installs sand, trusted as a whole (default sebdroid/tap)
   --sand-version X.Y.Z  install that release from the tap's sand@X.Y.Z (default: the newest, from sand)
   --upgrade             let install upgrade sand, tart and Homebrew's softnet, which it otherwise leaves pinned
   --files-dir DIR       directory with the plists, wrapper and pf files (default: next to this script)
@@ -834,20 +834,19 @@ brew_installed() {
   [[ -x $brew_prefix/opt/${1:t}/bin/${${1:t}%@*} ]]
 }
 
-# Installs only what is missing, so a re-run changes nothing that is installed, and upgrades only when asked. Tart's
-# formula needs its dependency Softnet from the same tap, which loads only once the tap itself is trusted, and sand's
-# formula brings both. Homebrew installs nothing that needs a newer release of a pinned formula, so only --upgrade
-# unpins, and finish pins again what a failed run left unpinned.
 # Homebrew loads a formula only from a tap it trusts. Naming one formula in full trusts that formula alone, and a
 # formula named after a version also loads the one without a version, so each tap is trusted as a whole.
 trust_taps() {
   local name
   for name in "$tart_tap" "$tap"; do
-    as_brew tap "$name"
-    as_brew trust "$name"
+    as_brew tap "$name" || die "brew tap $name failed; see the lines above"
+    as_brew trust "$name" || die "brew trust $name failed; see the lines above"
   done
 }
 
+# Installs only what is missing, so a re-run changes nothing that is installed, and upgrades only when asked. sand's
+# formula brings Tart and Softnet. Homebrew installs nothing that needs a newer release of a pinned formula, so only
+# --upgrade unpins, and finish pins again what a failed run left unpinned.
 install_with_brew() {
   local name hint=
   local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=()
