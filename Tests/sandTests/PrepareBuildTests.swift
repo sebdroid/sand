@@ -359,7 +359,7 @@ struct PrepareBuildTests {
         let newImage = rig.files.newImage("0a1b2c3d")
         try Data("half".utf8).write(to: URL(fileURLWithPath: newImage))
         try ToolCacheBuildRecord(
-            fingerprint: rig.spec.fingerprint, writer: writer, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: ToolCacheBuildSpec.platform, majors: [26],
+            fingerprint: rig.spec.fingerprint, writer: writer, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: ToolCachePlatform.macOS.stem, majors: [26],
             newImage: newImage, stepsDone: ["prepare"], stepRunning: "python", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5400
         ).write(to: rig.files.buildRecord)
         rig.host.place(rig.builderVM, running: true)

@@ -77,9 +77,12 @@ struct ToolCachePlan: Sendable, Equatable {
     var skippedActions: [Skipped]
     var steps: [Step] = []
     var fingerprint: String
+    var platform: ToolCachePlatform = .macOS
     // The served macOS majors the union is worked out for, and the toolset file each one's plan came from.
     var majors: [Int] = []
     var toolsets: [Int: String] = [:]
+    // An Ubuntu image's one toolset file.
+    var toolset: String? = nil
     // What steps or a script build needs the macOS it was built on, so for a cache with either a new base major
     // rebuilds.
     var baseMajor: Int? = nil
@@ -103,7 +106,7 @@ struct ToolCachePlan: Sendable, Equatable {
             release: release.map { "\($0.tag) \($0.url) \($0.digest ?? "-")" },
             added: added.map { "\($0.action) \($0.sha)" }.sorted(),
             skipped: (skipped.filter { $0.minimumOS == nil } + skippedActions).map { "\($0.what): \($0.reason)" }.sorted(),
-            toolsets: Set(toolsets.values).sorted(),
+            toolsets: Set(toolsets.values).union(toolset.map { [$0] } ?? []).sorted(),
             baseMajor: baseMajor,
             steps: steps.isEmpty ? nil : steps.map { "\($0.number) \($0.uses) \($0.sha)" }
         )
@@ -205,7 +208,6 @@ enum ToolCacheResolveError: LocalizedError, Equatable {
 
 struct ToolCacheResolver: Sendable {
     static let runnerImages = "actions/runner-images"
-    static let toolsetFolder = "images/macos/toolsets"
     static let dotComAPI = "https://api.github.com"
     static let rubyPages = 5
     static let releasePages = 5
@@ -219,10 +221,12 @@ struct ToolCacheResolver: Sendable {
         dotComToken
     }
 
-    // One plan per served macOS major, from that major's toolset and the same manifests for tools.add, joined into
-    // the union one image holds. Without majors, the newest toolset alone, as when nothing is known of the guests.
-    // minimums are what earlier builds read from the binaries, so a version none of the majors can run is a skip.
+    // For macOS, one plan per served macOS major, from that major's toolset and the same manifests for tools.add,
+    // joined into the union one image holds. Without majors, the newest toolset alone, as when nothing is known of the
+    // guests. minimums are what earlier builds read from the binaries, so a version none of the majors can run is a
+    // skip. An Ubuntu image has one plan, from its version's toolset and the manifests' files for that version.
     func resolve(_ spec: ToolCacheBuildSpec, majors: [Int] = [], minimums: [String: String] = [:]) async throws -> ToolCachePlan {
+        let platform = spec.platform
         var plan = ToolCachePlan(
             defaults: .init(value: spec.defaults.text),
             tools: [],
@@ -234,7 +238,8 @@ struct ToolCacheResolver: Sendable {
             skippedActions: [],
             fingerprint: spec.fingerprint
         )
-        plan.majors = Array(Set(majors)).sorted()
+        plan.platform = platform
+        plan.majors = platform == .macOS ? Array(Set(majors)).sorted() : []
         if spec.hasStepsOrScript {
             plan.baseMajor = spec.buildsOnNewest ? plan.majors.last : plan.majors.first
         }
@@ -243,9 +248,10 @@ struct ToolCacheResolver: Sendable {
         var manifests: [ToolCacheBuildSpec.Tool: URL] = [:]
         var commitDate: Date?
         if spec.defaults != .none {
-            let toolsets = try await githubToolsets(spec.defaults, majors: plan.majors)
+            let toolsets = try await githubToolsets(spec.defaults, platform: platform, majors: plan.majors)
             plan.defaults = toolsets.defaults
             plan.toolsets = toolsets.files
+            plan.toolset = toolsets.file
             commitDate = toolsets.defaults.commitDate
             for group in groups {
                 for entry in toolsets.entries[group] ?? [] {
@@ -275,24 +281,24 @@ struct ToolCacheResolver: Sendable {
                         if tool == .ruby {
                             if rubyReleases == nil {
                                 let all = groups.flatMap { patterns[$0]?[.ruby] ?? [] }.map(\.pattern)
-                                rubyReleases = try await self.rubyReleases(patterns: all)
+                                rubyReleases = try await self.rubyReleases(patterns: all, platform: platform)
                             }
                             picks[pickKey] = .some(Self.pickRuby(item.pattern, from: item.from, releases: rubyReleases ?? []))
                         } else {
                             if manifestEntries[tool] == nil {
                                 manifestEntries[tool] = try await self.manifest(manifests[tool] ?? Self.defaultManifest(tool), tool: tool)
                             }
-                            picks[pickKey] = .some(Self.pick(item.pattern, from: item.from, tool: tool, manifest: manifestEntries[tool] ?? []))
+                            picks[pickKey] = .some(Self.pick(item.pattern, from: item.from, tool: tool, manifest: manifestEntries[tool] ?? [], platform: platform))
                         }
                     }
                     guard let picked = picks[pickKey] ?? nil else {
                         let what = "\(tool.title) \(item.pattern)"
                         if item.from == "add" {
-                            throw ToolCacheResolveError.notFound("tools.add \(what) matches no darwin/arm64 build GitHub publishes")
+                            throw ToolCacheResolveError.notFound("tools.add \(what) matches no \(platform.buildName) build GitHub publishes")
                         }
                         if !plan.skipped.contains(where: { $0.what == what }) {
-                            log(.warning, "tool cache build: GitHub's list asks for \(what), which has no darwin/arm64 build; left out")
-                            plan.skipped.append(.init(what: what, reason: "no darwin/arm64 build"))
+                            log(.warning, "tool cache build: GitHub's list asks for \(what), which has no \(platform.buildName) build; left out")
+                            plan.skipped.append(.init(what: what, reason: "no \(platform.buildName) build"))
                         }
                         continue
                     }
@@ -318,8 +324,10 @@ struct ToolCacheResolver: Sendable {
         }
         keepOnePythonPerMinor(&plan)
         plan.tools.sort { ($0.tool, VersionPattern.numeric($0.version) ?? []) < ($1.tool, VersionPattern.numeric($1.version) ?? []) }
-        for line in plan.applyMinimums(minimums) {
-            log(.info, "tool cache build: \(line)")
+        if platform == .macOS {
+            for line in plan.applyMinimums(minimums) {
+                log(.info, "tool cache build: \(line)")
+            }
         }
         if spec.defaults != .none {
             plan.release = try await actionVersions(at: commitDate)
@@ -388,10 +396,20 @@ struct ToolCacheResolver: Sendable {
         let name: String
     }
 
-    // The commit of GitHub's list, and per served major the toolset file its plan reads: toolset-<major>.json, the
-    // newest file for a major newer than every file, and the oldest, with a warning, for one older than all of them.
-    // Without majors, the newest file alone, under the key nil.
-    func githubToolsets(_ defaults: ToolCacheBuildSpec.Defaults, majors: [Int]) async throws -> (defaults: ToolCachePlan.Defaults, files: [Int: String], entries: [Int?: [ToolsetEntry]]) {
+    struct GitHubToolsets: Sendable {
+        var defaults: ToolCachePlan.Defaults
+        // By served macOS major.
+        var files: [Int: String] = [:]
+        // An Ubuntu image's one file.
+        var file: String? = nil
+        var entries: [Int?: [ToolsetEntry]] = [:]
+    }
+
+    // The commit of GitHub's list, and the toolset files the plans read. For macOS, per served major:
+    // toolset-<major>.json, the newest file for a major newer than every file, and the oldest, with a warning, for one
+    // older than all of them; without majors, the newest file alone, under the key nil. For Ubuntu, the arm64 file of
+    // its version, or with a warning the one of the newest older version, under the key nil.
+    func githubToolsets(_ defaults: ToolCacheBuildSpec.Defaults, platform: ToolCachePlatform, majors: [Int]) async throws -> GitHubToolsets {
         let repository = Self.runnerImages
         var info = ToolCachePlan.Defaults(value: defaults.text, repository: repository)
         let sha: String
@@ -416,17 +434,48 @@ struct ToolCacheResolver: Sendable {
             sha = String(decoding: try await fetcher.data(url, accept: "application/vnd.github.sha", token: apiToken).body, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         case .none:
-            return (info, [:], [:])
+            return GitHubToolsets(defaults: info)
         }
         guard Self.isSHA(sha) else {
             throw ToolCacheResolveError.unusable("\(repository): the commit answer is not a SHA")
         }
         info.commit = sha
-        let listing = try Self.url("\(Self.dotComAPI)/repos/\(repository)/contents/\(Self.toolsetFolder)?ref=\(sha)")
+        let listing = try Self.url("\(Self.dotComAPI)/repos/\(repository)/contents/\(platform.toolsetFolder)?ref=\(sha)")
         let names = try await fetcher.json([ContentJSON].self, listing, token: apiToken).0.map(\.name)
+        var chosen: [Int?: String] = [:]
+        // The platform each file is written for, which its entries are checked against.
+        var written: [String: ToolCachePlatform] = [:]
+        if case .ubuntu(let version) = platform {
+            let file = try ubuntuToolset(names, for: version, commit: sha)
+            chosen[nil] = file.name
+            written[file.name] = .ubuntu(file.version)
+        } else {
+            chosen = try macOSToolsets(names, majors: majors, commit: sha)
+        }
+        var parsed: [String: [ToolsetEntry]] = [:]
+        for file in Set(chosen.values).sorted(by: { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }) {
+            let url = try Self.url("https://raw.githubusercontent.com/\(repository)/\(sha)/\(platform.toolsetFolder)/\(file)")
+            let body = try await fetcher.data(url, accept: "application/json").body
+            parsed[file] = try Self.toolsetEntries(body, name: file, commit: sha, platform: written[file] ?? platform, log: log)
+        }
+        let files = parsed.keys.sorted { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }
+        log(.info, "tool cache build: GitHub's list at \(repository)@\(sha.prefix(7)) (\(files.joined(separator: ", ")))")
+        var result = GitHubToolsets(defaults: info)
+        for (major, file) in chosen {
+            result.entries[major] = parsed[file] ?? []
+            if let major {
+                result.files[major] = file
+            } else if platform != .macOS {
+                result.file = file
+            }
+        }
+        return result
+    }
+
+    private func macOSToolsets(_ names: [String], majors: [Int], commit sha: String) throws -> [Int?: String] {
         let numbered = names.compactMap { name in Self.toolsetNumber(name).map { ($0, name) } }.sorted { $0.0 < $1.0 }
         guard let oldest = numbered.first, let newest = numbered.last else {
-            throw ToolCacheResolveError.notFound("\(repository) has no macOS toolset file at \(sha.prefix(7))")
+            throw ToolCacheResolveError.notFound("\(Self.runnerImages) has no macOS toolset file at \(sha.prefix(7))")
         }
         var chosen: [Int?: String] = [:]
         for major in majors {
@@ -444,23 +493,37 @@ struct ToolCacheResolver: Sendable {
         if majors.isEmpty {
             chosen[nil] = newest.1
         }
-        var parsed: [String: [ToolsetEntry]] = [:]
-        for file in Set(chosen.values).sorted(by: { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }) {
-            let url = try Self.url("https://raw.githubusercontent.com/\(repository)/\(sha)/\(Self.toolsetFolder)/\(file)")
-            let body = try await fetcher.data(url, accept: "application/json").body
-            parsed[file] = try Self.toolsetEntries(body, name: file, commit: sha, log: log)
+        return chosen
+    }
+
+    // GitHub's Python and Ruby builds are made per Ubuntu version, so a version newer than every file still takes an
+    // older version's list with a warning, and one older than every file has none.
+    private func ubuntuToolset(_ names: [String], for version: String, commit sha: String) throws -> (name: String, version: String) {
+        let wanted = VersionPattern.numeric(version) ?? []
+        let files = names.compactMap { name in
+            Self.ubuntuToolsetVersion(name).flatMap { written in VersionPattern.numeric(written).map { (name: name, version: written, numbers: $0) } }
         }
-        let files = parsed.keys.sorted { (Self.toolsetNumber($0) ?? 0) < (Self.toolsetNumber($1) ?? 0) }
-        log(.info, "tool cache build: GitHub's list at \(repository)@\(sha.prefix(7)) (\(files.joined(separator: ", ")))")
-        var entries: [Int?: [ToolsetEntry]] = [:]
-        var byMajor: [Int: String] = [:]
-        for (major, file) in chosen {
-            entries[major] = parsed[file] ?? []
-            if let major {
-                byMajor[major] = file
-            }
+        if let exact = files.first(where: { $0.numbers == wanted }) {
+            return (exact.name, exact.version)
         }
-        return (info, byMajor, entries)
+        guard let older = files.filter({ VersionPattern.isNewer(wanted, than: $0.numbers) }).max(by: { VersionPattern.isNewer($1.numbers, than: $0.numbers) }) else {
+            throw ToolCacheResolveError.notFound("\(Self.runnerImages) has no \(ToolCacheBuildSpec.architecture) toolset file for Ubuntu \(version) or an older Ubuntu at \(sha.prefix(7))")
+        }
+        log(.warning, "tool cache build: GitHub's list has no toolset for Ubuntu \(version); \(older.name), the newest for an older Ubuntu, is used for it")
+        return (older.name, older.version)
+    }
+
+    // toolset-<YYMM>-arm64.json holds the list of Ubuntu YY.MM on arm64; the folder also holds the x64 toolset-<YYMM>.json.
+    static func ubuntuToolsetVersion(_ name: String) -> String? {
+        let suffix = "-\(ToolCacheBuildSpec.architecture).json"
+        guard name.hasPrefix("toolset-"), name.hasSuffix(suffix) else {
+            return nil
+        }
+        let middle = name.dropFirst("toolset-".count).dropLast(suffix.count)
+        guard middle.count == 4, middle.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return "\(middle.prefix(2)).\(middle.suffix(2))"
     }
 
     // Only toolset-<number>.json counts: the folder also holds files such as toolset-xcode-27.json.
@@ -475,7 +538,9 @@ struct ToolCacheResolver: Sendable {
         return Int(middle)
     }
 
-    static func toolsetEntries(_ body: Data, name: String, commit: String, log: (LogLevel, String) -> Void) throws -> [ToolsetEntry] {
+    // An entry gives its arm64 versions as arch: { arm64: { versions } }, as the macOS files do, or as arch: arm64 beside
+    // versions, as the Ubuntu files do. An entry for another platform, or for another Ubuntu than the file's, is refused.
+    static func toolsetEntries(_ body: Data, name: String, commit: String, platform: ToolCachePlatform, log: (LogLevel, String) -> Void) throws -> [ToolsetEntry] {
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let list = root["toolcache"] as? [[String: Any]] else {
             throw ToolCacheResolveError.unusable("\(name) at \(commit.prefix(7)) has no toolcache list")
         }
@@ -486,12 +551,19 @@ struct ToolCacheResolver: Sendable {
                 log(.info, "tool cache build: GitHub's list names \(title), which sand does not cache")
                 continue
             }
-            guard let arch = item["arch"] as? [String: Any], let arm = arch[ToolCacheBuildSpec.architecture] as? [String: Any],
-                  let versions = arm["versions"] as? [String] else {
+            let versions: [String]
+            if let arch = item["arch"] as? [String: Any], let arm = arch[ToolCacheBuildSpec.architecture] as? [String: Any], let list = arm["versions"] as? [String] {
+                versions = list
+            } else if item["arch"] as? String == ToolCacheBuildSpec.architecture, let list = item["versions"] as? [String] {
+                versions = list
+            } else {
                 throw ToolCacheResolveError.unusable("\(name) at \(commit.prefix(7)) has no arm64 list for \(title)")
             }
-            if let platform = item["platform"] as? String, platform != "darwin" {
-                throw ToolCacheResolveError.unusable("\(name) at \(commit.prefix(7)) names platform \(platform) for \(title)")
+            if let named = item["platform"] as? String, named != platform.manifestPlatform {
+                throw ToolCacheResolveError.unusable("\(name) at \(commit.prefix(7)) names platform \(named) for \(title)")
+            }
+            if let expected = platform.manifestVersion, let named = item["platform_version"] as? String, named != expected {
+                throw ToolCacheResolveError.unusable("\(name) at \(commit.prefix(7)) names platform_version \(named) for \(title), and the file is for \(platform.title)")
             }
             let manifest = (item["url"] as? String).flatMap(URL.init(string:))
             entries.append(ToolsetEntry(tool: tool, patterns: versions, manifest: manifest))
@@ -506,6 +578,7 @@ struct ToolCacheResolver: Sendable {
             let filename: String?
             let arch: String
             let platform: String
+            let platform_version: String?
             let download_url: String
         }
         let version: String
@@ -524,13 +597,17 @@ struct ToolCacheResolver: Sendable {
         return entries
     }
 
-    // The highest version with a darwin/arm64 file, as Install-Toolset takes the first in the manifest's newest-first
-    // order. The file must be a release asset of the tool's own repository.
-    static func pick(_ pattern: String, from: String, tool: ToolCacheBuildSpec.Tool, manifest: [ManifestEntry]) -> ToolCachePlan.Tool? {
+    // The highest version with a file for the platform on arm64, as Install-Toolset takes the first in the manifest's
+    // newest-first order. A file that names a platform_version must name the image's Ubuntu. The file must be a release
+    // asset of the tool's own repository.
+    static func pick(_ pattern: String, from: String, tool: ToolCacheBuildSpec.Tool, manifest: [ManifestEntry], platform: ToolCachePlatform = .macOS) -> ToolCachePlan.Tool? {
         var best: (numbers: [Int], entry: ManifestEntry, file: ManifestEntry.File)?
         for entry in manifest {
             guard let numbers = VersionPattern.numeric(entry.version), VersionPattern.matches(pattern, entry.version),
-                  let file = entry.files.first(where: { $0.platform == "darwin" && $0.arch == ToolCacheBuildSpec.architecture }),
+                  let file = entry.files.first(where: { file in
+                      file.platform == platform.manifestPlatform && file.arch == ToolCacheBuildSpec.architecture
+                          && (platform.manifestVersion == nil || file.platform_version == nil || file.platform_version == platform.manifestVersion)
+                  }),
                   file.download_url.hasPrefix("https://github.com/actions/\(tool.rawValue)-versions/releases/download/") else {
                 continue
             }
@@ -569,7 +646,7 @@ struct ToolCacheResolver: Sendable {
         return decoder
     }
 
-    private func rubyReleases(patterns: [String]) async throws -> [RubyRelease] {
+    private func rubyReleases(patterns: [String], platform: ToolCachePlatform) async throws -> [RubyRelease] {
         var found: [RubyRelease] = []
         for page in 1...Self.rubyPages {
             let url = try Self.url("\(Self.dotComAPI)/repos/ruby/ruby-builder/releases?per_page=100&page=\(page)")
@@ -577,7 +654,7 @@ struct ToolCacheResolver: Sendable {
             guard let releases = try? Self.releaseDecoder().decode([ReleaseJSON].self, from: response.body) else {
                 throw ToolCacheResolveError.unusable("ruby/ruby-builder's release list is not a list of releases")
             }
-            found += Self.rubyBuilds(releases)
+            found += Self.rubyBuilds(releases, platform: platform)
             if releases.isEmpty || patterns.allSatisfy({ pattern in found.contains { VersionPattern.matches(pattern, $0.version) } }) {
                 break
             }
@@ -585,15 +662,16 @@ struct ToolCacheResolver: Sendable {
         return found
     }
 
-    // Tags ruby-X.Y.Z with no suffix, as GitHub's install-ruby.sh leaves out preview and rc builds.
-    static func rubyBuilds(_ releases: [ReleaseJSON]) -> [RubyRelease] {
+    // Tags ruby-X.Y.Z with no suffix, as GitHub's install-ruby.sh leaves out preview and rc builds, each with its asset for
+    // the platform.
+    static func rubyBuilds(_ releases: [ReleaseJSON], platform: ToolCachePlatform = .macOS) -> [RubyRelease] {
         releases.compactMap { release in
             guard release.draft != true, release.tag_name.hasPrefix("ruby-") else {
                 return nil
             }
             let version = String(release.tag_name.dropFirst("ruby-".count))
             guard let numbers = VersionPattern.numeric(version), numbers.count == 3,
-                  let asset = release.assets.first(where: { $0.name == "ruby-\(version)-darwin-\(ToolCacheBuildSpec.architecture).tar.gz" }) else {
+                  let asset = release.assets.first(where: { $0.name == platform.rubyAsset(version) }) else {
                 return nil
             }
             return RubyRelease(version: version, numbers: numbers, asset: asset)

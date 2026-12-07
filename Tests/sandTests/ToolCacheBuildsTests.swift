@@ -33,7 +33,7 @@ extension CycleRig {
             writer: writer, builder: .init(source: "golden", vm: builderVM), defaults: .init(value: "github"),
             tools: [.init(tool: .node, version: "24.23.0", pattern: "24.*", from: "defaults", url: GitHubToolData.downloadURL("node", "24.23.0"), bytes: 1, sha256: "s", digestChecked: false)],
             removed: [], skipped: [], actions: .init(release: .init(tag: "v1.0.60", url: "u", bytes: 1, sha256: "s", digestChecked: true), removed: [], added: [], skipped: []),
-            platform: ToolCacheBuildSpec.platform, majors: majors
+            platform: ToolCachePlatform.macOS.stem, majors: majors
         ).write(to: files.lockFile)
     }
 

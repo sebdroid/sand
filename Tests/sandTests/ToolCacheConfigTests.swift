@@ -412,6 +412,54 @@ struct ToolCacheConfigTests {
         ])
     }
 
+    // MARK: Images per platform
+
+    private static let filled = Config.ToolCacheDefinition(
+        tools: .init(add: ["node": ["20.*"]], remove: ["go": ["1.24.*"]]),
+        actions: .init(add: ["actions/checkout@v5"], remove: ["actions/cache"]),
+        steps: [.init(uses: "actions/setup-dotnet@v6.1.0", with: ["dotnet-version": "8.0.x"])],
+        script: "dotnet --list-sdks",
+        env: ["DOTNET_INSTALL_DIR": "${volume}/dotnet"]
+    )
+
+    // A cache serves macOS and Ubuntu images from one list, so the refusal names no platform.
+    @Test func aFreeThreadedPythonIsRefusedForEveryPlatform() throws {
+        #expect(try messages(yaml(caches: "  legacy: { tools: { add: { python: [\"3.13t\"] } } }\n", legacy: "toolCaches: [legacy]")) == [
+            "toolCaches.legacy.tools.add.python: the version pattern '3.13t' names a free-threaded build, which sand does not install; write it as GitHub's toolset files do, such as 3.12.*."
+        ])
+    }
+
+    @Test func macOSFingerprintsAndImagesStayAsTheyWere() throws {
+        let plain = try #require(ToolCacheBuildSpec(.built("/t/github/macos-arm64.img")))
+        let filled = try #require(ToolCacheBuildSpec(.built("/t/apps/macos-arm64.img", name: "apps", definition: Self.filled)))
+        #expect(plain.fingerprint == "48068bc24f6058ad49aa90e2fe9974a865dcc4c8a6797a7c10726d3f3f2085bb")
+        #expect(filled.fingerprint == "4edbc2205d122a9195df6f54ff1f318d6255079c107d25c72f696c26533ddd78")
+        #expect(plain.image == "/t/github/macos-arm64.img")
+        #expect(plain.platform == .macOS)
+        #expect(try load(yaml()).resolvedRunnerTypes[0].vm?.resolvedToolCaches.map(\.image) == ["\(tools)/github/macos-arm64.img"])
+    }
+
+    @Test func anUbuntuImageSitsBesideTheMacOSOneWithAFingerprintOfItsOwn() throws {
+        let cache = Config.ToolCache.built("/t/apps/macos-arm64.img", name: "apps", definition: Self.filled)
+        #expect(cache.image(for: .macOS) == "/t/apps/macos-arm64.img")
+        #expect(cache.image(for: .ubuntu("24.04")) == "/t/apps/linux-arm64-ubuntu24.04.img")
+        let mac = try #require(ToolCacheBuildSpec(cache))
+        let noble = try #require(ToolCacheBuildSpec(cache, platform: .ubuntu("24.04")))
+        let jammy = try #require(ToolCacheBuildSpec(cache, platform: .ubuntu("22.04")))
+        #expect(noble.platform == .ubuntu("24.04"))
+        #expect(noble.image == "/t/apps/linux-arm64-ubuntu24.04.img")
+        #expect(ToolCacheFiles(image: noble.image).lockFile == "/t/apps/linux-arm64-ubuntu24.04.img.lock.json")
+        #expect(Set([mac.fingerprint, noble.fingerprint, jammy.fingerprint]).count == 3)
+        #expect(ToolCacheBuildSpec.builderVM(image: noble.image) != ToolCacheBuildSpec.builderVM(image: mac.image))
+    }
+
+    @Test func aHandMadeImageIsAMacOSDiskThatLinuxGuestsDoNotGet() {
+        let cache = Config.ToolCache.handMade("/disks/tools.img")
+        #expect(cache.image(for: .macOS) == "/disks/tools.img")
+        #expect(cache.image(for: .ubuntu("24.04")) == nil)
+        #expect(ToolCacheBuildSpec(cache, platform: .ubuntu("24.04")) == nil)
+    }
+
     @Test func aWritableMountOverTheToolsFolderIsRefused() throws {
         let mount = ", mounts: [{ host: \(tools), name: cache, mode: rw }]"
         #expect(try messages(yaml(defaults: mount)).contains("runnerType mac: the tool cache image \(tools)/github/macos-arm64.img is inside the writable mount \(tools); a job could change the image that every later VM clones. Set mode: ro, or move the image out of the mount."))

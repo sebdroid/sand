@@ -220,7 +220,7 @@ struct ToolCacheDriverInput: Codable, Sendable, Equatable {
 // The builder never sees the runner tree that job VMs link to: only the one node binary each step needs goes into the
 // build's own share.
 struct ToolCacheRunnerTree: Sendable {
-    static let platform = "osx-arm64"
+    static let platform = ToolCachePlatform.macOS.runnerAsset
 
     let version: String
     // externals/<name>/bin/node, by <name>: node20, node24.

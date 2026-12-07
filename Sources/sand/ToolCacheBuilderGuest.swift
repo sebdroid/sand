@@ -20,10 +20,6 @@ enum ToolCacheBuilderGuest {
     // In a sealing builder's share: the paths the steps asked for, which the checks resolve too.
     static let candidatesList = "candidates"
 
-    static func volume(for name: String) -> String {
-        "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
-    }
-
     enum Step: String, Sendable {
         case prepare
         case cleanup
@@ -189,8 +185,9 @@ enum ToolCacheBuilderGuest {
 
     // The configured script runs with the cache's env, then what the steps added to PATH and the environment, as the
     // steps saw them, then the volume's folders, which nothing replaces.
-    static func userScript(_ text: String, name: String, env: [String: String] = [:], steps: Bool = false) -> String {
-        let volume = volume(for: name)
+    static func userScript(_ text: String, name: String, platform: ToolCachePlatform = .macOS, env: [String: String] = [:], steps: Bool = false) -> String {
+        let volume = platform.mountPoint(for: name)
+        let toolFolder = platform.buildToolFolder(for: name)
         var lines = env.keys.sorted().filter(isShellName).map { key in
             let value = env[key] ?? ""
             let expanded = value.hasPrefix(ToolCacheEnvNames.volume) ? volume + value.dropFirst(ToolCacheEnvNames.volume.count) : value
@@ -203,8 +200,8 @@ enum ToolCacheBuilderGuest {
         }
         lines += [
             "export SAND_TOOL_CACHE_VOLUME=\(shellQuoted(volume))",
-            "export RUNNER_TOOL_CACHE=\(shellQuoted(volume + "/hostedtoolcache"))",
-            "export AGENT_TOOLSDIRECTORY=\(shellQuoted(volume + "/hostedtoolcache"))",
+            "export RUNNER_TOOL_CACHE=\(shellQuoted(toolFolder))",
+            "export AGENT_TOOLSDIRECTORY=\(shellQuoted(toolFolder))",
             "export ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=\(shellQuoted(volume + "/actionarchivecache"))",
         ]
         return lines.joined(separator: "\n") + "\n" + text

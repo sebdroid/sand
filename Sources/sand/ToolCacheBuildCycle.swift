@@ -906,7 +906,7 @@ struct ToolCacheBuildCycle: Sendable {
             }
         }
         var record = pickup ?? ToolCacheBuildRecord(
-            fingerprint: target.spec.fingerprint, contentKey: prepared.contentKey, builderVM: target.builderVM, base: "", platform: ToolCacheBuildSpec.platform,
+            fingerprint: target.spec.fingerprint, contentKey: prepared.contentKey, builderVM: target.builderVM, base: "", platform: target.spec.platform.stem,
             majors: plan.majors, newImage: newImage, startedAt: prepared.startedAt, downloadSeconds: 0, buildTimeout: Int(target.spec.buildTimeout)
         )
         record.downloadSeconds += prepared.downloadSeconds
@@ -997,7 +997,7 @@ struct ToolCacheBuildCycle: Sendable {
         let now = environment.now()
         let finished = writer.record
         let suggestions = ToolCacheSuggestions.make(
-            cache: target.spec.name, env: target.spec.env, commands: target.spec.commands, mountPoint: ToolCacheBuilderGuest.volume(for: target.spec.name),
+            cache: target.spec.name, env: target.spec.env, commands: target.spec.commands, mountPoint: target.spec.platform.mountPoint(for: target.spec.name),
             report: facts.steps, checks: facts.checks
         )
         let lock = makeLock(prepared, guest: facts, suggestions: suggestions, base: base, identity: identity, now: now, record: finished, runningSeconds: writer.runningSeconds)
@@ -1566,7 +1566,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
         if let script = target.spec.script, kept["script"] == nil {
             let scriptStarted = ContinuousClock.now
-            let text = ToolCacheBuilderGuest.userScript(script, name: name, env: target.spec.env, steps: prepared.steps != nil)
+            let text = ToolCacheBuilderGuest.userScript(script, name: name, platform: target.spec.platform, env: target.spec.env, steps: prepared.steps != nil)
             // The script has no limit of its own beyond what is left of buildTimeout.
             let run = try await detached("script", as: "script", text, session: session, limit: target.spec.buildTimeout, writer: writer)
             guard run.status == 0 else {
@@ -2084,7 +2084,7 @@ struct ToolCacheBuildCycle: Sendable {
     ) -> ToolCacheLock {
         let facts = guest.report
         let spec = target.spec
-        let mountPoint = ToolCacheBuilderGuest.volume(for: spec.name)
+        let mountPoint = spec.platform.mountPoint(for: spec.name)
         let plan = prepared.plan
         var skipped = plan.skipped
         var tools: [ToolCacheLock.Tool] = []
@@ -2149,7 +2149,7 @@ struct ToolCacheBuildCycle: Sendable {
             python: python,
             script: target.spec.scriptSHA256,
             sizes: .init(hostedtoolcache: size("hostedtoolcache"), frameworks: size("Library"), actionarchivecache: size("actionarchivecache")),
-            platform: ToolCacheBuildSpec.platform,
+            platform: spec.platform.stem,
             majors: plan.majors,
             toolsets: Dictionary(uniqueKeysWithValues: plan.toolsets.map { (String($0.key), $0.value) }),
             toolCache: entries,

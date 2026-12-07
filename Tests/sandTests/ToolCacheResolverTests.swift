@@ -306,6 +306,192 @@ struct ToolCacheResolverTests {
         #expect(newer.fingerprint == first.fingerprint)
     }
 
+    @Test func aMacOSPlansContentKeyStaysAsItWas() async throws {
+        let plan = try await resolver(GitHubToolData()).resolve(spec(.init()), majors: [26, 27])
+        #expect(plan.contentKey == "cac8ebaedac6be989d6bdaf3e538c607805680d7960871b24a7d57918231cff5")
+    }
+
+    // MARK: Ubuntu
+
+    private static let ubuntuFolder = "https://raw.githubusercontent.com/actions/runner-images/\(GitHubToolData.commit)/images/ubuntu/toolsets"
+
+    private static func linuxFile(_ tool: String, _ version: String, ubuntu: String? = nil, arch: String = "arm64") -> [String: Any] {
+        let name = "\(tool)-\(version)-linux-\(ubuntu.map { "\($0)-" } ?? "")\(arch).tar.gz"
+        var file: [String: Any] = ["filename": name, "arch": arch, "platform": "linux", "download_url": "https://github.com/actions/\(tool)-versions/releases/download/\(version)/\(name)"]
+        file["platform_version"] = ubuntu
+        return file
+    }
+
+    private static func ubuntuToolset(_ version: String = "24.04") -> [[String: Any]] { [
+        ["name": "Python", "url": "https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json", "platform": "linux", "platform_version": version,
+         "arch": "arm64", "versions": ["3.12.*", "3.16.*"]],
+        ["name": "Node", "url": "https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", "platform": "linux", "arch": "arm64", "versions": ["22.*", "24.*"]],
+        ["name": "Go", "url": "https://raw.githubusercontent.com/actions/go-versions/main/versions-manifest.json", "platform": "linux", "arch": "arm64", "versions": ["1.27.*"]],
+        ["name": "Ruby", "platform_version": version, "arch": "arm64", "versions": ["3.4.*"]],
+        ["name": "PyPy", "arch": "arm64", "versions": ["3.10"]],
+    ] }
+
+    // GitHub's data with Linux builds beside the darwin ones, and an Ubuntu toolsets folder that also holds x64 files.
+    private func ubuntuData(files: [String] = ["toolset-2204.json", "toolset-2204-arm64.json", "toolset-2404.json", "toolset-2404-arm64.json"], toolset: [[String: Any]]? = nil) -> GitHubToolData {
+        let data = GitHubToolData()
+        let http = data.http
+        http.answer("https://api.github.com/repos/actions/runner-images/contents/images/ubuntu/toolsets?ref=\(GitHubToolData.commit)", json: files.map { ["name": $0] })
+        http.answer("\(Self.ubuntuFolder)/toolset-2404-arm64.json", json: ["toolcache": toolset ?? Self.ubuntuToolset()])
+        http.answer("\(Self.ubuntuFolder)/toolset-2204-arm64.json", json: ["toolcache": Self.ubuntuToolset("22.04")])
+        http.answer("https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json", json: [
+            ["version": "3.16.0-alpha.2", "files": [Self.linuxFile("python", "3.16.0-alpha.2", ubuntu: "24.04")]],
+            ["version": "3.12.10", "files": [
+                GitHubToolData.manifestFile("python", "3.12.10"), Self.linuxFile("python", "3.12.10", ubuntu: "22.04"),
+                Self.linuxFile("python", "3.12.10", ubuntu: "24.04", arch: "x64"), Self.linuxFile("python", "3.12.10", ubuntu: "24.04"),
+            ]],
+            ["version": "3.12.9", "files": [Self.linuxFile("python", "3.12.9", ubuntu: "22.04")]],
+            ["version": "3.10.11", "files": [GitHubToolData.manifestFile("python", "3.10.11")]],
+        ])
+        http.answer("https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", json: [
+            ["version": "24.23.0", "files": [GitHubToolData.manifestFile("node", "24.23.0"), Self.linuxFile("node", "24.23.0", arch: "x64"), Self.linuxFile("node", "24.23.0")]],
+            ["version": "22.23.5", "files": [GitHubToolData.manifestFile("node", "22.23.5"), Self.linuxFile("node", "22.23.5")]],
+            ["version": "20.19.0", "files": [GitHubToolData.manifestFile("node", "20.19.0")]],
+        ])
+        http.answer("https://raw.githubusercontent.com/actions/go-versions/main/versions-manifest.json", json: [
+            ["version": "1.27.4", "files": [GitHubToolData.manifestFile("go", "1.27.4"), Self.linuxFile("go", "1.27.4")]],
+        ])
+        func asset(_ name: String) -> [String: Any] {
+            ["name": name, "browser_download_url": "https://github.com/ruby/ruby-builder/releases/download/\(name.split(separator: "-").prefix(2).joined(separator: "-"))/\(name)", "size": 30]
+        }
+        http.answer("https://api.github.com/repos/ruby/ruby-builder/releases?per_page=100&page=1", json: [
+            ["tag_name": "ruby-3.4.8", "draft": false, "prerelease": false, "assets": [asset("ruby-3.4.8-darwin-arm64.tar.gz")]],
+            ["tag_name": "ruby-3.4.7", "draft": false, "prerelease": false, "assets": [
+                asset("ruby-3.4.7-darwin-arm64.tar.gz"), asset("ruby-3.4.7-ubuntu-22.04-arm64.tar.gz"), asset("ruby-3.4.7-ubuntu-24.04.tar.gz"), asset("ruby-3.4.7-ubuntu-24.04-arm64.tar.gz"),
+            ]],
+        ])
+        return data
+    }
+
+    private func ubuntuSpec(_ version: String = "24.04", _ definition: Config.ToolCacheDefinition = .init()) -> ToolCacheBuildSpec {
+        ToolCacheBuildSpec(.built("/images/cache.img", definition: definition), platform: .ubuntu(version))!
+    }
+
+    @Test func ubuntu2404ReadsItsOwnArm64ToolsetAndTheLinuxBuildsOfIt() async throws {
+        let data = ubuntuData()
+        let lines = Lines()
+        let plan = try await resolver(data, lines: lines).resolve(ubuntuSpec(), majors: [26])
+
+        #expect(plan.platform == .ubuntu("24.04"))
+        #expect(plan.toolset == "toolset-2404-arm64.json")
+        #expect(plan.toolsets.isEmpty)
+        #expect(plan.majors.isEmpty)
+        #expect(data.http.requested("\(Self.ubuntuFolder)/toolset-2404-arm64.json").count == 1)
+        #expect(data.http.requested("\(Self.ubuntuFolder)/toolset-2404.json").isEmpty)
+        #expect(data.http.requested("\(Self.ubuntuFolder)/toolset-2204").isEmpty)
+        #expect(data.http.requested("https://api.github.com/repos/actions/runner-images/contents/images/macos").isEmpty)
+        #expect(lines.all.contains("[info] tool cache build: GitHub's list at actions/runner-images@aaaaaaa (toolset-2404-arm64.json)"))
+        #expect(lines.all.contains("[info] tool cache build: GitHub's list names PyPy, which sand does not cache"))
+        #expect(versions(plan, .python) == ["3.12.10"])
+        #expect(versions(plan, .node) == ["22.23.5", "24.23.0"])
+        #expect(versions(plan, .go) == ["1.27.4"])
+        #expect(versions(plan, .ruby) == ["3.4.7"])
+        #expect(plan.tools.allSatisfy { $0.minimumOS == nil && $0.calledForBy.isEmpty })
+        #expect(plan.release?.tag == "v1.0.60")
+    }
+
+    @Test func anUbuntuToolsetFileChangesTheContentKey() async throws {
+        let plan = try await resolver(ubuntuData()).resolve(ubuntuSpec())
+        let moved = ubuntuData(files: ["toolset-2304-arm64.json"])
+        moved.http.answer("\(Self.ubuntuFolder)/toolset-2304-arm64.json", json: ["toolcache": Self.ubuntuToolset("23.04")])
+        let older = try await resolver(moved).resolve(ubuntuSpec())
+        #expect(older.toolset == "toolset-2304-arm64.json")
+        #expect(older.contentKey != plan.contentKey)
+    }
+
+    @Test func anUbuntuVersionWithoutItsOwnToolsetTakesTheNewestOlderOneWithAWarning() async throws {
+        let data = ubuntuData(files: ["toolset-2204-arm64.json", "toolset-2404-arm64.json", "toolset-2404.json", "toolset-2604-arm64.json"])
+        let lines = Lines()
+        let plan = try await resolver(data, lines: lines).resolve(ubuntuSpec("25.10"))
+        #expect(plan.toolset == "toolset-2404-arm64.json")
+        #expect(lines.all.contains("[warning] tool cache build: GitHub's list has no toolset for Ubuntu 25.10; toolset-2404-arm64.json, the newest for an older Ubuntu, is used for it"))
+        // GitHub builds Python for each Ubuntu it serves, and none for 25.10.
+        #expect(versions(plan, .python).isEmpty)
+        #expect(versions(plan, .node) == ["22.23.5", "24.23.0"])
+
+        await #expect(throws: ToolCacheResolveError.notFound("actions/runner-images has no arm64 toolset file for Ubuntu 20.04 or an older Ubuntu at aaaaaaa")) {
+            try await resolver(data).resolve(ubuntuSpec("20.04"))
+        }
+    }
+
+    @Test func anEntryWithArchAsAStringAndPlatformLinuxIsRead() async throws {
+        let node: [String: Any] = ["name": "Node", "url": "https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json", "platform": "linux", "arch": "arm64", "versions": ["24.*"]]
+        let go: [String: Any] = ["name": "Go", "url": "https://raw.githubusercontent.com/actions/go-versions/main/versions-manifest.json", "platform": "linux", "arch": ["arm64": ["versions": ["1.27.*"]]]]
+        let plan = try await resolver(ubuntuData(toolset: [node, go])).resolve(ubuntuSpec())
+        #expect(plan.tools.map(\.version) == ["24.23.0", "1.27.4"])
+
+        let x64: [String: Any] = ["name": "Node", "platform": "linux", "arch": "x64", "versions": ["24.*"]]
+        await #expect(throws: ToolCacheResolveError.unusable("toolset-2404-arm64.json at aaaaaaa has no arm64 list for Node")) {
+            try await resolver(ubuntuData(toolset: [x64])).resolve(ubuntuSpec())
+        }
+    }
+
+    @Test func anEntryForAnotherUbuntuOrPlatformIsRefused() async throws {
+        await #expect(throws: ToolCacheResolveError.unusable("toolset-2404-arm64.json at aaaaaaa names platform_version 22.04 for Python, and the file is for Ubuntu 24.04")) {
+            try await resolver(ubuntuData(toolset: Self.ubuntuToolset("22.04"))).resolve(ubuntuSpec())
+        }
+        let darwin: [String: Any] = ["name": "Node", "platform": "darwin", "arch": "arm64", "versions": ["24.*"]]
+        await #expect(throws: ToolCacheResolveError.unusable("toolset-2404-arm64.json at aaaaaaa names platform darwin for Node")) {
+            try await resolver(ubuntuData(toolset: [darwin])).resolve(ubuntuSpec())
+        }
+    }
+
+    @Test func thePythonFileOfTheImagesUbuntuIsChosenOverOtherUbuntusAndDarwin() async throws {
+        let plan = try await resolver(ubuntuData()).resolve(ubuntuSpec())
+        let python = try #require(plan.tools.first { $0.tool == .python })
+        #expect(python.url == "https://github.com/actions/python-versions/releases/download/3.12.10/python-3.12.10-linux-24.04-arm64.tar.gz")
+
+        let manifest = [ToolCacheResolver.ManifestEntry(version: "3.12.10", files: [
+            .init(filename: nil, arch: "arm64", platform: "darwin", platform_version: nil, download_url: GitHubToolData.downloadURL("python", "3.12.10")),
+            .init(filename: nil, arch: "arm64", platform: "linux", platform_version: "22.04", download_url: "https://github.com/actions/python-versions/releases/download/3.12.10/jammy.tar.gz"),
+            .init(filename: nil, arch: "arm64", platform: "linux", platform_version: "24.04", download_url: "https://github.com/actions/python-versions/releases/download/3.12.10/noble.tar.gz"),
+        ])]
+        #expect(ToolCacheResolver.pick("3.12.*", from: "defaults", tool: .python, manifest: manifest, platform: .ubuntu("24.04"))?.url.hasSuffix("/noble.tar.gz") == true)
+        #expect(ToolCacheResolver.pick("3.12.*", from: "defaults", tool: .python, manifest: manifest, platform: .ubuntu("22.04"))?.url.hasSuffix("/jammy.tar.gz") == true)
+        #expect(ToolCacheResolver.pick("3.12.*", from: "defaults", tool: .python, manifest: manifest, platform: .ubuntu("26.04")) == nil)
+        #expect(ToolCacheResolver.pick("3.12.*", from: "defaults", tool: .python, manifest: manifest)?.url == GitHubToolData.downloadURL("python", "3.12.10"))
+    }
+
+    @Test func nodeAndGoTakeTheirLinuxArm64Files() async throws {
+        let plan = try await resolver(ubuntuData()).resolve(ubuntuSpec())
+        #expect(plan.tools.filter { $0.tool == .node || $0.tool == .go }.map(\.url) == [
+            "https://github.com/actions/node-versions/releases/download/22.23.5/node-22.23.5-linux-arm64.tar.gz",
+            "https://github.com/actions/node-versions/releases/download/24.23.0/node-24.23.0-linux-arm64.tar.gz",
+            "https://github.com/actions/go-versions/releases/download/1.27.4/go-1.27.4-linux-arm64.tar.gz",
+        ])
+    }
+
+    @Test func aPatternWithNoLinuxBuildIsASkipNamingTheUbuntu() async throws {
+        let lines = Lines()
+        let plan = try await resolver(ubuntuData(), lines: lines).resolve(ubuntuSpec())
+        #expect(plan.skipped == [.init(what: "Python 3.16.*", reason: "no Ubuntu 24.04 linux/arm64 build")])
+        #expect(lines.all.contains("[warning] tool cache build: GitHub's list asks for Python 3.16.*, which has no Ubuntu 24.04 linux/arm64 build; left out"))
+
+        await #expect(throws: ToolCacheResolveError.notFound("tools.add Python 3.10.* matches no Ubuntu 24.04 linux/arm64 build GitHub publishes")) {
+            try await resolver(ubuntuData()).resolve(ubuntuSpec("24.04", .init(tools: .init(add: ["python": ["3.10.*"]]))))
+        }
+    }
+
+    @Test func ubuntuRubyAssetsMatchAndDarwinOnesDoNot() async throws {
+        func release(_ version: String, _ assets: [String]) -> ToolCacheResolver.ReleaseJSON {
+            .init(tag_name: "ruby-\(version)", draft: false, prerelease: false, published_at: nil, assets: assets.map { .init(name: $0, browser_download_url: $0, digest: nil, size: nil) })
+        }
+        let releases = [
+            release("3.4.8", ["ruby-3.4.8-darwin-arm64.tar.gz"]),
+            release("3.4.7", ["ruby-3.4.7-darwin-arm64.tar.gz", "ruby-3.4.7-ubuntu-22.04-arm64.tar.gz", "ruby-3.4.7-ubuntu-24.04.tar.gz", "ruby-3.4.7-ubuntu-24.04-arm64.tar.gz"]),
+        ]
+        #expect(ToolCacheResolver.rubyBuilds(releases, platform: .ubuntu("24.04")).map(\.asset.name) == ["ruby-3.4.7-ubuntu-24.04-arm64.tar.gz"])
+        #expect(ToolCacheResolver.rubyBuilds(releases, platform: .ubuntu("22.04")).map(\.asset.name) == ["ruby-3.4.7-ubuntu-22.04-arm64.tar.gz"])
+        #expect(ToolCacheResolver.rubyBuilds(releases).map(\.asset.name) == ["ruby-3.4.8-darwin-arm64.tar.gz", "ruby-3.4.7-darwin-arm64.tar.gz"])
+
+        let plan = try await resolver(ubuntuData()).resolve(ubuntuSpec())
+        #expect(plan.tools.first { $0.tool == .ruby }?.url == "https://github.com/ruby/ruby-builder/releases/download/ruby-3.4.7/ruby-3.4.7-ubuntu-24.04-arm64.tar.gz")
+    }
+
     // MARK: The lock file
 
     @Test func theLockFileRoundTripsAndLeavesTheFoldersModeAlone() throws {
