@@ -7,8 +7,9 @@ import Synchronization
 // proves the whole order on a throwaway clone, per guest system and network mode, before any build relies on it.
 enum ToolCacheSuspension {
     static let probePrefix = "sand-suspend-probe-"
-    // A builder's devices, which a restore needs to be the same: one extra disk and one share on the default tag.
-    static let devices = "disk=1 share=default-tag dir=1 no-audio no-graphics no-clipboard"
+    // What sand passes for a suspendable builder, which a restore needs to be the same: one extra disk, one share on the
+    // default tag, and --suspendable. Graphics, audio and the clipboard follow the base VM's config, as the probe's do.
+    static let devices = "disk=1 share=default-tag dir=1 suspendable"
     // Every pause of one build while sand serves, added up.
     static let totalLimit: TimeInterval = 86_400
 

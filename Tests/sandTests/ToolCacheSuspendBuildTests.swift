@@ -169,6 +169,10 @@ struct ToolCacheSuspendBuildTests {
         #expect(run.contains("--suspendable"))
         #expect(run.filter { $0 == "--dir" }.count == 1)
         #expect(!run.contains { $0.contains("tag=") })
+        let passed = "disk=\(run.filter { $0 == "--disk" }.count) share=default-tag dir=\(run.filter { $0 == "--dir" }.count) suspendable"
+        #expect(passed == ToolCacheSuspension.devices)
+        #expect(build.key.devices == passed)
+        #expect(rig.lines.count("[info] host.slot VM \(rig.builderVM) run options: noGraphics=true noAudio=false noClipboard=false nested=false rootDiskOpts=default suspendable=true") == 1)
     }
 
     @Test func aBuildOfSandPrepareOrOfAKeyNotProvenBootsAsBefore() async throws {
@@ -176,6 +180,8 @@ struct ToolCacheSuspendBuildTests {
         let build = SuspendBuild(rig, verdict: .unknown)
         _ = try await build.build(ToolCacheSuspendControl()).value
         #expect(rig.host.runArguments(rig.builderVM)?.contains("--suspendable") == false)
+        #expect(rig.lines.count("[info] host.slot VM \(rig.builderVM) run options: noGraphics=true noAudio=false noClipboard=false nested=false rootDiskOpts=default") == 1)
+        #expect(rig.lines.count("suspendable=true") == 0)
 
         let prepare = try CycleRig()
         _ = try await SuspendBuild(prepare).build(nil).value
