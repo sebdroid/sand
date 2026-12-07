@@ -54,9 +54,7 @@ struct Validate: ParsableCommand {
             }
         }
         if !failed {
-            let notes = unbuildable(config, detector: detector).filter { !$0.isWarning }.map { "- [info] \($0.text)" }
-                + suspensionLines(config, detector: detector).map { "- [info] \($0)" }
-            for block in [RouteTable.runnerCacheLines(config, only: only), RouteTable.toolCacheLines(config, only: only, guest: detector.guest(for:)) + notes] where !block.isEmpty {
+            for block in [RouteTable.runnerCacheLines(config, only: only), toolCacheBlock(config, detector: detector)] where !block.isEmpty {
                 print("")
                 block.forEach { print($0) }
             }
@@ -66,12 +64,22 @@ struct Validate: ParsableCommand {
         }
     }
 
-    // This Mac's memory in use outside sand's guests, or for another Mac what an idle one held in testing.
-    func issues(
-        _ config: Config, path: String, detector: GuestOSDetector, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading(),
-        stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
-    ) -> [ConfigValidationIssue] {
-        let validator = ConfigValidator(detector: detector)
+    // What each type takes, with a Linux type's platform or why it has none, then what no build can reach while this
+    // config serves and what this Mac proved about suspending builders.
+    func toolCacheBlock(
+        _ config: Config, detector: GuestOSDetector, stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+    ) -> [String] {
+        let store = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        let facts = { (source: Config.VMSource) in ImageFactsStore.key(for: source, detector: detector).flatMap { store.load($0) } }
+        let guest = { (vm: Config.VM) in detector.guest(for: vm) }
+        let notes = RouteTable.toolCacheNotes(config, only: only, guest: guest, facts: facts)
+            + unbuildable(config, detector: detector, stateDirectory: stateDirectory).filter { !$0.isWarning }.map(\.text)
+            + suspensionLines(config, detector: detector, stateDirectory: stateDirectory)
+        return RouteTable.toolCacheLines(config, only: only, guest: guest, facts: facts) + notes.map { "- [info] \($0)" }
+    }
+
+    // This Mac, or the Mac the options describe.
+    var host: HostFacts {
         var host = HostFacts.thisMac
         if let hostMemoryGb {
             host = HostFacts(physicalMb: HostFacts.mb(gb: hostMemoryGb), cores: host.cores)
@@ -79,6 +87,15 @@ struct Validate: ParsableCommand {
         if let hostCores {
             host.cores = hostCores
         }
+        return host
+    }
+
+    // This Mac's memory in use outside sand's guests, or for another Mac what an idle one held in testing.
+    func issues(
+        _ config: Config, path: String, detector: GuestOSDetector, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading(),
+        stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+    ) -> [ConfigValidationIssue] {
+        let validator = ConfigValidator(detector: detector)
         let outside = hostMemoryGb == nil ? reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) } : MemoryLimit.typicalOutsideMb
         return validator.validate(config)
             + validator.validateOnly(only, config: config)
@@ -94,7 +111,7 @@ struct Validate: ParsableCommand {
         _ config: Config, detector: GuestOSDetector, stateDirectory: URL = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
     ) -> [ToolCacheBuilds.Unbuildable] {
         ToolCacheBuilds.unbuildable(
-            config: config, only: only, guest: detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: detector, now: Date()
+            config: config, only: only, guest: detector.guest(for:), facts: ImageFactsStore.standard(stateDirectory: stateDirectory), detector: detector, host: host, now: Date()
         )
     }
 

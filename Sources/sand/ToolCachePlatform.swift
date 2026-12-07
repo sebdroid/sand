@@ -169,3 +169,37 @@ extension ImageFacts {
         return platform
     }
 }
+
+extension ToolCachePlatform {
+    // Why a Linux guest of an image boots without tool caches.
+    enum LinuxRefusal: Equatable, Sendable {
+        // No boot of the image has recorded its system and whether sudo works yet.
+        case unknown
+        case notUbuntu(id: String, version: String)
+        case noSudo
+
+        // What sand says of image `source`, with `subject` (it boots, its VMs boot) as what boots without them.
+        func reason(source: String, subject: String) -> String {
+            switch self {
+            case .unknown:
+                "sand does not know yet which Linux image \(source) is; \(subject) without tool caches until a boot of it finds out"
+            case let .notUbuntu(id, version):
+                "Linux tool caches need an Ubuntu guest, and image \(source) is \([id, version].filter { !$0.isEmpty }.joined(separator: " ")); \(subject) without them"
+            case .noSudo:
+                "image \(source) has no passwordless sudo, which a Linux guest needs to mount tool caches; \(subject) without them"
+            }
+        }
+    }
+
+    // Why a Linux guest of an image with these facts boots without tool caches, or nil when it takes the image of its
+    // Ubuntu version.
+    static func linuxRefusal(_ facts: ImageFacts?) -> LinuxRefusal? {
+        guard let facts, facts.sudo != nil, let lookup = facts.toolCachePlatform(guest: .linux) else {
+            return .unknown
+        }
+        if case let .unsupported(id, version) = lookup {
+            return .notUbuntu(id: id, version: version)
+        }
+        return facts.sudo == true ? nil : .noSudo
+    }
+}

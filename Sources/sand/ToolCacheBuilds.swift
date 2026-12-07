@@ -482,8 +482,9 @@ actor ToolCacheBuilds {
             guard case .due = targets[image]?.phase else {
                 return false
             }
-            if let name = targets[image]?.target.spec.name, never.contains("\(name) \(ToolCacheFiles(image: image).stem)") {
-                sayOnce(image, "unbuildable", .info, "\(image) is due, and no build can take a macOS slot while this config serves, so sand fetches nothing for it; sand prepare builds it while sand is stopped")
+            if let spec = targets[image]?.target.spec, never.contains("\(spec.name) \(ToolCacheFiles(image: image).stem)") {
+                let place = spec.platform == .macOS ? "no build can take a macOS slot" : "the warm runners leave its builder no room in the host budget"
+                sayOnce(image, "unbuildable", .info, "\(image) is due, and \(place) while this config serves, so sand fetches nothing for it; sand prepare builds it while sand is stopped")
                 return false
             }
             return !waitsForFacts(image)

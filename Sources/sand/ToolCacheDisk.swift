@@ -178,22 +178,11 @@ struct ToolCacheDisk: Sendable {
         guard guest(of: vm, config: config) == .linux else {
             return .macOS
         }
-        let without = "VM \(vm) boots without tool caches"
-        let source = config.source.resolvedSource
-        switch facts?.toolCachePlatform(guest: .linux) {
-        case nil:
-            logger.debug("\(without): sand does not know yet which Linux image \(source) is; this boot finds out")
+        if let refusal = ToolCachePlatform.linuxRefusal(facts) {
+            logger.log(refusal == .unknown ? .debug : .info, "VM \(vm): \(refusal.reason(source: config.source.resolvedSource, subject: "it boots"))")
             return nil
-        case let .unsupported(id, version):
-            logger.info("\(without): Linux tool caches need an Ubuntu guest, and image \(source) is \(id) \(version)")
-            return nil
-        case let .supported(platform):
-            guard facts?.sudo == true else {
-                logger.info("\(without): image \(source) has no passwordless sudo, which a Linux guest needs to mount them")
-                return nil
-            }
-            return platform
         }
+        return facts?.toolCacheImagePlatform(guest: .linux)
     }
 
     private func attach(vm: String, cache: Config.ToolCache, platform: ToolCachePlatform, implicit: Bool, config: Config.VM, facts: ImageFacts?, suspectTaken: inout Bool, logger: Logger) -> Attached? {
@@ -373,9 +362,11 @@ struct ToolCacheDisk: Sendable {
         return ("\(prefix) exists and can be cloned into \(vmsDirectory.path)", true)
     }
 
-    // Why the image cannot be a raw disk image with a GPT partition map, as `diskutil image create blank --format RAW`
-    // makes it, from its size and the 8 bytes at 512, or nil when it can be, is no file, or cannot be read.
-    static func formatProblem(image: String) -> String? {
+    // Why the image cannot be what a guest of the platform mounts, or nil when it can be, is no file, or cannot be
+    // read. For macOS that is a raw disk image with a GPT partition map, as `diskutil image create blank --format RAW`
+    // makes it, from its size and the 8 bytes at 512. For Ubuntu it is a bare ext4 file system, from the superblock's
+    // magic number, 0xEF53 in little-endian order at byte 56 of the superblock that starts at byte 1024.
+    static func formatProblem(image: String, platform: ToolCachePlatform = .macOS) -> String? {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory), !isDirectory.boolValue, let size = stamp(of: image)?.size else {
             return nil
@@ -383,45 +374,54 @@ struct ToolCacheDisk: Sendable {
         guard size % 512 == 0 else {
             return "its size, \(size) bytes, is not a whole number of 512-byte sectors"
         }
-        let noHeader = "it has no GPT header at byte 512"
-        guard size > 512 else {
-            return noHeader
+        let (offset, magic, missing) = platform == .macOS
+            ? (UInt64(512), Data("EFI PART".utf8), "it has no GPT header at byte 512")
+            : (UInt64(1_080), Data([0x53, 0xEF]), "it has no ext4 superblock magic at byte 1080")
+        guard size >= Int64(offset) + Int64(magic.count) else {
+            return missing
         }
         guard let handle = FileHandle(forReadingAtPath: image) else {
             return nil
         }
         defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: 512)) != nil, let header = try? handle.read(upToCount: 8) else {
+        guard (try? handle.seek(toOffset: offset)) != nil, let header = try? handle.read(upToCount: magic.count) else {
             return nil
         }
-        return header == Data("EFI PART".utf8) ? nil : noHeader
+        return header == magic ? nil : missing
     }
 
-    static func notADiskImage(_ problem: String, name: String) -> String {
-        "\(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no \(ToolCacheGuest.volumeName(for: name)) volume on it"
+    static func notADiskImage(_ problem: String, name: String, platform: ToolCachePlatform = .macOS) -> String {
+        guard platform == .macOS else {
+            return "\(problem), so it holds no ext4 file system, and a guest finds nothing to mount at \(ToolCacheGuest.linuxMountPoint(for: name))"
+        }
+        return "\(problem), so it is not a raw disk image with a partition map. Tart may refuse it, or a guest finds no \(ToolCacheGuest.volumeName(for: name)) volume on it"
     }
 
-    // One line per image a macOS VM uses for sand doctor, and a warning for an image that exists but cannot be
-    // cloned or does not look like a disk image. A missing image is already a validation warning.
-    func doctorReport(_ config: Config) -> (lines: [String], issues: [ConfigValidationIssue]) {
+    // One line per image a VM uses for sand doctor, and a warning for an image that exists but cannot be cloned or does
+    // not look like what its guests mount. A missing image is already a validation warning. A Linux VM's image is the
+    // one of the Ubuntu its facts name, so it is known once a boot of its image recorded them.
+    func doctorReport(_ config: Config, facts: ImageFactsStore? = nil) -> (lines: [String], issues: [ConfigValidationIssue]) {
         var lines: [String] = []
         var issues: [ConfigValidationIssue] = []
-        let vms = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).filter { detector.guest(for: $0) != .linux }
         var seen = Set<String>()
-        let caches = vms.flatMap(\.resolvedToolCaches).filter { seen.insert($0.image).inserted }
+        let images = (config.runners.map(\.vm) + config.resolvedRunnerTypes.compactMap(\.vm)).flatMap { vm -> [(cache: Config.ToolCache, platform: ToolCachePlatform, image: String)] in
+            guard let platform = ToolCacheBuilds.platform(of: vm, guest: detector.guest(for: vm), facts: facts, detector: detector) else {
+                return []
+            }
+            return vm.resolvedToolCaches.compactMap { cache in cache.image(for: platform).map { (cache, platform, $0) } }
+        }.filter { seen.insert($0.image).inserted }
         // An image sand builds and has not built yet gets its line from the builder's report.
-        for cache in caches where !(cache.builds && !FileManager.default.fileExists(atPath: cache.image)) {
-            let image = cache.image
+        for (cache, platform, image) in images where !(cache.builds && !FileManager.default.fileExists(atPath: image)) {
             let (line, cloneable) = doctorLine(image: image)
             lines.append(line)
             if !cloneable, FileManager.default.fileExists(atPath: image) {
-                issues.append(.init(severity: .warning, message: "\(line); macOS VMs boot without the tool cache."))
+                issues.append(.init(severity: .warning, message: "\(line); \(platform.title) VMs boot without the tool cache."))
             }
-            if let problem = Self.formatProblem(image: image) {
+            if let problem = Self.formatProblem(image: image, platform: platform) {
                 let remedy = cache.builds
                     ? "delete it, and sand builds it again"
                     : "make it with diskutil image create blank --format RAW as How sand works describes"
-                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem, name: cache.name)); \(remedy)."))
+                issues.append(.init(severity: .warning, message: "tool cache image \(image): \(Self.notADiskImage(problem, name: cache.name, platform: platform)); \(remedy)."))
             }
         }
         return (lines, issues)

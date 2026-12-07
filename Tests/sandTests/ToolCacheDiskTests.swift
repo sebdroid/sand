@@ -217,7 +217,7 @@ struct ToolCacheDiskTests {
         #expect(failing.prepare(vm: "slot", config: h.vm(guest: "linux"), logger: h.logger).isEmpty)
         #expect(calls.value == 0)
         #expect(h.lines.lines.count == 3)
-        #expect(h.lines.count("[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out") == 3)
+        #expect(h.lines.count("[debug] host.slot VM slot: sand does not know yet which Linux image golden is; it boots without tool caches until a boot of it finds out") == 3)
     }
 
     @Test func aVMWhoseOwnConfigSaysLinuxGetsNoCloneAndNoLineAboveDebug() throws {
@@ -227,7 +227,7 @@ struct ToolCacheDiskTests {
 
         #expect(h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger).isEmpty)
         #expect(!h.exists(h.clone("slot")))
-        #expect(h.lines.lines == h.lines.lines.filter { $0.contains("[debug] host.slot VM slot boots without tool caches: ") })
+        #expect(h.lines.lines == h.lines.lines.filter { $0.contains("[debug] host.slot VM slot: ") && $0.contains(" boots without tool caches ") })
         #expect(h.lines.lines.count == 1)
     }
 
@@ -498,10 +498,11 @@ struct ToolCacheDiskTests {
     }
 
     @Test(arguments: [
-        (nil as ImageFacts?, "[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out"),
-        (ImageFacts(os: "debian 12", sudo: true), "[info] host.slot VM slot boots without tool caches: Linux tool caches need an Ubuntu guest, and image golden is debian 12"),
-        (ImageFacts(os: "ubuntu 24.04", sudo: false), "[info] host.slot VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
-        (ImageFacts(os: "ubuntu 24.04"), "[info] host.slot VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
+        (nil as ImageFacts?, "[debug] host.slot VM slot: sand does not know yet which Linux image golden is; it boots without tool caches until a boot of it finds out"),
+        (ImageFacts(os: "debian 12", sudo: true), "[info] host.slot VM slot: Linux tool caches need an Ubuntu guest, and image golden is debian 12; it boots without them"),
+        (ImageFacts(os: "arch", sudo: true), "[info] host.slot VM slot: Linux tool caches need an Ubuntu guest, and image golden is arch; it boots without them"),
+        (ImageFacts(os: "ubuntu 24.04", sudo: false), "[info] host.slot VM slot: image golden has no passwordless sudo, which a Linux guest needs to mount tool caches; it boots without them"),
+        (ImageFacts(os: "ubuntu 24.04"), "[debug] host.slot VM slot: sand does not know yet which Linux image golden is; it boots without tool caches until a boot of it finds out"),
     ])
     func aLinuxImageThatIsNotKnownToBeUbuntuWithSudoGetsNoCacheAndOneLine(facts: ImageFacts?, line: String) throws {
         let h = try ToolCacheHost()
@@ -620,7 +621,7 @@ struct ToolCacheDiskTests {
         #expect(host.runArguments("slot")?.contains("--disk") == false)
         #expect(!cloned.withLock { $0 })
         #expect(h.lines.count("tool cache") == 1)
-        #expect(h.lines.count("[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out") == 1)
+        #expect(h.lines.count("[debug] host.slot VM slot: sand does not know yet which Linux image golden is; it boots without tool caches until a boot of it finds out") == 1)
     }
 
     @Test(arguments: [false, true])

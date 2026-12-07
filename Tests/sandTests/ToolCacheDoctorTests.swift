@@ -340,16 +340,143 @@ struct ToolCacheDoctorTests {
             """, suffix: ".yml").path)
         let line = { (path: String) in "tool caches: \(path) belongs to no tool cache in this config; sand neither uses nor deletes it" }
 
-        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: oldDefault.path) == [
+        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: oldDefault.path, guest: { $0.guestOverride }, facts: { _ in nil }) == [
             line(tools.appendingPathComponent("gone").path),
             line(tools.appendingPathComponent("macos-arm64.img").path),
             line(oldDefault.appendingPathComponent("macos-arm64.downloads").path),
             line(oldDefault.appendingPathComponent("macos-arm64.img").path),
             line(oldDefault.appendingPathComponent("macos-arm64.lock.json").path),
         ])
-        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: tools.path) == [
+        #expect(ToolCacheDoctor.unownedLines(config, oldDefaultRoot: tools.path, guest: { $0.guestOverride }, facts: { _ in nil }) == [
             line(tools.appendingPathComponent("gone").path),
             line(tools.appendingPathComponent("macos-arm64.img").path),
         ])
+    }
+
+    // MARK: Linux
+
+    // A warm runners entry of noble, the rig's Ubuntu 24.04 image, that takes github, with noble's facts where doctor
+    // reads them.
+    private func linuxReport(_ rig: CycleRig, os: String? = "ubuntu 24.04", sudo: Bool? = true, hostOSBuild: String = "25A1") throws -> (lines: [String], issues: [ConfigValidationIssue]) {
+        try rig.serveUbuntu(os: os, sudo: sudo)
+        try rig.copyFacts(of: CycleRig.noble, to: rig.root.deletingLastPathComponent())
+        let doctor = ToolCacheDoctor(
+            disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), hostOSBuild: hostOSBuild), stateDirectory: rig.root.deletingLastPathComponent(),
+            capacity: { _ in 1_000_000_000_000 }
+        )
+        return doctor.report(try linuxConfig(rig))
+    }
+
+    private func linuxConfig(_ rig: CycleRig) throws -> Config {
+        try Config.load(path: writeTempFile(contents: """
+            \(rig.hostCaches)
+            runners:
+              - name: u1
+                vm: { source: { type: local, name: noble }, guest: linux, toolCaches: [github] }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            """).path)
+    }
+
+    @Test func aLinuxImageNotBuiltYetSaysWhenItWillBe() throws {
+        let rig = try CycleRig()
+        #expect(try linuxReport(rig).lines == ["tool cache image \(rig.ubuntuImage): \(ToolCacheDoctor.notBuiltYet(onDemand: false, platform: .ubuntu("24.04")))"])
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up and no other build or facts boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up, no job sand could boot a Linux VM for is queued and no other build or facts boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
+    }
+
+    @Test func aBuiltLinuxImageSaysWhatIsOnItAndWhatJobsGet() throws {
+        let rig = try CycleRig()
+        try rig.builtUbuntu()
+        #expect(try linuxReport(rig).lines == [
+            "tool cache image \(rig.ubuntuImage): built 1970-01-12T13:46:40Z from github: Node 24.23.0; action archives v1.0.60; next refresh check 1970-01-19T13:46:40Z",
+        ])
+    }
+
+    @Test func aLinuxBuildThatWaitsForItsBuilderWaitsForRoomInTheHostBudget() throws {
+        let rig = try CycleRig()
+        guard case .held(let held) = ToolCacheGuard.acquire(root: rig.root, image: rig.ubuntuImage, now: Date(timeIntervalSince1970: 1_000)) else {
+            throw CancellationError()
+        }
+        defer { held.release() }
+        #expect(try linuxReport(rig).lines.first == "tool cache image \(rig.ubuntuImage): pid \(getpid()) holds it since 1970-01-01T00:16:40Z for a build whose builder has not started: it fetches what to install, or waits for an idle moment with room in the host budget")
+    }
+
+    enum Facts: String, CaseIterable, Sendable {
+        case unknown, debian, noSudo
+    }
+
+    // A Linux image with no platform gets no line per cache, only the reason its VMs boot without them.
+    @Test(arguments: Facts.allCases)
+    func aLinuxImageWithNoPlatformSaysWhyItsVMsBootWithoutCaches(facts: Facts) throws {
+        let rig = try CycleRig()
+        let (os, sudo, line): (String?, Bool?, String) = switch facts {
+        case .unknown:
+            (nil, nil, "sand does not know yet which Linux image noble is; its VMs boot without tool caches until a boot of it finds out")
+        case .debian:
+            ("debian 12", true, "Linux tool caches need an Ubuntu guest, and image noble is debian 12; its VMs boot without them")
+        case .noSudo:
+            ("ubuntu 24.04", false, "image noble has no passwordless sudo, which a Linux guest needs to mount tool caches; its VMs boot without them")
+        }
+        #expect(try linuxReport(rig, os: os, sudo: sudo).lines == ["tool caches: \(line)"])
+    }
+
+    // The failure is kept for the image file and this Mac's macOS build as they were, so another build of either clears it.
+    @Test func aCacheImageThatDidNotMountInAnImageIsNamedWhileItHolds() throws {
+        let rig = try CycleRig()
+        try rig.builtUbuntu()
+        try rig.serveUbuntu()
+        let stamp = try #require(ToolCacheDisk.stamp(of: rig.ubuntuImage))
+        let key = try #require(ImageFactsStore.key(for: CycleRig.noble, detector: GuestOSDetector(tartHome: rig.tartHome)))
+        _ = rig.facts.update(key) { $0.toolCacheMount = [rig.ubuntuImage: .init(result: "no disk with the UUID 6f1c2a7e appeared within 30s", image: stamp, hostOSBuild: "25A1")] }
+        try rig.copyFacts(of: CycleRig.noble, to: rig.root.deletingLastPathComponent())
+        let doctor = { (build: String) in
+            ToolCacheDoctor(
+                disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), hostOSBuild: build), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }
+            ).report(try self.linuxConfig(rig)).lines
+        }
+        #expect(try doctor("25A1").last == "tool cache image \(rig.ubuntuImage): did not mount in VMs of image noble (no disk with the UUID 6f1c2a7e appeared within 30s); they boot without it until the image, the cache or this Mac's macOS changes")
+        #expect(try doctor("25B1").count == 1)
+    }
+
+    @Test func aLinuxImageWithoutTheExt4MagicIsAWarning() throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let state = rig.root.deletingLastPathComponent()
+        try rig.copyFacts(of: CycleRig.noble, to: state)
+        let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), volume: { _ in 1 })
+        try Data(count: 4_096).write(to: URL(fileURLWithPath: rig.ubuntuImage))
+        let report = { disk.doctorReport(try self.linuxConfig(rig), facts: .standard(stateDirectory: state)) }
+
+        #expect(try report().issues.map(\.message).filter { $0.contains("ext4") } == [
+            "tool cache image \(rig.ubuntuImage): it has no ext4 superblock magic at byte 1080, so it holds no ext4 file system, and a guest finds nothing to mount at /mnt/sand-tool-cache/github; delete it, and sand builds it again.",
+        ])
+        var bytes = Data(count: 4_096)
+        bytes[1_080] = 0x53
+        bytes[1_081] = 0xEF
+        try bytes.write(to: URL(fileURLWithPath: rig.ubuntuImage))
+        #expect(try report().issues.map(\.message).filter { $0.contains("ext4") }.isEmpty)
+        #expect(try report().lines.first?.hasPrefix("tool cache image \(rig.ubuntuImage): exists") == true)
+    }
+
+    // An image for an Ubuntu version no Linux VM taking the cache runs stays on disk until the operator removes it.
+    @Test func aLinuxImageNoServedUbuntuTakesIsListed() throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        let folder = (rig.ubuntuImage as NSString).deletingLastPathComponent
+        for name in ["linux-arm64-ubuntu22.04.img", "linux-arm64-ubuntu24.04.img", "linux-arm64-ubuntu22.04.img.lock.json"] {
+            try Data().write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+        }
+        let config = try linuxConfig(rig)
+        let detector = GuestOSDetector(tartHome: rig.tartHome)
+        let lines = {
+            ToolCacheDoctor.unownedLines(
+                config, oldDefaultRoot: rig.toolsRoot, guest: { $0.guestOverride },
+                facts: { source in ImageFactsStore.key(for: source, detector: detector).flatMap { rig.facts.load($0) } }
+            )
+        }
+
+        #expect(lines() == ["tool caches: \(folder)/linux-arm64-ubuntu22.04.img is the image of github for Ubuntu 22.04, which no Linux VM that takes github runs; sand neither uses nor deletes it"])
+        try rig.serveUbuntu(os: nil, sudo: nil)
+        #expect(lines().isEmpty)
     }
 }

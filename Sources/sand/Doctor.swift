@@ -108,19 +108,18 @@ struct Doctor: AsyncParsableCommand {
         var keys = GitHubAppKeys()
         if let config = loaded.config {
             await Self.hostLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
-            let toolCache = toolCacheDisk.doctorReport(config)
+            let detector = toolCacheDisk.detector
+            let stateDirectory = jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+            let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+            let toolCache = toolCacheDisk.doctorReport(config, facts: facts)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
-            let detector = toolCacheDisk.detector
             let reserve = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)?.limit.reserveBytes ?? 0
-            let builds = ToolCacheDoctor(
-                disk: toolCacheDisk,
-                stateDirectory: jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser),
-                diskReserve: Int64(reserve),
-                tartVersion: tartVersion
-            ).report(config)
+            let builds = ToolCacheDoctor(disk: toolCacheDisk, stateDirectory: stateDirectory, diskReserve: Int64(reserve), tartVersion: tartVersion).report(config)
             builds.lines.forEach { report("- \($0)") }
-            ToolCacheDoctor.unownedLines(config).forEach { report("- \($0)") }
+            ToolCacheDoctor.unownedLines(
+                config, guest: { detector.guest(for: $0) }, facts: { source in ImageFactsStore.key(for: source, detector: detector).flatMap { facts.load($0) } }
+            ).forEach { report("- \($0)") }
             issues += builds.issues
             let checked = await checkAppKeys(config, validationIssues: issues, report: report)
             issues += checked.issues

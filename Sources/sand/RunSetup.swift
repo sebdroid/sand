@@ -328,7 +328,7 @@ struct RunSetup: Sendable {
                     ),
                     logger: makeLogger("sand.tool-cache")
                 ),
-                stateDirectory: stateDirectory
+                stateDirectory: stateDirectory, host: hostFacts
             )
         }
         // A config that builds no tool cache still removes what an earlier one left, a suspended builder included.
@@ -555,6 +555,7 @@ struct RunSetup: Sendable {
         credentials: GitHubCredentialCache,
         environment: ToolCacheBuildEnvironment,
         stateDirectory: URL,
+        host: HostFacts,
         mode: ToolCacheBuilds.Mode = .serve
     ) -> ToolCacheBuilds? {
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
@@ -576,7 +577,7 @@ struct RunSetup: Sendable {
             return nil
         }
         return ToolCacheBuilds(targets: targets, source: source, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {
-            ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: facts, detector: detector, now: environment.now())
+            ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: facts, detector: detector, host: host, now: environment.now())
         }, mode: mode)
     }
 

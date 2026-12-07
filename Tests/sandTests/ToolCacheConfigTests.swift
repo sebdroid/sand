@@ -224,8 +224,10 @@ struct ToolCacheConfigTests {
         ])
     }
 
-    @Test func aLinuxOnlyHostSaysNothingAboutGithub() throws {
+    // A Linux type takes github by default, and boots without it until a boot of its image records Ubuntu and sudo.
+    @Test func aLinuxOnlyHostShowsWhatItsTypeTakesAndWhyItBootsWithoutThem() throws {
         let yaml = """
+            host: { caches: { tools: \(tools) } }
             runnerTypes:
               - { name: ubuntu, maxRunners: 2, vm: { source: { type: local, name: noble }, guest: linux } }
             github:
@@ -233,8 +235,70 @@ struct ToolCacheConfigTests {
             """
         let config = try load(yaml)
         #expect(try issues(yaml) == [])
-        #expect(RouteTable.toolCacheLines(config, guest: { $0.guestOverride }) == [])
+        #expect(RouteTable.toolCacheLines(config, guest: { $0.guestOverride }) == [
+            "Tool caches: \(tools)",
+            "  ubuntu  github; boots without them",
+            "Each tool cache:",
+            "  github  built by sand, buildTimeout 90m",
+        ])
+        #expect(RouteTable.toolCacheNotes(config, guest: { $0.guestOverride }, facts: { _ in nil }) == [
+            "runner type ubuntu: sand does not know yet which Linux image noble is; it boots without tool caches until a boot of it finds out",
+        ])
         #expect(try messages(self.yaml(caches: "  android: { script: echo }\n", linux: ", toolCaches: [android]"), .warning) == [])
+        let none = try load(yaml.replacingOccurrences(of: "guest: linux }", with: "guest: linux, toolCaches: [] }"))
+        #expect(RouteTable.toolCacheLines(none, guest: { $0.guestOverride }) == [])
+        #expect(RouteTable.toolCacheNotes(none, guest: { $0.guestOverride }, facts: { _ in nil }) == [])
+    }
+
+    enum LinuxFacts: String, CaseIterable, Sendable {
+        case ubuntu, debian, noSudo
+    }
+
+    @Test(arguments: LinuxFacts.allCases)
+    func aLinuxTypesRowNamesItsUbuntuOrANoteSaysWhyItHasNone(facts: LinuxFacts) throws {
+        let config = try load(yaml(mac: "toolCaches: [github]"))
+        let recorded: ImageFacts = switch facts {
+        case .ubuntu: ImageFacts(os: "ubuntu 24.04", sudo: true)
+        case .debian: ImageFacts(os: "debian 12", sudo: true)
+        case .noSudo: ImageFacts(os: "ubuntu 24.04", sudo: false)
+        }
+        let lookup = { (source: Config.VMSource) in source.resolvedSource == "noble" ? recorded : nil }
+        let row = RouteTable.toolCacheLines(config, guest: { $0.guestOverride }, facts: lookup).first { $0.hasPrefix("  ubuntu") }
+        let notes = RouteTable.toolCacheNotes(config, guest: { $0.guestOverride }, facts: lookup)
+        switch facts {
+        case .ubuntu:
+            #expect(row == "  ubuntu  github; Ubuntu 24.04 image")
+            #expect(notes.isEmpty)
+        case .debian:
+            #expect(row == "  ubuntu  github; boots without them")
+            #expect(notes == ["runner type ubuntu: Linux tool caches need an Ubuntu guest, and image noble is debian 12; it boots without them"])
+        case .noSudo:
+            #expect(row == "  ubuntu  github; boots without them")
+            #expect(notes == ["runner type ubuntu: image noble has no passwordless sudo, which a Linux guest needs to mount tool caches; it boots without them"])
+        }
+    }
+
+    // validate reads the facts boots recorded from sand's state folder, as sand run and sand doctor do.
+    @Test func validatesToolCacheBlockReadsTheFactsFiles() throws {
+        let tart = try TemporaryFolders.make("tart")
+        let folder = tart.appendingPathComponent("vms/noble")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{\"os\":\"linux\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        let detector = GuestOSDetector(tartHome: tart)
+        let state = try TemporaryFolders.make("state")
+        let source = Config.VMSource(type: .local, image: nil, name: "noble")
+        _ = ImageFactsStore.standard(stateDirectory: state).update(try #require(ImageFactsStore.key(for: source, detector: detector))) { $0.os = "debian 12"; $0.sudo = true }
+        let path = try writeTempFile(contents: yaml(mac: "toolCaches: [github]"), suffix: ".yml").path
+
+        #expect(try Validate.parse(["--config", path]).toolCacheBlock(try load(yaml(mac: "toolCaches: [github]")), detector: detector, stateDirectory: state) == [
+            "Tool caches: \(tools)",
+            "  mac     github",
+            "  legacy  github",
+            "  ubuntu  github; boots without them",
+            "Each tool cache:",
+            "  github  built by sand, buildTimeout 90m",
+            "- [info] runner type ubuntu: Linux tool caches need an Ubuntu guest, and image noble is debian 12; it boots without them",
+        ])
     }
 
     @Test func aScriptTakenByMacOSAndLinuxTypesIsAWarning() throws {
@@ -247,14 +311,26 @@ struct ToolCacheConfigTests {
     @Test func aHandMadeImageTakenByALinuxTypeIsAWarning() throws {
         let image = try TemporaryFolders.make("hand").appendingPathComponent("tools.img")
         try Data().write(to: image)
-        #expect(try messages(yaml(caches: "  tools: { image: \(image.path) }\n", mac: "toolCaches: [tools]", linux: ", toolCaches: [tools]"), .warning) == [
+        let written = yaml(caches: "  tools: { image: \(image.path) }\n", mac: "toolCaches: [tools]", linux: ", toolCaches: [tools]")
+        #expect(try messages(written, .warning) == [
             "toolCaches.tools.image is a macOS disk, so runner type ubuntu boots without it; a Linux type takes only a cache sand builds."
         ])
+        // Its row says so too, whatever Ubuntu the image runs.
+        let ubuntu = { (_: Config.VMSource) in ImageFacts(os: "ubuntu 24.04", sudo: true) }
+        let row = RouteTable.toolCacheLines(try load(written), guest: { $0.guestOverride }, facts: ubuntu).first { $0.hasPrefix("  ubuntu") }
+        #expect(row == "  ubuntu  tools; leaves out github; boots without them")
+    }
+
+    // A rolling distribution has no VERSION_ID, which the line leaves out.
+    @Test func aLinuxImageWithoutAVersionIsNamedByItsIDAlone() throws {
+        let config = try load(yaml(mac: "toolCaches: [github]"))
+        let notes = RouteTable.toolCacheNotes(config, guest: { $0.guestOverride }, facts: { _ in ImageFacts(os: "arch", sudo: true) })
+        #expect(notes == ["runner type ubuntu: Linux tool caches need an Ubuntu guest, and image noble is arch; it boots without them"])
     }
 
     @Test func aWrittenCacheNoTypeTakesIsAWarningButTheUnwrittenGithubIsNot() throws {
         #expect(try messages(yaml(caches: "  legacy: { tools: { add: { node: [\"20.*\"] } } }\n"), .warning) == [
-            "toolCaches.legacy is used by no macOS runner type; sand never builds it."
+            "toolCaches.legacy is used by no runner type; sand never builds it."
         ])
         #expect(try messages(yaml(defaults: ", toolCaches: []"), .warning) == [])
     }
@@ -305,6 +381,7 @@ struct ToolCacheConfigTests {
             "Tool caches: \(tools)",
             "  mac     github, dotnet",
             "  legacy  dotnet; leaves out github",
+            "  ubuntu  github; boots without them",
             "Each tool cache:",
             "  github  built by sand, buildTimeout 90m",
             "  dotnet  built by sand, buildTimeout 2h; env DOTNET_CHECK_LATEST, DOTNET_ROOT; commands dotnet",

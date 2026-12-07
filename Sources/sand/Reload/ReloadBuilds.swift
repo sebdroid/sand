@@ -66,7 +66,7 @@ struct ToolCacheReloadBuilds: ReloadBuilds {
         guard let detector, let builder = (vms + warm).map(\.vm).first(where: { $0.source.resolvedSource == base && guest($0) == .linux }) else {
             return false
         }
-        return ToolCacheBuilds.warmLeavesNoBudget(config: config, only: only, detector: detector, host: host, builder: builder)
+        return ToolCacheBuilds.builderShortfall(config: config, only: only, detector: detector, host: host, builder: builder) != nil
     }
 
     func suspend() async -> ToolCacheSuspendControl.Answer {
