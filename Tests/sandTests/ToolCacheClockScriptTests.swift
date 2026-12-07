@@ -3,9 +3,10 @@ import Testing
 @testable import sand
 
 /// The clock texts sand sends after a resume, run under /bin/zsh and /bin/sh with stand-ins that set nothing: sudo runs
-/// its command (after a wait, or refuses), date records the value it would set and this Mac's time when it would set
-/// it, and sleep records how long it would wait. The guest's own clock is this Mac's, which the texts only read. Every
-/// check compares the value with the moment of the set, so a busy Mac that starts the shell late changes nothing.
+/// its command (after a wait, or refuses) and records this Mac's time when it does, date records the value it would set
+/// and this Mac's time when it would set it, and sleep records how long it would wait. The guest's own clock is this
+/// Mac's, which the texts only read. Every check compares the value with moments the stand-ins recorded, so a busy Mac
+/// that starts a process late changes nothing.
 private struct ClockRig {
     let folder: URL
     let bin: URL
@@ -18,6 +19,7 @@ private struct ClockRig {
             #!/bin/sh
             [ -n "${SUDO_WAIT:-}" ] && /bin/sleep "$SUDO_WAIT"
             [ "${SUDO_REFUSE:-}" = 1 ] && exit 1
+            /usr/bin/perl -MTime::HiRes=time -e 'printf "%.6f\\n", time' >> "\(folder.path)/root"
             shift
             exec "$@"
             """)
@@ -65,6 +67,11 @@ private struct ClockRig {
 
     var slept: [Double] {
         lines("slept").compactMap(Double.init)
+    }
+
+    // This Mac's time when sudo started the root part, which reads the guest's clock after it.
+    var rootStarted: [Double] {
+        lines("root").compactMap(Double.init)
     }
 
     private func lines(_ name: String) -> [String] {
@@ -115,7 +122,8 @@ struct ToolCacheClockScriptTests {
     }
 
     // A command that starts 5 s after the Mac's clock was read sets the clock 5 s behind in the at form; add works out
-    // its difference in the guest at the moment of the set, so it is never late.
+    // its difference in the guest at the moment of the set, so it is never late. The guest's clock is read between the
+    // start of the root part and the set, and macOS sets the next whole second after it.
     @Test(arguments: [GuestOS.macos, .linux])
     func atStartedLateSetsTheClockBehindAndAddSetsTheRightTime(platform: GuestOS) async throws {
         let late = try ClockRig()
@@ -124,15 +132,18 @@ struct ToolCacheClockScriptTests {
         let behind = try #require(late.set.first)
         #expect(behind.value - behind.at <= -3.9 && behind.value - behind.at >= -5 - (behind.at - before) - 1)
 
+        let rounding = platform == .macos ? 1 : 0.001
         let added = try ClockRig()
         _ = try await added.run(platform, "add", "0.000")
         let right = try #require(added.set.first)
-        #expect(right.value - right.at >= -0.5 && right.value - right.at <= 1.5)
+        let rightRead = try #require(added.rootStarted.first)
+        #expect(right.value >= rightRead - 0.001 && right.value <= right.at + rounding)
 
         let back = try ClockRig()
         _ = try await back.run(platform, "add", "-10.000")
         let moved = try #require(back.set.first)
-        #expect(moved.value - moved.at >= -10.5 && moved.value - moved.at <= -8.5)
+        let movedRead = try #require(back.rootStarted.first)
+        #expect(moved.value + 10 >= movedRead - 0.001 && moved.value + 10 <= moved.at + rounding)
     }
 
     @Test(arguments: [GuestOS.macos, .linux])
