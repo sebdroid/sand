@@ -19,7 +19,8 @@ import Testing
         let workflow = try Self.read(".github/workflows/release.yml")
 
         #expect(try Self.asset() == "sand-macos-arm64")
-        #expect(workflow.contains("gh release upload \"${TAG}\" \"dist/${ASSET}\" --clobber"))
+        #expect(workflow.contains("gh release create \"${TAG}\" \"dist/${ASSET}\" --target \"${GITHUB_SHA}\""))
+        #expect(!workflow.contains("--clobber"))
         #expect(!workflow.contains("tar ") && !workflow.contains(".tar.gz") && !workflow.contains("${ASSET}.sha256"))
         #expect(workflow.contains("echo \"${SHA256}  dist/${ASSET}\" | sha256sum -c -"))
         #expect(workflow.contains(">> \"$GITHUB_STEP_SUMMARY\""))
