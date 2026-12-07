@@ -175,6 +175,7 @@ final class FakeSetup: RunningSetup, Sendable {
     let appKeys: GitHubAppKeys
     let scriptInputs: ScriptInputs
     let parks: TypeParks?
+    let parkFile: ParkFile?
 
     init(
         number: Int,
@@ -185,9 +186,11 @@ final class FakeSetup: RunningSetup, Sendable {
         stopHeld: Bool = false,
         keys: GitHubAppKeys = GitHubAppKeys(),
         secrets: ScriptInputs = ScriptInputs(),
-        parks: TypeParks? = nil
+        parks: TypeParks? = nil,
+        parkFile: ParkFile? = nil
     ) {
         self.number = number
+        self.parkFile = parkFile
         appKeys = keys
         scriptInputs = secrets
         self.parks = parks
@@ -244,5 +247,6 @@ final class FakeSetup: RunningSetup, Sendable {
 
     func close() {
         log.append("close \(number)")
+        parkFile?.close()
     }
 }

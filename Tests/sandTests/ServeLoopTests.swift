@@ -53,6 +53,7 @@ private final class LoopFixture: Sendable {
         keys: GitHubAppKeys = GitHubAppKeys(),
         secrets: ScriptInputs = ScriptInputs(),
         parks: TypeParks? = nil,
+        parkFile: ParkFile? = nil,
         serveLock: Int32? = nil
     ) -> ServeLoop {
         ServeLoop(
@@ -63,7 +64,9 @@ private final class LoopFixture: Sendable {
                     throw CommandFailure(problems: ["runner slot: provisioner.config.privateKeyCommand: /bin/sh was stopped because sand is shutting down"])
                 }
                 let setup = setups.withLock { all -> FakeSetup in
-                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets, parks: parks)
+                    let setup = FakeSetup(number: all.count + 1, config: config, carriedRuns: runs, log: log, stopHangs: stopHangs && all.isEmpty, stopHeld: stopHeld && all.isEmpty, keys: keys, secrets: secrets, parks: parks,
+                        parkFile: all.isEmpty ? parkFile : nil
+                    )
                     all.append(setup)
                     return setup
                 }
@@ -89,6 +92,14 @@ private final class LoopFixture: Sendable {
             drainFinished: { [self] in drainsFinished.withLock { $0 += 1 } },
             logger: Logger(label: "sand.reload", minimumLevel: .debug, sink: lines.sink)
         )
+    }
+
+    // The file a run writes once a unit is parked until a reload.
+    func parkedFile() throws -> ParkFile {
+        let file = ParkFile(stateDirectory: directory, pid: 4242)
+        try file.write([.runner("slot"): Park(failures: 1, lastVM: "slot", lastError: "provisioner failed", since: Date(), until: nil, untilDate: nil)])
+        #expect(FileManager.default.fileExists(atPath: file.url.path))
+        return file
     }
 
     func setup(_ number: Int) -> FakeSetup? {
@@ -152,6 +163,7 @@ struct ServeLoopTests {
         try await f.waitFor("the second setup") { f.setup(2) != nil }
         let order = ["make 1", "restart stop 1", "close 1", "replace", "make 2"].map { f.log.first($0) ?? -1 }
         #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
+        #expect(f.log.count("close 1") == 1)
 
         let call = try #require(f.replacer.all.first)
         #expect(call.path == "/usr/local/bin/sand")
@@ -751,6 +763,74 @@ struct ServeLoopTests {
         try await f.waitFor("the first setup") { f.setup(1) != nil }
         f.setup(1)?.finished.open()
         try await running.value
+        #expect(f.setup(2) == nil)
+    }
+
+    // With stopAfter the work ends by itself: exit 1 when a unit is parked until a reload, 0 when every count is used.
+    @Test(arguments: [true, false])
+    func aBoundedRunThatEndsByItselfClosesTheSetupAndLeavesNoParkFile(parked: Bool) async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        f.setup(1)?.fails.withLock { $0 = parked }
+        f.setup(1)?.finished.open()
+
+        if parked {
+            await #expect(throws: ExitCode(EXIT_FAILURE)) { try await running.value }
+        } else {
+            try await running.value
+        }
+        #expect(f.log.count("close 1") == 1)
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
+        #expect(f.shutdownWaits.withLock { $0 } == 1)
+    }
+
+    // The signal handler exits once the stop action returns, so that action closes the setup after the runners stop.
+    @Test func aSignalStopClosesTheSetupOnceAfterItsRunnersStop() async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil && f.ticks.waiting > 0 }
+
+        await f.current.stop()
+        let order = ["stop 1", "close 1"].map { f.log.first($0) ?? -1 }
+        #expect(order == order.sorted() && !order.contains(-1), "\(f.log.entries)")
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
+        await #expect(throws: CancellationError.self) { try await running.value }
+        #expect(f.log.count("close 1") == 1)
+    }
+
+    @Test func aSignalAfterTheWorkEndedFindsTheSetupClosedOnce() async throws {
+        let f = try LoopFixture()
+        let loop = f.loop()
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.second), carriedRuns: [:]) }
+        try await f.waitFor("the first setup") { f.setup(1) != nil }
+        f.setup(1)?.finished.open()
+        try await running.value
+
+        await f.current.stop()
+        #expect(await !f.current.cutOffJobs)
+        #expect(f.log.count("stop 1") == 0)
+        #expect(f.log.count("close 1") == 1)
+    }
+
+    @Test func aSignalDuringTheReloadsRestartClosesTheSetupOnceAndStartsNoSecond() async throws {
+        let f = try LoopFixture()
+        let file = try f.parkedFile()
+        let loop = f.loop(replacement: .shutdownUnderway, stopHeld: true, parkFile: file)
+        let running = Task { try await loop.run(config: ReloadSamples.config(ReloadSamples.first), carriedRuns: [:]) }
+        try await f.reload()
+        try await f.waitFor("the restart's stop") { f.log.count("restart stop 1") == 1 }
+
+        let signal = Task { await f.current.stop() }
+        f.setup(1)?.stopGate.open()
+        await signal.value
+        try await running.value
+        #expect(f.log.count("close 1") == 1)
+        #expect(!FileManager.default.fileExists(atPath: file.url.path))
         #expect(f.setup(2) == nil)
     }
 }
