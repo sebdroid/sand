@@ -124,7 +124,7 @@ struct PrepareBuildTests {
         try StateFile.prepare(rig.directory, privateParent: true)
         try ToolCacheAttempt(
             image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM,
-            step: "boot", failures: 1, retryAt: Date(timeIntervalSince1970: 2_000_000)
+            step: "boot", failures: 1, retryAt: Date(timeIntervalSince1970: 2_000_000), sandVersion: ImageFactsStore.runningSandVersion
         ).write(rig.directory)
         rig.fail("SAND_TCB_STEP=python", exitCode: 9, stderr: "Python 3.12.10 does not run from the volume")
 

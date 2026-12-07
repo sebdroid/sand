@@ -146,9 +146,22 @@ struct ToolCacheDoctorTests {
         let rig = try CycleRig()
         try StateFile.prepare(rig.directory, privateParent: true)
         try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "empty image",
-                             reason: "diskutil image create failed (exit status 1)", failures: 1, retryAt: Date(timeIntervalSince1970: 600)).write(rig.directory)
+                             reason: "diskutil image create failed (exit status 1)", failures: 1, retryAt: Date(timeIntervalSince1970: 600), sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         let lines = try report(rig).lines
         #expect(lines.last == "tool cache image \(rig.image): last build failed at empty image at 1970-01-01T00:00:00Z: diskutil image create failed (exit status 1); next try at 1970-01-01T00:10:00Z; make the empty image once with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil")
+    }
+
+    @Test(arguments: [ImageFactsStore.runningSandVersion, "build-1-1", nil])
+    func aParkedFailureIsSaidToHoldBackOnlyTheSandThatRecordedIt(sandVersion: String?) throws {
+        let rig = try CycleRig()
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "python",
+                             reason: "Python 3.12.10 does not run from the volume", failures: 4, retryAt: Date(timeIntervalSince1970: 600), contentKey: "k", parked: true,
+                             sandVersion: sandVersion).write(rig.directory)
+        let held = sandVersion == ImageFactsStore.runningSandVersion
+            ? "it failed this way 4 times, so sand tries again only once GitHub's list or the config changes"
+            : "another version of sand recorded it, so it does not hold this one back"
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): last build failed at python at 1970-01-01T00:00:00Z: Python 3.12.10 does not run from the volume; \(held)")
     }
 
     @Test func whatAStoppedBuildLeftIsNamed() throws {

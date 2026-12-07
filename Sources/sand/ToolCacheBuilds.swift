@@ -415,7 +415,8 @@ actor ToolCacheBuilds {
 
     // A failure of this config waits out its backoff; four at one step for one content key wait for either to change.
     private func backoff(_ image: String, fingerprint: String, now: Date) -> Phase? {
-        guard mode == .serve, let attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .failed, attempt.fingerprint == fingerprint else {
+        guard mode == .serve, let attempt = ToolCacheAttempt.read(directory(image)), attempt.state == .failed, attempt.fingerprint == fingerprint,
+              attempt.sandVersion == environment.sandVersion else {
             return nil
         }
         if let retryAt = attempt.retryAt, retryAt > now {
@@ -539,7 +540,7 @@ actor ToolCacheBuilds {
         status.set(image, building: true)
         let fingerprint = state.target.spec.fingerprint
         var attempt = ToolCacheAttempt.read(directory(image)) ?? ToolCacheAttempt(image: image, state: .running, fingerprint: fingerprint, startedAt: environment.now(), pid: getpid(), builderVM: state.target.builderVM, step: "resolve")
-        if attempt.fingerprint != fingerprint {
+        if attempt.fingerprint != fingerprint || attempt.sandVersion != environment.sandVersion {
             attempt.failures = 0
             attempt.parked = false
             attempt.contentKey = nil
@@ -556,6 +557,7 @@ actor ToolCacheBuilds {
         attempt.newImage = nil
         attempt.newInode = nil
         attempt.writer = environment.writer
+        attempt.sandVersion = environment.sandVersion
         try? attempt.write(directory(image))
         let previous: ToolCacheLock? = if case .lock(let lock) = lock(image) { lock } else { nil }
         let cycle = cycle(state.target)
@@ -1015,9 +1017,11 @@ actor ToolCacheBuilds {
         let now = environment.now()
         let fingerprint = state.target.spec.fingerprint
         var attempt = ToolCacheAttempt.read(directory(image)) ?? ToolCacheAttempt(image: image, state: .failed, fingerprint: fingerprint, startedAt: now, pid: getpid(), builderVM: state.target.builderVM, step: step)
-        let sameFailure = attempt.fingerprint == fingerprint && attempt.step == step && (contentKey == nil || attempt.contentKey == contentKey)
-        attempt.failures = attempt.fingerprint == fingerprint ? attempt.failures + 1 : 1
+        let counts = attempt.fingerprint == fingerprint && attempt.sandVersion == environment.sandVersion
+        let sameFailure = counts && attempt.step == step && (contentKey == nil || attempt.contentKey == contentKey)
+        attempt.failures = counts ? attempt.failures + 1 : 1
         attempt.fingerprint = fingerprint
+        attempt.sandVersion = environment.sandVersion
         attempt.state = .failed
         attempt.step = step
         attempt.reason = reason

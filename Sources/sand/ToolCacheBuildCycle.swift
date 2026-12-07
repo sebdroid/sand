@@ -123,6 +123,7 @@ struct ToolCacheBuildEnvironment: Sendable {
     var sshWaitInterval: TimeInterval = Runner.defaultSSHWaitInterval
     var configPath: String? = nil
     var writer: ToolCacheWriter = .run
+    var sandVersion: String = ImageFactsStore.runningSandVersion
     var now: @Sendable () -> Date = { Date() }
     // What a step's limit is counted on.
     var clock: @Sendable () -> ContinuousClock.Instant = { .now }

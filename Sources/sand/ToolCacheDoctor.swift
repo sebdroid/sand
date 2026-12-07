@@ -166,7 +166,9 @@ struct ToolCacheDoctor: Sendable {
         }
         if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed {
             var line = "\(prefix) last build failed at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded")"
-            if attempt.parked {
+            if attempt.sandVersion != ImageFactsStore.runningSandVersion {
+                line += "; another version of sand recorded it, so it does not hold this one back"
+            } else if attempt.parked {
                 line += "; it failed this way \(attempt.failures) times, so sand tries again only once GitHub's list or the config changes"
             } else if let retryAt = attempt.retryAt {
                 line += "; next try at \(Self.date(retryAt))"

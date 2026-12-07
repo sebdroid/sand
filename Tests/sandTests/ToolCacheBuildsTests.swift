@@ -251,7 +251,7 @@ struct ToolCacheBuildsTests {
     @Test func aFailureOfThisConfigWaitsOutItsBackoff() async throws {
         let rig = try CycleRig()
         try StateFile.prepare(rig.directory, privateParent: true)
-        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "empty image", failures: 2, retryAt: Date(timeIntervalSince1970: 1_001_000)).write(rig.directory)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "empty image", failures: 2, retryAt: Date(timeIntervalSince1970: 1_001_000), sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         let builds = rig.builds()
         await builds.start()
         #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_001_000)))
@@ -259,11 +259,45 @@ struct ToolCacheBuildsTests {
         await builds.cancelAll(reason: "the stop")
     }
 
+    private func parkedAttempt(_ rig: CycleRig, sandVersion: String?) throws {
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(
+            image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM,
+            step: "empty image", failures: 4, retryAt: Date(timeIntervalSince1970: 1_021_600), contentKey: "k", parked: true, sandVersion: sandVersion
+        ).write(rig.directory)
+    }
+
+    @Test func aParkedFailureThisSandRecordedKeepsItParked() async throws {
+        let rig = try CycleRig()
+        try parkedAttempt(rig, sandVersion: ImageFactsStore.runningSandVersion)
+        let builds = rig.builds()
+        await builds.start()
+        #expect(await rig.phase(builds) == .parked)
+        #expect(rig.data.http.requests.isEmpty)
+        await builds.cancelAll(reason: "the stop")
+    }
+
+    @Test(arguments: [String?.none, "build-1-1"])
+    func aFailureAnotherSandRecordedNeitherHoldsThisOneBackNorCounts(sandVersion: String?) async throws {
+        let rig = try CycleRig()
+        rig.diskutil.behaviour = .fails(exitCode: 1, stderr: "Operation not permitted")
+        try parkedAttempt(rig, sandVersion: sandVersion)
+        let builds = rig.builds()
+        await builds.start()
+        try await waitUntil("the host work") { await rig.phase(builds) == .ready }
+        let claim = try #require(await builds.claim(image: rig.image, by: rig.builderVM))
+        await builds.build(claim, base: rig.base, slot: "in a free macOS slot")
+
+        #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
+        let attempt = try #require(ToolCacheAttempt.read(rig.directory))
+        #expect(attempt.failures == 1 && !attempt.parked && attempt.sandVersion == ImageFactsStore.runningSandVersion)
+    }
+
     @Test func aBuildRunningWhenSandStoppedBacksOffAtTheNextStart() async throws {
         let rig = try CycleRig()
         try StateFile.prepare(rig.directory, privateParent: true)
         try Data(rig.image.utf8).write(to: rig.directory.appendingPathComponent("image"))
-        try ToolCacheAttempt(image: rig.image, state: .running, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "install Node 24.23.0").write(rig.directory)
+        try ToolCacheAttempt(image: rig.image, state: .running, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "install Node 24.23.0", sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         let builds = rig.builds()
         await builds.start()
         #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
@@ -343,7 +377,7 @@ struct ToolCacheBuildsTests {
         var plan = try await ToolCacheResolver(fetcher: ToolCacheFetcher(http: rig.data.http)).resolve(rig.spec, majors: [26])
         _ = plan.applyMinimums(["node 22.23.5": "11.0", "node 24.23.0": "13.5", "go 1.27.4": "13.0", "ruby 3.4.7": "15.0"])
         try StateFile.prepare(rig.directory, privateParent: true)
-        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "python", failures: 3, retryAt: Date(timeIntervalSince1970: 1), contentKey: plan.contentKey).write(rig.directory)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "python", failures: 3, retryAt: Date(timeIntervalSince1970: 1), contentKey: plan.contentKey, sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         rig.fail("SAND_TCB_STEP=python", exitCode: 9, stderr: "Python 3.12.10 does not run from the volume")
         let builds = rig.builds()
         await builds.start()

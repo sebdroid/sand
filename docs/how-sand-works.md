@@ -381,7 +381,7 @@ sand decides from files alone, so a restart decides the same way and never rebui
 - A served macOS version that the lock file does not list, or one it lists that is no longer served, makes sand resolve the list again on the host. A build is due only when that adds or drops a version or a toolset file. Otherwise the lock file only records the new versions, and the log says `<image>: macOS <major> is now served, which adds nothing to it`.
 - Once `refresh` has passed since the last check, sand resolves GitHub's list on the host, with no slot and no VM. A build is due only when the result differs from the lock file. Otherwise only the check time moves. With `refresh: never`, only the first four rules apply.
 
-A failed build waits 10 minutes, then 30 minutes, 1 hour, 3 hours and at most 6 hours before the next try. A build that fails four times at the same step with the same list stops retrying until GitHub's list or the config changes. A failed refresh check keeps the image in use and backs off the same way, and waits for GitHub's rate limit to reset when it has run out.
+A failed build waits 10 minutes, then 30 minutes, 1 hour, 3 hours and at most 6 hours before the next try. A build that fails four times at the same step with the same list stops retrying until GitHub's list or the config changes. A failure that another version of sand recorded neither delays this one nor counts toward that. A failed refresh check keeps the image in use and backs off the same way, and waits for GitHub's rate limit to reset when it has run out.
 
 When another sand process wrote the lock file with other settings and still runs, this process uses the image and builds only once that one has stopped, so two configs never rebuild one image back and forth.
 

@@ -266,6 +266,9 @@ struct ToolCacheAttempt: Codable, Sendable, Equatable {
     var newInode: UInt64?
     // None in a file written before prepare built, which was sand run's.
     var writer: ToolCacheWriter? = nil
+    // The sand that wrote it. A failure another sand recorded, or one from before attempts named theirs, may be what
+    // this one fixed, so it neither holds this one back nor counts toward its backoff.
+    var sandVersion: String? = nil
 
     static let fileName = "attempt.json"
 
