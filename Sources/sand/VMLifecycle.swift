@@ -211,7 +211,7 @@ struct VMLifecycle: Sendable {
                         logger.warning("tool cache images \(dropped.map(\.image).joined(separator: ", ")): Tart refused to start with them attached and did not say which it refused, so later VMs attach one of them at a time to find it")
                     } else {
                         for disk in dropped where toolCache.refusals.record(disk) {
-                            logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so macOS VMs boot without the tool cache \(disk.name) for an hour, or until the file changes or sand starts again")
+                            logger.warning("tool cache image \(disk.image): Tart refused it as a disk, so \(disk.platform.title) VMs boot without the tool cache \(disk.name) for an hour, or until the file changes or sand starts again")
                         }
                     }
                 }
@@ -226,7 +226,8 @@ struct VMLifecycle: Sendable {
             await readFacts(name: name, ssh: ssh)
             if !attachments.toolCaches.isEmpty {
                 toolCache.refusals.clearSuspects(attachments.toolCaches)
-                let grow = await growDisk(name: name, ssh: ssh)
+                // Only macOS stops growing its own disk when another disk is attached.
+                let grow = attachments.toolCaches[0].platform == .macOS ? await growDisk(name: name, ssh: ssh) : nil
                 await linkToolCaches(name: name, disks: attachments.toolCaches, grow: grow, ssh: ssh)
             }
             return .ready(tartRun: tartRun, ip: ip, ssh: ssh)
@@ -336,7 +337,8 @@ struct VMLifecycle: Sendable {
             softnet: vm.run.softnet,
             softnetAllow: softnetLists.allow,
             softnetBlock: softnetLists.block,
-            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true) }
+            // Tart itself attaches Linux disks with caching=cached, which keeps ext4 from corruption.
+            disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true, cached: $0.platform.guest == .linux) }
                 + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
         )
         runOptions.suspendable = attachments.suspendable
@@ -478,7 +480,7 @@ struct VMLifecycle: Sendable {
         let without = "VM \(name) tool cache is not available for this job"
         let stdout: String
         do {
-            stdout = try await execWithRetry(command: ToolCacheGuest.command(disks.map(\.cache)), ssh: ssh, stage: "tool cache")?.stdout ?? ""
+            stdout = try await execWithRetry(command: ToolCacheGuest.command(disks.map(\.cache), guest: disks[0].platform.guest), ssh: ssh, stage: "tool cache")?.stdout ?? ""
         } catch {
             // A shutdown or a reload stopped the boot, so no job will miss the cache.
             if error is CancellationError || Task.isCancelled {
@@ -508,7 +510,7 @@ struct VMLifecycle: Sendable {
                 let line = report.mounts[disk.name] ?? unavailable.detail
                 logger.warning("VM \(name): the tool cache \(disk.name) (\(disk.image)) did not mount in image \(source) (\(line)); this image boots without it until the image, the cache or this Mac's macOS changes")
             } else {
-                logger.warning("VM \(name) tool cache \(unavailable.name) is not available for this job: \(ToolCacheGuest.unavailableReason(unavailable)); setup actions download as before")
+                logger.warning("VM \(name) tool cache \(unavailable.name) is not available for this job: \(ToolCacheGuest.unavailableReason(unavailable, guest: disks[0].platform.guest)); setup actions download as before")
             }
         }
         for cache in report.caches {

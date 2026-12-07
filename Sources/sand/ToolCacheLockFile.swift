@@ -152,6 +152,8 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
     var script: String?
     var sizes: Sizes?
     var platform: String?
+    // The ext4 volume's UUID in a Linux image, by which a guest finds the disk to mount.
+    var uuid: String?
     // The served macOS majors the union was worked out for, and per major the toolset file its plan came from.
     var majors: [Int]?
     var toolsets: [String: String]?

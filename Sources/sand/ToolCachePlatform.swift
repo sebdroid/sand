@@ -65,7 +65,7 @@ enum ToolCachePlatform: Hashable, Sendable {
     func mountPoint(for name: String) -> String {
         switch self {
         case .macOS: "/Volumes/\(ToolCacheGuest.volumeName(for: name))"
-        case .ubuntu: "/mnt/sand-tool-cache/\(name)"
+        case .ubuntu: ToolCacheGuest.linuxMountPoint(for: name)
         }
     }
 
@@ -86,7 +86,7 @@ enum ToolCachePlatform: Hashable, Sendable {
         }
     }
 
-    private static let linuxToolFolder = "/opt/hostedtoolcache"
+    static let linuxToolFolder = "/opt/hostedtoolcache"
 
     // GitHub's toolset files for it in actions/runner-images.
     var toolsetFolder: String {

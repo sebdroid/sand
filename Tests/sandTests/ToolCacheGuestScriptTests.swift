@@ -961,6 +961,24 @@ struct ToolCacheGuestScriptTests {
         #expect(result.stdout.split(separator: "\n").filter { $0.contains("ruby") } == ["SAND_TC note tool cache tools: ruby 3.4.7 needs Homebrew libyaml and openssl@4, which this guest does not have"])
     }
 
+    // A cache's steps or script may leave a FIFO or a link to a device where a Ruby build keeps its files, which the
+    // step reads the formulas from regular files only.
+    @Test func aRubyFileThatIsAFIFOOrALinkIsNotRead() async throws {
+        let g = try GuestTree()
+        try g.makeVolume(ruby: ["3.4.7"])
+        let build = g.volume.appendingPathComponent("hostedtoolcache/Ruby/3.4.7/arm64")
+        try FileManager.default.removeItem(at: build.appendingPathComponent("bin/ruby"))
+        #expect(mkfifo(build.appendingPathComponent("bin/ruby").path, 0o644) == 0)
+        try FileManager.default.createDirectory(at: build.appendingPathComponent("lib"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: build.appendingPathComponent("lib/libzero.dylib").path, withDestinationPath: "/dev/zero")
+
+        let result = try await g.run()
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(g.target(g.toolCache.appendingPathComponent("Ruby/3.4.7")) != nil)
+        #expect(result.stdout.split(separator: "\n").filter { $0.contains("ruby") } == ["SAND_TC note tool cache tools: ruby 3.4.7 needs Homebrew libyaml and openssl@4, which this guest does not have"])
+    }
+
     @Test func theImagesOwnRubyEntryWins() async throws {
         let g = try GuestTree()
         try g.makeVolume(ruby: ["3.4.7"])
@@ -1057,7 +1075,7 @@ struct ToolCacheGuestScriptTests {
     // Every path the script touches starts at SAND_TC_ROOT or HOME, its commands with outside effects are the stubs,
     // and the folders it links into come from the login shell, which is a stub too.
     @Test func theScriptCannotReachOutsideTheFolderItIsGiven() async throws {
-        let script = ToolCacheGuest.script
+        let script = ToolCacheGuest.script(.macos)
         let allowed: Set<String> = ["/usr/bin/perl", "/usr/bin/id", "/dev/null", "/bin/bash"]
         for line in script.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
             // Words, not paths: PATH's value, the pattern Ruby's libraries are read with, the notes sand logs, and the

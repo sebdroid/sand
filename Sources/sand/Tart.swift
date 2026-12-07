@@ -60,6 +60,12 @@ struct Tart: Sendable {
     struct Disk: Equatable, Sendable {
         let path: String
         let syncNone: Bool
+        var cached = false
+
+        var runArgument: String {
+            let options = (syncNone ? ["sync=none"] : []) + (cached ? ["caching=cached"] : [])
+            return options.isEmpty ? path : "\(path):\(options.joined(separator: ","))"
+        }
     }
 
     struct RunOptions {
@@ -191,7 +197,7 @@ struct Tart: Sendable {
         }
         for disk in options.disks {
             arguments.append("--disk")
-            arguments.append(disk.syncNone ? "\(disk.path):sync=none" : disk.path)
+            arguments.append(disk.runArgument)
         }
         logger.debug("tart \(arguments.joined(separator: " "))")
         return try processRunner.start(executable: "tart", arguments: arguments)
