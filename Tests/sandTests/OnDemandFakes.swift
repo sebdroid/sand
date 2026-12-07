@@ -406,8 +406,8 @@ final class OnDemandFixture: Sendable {
     }
 
     @discardableResult
-    func start() async -> Task<Void, Never> {
-        let task = Task { [runner] in await runner.run() }
+    func start(on executor: (any TaskExecutor)? = nil) async -> Task<Void, Never> {
+        let task = Task(executorPreference: executor) { [runner] in await runner.run() }
         await tracker.attach(task)
         return task
     }
