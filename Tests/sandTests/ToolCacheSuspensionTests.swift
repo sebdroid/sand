@@ -597,7 +597,7 @@ struct ToolCacheSuspensionTests {
         let rig = try OrderRig()
         let state = ToolCacheSuspension.Order.stateFile(tartHome: rig.tartHome, vm: SuspendGuest.vm)
         try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("saved".utf8).write(to: state)
+        try Data("saved".utf8).writeUnsynced(to: state)
         rig.guest.startEndsWith = "Error: the virtual machine failed to restore"
 
         let outcome = await rig.resume(rig.builder())
@@ -613,7 +613,7 @@ struct ToolCacheSuspensionTests {
         let rig = try OrderRig()
         let state = ToolCacheSuspension.Order.stateFile(tartHome: rig.tartHome, vm: SuspendGuest.vm)
         try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("saved".utf8).write(to: state)
+        try Data("saved".utf8).writeUnsynced(to: state)
         rig.guest.startEndsWith = "Error: Domain=VZErrorDomain Code=6 VirtualMachineLimitExceeded"
 
         let outcome = await rig.resume(rig.builder())

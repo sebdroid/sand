@@ -17,7 +17,7 @@ private struct ConnectionRig {
 
     /// A stand-in that records its arguments, prints the text and exits with the status.
     func standIn(_ name: String, prints text: String, status: Int32 = 0, errors: String = "") throws {
-        try Data(text.utf8).write(to: folder.appendingPathComponent("\(name).out"))
+        try Data(text.utf8).writeUnsynced(to: folder.appendingPathComponent("\(name).out"))
         try tool(name, """
             printf '%s\\n' "$*" >> "\(folder.path)/\(name).args"
             cat "\(folder.path)/\(name).out"
@@ -28,7 +28,7 @@ private struct ConnectionRig {
 
     private func tool(_ name: String, _ body: String) throws {
         let url = bin.appendingPathComponent(name)
-        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try Data("#!/bin/sh\n\(body)\n".utf8).writeUnsynced(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 

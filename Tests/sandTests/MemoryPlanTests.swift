@@ -16,7 +16,7 @@ struct MemoryPlanTests {
         let path = try #require(GuestOSDetector.ociCachePath(image))
         let url = (path + ["config.json"]).reduce(tartHome.appendingPathComponent("cache/OCIs")) { $0.appendingPathComponent($1) }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+        try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).writeUnsynced(to: url)
     }
 
     // Two warm macOS guests that keep their image's 8 GB and a Linux type at 4 GB, as a two-macOS pool.

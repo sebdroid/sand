@@ -102,7 +102,7 @@ enum ActionFixtures {
         for (path, contents) in files {
             let url = source.appendingPathComponent(top).appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(contents.utf8).write(to: url)
+            try Data(contents.utf8).writeUnsynced(to: url)
         }
         let archive = try TemporaryFolders.make("archive").appendingPathComponent("action.tar.gz")
         let run = try await runChild("/usr/bin/tar", ["-czf", archive.path, "-C", source.path, top], environment: ["COPYFILE_DISABLE": "1"])
@@ -116,7 +116,7 @@ enum ActionFixtures {
     static func runner(bundled: [String] = ["node20", "node24"], version: String = "2.330.0") -> @Sendable (String, ToolCachePlatform) async throws -> ToolCacheRunnerTree {
         { _, _ in
             ToolCacheRunnerTree(version: version, bundled: bundled) { node, destination in
-                try Data("#!/bin/sh\necho \(node)\n".utf8).write(to: destination)
+                try Data("#!/bin/sh\necho \(node)\n".utf8).writeUnsynced(to: destination)
             }
         }
     }

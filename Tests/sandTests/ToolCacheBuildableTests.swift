@@ -242,7 +242,7 @@ struct ToolCacheBuildableTests {
 extension CycleRig {
     // A built github image for Ubuntu 24.04 with its lock file, as a Linux builder leaves it.
     func builtUbuntu(fingerprint: String? = nil, uuid: String = "6f1c2a7e-0b9d-4c55-9f3e-2d8a1b7c4e60") throws {
-        try Data("built".utf8).write(to: URL(fileURLWithPath: ubuntuImage))
+        try Data("built".utf8).writeUnsynced(to: URL(fileURLWithPath: ubuntuImage))
         var lock = ToolCacheLock(
             fingerprint: fingerprint ?? ubuntuSpec.fingerprint, contentKey: "k", image: toolCacheFileIdentity(ubuntuImage)!, builtAt: Date(timeIntervalSince1970: 1_000_000),
             checkedAt: Date(timeIntervalSince1970: 1_000_000), writer: .init(pid: getpid(), config: "/etc/sand.yml"), builder: .init(source: "noble", vm: ToolCacheBuildSpec.builderVM(image: ubuntuImage)),

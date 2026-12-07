@@ -117,8 +117,8 @@ struct WarmRecordsTests {
         try writeWarmRecord(warmRecord(), in: directory)
         let mine = directory.appendingPathComponent("slot.0a1b2.json.tmp")
         let theirs = directory.appendingPathComponent("other.0a1b2.json.tmp")
-        try Data("{".utf8).write(to: mine)
-        try Data("{".utf8).write(to: theirs)
+        try Data("{".utf8).writeUnsynced(to: mine)
+        try Data("{".utf8).writeUnsynced(to: theirs)
 
         let scan = WarmRecords.scan(directory: directory)
         WarmRecords.removeStaleTemporaryFiles(directory: directory, vm: "slot")
@@ -133,8 +133,8 @@ struct WarmRecordsTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let newer = directory.appendingPathComponent("slot.11111.json")
         let broken = directory.appendingPathComponent("slot.22222.json")
-        try Data(#"{"version":2,"runner":{}}"#.utf8).write(to: newer)
-        try Data("not json".utf8).write(to: broken)
+        try Data(#"{"version":2,"runner":{}}"#.utf8).writeUnsynced(to: newer)
+        try Data("not json".utf8).writeUnsynced(to: broken)
 
         let scan = WarmRecords.scan(directory: directory, vms: ["slot"])
 

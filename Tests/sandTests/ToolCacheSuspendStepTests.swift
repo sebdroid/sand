@@ -77,7 +77,7 @@ private struct WidgetBuild {
         let rig = try CycleRig()
         build = SuspendBuild(rig)
         tokenFile = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
-        try Data((token + "\n").utf8).write(to: tokenFile)
+        try Data((token + "\n").utf8).writeUnsynced(to: tokenFile)
         let definition = Config.ToolCacheDefinition(steps: [.init(uses: "widget-org/setup-widget@v2", with: ["widget-version": "2.x"])])
         rig.data.http.answer("https://api.github.com/repos/widget-org/setup-widget/commits/v2", text: widgetSHA)
         let files = ["action.yml": ActionFixtures.setupWidget, "dist/setup/index.js": "", "dist/pre/index.js": ""]
@@ -98,7 +98,7 @@ private struct WidgetBuild {
 
     func write(_ token: String?) throws {
         if let token {
-            try Data((token + "\n").utf8).write(to: tokenFile)
+            try Data((token + "\n").utf8).writeUnsynced(to: tokenFile)
         } else {
             try FileManager.default.removeItem(at: tokenFile)
         }

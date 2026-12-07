@@ -63,7 +63,7 @@ struct RunTests {
         func key(_ name: String) throws -> String {
             let url = root.appendingPathComponent("keys/\(name).pem")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(testKeyPEM.utf8).write(to: url)
+            try Data(testKeyPEM.utf8).writeUnsynced(to: url)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return url.path
         }
@@ -97,7 +97,7 @@ struct RunTests {
         func writeMemorySize(vm: String, mb: Int) throws {
             let url = root.appendingPathComponent("tart/vms/\(vm)/config.json")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(#"{"os":"linux","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+            try Data(#"{"os":"linux","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).writeUnsynced(to: url)
         }
 
         func writeState(_ state: OnDemandState) throws {
@@ -176,7 +176,7 @@ struct RunTests {
         let s = try Setup()
         let golden = s.root.appendingPathComponent("tart/vms/golden")
         try FileManager.default.createDirectory(at: golden, withIntermediateDirectories: true)
-        try Data(#"{"os":"darwin"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
+        try Data(#"{"os":"darwin"}"#.utf8).writeUnsynced(to: golden.appendingPathComponent("config.json"))
         let setup = try await s.make(try s.config("""
             runnerTypes:
               - { name: lin, vm: { source: { type: oci, image: ghcr.io/acme/ubuntu:latest } } }
@@ -407,7 +407,7 @@ struct RunTests {
         let s = try Setup()
         try FileManager.default.createDirectory(at: s.stateDirectory, withIntermediateDirectories: true)
         let path = OnDemandStateStore.fileURL(directory: s.stateDirectory).path
-        try Data("not json".utf8).write(to: URL(fileURLWithPath: path))
+        try Data("not json".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
         let recovery = "move \(path) aside, delete leftover <name>-od<n> VMs with tart delete, and remove their runners in GitHub's runner settings"
 
         let failure = await #expect(throws: CommandFailure.self) { try await s.make(try s.config(Self.mixed)) }

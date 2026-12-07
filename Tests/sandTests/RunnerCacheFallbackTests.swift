@@ -33,7 +33,7 @@ struct RunnerCacheFallbackTests {
         )
         let config = f.detectorHome.appendingPathComponent("vms/golden/config.json")
         try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(#"{"os":"\#(guest == "macos" ? "darwin" : "linux")"}"#.utf8).write(to: config)
+        try Data(#"{"os":"\#(guest == "macos" ? "darwin" : "linux")"}"#.utf8).writeUnsynced(to: config)
         try FileManager.default.setAttributes([.modificationDate: Self.imageWritten], ofItemAtPath: config.path)
         return f
     }

@@ -107,7 +107,7 @@ struct ToolCacheEnvNameTests {
     @Test func theRulesApplyToGithubAndToAHandMadeImage() throws {
         #expect(try message("BASH_ENV", cache: "github")?.hasPrefix("toolCaches.github.env: BASH_ENV changes what programs load") == true)
         let image = try TemporaryFolders.make("images").appendingPathComponent("tools.img")
-        try Data("img".utf8).write(to: image)
+        try Data("img".utf8).writeUnsynced(to: image)
         let found = try envIssues("NODE_OPTIONS", entry: "{ image: \(image.path), env: { NODE_OPTIONS: --x } }")
         #expect(found.map(\.message) == ["toolCaches.tools.env: NODE_OPTIONS is a name the runner sets itself or keeps out of GITHUB_ENV. \(Self.reach), so it cannot be set here; a setting meant for the whole fleet belongs in the image or in preRun."])
     }

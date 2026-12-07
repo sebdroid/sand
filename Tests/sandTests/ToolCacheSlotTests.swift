@@ -553,7 +553,7 @@ struct ToolCacheSlotTests {
         }
         held.release()
         rig.host.place(rig.builderVM, running: true)
-        try Data("half".utf8).write(to: URL(fileURLWithPath: rig.files.newImage("x")))
+        try Data("half".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.files.newImage("x")))
 
         try await destroy(rig, stateDirectory: stateDirectory)
 
@@ -611,7 +611,7 @@ struct ToolCacheSlotTests {
 
     @Test func anImageAttachedOnThisMacIsNotClonedAndTheVMBootsWithoutIt() throws {
         let rig = try CycleRig()
-        try Data(count: 2_048).write(to: URL(fileURLWithPath: rig.image))
+        try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: rig.image))
         let held = HeldLock(rig.image)
         defer { held.release() }
         try FileManager.default.createDirectory(at: rig.tartHome.appendingPathComponent("vms/slot"), withIntermediateDirectories: true)

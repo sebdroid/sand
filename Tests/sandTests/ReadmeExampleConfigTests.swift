@@ -31,7 +31,7 @@ struct ReadmeExampleConfigTests {
         var yaml = text
         for name in ["github-app.pem", "work-app.pem", "buildkite-token"] {
             let key = directory.appendingPathComponent(name)
-            try Data("key".utf8).write(to: key)
+            try Data("key".utf8).writeUnsynced(to: key)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
             yaml = yaml.replacingOccurrences(of: "~/.config/sand/\(name)", with: key.path)
         }

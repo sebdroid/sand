@@ -16,7 +16,7 @@ private let summary = """
 /// An image file of whole sectors, which a VM can take as a raw disk.
 private func makeImage(_ name: String = "tool-cache.img", in folder: URL? = nil) throws -> String {
     let image = try (folder ?? TemporaryFolders.make("images")).appendingPathComponent(name).path
-    try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
+    try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: image))
     return image
 }
 
@@ -87,7 +87,7 @@ private struct BootRig {
         host = FakeVMHost(vmName: "slot", tartHome: tartHome)
         let golden = tartHome.appendingPathComponent("vms/golden")
         try FileManager.default.createDirectory(at: golden, withIntermediateDirectories: true)
-        try Data(#"{"os": "\#(guest == "linux" ? "linux" : "darwin")"}"#.utf8).write(to: golden.appendingPathComponent("config.json"))
+        try Data(#"{"os": "\#(guest == "linux" ? "linux" : "darwin")"}"#.utf8).writeUnsynced(to: golden.appendingPathComponent("config.json"))
         facts = ImageFactsStore(directory: try TemporaryFolders.make("facts"), sandVersion: "1")
         key = try #require(ImageFactsStore.key(for: .init(type: .local, image: nil, name: "golden"), detector: GuestOSDetector(tartHome: tartHome)))
     }
@@ -365,7 +365,7 @@ struct ToolCacheGuestStepTests {
         #expect(r.lines.count("[debug] host.slot VM slot boots without the tool cache b: it did not mount in image golden (Volume on disk5s1 failed to mount), and neither that image, the cache nor this Mac's macOS has changed since") == 1)
         let afterUpdate = ToolCacheDisk(detector: GuestOSDetector(tartHome: r.tartHome), refusals: r.refusals, hostOSBuild: "25B2")
         #expect(try r.prepare([a, b], facts: facts, disk: afterUpdate) == ["a", "b"])
-        try Data(count: 2_560).write(to: URL(fileURLWithPath: b.image))
+        try Data(count: 2_560).writeUnsynced(to: URL(fileURLWithPath: b.image))
         #expect(try r.prepare([a, b], facts: facts) == ["a", "b"])
     }
 
@@ -388,7 +388,7 @@ struct ToolCacheGuestStepTests {
         #expect(r.lines.count("[debug] \(line)") == 1)
         #expect(r.lines.count("[warning] \(line)") == 0)
 
-        try Data(count: 2_560).write(to: URL(fileURLWithPath: a.image))
+        try Data(count: 2_560).writeUnsynced(to: URL(fileURLWithPath: a.image))
         try await r.boot([a])
         #expect(r.lines.count("[info] \(line)") == 2)
     }
@@ -402,7 +402,7 @@ struct ToolCacheGuestStepTests {
             let cache = Config.ToolCache.built(r.images.appendingPathComponent("\(name)/macos-arm64.img").path, name: name)
             let image = try #require(cache.image(for: .ubuntu("24.04")))
             try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
+            try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: image))
             let stamp = try #require(ToolCacheDisk.stamp(of: image))
             var lock = ToolCacheLock(
                 fingerprint: "f", contentKey: "c", image: .init(inode: stamp.inode, bytes: stamp.size), builtAt: Date(), checkedAt: Date(),

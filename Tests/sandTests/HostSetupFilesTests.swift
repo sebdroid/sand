@@ -145,13 +145,13 @@ struct HostSetupFilesTests {
         ]
         for (name, text) in fakes {
             let url = bin.appendingPathComponent(name)
-            try Data(text.utf8).write(to: url)
+            try Data(text.utf8).writeUnsynced(to: url)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
         let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
         #expect(wrapper.components(separatedBy: "/usr/local/bin/sand ").count == 3)
         let copy = folder.appendingPathComponent("sand-launch.sh")
-        try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").write(to: copy, atomically: true, encoding: .utf8)
+        try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").writeUnsynced(to: copy, atomically: true)
 
         let result = try await Self.run("/bin/zsh", [copy.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
 
@@ -329,7 +329,7 @@ struct HostSetupFilesTests {
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)))
         let routes = try TemporaryFolders.make("routes").appendingPathComponent("validate.txt")
-        try Data((["Config is valid.", ""] + table).joined(separator: "\n").utf8).write(to: routes)
+        try Data((["Config is valid.", ""] + table).joined(separator: "\n").utf8).writeUnsynced(to: routes)
 
         let run = try await Self.runFunctions(["has_warm_runner"], setup: "", call: """
             if has_warm_runner "$(<'\(routes.path)')"; then print -r -- ssh; else print -r -- polls; fi
@@ -432,7 +432,7 @@ struct HostSetupFilesTests {
             call,
         ]
         let script = folder.appendingPathComponent("run.zsh")
-        try Data(lines.joined(separator: "\n").utf8).write(to: script)
+        try Data(lines.joined(separator: "\n").utf8).writeUnsynced(to: script)
         let result = try await Self.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"])
         let ticks = (try? String(contentsOf: folder.appendingPathComponent("ticks"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         return FunctionRun(status: result.status, output: result.output, ticks: ticks, folder: folder)
@@ -1263,7 +1263,7 @@ struct HostSetupFilesTests {
         let folder = try TemporaryFolders.make("bootstrap-functions")
         let script = folder.appendingPathComponent("run.zsh")
         let text = ["set -euo pipefail", "runner_label=dev.sand.runner", "run_user=runner", stubs] + bodies + [call]
-        try Data(text.joined(separator: "\n").utf8).write(to: script)
+        try Data(text.joined(separator: "\n").utf8).writeUnsynced(to: script)
         return try await run("/bin/zsh", ["-f", script.path], in: folder)
     }
 
@@ -1451,7 +1451,7 @@ struct HostSetupFilesTests {
     func startAfterADrainThatGaveUpRefusesWhileVMsRun(phase: String) async throws {
         let folder = try TemporaryFolders.make("start-home")
         let request = folder.appendingPathComponent("sand.yml")
-        try Data().write(to: request)
+        try Data().writeUnsynced(to: request)
         let functions = [phase, "refuse_vms_after_drain"]
         let refusal = "die: dev.sand.runner gave up on its runners during a drain, and these VMs still run: macos-od1; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\n"
 
@@ -1696,13 +1696,13 @@ struct HostSetupFilesTests {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             }
             let hostFiles = ["sand-host-bootstrap.sh", "sand-launch.sh", "sand-pf-load.sh"]
-            try Data("#!/bin/zsh\nprint -rl -- \"$@\" >\"${0:A:h:h}/args\"\n".utf8).write(to: served.appendingPathComponent(hostFiles[0]))
+            try Data("#!/bin/zsh\nprint -rl -- \"$@\" >\"${0:A:h:h}/args\"\n".utf8).writeUnsynced(to: served.appendingPathComponent(hostFiles[0]))
             for name in hostFiles.dropFirst() {
-                try Data("#!/bin/sh\n".utf8).write(to: served.appendingPathComponent(name))
+                try Data("#!/bin/sh\n".utf8).writeUnsynced(to: served.appendingPathComponent(name))
             }
             let sums = try await HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256"] + hostFiles, in: served)
             try #require(sums.status == 0, "\(sums.output)")
-            try Data(sums.output.utf8).write(to: served.appendingPathComponent("SHA256SUMS"))
+            try Data(sums.output.utf8).writeUnsynced(to: served.appendingPathComponent("SHA256SUMS"))
             let sum = try await HostSetupFilesTests.run("/usr/bin/shasum", ["-a", "256", "SHA256SUMS"], in: served)
             try #require(sum.status == 0, "\(sum.output)")
             filesSHA256 = String(sum.output.prefix(64))
@@ -1713,12 +1713,12 @@ struct HostSetupFilesTests {
                 [[ ! -e '\(folder.path)/fail-'"${${@[-1]}:t}" ]] || exit 22
                 cp '\(served.path)/'"${${@[-1]}:t}" "${@[${@[(i)-o]}+1]}"
 
-                """.utf8).write(to: curl)
+                """.utf8).writeUnsynced(to: curl)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: curl.path)
         }
 
         func failDownload(of name: String) throws {
-            try Data().write(to: folder.appendingPathComponent("fail-\(name)"))
+            try Data().writeUnsynced(to: folder.appendingPathComponent("fail-\(name)"))
         }
 
         var expectedArgs: [String] {
@@ -1743,7 +1743,7 @@ struct HostSetupFilesTests {
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
             }
             let script = folder.appendingPathComponent("user-data.sh")
-            try Data(lines.joined(separator: "\n").utf8).write(to: script)
+            try Data(lines.joined(separator: "\n").utf8).writeUnsynced(to: script)
             let result = try await HostSetupFilesTests.run("/bin/zsh", [script.path], in: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path])
             func read(_ name: String) -> String? {
                 try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
@@ -1958,7 +1958,7 @@ struct HostSetupFilesTests {
         #expect(lastLine(wrongSum) == "user-data: SHA256SUMS at FILES_REF does not match FILES_SHA256; set FILES_SHA256 to the SHA-256 of docs/ec2-mac/SHA256SUMS at FILES_REF")
 
         let changed = try await UserDataStubs()
-        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: changed.served.appendingPathComponent("sand-pf-load.sh"))
+        try Data("#!/bin/sh\nexit 0\n".utf8).writeUnsynced(to: changed.served.appendingPathComponent("sand-pf-load.sh"))
         let wrongFile = try await changed.run(try Self.filledUserData(changed.filesSHA256).text)
         #expect(wrongFile.status == 1 && wrongFile.args == nil)
         #expect(lastLine(wrongFile) == "user-data: the files at FILES_REF do not match its SHA256SUMS; set FILES_REF to a commit of REPO whose docs/ec2-mac files pass shasum -a 256 -c SHA256SUMS")

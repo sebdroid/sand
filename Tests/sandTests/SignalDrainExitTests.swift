@@ -291,7 +291,7 @@ private func output(_ result: ExitTest.Result?) -> String {
             watcher.standardOutput = FileHandle.nullDevice
             watcher.standardError = FileHandle.nullDevice
             try watcher.run()
-            try String(Date().timeIntervalSince1970).write(toFile: folder + "/sent", atomically: true, encoding: .utf8)
+            try String(Date().timeIntervalSince1970).writeUnsynced(toFile: folder + "/sent", atomically: true)
             kill(getpid(), SIGQUIT)
             try await Task.sleep(for: .seconds(30))
             withExtendedLifetime(handler) {}

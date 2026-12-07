@@ -238,7 +238,7 @@ struct OnDemandMemoryTests {
         f.host.cacheOCI([])
         f.host.onTart("pull") { _ in
             try? FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? Data(#"{"os":"linux","memorySize":4294967296}"#.utf8).write(to: config)
+            try? Data(#"{"os":"linux","memorySize":4294967296}"#.utf8).writeUnsynced(to: config)
         }
         let first = f.job(7001, queuedFor: 60, labels: Self.linuxLabels)
         let second = f.job(7002, queuedFor: 30, labels: Self.linuxLabels)

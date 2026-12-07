@@ -210,8 +210,8 @@ func verifiedRunnerCache(in directory: URL) throws -> URL {
     let cache = directory.appendingPathComponent("cache")
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
     let tarball = cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
-    try Data("runner".utf8).write(to: tarball)
-    try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).write(to: URL(fileURLWithPath: tarball.path + ".sha256"))
+    try Data("runner".utf8).writeUnsynced(to: tarball)
+    try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).writeUnsynced(to: URL(fileURLWithPath: tarball.path + ".sha256"))
     return cache
 }
 
@@ -226,7 +226,7 @@ func makeRunnerArchive(
     for file in files {
         let url = source.appendingPathComponent(file)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("\(file)\(marker)\n".utf8).write(to: url)
+        try Data("\(file)\(marker)\n".utf8).writeUnsynced(to: url)
     }
     for file in ["run.sh", "bin/Runner.Listener", "externals/node24/bin/node"] where files.contains(file) {
         chmod(source.appendingPathComponent(file).path, 0o755)
@@ -247,7 +247,7 @@ func runnerArchiveCache(in directory: URL, platforms: [String] = ["osx-arm64"], 
     for platform in platforms {
         let archive = cache.appendingPathComponent(RunnerAsset(platform: platform, version: version).name)
         try await makeRunnerArchive(at: archive, marker: platform)
-        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).writeUnsynced(to: URL(fileURLWithPath: archive.path + ".sha256"))
     }
     return cache
 }

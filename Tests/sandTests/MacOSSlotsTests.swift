@@ -78,7 +78,7 @@ final class MacOSSlotsTests {
         let path = try #require(GuestOSDetector.ociCachePath(Self.image))
         let directory = path.reduce(tartHome.appendingPathComponent("cache/OCIs")) { $0.appendingPathComponent($1) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try #"{"os":"darwin"}"#.write(to: directory.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"os":"darwin"}"#.writeUnsynced(to: directory.appendingPathComponent("config.json"), atomically: true)
         detector = GuestOSDetector(tartHome: tartHome)
     }
 

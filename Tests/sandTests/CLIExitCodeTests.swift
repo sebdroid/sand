@@ -124,7 +124,7 @@ struct CLIExitCodeTests {
         let directory = URL(fileURLWithPath: unreadable).deletingLastPathComponent().path
         #expect(loadFailure(directory)?.problems == ["cannot read \(directory): is a directory"])
         let notUTF8 = try writeTempFile(contents: "").path
-        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).write(to: URL(fileURLWithPath: notUTF8))
+        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).writeUnsynced(to: URL(fileURLWithPath: notUTF8))
         #expect(loadFailure(notUTF8)?.problems == ["cannot read \(notUTF8): not UTF-8 text"])
     }
 
@@ -301,7 +301,7 @@ struct CLIExitCodeTests {
         unsetenv("SAND_LOG_FILE")
         let path = dir.appendingPathComponent("sand.yml").path
         if let yaml {
-            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).write(toFile: path, atomically: true, encoding: .utf8)
+            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).writeUnsynced(toFile: path, atomically: true)
         }
         return path
     }

@@ -21,7 +21,7 @@ struct ConfigLocationTests {
 
         func write(_ path: String, _ contents: String = "script: []\n") throws {
             try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try Data(contents.utf8).write(to: URL(fileURLWithPath: path))
+            try Data(contents.utf8).writeUnsynced(to: URL(fileURLWithPath: path))
         }
     }
 

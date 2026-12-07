@@ -45,14 +45,14 @@ private struct ClockRig {
 
     private func tool(_ name: String, _ text: String) throws {
         let url = bin.appendingPathComponent(name)
-        try Data((text + "\n").utf8).write(to: url)
+        try Data((text + "\n").utf8).writeUnsynced(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
     // The text on standard input, as sand sends it over SSH.
     func run(_ platform: GuestOS, _ form: String, _ value: String, environment: [String: String] = [:]) async throws -> ChildRun {
         let text = folder.appendingPathComponent("clock.txt")
-        try Data(ToolCacheSuspension.Scripts.clock(platform).utf8).write(to: text)
+        try Data(ToolCacheSuspension.Scripts.clock(platform).utf8).writeUnsynced(to: text)
         let shell = platform == .linux ? "/bin/sh" : "/bin/zsh"
         return try await runChild("/bin/sh", ["-c", "\(shell) -s \(form) \(value) < \"\(text.path)\""], environment: ["PATH": "\(bin.path):/usr/bin:/bin"].merging(environment) { $1 })
     }

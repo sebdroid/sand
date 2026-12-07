@@ -88,7 +88,7 @@ struct HostReportTests {
     @Test(.timeLimit(.minutes(5))) func aLinuxTypeWithAToolCacheCountsItsImageInValidateAndDoctor() async throws {
         let folder = tartHome.appendingPathComponent("vms/noble", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{\"os\":\"linux\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{\"os\":\"linux\"}".utf8).writeUnsynced(to: folder.appendingPathComponent("config.json"))
         let facts = ImageFactsStore(directory: try TemporaryFolders.make("facts"), sandVersion: "test")
         let key = try #require(ImageFactsStore.key(for: .init(type: .local, image: nil, name: "noble"), detector: detector))
         _ = facts.update(key) { $0.os = "ubuntu 24.04"; $0.sudo = true }

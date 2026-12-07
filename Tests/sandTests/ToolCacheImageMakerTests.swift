@@ -36,7 +36,7 @@ struct ToolCacheImageMakerTests {
     @Test func diskutilMakesTheImageWithAnExactByteCountAfterTheOldPathIsGone() async throws {
         let files = try files()
         let path = files.newImage("t1")
-        try Data("stale".utf8).write(to: URL(fileURLWithPath: path))
+        try Data("stale".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
         let diskutil = FakeDiskutil()
 
         let made = try await maker(diskutil).make(files, name: "legacy", at: path)
@@ -95,7 +95,7 @@ struct ToolCacheImageMakerTests {
 
     @Test func aTemplateThatIsNotAnEmptyImageFails() async throws {
         let files = try files()
-        try Data("not an image".utf8).write(to: URL(fileURLWithPath: files.template))
+        try Data("not an image".utf8).writeUnsynced(to: URL(fileURLWithPath: files.template))
         do {
             _ = try await maker(FakeDiskutil()).make(files, name: "legacy", at: files.newImage("t"))
             Issue.record("expected a failure")
@@ -137,7 +137,7 @@ struct ToolCacheImageMakerTests {
     @Test func aHandMadeImageIsNeverAskedOfHdiutilWhenAVMBoots() throws {
         let folder = try TemporaryFolders.make("tart")
         let image = try TemporaryFolders.make("images").appendingPathComponent("cache.img").path
-        try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
+        try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: image))
         let asked = Box(0)
         let attachment = ToolCacheAttachment(attachedImages: { asked.update { $0 += 1 }; return [image] })
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: folder), refusals: ToolCacheRefusals(), attachment: attachment, building: ToolCacheBuildStatus())
@@ -175,7 +175,7 @@ struct ToolCacheImageMakerTests {
 
     @Test func theLinuxImageIsNeverMadeOverAFileThatIsThere() throws {
         let path = try TemporaryFolders.make("linux").appendingPathComponent("linux-arm64-ubuntu24.04.new-abc.img").path
-        try Data("someone's".utf8).write(to: URL(fileURLWithPath: path))
+        try Data("someone's".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
 
         #expect(throws: ToolCacheImageMaker.Failure.self) { try ToolCacheImageMaker.makeLinux(at: path) }
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "someone's")

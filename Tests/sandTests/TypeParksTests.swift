@@ -298,8 +298,8 @@ struct TypeParksTests {
         let park = Park(failures: 3, lastVM: "mac", lastError: "boot: x", since: Self.date, until: nil, untilDate: nil)
         try live.write([.script("mac"): park])
         try dead.write([.script("mac"): park])
-        try Data("{}".utf8).write(to: live.directory.appendingPathComponent("200.json.tmp"))
-        try Data("{}".utf8).write(to: live.directory.appendingPathComponent("notes.json"))
+        try Data("{}".utf8).writeUnsynced(to: live.directory.appendingPathComponent("200.json.tmp"))
+        try Data("{}".utf8).writeUnsynced(to: live.directory.appendingPathComponent("notes.json"))
 
         #expect(ParkFile.readLive(directory: live.directory) { $0 == 100 }.map(\.pid) == [100])
 

@@ -11,7 +11,7 @@ struct ImageFactsTests {
         let repository = tart.appendingPathComponent("cache/OCIs/ghcr.io/cirruslabs/macos-tahoe-xcode")
         let digest = "sha256:" + String(repeating: "ab", count: 32)
         try FileManager.default.createDirectory(at: repository.appendingPathComponent(digest), withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: repository.appendingPathComponent(digest).appendingPathComponent("config.json"))
+        try Data("{}".utf8).writeUnsynced(to: repository.appendingPathComponent(digest).appendingPathComponent("config.json"))
         try FileManager.default.createSymbolicLink(atPath: repository.appendingPathComponent("latest").path, withDestinationPath: digest)
         let detector = GuestOSDetector(tartHome: tart)
 
@@ -25,7 +25,7 @@ struct ImageFactsTests {
         let tart = try TemporaryFolders.make("tart")
         let config = tart.appendingPathComponent("vms/golden/config.json")
         try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: config)
+        try Data("{}".utf8).writeUnsynced(to: config)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: config.path)
         let detector = GuestOSDetector(tartHome: tart)
 

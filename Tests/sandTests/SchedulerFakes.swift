@@ -392,7 +392,7 @@ final class SchedulerFixture: Sendable {
     func writeMemorySize(vm: String, mb: Int, os: String = "darwin") throws {
         let url = tartHome.appendingPathComponent("vms/\(vm)/config.json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(#"{"version":1,"os":"\#(os)","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+        try Data(#"{"version":1,"os":"\#(os)","memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).writeUnsynced(to: url)
     }
 
     func recorded(_ vm: String) throws -> OnDemandRecord? {

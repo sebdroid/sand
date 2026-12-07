@@ -213,7 +213,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         let new = try generateRSAKey()
         let url = try writeTempFile(contents: old.pem, suffix: ".pem")
         let keys = try await GitHubAppKeyHolder.load(.file(url.path))
-        try new.pem.write(to: url, atomically: true, encoding: .utf8)
+        try new.pem.writeUnsynced(to: url, atomically: true)
         let github = service(keys, KeyCheckingSession(accepting: new.publicKey))
         #expect(try await github.runnerRegistrationToken() == "runner")
         #expect(keys.currentGeneration == 1)

@@ -292,7 +292,7 @@ struct ToolCacheBuildRecordTests {
         init() throws {
             rig = try CycleRig()
             let newImage = rig.files.newImage("abc")
-            try Data("half".utf8).write(to: URL(fileURLWithPath: newImage))
+            try Data("half".utf8).writeUnsynced(to: URL(fileURLWithPath: newImage))
             try FileManager.default.createDirectory(at: rig.files.share("abc"), withIntermediateDirectories: true)
             record = ToolCacheBuildRecord(
                 fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
@@ -300,7 +300,7 @@ struct ToolCacheBuildRecordTests {
             )
             try record.write(to: rig.files.buildRecord)
             try StateFile.prepare(rig.directory, privateParent: true)
-            try Data(rig.image.utf8).write(to: rig.directory.appendingPathComponent("image"))
+            try Data(rig.image.utf8).writeUnsynced(to: rig.directory.appendingPathComponent("image"))
         }
 
         var leftovers: ToolCacheLeftovers {

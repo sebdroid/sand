@@ -21,7 +21,7 @@ extension CycleRig {
 
     /// An image and lock file as a finished build leaves them, checked at `checkedAt`.
     func built(fingerprint: String? = nil, contentKey: String? = nil, checkedAt: Date = Date(timeIntervalSince1970: 1_000_000), writer: ToolCacheLock.Writer = .init(pid: getpid(), config: "/etc/sand.yml"), majors: [Int] = [26]) async throws {
-        try Data("built".utf8).write(to: URL(fileURLWithPath: image))
+        try Data("built".utf8).writeUnsynced(to: URL(fileURLWithPath: image))
         let key: String
         if let contentKey {
             key = contentKey
@@ -137,7 +137,7 @@ struct ToolCacheBuildsTests {
 
     @Test func anImageWithoutALockFileIsUsedAndNeverBuilt() async throws {
         let rig = try CycleRig()
-        try Data("hand made".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try Data("hand made".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.image))
         let builds = rig.builds()
         await builds.start()
         #expect(await rig.phase(builds) == .operatorImage)
@@ -149,7 +149,7 @@ struct ToolCacheBuildsTests {
         let rig = try CycleRig()
         try await rig.built()
         try FileManager.default.removeItem(atPath: rig.image)
-        try Data("replaced".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try Data("replaced".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.image))
         let builds = rig.builds()
         await builds.start()
         #expect(await rig.phase(builds) == .replacedByHand)
@@ -164,7 +164,7 @@ struct ToolCacheBuildsTests {
             return
         }
         try FileManager.default.removeItem(atPath: rig.image)
-        try Data("the old image".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try Data("the old image".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.image))
         try StateFile.prepare(rig.directory, privateParent: true)
         guard case .held(let other) = ToolCacheGuard.acquire(root: rig.root, image: rig.image) else {
             Issue.record("expected to hold the guard as the other process")
@@ -292,7 +292,7 @@ struct ToolCacheBuildsTests {
     @Test func aBuildRunningWhenSandStoppedBacksOffAtTheNextStart() async throws {
         let rig = try CycleRig()
         try StateFile.prepare(rig.directory, privateParent: true)
-        try Data(rig.image.utf8).write(to: rig.directory.appendingPathComponent("image"))
+        try Data(rig.image.utf8).writeUnsynced(to: rig.directory.appendingPathComponent("image"))
         try ToolCacheAttempt(image: rig.image, state: .running, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 999_000), pid: 1, builderVM: rig.builderVM, step: "install Node 24.23.0", sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         let builds = rig.builds()
         await builds.start()

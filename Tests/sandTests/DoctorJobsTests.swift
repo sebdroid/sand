@@ -236,7 +236,7 @@ struct DoctorJobsTests {
         let directory = try TemporaryFolders.make("doctor")
         let path = directory.appendingPathComponent("sand.yml").path
         let yaml = demandConfig().replacingOccurrences(of: "/tmp/work.pem", with: directory.appendingPathComponent("missing.pem").path)
-        try yaml.write(toFile: path, atomically: true, encoding: .utf8)
+        try yaml.writeUnsynced(toFile: path, atomically: true)
         let session = FakeGitHubSession()
         let doctor = try Doctor.parse(["--config", path, "--jobs"])
         let loaded = doctor.loadConfig(.given(path), facts: nil)
@@ -347,7 +347,7 @@ struct DoctorJobsTests {
         for (path, mb) in [("vms/macos-27-od1", 12288), ("cache/OCIs/ghcr.io/cirruslabs/macos-27-xcode/latest", 8192)] {
             let url = tartHome.appendingPathComponent(path).appendingPathComponent("config.json")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).write(to: url)
+            try Data(#"{"memorySize":\#(UInt64(mb) * 1_048_576)}"#.utf8).writeUnsynced(to: url)
         }
         func lines(memory: (host: HostFacts, detector: GuestOSDetector)?) async -> [String] {
             await DoctorJobs.run(
@@ -416,7 +416,7 @@ struct DoctorJobsTests {
     @Test func anUnreadableStateFileIsAWarning() async throws {
         let directory = TemporaryFolders.path("doctor").appendingPathComponent("sand", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try Data("not json".utf8).write(to: OnDemandStateStore.fileURL(directory: directory))
+        try Data("not json".utf8).writeUnsynced(to: OnDemandStateStore.fileURL(directory: directory))
 
         let (lines, issues) = await run(try organization(), state: directory, running: true)
 

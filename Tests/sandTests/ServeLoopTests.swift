@@ -191,7 +191,7 @@ struct ServeLoopTests {
         let path = directory.appendingPathComponent("app.pem").path
         let use = GitHubAppKeys.Use(source: .file(path), owners: [.server("github work")])
         func load(_ key: GeneratedRSAKey) async throws -> GitHubAppKeys {
-            try Data(key.pem.utf8).write(to: URL(fileURLWithPath: path))
+            try Data(key.pem.utf8).writeUnsynced(to: URL(fileURLWithPath: path))
             return try await GitHubAppKeys.load([use])
         }
         let token = directory.appendingPathComponent("token")
@@ -202,7 +202,7 @@ struct ServeLoopTests {
               - { name: pool, runnerType: agent, run: x, secrets: { TOKEN: { path: \(token.path) } } }
             """)
         func secrets(_ value: String) async throws -> ScriptInputs {
-            try Data(value.utf8).write(to: token)
+            try Data(value.utf8).writeUnsynced(to: token)
             return try await ScriptInputs.load(config: scripted, only: [])
         }
         let first = try generateRSAKey()

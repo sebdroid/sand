@@ -20,7 +20,7 @@ struct SizingExampleConfigTests {
     @Test func theExampleIsValidAndAddsUpToTheSumsTheGuideShows() throws {
         let directory = try TemporaryFolders.make("sizing-example")
         let key = directory.appendingPathComponent("github-app.pem")
-        try Data("key".utf8).write(to: key)
+        try Data("key".utf8).writeUnsynced(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let yaml = try String(contentsOf: Self.fixture, encoding: .utf8)
         #expect(yaml.contains("privateKeyPath: ~/.config/sand/github-app.pem\n"))

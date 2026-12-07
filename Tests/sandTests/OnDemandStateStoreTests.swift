@@ -128,7 +128,7 @@ struct OnDemandStateStoreTests {
         let written = state([record(vm: "macos-27-od1", scope: .organization("ios"))])
         try store.write(written)
         let temporary = OnDemandStateStore.fileURL(directory: directory).path + ".tmp"
-        try Data("{ half a write".utf8).write(to: URL(fileURLWithPath: temporary))
+        try Data("{ half a write".utf8).writeUnsynced(to: URL(fileURLWithPath: temporary))
 
         #expect(try store.read() == written)
         #expect(try OnDemandStateStore.readWithoutLock(directory: directory) == written)
@@ -152,7 +152,7 @@ struct OnDemandStateStoreTests {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file)
-        try Data().write(to: URL(fileURLWithPath: file + ".tmp"))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: file + ".tmp"))
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file + ".tmp")
         try store.write(state([]))
 
@@ -253,12 +253,12 @@ struct OnDemandStateStoreTests {
         let store = try OnDemandStateStore.open(directory: directory)
         let file = OnDemandStateStore.fileURL(directory: directory)
 
-        try Data(#"{"version": 2, "pid": 1, "runners": [], "bootDelays": [], "backoffs": []}"#.utf8).write(to: file)
+        try Data(#"{"version": 2, "pid": 1, "runners": [], "bootDelays": [], "backoffs": []}"#.utf8).writeUnsynced(to: file)
         #expect(throws: OnDemandStateError.unknownVersion(path: file.path, version: 2)) {
             try store.read()
         }
 
-        try Data("not json".utf8).write(to: file)
+        try Data("not json".utf8).writeUnsynced(to: file)
         #expect {
             try OnDemandStateStore.readWithoutLock(directory: directory)
         } throws: { error in

@@ -203,7 +203,7 @@ struct HostLiveTests {
         let home = try TemporaryFolders.make("tart-home")
         let file = home.appendingPathComponent("vms/a/disk.img")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("disk".utf8).write(to: file)
+        try Data("disk".utf8).writeUnsynced(to: file)
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         let resolved = SystemHostReading.realPath(home) + "/"

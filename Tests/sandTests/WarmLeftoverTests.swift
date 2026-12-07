@@ -446,8 +446,8 @@ struct WarmLeftoverTests {
         try FileManager.default.createDirectory(at: f.directory, withIntermediateDirectories: true)
         let temporary = f.directory.appendingPathComponent("slot.0a1b2.json.tmp")
         let broken = f.directory.appendingPathComponent("slot.33333.json")
-        try Data("{".utf8).write(to: temporary)
-        try Data("not json".utf8).write(to: broken)
+        try Data("{".utf8).writeUnsynced(to: temporary)
+        try Data("not json".utf8).writeUnsynced(to: broken)
 
         try await f.leftovers.settle()
         try await f.leftovers.settle()

@@ -24,7 +24,7 @@ private struct StepsBuild {
         var path: String?
         if let token {
             let file = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
-            try Data((token + "\n").utf8).write(to: file)
+            try Data((token + "\n").utf8).writeUnsynced(to: file)
             path = file.path
         }
         tokenPath = path
@@ -288,7 +288,7 @@ struct ToolCacheStepsTests {
         let path = try #require(build.tokenPath)
         build.rig.answers.update {
             $0["SAND_TCB_STEP=steps"] = { _ in
-                try Data("ghp_secondTok3n\n".utf8).write(to: URL(fileURLWithPath: path))
+                try Data("ghp_secondTok3n\n".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
                 return succeeded(try reportLine(ToolCacheStepReport()))
             }
         }
@@ -687,7 +687,7 @@ struct ToolCacheStepsTests {
         let text = try String(contentsOfFile: path, encoding: .utf8)
         #expect(ConfigKeys.issues(yaml: text).isEmpty)
         let key = try TemporaryFolders.make("dotnet-example").appendingPathComponent("github-app.pem")
-        try Data("key".utf8).write(to: key)
+        try Data("key".utf8).writeUnsynced(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(data: Data(text.replacingOccurrences(of: "~/.config/sand/github-app.pem", with: key.path).utf8))
         let issues = ConfigValidator().validate(config)
@@ -850,18 +850,18 @@ struct ToolCacheStepsTests {
         let home = try TemporaryFolders.make("script-home")
         let tools = home.appendingPathComponent("sdk")
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
-        try Data("#!/bin/sh\necho '8.0.404 [sdk]'\n".utf8).write(to: tools.appendingPathComponent("dotnet"))
+        try Data("#!/bin/sh\necho '8.0.404 [sdk]'\n".utf8).writeUnsynced(to: tools.appendingPathComponent("dotnet"))
         chmod(tools.appendingPathComponent("dotnet").path, 0o755)
         let work = home.appendingPathComponent(".sand-tcb/work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         try Data(try Self.scriptEnv(["DOTNET_ROOT": tools.path, "RUNNER_TOOL_CACHE": "/elsewhere"], prepend: [tools.path]).utf8)
-            .write(to: work.appendingPathComponent(ToolCacheStepsDriver.scriptEnvName))
+            .writeUnsynced(to: work.appendingPathComponent(ToolCacheStepsDriver.scriptEnvName))
         let text = ToolCacheBuilderGuest.userScript(
             "dotnet --list-sdks\nprintf '%s\\n' \"$DOTNET_INSTALL_DIR\" \"$DOTNET_CHECK_LATEST\" \"$DOTNET_ROOT\" \"$RUNNER_TOOL_CACHE\"",
             name: "widget", env: ["DOTNET_INSTALL_DIR": "${volume}/dotnet", "DOTNET_CHECK_LATEST": "false"], steps: true
         )
         let script = home.appendingPathComponent("script.sh")
-        try Data(text.utf8).write(to: script)
+        try Data(text.utf8).writeUnsynced(to: script)
 
         let run = try await runChild("/usr/bin/env", ["-i", "HOME=\(home.path)", "PATH=/usr/bin:/bin", "/bin/sh", script.path])
 
@@ -872,12 +872,12 @@ struct ToolCacheStepsTests {
     @Test func aScriptWithoutStepsGetsTheCacheEnvAndOneAfterStepsNeedsWhatTheyLeft() async throws {
         let home = try TemporaryFolders.make("script-home")
         let script = home.appendingPathComponent("script.sh")
-        try Data(ToolCacheBuilderGuest.userScript("echo \"$ANDROID_HOME\"", name: "android", env: ["ANDROID_HOME": "${volume}/android-sdk"]).utf8).write(to: script)
+        try Data(ToolCacheBuilderGuest.userScript("echo \"$ANDROID_HOME\"", name: "android", env: ["ANDROID_HOME": "${volume}/android-sdk"]).utf8).writeUnsynced(to: script)
         let alone = try await runChild("/usr/bin/env", ["-i", "HOME=\(home.path)", "/bin/sh", script.path])
         #expect(alone.status == 0, "\(alone.stderr)")
         #expect(alone.stdout == "/Volumes/SandToolCache-android/android-sdk\n")
 
-        try Data(ToolCacheBuilderGuest.userScript("echo ran", name: "android", steps: true).utf8).write(to: script)
+        try Data(ToolCacheBuilderGuest.userScript("echo ran", name: "android", steps: true).utf8).writeUnsynced(to: script)
         let missing = try await runChild("/usr/bin/env", ["-i", "HOME=\(home.path)", "/bin/sh", script.path])
         #expect(missing.status == 1)
         #expect(missing.stdout.isEmpty)
@@ -900,13 +900,13 @@ struct ToolCacheStepsTests {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
             try FileManager.default.createSymbolicLink(atPath: input.appendingPathComponent("steps/node/node24/node").path, withDestinationPath: try #require(testNode))
-            try Data(ToolCacheStepsDriver.source.utf8).write(to: input.appendingPathComponent("steps/driver.js"))
+            try Data(ToolCacheStepsDriver.source.utf8).writeUnsynced(to: input.appendingPathComponent("steps/driver.js"))
         }
 
         func action(_ number: Int, _ files: [String: String]) async throws {
             let archive = input.appendingPathComponent("actions/widget-org_step\(number)-\(widgetSHA).tar.gz")
             try FileManager.default.createDirectory(at: archive.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try await ActionFixtures.tarball(files, top: "widget-org-step\(number)-abc").write(to: archive)
+            try await ActionFixtures.tarball(files, top: "widget-org-step\(number)-abc").writeUnsynced(to: archive)
         }
 
         func step(_ number: Int, pre: Bool = true, post: Bool = true, postIf: String = "always()", inputs: [String: String] = [:], tokenInputs: [String] = []) -> ToolCacheDriverInput.Step {
@@ -919,7 +919,7 @@ struct ToolCacheStepsTests {
 
         func run(_ steps: [ToolCacheDriverInput.Step], env: [String: String] = [:]) async throws -> (run: ChildRun, report: ToolCacheStepReport?) {
             let input = ToolCacheDriverInput(os: "macOS", env: env, steps: steps)
-            try ToolCacheBuildSpec.canonicalJSON(input).write(to: self.input.appendingPathComponent("steps/steps.json"))
+            try ToolCacheBuildSpec.canonicalJSON(input).writeUnsynced(to: self.input.appendingPathComponent("steps/steps.json"))
             let run = try await runChild(try #require(testNode), [self.input.appendingPathComponent("steps/driver.js").path, self.input.path, work.path, token.path, volume.path], environment: [
                 "PATH": "/usr/bin:/bin", "HOME": root.path, "GITHUB_TOKEN": "from-the-login-shell", "NODE_OPTIONS": "--no-warnings",
             ])
@@ -1015,7 +1015,7 @@ struct ToolCacheStepsTests {
 
     @Test(.enabled(if: testNode != nil)) func theTokenReachesOnlyItsInputsIsMaskedAndItsFileGoesBeforeAnyStep() async throws {
         let driver = try DriverRun()
-        try Data("ghp_driverTok\n".utf8).write(to: driver.token)
+        try Data("ghp_driverTok\n".utf8).writeUnsynced(to: driver.token)
         try await driver.action(1, [
             "main.js": Self.stage("main", """
                 fs.appendFileSync(process.env.ORDER_FILE, 'length ' + process.env.INPUT_TOKEN.length + '\\n');
@@ -1045,7 +1045,7 @@ struct ToolCacheStepsTests {
 
     @Test(.enabled(if: testNode != nil)) func aFileCommandTheRunnerCannotReadFailsTheStepWithTheTokenMasked() async throws {
         let driver = try DriverRun()
-        try Data("ghp_driverTok\n".utf8).write(to: driver.token)
+        try Data("ghp_driverTok\n".utf8).writeUnsynced(to: driver.token)
         try await driver.action(1, [
             "main.js": Self.stage("main", "fs.appendFileSync(process.env.GITHUB_ENV, process.env.INPUT_TOKEN + '\\n');"),
             "post.js": Self.stage("post"),
@@ -1075,7 +1075,7 @@ struct ToolCacheStepsTests {
             for folder in [toolCache, input, root.appendingPathComponent(".sand-tcb/work")] {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
-            try Data().write(to: input.appendingPathComponent("plan.tsv"))
+            try Data().writeUnsynced(to: input.appendingPathComponent("plan.tsv"))
         }
 
         func folder(_ path: String) throws {
@@ -1085,21 +1085,21 @@ struct ToolCacheStepsTests {
         func file(_ path: String, _ text: String = "", executable: Bool = false) throws {
             let url = volume.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(text.utf8).write(to: url)
+            try Data(text.utf8).writeUnsynced(to: url)
             chmod(url.path, executable ? 0o755 : 0o644)
         }
 
         func run(checks: [String] = [], candidates: [String] = [], scan: String? = nil, python: [String] = []) async throws -> ChildRun {
-            try Data(checks.map { $0 + "\n" }.joined().utf8).write(to: input.appendingPathComponent(ToolCacheBuilderGuest.checksList))
-            try Data(candidates.map { $0 + "\n" }.joined().utf8).write(to: input.appendingPathComponent(ToolCacheBuilderGuest.candidatesList))
+            try Data(checks.map { $0 + "\n" }.joined().utf8).writeUnsynced(to: input.appendingPathComponent(ToolCacheBuilderGuest.checksList))
+            try Data(candidates.map { $0 + "\n" }.joined().utf8).writeUnsynced(to: input.appendingPathComponent(ToolCacheBuilderGuest.candidatesList))
             if let scan {
-                try Data(scan.utf8).write(to: root.appendingPathComponent(".sand-tcb/scan"))
+                try Data(scan.utf8).writeUnsynced(to: root.appendingPathComponent(".sand-tcb/scan"))
             }
             let sudo = root.appendingPathComponent("sudo")
-            try Data("#!/bin/sh\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n".utf8).write(to: sudo)
+            try Data("#!/bin/sh\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n".utf8).writeUnsynced(to: sudo)
             chmod(sudo.path, 0o755)
             let script = root.appendingPathComponent("checks.sh")
-            try Data(ToolCacheBuilderGuest.command(.checks, name: "widget", scan: scan != nil, python: python).utf8).write(to: script)
+            try Data(ToolCacheBuilderGuest.command(.checks, name: "widget", scan: scan != nil, python: python).utf8).writeUnsynced(to: script)
             return try await runChild("/usr/bin/env", ["-i", "HOME=\(root.path)", "SAND_TCB_ROOT=\(root.path)", "SAND_TCB_SUDO=\(sudo.path)", "/bin/sh", script.path], in: root)
         }
 
@@ -1129,7 +1129,7 @@ struct ToolCacheStepsTests {
         let checks = try ChecksRun()
         let outside = try TemporaryFolders.make("outside")
         try FileManager.default.createDirectory(at: outside.appendingPathComponent("node/24.0.0/arm64"), withIntermediateDirectories: true)
-        try Data().write(to: outside.appendingPathComponent("node/24.0.0/arm64.complete"))
+        try Data().writeUnsynced(to: outside.appendingPathComponent("node/24.0.0/arm64.complete"))
         if folder == "hostedtoolcache" {
             try FileManager.default.removeItem(at: checks.toolCache)
         } else {
@@ -1155,7 +1155,7 @@ struct ToolCacheStepsTests {
     // in the step's own text count, and only for a link into the framework.
     @Test func aPythonEntryOnlyThePlanOrAStepNamesMayNotBeALink() async throws {
         let forged = try ChecksRun()
-        try Data("setup\tPython\t9.9.9\tpython.tar.gz\tPython\n".utf8).write(to: forged.input.appendingPathComponent("plan.tsv"))
+        try Data("setup\tPython\t9.9.9\tpython.tar.gz\tPython\n".utf8).writeUnsynced(to: forged.input.appendingPathComponent("plan.tsv"))
         try forged.folder("hostedtoolcache/Python/9.9.9")
         try FileManager.default.createSymbolicLink(atPath: forged.toolCache.appendingPathComponent("Python/9.9.9/arm64").path, withDestinationPath: "/Library/Frameworks/Python.framework/Versions/9.9")
         let run = try await forged.run(python: ["3.12.10"])
@@ -1258,9 +1258,9 @@ struct ToolCacheStepsTests {
     @Test func theStepsAndChecksScriptsAreValidShell() async throws {
         let folder = try TemporaryFolders.make("script")
         let file = folder.appendingPathComponent("checks.sh")
-        try Data(ToolCacheBuilderGuest.command(.checks, name: "widget", scan: true).utf8).write(to: file)
+        try Data(ToolCacheBuilderGuest.command(.checks, name: "widget", scan: true).utf8).writeUnsynced(to: file)
         #expect(try await runChild("/bin/sh", ["-n", file.path]).status == 0)
-        try Data(ToolCacheBuilderGuest.secretScript(ToolCacheBuilderGuest.tokenFile).utf8).write(to: file)
+        try Data(ToolCacheBuilderGuest.secretScript(ToolCacheBuilderGuest.tokenFile).utf8).writeUnsynced(to: file)
         #expect(try await runChild("/bin/sh", ["-n", file.path]).status == 0)
     }
 }

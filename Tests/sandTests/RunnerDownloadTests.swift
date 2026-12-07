@@ -46,7 +46,7 @@ struct RunnerDownloadTests {
         let calls = tools.appendingPathComponent("calls").path
         for (name, body) in ["curl": curl, "shasum": shasum, "sha256sum": sha256sum, "tar": tar] {
             let url = tools.appendingPathComponent(name)
-            try Data("#!/bin/sh\necho \"\(name) $*\" >> \"\(calls)\"\n\(body)\n".utf8).write(to: url)
+            try Data("#!/bin/sh\necho \"\(name) $*\" >> \"\(calls)\"\n\(body)\n".utf8).writeUnsynced(to: url)
             chmod(url.path, 0o755)
         }
         return tools
@@ -228,7 +228,7 @@ struct RunnerDownloadTests {
         await #expect(throws: GitHubRunnerVersionResolverError.self) {
             _ = try await GitHubRunnerVersionResolver(session: URLSession(configuration: offline)).latestRelease()
         }
-        try Data("{\"version\":\"2.330.0-beta\",\"digests\":{}}".utf8).write(to: file)
+        try Data("{\"version\":\"2.330.0-beta\",\"digests\":{}}".utf8).writeUnsynced(to: file)
         await #expect(throws: GitHubRunnerVersionResolverError.self) {
             _ = try await GitHubRunnerVersionResolver(session: URLSession(configuration: offline), lastReleaseFile: file).latestRelease()
         }

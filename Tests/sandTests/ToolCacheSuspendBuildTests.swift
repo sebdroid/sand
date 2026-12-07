@@ -1142,7 +1142,7 @@ private final class LinuxConnections: Sendable {
 
     private func tool(_ name: String, _ body: String) throws {
         let url = bin.appendingPathComponent(name)
-        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try Data("#!/bin/sh\n\(body)\n".utf8).writeUnsynced(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 }
