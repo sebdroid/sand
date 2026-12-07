@@ -1,6 +1,7 @@
 import Foundation
 import Synchronization
 import Testing
+@testable import sand
 
 /// Every folder a test makes under the user's temp folder comes from here and is removed when the test ends,
 /// by the `.removesTemporaryFolders` trait every suite carries. Names start with `sand-tests-<pid>-`, so what is
@@ -84,14 +85,27 @@ enum TemporaryFolders {
     }
 }
 
+/// Also binds `StateFileCalls.system` to `.unsynced`: a test's state files go with its folders, so sand's writes in
+/// it skip the syncs that make them survive a power cut. A test that checks those syncs builds its calls from
+/// `StateFileCalls.syncing`.
 struct RemovesTemporaryFolders: SuiteTrait, TestTrait, TestScoping {
     var isRecursive: Bool {
         true
     }
 
     func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
-        try await TemporaryFolders.removingAfterwards(function)
+        try await StateFileCalls.$system.withValue(.unsynced) {
+            try await TemporaryFolders.removingAfterwards(function)
+        }
     }
+}
+
+extension StateFileCalls {
+    static let unsynced = StateFileCalls(
+        fullSync: { _, _ in 0 },
+        rename: { from, to in Darwin.rename(from, to) },
+        syncDirectory: { _, _ in 0 }
+    )
 }
 
 extension Trait where Self == RemovesTemporaryFolders {

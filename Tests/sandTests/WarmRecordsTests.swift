@@ -47,25 +47,25 @@ struct WarmRecordsTests {
         let before = warmRecord(id: nil, phase: "registering")
         let after = warmRecord()
         let events = Mutex<[String]>([])
-        let system = StateFileCalls.system
+        let syncing = StateFileCalls.syncing
         let calls = StateFileCalls(
             fullSync: { descriptor, path in
                 let synced = try? WarmRecords.read(URL(fileURLWithPath: path))
                 let current = try? WarmRecords.read(url)
                 events.withLock { $0.append("fullSync \(URL(fileURLWithPath: path).lastPathComponent) new=\(synced == after) old=\(current == before)") }
-                return system.fullSync(descriptor, path)
+                return syncing.fullSync(descriptor, path)
             },
             rename: { from, to in
                 events.withLock { $0.append("rename \(URL(fileURLWithPath: from).lastPathComponent) \(URL(fileURLWithPath: to).lastPathComponent)") }
-                return system.rename(from, to)
+                return syncing.rename(from, to)
             },
             syncDirectory: { descriptor, path in
                 events.withLock { $0.append("syncDirectory \(URL(fileURLWithPath: path).lastPathComponent)") }
-                return system.syncDirectory(descriptor, path)
+                return syncing.syncDirectory(descriptor, path)
             },
             unlink: { path in
                 events.withLock { $0.append("unlink \(URL(fileURLWithPath: path).lastPathComponent)") }
-                return system.unlink(path)
+                return syncing.unlink(path)
             }
         )
         let store = WarmRecordStore(url: url, durable: .absent, calls: calls, logger: logger)
@@ -87,10 +87,10 @@ struct WarmRecordsTests {
 
     @Test func aFailedSyncLeavesTheOldFileAndItsDurableState() async throws {
         let url = directory.appendingPathComponent(WarmRecords.fileName(vm: "slot", runnerName: "slot-0a1b2"))
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         let failing = Mutex(false)
         calls.fullSync = { descriptor, path in
-            failing.withLock { $0 } ? -1 : StateFileCalls.system.fullSync(descriptor, path)
+            failing.withLock { $0 } ? -1 : StateFileCalls.syncing.fullSync(descriptor, path)
         }
         let store = WarmRecordStore(url: url, durable: .absent, calls: calls, logger: logger)
         let old = warmRecord()

@@ -617,9 +617,9 @@ struct WarmLeftoverTests {
 
     @Test func aFailedVMGoneWriteKeepsTheSlotFromCloningUntilItSucceeds() async throws {
         let failing = Mutex(false)
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         calls.fullSync = { descriptor, path in
-            failing.withLock { $0 } ? -1 : StateFileCalls.system.fullSync(descriptor, path)
+            failing.withLock { $0 } ? -1 : StateFileCalls.syncing.fullSync(descriptor, path)
         }
         let f = try Fixture(calls: calls)
         f.registrations.onDelete(.busy("running a job"))
@@ -926,7 +926,7 @@ struct WarmLeftoverTests {
     }
 
     @Test func aRecordThatCannotBeWrittenIsLoggedAndTheIterationGoesOn() async throws {
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         calls.fullSync = { _, _ in -1 }
         let f = try Fixture(calls: calls)
         f.api.base.answer("DELETE", "/orgs/org/actions/runners/42", status: 204)
