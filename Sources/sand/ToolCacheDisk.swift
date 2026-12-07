@@ -38,8 +38,6 @@ struct ToolCacheDisk: Sendable {
         var inode: UInt64 = 0
     }
 
-    static let platform = ToolCacheBuildSpec.platform
-
     let detector: GuestOSDetector
     let clone: Clone
     let volume: Volume
@@ -196,7 +194,7 @@ struct ToolCacheDisk: Sendable {
         guard let stamp = Self.stamp(of: image) else {
             if cache.builds {
                 let state = building.isBuilding(image) ? "is being built" : "is not built yet"
-                logger.log(implicit ? .info : .warning, "\(skip): its image for \(Self.platform) \(state)")
+                logger.log(implicit ? .info : .warning, "\(skip): its image for \(ToolCachePlatform.macOS.stem) \(state)")
             } else {
                 logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
             }

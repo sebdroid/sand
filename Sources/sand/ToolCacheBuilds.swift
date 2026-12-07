@@ -1411,7 +1411,7 @@ extension ToolCacheBuilds {
             }
         }
         for entry in vms + warm where guest(entry.vm) != .linux {
-            for spec in entry.vm.resolvedToolCaches.compactMap(ToolCacheBuildSpec.init) {
+            for spec in entry.vm.resolvedToolCaches.compactMap { ToolCacheBuildSpec($0) } {
                 if specs[spec.image] == nil {
                     specs[spec.image] = spec
                     runnerFolders[spec.image] = entry.vm.runnerCacheFolder

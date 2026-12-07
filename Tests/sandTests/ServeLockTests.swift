@@ -51,7 +51,7 @@ struct ServeLockTests {
             $0.image = image
         }
         try ToolCacheBuildRecord(
-            fingerprint: "f", writer: .prepare, contentKey: "k", builderVM: "sand-tool-cache-x", base: "golden", platform: ToolCacheBuildSpec.platform, majors: [26],
+            fingerprint: "f", writer: .prepare, contentKey: "k", builderVM: "sand-tool-cache-x", base: "golden", platform: ToolCachePlatform.macOS.stem, majors: [26],
             newImage: "\(image).new-1", stepRunning: "python", startedAt: Date(), downloadSeconds: 1, runningSeconds: 120, buildTimeout: 5400
         ).write(to: ToolCacheFiles(image: image).buildRecord)
         let lines = try LogLines()

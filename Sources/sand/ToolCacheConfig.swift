@@ -116,6 +116,18 @@ extension Config {
         var builds: Bool {
             definition.image == nil
         }
+
+        // The image a VM of the platform clones. A built cache keeps one image per platform side by side in its folder,
+        // and a hand-made image is a macOS disk, so Linux guests have none.
+        func image(for platform: ToolCachePlatform) -> String? {
+            if platform == .macOS {
+                return image
+            }
+            guard builds else {
+                return nil
+            }
+            return ((image as NSString).deletingLastPathComponent as NSString).appendingPathComponent(platform.imageName)
+        }
     }
 
     // The toolCaches map with what the VMs' lists need to resolve against it: where built images go and the token file.
@@ -157,7 +169,7 @@ extension Config {
             case .off:
                 return nil
             }
-            let image = definition.image ?? (root as NSString).appendingPathComponent("\(name)/macos-arm64.img")
+            let image = definition.image ?? (root as NSString).appendingPathComponent("\(name)/\(ToolCachePlatform.macOS.imageName)")
             return ToolCache(name: name, definition: definition, image: image, dotComTokenPath: dotComTokenPath)
         }
 

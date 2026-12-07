@@ -7,7 +7,6 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     static let builderRevision = 6
     static let layoutVersion = 1
     static let architecture = "arm64"
-    static let platform = "macos-arm64"
     static let defaultRefresh = "7d"
 
     enum Tool: String, CaseIterable, Sendable, Codable, Comparable {
@@ -162,6 +161,7 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
     }
 
     let name: String
+    let platform: ToolCachePlatform
     let image: String
     let defaults: Defaults
     let add: [Tool: [String]]
@@ -183,13 +183,14 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
 
     // nil for a hand-made image. Parts the validator refuses are left out, since such a config never runs. github
     // starts from GitHub's list and every other cache starts empty.
-    init?(_ toolCache: Config.ToolCache?) {
-        guard let toolCache, toolCache.builds else {
+    init?(_ toolCache: Config.ToolCache?, platform: ToolCachePlatform = .macOS) {
+        guard let toolCache, toolCache.builds, let image = toolCache.image(for: platform) else {
             return nil
         }
         let definition = toolCache.definition
         name = toolCache.name
-        image = toolCache.image
+        self.platform = platform
+        self.image = image
         defaults = definition.from.flatMap(Defaults.init) ?? (toolCache.name == Config.ToolCacheCatalog.builtIn ? .github : .none)
         add = Self.patterns(definition.tools?.add)
         remove = Self.patterns(definition.tools?.remove)
@@ -283,7 +284,7 @@ struct ToolCacheBuildSpec: Sendable, Equatable {
         }
         let canonical = Canonical(
             layout: Self.layoutVersion,
-            platform: Self.platform,
+            platform: platform.stem,
             architecture: Self.architecture,
             builderRevision: Self.builderRevision,
             defaults: defaults.text,
@@ -419,7 +420,7 @@ enum VersionPattern {
             return "must not be empty"
         }
         if pattern.lowercased().hasSuffix("t") {
-            return "names a free-threaded build, which GitHub's macOS builds offer only as a separate framework that sand does not install"
+            return "names a free-threaded build, which sand does not install"
         }
         guard pattern.allSatisfy({ $0.isASCII && ($0.isNumber || ".*?".contains($0)) }) else {
             return "may only use digits, '.', '*' and '?'"
