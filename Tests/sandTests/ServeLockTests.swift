@@ -29,15 +29,62 @@ struct ServeLockTests {
         #expect(fcntl(inherited, F_GETFD) & FD_CLOEXEC == 0)
         let adopted = try #require(ServeLock.adopt(descriptor: inherited, root: root))
         #expect(fcntl(adopted.descriptor, F_GETFD) & FD_CLOEXEC != 0)
-        lock.release()
-        #expect(isBusy(ServeLock.exclusive(root: root)))
         adopted.release()
+        lock.release()
 
-        let other = open(root.appendingPathComponent("other").path, O_RDWR | O_CREAT, 0o600)
-        #expect(ServeLock.adopt(descriptor: other, root: root) == nil)
-        #expect(fcntl(other, F_GETFD) & FD_CLOEXEC != 0)
-        close(other)
+        #expect(ServeLock.adopt(descriptor: open(root.appendingPathComponent("other").path, O_RDWR | O_CREAT, 0o600), root: root) == nil)
         #expect(ServeLock.adopt(descriptor: 9_999, root: root) == nil)
+    }
+
+    // A child being spawned holds a copy of every descriptor until its exec, as this dup does.
+    @Test func aReleasedLockIsFreeAtOnceAlthoughACopyOfItsDescriptorIsStillOpen() throws {
+        let root = try TemporaryFolders.make("serve")
+        let run = try #require(held(ServeLock.shared(root: root)))
+        let runCopy = dup(run.descriptor)
+        defer { close(runCopy) }
+        run.release()
+        let prepare = try #require(held(ServeLock.exclusive(root: root)))
+
+        let prepareCopy = dup(prepare.descriptor)
+        defer { close(prepareCopy) }
+        prepare.release()
+        #expect(held(ServeLock.shared(root: root)) != nil)
+    }
+
+    @Test func runsShareTheLockAndPrepareGetsItOnlyWhenNoRunHoldsIt() throws {
+        let root = try TemporaryFolders.make("serve")
+        let first = try #require(held(ServeLock.shared(root: root)))
+        let second = try #require(held(ServeLock.shared(root: root)))
+        #expect(isBusy(ServeLock.exclusive(root: root)))
+        first.release()
+        #expect(isBusy(ServeLock.exclusive(root: root)))
+        second.release()
+        let prepare = try #require(held(ServeLock.exclusive(root: root, now: Date(timeIntervalSince1970: 1_000_000))))
+        guard case .busy(let record) = ServeLock.shared(root: root) else {
+            Issue.record("a run took the lock prepare holds")
+            return
+        }
+        #expect(record?.pid == getpid() && record?.since == Date(timeIntervalSince1970: 1_000_000))
+        prepare.release()
+        #expect(ServeLock.holder(root: root) == nil)
+        #expect(held(ServeLock.shared(root: root)) != nil)
+    }
+
+    // prepare reads serve.want as a run that still waits, so a run lets it go before it serves.
+    @Test func aRunLetsServeWantGoBeforeItServes() async throws {
+        let root = try TemporaryFolders.make("serve")
+        let prepare = try #require(held(ServeLock.exclusive(root: root)))
+        let waited = Box(0)
+        let wait = ServeWait(root: root, clock: ManualDemandClock().clock, sleep: { _ in
+            waited.update { $0 += 1 }
+            #expect(ServeLock.runWaits(root: root))
+            prepare.release()
+        }, logger: Logger(label: "sand", minimumLevel: .critical))
+        let lock = try #require(try await wait.take(carried: nil))
+        #expect(waited.get == 1)
+        #expect(!ServeLock.runWaits(root: root))
+        #expect(isBusy(ServeLock.exclusive(root: root)))
+        lock.release()
     }
 
     @Test func aRunThatFindsPrepareBuildingHoldsServeWantWaitsSaysWhatItWaitsForAndServesOnceItStops() async throws {
@@ -83,12 +130,9 @@ struct ServeLockTests {
         #expect(lines.count(" of its 90m limit") == 1)
         #expect(ServeWait.doing(ServeLock.holder(root: root), now: written.addingTimeInterval(75)) == "building github macos-arm64, python, 3m 15s of its 90m limit")
 
-        // A child spawned beside this test can keep a released lock for a moment, so the run may wait once more.
         prepare.release()
-        repeat {
-            ticks.fire()
-            try await waitUntil("the run to serve or wait again") { served.isOpen || ticks.waiting == 1 }
-        } while !served.isOpen
+        ticks.fire()
+        try await waitUntil("the run to serve") { served.isOpen }
         let lock = try await taking.value
         #expect(lock != nil)
         #expect(lines.count("sand prepare has stopped; this run serves") == 1)
@@ -97,57 +141,26 @@ struct ServeLockTests {
     }
 }
 
-// A child that another test spawns holds a copy of each of this process's descriptors, O_CLOEXEC ones too, until its
-// exec closes them, and the lock goes only with the last copy. So a test that needs a released lock free at once takes
-// it in a process of its own, which spawns nothing.
+// A replacement takes over the process it runs in, and a closed descriptor shows only in the locks it no longer
+// holds, which a child spawned beside the test could keep for a moment, so these run in a process of their own.
 @Suite(.removesTemporaryFolders) struct ServeLockExecTests {
-    @Test func runsShareTheLockAndPrepareGetsItOnlyWhenNoRunHoldsIt() async throws {
+    // serve.lock was replaced while the earlier image held it, so the carried descriptor holds a file that is no
+    // longer serve.lock.
+    @Test func aCarriedDescriptorThatCannotBeAdoptedIsClosedAndTheRunTakesALockOfItsOwn() async throws {
         let root = try TemporaryFolders.make("serve").path
         await #expect(processExitsWith: .exitCode(0)) { [root = root as String] in
             let root = URL(fileURLWithPath: root)
-            guard let first = held(ServeLock.shared(root: root)), let second = held(ServeLock.shared(root: root)) else {
+            let earlier = root.appendingPathComponent("earlier.lock").path
+            let carried = open(ServeLock.path(root: root), O_RDWR | O_CREAT, 0o600)
+            guard carried > 2, flock(carried, LOCK_SH | LOCK_NB) == 0, rename(ServeLock.path(root: root), earlier) == 0 else {
                 exit(11)
             }
-            guard isBusy(ServeLock.exclusive(root: root)) else {
-                exit(12)
-            }
-            first.release()
-            guard isBusy(ServeLock.exclusive(root: root)) else {
+            let wait = ServeWait(root: root, clock: ManualDemandClock().clock, sleep: { _ in exit(12) }, logger: Logger(label: "sand", minimumLevel: .critical))
+            guard let lock = try? await wait.take(carried: carried) else {
                 exit(13)
             }
-            second.release()
-            guard let prepare = held(ServeLock.exclusive(root: root, now: Date(timeIntervalSince1970: 1_000_000))) else {
-                exit(14)
-            }
-            guard case .busy(let record) = ServeLock.shared(root: root), record?.pid == getpid(), record?.since == Date(timeIntervalSince1970: 1_000_000) else {
-                exit(15)
-            }
-            prepare.release()
-            guard ServeLock.holder(root: root) == nil, held(ServeLock.shared(root: root)) != nil else {
-                exit(16)
-            }
-            exit(0)
-        }
-    }
-
-    // prepare reads serve.want as a run that still waits, so a run lets it go before it serves.
-    @Test func aRunLetsServeWantGoBeforeItServes() async throws {
-        let root = try TemporaryFolders.make("serve").path
-        await #expect(processExitsWith: .exitCode(0)) { [root = root as String] in
-            let root = URL(fileURLWithPath: root)
-            guard let prepare = held(ServeLock.exclusive(root: root)) else {
-                exit(11)
-            }
-            let wait = ServeWait(root: root, clock: ManualDemandClock().clock, sleep: { _ in
-                guard ServeLock.runWaits(root: root) else {
-                    exit(12)
-                }
-                prepare.release()
-            }, logger: Logger(label: "sand", minimumLevel: .critical))
-            guard let lock = try? await wait.take(carried: nil) else {
-                exit(13)
-            }
-            guard !ServeLock.runWaits(root: root) else {
+            let probe = open(earlier, O_RDWR)
+            guard probe >= 0, flock(probe, LOCK_EX | LOCK_NB) == 0 else {
                 exit(14)
             }
             guard isBusy(ServeLock.exclusive(root: root)) else {

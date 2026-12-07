@@ -8,7 +8,6 @@ import Testing
 private struct PrepareRig {
     let rig: CycleRig
     let keyLoads = Box<[[GitHubAppKeys.Use]]>([])
-    let lastRun = Box<[String]>([])
 
     init(_ rig: CycleRig) {
         self.rig = rig
@@ -69,25 +68,6 @@ private struct PrepareRig {
     func index(of text: String) -> Int? {
         rig.lines.lines.firstIndex { $0.contains(text) }
     }
-
-    // serve.lock and serve.want are let go by closing their descriptor, and a child that another test spawns keeps a
-    // copy of each descriptor until its exec, so a later run on the same rig may still find one held and leave everything.
-    static let heldServeLock = ["a sand run serves on this Mac", "a sand run is waiting to serve"]
-
-    /// Runs prepare again while it left everything for such a copy, until the copy goes or the wait's limit passes.
-    /// The lines of the run it returns are in lastRun.
-    func runPastLockCopies(_ prepare: PrepareBuild) async throws -> PrepareBuild.Summary {
-        var summary = PrepareBuild.Summary()
-        _ = try await eventually {
-            let before = rig.lines.lines.count
-            summary = try await prepare.run()
-            let lines = Array(rig.lines.lines.dropFirst(before))
-            lastRun.set(lines)
-            let held = lines.contains { line in Self.heldServeLock.contains { line.contains($0) } }
-            return !held || summary.built > 0 || summary.failed > 0
-        }
-        return summary
-    }
 }
 
 private func appsImage(_ rig: CycleRig) -> String {
@@ -131,7 +111,7 @@ struct PrepareBuildTests {
         let config = try p.config()
         #expect(try await p.prepare(config).run() == .init(built: 2))
 
-        let again = try await p.runPastLockCopies(p.prepare(config))
+        let again = try await p.prepare(config).run()
 
         #expect(again == .init(upToDate: 2))
         #expect(again.line == "prepare complete: 0 built, 2 up to date, 0 failed")
@@ -207,7 +187,7 @@ struct PrepareBuildTests {
         #expect(rig.lines.count("prepare: tool cache apps linux-arm64-ubuntu24.04 (Ubuntu 24.04) built in ") == 1)
         #expect(FileManager.default.fileExists(atPath: ToolCacheFiles(image: rig.ubuntuImage).lockFile))
 
-        let again = try await p.runPastLockCopies(p.prepare(config))
+        let again = try await p.prepare(config).run()
 
         #expect(again == .init(upToDate: 4))
         #expect(rig.host.tartRunArguments.count == 5)
@@ -303,7 +283,7 @@ struct PrepareBuildTests {
         #expect(rig.host.callCount("tart clone") == 0)
 
         rig.host.placeSuspended("other-tool")
-        #expect(try await p.runPastLockCopies(p.prepare(config)) == .init(built: 2), "\(rig.lines.lines.suffix(20))")
+        #expect(try await p.prepare(config).run() == .init(built: 2), "\(rig.lines.lines.suffix(20))")
     }
 
     // A Linux builder takes its memory in the host budget beside every VM that runs on this Mac, whoever started it.
@@ -328,7 +308,7 @@ struct PrepareBuildTests {
         #expect(rig.host.callCount("tart clone") == 0)
 
         rig.host.placeSuspended("by-hand")
-        #expect(try await p.runPastLockCopies(prepare) == .init(built: 1), "\(rig.lines.lines.suffix(20))")
+        #expect(try await prepare.run() == .init(built: 1), "\(rig.lines.lines.suffix(20))")
         #expect(rig.lines.count("so no builder can boot") == 1)
     }
 
@@ -344,11 +324,11 @@ struct PrepareBuildTests {
         rig.host.place("by-hand", running: true)
         rig.host.place("other-tool", running: true)
 
-        let summary = try await p.runPastLockCopies(p.prepare(config))
+        let summary = try await p.prepare(config).run()
 
         #expect(summary == .init(left: 1) && summary.exitCode == 75)
-        #expect(p.lastRun.get.filter { $0.contains("prepare: tool cache apps macos-arm64 left: prepare stopped before it") }.count == 1)
-        #expect(p.lastRun.get.filter { $0.contains("2 macOS VMs run on this Mac") }.count == 1)
+        #expect(rig.lines.count("prepare: tool cache apps macos-arm64 left: prepare stopped before it") == 1)
+        #expect(rig.lines.count("2 macOS VMs run on this Mac") == 1)
         #expect(rig.lines.count("prepare: tool cache github macos-arm64 left") == 0)
     }
 
@@ -434,7 +414,7 @@ struct PrepareBuildTests {
         let attempt = try #require(ToolCacheAttempt.read(rig.directory))
         #expect(attempt.state == .cancelled && attempt.retryAt == nil && attempt.writer == .prepare)
 
-        #expect(try await p.runPastLockCopies(p.prepare(config)) == .init(built: 1))
+        #expect(try await p.prepare(config).run() == .init(built: 1))
         #expect(rig.lines.count("tool cache build: picks up the build stopped part way at python on \(record.newImage)") == 1)
     }
 
