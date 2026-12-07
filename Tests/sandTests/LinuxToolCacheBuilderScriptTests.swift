@@ -61,6 +61,7 @@ private final class LinuxBuilder {
         try file(root.appendingPathComponent("proc/swaps"), "Filename\tType\tSize\tUsed\tPriority\n")
         try file(root.appendingPathComponent("etc/os-release"), "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"\n")
         try file(root.appendingPathComponent("free-kb"), "99999999")
+        try file(root.appendingPathComponent("used-kb"), "2500000")
         try file(mounts, "")
         try disk()
     }
@@ -232,7 +233,7 @@ private final class LinuxBuilder {
                 if [ -L "$1" ]; then rm "$1" && mkdir "$1"; fi
                 """),
             "SAND_TCB_STAT": try stub("stat", #"[ "$1" = -c ] && [ "$2" = %u ] && exec /usr/bin/stat -f %u "$3"; exit 64"#),
-            "SAND_TCB_DF": try stub("df", "printf 'Filesystem 1K-blocks Used Available\\n/dev/x 1 1 %s\\n' \"$(cat '\(root.appendingPathComponent("free-kb").path)')\""),
+            "SAND_TCB_DF": try stub("df", "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 1 %s %s 1%% %s\\n' \"$(cat '\(root.appendingPathComponent("used-kb").path)')\" \"$(cat '\(root.appendingPathComponent("free-kb").path)')\" \"$2\""),
             "SAND_TCB_IP": try stub("ip", #"[ "$*" = "-o -4 route show default" ] && echo 'default via 192.168.64.1 dev enp0s1 proto dhcp src 192.168.64.5 metric 100'"#),
         ]
         var all = environment
@@ -771,7 +772,9 @@ struct LinuxToolCacheBuilderScriptTests {
         let bind = try #require(calls.firstIndex(of: "umount \(b.installFolder.path)"))
         let volume = try #require(calls.firstIndex(of: "umount \(b.volume.path)"))
         let check = try #require(calls.firstIndex(of: "e2fsck -fn \(b.device.path)"))
-        #expect(bind < volume && volume < check)
+        let measured = try #require(calls.firstIndex(of: "df -Pk \(b.volume.path)"))
+        #expect(measured < bind && bind < volume && volume < check)
+        #expect(result.has("SAND_TCB used 2500000"))
         #expect(result.has("SAND_TCB uuid \(LinuxBuilder.uuid)"))
         #expect(result.has("SAND_TCB unmounted"))
         #expect(b.exists(b.volume.appendingPathComponent(".sand-tool-cache")))

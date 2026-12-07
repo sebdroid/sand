@@ -50,10 +50,15 @@ struct ServeLockTests {
             $0.cache = "github"
             $0.image = image
         }
+        let buildRecord = ToolCacheFiles(image: image).buildRecord
         try ToolCacheBuildRecord(
             fingerprint: "f", writer: .prepare, contentKey: "k", builderVM: "sand-tool-cache-x", base: "golden", platform: ToolCachePlatform.macOS.stem, majors: [26],
             newImage: "\(image).new-1", stepRunning: "python", startedAt: Date(), downloadSeconds: 1, runningSeconds: 120, buildTimeout: 5400
-        ).write(to: ToolCacheFiles(image: image).buildRecord)
+        ).write(to: buildRecord)
+        // The running time counts on in real time from the record's modification date, so a date ahead of the clock keeps
+        // the time this test takes out of the status line.
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(86_400)], ofItemAtPath: buildRecord)
+        let written = try #require(try FileManager.default.attributesOfItem(atPath: buildRecord)[.modificationDate] as? Date)
         let lines = try LogLines()
         let manual = ManualDemandClock()
         let ticks = TickGate()
@@ -74,8 +79,9 @@ struct ServeLockTests {
             ticks.fire()
             try await waitUntil("wait \(step)") { ticks.waiting == 1 }
         }
-        #expect(lines.count("still waiting for sand prepare (pid \(getpid())): building github macos-arm64, python, 2m") == 1)
+        #expect(lines.count("still waiting for sand prepare (pid \(getpid())): building github macos-arm64, python, 2m of its 90m limit") == 1)
         #expect(lines.count(" of its 90m limit") == 1)
+        #expect(ServeWait.doing(ServeLock.holder(root: root), now: written.addingTimeInterval(75)) == "building github macos-arm64, python, 3m 15s of its 90m limit")
 
         // A child spawned beside this test can keep a released lock for a moment, so the run may wait once more.
         prepare.release()

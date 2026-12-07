@@ -22,7 +22,7 @@ struct ToolCacheDoctorTests {
         return doctor.report(config)
     }
 
-    // A build keeps the larger of its own 10 GB and host.disk.reserve free beside what it writes.
+    // A build keeps the larger of its own 10 GB and host.disk.reserve free beside what the volume holds.
     @Test func theRoomABuildNeedsCountsHostDiskReserveWhenItIsLarger() async throws {
         let rig = try CycleRig()
         try await rig.built(contentKey: "k")
@@ -45,6 +45,10 @@ struct ToolCacheDoctorTests {
             ).report(config).issues.map(\.message).filter { $0.contains("free, less than") }
         }
         #expect(issues(reserve: 5_000_000_000).isEmpty)
+        #expect(issues(reserve: 20_000_000_000) == ["tool cache image \(rig.image): its volume has 20.0 GB free, less than the last build used plus host.disk.reserve 20.0 GB (25.1 GB); the next build may fail for space."])
+
+        lock.sizes = .init(hostedtoolcache: 0, frameworks: 0, actionarchivecache: 0, volume: 5_000_000)
+        try lock.write(to: rig.files.lockFile)
         #expect(issues(reserve: 20_000_000_000) == ["tool cache image \(rig.image): its volume has 20.0 GB free, less than the last build used plus host.disk.reserve 20.0 GB (25.1 GB); the next build may fail for space."])
     }
 

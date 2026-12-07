@@ -155,7 +155,7 @@ struct AddressWaitTests {
         }
         #expect(boot.lookups.arguments.count == 1)
         #expect(boot.clock.elapsed == .seconds(limit))
-        #expect(boot.lines.count("[warning] test VM lifecycle has no IP address after \(limit)s while Tart reported it running, so sand replaces it: tart exited with code 1: no IP address found") == 1)
+        #expect(boot.lines.count("[warning] test VM lifecycle has no IP address after \(limit)s while Tart reported it running: tart exited with code 1: no IP address found") == 1)
         #expect(boot.lines.count("[warning]") == 1)
     }
 
@@ -263,7 +263,7 @@ struct AddressWaitTests {
         }
         #expect(boot.lookups.arguments.count == 1)
         #expect(boot.clock.elapsed == .zero)
-        #expect(boot.lines.count("scheduling restart: vmExitedBeforeIP") == 1)
+        #expect(boot.lines.count("resolve VM IP failed: vmExitedBeforeIP") == 1)
         #expect(boot.lines.count("has no IP address") == 0)
     }
 

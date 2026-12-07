@@ -5,7 +5,7 @@ import Testing
 private let widgetSHA = "c0ffee" + String(repeating: "3", count: 34)
 private let script = "make tools"
 private let actionsOutput = "SAND_TCB actions repositories=2 archives=2\n"
-private let finishOutput = "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB unmounted\n"
+private let finishOutput = "SAND_TCB size hostedtoolcache 2000000\nSAND_TCB size Library 500000\nSAND_TCB size actionarchivecache 300000\nSAND_TCB foreign 0\nSAND_TCB used 4000000\nSAND_TCB unmounted\n"
 private let prepareOutput = "SAND_TCB macos 26.1\nSAND_TCB user admin uid=501 gid=20\n"
 
 private func stepsReport() -> String {

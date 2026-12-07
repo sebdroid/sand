@@ -461,7 +461,8 @@ STATE=$TMP/sand-tcb
 
 say() { printf 'SAND_TCB %s\n' "$*"; }
 stop() { code=$1; shift; printf '%s\n' "$*" >&2; exit "$code"; }
-free_kb() { "$DF" -k "$1" 2> /dev/null | awk 'NR == 2 { print $4 }'; }
+free_kb() { "$DF" -Pk "$1" 2> /dev/null | awk 'NR == 2 { print $4 }'; }
+used_kb() { "$DF" -Pk "$1" 2> /dev/null | awk 'NR == 2 { print $3 }'; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 last_line() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -n 1; }
 # sudo only makes a folder that is not there, as in the job guest step.
@@ -766,6 +767,7 @@ finish() {
   printf '1\nuid=%s\nname=%s\nbuilt=%s\n' "$(id -u)" "$NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$V/.sand-tool-cache.tmp" \
     && mv "$V/.sand-tool-cache.tmp" "$V/.sand-tool-cache" || stop 12 "cannot write the marker"
   sync
+  say "used $(used_kb "$V")"
 \#(platform.unmount)
   say "unmounted"
 }

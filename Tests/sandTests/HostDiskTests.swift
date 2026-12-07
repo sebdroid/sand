@@ -12,7 +12,7 @@ struct HostDiskTests {
 
     private func disk(free: Int, use: Int? = nil, reserve: Int = DiskLimit.defaultReserveBytes, reading: FakeDiskReading? = nil, caches: [URL] = [], lifetime: Duration = HostDisk.holdingsLifetime) -> (HostDisk, FakeDiskReading) {
         let reading = reading ?? FakeDiskReading(freeBytes: free)
-        return (HostDisk(limit: DiskLimit(useBytes: use, reserveBytes: reserve), reading: reading, tartHome: tartHome, caches: caches, recheck: .milliseconds(20), lifetime: lifetime), reading)
+        return (HostDisk(limit: DiskLimit(useBytes: use, reserveBytes: reserve), reading: reading, tartHome: tartHome, caches: { caches }, recheck: .milliseconds(20), lifetime: lifetime), reading)
     }
 
     @Test func theFloorDefaultsToFiveGBOfAThousandMBAndTheHostSectionSetsBoth() throws {
@@ -208,7 +208,7 @@ struct HostDiskTests {
     @Test func aVMWithoutACacheKeyCountsTheDefaultRunnerFolder() throws {
         let config = try Config.load(path: writeTempFile(contents: ConfigYAML.script(vm: "{ source: { type: local, name: golden }, guest: linux }")).path)
 
-        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }) == [URL(fileURLWithPath: Config.expandPath(HostConfig.Caches.defaultRunner))])
+        #expect(HostDisk.caches(config: config, only: [], detector: GuestOSDetector(tartHome: tartHome), facts: nil) == [URL(fileURLWithPath: Config.expandPath(HostConfig.Caches.defaultRunner))])
     }
 
     // host.disk.use counts what sand keeps for an image it builds next to the image, script entries' VMs included.
@@ -227,9 +227,74 @@ struct HostDiskTests {
               - { name: slot, runnerType: box, run: "true" }
             """).path)
 
-        #expect(HostDisk.caches(config: config, only: [], guest: { $0.guestOverride }).map(\.path) == [
+        #expect(HostDisk.caches(config: config, only: [], detector: GuestOSDetector(tartHome: tartHome), facts: nil).map(\.path) == [
             "/tmp/hand.img", "/tmp/runner", "/tmp/tc/github/downloads", "/tmp/tc/github/macos-arm64.empty.img", "/tmp/tc/github/macos-arm64.img",
         ])
+    }
+
+    // A local Linux image, noble, in this suite's Tart home, served by a type that takes github and a hand-made cache.
+    private func linuxCaches(tools: String = "/tmp/tc", host: String = "") throws -> (config: Config, detector: GuestOSDetector, facts: ImageFactsStore, key: String) {
+        let folder = tartHome.appendingPathComponent("vms/noble", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{\"os\":\"linux\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        let detector = GuestOSDetector(tartHome: tartHome)
+        let key = try #require(ImageFactsStore.key(for: .init(type: .local, image: nil, name: "noble"), detector: detector))
+        let config = try Config.load(path: writeTempFile(contents: """
+            host: { caches: { runner: /tmp/runner, tools: \(tools) }\(host) }
+            toolCaches:
+              hand: { image: /tmp/hand.img }
+            runnerTypes:
+              - name: ubuntu
+                vm: { source: { type: local, name: noble }, toolCaches: [github, hand] }
+            script:
+              - { name: pool, runnerType: ubuntu, run: ./agent.sh }
+            """).path)
+        return (config, detector, ImageFactsStore(directory: try TemporaryFolders.make("facts"), sandVersion: "test"), key)
+    }
+
+    // A Linux VM clones the image of the Ubuntu version its image's facts name, and a hand-made image is a macOS disk.
+    @Test(.timeLimit(.minutes(5))) func aLinuxVMCountsTheImageOfItsUbuntuVersionOnceItsFactsNameIt() throws {
+        let (config, detector, facts, key) = try linuxCaches()
+        #expect(HostDisk.caches(config: config, only: [], detector: detector, facts: facts).map(\.path) == ["/tmp/runner"])
+
+        _ = facts.update(key) { $0.os = "ubuntu 24.04"; $0.sudo = true }
+
+        #expect(HostDisk.caches(config: config, only: [], detector: detector, facts: facts).map(\.path) == [
+            "/tmp/runner", "/tmp/tc/github/downloads", "/tmp/tc/github/linux-arm64-ubuntu24.04.img",
+        ])
+    }
+
+    @Test(.timeLimit(.minutes(5))) func aLinuxImageWhoseFactsArriveAfterTheStartCountsTowardHostDiskUse() async throws {
+        let (config, detector, facts, key) = try linuxCaches()
+        let reading = FakeDiskReading(freeBytes: 200_000_000_000)
+        reading.setAllocated(20_000_000_000, under: URL(fileURLWithPath: "/tmp/tc/github/linux-arm64-ubuntu24.04.img"))
+        let disk = HostDisk(
+            limit: DiskLimit(useBytes: 100_000_000_000, reserveBytes: DiskLimit.defaultReserveBytes), reading: reading, tartHome: tartHome,
+            caches: { HostDisk.caches(config: config, only: [], detector: detector, facts: facts) }, lifetime: .zero
+        )
+        #expect(await disk.view().holdings.cachesBytes == 0)
+
+        _ = facts.update(key) { $0.os = "ubuntu 24.04"; $0.sudo = true }
+
+        let view = await disk.view()
+        #expect(view.holdings.cachesBytes == 20_000_000_000)
+        #expect(view.takenBytes == 20_000_000_000)
+    }
+
+    // A refresh gives the image a key no boot has recorded facts for yet, and the images it built stay on disk.
+    @Test(.timeLimit(.minutes(5))) func aLinuxVMWithoutFactsCountsTheUbuntuImagesAlreadyInItsCacheFolder() throws {
+        let tools = try TemporaryFolders.make("tools")
+        let github = tools.appendingPathComponent("github", isDirectory: true)
+        try FileManager.default.createDirectory(at: github, withIntermediateDirectories: true)
+        for name in ["linux-arm64-ubuntu22.04.img", "linux-arm64-ubuntu24.04.img", "linux-arm64-ubuntu24.04.img.lock.json", "linux-arm64-ubuntu.img", "macos-arm64.img"] {
+            try Data().write(to: github.appendingPathComponent(name))
+        }
+        let (config, detector, facts, _) = try linuxCaches(tools: tools.path)
+
+        #expect(HostDisk.caches(config: config, only: [], detector: detector, facts: facts).map(\.path) == [
+            "/tmp/runner", github.appendingPathComponent("downloads").path,
+            github.appendingPathComponent("linux-arm64-ubuntu22.04.img").path, github.appendingPathComponent("linux-arm64-ubuntu24.04.img").path,
+        ].sorted())
     }
 
     @Test func aRefusedPullThroughTartStartsNoTartPull() async throws {

@@ -252,7 +252,8 @@ struct RunSetup: Sendable {
         } else {
             logger.info(MemoryPlan.unlimitedLine)
         }
-        let hostDisk = HostDisk.make(config: config, only: only, guest: guest, reading: diskReading, tartHome: guestDetector.tartHome)
+        let imageFacts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        let hostDisk = HostDisk.make(config: config, only: only, detector: guestDetector, facts: imageFacts, reading: diskReading)
         if let hostDisk {
             logger.info(await hostDisk.startLine())
         } else {
@@ -295,7 +296,7 @@ struct RunSetup: Sendable {
         let runnerVersionResolver = GitHubRunnerVersionResolver.standard(stateDirectory: stateDirectory)
         let runnerCache = RunnerCache(
             trees: .standard(stateDirectory: stateDirectory, tart: Tart(processRunner: processRunner, logger: makeLogger("tart.sand"))),
-            facts: .standard(stateDirectory: stateDirectory)
+            facts: imageFacts
         )
         let credentials = GitHubCredentialCache()
         let holds = GitHubHolds()

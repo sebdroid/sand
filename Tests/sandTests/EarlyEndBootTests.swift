@@ -475,7 +475,7 @@ struct EarlyEndBootTests {
         case .none:
             #expect(outcome == "ipNotReady")
             #expect(rig.host.runCount == 1)
-            #expect(rig.count("[warning] test resolve VM IP failed; scheduling restart: vmExitedBeforeIP") == 1)
+            #expect(rig.count("[warning] test resolve VM IP failed: vmExitedBeforeIP") == 1)
             try await waitUntil("the end of tart run to be logged") { rig.count("[warning] test tart run for slot exited: \(tartWords)") == 1 }
         }
     }
@@ -494,7 +494,7 @@ struct EarlyEndBootTests {
         #expect(rig.count("\(fallback)\(rig.clone) attached (\(tartWords)); starting slot again without it") == 1)
         #expect(rig.count(recorded) == 0)
         #expect(!rig.refused)
-        #expect(rig.count("[warning] test resolve VM IP failed; scheduling restart: vmExitedBeforeIP") == 1)
+        #expect(rig.count("[warning] test resolve VM IP failed: vmExitedBeforeIP") == 1)
     }
 
     @Test(arguments: EarlyEndPoint.afterTheAddress)

@@ -78,10 +78,16 @@ struct ToolCacheLock: Codable, Sendable, Equatable {
         var certifi: String?
     }
 
+    // In KB.
     struct Sizes: Codable, Sendable, Equatable {
         var hostedtoolcache: Int64?
         var frameworks: Int64?
         var actionarchivecache: Int64?
+        var volume: Int64?
+
+        var usedBytes: Int64 {
+            (volume ?? ((hostedtoolcache ?? 0) + (frameworks ?? 0) + (actionarchivecache ?? 0))) * 1_024
+        }
     }
 
     // One setup action as it ran, with tokens and masked values shown as ***.

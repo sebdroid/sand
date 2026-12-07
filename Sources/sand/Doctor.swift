@@ -103,18 +103,18 @@ struct Doctor: AsyncParsableCommand {
         report: (String) -> Void = { _ in }
     ) async -> [ConfigValidationIssue] {
         parks?.lines.forEach(report)
-        let loaded = loadConfig(location)
+        let stateDirectory = jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        let loaded = loadConfig(location, facts: facts)
         var issues = loaded.issues + (parks?.issues ?? [])
         var keys = GitHubAppKeys()
         if let config = loaded.config {
-            await Self.hostLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
             let detector = toolCacheDisk.detector
-            let stateDirectory = jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
-            let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+            await Self.hostLines(config, detector: GuestOSDetector(), facts: facts, host: .thisMac).forEach(report)
             let toolCache = toolCacheDisk.doctorReport(config, facts: facts)
             toolCache.lines.forEach { report("- \($0)") }
             issues += toolCache.issues
-            let reserve = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)?.limit.reserveBytes ?? 0
+            let reserve = HostDisk.make(config: config, only: [], detector: detector, facts: facts, reading: SystemDiskReading())?.limit.reserveBytes ?? 0
             let builds = ToolCacheDoctor(disk: toolCacheDisk, stateDirectory: stateDirectory, diskReserve: Int64(reserve), tartVersion: tartVersion).report(config)
             builds.lines.forEach { report("- \($0)") }
             ToolCacheDoctor.unownedLines(
@@ -145,11 +145,11 @@ struct Doctor: AsyncParsableCommand {
     }
 
     // What sand may take from this Mac and how many of each type fit in it now.
-    static func hostLines(_ config: Config, detector: GuestOSDetector, host: HostFacts, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) async -> [String] {
+    static func hostLines(_ config: Config, detector: GuestOSDetector, facts: ImageFactsStore?, host: HostFacts, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) async -> [String] {
         let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
         var lines = memoryLines(config, detector: detector, host: host, outsideMb: outside)
         lines += CorePlan(config: config, detector: detector, host: host).doctorLines
-        let disk = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: diskReading, tartHome: detector.tartHome)
+        let disk = HostDisk.make(config: config, only: [], detector: detector, facts: facts, reading: diskReading)
         if let disk {
             lines.append("- \(await disk.startLine(measured: true))")
         } else {
@@ -165,7 +165,7 @@ struct Doctor: AsyncParsableCommand {
         return MemoryPlan(config: config, detector: detector, limit: limit, outsideMb: outsideMb).doctorLines
     }
 
-    func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
+    func loadConfig(_ location: ConfigLocation, facts: ImageFactsStore?) -> (config: Config?, issues: [ConfigValidationIssue]) {
         let path: String
         switch location {
         case .given(let given), .found(let given):
@@ -182,7 +182,7 @@ struct Doctor: AsyncParsableCommand {
             let reading = SystemHostReading()
             let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
             issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac, outsideMb: outside))
-            issues.append(contentsOf: ConfigValidator.diskIssues(config, detector: detector))
+            issues.append(contentsOf: ConfigValidator.diskIssues(config, detector: detector, facts: facts))
             issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
             issues.append(contentsOf: Self.checkRunnerCacheAssets(config))
             issues.append(contentsOf: Self.checkRunnerShare(config))

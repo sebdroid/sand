@@ -120,11 +120,12 @@ struct ReadmeExampleConfigTests {
 
     // The README describes only runner types, github entries and script entries, and links the page that moves a config
     // off the older form once, as how-sand-works does where it says how a config is read. stopAfter appears only where
-    // it is set on a runner type, so the older stopAfter of an entry stays out.
+    // it is set on a runner type or listed as a runner type key, so the older stopAfter of an entry stays out.
     @Test func theREADMEShowsNoRunnersEntries() throws {
         let readme = try Self.readme()
         let agents = try Self.subsection("Agents of other CI systems")
-        let outside = readme.replacingOccurrences(of: agents, with: "")
+        let keys = try #require(try Self.subsection("All config keys").components(separatedBy: "\n## ").first)
+        let outside = readme.replacingOccurrences(of: agents, with: "").replacingOccurrences(of: keys, with: "")
 
         for block in Self.yamlBlocks(readme) {
             #expect(!block.components(separatedBy: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("runners:") }, "\(block)")

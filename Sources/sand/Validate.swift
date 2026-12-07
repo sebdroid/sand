@@ -101,7 +101,7 @@ struct Validate: ParsableCommand {
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)
             + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)
-            + ConfigValidator.diskIssues(config, only: only, detector: detector, reading: diskReading)
+            + ConfigValidator.diskIssues(config, only: only, detector: detector, facts: .standard(stateDirectory: stateDirectory), reading: diskReading)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
             + unbuildable(config, detector: detector, stateDirectory: stateDirectory).filter(\.isWarning).map { .init(severity: .warning, message: $0.text) }
     }

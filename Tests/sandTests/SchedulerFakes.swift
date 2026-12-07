@@ -62,7 +62,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
         lock.withLock { succeeds = value }
     }
 
-    /// nil answers `queued` with the job as asked.
+    /// nil answers from the job list: `queued` with the job as asked while the list has it, `gone` once it does not.
     func setRecheck(_ answer: JobRecheck?) {
         lock.withLock { recheckAnswer = answer }
     }
@@ -96,7 +96,7 @@ final class ScriptedDemand: JobDemandSource, @unchecked Sendable {
     func recheck(_ job: QueuedJob) async -> JobRecheck {
         lock.withLock {
             rechecks += 1
-            return recheckAnswers[job.id] ?? recheckAnswer ?? .queued(job)
+            return recheckAnswers[job.id] ?? recheckAnswer ?? (jobs.contains { $0.job.id == job.id } ? .queued(job) : .gone)
         }
     }
 }

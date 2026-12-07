@@ -192,7 +192,7 @@ sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that st
 
 ## Configuration
 
-The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. sand no longer reads a runners section, the form from before runner types; [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it.
+The config is a YAML file. The smallest one is in the [Quick start](#quick-start), and [fixtures/sample_runner_types_full_config.yml](fixtures/sample_runner_types_full_config.yml) sets every key of runner types and says what each one does. The [All config keys](#all-config-keys) section at the end lists every key, where it can go and its default. sand warns about a top-level key it does not know, except one that starts with `x-`, which can hold a YAML anchor that several entries share. sand no longer reads a runners section, the form from before runner types; [docs/moving-from-runners.md](docs/moving-from-runners.md) shows how to move it.
 
 ### VM source
 
@@ -390,7 +390,7 @@ host:
 | `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `2GB` |
 | `host.memory.liveCheck` | Which boots check what macOS and other apps use now: `all`, `onDemand` or `off`. | `all` |
 | `host.cores.use`, `host.cores.reserve` | The same for cores, as whole numbers or shares. | None |
-| `host.disk.use` | The most disk sand's images, VMs and caches take. A Linux VM's tool caches are not counted yet. | None |
+| `host.disk.use` | The most disk sand's images, VMs and caches take. | None |
 | `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `5GB` |
 
 A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`. `host.memory: unlimited` turns the limit off, and `unlimited` does the same for cores and disk. With the defaults, a 24 GB Mac runs two macOS guests of 8 GB but not a 4 GB Linux guest beside them, and a 16 GB Mac runs one. `sand doctor` shows how many of each type fit. To choose the limits, read [Sizing runners and hosts](docs/sizing.md#host-limits).
@@ -564,6 +564,174 @@ A job's own `setup-dotnet` step then finds the SDK there and skips the download.
 A VM that takes several caches gets a clone of each, and when two hold the same tool version the guest image's own wins, then the cache listed first, so list a cache you trust less after the others. A cache gives jobs only the tool versions its build recorded, the `env` you write for it and the `commands` you name in it, which sand adds at the end of PATH, so a program the image already has wins. A cache's `env` cannot set names that change how the runner, shells or programs start, such as `NODE_OPTIONS`, `BASH_ENV` or `DYLD_*`, and proxy and certificate names get a warning. With a cache attached, sand grows a macOS guest's disk before the job in place of Tart's agent, which needs passwordless sudo in the image; the default `github` cache is left off images without it, or whose disk cannot grow. A Linux VM gets a cache, mounted at `/mnt/sand-tool-cache/<name>`, only once a boot of its image has shown Ubuntu with passwordless sudo, which the mount needs. `sand validate` and `sand doctor` say which Ubuntu image each Linux type takes, or why it boots without one.
 
 If you would rather make the image yourself for macOS VMs, set a cache's `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
+
+### All config keys
+
+These tables list every key the config takes, one table for each part of the file. The In column says where a key can go: at the top level, in `defaults`, in an entry of `runnerTypes`, `github` or `script`, in an `overrides` line of a `github` entry, in `host`, in a `toolCaches` entry, or in `vm`, which is the `vm` map of `defaults` or of a runner type. `[]` stands for any entry of a list, and `<name>` for a name you choose. An interval is a whole number and a unit, such as `30s`, `15m`, `2h`, `1d`, `1w` or `1month`.
+
+When a key can be written in more than one place:
+
+- A runner type takes each key it leaves out from `defaults`. A key it sets replaces the one in `defaults` whole, and so does each key of `vm`, so a type's `vm.hardware` with only `ramGb` drops the `cpuCores` of `defaults`.
+- `extraLabels` add up instead: a runner carries those of `defaults`, its type, its `github` entry and its `overrides` line.
+- An `overrides` line's `runnerGroup` and `registration` win over the server's, and its `idleTimeout` over the type's, for the targets the line covers. Its `maxRunners` caps the line, and the type's and the server's still apply.
+- A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
+- A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels or caps.
+
+Keys that sand no longer reads are left out. Each is an error that names what replaced it, and `docs/moving-from-runners.md` covers the older runners section.
+
+#### Top level
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `defaults` | top level | Map of the keys marked `defaults` below | None | Keys every runner type takes when it leaves them out. See [Runner types](#runner-types). |
+| `runnerTypes` | top level | List of runner types | None | One entry for each kind of VM. See [Runner types](#runner-types). |
+| `github` | top level | List of servers | None | One entry for each GitHub server and App. See [GitHub App](#github-app). |
+| `script` | top level | List of script entries | None | One entry for each pool of another CI system's agents. See [Agents of other CI systems](#agents-of-other-ci-systems). |
+| `pollInterval` | top level | Interval | `30s` | The shortest time between two reads of a server's queue. See [On-demand runners](#on-demand-runners). |
+| `host` | top level | Map | None | What sand may take from this Mac, and where it keeps its caches. See [Host limits](#host-limits). |
+| `toolCaches` | top level | Map of cache names, or `github: false` to turn the built-in off | The built-in `github` | Disk images of tools and action archives. See [Tool cache disk](#tool-cache-disk). |
+
+#### Runner types and defaults
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `name` | `runnerTypes[]` | Letters, digits, `-`, `_` and `.`, unique ignoring case | Required | The label jobs ask for, and the start of the type's VM names. See [Runner types](#runner-types). |
+| `runnerName` | `runnerTypes[]` | Letters, digits, `-`, `_` and `.` | The type's `name` | What the type's GitHub runners are named, followed by `-` and 5 hex characters. |
+| `vm` | `defaults`, `runnerTypes[]` | Map of the keys in the [VM](#vm) table | None. Each type needs `vm.source` here or in `defaults` | The VM the type boots. |
+| `preRun` | `defaults`, `runnerTypes[]` | Shell command | None | Runs over SSH in each VM before the Actions runner is set up. See [Caching](#caching). |
+| `postRun` | `defaults`, `runnerTypes[]` | Shell command | None | Runs over SSH in each VM after its job. See [Caching](#caching). |
+| `healthCheck` | `defaults`, `runnerTypes[]` | Map of `command`, `interval` and `delay` | `echo healthcheck` every 30 seconds after 60 | Checks that each VM is alive. See [Health check](#health-check). |
+| `healthCheck.command` | `defaults`, `runnerTypes[]` | Shell command | Required in a `healthCheck` | The check, which fails when the command fails. |
+| `healthCheck.interval` | `defaults`, `runnerTypes[]` | Seconds, above 0 | `30` | Time between two checks. |
+| `healthCheck.delay` | `defaults`, `runnerTypes[]` | Seconds, 0 or more | `60` | Time before the first check. |
+| `extraLabels` | `defaults`, `runnerTypes[]` | List of labels | None | Labels the type's runners carry on top of the type's name. |
+| `maxRunners` | `runnerTypes[]` | Whole number above 0 | No cap | The most VMs of the type at once, warm ones included, across every server. See [On-demand runners](#on-demand-runners). |
+| `idleTimeout` | `defaults`, `runnerTypes[]` | Interval | `5m` | How long an on-demand VM waits for a job before sand removes it. See [On-demand runners](#on-demand-runners). |
+| `stopAfter` | `runnerTypes[]` | Whole number above 0 | None | Stops the type's warm VMs after this many runs. No server may boot the type on demand. See [Agents of other CI systems](#agents-of-other-ci-systems). |
+| `parkAfter` | `defaults`, `runnerTypes[]` | Whole number above 0, or `never` | `3` | Failed VMs in a row before the type boots nothing more. See [Health check](#health-check). |
+| `parkFor` | `defaults`, `runnerTypes[]` | `reload` or an interval | `reload` | How long a parked type waits before it tries again. `reload` waits for a reload or a restart. |
+
+#### VM
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `source.type` | `vm` | `oci` or `local` | Required in a `source` | An image pulled from a registry, or a VM that already exists in Tart. See [VM source](#vm-source). |
+| `source.image` | `vm` | Image reference | Required for `oci` | The image sand pulls. |
+| `source.name` | `vm` | Tart VM name | Required for `local` | The VM sand clones. |
+| `source.refresh` | `vm` | `never`, `always` or an interval | `1h` | When sand pulls an `oci` image again. |
+| `guest` | `vm` | `macos` or `linux` | Read from Tart's configuration for the image or VM | The guest, in place of what sand reads from Tart's configuration. See [VM source](#vm-source). |
+| `hardware.ramGb` | `vm` | Whole number above 0, in GB of 1024 MiB | The image's | Memory the guest is given. See [Sizing runners and hosts](docs/sizing.md). |
+| `hardware.cpuCores` | `vm` | Whole number above 0 | The image's | Cores the guest is given. |
+| `hardware.display.width` | `vm` | Whole number above 0 | Required in a `display` | Width of the guest's display. |
+| `hardware.display.height` | `vm` | Whole number above 0 | Required in a `display` | Height of the guest's display. |
+| `hardware.display.unit` | `vm` | `pt` or `px` | Tart's | Unit of the width and height. |
+| `hardware.display.refit` | `vm` | `true` or `false` | Tart's | Passes `--display-refit` or `--no-display-refit` to `tart set`. |
+| `hardware.audio` | `vm` | `true` or `false` | Tart's | `false` boots the VM with `--no-audio`. |
+| `mounts` | `vm` | List of mounts | None | Folders on the Mac shared with each VM. See [Directory mounts](#directory-mounts). |
+| `mounts[].host` | `vm` | Folder path | Required | The folder on the Mac. |
+| `mounts[].name` | `vm` | Name without `/` or `:` | The folder's name | The name the folder has in the guest. |
+| `mounts[].mode` | `vm` | `ro` or `rw` | `rw`, with a warning | Whether jobs can write to the folder. |
+| `cache.host` | `vm` | Folder path | None | The older name of `host.caches.runner`, still read with a warning for one release. |
+| `cache.name` | `vm` | Text | None | Ignored, and goes in the next release. |
+| `runnerCache` | `vm` | `linked`, `copy` or `false` | `linked` | How each VM gets the Actions runner. See [Sharing the unpacked runner](#sharing-the-unpacked-runner). |
+| `run.noGraphics` | `vm` | `true` or `false` | `true` | Passes `--no-graphics` to `tart run`. See [VM run options](#vm-run-options). |
+| `run.noClipboard` | `vm` | `true` or `false` | `false` | Passes `--no-clipboard`. |
+| `run.nested` | `vm` | `true` or `false` | `false` | Passes `--nested`, for nested virtualization. |
+| `run.rootDiskOpts` | `vm` | Text | None | Passed as `--root-disk-opts`. |
+| `run.softnet` | `vm` | `true` or `false` | `false` | Boots the VM on Softnet. |
+| `run.softnetAllow` | `vm` | List of rules, with `softnet: true` | None | Passed as `--net-softnet-allow`. |
+| `run.softnetBlock` | `vm` | List of rules, with `softnet: true` | None | Passed as `--net-softnet-block`. |
+| `run.softnetBlockHost` | `vm` | `true` or `false`, and `true` needs `softnet: true` | The value of `softnet` | Keeps jobs away from services on the Mac. |
+| `diskSizeGb` | `vm` | Whole number above 0, in GB of 1000 MB | The image's | Size of the guest's disk. See [Sizing runners and hosts](docs/sizing.md). |
+| `ssh.user` | `vm` | User name | `admin` | The user sand logs in as. See [SSH host keys and logins](#ssh-host-keys-and-logins). |
+| `ssh.password` | `vm` | Text, empty only with `verify: required` | `admin` | Used with `verify: off`, and when `auto` falls back. |
+| `ssh.port` | `vm` | 1 to 65535 | `22` | The guest's SSH port. |
+| `ssh.connectMaxRetries` | `vm` | Whole number above 0 | `120` | SSH attempts before the VM is restarted. |
+| `ssh.verify` | `vm` | `auto`, `required` or `off` | `auto` | Whether each VM gets a fresh host key that sand pins and a login key of its own. |
+| `ssh.agentTimeout` | `vm` | Interval, or a number of seconds | `2m` | How long sand waits for the guest agent and for each setup step. |
+| `toolCaches` | `vm` | List of at most 4 cache names | `[github]`, or `[]` while `toolCaches.github` is `false` | The tool caches the VM takes, in order. See [Tool cache disk](#tool-cache-disk). |
+
+#### GitHub servers
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `name` | `github[]` | Text, unique ignoring case | The host of `serverUrl` | The entry's name in messages. Two entries on one host need a name each. |
+| `serverUrl` | `github[]` | The instance's web URL, with no path | `https://github.com` | The GitHub Enterprise Server or GHE.com instance. See [GitHub Enterprise](#github-enterprise). |
+| `appId` | `github[]` | Whole number above 0 | None | The App's numeric ID. Set this or `clientId`. See [GitHub App](#github-app). |
+| `clientId` | `github[]` | Text without spaces | None | The App's client ID. Set this or `appId`. |
+| `privateKeyPath` | `github[]` | File path | None | The App's private key. Set this or `privateKeyCommand`. |
+| `privateKeyCommand` | `github[]` | List of a program and its arguments | None | Run without a shell, and prints the App's private key. See [Loading the key from a key store](#loading-the-key-from-a-key-store). |
+| `organizations` | `github[]` | List of organization names | None | Organizations the App serves. Set this, `repositories` or both. See [Runner types](#runner-types). |
+| `repositories` | `github[]` | List of `owner/name` | None | Repositories that get repository runners. |
+| `runnerGroup` | `github[]` | Group name, with `organizations` | GitHub's default group | The runner group organization runners register in. See [GitHub App](#github-app). |
+| `extraLabels` | `github[]` | List of labels | None | Labels the runners of every type offered here carry. |
+| `maxRunners` | `github[]` | Whole number above 0 | No cap | The most VMs for this server at once, across types. See [On-demand runners](#on-demand-runners). |
+| `pollInterval` | `github[]` | Interval | The top-level `pollInterval` | The shortest time between two reads of this server's queue. |
+| `registration` | `github[]` | `jit` or `token` | `jit` | A single-use just-in-time runner for each VM, or a reusable registration token, which an on-demand route cannot use. See [How sand works](docs/how-sand-works.md#runner-registration). |
+| `offers` | `github[]` | List of runner type names | Every type that no `script` entry uses | The types this server offers. See [Runner types](#runner-types). |
+| `overrides` | `github[]` | List of the lines in the next table | None | Settings for one type on this server. See [Runner types](#runner-types). |
+
+#### Overrides lines
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `runnerType` | `github[].overrides[]` | Name of a type the server offers | Required | The type the line changes. |
+| `organizations` | `github[].overrides[]` | Some of the server's organizations | The server's, when the line sets neither list | The organizations the line covers. Setting this or `repositories` narrows the line to what they name. |
+| `repositories` | `github[].overrides[]` | Some of the server's repositories | The server's, when the line sets neither list | The repositories the line covers. |
+| `runnerGroup` | `github[].overrides[]` | Group name, with an organization in the line | The server's | The runner group the line's organization runners register in. |
+| `extraLabels` | `github[].overrides[]` | List of labels | None | Labels the line's runners carry. |
+| `warm` | `github[].overrides[]` | Whole number, 0 or more, and above 0 needs exactly one target | `0` | VMs kept booted and registered. See [On-demand runners](#on-demand-runners). |
+| `maxRunners` | `github[].overrides[]` | Whole number above 0, at least `warm` | `warm` when it is above 0, otherwise no cap | The most VMs of the line at once, warm ones included. |
+| `idleTimeout` | `github[].overrides[]` | Interval | The type's | How long the line's on-demand VMs wait for a job. |
+| `registration` | `github[].overrides[]` | `jit`, or `token` when every VM of the line is warm | The server's | How the line's VMs register. |
+
+#### Script entries
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `name` | `script[]` | Letters, digits, `-`, `_` and `.`, unique among script entries and runner types | Required | Its VMs are `<name>-1` to `<name>-<warm>`, and `--only` takes it. See [Agents of other CI systems](#agents-of-other-ci-systems). |
+| `runnerType` | `script[]` | Name of a runner type with a `vm.source` | Required | The type whose VMs the entry runs. |
+| `run` | `script[]` | Shell command | Required | Runs over SSH in each VM in place of an Actions runner. |
+| `warm` | `script[]` | Whole number, 0 or more | `1` | How many VMs run the command at once. |
+| `secrets.<name>.path` | `script[]` | File path, and `<name>` is letters, digits and `_`, not starting with a digit or `SAND_` | None | A file read on the Mac, which reaches the command as the environment variable `<name>`. Set this or `command`. |
+| `secrets.<name>.command` | `script[]` | List of a program and its arguments, and `<name>` as for `path` | None | Run on the Mac without a shell, and what it prints reaches the command as `<name>`. |
+| `drain` | `script[]` | Shell command | None | Runs in the VM when sand drains or reloads, until it exits 0. |
+
+#### Host
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `memory` | `host` | Map of `use`, `reserve` and `liveCheck`, or `unlimited` | The defaults below | Memory sand's VMs may take. See [Host limits](#host-limits). |
+| `memory.use` | `host` | Size such as `20GB`, or share such as `85%` | None | The most memory sand's VMs are given together. |
+| `memory.reserve` | `host` | Size or share | `2GB` | Memory kept back on top of what macOS and other apps use. |
+| `memory.liveCheck` | `host` | `all`, `onDemand` or `off` | `all` | Which boots check what macOS and other apps use now. |
+| `cores` | `host` | Map of `use` and `reserve`, or `unlimited` | No limit | Cores sand's VMs may take. |
+| `cores.use` | `host` | Whole number, or share such as `75%` | None | The most cores sand's VMs are given together. |
+| `cores.reserve` | `host` | Whole number or share | None | Cores never given to VMs. |
+| `disk` | `host` | Map of `use` and `reserve`, or `unlimited` | The defaults below | Disk sand may take. |
+| `disk.use` | `host` | Size, or share of the volume that holds Tart's home | None | The most disk sand's images, VMs and caches take. |
+| `disk.reserve` | `host` | Size or share | `5GB` | Free space that sand boots and pulls nothing below. |
+| `caches.runner` | `host` | Folder path | `~/.cache/sand/actions-runner` | The runner cache, one folder for the whole Mac. See [Runner download and cache](#runner-download-and-cache). |
+| `caches.tools` | `host` | Folder path | `~/.cache/sand/tool-cache` | Where sand keeps the tool cache images it builds, one folder for each cache. |
+| `caches.dotComTokenPath` | `host` | File path | None | A github.com token that tool cache builds use to fetch action archives. See [Tool cache disk](#tool-cache-disk). |
+
+#### Tool caches
+
+| Key | In | Takes | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `from` | `toolCaches.<name>` | `github`, `none`, or `github@` and 7 to 40 lowercase hex characters of an actions/runner-images commit | `github` for `github`, `none` for any other cache | The GitHub list the cache starts from. The built-in `github` cache cannot take `none`, and `github: false` turns it off. See [How sand works](docs/how-sand-works.md#the-tool-cache-disk). |
+| `tools.add` | `toolCaches.<name>` | Map of `node`, `go`, `python` or `ruby` to version patterns such as `3.12.*` | None | Tool versions to add. See [Tool cache disk](#tool-cache-disk). |
+| `tools.remove` | `toolCaches.<name>` | The same as `tools.add` | None | Tool versions to take out of the list the cache starts from. |
+| `actions.add` | `toolCaches.<name>` | List of `owner/repo@ref` or `owner/repo/path@ref` | None | Action archives to add. |
+| `actions.remove` | `toolCaches.<name>` | List of `owner/repo` | None | Action repositories to take out of the list the cache starts from. |
+| `steps[].uses` | `toolCaches.<name>` | `owner/repo@ref` or `owner/repo/path@ref` of a JavaScript action | Required in a step | A setup action that runs in the builder. |
+| `steps[].with` | `toolCaches.<name>` | Map of the action's inputs, with no `${{ }}` | None | The inputs the action gets. |
+| `script` | `toolCaches.<name>` | Shell script | None | Runs in the builder after the steps. |
+| `env` | `toolCaches.<name>` | Map of variable names to values, where `${volume}` is the cache's mount point | None | Variables exported to jobs, and seen while building. |
+| `commands` | `toolCaches.<name>` | Map of command names to paths that start with `${volume}/` | None | Programs added at the end of PATH, for jobs only. |
+| `refresh` | `toolCaches.<name>` | `never` or an interval | `7d` | How often sand checks GitHub's list again. |
+| `buildTimeout` | `toolCaches.<name>` | Interval from `10m` to `6h` | `90m` | The longest a build may run. |
+| `image` | `toolCaches.<name>` | Disk image path | An image that sand builds under `host.caches.tools` | A macOS image made by hand, used as it is and never built. It cannot go with `from`, `tools`, `actions`, `steps`, `script`, `refresh` or `buildTimeout`. |
 
 ## Caveats
 

@@ -75,8 +75,9 @@ struct Prepare: AsyncParsableCommand {
         }
         let config = start.config
         let processRunner = SystemProcessRunner()
-        let pullGate = HostDisk.make(config: config, only: only, guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)
         let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+        let pullGate = HostDisk.make(config: config, only: only, detector: detector, facts: facts, reading: SystemDiskReading())
         let build = toolCaches ? PrepareBuild(
             config: config,
             only: only,
@@ -84,7 +85,7 @@ struct Prepare: AsyncParsableCommand {
             environment: ToolCacheBuildEnvironment(
                 processRunner: processRunner, guestDetector: detector, http: SystemToolCacheHTTP(), attachment: .system,
                 sshFiles: SSHFileStore.standard(stateDirectory: stateDirectory), pullGate: pullGate, diskReserve: Int64(pullGate?.limit.reserveBytes ?? 0),
-                configPath: start.snapshot.path, facts: .standard(stateDirectory: stateDirectory),
+                configPath: start.snapshot.path, facts: facts,
                 logger: Logger(label: "sand.tool-cache", minimumLevel: level, sink: logSink)
             ),
             logger: logger

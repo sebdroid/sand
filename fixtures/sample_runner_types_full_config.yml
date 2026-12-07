@@ -114,7 +114,7 @@ runnerTypes:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
       guest: linux
       runnerCache: copy
-      toolCaches: []     # Linux guests get no tool cache yet; this only says so
+      toolCaches: []     # this type takes no tool cache
       # softnet isolates the guest's network; softnetBlockHost (default: on with softnet) keeps it off this Mac.
       run: { softnet: true, softnetAllow: ["out proto tcp @host port 8080"], softnetBlock: ["10.0.0.0/8"], softnetBlockHost: false }
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
