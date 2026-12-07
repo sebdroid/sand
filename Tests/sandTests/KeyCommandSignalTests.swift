@@ -76,7 +76,7 @@ struct KeyCommandSignalTests {
         let log = directory.appendingPathComponent("sand.log")
         let config = directory.appendingPathComponent("sand.yml")
         let yaml = ConfigYAML.githubWarm(key: "privateKeyCommand: \(ConfigYAML.list(["/bin/sh", "-c", "/bin/sleep 600 & echo $! > \"$1\"; wait", "sh", pidFile.path]))")
-        try yaml.write(to: config, atomically: true, encoding: .utf8)
+        try yaml.writeUnsynced(to: config, atomically: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
 
         let process = Process()
@@ -156,7 +156,7 @@ struct KeyCommandSignalTests {
         let bin = try TemporaryFolders.make("key-signal-bin")
         for name in ["tart", "ssh", "scp"] {
             let url = bin.appendingPathComponent(name)
-            try "#!/bin/sh\nexit 1\n".write(to: url, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\nexit 1\n".writeUnsynced(to: url, atomically: true)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
         return bin.path
@@ -317,14 +317,14 @@ struct PrepareProcessTests {
             [ "$1" = pull ] || exit 0
             echo $$ > '\(pidFile.path)'
             exec /bin/sleep 600
-            """.write(to: tart, atomically: true, encoding: .utf8)
+            """.writeUnsynced(to: tart, atomically: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tart.path)
         return bin
     }
 
     private func config(in directory: URL, source: String) throws -> URL {
         let config = directory.appendingPathComponent("sand.yml")
-        try ConfigYAML.script(vm: "{ source: \(source) }").write(to: config, atomically: true, encoding: .utf8)
+        try ConfigYAML.script(vm: "{ source: \(source) }").writeUnsynced(to: config, atomically: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
         return config
     }

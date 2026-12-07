@@ -25,7 +25,7 @@ private final class FakeDownloader: @unchecked Sendable {
             try await Task.sleep(nanoseconds: delayNanoseconds)
         }
         let file = TemporaryFolders.path("download")
-        try payload.write(to: file)
+        try payload.writeUnsynced(to: file)
         return file
     }
 }
@@ -98,7 +98,7 @@ struct RunnerCacheTests {
     }
 
     private func write(_ contents: String, to directory: String, _ name: String) throws {
-        try Data(contents.utf8).write(to: URL(fileURLWithPath: (directory as NSString).appendingPathComponent(name)))
+        try Data(contents.utf8).writeUnsynced(to: URL(fileURLWithPath: (directory as NSString).appendingPathComponent(name)))
     }
 
     @Test func platformMapping() {
@@ -251,7 +251,7 @@ struct RunnerCacheTests {
         let old = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache))
         let archive = cache.appendingPathComponent(RunnerAsset(platform: "osx-arm64", version: "2.330.0").name)
         try await makeRunnerArchive(at: archive, marker: "rebuilt")
-        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+        try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).writeUnsynced(to: URL(fileURLWithPath: archive.path + ".sha256"))
 
         let new = try await runnerCache.unpackedTree(directory: cache.path, tarball: try verifiedTarball(in: cache))
 
@@ -295,7 +295,7 @@ struct RunnerCacheTests {
             try await RunnerCache.unpack(archive, destination)
             try FileManager.default.createDirectory(atPath: final, withIntermediateDirectories: false)
             try await RunnerCache.unpack(archive, final)
-            try Data("theirs".utf8).write(to: URL(fileURLWithPath: final + "/marker"))
+            try Data("theirs".utf8).writeUnsynced(to: URL(fileURLWithPath: final + "/marker"))
         })
 
         let path = try await runnerCache.unpackedTree(directory: cache.path, tarball: tarball)
@@ -334,7 +334,7 @@ struct RunnerCacheTests {
         let archive = cache.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
         if unpacks {
             try await makeRunnerArchive(at: archive, files: ["run.sh", "bin/Runner.Listener"])
-            try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).write(to: URL(fileURLWithPath: archive.path + ".sha256"))
+            try Data(try RunnerCache.sha256(ofFileAt: archive.path).utf8).writeUnsynced(to: URL(fileURLWithPath: archive.path + ".sha256"))
         }
         let tarball = try verifiedTarball(in: cache)
 

@@ -393,7 +393,7 @@ struct ReloadInPlaceTests {
         let paths = names.map { root.appendingPathComponent("\($0).pem") }
         let first = try names.map { _ in try generateRSAKey() }
         for (path, key) in zip(paths, first) {
-            try Data(key.pem.utf8).write(to: path)
+            try Data(key.pem.utf8).writeUnsynced(to: path)
             chmod(path.path, 0o600)
         }
         let yaml = """
@@ -413,7 +413,7 @@ struct ReloadInPlaceTests {
         let second = try names.map { _ in try generateRSAKey() }
         let expected = rotated ? second : first
         for (path, key) in zip(paths, expected) {
-            try Data(key.pem.utf8).write(to: path)
+            try Data(key.pem.utf8).writeUnsynced(to: path)
         }
         f.file.set(yaml + "\n# rotated\n")
         _ = await f.tick()
@@ -431,10 +431,10 @@ struct ReloadInPlaceTests {
     @Test func aKeySharedByEntriesIsNamedOnceWithEveryEntry() async throws {
         let path = try TemporaryFolders.make("reload-shared-key").appendingPathComponent("app.pem")
         let uses = [GitHubAppKeys.Use(source: .file(path.path), owners: [.server("github work"), .server("github other"), .server("github ghe")])]
-        try Data(try generateRSAKey().pem.utf8).write(to: path)
+        try Data(try generateRSAKey().pem.utf8).writeUnsynced(to: path)
         chmod(path.path, 0o600)
         let running = try await GitHubAppKeys.load(uses)
-        try Data(try generateRSAKey().pem.utf8).write(to: path)
+        try Data(try generateRSAKey().pem.utf8).writeUnsynced(to: path)
         let loaded = try await GitHubAppKeys.load(uses)
 
         #expect(running.adopt(loaded) == ["privateKeyPath of github work (also used by github other, github ghe)"])
@@ -446,8 +446,8 @@ struct ReloadInPlaceTests {
     private static func scriptSecrets(_ root: URL) throws -> (yaml: String, token: URL, cache: URL) {
         let token = root.appendingPathComponent("token")
         let cache = root.appendingPathComponent("cache")
-        try Data("token-1\n".utf8).write(to: token)
-        try Data("cache-1\n".utf8).write(to: cache)
+        try Data("token-1\n".utf8).writeUnsynced(to: token)
+        try Data("cache-1\n".utf8).writeUnsynced(to: cache)
         let yaml = """
             runnerTypes:
               - { name: agent, vm: { source: { type: local, name: golden } }, stopAfter: 5 }
@@ -474,8 +474,8 @@ struct ReloadInPlaceTests {
         let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), secrets: running)
 
         if rotated {
-            try Data("token-2\n".utf8).write(to: token)
-            try Data("cache-2\n".utf8).write(to: cache)
+            try Data("token-2\n".utf8).writeUnsynced(to: token)
+            try Data("cache-2\n".utf8).writeUnsynced(to: cache)
         }
         f.file.set(yaml + "# rotated\n")
         _ = await f.tick()
@@ -517,10 +517,10 @@ struct ReloadInPlaceTests {
         let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), secrets: running, parks: parks)
 
         if rotation != .none {
-            try Data("token-2\n".utf8).write(to: token)
+            try Data("token-2\n".utf8).writeUnsynced(to: token)
         }
         if rotation == .both {
-            try Data("cache-2\n".utf8).write(to: cache)
+            try Data("cache-2\n".utf8).writeUnsynced(to: cache)
         }
         f.file.set(yaml + "# rotated\n")
         _ = await f.tick()

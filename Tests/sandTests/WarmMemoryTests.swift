@@ -194,7 +194,7 @@ struct WarmMemoryTests {
         let config = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/acme/macos/latest/config.json")
         host.onTart("pull") { _ in
             try? FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? Data(#"{"os":"darwin","memorySize":8589934592}"#.utf8).write(to: config)
+            try? Data(#"{"os":"darwin","memorySize":8589934592}"#.utf8).writeUnsynced(to: config)
         }
         let source = Config.VMSource(type: .oci, image: "ghcr.io/acme/macos:latest", name: nil)
         let work = Task { [runner = runner(host, memory: memory, source: source, guest: "macos", slots: slots, log: true)] in try await runner.run() }

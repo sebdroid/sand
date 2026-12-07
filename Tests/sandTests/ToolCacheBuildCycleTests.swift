@@ -152,7 +152,7 @@ final class CycleRig: Sendable {
         let folder = tartHome.appendingPathComponent("vms").appendingPathComponent(source.name ?? "")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.json").path) {
-            try Data("{\"os\":\"darwin\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+            try Data("{\"os\":\"darwin\"}".utf8).writeUnsynced(to: folder.appendingPathComponent("config.json"))
         }
         let key = try #require(ImageFactsStore.key(for: source, detector: GuestOSDetector(tartHome: tartHome)))
         _ = facts.update(key) { $0.macOS = macOS; $0.sudo = macOS == nil ? nil : true }
@@ -238,8 +238,8 @@ final class CycleRig: Sendable {
     }
 
     func oldImage() throws {
-        try Data("old image".utf8).write(to: URL(fileURLWithPath: image))
-        try Data("old lock".utf8).write(to: URL(fileURLWithPath: files.lockFile))
+        try Data("old image".utf8).writeUnsynced(to: URL(fileURLWithPath: image))
+        try Data("old lock".utf8).writeUnsynced(to: URL(fileURLWithPath: files.lockFile))
     }
 
     /// The steps the builder started, in order: each builder step by its name and plan line, and the script as script.
@@ -277,7 +277,7 @@ extension CycleRig {
     func serveUbuntu(_ source: Config.VMSource = CycleRig.noble, os: String? = "ubuntu 24.04", sudo: Bool? = true) throws -> String {
         let folder = tartHome.appendingPathComponent("vms").appendingPathComponent(source.name ?? "")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).writeUnsynced(to: folder.appendingPathComponent("config.json"))
         let key = try #require(ImageFactsStore.key(for: source, detector: GuestOSDetector(tartHome: tartHome)))
         _ = facts.update(key) { $0.os = os; $0.sudo = sudo }
         let raw = "https://raw.githubusercontent.com/actions/runner-images/\(GitHubToolData.commit)/images/ubuntu/toolsets"
@@ -472,7 +472,7 @@ struct ToolCacheBuildCycleTests {
         let rig = try CycleRig()
         try FileManager.default.createDirectory(at: rig.files.downloads, withIntermediateDirectories: true)
         let part = rig.files.downloads.appendingPathComponent("0123456789abcdef-python-3.13.5-linux-24.04-arm64.tar.gz.part")
-        try Data("part".utf8).write(to: part)
+        try Data("part".utf8).writeUnsynced(to: part)
         var cycle = rig.cycle()
         cycle.otherDownloads = { downloading ? nil : [] }
 
@@ -755,7 +755,7 @@ struct ToolCacheBuildCycleTests {
         let first = try await rig.cycle().prepare(previous: nil)
         rig.cycle().discard(first)
         let node = try #require(first.verified[GitHubToolData.downloadURL("node", "24.23.0")])
-        try Data("tampered".utf8).write(to: URL(fileURLWithPath: node.path))
+        try Data("tampered".utf8).writeUnsynced(to: URL(fileURLWithPath: node.path))
         let before = rig.data.http.requests.count
 
         let second = try await rig.cycle().prepare(previous: nil)
@@ -775,8 +775,8 @@ struct ToolCacheBuildCycleTests {
         let downloads = ToolCacheDownloads(folder: folder, fetcher: ToolCacheFetcher(http: FakeToolCacheHTTP()))
         var item = ToolCacheDownloads.Item(url: "https://github.com/actions/node-versions/releases/download/1/node.tar.gz", fileName: "node.tar.gz", digest: nil, tokenRoot: nil)
         let body = Data("node".utf8)
-        try body.write(to: downloads.path(item))
-        try Data((GitHubToolData.sha(body) + "\n").utf8).write(to: downloads.path(item).appendingPathExtension("sha256"))
+        try body.writeUnsynced(to: downloads.path(item))
+        try Data((GitHubToolData.sha(body) + "\n").utf8).writeUnsynced(to: downloads.path(item).appendingPathExtension("sha256"))
         #expect(downloads.kept(item)?.sha256 == GitHubToolData.sha(body))
         item.previousSHA256 = String(repeating: "0", count: 64)
         #expect(downloads.kept(item) == nil)

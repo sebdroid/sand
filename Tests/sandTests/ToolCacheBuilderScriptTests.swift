@@ -86,7 +86,7 @@ private final class BuilderTree {
 
     func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(contents.utf8).write(to: url)
+        try Data(contents.utf8).writeUnsynced(to: url)
         if executable {
             chmod(url.path, 0o755)
         }
@@ -210,9 +210,9 @@ private final class BuilderTree {
 
     /// The share as sand writes it: the plan, the action lines, the archives list and the SHA-256 of every file.
     func writeShare() throws {
-        try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
-        try Data(actions.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("actions.tsv"))
-        try Data(ToolCacheBuildCycle.sumLines(archives).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("archives.sha256"))
+        try Data(plan.map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("plan.tsv"))
+        try Data(actions.map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("actions.tsv"))
+        try Data(ToolCacheBuildCycle.sumLines(archives).map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("archives.sha256"))
         var sums: [String: String] = [:]
         for case let url as URL in FileManager.default.enumerator(at: share, includingPropertiesForKeys: [.isRegularFileKey]) ?? .init() {
             let path = String(url.standardizedFileURL.path.dropFirst(share.standardizedFileURL.path.count + 1))
@@ -220,7 +220,7 @@ private final class BuilderTree {
                 sums[path] = try sha(url)
             }
         }
-        try Data(ToolCacheBuildCycle.sumLines(sums).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("files.sha256"))
+        try Data(ToolCacheBuildCycle.sumLines(sums).map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("files.sha256"))
     }
 
     @discardableResult
@@ -313,7 +313,7 @@ struct ToolCacheBuilderScriptTests {
             "stop.sh": ToolCacheBuilderGuest.stopGroupScript(pid: 812),
         ]
         for (name, text) in scripts {
-            try Data(text.utf8).write(to: folder.appendingPathComponent(name))
+            try Data(text.utf8).writeUnsynced(to: folder.appendingPathComponent(name))
             #expect(try await runChild("/bin/sh", ["-n", folder.appendingPathComponent(name).path]).status == 0, "\(name)")
         }
     }
@@ -664,7 +664,7 @@ struct ToolCacheBuilderScriptTests {
 
         func stub(_ name: String, _ body: String) throws {
             let url = stubs.appendingPathComponent(name)
-            try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+            try Data("#!/bin/sh\n\(body)\n".utf8).writeUnsynced(to: url)
             chmod(url.path, 0o755)
         }
 
@@ -711,9 +711,9 @@ struct ToolCacheBuilderScriptTests {
     @Test func runShWritesTheExitStatusLastAndAtOnce() async throws {
         let home = try StepHome(ownGroup: true)
         try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
-        try Data(ToolCacheBuilderGuest.runScript.utf8).write(to: home.folder.appendingPathComponent("run.sh"))
+        try Data(ToolCacheBuilderGuest.runScript.utf8).writeUnsynced(to: home.folder.appendingPathComponent("run.sh"))
         try Data(#"[ -e "$HOME/.sand-tcb/finish.rc" ] && echo early; [ -e "$HOME/.sand-tcb/finish.rc.tmp" ] && echo early; echo out; echo err >&2; exit 3"#.utf8)
-            .write(to: home.folder.appendingPathComponent("finish.sh"))
+            .writeUnsynced(to: home.folder.appendingPathComponent("finish.sh"))
         let run = try await home.run("/bin/sh \"$HOME/.sand-tcb/run.sh\" finish")
         #expect(run.status == 0)
         #expect(home.read("finish.out") == "out\n")
@@ -726,7 +726,7 @@ struct ToolCacheBuilderScriptTests {
         let home = try StepHome(ownGroup: true)
         try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
         let ended = try await home.run("echo $$")
-        try Data(ended.stdout.utf8).write(to: home.folder.appendingPathComponent("tool-2.pid"))
+        try Data(ended.stdout.utf8).writeUnsynced(to: home.folder.appendingPathComponent("tool-2.pid"))
         #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-2")).stdout == "lost\n")
     }
 
@@ -735,7 +735,7 @@ struct ToolCacheBuilderScriptTests {
         let home = try StepHome(ownGroup: true)
         try FileManager.default.createDirectory(at: home.folder, withIntermediateDirectories: true)
         let ended = try await home.run("echo $$")
-        try Data(ended.stdout.utf8).write(to: home.folder.appendingPathComponent("tool-2.pid"))
+        try Data(ended.stdout.utf8).writeUnsynced(to: home.folder.appendingPathComponent("tool-2.pid"))
         try home.stub("cat", #"case "$1" in *.pid) echo 0 > "${1%.pid}.rc" ;; esac; exec /bin/cat "$@""#)
         #expect(try await home.run(ToolCacheBuilderGuest.pollScript(id: "tool-2")).stdout == "done 0\n")
     }
@@ -751,7 +751,7 @@ struct ToolCacheBuilderScriptTests {
         let again = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-3", text: text))
         #expect(again.status == 0, "\(again.stderr)")
         #expect(again.stdout == first.stdout)
-        try Data().write(to: home.home.appendingPathComponent("go"))
+        try Data().writeUnsynced(to: home.home.appendingPathComponent("go"))
         try await waitUntil("the step's exit status") { home.read("tool-3.rc") != nil }
         let ended = try await home.run(ToolCacheBuilderGuest.startScript(id: "tool-3", text: text))
         #expect(ended.status == 0)

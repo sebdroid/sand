@@ -510,7 +510,7 @@ struct ToolCacheResolverTests {
         stat(folder.path, &info)
         #expect(info.st_mode & 0o777 == 0o755)
         #expect(ToolCacheLock.read(folder.appendingPathComponent("none").path) == .missing)
-        try Data("{}".utf8).write(to: URL(fileURLWithPath: path))
+        try Data("{}".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
         guard case .unreadable = ToolCacheLock.read(path) else {
             Issue.record("a file that is not a lock file must read as unreadable")
             return
@@ -535,7 +535,7 @@ struct ToolCacheResolverTests {
         var tools = try #require(json["tools"] as? [[String: Any]])
         tools[0]["homebrew"] = nil
         json["tools"] = tools
-        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        try JSONSerialization.data(withJSONObject: json).writeUnsynced(to: url)
         guard case .lock(let older) = ToolCacheLock.read(path) else {
             Issue.record("a lock file without the Homebrew formulas must still load")
             return

@@ -65,7 +65,7 @@ struct MovingFromRunnersTests {
         var yaml = try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
         for name in ["github-app.pem", "other-app.pem"] {
             let key = directory.appendingPathComponent(name)
-            try Data("key".utf8).write(to: key)
+            try Data("key".utf8).writeUnsynced(to: key)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
             yaml = yaml.replacingOccurrences(of: "~/.config/sand/\(name)", with: key.path)
         }

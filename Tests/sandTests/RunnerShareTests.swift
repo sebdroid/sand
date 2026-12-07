@@ -104,7 +104,7 @@ struct RunnerShareTests {
         for file in files {
             let url = share.appendingPathComponent(file)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("\(file)\n".utf8).write(to: url)
+            try Data("\(file)\n".utf8).writeUnsynced(to: url)
             chmod(url.path, executables.contains(file) ? 0o755 : 0o644)
         }
         return share.path
@@ -175,7 +175,7 @@ struct RunnerShareTests {
             let tools = try TemporaryFolders.make("tools")
             for tool in ["cp", "ln", "head", "rm", "mkdir"] {
                 let url = tools.appendingPathComponent(tool)
-                try Data("#!/bin/sh\nexit 9\n".utf8).write(to: url)
+                try Data("#!/bin/sh\nexit 9\n".utf8).writeUnsynced(to: url)
                 chmod(url.path, 0o755)
             }
             path = tools.path + ":" + path
@@ -204,7 +204,7 @@ struct RunnerShareTests {
         }
         for (name, body) in scripts {
             let url = tools.appendingPathComponent(name)
-            try Data("#!/bin/bash\n\(body)\n".utf8).write(to: url)
+            try Data("#!/bin/bash\n\(body)\n".utf8).writeUnsynced(to: url)
             chmod(url.path, 0o755)
         }
         return tools

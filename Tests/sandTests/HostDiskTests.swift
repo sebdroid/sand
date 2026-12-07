@@ -166,7 +166,7 @@ struct HostDiskTests {
         let taken = await disk.view().takenBytes
 
         let image = folder.appendingPathComponent("macos-arm64.new-abcd.img")
-        try Data().write(to: image)
+        try Data().writeUnsynced(to: image)
         reading.setAllocated(12_000_000_000, under: image)
         reading.set(freeBytes: 28_000_000_000)
         #expect(await disk.view().freeBytes == 16_000_000_000)
@@ -236,7 +236,7 @@ struct HostDiskTests {
     private func linuxCaches(tools: String = "/tmp/tc", host: String = "") throws -> (config: Config, detector: GuestOSDetector, facts: ImageFactsStore, key: String) {
         let folder = tartHome.appendingPathComponent("vms/noble", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{\"os\":\"linux\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{\"os\":\"linux\"}".utf8).writeUnsynced(to: folder.appendingPathComponent("config.json"))
         let detector = GuestOSDetector(tartHome: tartHome)
         let key = try #require(ImageFactsStore.key(for: .init(type: .local, image: nil, name: "noble"), detector: detector))
         let config = try Config.load(path: writeTempFile(contents: """
@@ -287,7 +287,7 @@ struct HostDiskTests {
         let github = tools.appendingPathComponent("github", isDirectory: true)
         try FileManager.default.createDirectory(at: github, withIntermediateDirectories: true)
         for name in ["linux-arm64-ubuntu22.04.img", "linux-arm64-ubuntu24.04.img", "linux-arm64-ubuntu24.04.img.lock.json", "linux-arm64-ubuntu.img", "macos-arm64.img"] {
-            try Data().write(to: github.appendingPathComponent(name))
+            try Data().writeUnsynced(to: github.appendingPathComponent(name))
         }
         let (config, detector, facts, _) = try linuxCaches(tools: tools.path)
 
@@ -307,7 +307,8 @@ struct HostDiskTests {
         #expect(log.count("tart pull") == 0)
     }
 
-    // On APFS: what a fresh clone holds of its own, and how the cache walk counts links.
+    // On APFS: what a fresh clone holds of its own, and how the cache walk counts links. The files are synced, so
+    // their blocks are counted as they are on disk.
     @Test func aCloneHoldsNearlyNothingOfItsOwnUntilItIsWrittenAndHardLinksCountOnce() throws {
         let folder = try TemporaryFolders.make("disk")
         let original = folder.appendingPathComponent("disk.img")

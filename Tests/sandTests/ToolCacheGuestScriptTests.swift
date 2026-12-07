@@ -78,7 +78,7 @@ private final class GuestTree {
 
     func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(contents.utf8).write(to: url)
+        try Data(contents.utf8).writeUnsynced(to: url)
         if executable {
             chmod(url.path, 0o755)
         }
@@ -272,7 +272,7 @@ struct ToolCacheGuestScriptTests {
     @Test func theScriptIsValidBash() async throws {
         for script in [ToolCacheGuest.command(GuestTree.handMade), ToolCacheGuest.growScript] {
             let file = try TemporaryFolders.make("script").appendingPathComponent("guest.sh")
-            try Data(script.utf8).write(to: file)
+            try Data(script.utf8).writeUnsynced(to: file)
             #expect(try await runChild("/bin/bash", ["-n", file.path]).status == 0)
         }
     }

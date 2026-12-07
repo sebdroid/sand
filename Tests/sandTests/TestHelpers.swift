@@ -101,8 +101,62 @@ enum TestHelperError: Error {
 func writeTempFile(contents: String, suffix: String = "") throws -> URL {
     let directory = try TemporaryFolders.make("file")
     let url = directory.appendingPathComponent("temp\(suffix)")
-    try contents.write(to: url, atomically: true, encoding: .utf8)
+    try contents.writeUnsynced(to: url)
     return url
+}
+
+struct UnsyncedWriteError: Error, CustomStringConvertible {
+    let path: String
+    let reason: String
+
+    var description: String {
+        "cannot write \(path): \(reason)"
+    }
+}
+
+/// Foundation's writes call fsync, with or without `.atomic`, and on a slow disk each one holds a thread of Swift's
+/// shared pool until the disk catches up. A test's files go with its temporary folder, so they need not reach the disk.
+extension Data {
+    func writeUnsynced(to url: URL, atomically: Bool = false) throws {
+        let path = url.path
+        let target = atomically ? url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)").path : path
+        func failure(_ at: String) -> UnsyncedWriteError {
+            UnsyncedWriteError(path: at, reason: String(cString: strerror(errno)))
+        }
+        let descriptor = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o666)
+        guard descriptor >= 0 else {
+            throw failure(target)
+        }
+        do {
+            try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: self)
+            var replaced = stat()
+            if atomically, stat(path, &replaced) == 0 {
+                fchmod(descriptor, replaced.st_mode & 0o7777)
+            }
+        } catch {
+            close(descriptor)
+            if atomically {
+                unlink(target)
+            }
+            throw error
+        }
+        close(descriptor)
+        if atomically, rename(target, path) != 0 {
+            let error = failure(path)
+            unlink(target)
+            throw error
+        }
+    }
+}
+
+extension StringProtocol {
+    func writeUnsynced(to url: URL, atomically: Bool = false) throws {
+        try Data(utf8).writeUnsynced(to: url, atomically: atomically)
+    }
+
+    func writeUnsynced(toFile path: String, atomically: Bool = false) throws {
+        try Data(utf8).writeUnsynced(to: URL(fileURLWithPath: path), atomically: atomically)
+    }
 }
 
 func decodeJWTClaims(_ token: String) throws -> [String: Any] {

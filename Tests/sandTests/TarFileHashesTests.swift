@@ -14,7 +14,7 @@ struct TarFileHashesTests {
         for (path, contents) in files {
             let url = source.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(contents.utf8).write(to: url)
+            try Data(contents.utf8).writeUnsynced(to: url)
         }
         try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("actions_cache/link.tar.gz").path, withDestinationPath: "bbb.tar.gz")
         let archive = try TemporaryFolders.make("archive").appendingPathComponent("action-versions.tar.gz")
@@ -28,7 +28,7 @@ struct TarFileHashesTests {
 
     @Test func aFileThatIsNotGzipIsRefused() throws {
         let file = try TemporaryFolders.make("archive").appendingPathComponent("plain.tar.gz")
-        try Data("not gzip".utf8).write(to: file)
+        try Data("not gzip".utf8).writeUnsynced(to: file)
         #expect(throws: ArchiveFailure(reason: "the archive is not gzip-compressed")) {
             try TarFileHashes.read(archive: file)
         }

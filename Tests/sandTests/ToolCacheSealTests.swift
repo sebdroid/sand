@@ -76,7 +76,7 @@ private struct Widget {
     init(token: String, platform: ToolCachePlatform = .macOS) async throws {
         rig = try CycleRig()
         let tokenFile = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
-        try Data((token + "\n").utf8).write(to: tokenFile)
+        try Data((token + "\n").utf8).writeUnsynced(to: tokenFile)
         let definition = Config.ToolCacheDefinition(steps: [.init(uses: "widget-org/setup-widget@v2", with: ["widget-version": "2.x"])])
         rig.data.http.answer("https://api.github.com/repos/widget-org/setup-widget/commits/v2", text: widgetSHA)
         let files = ["action.yml": ActionFixtures.setupWidget, "dist/setup/index.js": "", "dist/pre/index.js": ""]
@@ -190,9 +190,9 @@ struct ToolCacheSealTests {
         rig.answers.update { $0["export SAND_TOOL_CACHE_VOLUME="] = { _ in
             for list in lists {
                 let url = prepared.share.appendingPathComponent(list)
-                try (try Data(contentsOf: url) + Data("changed\tby\tthe\tfirst\tbuilder\n".utf8)).write(to: url)
+                try (try Data(contentsOf: url) + Data("changed\tby\tthe\tfirst\tbuilder\n".utf8)).writeUnsynced(to: url)
             }
-            try Data("planted".utf8).write(to: prepared.share.appendingPathComponent("actions_checkout-0123.tar.gz"))
+            try Data("planted".utf8).writeUnsynced(to: prepared.share.appendingPathComponent("actions_checkout-0123.tar.gz"))
             return succeeded()
         } }
         let sealing = Box<(share: URL, names: [String], lists: [String: Data], sums: [String: String], matches: Bool, check: String?, filesSum: String)?>(nil)

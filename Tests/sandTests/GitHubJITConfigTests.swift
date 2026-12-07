@@ -410,8 +410,8 @@ private func makeGitHubRunner(
 ) throws -> RunnerFixture {
     let directory = try TemporaryFolders.make("runner")
     let tarball = directory.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
-    try Data("runner".utf8).write(to: tarball)
-    try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).write(to: URL(fileURLWithPath: tarball.path + ".sha256"))
+    try Data("runner".utf8).writeUnsynced(to: tarball)
+    try Data(try RunnerCache.sha256(ofFileAt: tarball.path).utf8).writeUnsynced(to: URL(fileURLWithPath: tarball.path + ".sha256"))
     let logPath = directory.appendingPathComponent("sand.log").path
     let sink = try LogFileSink(path: logPath)
 

@@ -324,7 +324,7 @@ private struct Rig {
         image = folder.appendingPathComponent("tools.img").path
         builderDisk = folder.appendingPathComponent("tools.new-build.img").path
         try FileManager.default.createDirectory(atPath: (clone as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try Data("not a disk image".utf8).write(to: URL(fileURLWithPath: clone))
+        try Data("not a disk image".utf8).writeUnsynced(to: URL(fileURLWithPath: clone))
     }
 
     var disk: ToolCacheDisk.Attached {

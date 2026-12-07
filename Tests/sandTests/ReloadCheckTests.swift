@@ -12,7 +12,7 @@ import Testing
     private func onDemand(_ root: URL) throws -> String {
         let key = root.appendingPathComponent("app.pem")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data(testKeyPEM.utf8).write(to: key)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: key)
         return """
             runnerTypes:
               - name: macos-27
@@ -223,7 +223,7 @@ import Testing
         }
         #expect(problems == ["[error] github github.com: Private key not found at \(key.path)."])
 
-        try Data(testKeyPEM.utf8).write(to: key)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: key)
         guard case .valid = await Self.keyCheck(root, key: "app.pem") else {
             Issue.record("expected the candidate to pass once the key is there")
             return
@@ -253,7 +253,7 @@ import Testing
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let pem = root.appendingPathComponent("app.pem")
         let counter = root.appendingPathComponent("runs")
-        try Data(testKeyPEM.utf8).write(to: pem)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: pem)
         let script = #"echo run >> "$1"; [ -e "$2" ] || { echo not-there-yet >&2; exit 2; }; /bin/cat "$3""#
         let yaml = """
             runnerTypes:

@@ -62,6 +62,36 @@ private func state(_ runners: [OnDemandRecord]) -> OnDemandState {
 
 @Suite(.removesTemporaryFolders)
 struct OnDemandStateStoreTests {
+    // A detached task sees none of the test's bindings, as sand sees none when it runs. The calls are made on a
+    // descriptor that is not open, so only calls that really sync fail.
+    @Test func sandSyncsItsStateFilesAndOnlyATestSkipsTheSyncs() async {
+        let outside = await Task.detached {
+            (StateFileCalls.system.fullSync(-1, "none"), StateFileCalls.system.syncDirectory(-1, "none"))
+        }.value
+
+        #expect(outside == (-1, -1))
+        #expect(StateFileCalls.system.fullSync(-1, "none") == 0)
+        #expect(StateFileCalls.system.syncDirectory(-1, "none") == 0)
+    }
+
+    @Test func nothingInSandBindsTheStateFileCalls() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources")
+        let walker = try #require(FileManager.default.enumerator(atPath: sources.path))
+        var scanned = 0
+        while let relative = walker.nextObject() as? String {
+            guard relative.hasSuffix(".swift") else {
+                continue
+            }
+            scanned += 1
+            let text = try String(contentsOf: sources.appendingPathComponent(relative), encoding: .utf8)
+            if text.contains("StateFileCalls.$system") || text.contains("$system.withValue") {
+                Issue.record("Sources/\(relative) binds `StateFileCalls.system`; only tests may skip the syncs")
+            }
+        }
+        #expect(scanned > 50)
+    }
+
     @Test func writeSyncsTheTemporaryFileThenRenamesItThenSyncsTheDirectory() throws {
         let directory = newStateDirectory()
         defer { removeAll(directory) }
@@ -70,21 +100,21 @@ struct OnDemandStateStoreTests {
         let events = Mutex<[String]>([])
         let before = state([record(vm: "macos-27-od1", scope: .organization("ios"))])
         let after = state([record(vm: "macos-27-od2", scope: .repository("ios/tool"))])
-        let system = StateFileCalls.system
+        let syncing = StateFileCalls.syncing
         let calls = StateFileCalls(
             fullSync: { descriptor, path in
                 let synced = try? OnDemandStateStoreTests.decode(path)
                 let current = try? OnDemandStateStoreTests.decode(file)
                 events.withLock { $0.append("fullSync \(URL(fileURLWithPath: path).lastPathComponent) new=\(synced == after) old=\(current == before)") }
-                return system.fullSync(descriptor, path)
+                return syncing.fullSync(descriptor, path)
             },
             rename: { from, to in
                 events.withLock { $0.append("rename \(URL(fileURLWithPath: from).lastPathComponent) \(URL(fileURLWithPath: to).lastPathComponent)") }
-                return system.rename(from, to)
+                return syncing.rename(from, to)
             },
             syncDirectory: { descriptor, path in
                 events.withLock { $0.append("syncDirectory \(URL(fileURLWithPath: path).lastPathComponent)") }
-                return system.syncDirectory(descriptor, path)
+                return syncing.syncDirectory(descriptor, path)
             }
         )
         let store = try OnDemandStateStore.open(directory: directory, calls: calls)
@@ -105,10 +135,10 @@ struct OnDemandStateStoreTests {
     @Test func aFailedFullSyncLeavesTheOldFile() throws {
         let directory = newStateDirectory()
         defer { removeAll(directory) }
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         let failing = Mutex(false)
         calls.fullSync = { descriptor, path in
-            failing.withLock { $0 } ? -1 : StateFileCalls.system.fullSync(descriptor, path)
+            failing.withLock { $0 } ? -1 : StateFileCalls.syncing.fullSync(descriptor, path)
         }
         let store = try OnDemandStateStore.open(directory: directory, calls: calls)
         let old = state([record(vm: "macos-27-od1", scope: .organization("ios"))])
@@ -128,7 +158,7 @@ struct OnDemandStateStoreTests {
         let written = state([record(vm: "macos-27-od1", scope: .organization("ios"))])
         try store.write(written)
         let temporary = OnDemandStateStore.fileURL(directory: directory).path + ".tmp"
-        try Data("{ half a write".utf8).write(to: URL(fileURLWithPath: temporary))
+        try Data("{ half a write".utf8).writeUnsynced(to: URL(fileURLWithPath: temporary))
 
         #expect(try store.read() == written)
         #expect(try OnDemandStateStore.readWithoutLock(directory: directory) == written)
@@ -152,7 +182,7 @@ struct OnDemandStateStoreTests {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file)
-        try Data().write(to: URL(fileURLWithPath: file + ".tmp"))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: file + ".tmp"))
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file + ".tmp")
         try store.write(state([]))
 
@@ -253,12 +283,12 @@ struct OnDemandStateStoreTests {
         let store = try OnDemandStateStore.open(directory: directory)
         let file = OnDemandStateStore.fileURL(directory: directory)
 
-        try Data(#"{"version": 2, "pid": 1, "runners": [], "bootDelays": [], "backoffs": []}"#.utf8).write(to: file)
+        try Data(#"{"version": 2, "pid": 1, "runners": [], "bootDelays": [], "backoffs": []}"#.utf8).writeUnsynced(to: file)
         #expect(throws: OnDemandStateError.unknownVersion(path: file.path, version: 2)) {
             try store.read()
         }
 
-        try Data("not json".utf8).write(to: file)
+        try Data("not json".utf8).writeUnsynced(to: file)
         #expect {
             try OnDemandStateStore.readWithoutLock(directory: directory)
         } throws: { error in

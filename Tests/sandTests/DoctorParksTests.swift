@@ -90,7 +90,7 @@ struct DoctorParksTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("""
             {"version":1,"pid":4242,"parks":[{"kind":"runner","name":"slot","failures":3,"lastVM":"slot","lastError":"preRun: exit 1: missing tool","since":"2027-01-15T08:00:00Z","until":null}]}
-            """.utf8).write(to: folder.appendingPathComponent("4242.json"))
+            """.utf8).writeUnsynced(to: folder.appendingPathComponent("4242.json"))
 
         let (lines, issues) = try await check(DoctorParks(stateDirectory: directory, isRunning: { _ in true }, now: at(30)))
 

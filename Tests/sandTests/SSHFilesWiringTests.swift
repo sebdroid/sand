@@ -7,7 +7,7 @@ struct SSHFilesWiringTests {
     @Test func runSetupHandsTheStoreToEveryWarmRunnerItsShutdownAndTheScheduler() async throws {
         let root = try TemporaryFolders.make("run")
         let key = root.appendingPathComponent("app.pem")
-        try Data(testKeyPEM.utf8).write(to: key)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(path: writeTempFile(contents: """
             runnerTypes:

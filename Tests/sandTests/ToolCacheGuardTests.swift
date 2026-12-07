@@ -44,9 +44,9 @@ struct ToolCacheGuardTests {
 
         func leaveABuild() throws {
             host.place(ToolCacheBuildSpec.builderVM(image: image), running: true)
-            try Data("half".utf8).write(to: URL(fileURLWithPath: files.newImage("abc")))
+            try Data("half".utf8).writeUnsynced(to: URL(fileURLWithPath: files.newImage("abc")))
             try FileManager.default.createDirectory(at: files.share("abc"), withIntermediateDirectories: true)
-            try Data("old".utf8).write(to: URL(fileURLWithPath: image))
+            try Data("old".utf8).writeUnsynced(to: URL(fileURLWithPath: image))
         }
     }
 
@@ -82,7 +82,7 @@ struct ToolCacheGuardTests {
         let p = try Place()
         try StateFile.prepare(p.directory, privateParent: true)
         let record = ToolCacheGuard.Record(pid: 999_999, processStart: 1, image: p.image, builderVM: "vm", since: Date(timeIntervalSince1970: 1_000))
-        try OnDemandStateStore.encoder().encode(record).write(to: p.directory.appendingPathComponent("guard"))
+        try OnDemandStateStore.encoder().encode(record).writeUnsynced(to: p.directory.appendingPathComponent("guard"))
         #expect(ToolCacheGuard.read(p.directory) == record)
         #expect(ToolCacheGuard.holder(p.directory) == nil)
     }
@@ -203,9 +203,9 @@ struct ToolCacheGuardTests {
 
     @Test func aKillBetweenTheLockFileAndTheRenameIsFinished() async throws {
         let p = try Place()
-        try Data("old".utf8).write(to: URL(fileURLWithPath: p.image))
+        try Data("old".utf8).writeUnsynced(to: URL(fileURLWithPath: p.image))
         let newImage = p.files.newImage("abc")
-        try Data("new".utf8).write(to: URL(fileURLWithPath: newImage))
+        try Data("new".utf8).writeUnsynced(to: URL(fileURLWithPath: newImage))
         let inode = try #require(toolCacheFileIdentity(newImage)).inode
         try lock(p, inode: inode, builtAt: Date(timeIntervalSince1970: 6_000))
         try attempt(p, newImage: newImage, newInode: inode)
@@ -221,7 +221,7 @@ struct ToolCacheGuardTests {
 
     @Test func aKillAfterTheRenameLeavesNoFailure() async throws {
         let p = try Place()
-        try Data("built".utf8).write(to: URL(fileURLWithPath: p.image))
+        try Data("built".utf8).writeUnsynced(to: URL(fileURLWithPath: p.image))
         try lock(p, inode: try #require(toolCacheFileIdentity(p.image)).inode, builtAt: Date(timeIntervalSince1970: 6_000))
         try attempt(p)
         let held = try p.held()

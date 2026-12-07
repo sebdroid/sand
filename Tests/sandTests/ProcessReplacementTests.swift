@@ -20,7 +20,8 @@ import Testing
         try FileManager.default.createDirectory(at: versions, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         let program = versions.appendingPathComponent("sand")
-        #expect(FileManager.default.createFile(atPath: program.path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755]))
+        try Data("#!/bin/sh\n".utf8).writeUnsynced(to: program)
+        #expect(chmod(program.path, 0o755) == 0)
         let link = bin.appendingPathComponent("sand")
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: program.path)
 
@@ -46,7 +47,7 @@ import Testing
         let carry = ReloadCarry(file: url.path, sha256: snapshot.sha256, runs: ["slot": 1])
         #expect(carry.snapshot(path: "/Users/runner/sand.yml") == snapshot)
 
-        try Data("script: [] # other\n".utf8).write(to: url)
+        try Data("script: [] # other\n".utf8).writeUnsynced(to: url)
         #expect(carry.snapshot(path: "/Users/runner/sand.yml") == nil)
         carry.remove()
         #expect(!FileManager.default.fileExists(atPath: url.path))

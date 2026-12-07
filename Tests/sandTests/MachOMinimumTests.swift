@@ -43,7 +43,7 @@ private enum MachOFixture {
         for file in files {
             let url = folder.appendingPathComponent(file.path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(file.bytes).write(to: url)
+            try Data(file.bytes).writeUnsynced(to: url)
         }
         let archive = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + ".tar.gz")
         #expect(try await runChild("/usr/bin/tar", ["-czf", archive.path, "-C", folder.path] + files.map(\.path)).status == 0)
@@ -84,7 +84,7 @@ struct MachOMinimumTests {
             try MachOMinimum.read(archive: archive, binary: "bin/node")
         }
         let plain = try TemporaryFolders.make("plain").appendingPathComponent("node.tar.gz")
-        try Data("contents of node".utf8).write(to: plain)
+        try Data("contents of node".utf8).writeUnsynced(to: plain)
         #expect(throws: MachOMinimum.Failure(reason: "the archive is not gzip-compressed")) {
             try MachOMinimum.read(archive: plain, binary: "bin/node")
         }

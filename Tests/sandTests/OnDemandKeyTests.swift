@@ -48,7 +48,7 @@ struct OnDemandKeyTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let pem = root.appendingPathComponent("app.pem")
         let counter = root.appendingPathComponent("runs")
-        try Data(testKeyPEM.utf8).write(to: pem)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: pem)
         FileManager.default.createFile(atPath: counter.path, contents: nil)
         let script = #"echo run >> "$1"; /bin/cat "$2""#
         return ("[/bin/sh, -c, '\(script)', sh, \(counter.path), \(pem.path)]", ["/bin/sh", "-c", script, "sh", counter.path, pem.path], counter)
@@ -156,7 +156,7 @@ struct OnDemandKeyTests {
               - { name: mac, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } } }
             github:
               - { serverUrl: https://example.ghe.com, appId: 1, privateKeyCommand: \(command), organizations: [ios], overrides: [{ runnerType: mac, warm: 1 }] }
-            """.utf8).write(to: path)
+            """.utf8).writeUnsynced(to: path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         let fixture = try DemandFixture(demandConfig())
         fixture.answerInstallation(1234, for: "ios")

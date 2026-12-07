@@ -439,7 +439,7 @@ struct StopRuleTests {
 
     @Test func anIDThatCannotBeRecordedIsDeletedBeforeTheStopAndRunShNeverStarts() async throws {
         let renames = RenameCount()
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         calls.rename = { from, to in renames.next() == 3 ? -1 : Darwin.rename(from, to) }
         let f = try await OnDemandFixture(stateCalls: calls)
 
@@ -599,7 +599,7 @@ struct StopRuleAnswerTests {
 struct OnDemandRecordsTests {
     @Test func aChangeWhoseWriteFailedIsWrittenByTheNextFlush() async throws {
         let failing = Mutex(true)
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         calls.rename = { from, to in failing.withLock { $0 } ? -1 : Darwin.rename(from, to) }
         let directory = TemporaryFolders.path("records")
         let store = try OnDemandStateStore.open(directory: directory, calls: calls)
@@ -637,7 +637,7 @@ private final class SyncGate: @unchecked Sendable {
     }
 
     func calls(blocking call: Int) -> StateFileCalls {
-        var calls = StateFileCalls.system
+        var calls = StateFileCalls.syncing
         calls.fullSync = { [self] descriptor, path in
             condition.withLock {
                 self.calls += 1
@@ -650,7 +650,7 @@ private final class SyncGate: @unchecked Sendable {
                 }
                 waiting = false
             }
-            return StateFileCalls.system.fullSync(descriptor, path)
+            return StateFileCalls.syncing.fullSync(descriptor, path)
         }
         return calls
     }

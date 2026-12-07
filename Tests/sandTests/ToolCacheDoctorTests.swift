@@ -112,7 +112,7 @@ struct ToolCacheDoctorTests {
 
     @Test func anImageWithoutALockFileIsTheOperatorsAndAChangedConfigRebuilds() async throws {
         let rig = try CycleRig()
-        try Data("hand made".utf8).write(to: URL(fileURLWithPath: rig.image))
+        try Data("hand made".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.image))
         #expect(try report(rig).lines == ["tool cache image \(rig.image): was not built by sand (no lock file); sand uses it as it is and never replaces it"])
         try await rig.built(fingerprint: "old", contentKey: "k")
         #expect(try report(rig).lines == ["tool cache image \(rig.image): the config changed since the last build; sand rebuilds it"])
@@ -170,15 +170,15 @@ struct ToolCacheDoctorTests {
 
     @Test func whatAStoppedBuildLeftIsNamed() throws {
         let rig = try CycleRig()
-        try Data("half".utf8).write(to: URL(fileURLWithPath: rig.files.newImage("x")))
+        try Data("half".utf8).writeUnsynced(to: URL(fileURLWithPath: rig.files.newImage("x")))
         #expect(try report(rig).lines.last == "tool cache image \(rig.image): a stopped build left \(rig.files.stem).new-x.img; the next start removes them")
     }
 
     @Test func aBuildStoppedPartWayIsNamedAsOneTheNextBuildPicksUp() throws {
         let rig = try CycleRig()
         let newImage = rig.files.newImage("x")
-        try Data().write(to: URL(fileURLWithPath: newImage))
-        try Data().write(to: URL(fileURLWithPath: rig.files.newImage("y")))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: newImage))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: rig.files.newImage("y")))
         let record = ToolCacheBuildRecord(
             fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
             newImage: newImage, stepsDone: ["prepare", "tool 1", "tool 2"], stepRunning: "tool 3", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
@@ -199,7 +199,7 @@ struct ToolCacheDoctorTests {
     @discardableResult
     private func leaveSuspended(_ rig: CycleRig) throws -> (share: URL, state: URL) {
         let newImage = rig.files.newImage("x")
-        try Data().write(to: URL(fileURLWithPath: newImage))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: newImage))
         let share = rig.files.folder.appendingPathComponent("\(rig.files.stem).share-x")
         try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
         var record = ToolCacheBuildRecord(
@@ -214,7 +214,7 @@ struct ToolCacheDoctorTests {
         try record.write(to: rig.files.buildRecord)
         let state = ToolCacheSuspension.Order.stateFile(tartHome: rig.tartHome, vm: rig.builderVM)
         try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("saved".utf8).write(to: state)
+        try Data("saved".utf8).writeUnsynced(to: state)
         return (share, state)
     }
 
@@ -278,7 +278,7 @@ struct ToolCacheDoctorTests {
     @Test func aStoppedBuildOfACacheWithAScriptIsNamedAsOneThatStartsAgain() throws {
         let rig = try CycleRig(toolCache: .init(script: "make tools"))
         let newImage = rig.files.newImage("x")
-        try Data().write(to: URL(fileURLWithPath: newImage))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: newImage))
         let record = ToolCacheBuildRecord(
             fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
             newImage: newImage, stepsDone: ["prepare", "tool 1"], stepRunning: "script", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5_400
@@ -290,7 +290,7 @@ struct ToolCacheDoctorTests {
     @Test func aBuildStoppedBetweenItsTwoBuildersIsNamedAsOneThatIsSealedNext() throws {
         let rig = try CycleRig(toolCache: .init(script: "make tools"))
         let newImage = rig.files.newImage("x")
-        try Data().write(to: URL(fileURLWithPath: newImage))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: newImage))
         var record = ToolCacheBuildRecord(
             fingerprint: rig.spec.fingerprint, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: "macos-arm64", majors: [26],
             newImage: newImage, stepsDone: ["prepare", "tool 1", "script"], stepRunning: "actions", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1,
@@ -325,7 +325,7 @@ struct ToolCacheDoctorTests {
     // The build checks a template the same way before it clones it, so doctor says so before a build fails on it.
     @Test func aTemplateThatIsNoEmptyImageIsAWarningWithTheCommand() throws {
         let rig = try CycleRig()
-        try Data(count: 4_096).write(to: URL(fileURLWithPath: rig.files.template))
+        try Data(count: 4_096).writeUnsynced(to: URL(fileURLWithPath: rig.files.template))
         let problem = try #require(ToolCacheImageMaker.problem(rig.files.template))
         #expect(try report(rig).issues.map(\.message) == [
             "tool cache image \(rig.image): the template is not an empty image sand can use: \(problem), so every build fails at the empty image; delete it and make it again with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github"))",
@@ -349,10 +349,10 @@ struct ToolCacheDoctorTests {
             try FileManager.default.createDirectory(at: tools.appendingPathComponent(folder), withIntermediateDirectories: true)
         }
         for file in [".DS_Store", "macos-arm64.img"] {
-            try Data().write(to: tools.appendingPathComponent(file))
+            try Data().writeUnsynced(to: tools.appendingPathComponent(file))
         }
         for file in ["macos-arm64.img", "macos-arm64.lock.json", "notes.txt"] {
-            try Data().write(to: oldDefault.appendingPathComponent(file))
+            try Data().writeUnsynced(to: oldDefault.appendingPathComponent(file))
         }
         try FileManager.default.createDirectory(at: oldDefault.appendingPathComponent("macos-arm64.downloads"), withIntermediateDirectories: true)
         let config = try Config.load(path: writeTempFile(contents: """
@@ -467,7 +467,7 @@ struct ToolCacheDoctorTests {
         let state = rig.root.deletingLastPathComponent()
         try rig.copyFacts(of: CycleRig.noble, to: state)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome), volume: { _ in 1 })
-        try Data(count: 4_096).write(to: URL(fileURLWithPath: rig.ubuntuImage))
+        try Data(count: 4_096).writeUnsynced(to: URL(fileURLWithPath: rig.ubuntuImage))
         let report = { disk.doctorReport(try self.linuxConfig(rig), facts: .standard(stateDirectory: state)) }
 
         #expect(try report().issues.map(\.message).filter { $0.contains("ext4") } == [
@@ -476,7 +476,7 @@ struct ToolCacheDoctorTests {
         var bytes = Data(count: 4_096)
         bytes[1_080] = 0x53
         bytes[1_081] = 0xEF
-        try bytes.write(to: URL(fileURLWithPath: rig.ubuntuImage))
+        try bytes.writeUnsynced(to: URL(fileURLWithPath: rig.ubuntuImage))
         #expect(try report().issues.map(\.message).filter { $0.contains("ext4") }.isEmpty)
         #expect(try report().lines.first?.hasPrefix("tool cache image \(rig.ubuntuImage): exists") == true)
     }
@@ -487,7 +487,7 @@ struct ToolCacheDoctorTests {
         try rig.serveUbuntu()
         let folder = (rig.ubuntuImage as NSString).deletingLastPathComponent
         for name in ["linux-arm64-ubuntu22.04.img", "linux-arm64-ubuntu24.04.img", "linux-arm64-ubuntu22.04.img.lock.json"] {
-            try Data().write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+            try Data().writeUnsynced(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
         }
         let config = try linuxConfig(rig)
         let detector = GuestOSDetector(tartHome: rig.tartHome)

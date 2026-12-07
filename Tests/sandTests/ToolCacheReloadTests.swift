@@ -149,7 +149,7 @@ struct ToolCacheReloadTests {
         try rig.serveUbuntu()
         let files = ToolCacheFiles(image: rig.ubuntuImage)
         let newImage = files.newImage("x")
-        try Data().write(to: URL(fileURLWithPath: newImage))
+        try Data().writeUnsynced(to: URL(fileURLWithPath: newImage))
         let builder = ToolCacheBuildSpec.builderVM(image: rig.ubuntuImage)
         var record = ToolCacheBuildRecord(
             fingerprint: rig.ubuntuSpec.fingerprint, contentKey: "k", builderVM: builder, base: "noble", platform: "linux-arm64-ubuntu24.04", majors: [],

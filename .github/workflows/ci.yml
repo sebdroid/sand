@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The runner indexes every file a build writes, which keeps its disk busy while the tests run.
+      - run: sudo mdutil -a -i off
       - run: swift test
   release-build:
     runs-on: macos-26

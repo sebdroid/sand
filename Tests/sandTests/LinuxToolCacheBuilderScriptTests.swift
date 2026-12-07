@@ -68,7 +68,7 @@ private final class LinuxBuilder {
 
     func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(contents.utf8).write(to: url)
+        try Data(contents.utf8).writeUnsynced(to: url)
         if executable {
             chmod(url.path, 0o755)
         }
@@ -81,7 +81,7 @@ private final class LinuxBuilder {
         for write in writes {
             data.replaceSubrange(write.offset..<(write.offset + write.text.utf8.count), with: Data(write.text.utf8))
         }
-        try data.write(to: device)
+        try data.writeUnsynced(to: device)
     }
 
     /// A volume an earlier builder formatted, as blkid reports it.
@@ -132,7 +132,7 @@ private final class LinuxBuilder {
     }
 
     func writeShare() throws {
-        try Data(plan.map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("plan.tsv"))
+        try Data(plan.map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("plan.tsv"))
         var sums: [String: String] = [:]
         for case let url as URL in FileManager.default.enumerator(at: share, includingPropertiesForKeys: [.isRegularFileKey]) ?? .init() {
             let path = String(url.standardizedFileURL.path.dropFirst(share.standardizedFileURL.path.count + 1))
@@ -140,7 +140,7 @@ private final class LinuxBuilder {
                 sums[path] = GitHubToolData.sha(try Data(contentsOf: url))
             }
         }
-        try Data(ToolCacheBuildCycle.sumLines(sums).map { $0 + "\n" }.joined().utf8).write(to: share.appendingPathComponent("files.sha256"))
+        try Data(ToolCacheBuildCycle.sumLines(sums).map { $0 + "\n" }.joined().utf8).writeUnsynced(to: share.appendingPathComponent("files.sha256"))
     }
 
     private func stub(_ name: String, _ body: String) throws -> String {
@@ -264,7 +264,7 @@ struct LinuxToolCacheBuilderScriptTests {
 
     @Test func theScriptIsValidUnderEachShell() async throws {
         let file = try TemporaryFolders.make("script").appendingPathComponent("builder.sh")
-        try Data(ToolCacheBuilderGuest.command(.prepare, name: "legacy", guest: .linux).utf8).write(to: file)
+        try Data(ToolCacheBuilderGuest.command(.prepare, name: "legacy", guest: .linux).utf8).writeUnsynced(to: file)
         for shell in Self.shells {
             #expect(try await runChild(shell, ["-n", file.path]).status == 0, "\(shell)")
         }

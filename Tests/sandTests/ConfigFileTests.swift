@@ -16,7 +16,7 @@ import Testing
         let first = try snapshot(url.path)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: url.path)
         #expect(try snapshot(url.path).sha256 == first.sha256)
-        try "script: [] # changed\n".write(to: url, atomically: false, encoding: .utf8)
+        try "script: [] # changed\n".writeUnsynced(to: url, atomically: false)
         #expect(try snapshot(url.path).sha256 != first.sha256)
     }
 
@@ -24,7 +24,7 @@ import Testing
         let url = try writeTempFile(contents: "script: []\n")
         let first = try snapshot(url.path)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".sand.yml.tmp")
-        try "pollInterval: 1m\nscript: []\n".write(to: temporary, atomically: false, encoding: .utf8)
+        try "pollInterval: 1m\nscript: []\n".writeUnsynced(to: temporary, atomically: false)
         #expect(rename(temporary.path, url.path) == 0)
         let second = try snapshot(url.path)
         #expect(second.sha256 != first.sha256)

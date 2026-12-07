@@ -156,7 +156,7 @@ struct StateFileCalls: Sendable {
     var syncDirectory: @Sendable (_ descriptor: Int32, _ path: String) -> Int32
     var unlink: @Sendable (_ path: String) -> Int32 = { Darwin.unlink($0) }
 
-    static let system = StateFileCalls(
+    static let syncing = StateFileCalls(
         // Plain fsync on macOS does not reach stable storage. F_FULLFSYNC fails on file systems that lack it,
         // where fsync is the most there is.
         fullSync: { descriptor, _ in
@@ -165,6 +165,9 @@ struct StateFileCalls: Sendable {
         rename: { from, to in Darwin.rename(from, to) },
         syncDirectory: { descriptor, _ in fsync(descriptor) }
     )
+
+    // Always `syncing` when sand runs. Tests bind calls without the syncs for the files they remove when they end.
+    @TaskLocal static var system = syncing
 }
 
 // A state file is only ever replaced whole or unlinked, and the folder is synced after either, so a kill leaves

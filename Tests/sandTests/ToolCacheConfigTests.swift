@@ -128,7 +128,7 @@ struct ToolCacheConfigTests {
 
     @Test func anImageBesideBuilderKeysIsAnErrorButEnvAndCommandsAreAllowed() throws {
         let image = try TemporaryFolders.make("images").appendingPathComponent("tools.img")
-        try Data("img".utf8).write(to: image)
+        try Data("img".utf8).writeUnsynced(to: image)
         #expect(try messages(yaml(caches: "  handmade: { image: \(image.path), buildTimeout: 2h, script: echo }\n", mac: "toolCaches: [handmade]")) == [
             "toolCaches.handmade.image is a hand-made image that sand never builds, so toolCaches.handmade.script and toolCaches.handmade.buildTimeout would never be read; remove them, or remove image"
         ])
@@ -141,7 +141,7 @@ struct ToolCacheConfigTests {
 
     @Test func twoCachesOnOneImageAreAnError() throws {
         let image = try TemporaryFolders.make("images").appendingPathComponent("tools.img")
-        try Data("img".utf8).write(to: image)
+        try Data("img".utf8).writeUnsynced(to: image)
         let caches = "  a: { image: \(image.path) }\n  b: { image: \(image.deletingLastPathComponent().path)/./TOOLS.img }\n"
 
         #expect(try messages(yaml(caches: caches, mac: "toolCaches: [b, a]")) == [
@@ -283,7 +283,7 @@ struct ToolCacheConfigTests {
         let tart = try TemporaryFolders.make("tart")
         let folder = tart.appendingPathComponent("vms/noble")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{\"os\":\"linux\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{\"os\":\"linux\"}".utf8).writeUnsynced(to: folder.appendingPathComponent("config.json"))
         let detector = GuestOSDetector(tartHome: tart)
         let state = try TemporaryFolders.make("state")
         let source = Config.VMSource(type: .local, image: nil, name: "noble")
@@ -310,7 +310,7 @@ struct ToolCacheConfigTests {
 
     @Test func aHandMadeImageTakenByALinuxTypeIsAWarning() throws {
         let image = try TemporaryFolders.make("hand").appendingPathComponent("tools.img")
-        try Data().write(to: image)
+        try Data().writeUnsynced(to: image)
         let written = yaml(caches: "  tools: { image: \(image.path) }\n", mac: "toolCaches: [tools]", linux: ", toolCaches: [tools]")
         #expect(try messages(written, .warning) == [
             "toolCaches.tools.image is a macOS disk, so runner type ubuntu boots without it; a Linux type takes only a cache sand builds."

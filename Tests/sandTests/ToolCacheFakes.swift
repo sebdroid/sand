@@ -58,7 +58,7 @@ final class FakeToolCacheHTTP: ToolCacheHTTP, @unchecked Sendable {
         guard (200..<300).contains(response.status) else {
             return response
         }
-        try response.body.write(to: file)
+        try response.body.writeUnsynced(to: file)
         return ToolCacheHTTPResponse(status: response.status, headers: response.headers, body: Data())
     }
 }

@@ -66,7 +66,7 @@ struct RuntimeErrorMessageTests {
         }
 
         let blocked = root.appendingPathComponent("file")
-        try Data().write(to: blocked)
+        try Data().writeUnsynced(to: blocked)
         let lock = OnDemandStateStore.lockURL(directory: blocked.appendingPathComponent("sand")).path
         let error = #expect(throws: OnDemandStateError.self) { try OnDemandStateStore.open(directory: blocked.appendingPathComponent("sand")) }
         #expect(error?.localizedDescription.hasPrefix("cannot lock \(lock): ") == true)

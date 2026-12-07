@@ -312,7 +312,7 @@ struct PrepareBuildTests {
         try rig.serveUbuntu()
         let other = rig.tartHome.appendingPathComponent("vms/by-hand")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
-        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).write(to: other.appendingPathComponent("config.json"))
+        try Data("{\"os\":\"linux\",\"memorySize\":4294967296,\"cpuCount\":2}".utf8).writeUnsynced(to: other.appendingPathComponent("config.json"))
         rig.host.place("by-hand", running: true)
         let p = PrepareRig(rig)
         let config = try p.config(entries: [PrepareRig.entry("l", caches: "[github]", guest: "linux", source: "noble")])
@@ -446,7 +446,7 @@ struct PrepareBuildTests {
         attempt.writer = writer
         try attempt.write(rig.directory)
         let newImage = rig.files.newImage("0a1b2c3d")
-        try Data("half".utf8).write(to: URL(fileURLWithPath: newImage))
+        try Data("half".utf8).writeUnsynced(to: URL(fileURLWithPath: newImage))
         try ToolCacheBuildRecord(
             fingerprint: rig.spec.fingerprint, writer: writer, contentKey: "k", builderVM: rig.builderVM, base: "golden", platform: ToolCachePlatform.macOS.stem, majors: [26],
             newImage: newImage, stepsDone: ["prepare"], stepRunning: "python", startedAt: Date(timeIntervalSince1970: 0), downloadSeconds: 1, buildTimeout: 5400

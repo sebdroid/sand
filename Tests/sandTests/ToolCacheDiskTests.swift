@@ -19,7 +19,7 @@ private struct ToolCacheHost {
         tartHome = try TemporaryFolders.make("tart")
         let images = try TemporaryFolders.make("images")
         image = images.appendingPathComponent(imageName).path
-        try imageData.write(to: URL(fileURLWithPath: image))
+        try imageData.writeUnsynced(to: URL(fileURLWithPath: image))
         lines = try LogLines()
     }
 
@@ -63,7 +63,7 @@ private struct ToolCacheHost {
         let directory = tartHome.appendingPathComponent("vms/\(vm)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if withClone {
-            try Data("clone".utf8).write(to: URL(fileURLWithPath: clone(vm)))
+            try Data("clone".utf8).writeUnsynced(to: URL(fileURLWithPath: clone(vm)))
         }
     }
 
@@ -150,7 +150,7 @@ struct ToolCacheDiskTests {
 
         #expect(clone.map(\.path) == [h.clone("slot")])
         #expect(h.text(h.clone("slot")) == "tool cache image")
-        try Data("written by a job".utf8).write(to: URL(fileURLWithPath: h.clone("slot")))
+        try Data("written by a job".utf8).writeUnsynced(to: URL(fileURLWithPath: h.clone("slot")))
         #expect(h.text(h.image) == "tool cache image")
         #expect(h.lines.count("[info] host.slot VM slot tool cache tools: \(h.clone("slot")) cloned from \(h.image)") == 1)
     }
@@ -224,7 +224,7 @@ struct ToolCacheDiskTests {
     @Test func aVMWhoseOwnConfigSaysLinuxGetsNoCloneAndNoLineAboveDebug() throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
-        try Data(#"{"os": "linux"}"#.utf8).write(to: h.tartHome.appendingPathComponent("vms/slot/config.json"))
+        try Data(#"{"os": "linux"}"#.utf8).writeUnsynced(to: h.tartHome.appendingPathComponent("vms/slot/config.json"))
 
         #expect(h.disk.prepare(vm: "slot", config: h.vm(), logger: h.logger).isEmpty)
         #expect(!h.exists(h.clone("slot")))
@@ -262,7 +262,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let other = h.image.replacingOccurrences(of: "tool-cache.img", with: "other.asif")
-        try ToolCacheHost.sectors("other").write(to: URL(fileURLWithPath: other))
+        try ToolCacheHost.sectors("other").writeUnsynced(to: URL(fileURLWithPath: other))
 
         let attached = h.disk.prepare(vm: "slot", config: vm([.handMade(other, name: "second"), .handMade(h.image, name: "first")]), logger: h.logger)
 
@@ -275,7 +275,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let other = h.image.replacingOccurrences(of: "tool-cache.img", with: "other.img")
-        try ToolCacheHost.sectors("other").write(to: URL(fileURLWithPath: other))
+        try ToolCacheHost.sectors("other").writeUnsynced(to: URL(fileURLWithPath: other))
         let first = try #require(ToolCacheDisk.stamp(of: h.image))
         let second = try #require(ToolCacheDisk.stamp(of: other))
         let refusals = ToolCacheRefusals()
@@ -394,7 +394,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let token = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
-        try Data("ghp_secretvalue\n".utf8).write(to: token)
+        try Data("ghp_secretvalue\n".utf8).writeUnsynced(to: token)
         let cache = Config.ToolCache(name: "hand", definition: .init(env: ["FEED": "https://x:ghp_secretvalue@example.test"], image: h.image), image: h.image, dotComTokenPath: token.path)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), tokenChecks: ToolCacheTokenChecks())
 
@@ -423,7 +423,7 @@ struct ToolCacheDiskTests {
     @Test func theTokenCheckFollowsAChangedEnvAndAReplacedTokenFileInTheSameRun() throws {
         let h = try ToolCacheHost()
         let token = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
-        try Data("ghp_first\n".utf8).write(to: token)
+        try Data("ghp_first\n".utf8).writeUnsynced(to: token)
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), tokenChecks: ToolCacheTokenChecks())
         func cache(_ feed: String) -> Config.ToolCache {
             Config.ToolCache(name: "hand", definition: .init(env: ["FEED": feed], image: h.image), image: h.image, dotComTokenPath: token.path)
@@ -435,7 +435,7 @@ struct ToolCacheDiskTests {
 
         #expect(try attaches(cache("https://x:ghp_second@example.test"), vm: "a"))
         #expect(try !attaches(cache("https://x:ghp_first@example.test"), vm: "b"))
-        try Data("ghp_second\n".utf8).write(to: token)
+        try Data("ghp_second\n".utf8).writeUnsynced(to: token)
         #expect(try attaches(cache("https://x:ghp_first@example.test"), vm: "c"))
         #expect(try !attaches(cache("https://x:ghp_second@example.test"), vm: "d"))
     }
@@ -480,7 +480,7 @@ struct ToolCacheDiskTests {
         let cache = Config.ToolCache.built(folder.appendingPathComponent("\(name)/macos-arm64.img").path, name: name)
         let image = try #require(cache.image(for: .ubuntu("24.04")))
         try FileManager.default.createDirectory(atPath: (image as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try (imageData ?? ToolCacheHost.sectors("ext4 \(name)")).write(to: URL(fileURLWithPath: image))
+        try (imageData ?? ToolCacheHost.sectors("ext4 \(name)")).writeUnsynced(to: URL(fileURLWithPath: image))
         let stamp = try #require(ToolCacheDisk.stamp(of: image))
         var lock = ToolCacheLock(
             fingerprint: "f", contentKey: "c", image: .init(inode: stamp.inode + inodeOffset, bytes: stamp.size), builtAt: Date(), checkedAt: Date(),
@@ -592,7 +592,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
-        try ToolCacheHost.sectors("apfs").write(to: URL(fileURLWithPath: github.cache.image))
+        try ToolCacheHost.sectors("apfs").writeUnsynced(to: URL(fileURLWithPath: github.cache.image))
 
         let attached = try #require(h.disk.prepare(vm: "slot", config: vm([github.cache]), logger: h.logger).first)
 
@@ -771,7 +771,7 @@ struct ToolCacheDiskTests {
         let before = try #require(ToolCacheDisk.stamp(of: h.image))
         _ = refusals.record(.init(path: "/t/vms/a/sand-tool-cache.img", image: h.image, stamp: before))
         let replacement = h.image + ".new"
-        try ToolCacheHost.sectors("tool cache image").write(to: URL(fileURLWithPath: replacement))
+        try ToolCacheHost.sectors("tool cache image").writeUnsynced(to: URL(fileURLWithPath: replacement))
         var times = [
             timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
             timespec(tv_sec: before.modifiedSeconds, tv_nsec: before.modifiedNanoseconds),
@@ -801,7 +801,7 @@ struct ToolCacheDiskTests {
 
         let files = ToolCacheFiles(image: h.image)
         let new = files.newImage("build")
-        try ToolCacheHost.sectors("tool cache image").write(to: URL(fileURLWithPath: new))
+        try ToolCacheHost.sectors("tool cache image").writeUnsynced(to: URL(fileURLWithPath: new))
         var times = [
             timespec(tv_sec: first.stamp.modifiedSeconds, tv_nsec: first.stamp.modifiedNanoseconds),
             timespec(tv_sec: first.stamp.modifiedSeconds, tv_nsec: first.stamp.modifiedNanoseconds),
@@ -826,7 +826,7 @@ struct ToolCacheDiskTests {
         let refusals = ToolCacheRefusals()
         let disk = ToolCacheDisk(detector: GuestOSDetector(tartHome: h.tartHome), clone: { source, destination in
             let result = ToolCacheDisk.systemClone(source: source, destination: destination)
-            try? ToolCacheHost.sectors("a rebuilt tool cache image").write(to: URL(fileURLWithPath: source))
+            try? ToolCacheHost.sectors("a rebuilt tool cache image").writeUnsynced(to: URL(fileURLWithPath: source))
             return result
         }, refusals: refusals)
 
@@ -842,7 +842,7 @@ struct ToolCacheDiskTests {
         host.endTartRun(stderr: refusal) { $0.contains("--disk") }
         host.onStart("job.sh") { call in
             if call == 2 {
-                try? ToolCacheHost.sectors("a rebuilt tool cache image").write(to: URL(fileURLWithPath: h.image))
+                try? ToolCacheHost.sectors("a rebuilt tool cache image").writeUnsynced(to: URL(fileURLWithPath: h.image))
             }
             return ProcessHandle(waitAsync: { succeeded() }, terminate: {})
         }
@@ -975,7 +975,7 @@ struct ToolCacheDiskTests {
         let h = try ToolCacheHost()
         let root = try TemporaryFolders.make("run")
         let key = root.appendingPathComponent("app.pem")
-        try Data(testKeyPEM.utf8).write(to: key)
+        try Data(testKeyPEM.utf8).writeUnsynced(to: key)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
         let config = try Config.load(path: writeTempFile(contents: """
             toolCaches: { hand: { image: \(h.image) } }
@@ -1058,7 +1058,7 @@ struct ToolCacheDiskTests {
 
     @Test func anOnDemandVMTheSchedulerBootsGetsItsCloneAndTheGuestStepAndLosesTheCloneWhenItEnds() async throws {
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
-        try ToolCacheHost.sectors("tool cache image").write(to: URL(fileURLWithPath: image))
+        try ToolCacheHost.sectors("tool cache image").writeUnsynced(to: URL(fileURLWithPath: image))
         let types = SchedulerFixture.defaultTypes.replacingOccurrences(of: "cache: { host: CACHE }", with: "cache: { host: CACHE }\n      toolCaches: [hand]")
         let f = try await SchedulerFixture(yaml: "toolCaches: { hand: { image: \(image) } }\n" + types + "\n" + SchedulerFixture.defaultGitHub)
         let vm = "macos-27-od1"
@@ -1090,7 +1090,7 @@ struct ToolCacheDiskTests {
         let f = try await SchedulerFixture(state: OnDemandState(pid: 1, runners: [SchedulerFixture.record(od1)]))
         try await f.runVM(od1)
         let clone = try #require(f.host.vmDirectory(od1)).appendingPathComponent(ToolCacheDisk.cloneName(name: "github", image: "tool-cache.img"))
-        try Data("clone left by a killed sand".utf8).write(to: clone)
+        try Data("clone left by a killed sand".utf8).writeUnsynced(to: clone)
         await f.slots.addKept(od1)
 
         let work = Task { await f.scheduler.run() }
@@ -1179,7 +1179,7 @@ struct ToolCacheDiskTests {
         let tools = try TemporaryFolders.make("tool-cache")
         let image = tools.appendingPathComponent("github/macos-arm64.img")
         try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(count: 4_096).write(to: image)
+        try Data(count: 4_096).writeUnsynced(to: image)
         let path = try writeTempFile(contents: """
             host: { caches: { tools: \(tools.path) } }
             runnerTypes:

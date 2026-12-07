@@ -104,7 +104,8 @@ struct CLIExitCodeTests {
     @Test func aGithubEntryKeyThatIsADirectoryOrUnreadableIsAConfigError() throws {
         let directory = try TemporaryFolders.make("key")
         let unreadable = directory.appendingPathComponent("key.pem").path
-        #expect(FileManager.default.createFile(atPath: unreadable, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
+        try Data("key".utf8).writeUnsynced(to: URL(fileURLWithPath: unreadable))
+        #expect(chmod(unreadable, 0o200) == 0)
         for (key, problem) in [(directory.path, "Private key at \(directory.path) is a directory."), (unreadable, "Private key at \(unreadable) cannot be read.")] {
             let path = try writeTempFile(contents: """
             runnerTypes:
@@ -124,7 +125,7 @@ struct CLIExitCodeTests {
         let directory = URL(fileURLWithPath: unreadable).deletingLastPathComponent().path
         #expect(loadFailure(directory)?.problems == ["cannot read \(directory): is a directory"])
         let notUTF8 = try writeTempFile(contents: "").path
-        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).write(to: URL(fileURLWithPath: notUTF8))
+        try Data([0x72, 0x3A, 0x20, 0xC3, 0x28, 0x0A]).writeUnsynced(to: URL(fileURLWithPath: notUTF8))
         #expect(loadFailure(notUTF8)?.problems == ["cannot read \(notUTF8): not UTF-8 text"])
     }
 
@@ -295,13 +296,14 @@ struct CLIExitCodeTests {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         for tool in tools {
             let path = bin.appendingPathComponent(tool).path
-            #expect(FileManager.default.createFile(atPath: path, contents: Data("#!/bin/sh\nexit 1\n".utf8), attributes: [.posixPermissions: 0o755]))
+            try Data("#!/bin/sh\nexit 1\n".utf8).writeUnsynced(to: URL(fileURLWithPath: path))
+            #expect(chmod(path, 0o755) == 0)
         }
         setenv("PATH", bin.path, 1)
         unsetenv("SAND_LOG_FILE")
         let path = dir.appendingPathComponent("sand.yml").path
         if let yaml {
-            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).write(toFile: path, atomically: true, encoding: .utf8)
+            try yaml.replacingOccurrences(of: "@DIR@", with: dir.path).writeUnsynced(toFile: path, atomically: true)
         }
         return path
     }
@@ -422,7 +424,8 @@ struct CLIExitCodeTests {
               - { appId: 1, privateKeyPath: @DIR@/key.pem, organizations: [acme], offers: [] }
             """)
             let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
-            #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o600]))
+            try Data("key".utf8).writeUnsynced(to: URL(fileURLWithPath: key))
+            #expect(chmod(key, 0o600) == 0)
             await Sand.main(command + ["--config", path])
         }
         let output = Self.stderr(result)
@@ -482,7 +485,8 @@ struct CLIExitCodeTests {
                 key: "privateKeyPath: @DIR@/key.pem"
             ))
             let key = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("key.pem").path
-            #expect(FileManager.default.createFile(atPath: key, contents: Data("key".utf8), attributes: [.posixPermissions: 0o200]))
+            try Data("key".utf8).writeUnsynced(to: URL(fileURLWithPath: key))
+            #expect(chmod(key, 0o200) == 0)
             await Sand.main(["run", "--config", path])
         }
         #expect(Self.stderr(result).hasSuffix("/key.pem cannot be read.\n"))

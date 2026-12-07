@@ -85,7 +85,7 @@ struct StateFolderRaceTests {
     @Test func aFileWhereTheFolderGoesIsAnErrorAndALinkToAFolderStillWorks() throws {
         let parent = try TemporaryFolders.make("race")
         let file = parent.appendingPathComponent("file")
-        try Data().write(to: file)
+        try Data().writeUnsynced(to: file)
         #expect(throws: StateFileError.notADirectory(path: file.path)) {
             try StateFile.prepare(file)
         }

@@ -216,7 +216,7 @@ private struct JoinedHarness {
         harness = try VerifyHarness(vm: vm)
         host = GuestWithTartHome(guest: harness.guest, tartHome: try TemporaryFolders.make("tart"), sshFolder: harness.store?.directory(vm: vm))
         image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
-        try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
+        try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: image))
     }
 
     var vm: String {
@@ -716,7 +716,7 @@ struct JoinedBootTests {
         let tarball = try verifiedTarball(in: cache)
         let tree = cache.appendingPathComponent(RunnerCache.treeName(platform: tarball.platform, version: tarball.version, digest: tarball.digest)).path
         let image = try TemporaryFolders.make("images").appendingPathComponent("tool-cache.img").path
-        try Data(count: 2_048).write(to: URL(fileURLWithPath: image))
+        try Data(count: 2_048).writeUnsynced(to: URL(fileURLWithPath: image))
         return (cache, tree, try TemporaryFolders.make("data"), try TemporaryFolders.make("tart"), image)
     }
 
@@ -796,7 +796,7 @@ struct JoinedBootTests {
         host.place("slot", running: true)
         let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", name: "tools", image: s.image)
         try FileManager.default.createDirectory(at: try #require(host.vmDirectory("slot")), withIntermediateDirectories: true)
-        try Data("leftover".utf8).write(to: URL(fileURLWithPath: clone))
+        try Data("leftover".utf8).writeUnsynced(to: URL(fileURLWithPath: clone))
         let store = SSHFileStore(root: try TemporaryFolders.make("state").appendingPathComponent("ssh"), owner: getpid())
         let records = WarmRecords.directory(stateDirectory: try TemporaryFolders.make("state"))
         let url = try writeWarmRecord(warmRecord(), in: records)

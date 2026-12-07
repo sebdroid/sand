@@ -27,7 +27,7 @@ private final class GrowTree {
 
     private func stub(_ name: String, _ body: String) throws -> String {
         let url = root.appendingPathComponent(name)
-        try Data("#!/bin/bash\nprintf '\(name) %s\\n' \"$*\" >> '\(calls.path)'\n\(body)\n".utf8).write(to: url)
+        try Data("#!/bin/bash\nprintf '\(name) %s\\n' \"$*\" >> '\(calls.path)'\n\(body)\n".utf8).writeUnsynced(to: url)
         chmod(url.path, 0o755)
         return url.path
     }
@@ -61,7 +61,7 @@ private final class GrowTree {
             """)
         let sudoStub = try stub("sudo", sudo ? #"[ "$1" = -n ] && shift; exec "$@""# : "exit 1")
         let script = root.appendingPathComponent("grow.sh")
-        try Data(ToolCacheGuest.growScript.utf8).write(to: script)
+        try Data(ToolCacheGuest.growScript.utf8).writeUnsynced(to: script)
         let run = try await runChild("/usr/bin/env", ["-i", "SAND_TC_DISKUTIL=\(diskutil)", "SAND_TC_PLUTIL=\(plutil)", "SAND_TC_SUDO=\(sudoStub)", "/bin/bash", script.path])
         return Result(exitCode: run.status, stdout: run.stdout)
     }

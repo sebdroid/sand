@@ -58,7 +58,7 @@ private final class LinuxGuest {
 
     func file(_ url: URL, _ contents: String = "", executable: Bool = false) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(contents.utf8).write(to: url)
+        try Data(contents.utf8).writeUnsynced(to: url)
         if executable {
             chmod(url.path, 0o755)
         }
@@ -208,7 +208,7 @@ struct LinuxToolCacheGuestScriptTests {
 
     @Test func theScriptIsValidUnderEachShell() async throws {
         let file = try TemporaryFolders.make("script").appendingPathComponent("guest.sh")
-        try Data(ToolCacheGuest.command([cache("github", Self.github)], guest: .linux).utf8).write(to: file)
+        try Data(ToolCacheGuest.command([cache("github", Self.github)], guest: .linux).utf8).writeUnsynced(to: file)
         for shell in Self.shells {
             #expect(try await runChild(shell, ["-n", file.path]).status == 0, "\(shell)")
         }

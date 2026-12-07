@@ -19,7 +19,7 @@ final class GuestOSDetectorTests {
     private func write(_ contents: String, at path: String) throws {
         let url = home.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try contents.write(to: url, atomically: true, encoding: .utf8)
+        try contents.writeUnsynced(to: url, atomically: true)
     }
 
     private func oci(_ image: String) -> Config.VMSource {

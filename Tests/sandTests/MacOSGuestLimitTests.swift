@@ -17,7 +17,7 @@ final class MacOSGuestLimitTests {
         for (name, os) in [("mac", "darwin"), ("ubuntu", "linux")] {
             let directory = home.appendingPathComponent("vms/\(name)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try #"{"os":"\#(os)"}"#.write(to: directory.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try #"{"os":"\#(os)"}"#.writeUnsynced(to: directory.appendingPathComponent("config.json"), atomically: true)
         }
         detector = GuestOSDetector(tartHome: home)
     }
@@ -87,7 +87,7 @@ final class MacOSGuestLimitTests {
 
         let directory = home.appendingPathComponent("vms/pulled-later")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try #"{"os":"darwin"}"#.write(to: directory.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"os":"darwin"}"#.writeUnsynced(to: directory.appendingPathComponent("config.json"), atomically: true)
 
         #expect(try issues(runners).map(\.severity) == [.error])
     }
