@@ -121,7 +121,7 @@ struct WarmBusyHealthCheckTests {
 
         #expect(f.count("run.sh terminated") == 0)
         #expect(f.lines.count("healthCheck failed; terminating provisioner command wait") == 0)
-        #expect(f.lines.count("restart scheduled (provisioner exited)") == 1)
+        #expect(f.lines.count("restart scheduled") == 0)
         #expect(f.lines.count("healthcheck failed") == 0)
         #expect(f.records.isEmpty)
     }
