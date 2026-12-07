@@ -237,6 +237,7 @@ locals {
     set -e
     FILES_REF=${var.sand_files_ref}
     FILES_SHA256=${var.sand_files_sha256}
+    SAND_VERSION=${var.sand_version}
     REGION=${var.region}
     RUNNER_PREFIX=ec2-1
     SSM_PREFIX=/sand/prod
@@ -277,7 +278,7 @@ resource "aws_instance" "sand" {
 }
 ```
 
-The security group is the one from step 5, with no inbound rules and egress on 443. The subnet must be in the host's Availability Zone, because the instance runs on that host. AWS lets you release a Mac Dedicated Host only 24 hours after you allocate it, so a `terraform destroy` within that time fails on `aws_ec2_host`. For Secrets Manager, give the role the policy from step 3 instead. `depends_on` makes the instance wait for the role's policy, because Terraform cannot see that user data needs it. If the same configuration creates the parameters or secrets, add them to `depends_on` as well. `ignore_changes` keeps a later change to the settings from stopping and starting the instance, which would not run user data again and would leave the host scrubbing for hours. Change a live host as in [Changing a running host](#changing-a-running-host) instead.
+`sand_version` is one exact release, such as `1.2.3`, and an empty string installs the newest. The security group is the one from step 5, with no inbound rules and egress on 443. The subnet must be in the host's Availability Zone, because the instance runs on that host. AWS lets you release a Mac Dedicated Host only 24 hours after you allocate it, so a `terraform destroy` within that time fails on `aws_ec2_host`. For Secrets Manager, give the role the policy from step 3 instead. `depends_on` makes the instance wait for the role's policy, because Terraform cannot see that user data needs it. If the same configuration creates the parameters or secrets, add them to `depends_on` as well. `ignore_changes` keeps a later change to the settings from stopping and starting the instance, which would not run user data again and would leave the host scrubbing for hours. Change a live host as in [Changing a running host](#changing-a-running-host) instead.
 
 ## What a first boot needs
 

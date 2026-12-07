@@ -2905,7 +2905,9 @@ struct HostSetupFilesTests {
         let body = lines[(start + 1)..<end]
         let indent = body.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
         let stubs = try await UserDataStubs()
-        let variables = ["var.sand_files_ref": Self.filesRef, "var.sand_files_sha256": stubs.filesSHA256, "var.region": "xx-example-1"]
+        let variables = [
+            "var.sand_files_ref": Self.filesRef, "var.sand_files_sha256": stubs.filesSHA256, "var.sand_version": "1.2.3", "var.region": "xx-example-1",
+        ]
         var settings = body.map { String($0.dropFirst(indent)) }.joined(separator: "\n") + "\n"
         for (name, value) in variables {
             settings = settings.replacingOccurrences(of: "${\(name)}", with: value)
@@ -2922,7 +2924,7 @@ struct HostSetupFilesTests {
         #expect(!names.isEmpty && names.allSatisfy { Self.userDataSettingNames.contains($0) }, "\(names)")
         #expect(!block.contains("templatefile"))
         #expect(run.status == 0, "\(run.log)")
-        #expect(run.args == stubs.expectedArgs.dropLast() + ["ec2-1", "--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
+        #expect(run.args == stubs.expectedArgs.dropLast() + ["ec2-1", "--sand-version", "1.2.3", "--ssm-prefix", "/sand/prod", "--block-imds"], "\(run.log)")
     }
 
     @Test func theEC2GuideSaysWhereAFirstBootThatFailedLeftItsReason() throws {
