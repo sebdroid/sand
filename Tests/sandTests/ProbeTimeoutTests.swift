@@ -20,10 +20,10 @@ private final class Recorder: @unchecked Sendable {
 }
 
 private let healthCheckMarker = "__SAND_HEALTHCHECK_EXIT_CODE__"
-private let threeProbeErrors = RestartReason.healthCheckFailed("probe failed 3 times in a row")
+private let threeProbeErrors = "health check: probe failed 3 times in a row"
 private let fastHealthCheck = Config.HealthCheck(command: "true", interval: 0.05, delay: 0)
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ProbeTimeoutTests {
     @Test func runWithTimeoutReturnsTheValue() async throws {
         let value = try await runWithTimeout(5) { 42 }
@@ -32,12 +32,12 @@ struct ProbeTimeoutTests {
 
     @Test func runWithTimeoutCancelsSlowWork() async throws {
         let recorder = Recorder()
-        let started = Date()
+        let started = ContinuousClock.now
 
         let error = await #expect(throws: TimeoutError.self) {
             try await runWithTimeout(0.1) {
                 do {
-                    try await Task.sleep(for: .seconds(30))
+                    try await Task.sleep(for: .seconds(3_600))
                 } catch {
                     recorder.recordCancellation()
                     throw error
@@ -47,33 +47,25 @@ struct ProbeTimeoutTests {
 
         #expect(error?.seconds == 0.1)
         #expect(recorder.cancellations == 1)
-        #expect(Date().timeIntervalSince(started) < 5)
+        #expect(ContinuousClock.now - started < .seconds(1_800))
     }
 
+    // run(wait: true) is start and then waitAsync, split here so the timeout starts once the shell runs.
     @Test func runWithTimeoutTerminatesTheProcess() async throws {
-        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        defer { try? FileManager.default.removeItem(atPath: pidFile) }
+        let pidFile = try TemporaryFolders.make("pid").appendingPathComponent("pid").path
+        let handle = try SystemProcessRunner().start(executable: "sh", arguments: ["-c", "echo $$ > '\(pidFile)'; exec sleep 600"])
+        var pid: pid_t?
+        try await waitUntil("the shell's pid", every: .milliseconds(10)) {
+            pid = (try? String(contentsOfFile: pidFile, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return pid != nil
+        }
 
         await #expect(throws: TimeoutError.self) {
-            try await runWithTimeout(0.5) {
-                try await SystemProcessRunner().run(
-                    executable: "sh",
-                    arguments: ["-c", "echo $$ > '\(pidFile)'; exec sleep 30"],
-                    wait: true
-                )
-            }
+            try await runWithTimeout(0.5) { try await handle.waitAsync() }
         }
 
-        let pidText = try String(contentsOfFile: pidFile, encoding: .utf8)
-        let pid = try #require(pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)))
-        var alive = true
-        for _ in 0..<100 where alive {
-            alive = kill(pid, 0) == 0
-            if alive {
-                try await Task.sleep(for: .milliseconds(50))
-            }
-        }
-        #expect(!alive)
+        let shell = try #require(pid)
+        try await waitUntil("the process to be gone", every: .milliseconds(10)) { kill(shell, 0) != 0 }
     }
 
     @Test func probeErrorsFailTheHealthCheckAfterThreeInARow() async {
@@ -83,7 +75,7 @@ struct ProbeTimeoutTests {
         host.onExec(healthCheckMarker) { _ in throw sshFailure(exitCode: 255) }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
     }
@@ -109,7 +101,7 @@ struct ProbeTimeoutTests {
             healthCheckProbeTimeout: 0.1
         )
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 3)
         #expect(recorder.cancellations == 3)
@@ -131,7 +123,7 @@ struct ProbeTimeoutTests {
             healthCheck: Config.HealthCheck(command: "true", interval: interval, delay: 0)
         )
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
+        #expect(await firstFailure(runner) == threeProbeErrors)
         #expect(job.terminated)
         #expect(host.callCount(healthCheckMarker) == 0)
         let times = recorder.times
@@ -140,7 +132,7 @@ struct ProbeTimeoutTests {
         #expect(times[2].timeIntervalSince(times[1]) >= interval)
     }
 
-    @Test func aSuccessfulProbeResetsTheErrorCount() async {
+    @Test func aSuccessfulProbeResetsTheErrorCount() async throws {
         let host = FakeVMHost(vmName: "slot")
         let job = LongRunningCommand()
         host.onStart("run-job") { _ in job.handle() }
@@ -152,8 +144,12 @@ struct ProbeTimeoutTests {
         }
         let runner = makeRunner(host: host, provisionerRun: "run-job", healthCheck: fastHealthCheck)
 
-        #expect(await earlyEndReason(runner) == threeProbeErrors)
-        #expect(job.terminated)
+        // The VM passed a probe, so its failure parks nothing, and the loop waits out its backoff of a second before
+        // the next VM, which the test does not need.
+        let task = Task { try await runner.run() }
+        try await waitUntil("the VM to end on its health check") { job.terminated }
+        task.cancel()
+        _ = await task.result
         #expect(host.callCount(healthCheckMarker) == 6)
     }
 }

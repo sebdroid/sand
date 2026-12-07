@@ -133,16 +133,11 @@ private func coordinator(_ sources: [Config.VMSource], clock: TestClock = TestCl
     try #require(ImageRefreshCoordinator(sources: sources, now: clock.now))
 }
 
-private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: String) async throws {
-    var spins = 0
-    while await coordinator.queuedCount(for: image) == 0, spins < 100_000 {
-        spins += 1
-        await Task.yield()
-    }
-    try #require(await coordinator.queuedCount(for: image) > 0)
+private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    try await waitUntil("a waiter queued for \(image)", sourceLocation: sourceLocation) { await coordinator.queuedCount(for: image) > 0 }
 }
 
-@Test func noCoordinatorWhenNoImageRefreshes() {
+@Test(.removesTemporaryFolders) func noCoordinatorWhenNoImageRefreshes() {
     let sources = [
         oci(imageA, refresh: "never"),
         oci(imageB, refresh: "never"),
@@ -151,7 +146,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(ImageRefreshCoordinator(sources: sources) == nil)
 }
 
-@Test func onlyImagesWithARefreshGoThroughTheCoordinator() throws {
+@Test(.removesTemporaryFolders) func onlyImagesWithARefreshGoThroughTheCoordinator() throws {
     let local = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "always")
     let refresh = try coordinator([oci(imageA, refresh: "1d"), oci(imageB, refresh: "never"), local])
     #expect(refresh.refreshes(oci(imageA)))
@@ -160,7 +155,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(!refresh.refreshes(local))
 }
 
-@Test func alwaysPullsBeforeEveryCreation() async throws {
+@Test(.removesTemporaryFolders) func alwaysPullsBeforeEveryCreation() async throws {
     let fake = FakeTart(cached: [imageA])
     let refresh = try coordinator([oci(imageA, refresh: "always")])
     for _ in 0..<3 {
@@ -169,7 +164,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == Array(repeating: ["pull", imageA], count: 3))
 }
 
-@Test func intervalPullsOnFirstUseThenOnceDue() async throws {
+@Test(.removesTemporaryFolders) func intervalPullsOnFirstUseThenOnceDue() async throws {
     let fake = FakeTart(cached: [imageA])
     let clock = TestClock()
     let refresh = try coordinator([oci(imageA, refresh: "1d")], clock: clock)
@@ -181,7 +176,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["pull", imageA], listOCI, ["pull", imageA]])
 }
 
-@Test func notDueStillPullsAnImageThatWentMissing() async throws {
+@Test(.removesTemporaryFolders) func notDueStillPullsAnImageThatWentMissing() async throws {
     let refresh = try coordinator([oci(imageA, refresh: "1d")])
     try await refresh.prepare(tart: quietTart(FakeTart(cached: [imageA])), source: imageA, logger: quiet)
     let evicted = FakeTart()
@@ -189,7 +184,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await evicted.calls == [listOCI, ["pull", imageA]])
 }
 
-@Test func failedPullFallsBackToCachedImageAndRetriesAfterFiveMinutes() async throws {
+@Test(.removesTemporaryFolders) func failedPullFallsBackToCachedImageAndRetriesAfterFiveMinutes() async throws {
     let fake = FakeTart(cached: [imageA])
     await fake.failPulls(of: imageA)
     let clock = TestClock()
@@ -202,7 +197,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["pull", imageA], listOCI, listOCI, ["pull", imageA], listOCI])
 }
 
-@Test func retryAfterFailureIsNeverLaterThanTheInterval() async throws {
+@Test(.removesTemporaryFolders) func retryAfterFailureIsNeverLaterThanTheInterval() async throws {
     let fake = FakeTart(cached: [imageA])
     await fake.failPulls(of: imageA)
     let clock = TestClock()
@@ -216,7 +211,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.count("pull") == 2)
 }
 
-@Test func alwaysFallsBackToCachedImageAndRetriesOnNextCreation() async throws {
+@Test(.removesTemporaryFolders) func alwaysFallsBackToCachedImageAndRetriesOnNextCreation() async throws {
     let fake = FakeTart(cached: [imageA])
     await fake.failPulls(of: imageA)
     let refresh = try coordinator([oci(imageA, refresh: "always")])
@@ -225,7 +220,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["pull", imageA], listOCI, ["pull", imageA], listOCI])
 }
 
-@Test func failedPullWithoutCachedImageThrowsAndRetriesNextTime() async throws {
+@Test(.removesTemporaryFolders) func failedPullWithoutCachedImageThrowsAndRetriesNextTime() async throws {
     let fake = FakeTart()
     await fake.failPulls(of: imageA)
     let refresh = try coordinator([oci(imageA, refresh: "1d")])
@@ -238,7 +233,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["pull", imageA], listOCI, ["pull", imageA], listOCI])
 }
 
-@Test func concurrentCreationsShareOneRefresh() async throws {
+@Test(.removesTemporaryFolders) func concurrentCreationsShareOneRefresh() async throws {
     let fake = FakeTart(cached: [imageA])
     let refresh = try coordinator([oci(imageA, refresh: "1d")])
     try await withThrowingTaskGroup(of: Void.self) { group in
@@ -253,7 +248,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls.filter { $0 == listOCI }.count == 11)
 }
 
-@Test func pullAndCloneOfTheSameImageNeverOverlap() async throws {
+@Test(.removesTemporaryFolders) func pullAndCloneOfTheSameImageNeverOverlap() async throws {
     let fake = FakeTart(cached: [imageA, imageB])
     let refresh = try coordinator([oci(imageA, refresh: "always"), oci(imageB, refresh: "always")])
     try await withThrowingTaskGroup(of: Void.self) { group in
@@ -273,7 +268,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.count("clone") == 24)
 }
 
-@Test func pullOfOneImageBlocksOnlyClonesOfThatImage() async throws {
+@Test(.removesTemporaryFolders) func pullOfOneImageBlocksOnlyClonesOfThatImage() async throws {
     let fake = FakeTart(cached: [imageA, imageB])
     await fake.gatePulls(of: imageA)
     let refresh = try coordinator([oci(imageA, refresh: "always"), oci(imageB, refresh: "always")])
@@ -299,7 +294,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.overlaps.isEmpty)
 }
 
-@Test func cancelledWaiterLeavesTheQueueWithoutTakingTheLock() async throws {
+@Test(.removesTemporaryFolders) func cancelledWaiterLeavesTheQueueWithoutTakingTheLock() async throws {
     let fake = FakeTart(cached: [imageA])
     await fake.gatePulls(of: imageA)
     let refresh = try coordinator([oci(imageA, refresh: "always")])
@@ -322,7 +317,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["pull", imageA], ["clone", imageA, "next"]])
 }
 
-@Test func cancelledBeforeAcquiringRunsNoCommands() async throws {
+@Test(.removesTemporaryFolders) func cancelledBeforeAcquiringRunsNoCommands() async throws {
     let fake = FakeTart(cached: [imageA])
     let refresh = try coordinator([oci(imageA, refresh: "always")])
     let cancelled = Task {
@@ -337,7 +332,7 @@ private func waitUntilQueued(_ coordinator: ImageRefreshCoordinator, _ image: St
     #expect(await fake.calls == [["clone", imageA, "next"]])
 }
 
-@Test func runnersSharingAnImageUseTheMostFrequentSetting() async throws {
+@Test(.removesTemporaryFolders) func runnersSharingAnImageUseTheMostFrequentSetting() async throws {
     let fake = FakeTart(cached: [imageA])
     let clock = TestClock()
     let refresh = try coordinator([oci(imageA, refresh: "1d"), oci("oci://\(imageA)", refresh: "2h"), oci(imageA, refresh: "never")], clock: clock)
@@ -359,22 +354,23 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
     let fake = FakeTart(cached: cached)
     await fake.failClones()
     let tart = quietTart(fake)
-    let vm = Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+    let vm = Config.VM(source: source, hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
     let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: 1, healthCheck: nil)
+    let ending = firstFailureParking("slot", stopAfter: 1)
     let runner = Runner(
         tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
         runnerCache: RunnerCache(), config: config,
         shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quiet), logger: quiet),
         control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .critical, logSink: nil,
-        imageRefresh: imageRefresh
+        imageRefresh: imageRefresh,
+        budget: config.stopAfter.map { RunBudget(limit: $0) },
+        parking: ending.parking, parkEndsRun: ending.parkEndsRun
     )
-    await #expect(throws: FakeTart.Failure.clone) {
-        try await runner.run()
-    }
+    #expect(await firstFailure(runner)?.hasPrefix("clone: ") == true)
     return await fake.calls
 }
 
-@Test func runnerWithoutRefreshRunsTheSameCommandsAsBefore() async {
+@Test(.removesTemporaryFolders) func runnerWithoutRefreshRunsTheSameCommandsAsBefore() async {
     let source = oci(imageA, refresh: "never")
     let imageRefresh = ImageRefreshCoordinator(sources: [source])
     #expect(imageRefresh == nil)
@@ -382,16 +378,38 @@ private func runCommands(source: Config.VMSource, imageRefresh: ImageRefreshCoor
     #expect(calls == [listOCI, ["list", "--format", "json"], ["delete", "slot"], ["clone", imageA, "slot"]])
 }
 
-@Test func runnerWithRefreshPullsBeforeCloning() async {
+@Test(.removesTemporaryFolders) func runnerWithRefreshPullsBeforeCloning() async {
     let source = oci(imageA, refresh: "always")
     let calls = await runCommands(source: source, imageRefresh: ImageRefreshCoordinator(sources: [source]), cached: [imageA])
     #expect(calls == [["pull", imageA], ["list", "--format", "json"], ["delete", "slot"], ["clone", imageA, "slot"]])
 }
 
-@Test func runnerWithLocalSourceNeverUsesTheCoordinator() async {
+@Test(.removesTemporaryFolders) func runnerWithLocalSourceNeverUsesTheCoordinator() async {
     let local = Config.VMSource(type: .local, image: nil, name: "golden", refresh: "always")
     let imageRefresh = ImageRefreshCoordinator(sources: [local, oci("golden", refresh: "always")])
     #expect(imageRefresh?.refreshes(local) == false)
     let calls = await runCommands(source: local, imageRefresh: imageRefresh, cached: [])
     #expect(calls == [["list", "--format", "json"], ["delete", "slot"], ["clone", "golden", "slot"]])
+}
+
+@Test(.removesTemporaryFolders) func aRefreshWithoutRoomForASecondCopyKeepsTheCachedImageAndPullsNothing() async throws {
+    let lines = try LogLines()
+    let logger = Logger(label: "test", minimumLevel: .info, sink: lines.sink)
+    let fake = FakeTart(cached: [imageA])
+    let tartHome = TemporaryFolders.path("tart")
+    let cached = tartHome.appendingPathComponent("cache/OCIs/ghcr.io/example/a/latest")
+    try FileManager.default.createDirectory(at: cached, withIntermediateDirectories: true)
+    let reading = FakeDiskReading(freeBytes: DiskLimit.defaultReserveBytes + 10_000_000_000)
+    reading.setAllocated(30_000_000_000, under: cached.resolvingSymlinksInPath())
+    let disk = HostDisk(limit: DiskLimit(), reading: reading, tartHome: tartHome)
+    let refresh = try coordinator([oci(imageA, refresh: "always")])
+
+    try await refresh.prepare(tart: Tart(processRunner: fake, logger: quiet, pullGate: disk), source: imageA, logger: logger)
+
+    #expect(await fake.count("pull") == 0)
+    #expect(lines.count("refresh image \(imageA) failed: not pulling \(imageA) yet: a refresh needs 30 GB beside the cached copy, and /System/Volumes/Data has 10 GB free above host.disk.reserve 5 GB; using cached image") == 1)
+
+    reading.set(freeBytes: DiskLimit.defaultReserveBytes + 40_000_000_000)
+    try await refresh.prepare(tart: Tart(processRunner: fake, logger: quiet, pullGate: disk), source: imageA, logger: logger)
+    #expect(await fake.count("pull") == 1)
 }

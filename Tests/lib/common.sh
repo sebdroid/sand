@@ -64,7 +64,7 @@ cleanup_runner() {
   local workdir="${4:-}"
   local timeout="${5:-180}"
   if [ -n "$pid" ]; then
-    stop_process "$pid" TERM 10 || true
+    stop_process "$pid" TERM 60 || true
   fi
   if [ -n "$config" ]; then
     "$SAND_BIN" destroy --config "$config" >/dev/null 2>&1 || true
@@ -127,29 +127,30 @@ write_config() {
   local runner_name="$2"
   register_e2e_artifacts "$path"
   cat >"$path" <<EOF_CONFIG
-runners:
-  - name: ${runner_name}
+runnerTypes:
+  - name: ${runner_name}-vm
     stopAfter: 1
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
+        refresh: never
       ssh:
         user: ${SAND_E2E_SSH_USER}
         password: ${SAND_E2E_SSH_PASSWORD}
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e provision"
-          sleep 2
     healthCheck:
       command: "true"
       interval: 5
       delay: 5
+script:
+  - name: ${runner_name}
+    runnerType: ${runner_name}-vm
+    run: |
+      echo "e2e provision"
+      sleep 2
 EOF_CONFIG
 }
 
@@ -284,7 +285,11 @@ run_with_timeout() {
     fi
     sleep 2
   done
-  wait "$pid"
+  local status=0
+  wait "$pid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "exited with $status: $*"
+  fi
 }
 
 vm_ip() {
@@ -296,6 +301,10 @@ ssh_exec() {
   local ip="$1"
   shift
   SSH_ASKPASS="$SAND_BIN" SSH_ASKPASS_REQUIRE=force SAND_ASKPASS_PASSWORD="$SAND_E2E_SSH_PASSWORD" ssh \
+    -F none \
+    -o PreferredAuthentications=password \
+    -o PubkeyAuthentication=no \
+    -o IdentitiesOnly=yes \
     -o NumberOfPasswordPrompts=1 \
     -o ConnectTimeout=5 \
     -o LogLevel=ERROR \
@@ -334,7 +343,7 @@ start_sand_run() {
   export SAND_E2E_CONFIG="$config"
   : >"$log"
   SAND_LOG_FILE="$log" "$SAND_BIN" run --config "$config" "$@" >"$log" 2>&1 &
-  echo $!
+  sand_pid=$!
 }
 
 wait_for_process_exit() {
@@ -350,13 +359,13 @@ wait_for_process_exit() {
     fi
     sleep 1
   done
-  wait "$pid" >/dev/null 2>&1 || true
+  wait "$pid" >/dev/null 2>&1
 }
 
 stop_process() {
   local pid="$1"
   local signal="${2:-TERM}"
-  local timeout="${3:-20}"
+  local timeout="${3:-60}"
   if kill -0 "$pid" >/dev/null 2>&1; then
     kill "-$signal" "$pid" >/dev/null 2>&1 || true
   fi

@@ -17,21 +17,23 @@ printf 'key' >"$key_file"
 chmod 600 "$key_file"
 
 cat >"$config" <<EOF_CONFIG
-runners:
+runnerTypes:
   - name: ${runner}
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
-    provisioner:
-      type: github
-      config:
-        serverUrl: https://ghes.example.com
-        appId: 1
-        organization: acme
-        privateKeyPath: ${key_file}
-        runnerName: ${runner}
+      guest: linux
+      hardware: { ramGb: 2 }
+    maxRunners: 1
+github:
+  - serverUrl: https://ghes.example.com
+    appId: 1
+    privateKeyPath: ${key_file}
+    organizations: [acme]
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
-assert_match "Config is valid." "$output"
+assert_match "is valid" "$output"
+assert_match "ghes.example.com  https://ghes.example.com, app 1" "$output"
+assert_eq "0" "$(printf '%s\n' "$output" | grep -c '^- \[')"

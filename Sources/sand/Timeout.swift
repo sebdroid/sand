@@ -1,10 +1,14 @@
 import Foundation
 
-struct TimeoutError: Error, CustomStringConvertible {
+struct TimeoutError: LocalizedError, CustomStringConvertible {
     let seconds: TimeInterval
 
     var description: String {
         "timed out after \(seconds)s"
+    }
+
+    var errorDescription: String? {
+        description
     }
 }
 

@@ -19,23 +19,24 @@ chmod 600 "$key_file"
 mkdir -p "$cache_dir"
 
 cat >"$config" <<EOF_CONFIG
-runners:
+host:
+  caches:
+    runner: ${cache_dir}
+runnerTypes:
   - name: ${runner}
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
-      cache:
-        host: ${cache_dir}
-    provisioner:
-      type: github
-      config:
-        appId: 1
-        organization: acme
-        repository: null
-        privateKeyPath: ${key_file}
-        runnerName: ${runner}
+      guest: linux
+      hardware: { ramGb: 2 }
+    maxRunners: 1
+github:
+  - appId: 1
+    privateKeyPath: ${key_file}
+    organizations: [acme]
 EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
-assert_match "Config is valid." "$output"
+assert_match "Runner cache: ${cache_dir}" "$output"
+assert_eq "0" "$(printf '%s\n' "$output" | grep -c '^- \[')"

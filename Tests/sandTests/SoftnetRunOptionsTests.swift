@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct SoftnetRunOptionsTests {
     private func startedArguments(_ options: Tart.RunOptions) throws -> [String] {
         let runner = MockProcessRunner()
@@ -11,42 +12,37 @@ struct SoftnetRunOptionsTests {
 
     private func loadRun(_ runYAML: String) throws -> Config.RunOptions {
         let yaml = """
-        runners:
-          - name: runner-1
+        runnerTypes:
+          - name: box
             vm:
               source:
                 type: oci
                 image: ghcr.io/acme/vm:latest
         \(runYAML)
-            provisioner:
-              type: script
-              config:
-                run: echo hi
+        script:
+          - { name: slot, runnerType: box, run: echo hi }
         """
-        let url = try writeTempFile(contents: yaml)
-        return try #require(Config.load(path: url.path).runners.first).vm.run
+        return try #require(Config.load(data: Data(yaml.utf8)).resolvedRunnerTypes.first?.vm).run
     }
 
-    private func issues(for run: Config.RunOptions) -> [ConfigValidationIssue] {
-        let vm = Config.VM(
-            source: Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", name: nil),
-            hardware: nil,
-            mounts: [],
-            cache: nil,
-            run: run,
-            diskSizeGb: nil,
-            ssh: .standard
-        )
-        let runner = Config.RunnerConfig(
-            name: "runner-1",
-            vm: vm,
-            provisioner: Config.Provisioner(type: .script, script: .init(run: "echo hi"), github: nil),
-            preRun: nil,
-            postRun: nil,
-            stopAfter: 1,
-            healthCheck: nil
-        )
-        return ConfigValidator().validate(Config(runners: [runner]))
+    private func hostBlock(allow: [String] = [], block: [String] = []) -> SoftnetHostBlock.Lists {
+        SoftnetHostBlock.lists(for: Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: allow, softnetBlock: block, softnetBlockHost: true
+        ))
+    }
+
+    // Writes the softnet keys of run as a type's vm.run, which is all these tests set.
+    private func issues(for run: Config.RunOptions) throws -> [ConfigValidationIssue] {
+        func list(_ entries: [String]) -> String {
+            "[" + entries.map { "\"\($0)\"" }.joined(separator: ", ") + "]"
+        }
+        var keys = ["softnet: \(run.softnet)", "softnetAllow: \(list(run.softnetAllow))", "softnetBlock: \(list(run.softnetBlock))"]
+        if let blockHost = run.softnetBlockHost {
+            keys.append("softnetBlockHost: \(blockHost)")
+        }
+        let vm = "{ source: { type: oci, image: ghcr.io/acme/vm:latest }, run: { \(keys.joined(separator: ", ")) } }"
+        return ConfigValidator().validate(try Config.load(data: Data(ConfigYAML.script(vm: vm, run: "echo hi").utf8)))
     }
 
     @Test func defaultRunOptionsEmitNoSoftnetArguments() throws {
@@ -114,30 +110,151 @@ struct SoftnetRunOptionsTests {
         #expect(run.softnetBlock.isEmpty)
     }
 
-    @Test func listsRequireSoftnet() {
-        let found = issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnetBlock: ["10.0.0.0/8"]))
+    @Test func listsRequireSoftnet() throws {
+        let found = try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnetBlock: ["10.0.0.0/8"]))
         #expect(found.count == 1)
         #expect(found.first?.severity == .error)
         #expect(found.first?.message.contains("vm.run.softnet") == true)
     }
 
-    @Test func emptyEntryIsRejected() {
-        let found = issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: ["  "]))
+    @Test func emptyEntryIsRejected() throws {
+        let found = try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: ["  "]))
         #expect(found.count == 1)
         #expect(found.first?.message.contains("softnetAllow") == true)
     }
 
-    @Test func entryWithCommaIsRejected() {
-        let found = issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetBlock: ["a,b"]))
+    @Test func entryWithCommaIsRejected() throws {
+        let found = try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetBlock: ["a,b"]))
         #expect(found.count == 1)
         #expect(found.first?.message.contains("comma") == true)
     }
 
-    @Test func validSoftnetConfigHasNoIssues() {
-        let found = issues(for: Config.RunOptions(
+    @Test func validSoftnetConfigHasNoIssues() throws {
+        let found = try issues(for: Config.RunOptions(
             noGraphics: true, noClipboard: false, nested: false,
             softnet: true, softnetAllow: ["10.0.0.0/8", "in proto tcp @host port 22"], softnetBlock: ["out @host"]
         ))
         #expect(found.isEmpty)
+    }
+
+    @Test func theHostBlockFollowsSoftnetUnlessSet() throws {
+        let run = try loadRun("""
+              run:
+                softnet: true
+        """)
+        #expect(run.softnetBlockHost == nil)
+        #expect(run.blocksHost)
+        #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: SoftnetHostBlock.allow, block: SoftnetHostBlock.block))
+
+        let off = try loadRun("""
+              run:
+                softnet: true
+                softnetBlockHost: false
+        """)
+        #expect(!off.blocksHost)
+        #expect(SoftnetHostBlock.lists(for: off) == SoftnetHostBlock.Lists(allow: [], block: []))
+        #expect(!Config.RunOptions.default.blocksHost)
+    }
+
+    @Test func configDecodesSoftnetBlockHost() throws {
+        let run = try loadRun("""
+              run:
+                softnet: true
+                softnetBlockHost: true
+        """)
+        #expect(run.softnetBlockHost == true)
+        #expect(run.blocksHost)
+    }
+
+    @Test func theHostBlockPassesExactlyTheRulesThatRanOnARealMac() throws {
+        let lists = hostBlock()
+        let arguments = try startedArguments(Tart.RunOptions(
+            directoryMounts: [], noAudio: false, noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: lists.allow, softnetBlock: lists.block
+        ))
+        #expect(arguments == [
+            "run", "ephemeral", "--no-graphics", "--net-softnet",
+            "--net-softnet-allow=out proto udp @host port 53,out proto tcp @host port 53",
+            "--net-softnet-block=out @host,out proto tcp @host port 1:65535,out proto udp @host port 1:65535,out 224.0.0.0/4"
+        ])
+    }
+
+    @Test func directionalEntriesFollowTheBuiltInRulesAsWritten() {
+        let lists = hostBlock(allow: ["out proto tcp @host port 8080", "10.20.0.0/16"], block: ["in @peers", "66.66.0.0/16"])
+        #expect(lists.allow == SoftnetHostBlock.allow + ["out proto tcp @host port 8080", "10.20.0.0/16"])
+        #expect(lists.block == SoftnetHostBlock.block + ["in @peers", "66.66.0.0/16"])
+    }
+
+    @Test func aDirectionalEntryInEitherListKeepsTheBareEntriesOfTheOther() {
+        let directionalBlock = hostBlock(allow: ["10.20.0.0/16"], block: ["out 66.66.0.0/16"])
+        #expect(directionalBlock.allow == SoftnetHostBlock.allow + ["10.20.0.0/16"])
+        #expect(directionalBlock.block == SoftnetHostBlock.block + ["out 66.66.0.0/16"])
+        let directionalAllow = hostBlock(allow: ["out proto tcp @host port 8080"], block: ["66.66.0.0/16"])
+        #expect(directionalAllow.allow == SoftnetHostBlock.allow + ["out proto tcp @host port 8080"])
+        #expect(directionalAllow.block == SoftnetHostBlock.block + ["66.66.0.0/16"])
+    }
+
+    @Test func bareEntriesBecomeOutboundRulesWhenEveryEntryIsBare() {
+        let lists = hostBlock(allow: ["10.20.0.0/16", "@host"], block: ["0.0.0.0/0", "@peers"])
+        #expect(lists.allow == SoftnetHostBlock.allow + ["out 10.20.0.0/16", "out @host"])
+        #expect(lists.block == SoftnetHostBlock.block + ["out 0.0.0.0/0", "out @peers"])
+    }
+
+    @Test func anEntryTheUserAlsoWroteIsPassedOnce() {
+        let lists = hostBlock(allow: ["out proto tcp @host port 53"], block: ["out @host", "out 224.0.0.0/4", "out proto tcp @host port 8000:9000"])
+        #expect(lists.allow == SoftnetHostBlock.allow)
+        #expect(lists.block == SoftnetHostBlock.block + ["out proto tcp @host port 8000:9000"])
+        #expect(hostBlock(block: ["@host"]).block == SoftnetHostBlock.block)
+    }
+
+    @Test func withoutTheHostBlockTheListsPassAsWritten() {
+        let run = Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: ["10.20.0.0/16"], softnetBlock: ["@host"], softnetBlockHost: false
+        )
+        #expect(SoftnetHostBlock.lists(for: run) == SoftnetHostBlock.Lists(allow: ["10.20.0.0/16"], block: ["@host"]))
+    }
+
+    @Test func rulesAreReadWithSoftnetsGrammar() throws {
+        let bare = try #require(SoftnetRule("10.0.0.0/8"))
+        #expect(bare.isBare && bare.target == "10.0.0.0/8")
+        let full = try #require(SoftnetRule("out   proto tcp @host port 8000:9000"))
+        #expect(full.direction == .outbound && full.transportProtocol == .tcp && full.target == "@host" && full.ports?.lower == 8000 && full.ports?.upper == 9000)
+        #expect(SoftnetRule("out proto icmp @host")?.transportProtocol == .icmp)
+        let any = try #require(SoftnetRule("in"))
+        #expect(any.direction == .inbound && any.target == nil && any.ports == nil)
+        #expect(SoftnetRule("out proto udp port 53")?.ports?.upper == 53)
+        for invalid in ["", " out @host", "out @host ", "@host port 53", "out proto sctp @host", "out @host port", "out @host port 1:", "up @host"] {
+            #expect(SoftnetRule(invalid) == nil, "\(invalid)")
+        }
+    }
+
+    @Test func theHostBlockRequiresSoftnet() throws {
+        let found = try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnetBlockHost: true))
+        #expect(found.count == 1)
+        #expect(found.first?.severity == .error)
+        #expect(found.first?.message.contains("vm.run.softnetBlockHost requires vm.run.softnet: true.") == true)
+        #expect(try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnetBlockHost: false)).isEmpty)
+    }
+
+    @Test func anAllowTheHostBlockOutranksIsWarnedAbout() throws {
+        let opensNothing = ["@host", "out @host", "out proto tcp @host", "out proto udp @host port 1:65535"]
+        let opens = [
+            "out proto tcp @host port 8080", "out proto tcp @host port 8000:65535", "out proto tcp @host port 1:8080",
+            "out proto icmp @host", "in @host", "10.20.0.0/16", "out proto tcp port 443",
+        ]
+        let found = try issues(for: Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false,
+            softnet: true, softnetAllow: opensNothing + opens, softnetBlockHost: true
+        ))
+        #expect(found.allSatisfy { $0.severity == .warning })
+        #expect(found.count == opensNothing.count)
+        for entry in opensNothing {
+            #expect(found.contains { $0.message.contains("vm.run.softnetAllow entry '\(entry)' opens nothing while vm.run.softnetBlockHost is on") })
+        }
+        #expect(try issues(for: Config.RunOptions(noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: opensNothing)).count == opensNothing.count)
+        #expect(try issues(for: Config.RunOptions(
+            noGraphics: true, noClipboard: false, nested: false, softnet: true, softnetAllow: opensNothing, softnetBlockHost: false
+        )).isEmpty)
     }
 }

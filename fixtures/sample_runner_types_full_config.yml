@@ -1,0 +1,178 @@
+# Every key of host, toolCaches, defaults, runnerTypes, github and script.
+
+# The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
+pollInterval: 1m
+
+# What sand may take from this Mac. A job whose VM does not fit stays in GitHub's queue.
+# A memory GB is 1024 MiB, as in vm.hardware.ramGb; a disk GB is 1000 MB, as in vm.diskSizeGb and Finder.
+# A share such as 85% is of the Mac's memory, or of the volume that holds Tart's home.
+host:
+  memory:
+    use: 20GB      # the most memory sand's VMs are given together (default: no limit beyond the reserve)
+    reserve: 4GB   # memory sand never gives its VMs, on top of what is in use outside them (default 2GB)
+    liveCheck: all # which boots also leave what is in use outside sand's guests: all, onDemand or off (default all)
+  cores:
+    use: 6         # the most cores sand's VMs are given together, or a share such as 75% (default: no limit)
+    reserve: 2     # cores never given to VMs (default: no limit)
+  disk:
+    use: 40%       # the most disk sand takes: cached images, its VMs and caches, as measured (default: no limit)
+    reserve: 10GB  # sand boots and pulls nothing that would leave less free than this (default 5GB)
+  caches:
+    runner: ~/.cache/sand/actions-runner   # verified runner archives and their unpacked trees, one folder per Mac (default)
+    tools: ~/.cache/sand/tool-cache        # one folder per tool cache (default)
+    dotComTokenPath: ~/.config/sand/github-com-token   # a github.com token file, read on the Mac to fetch action archives
+
+# Disk images of tools and action archives, keyed by name. Every macOS VM that takes one gets its own copy-on-write
+# clone of it. github is built in: GitHub's macOS list, which sand builds and refreshes, and which every runner type
+# takes unless its vm.toolCaches lists others. github: false turns it off.
+toolCaches:
+  github:
+    from: github@5f2c1d0
+    tools: { add: { node: ["20.*"] }, remove: { python: ["3.15.*"], go: ["*"] } }
+    actions: { add: ["actions/setup-go@v5"], remove: ["github/codeql-action"] }
+    script: echo "runs last in the builder VM"
+    refresh: 7d          # or never
+    buildTimeout: 2h
+  legacy:                # a cache of your own starts empty and holds what you add
+    tools: { add: { node: ["18.*"] } }
+    env:
+      LEGACY_TOOLS: ${volume}/hostedtoolcache
+    commands:
+      node18: ${volume}/hostedtoolcache/node/18.20.8/arm64/bin/node
+  dotnet:                # for a tool GitHub publishes no build for: its setup action, run in the builder
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+    env:                 # exported to jobs, and seen while building
+      DOTNET_INSTALL_DIR: ${volume}/dotnet
+      DOTNET_CHECK_LATEST: "false"
+    commands:            # linked into a folder at the end of PATH, for jobs only
+      dotnet: ${volume}/dotnet/dotnet
+  handmade:
+    image: ~/.cache/sand/tool-cache.img   # made by hand and used as it is, never built
+    env: { JAVA_HOME: /Volumes/SandToolCache-handmade/jdk/Contents/Home }
+
+# Type keys set once for every runner type. A type's own value replaces each of these, and each
+# vm key is replaced as a whole. extraLabels are added to the type's own instead.
+defaults:
+  vm:
+    hardware: { ramGb: 8, cpuCores: 4 }
+    # linked (default): shared read-only from the Mac, and the guest links its runner to it. copy: copied in from the
+    # Mac. false: downloaded by each VM from github.com.
+    runnerCache: linked
+    # verify: auto pins a fresh host key and installs a login key of its own in each VM through the Tart guest agent,
+    # turning password login off inside the VM, and falls back to password login without a host key check, with a
+    # warning, when the agent does not answer within agentTimeout on a VM that Tart reports running; required fails the
+    # VM then, and off never uses the agent. password is only used by off and the auto fallback, so it may be empty
+    # with required.
+    ssh: { user: admin, password: admin, verify: auto, agentTimeout: 2m }
+    # The tool caches a VM takes, in order: the guest image's own tools win, then the first listed. At most 4.
+    toolCaches: [github, dotnet]
+  preRun: echo "before every VM"
+  postRun: echo "after every VM"
+  healthCheck:
+    command: pgrep -fl /Users/admin/actions-runner/run.sh
+    interval: 30
+    delay: 60
+  extraLabels: [office]
+  idleTimeout: 5m   # how long an on-demand VM may wait for a job before sand removes it
+  parkAfter: 3   # failed VMs in a row before a type boots nothing more; never turns it off
+  parkFor: reload   # or an interval, such as 30m, after which the type tries again
+
+# One entry per kind of VM. The name becomes a runner label and the prefix of its VMs' names,
+# and list order breaks ties when a job's labels match several types.
+runnerTypes:
+  - name: macos-26
+    runnerName: mac-1-macos-26   # its GitHub runners are named this, - and 5 hex characters (default: the name)
+    vm:
+      source:
+        type: oci
+        image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+        refresh: 1d      # how often sand pulls the image again: an interval, always or never (default 1h)
+      guest: macos       # macos or linux, when the image does not tell
+      hardware:
+        ramGb: 12
+        cpuCores: 6
+        display: { width: 1920, height: 1200, unit: px, refit: true }
+        audio: false
+      mounts:
+        - { host: ~/.cache/sand/gha-cache, name: gha-cache, mode: ro }
+      run: { noGraphics: true, noClipboard: true, nested: false, rootDiskOpts: "caching=cached" }
+      diskSizeGb: 120
+      toolCaches: [github, dotnet, legacy]
+    preRun: echo "macos-26 only"
+    postRun: echo "macos-26 done"
+    healthCheck:
+      command: pgrep -fl Runner.Listener
+      interval: 30
+      delay: 360
+    extraLabels: [xcode-26]
+    maxRunners: 2        # most VMs of this type at once on this Mac, across every server
+    idleTimeout: 10m
+  - name: ubuntu
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
+      guest: linux
+      runnerCache: copy
+      toolCaches: []     # Linux guests get no tool cache yet; this only says so
+      # softnet isolates the guest's network; softnetBlockHost (default: on with softnet) keeps it off this Mac.
+      run: { softnet: true, softnetAllow: ["out proto tcp @host port 8080"], softnetBlock: ["10.0.0.0/8"], softnetBlockHost: false }
+    maxRunners: 4        # an on-demand Linux type needs a cap somewhere
+    parkFor: 30m
+  - name: ubuntu-agent   # for the script entry below, so a server offers it only when its offers lists it
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }   # an image with the agent installed
+      guest: linux
+      toolCaches: []
+      ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 60, verify: required, agentTimeout: 3m }
+    healthCheck: { command: echo healthcheck }   # the defaults check looks for an Actions runner, and the command's exit ends the VM anyway
+    stopAfter: 50        # stop after 50 finished runs of this type's warm VMs, counted together; refused if it boots on demand
+
+# One entry per GitHub server and App. Every server offers every type that no script entry uses, unless offers lists some.
+github:
+  - name: dotcom                     # defaults to the host, github.com here
+    appId: 111111
+    privateKeyPath: ~/.config/sand/dotcom.pem
+    organizations: [my-org]          # the App is installed on each; a VM registers in the organization of its job
+    repositories: [someone/tool]     # owner/name; gets a repository runner
+    runnerGroup: macos               # for organization runners only
+    extraLabels: [dotcom]            # added to every type offered here
+    maxRunners: 3                    # most VMs for this server's jobs at once, across types
+    pollInterval: 30s
+    registration: jit                # token is allowed only where every route is warm
+    offers: [macos-26, ubuntu]       # restricts the types this server offers
+    overrides:                       # settings for one type on this server; restricts nothing
+      - runnerType: macos-26
+        organizations: [my-org]      # the targets the line covers; others keep the server's settings
+        repositories: []
+        runnerGroup: macos-26
+        extraLabels: [release]
+        warm: 1                      # VMs kept booted and registered; needs exactly one target
+        maxRunners: 2                # warm VMs included; above warm, the route boots on demand
+        idleTimeout: 15m
+        registration: jit            # this line's own; token is allowed only where every VM of the line is warm
+  - name: work
+    serverUrl: https://example.ghe.com
+    appId: 42
+    # Instead of privateKeyPath: a program and its arguments, run without a shell, that print the key.
+    privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/work-app-key, --query, SecretString, --output, text]
+    organizations: [ios, platform]
+    offers: [macos-26, ubuntu]
+
+# One entry per pool of agents of another CI system. Each VM runs run over SSH in place of an Actions runner, and when
+# it exits, sand throws the VM away and boots a fresh one.
+script:
+  - name: buildkite                  # the VMs are buildkite-1, buildkite-2 and so on; sand run --only buildkite
+    runnerType: ubuntu-agent         # the type's vm, preRun, postRun and healthCheck apply, not its labels or caps
+    warm: 1                          # how many VMs run the command at once (default 1)
+    secrets:                         # read on this Mac at start and at each config check, never written to the config
+      BUILDKITE_AGENT_TOKEN:
+        path: ~/.config/sand/buildkite-token
+      CACHE_TOKEN:                   # or a program and its arguments, run without a shell, that print the value
+        command: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/cache-token, --query, SecretString, --output, text]
+    # Runs with bash -lc after preRun, with each secret and SAND_VM_NAME in its environment, then postRun runs.
+    run: exec buildkite-agent start --disconnect-after-job --name "$SAND_VM_NAME" --build-path "$HOME/builds" --tags queue=linux
+    # Runs in the VM every few seconds when sand drains or reloads, until it exits 0, so it must fail when it
+    # finds nothing to stop.
+    drain: pkill -TERM -f '^buildkite-agent start'
+

@@ -1,13 +1,29 @@
 import Foundation
 
-enum GitHubRunnerVersionResolverError: Error {
+enum GitHubRunnerVersionResolverError: LocalizedError {
     case invalidResponse
     case httpStatus(Int)
+    case requestFailed(String)
     case missingTag
     case invalidTag(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse:
+            return "looking up the latest runner release failed: unexpected response"
+        case let .httpStatus(status):
+            return "looking up the latest runner release failed: HTTP \(status)"
+        case let .requestFailed(reason):
+            return "looking up the latest runner release failed: \(reason)"
+        case .missingTag:
+            return "the latest runner release has no tag"
+        case let .invalidTag(tag):
+            return "the latest runner release has a tag that is not a version: \(tag)"
+        }
+    }
 }
 
-struct RunnerRelease: Sendable, Equatable {
+struct RunnerRelease: Codable, Sendable, Equatable {
     let version: String
     let digests: [String: String]
 }
@@ -16,11 +32,19 @@ actor GitHubRunnerVersionResolver: Sendable {
     static let refreshInterval: TimeInterval = 86_400
 
     private let session: URLSession
+    // The last release resolved, kept across a restart or a reload's exec, so that VMs that download the runner
+    // themselves still get a version and digest while the API cannot be reached.
+    private let lastReleaseFile: URL?
     private var cached: (release: RunnerRelease, fetchedAt: Date)?
     private var inFlight: Task<RunnerRelease, Error>?
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, lastReleaseFile: URL? = nil) {
         self.session = session
+        self.lastReleaseFile = lastReleaseFile
+    }
+
+    static func standard(stateDirectory: URL) -> GitHubRunnerVersionResolver {
+        GitHubRunnerVersionResolver(lastReleaseFile: stateDirectory.appendingPathComponent("runner-release.json"))
     }
 
     func latestRelease() async throws -> RunnerRelease {
@@ -38,13 +62,33 @@ actor GitHubRunnerVersionResolver: Sendable {
         do {
             let release = try await task.value
             cached = (release, Date())
+            saveLastRelease(release)
             return release
         } catch {
-            if let cached {
-                return cached.release
+            if let release = cached?.release ?? loadLastRelease() {
+                return release
             }
             throw error
         }
+    }
+
+    private func saveLastRelease(_ release: RunnerRelease) {
+        guard let lastReleaseFile else {
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: lastReleaseFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(release).write(to: lastReleaseFile, options: .atomic)
+        } catch {}
+    }
+
+    private func loadLastRelease() -> RunnerRelease? {
+        guard let lastReleaseFile, let data = try? Data(contentsOf: lastReleaseFile),
+              let release = try? JSONDecoder().decode(RunnerRelease.self, from: data), Self.parseTagName(release.version) == release.version,
+              release.digests.values.allSatisfy({ Self.parseDigest("sha256:\($0)") == $0 }) else {
+            return nil
+        }
+        return release
     }
 
     private func fetchLatestRelease() async throws -> RunnerRelease {
@@ -54,14 +98,24 @@ actor GitHubRunnerVersionResolver: Sendable {
         var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("sand", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            throw GitHubRunnerVersionResolverError.requestFailed(error.localizedDescription)
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GitHubRunnerVersionResolverError.invalidResponse
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw GitHubRunnerVersionResolverError.httpStatus(httpResponse.statusCode)
         }
-        return try Self.parseRelease(data)
+        do {
+            return try Self.parseRelease(data)
+        } catch is DecodingError {
+            throw GitHubRunnerVersionResolverError.invalidResponse
+        }
     }
 
     static func parseRelease(_ data: Data) throws -> RunnerRelease {

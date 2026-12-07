@@ -1,0 +1,16 @@
+runnerTypes:
+  - { name: mac-a, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos } }
+  - { name: mac-b, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos } }
+github:
+  - name: app-a
+    clientId: Iv23liAppA
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    offers: [mac-a]
+    overrides: [{ runnerType: mac-a, warm: 1 }]
+  - name: app-b
+    clientId: Iv23liAppB
+    privateKeyPath: ~/.config/sand/other-app.pem
+    organizations: [my-org]
+    offers: [mac-b]
+    overrides: [{ runnerType: mac-b, warm: 1 }]

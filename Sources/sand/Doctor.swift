@@ -13,26 +13,37 @@ struct StderrOutputStream: TextOutputStream {
 struct Doctor: AsyncParsableCommand {
     @OptionGroup
     var logLevel: LogLevelOptions
-    @Option(name: .shortAndLong, help: "Config file to check (default: \(Config.defaultPath)).")
+    @Option(name: .shortAndLong, help: ArgumentHelp(ConfigLookup.help))
     var config: String?
+    @Flag(name: .long, help: "Also read the queued jobs on each github server and show the route each would get. Sends only GET requests, plus the token mint every run makes.")
+    var jobs = false
 
     func run() async throws {
         var stderr = StderrOutputStream()
         let issues = await collectIssues { message in
             print(message, to: &stderr)
         }
-        let errors = issues.filter { $0.severity == .error }
-        if issues.isEmpty {
-            print("Your system is ready to run sand.", to: &stderr)
-            return
+        var configFound = true
+        if case .notFound = ConfigLocation.lookup(config) {
+            configFound = false
         }
-        print("sand doctor found issues:", to: &stderr)
+        print(Self.heading(issues: issues, configFound: configFound), to: &stderr)
         for issue in issues {
             print("- [\(issue.severity.rawValue)] \(issue.message)", to: &stderr)
         }
-        if !errors.isEmpty {
+        if issues.contains(where: { $0.severity == .error }) {
             throw ExitCode(1)
         }
+    }
+
+    static func heading(issues: [ConfigValidationIssue], configFound: Bool = true) -> String {
+        if issues.isEmpty {
+            return "Your system is ready to run sand."
+        }
+        if configFound, let warnings = ConfigValidationIssue.warningsPhrase(ifValid: issues) {
+            return "Your system is ready to run sand, \(warnings):"
+        }
+        return "sand doctor found issues:"
     }
 
     private func collectIssues(_ report: (String) -> Void) async -> [ConfigValidationIssue] {
@@ -42,17 +53,28 @@ struct Doctor: AsyncParsableCommand {
         report("- dependencies: \(dependencies.joined(separator: ", "))")
         let missing = DependencyChecker.missingCommands(dependencies)
         if !missing.isEmpty {
-            issues.append(.init(
-                severity: .error,
-                message: "Missing required dependencies in PATH: \(missing.joined(separator: ", "))."
-            ))
+            issues.append(.init(severity: .error, message: DependencyChecker.missingMessage(missing)))
         } else {
             report("- tart command health")
             issues.append(contentsOf: await checkTartHealth())
         }
-        let configPath = Config.expandPath(config ?? Config.defaultPath)
-        report("- config at \(configPath)")
-        issues.append(contentsOf: checkConfig(at: configPath, explicit: config != nil))
+        let location = ConfigLocation.lookup(config)
+        report("- config at \(Config.expandPath(location.looked))")
+        if missing.isEmpty, let configPath = try? location.path() {
+            issues += await SSHVerifyCheck.doctor(configPath: Config.expandPath(configPath), runner: SystemProcessRunner(), report: report)
+        }
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let parks = DoctorParks(stateDirectory: stateDirectory)
+        let tartVersion = missing.isEmpty ? await SSHVerifyCheck.tartVersion(SystemProcessRunner()) : nil
+        if jobs {
+            let session = GitHubTransport.makeDemandSession()
+            issues += await checkConfig(
+                location, jobs: JobCheck(session: session, clock: .system, stateDirectory: stateDirectory), parks: parks, tartVersion: tartVersion, report: report
+            )
+            session.finishTasksAndInvalidate()
+        } else {
+            issues += await checkConfig(location, parks: parks, tartVersion: tartVersion, report: report)
+        }
         return issues
     }
 
@@ -66,36 +88,170 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    func checkConfig(at path: String, explicit: Bool) -> [ConfigValidationIssue] {
-        guard FileManager.default.fileExists(atPath: path) else {
-            return [ConfigValidationIssue(
-                severity: explicit ? .error : .warning,
-                message: explicit
-                    ? "Config file not found at \(path)."
-                    : "No config file at \(path); pass --config to check one."
-            )]
-        }
-        return validateConfig(at: path)
+    struct JobCheck {
+        let session: URLSessionProtocol
+        let clock: DemandClock
+        let stateDirectory: URL?
     }
 
-    private func validateConfig(at path: String) -> [ConfigValidationIssue] {
-        do {
-            let config = try Config.load(path: path)
-            let validator = ConfigValidator()
-            var issues = validator.validate(config)
-            issues.append(contentsOf: checkRunnerCacheAssets(config))
+    func checkConfig(
+        _ location: ConfigLocation,
+        jobs: JobCheck? = nil,
+        toolCacheDisk: ToolCacheDisk = ToolCacheDisk(detector: GuestOSDetector()),
+        parks: DoctorParks? = nil,
+        tartVersion: String? = nil,
+        report: (String) -> Void = { _ in }
+    ) async -> [ConfigValidationIssue] {
+        parks?.lines.forEach(report)
+        let loaded = loadConfig(location)
+        var issues = loaded.issues + (parks?.issues ?? [])
+        var keys = GitHubAppKeys()
+        if let config = loaded.config {
+            await Self.hostLines(config, detector: GuestOSDetector(), host: .thisMac).forEach(report)
+            let detector = toolCacheDisk.detector
+            let stateDirectory = jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+            let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
+            let toolCache = toolCacheDisk.doctorReport(config, facts: facts)
+            toolCache.lines.forEach { report("- \($0)") }
+            issues += toolCache.issues
+            let reserve = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: SystemDiskReading(), tartHome: detector.tartHome)?.limit.reserveBytes ?? 0
+            let builds = ToolCacheDoctor(disk: toolCacheDisk, stateDirectory: stateDirectory, diskReserve: Int64(reserve), tartVersion: tartVersion).report(config)
+            builds.lines.forEach { report("- \($0)") }
+            ToolCacheDoctor.unownedLines(
+                config, guest: { detector.guest(for: $0) }, facts: { source in ImageFactsStore.key(for: source, detector: detector).flatMap { facts.load($0) } }
+            ).forEach { report("- \($0)") }
+            issues += builds.issues
+            let checked = await checkAppKeys(config, validationIssues: issues, report: report)
+            issues += checked.issues
+            keys = checked.keys
+            issues += await Self.checkScriptSecrets(config, validationIssues: issues, report: report)
+        }
+        guard let jobs else {
             return issues
+        }
+        let detector = GuestOSDetector()
+        let checked = await DoctorJobs.afterConfigCheck(
+            config: loaded.config,
+            issues: issues,
+            session: jobs.session,
+            auth: { try DoctorJobs.appAuth($0, keys: keys) },
+            guest: { detector.guest(for: $0) },
+            clock: jobs.clock,
+            stateDirectory: jobs.stateDirectory,
+            memory: (.thisMac, detector)
+        )
+        checked.lines.forEach(report)
+        return issues + checked.issues
+    }
+
+    // What sand may take from this Mac and how many of each type fit in it now.
+    static func hostLines(_ config: Config, detector: GuestOSDetector, host: HostFacts, reading: HostReading = SystemHostReading(), diskReading: DiskReading = SystemDiskReading()) async -> [String] {
+        let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
+        var lines = memoryLines(config, detector: detector, host: host, outsideMb: outside)
+        lines += CorePlan(config: config, detector: detector, host: host).doctorLines
+        let disk = HostDisk.make(config: config, only: [], guest: { detector.guest(for: $0) }, reading: diskReading, tartHome: detector.tartHome)
+        if let disk {
+            lines.append("- \(await disk.startLine(measured: true))")
+        } else {
+            lines.append("- disk: \(HostDisk.unlimitedLine)")
+        }
+        return lines
+    }
+
+    static func memoryLines(_ config: Config, detector: GuestOSDetector, host: HostFacts, outsideMb: Int? = nil) -> [String] {
+        guard let limit = config.memoryLimit(on: host) else {
+            return ["- memory: \(MemoryPlan.unlimitedLine)"]
+        }
+        return MemoryPlan(config: config, detector: detector, limit: limit, outsideMb: outsideMb).doctorLines
+    }
+
+    func loadConfig(_ location: ConfigLocation) -> (config: Config?, issues: [ConfigValidationIssue]) {
+        let path: String
+        switch location {
+        case .given(let given), .found(let given):
+            path = Config.expandPath(given)
+        case .notFound:
+            return (nil, [ConfigValidationIssue(severity: .warning, message: "No config file at \(location.looked); pass --config to check one.")])
+        }
+        do {
+            let config = try Config.loadForCommand(path: path)
+            let detector = GuestOSDetector()
+            let validator = ConfigValidator(detector: detector)
+            var issues = validator.validate(config)
+            issues.append(contentsOf: validator.validateMacOSGuests(config))
+            let reading = SystemHostReading()
+            let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
+            issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac, outsideMb: outside))
+            issues.append(contentsOf: ConfigValidator.diskIssues(config, detector: detector))
+            issues.append(contentsOf: ConfigFileSafety.issues(for: config, at: path))
+            issues.append(contentsOf: Self.checkRunnerCacheAssets(config))
+            issues.append(contentsOf: Self.checkRunnerShare(config))
+            return (config, issues)
         } catch {
-            return [ConfigValidationIssue(severity: .error, message: "Failed to load config at \(path): \(Config.describeLoadError(error))")]
+            let problems = (error as? CommandFailure)?.problems ?? [error.localizedDescription]
+            return (nil, problems.map { ConfigValidationIssue(severity: .error, message: $0) })
         }
     }
 
-    private func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
+    static func checkRunnerShare(_ config: Config, tar: String = "/usr/bin/tar") -> [ConfigValidationIssue] {
+        let vms = config.vmsInstallingRunner(types: config.resolvedRunnerTypes)
+        guard vms.contains(where: { $0.runnerCache == .linked }), !FileManager.default.isExecutableFile(atPath: tar) else {
+            return []
+        }
+        return [.init(severity: .error, message: "vm.runnerCache: linked unpacks the runner on this Mac with \(tar), which is missing or not executable.")]
+    }
+
+    // Loads each key the way `sand run` does, so a key store problem shows up before the daemon starts. The keys are
+    // kept only for --jobs. An entry that already has a validation error is skipped.
+    func checkAppKeys(_ config: Config, validationIssues: [ConfigValidationIssue], report: (String) -> Void) async -> (issues: [ConfigValidationIssue], keys: GitHubAppKeys) {
+        let failed = validationIssues.filter { $0.severity == .error }.map(\.message)
+        var issues: [ConfigValidationIssue] = []
+        var keys = GitHubAppKeys()
+        for var use in GitHubAppKeys.uses(in: config) {
+            use.owners.removeAll { owner in failed.contains { $0.hasPrefix("\(owner.label): ") } }
+            guard !use.owners.isEmpty else {
+                continue
+            }
+            report("- GitHub App key for \(use.names.joined(separator: ", ")) from \(use.source.setting) (\(use.source.location))")
+            keys = await keys.adding([use]) { line in
+                issues.append(.init(severity: .error, message: line))
+            }
+        }
+        return (issues, keys)
+    }
+
+    // Reads each secret the way sand run does and says only how long it is. An entry that already has a validation
+    // error is skipped.
+    static func checkScriptSecrets(
+        _ config: Config,
+        validationIssues: [ConfigValidationIssue],
+        runner: PrivateKeyCommand = PrivateKeyCommand(),
+        report: (String) -> Void
+    ) async -> [ConfigValidationIssue] {
+        let failed = validationIssues.filter { $0.severity == .error }.map(\.message)
+        var issues: [ConfigValidationIssue] = []
+        for entry in config.script where !failed.contains(where: { $0.hasPrefix("\(entry.label): ") }) {
+            for name in entry.secretNames {
+                guard let secret = entry.secrets[name] else {
+                    continue
+                }
+                do {
+                    let value = try await ScriptSecretLoader.load(secret, runner: runner)
+                    report("- secret \(name) of \(entry.label) from \(secret.setting) (\(secret.location)): \(value.utf8.count) bytes")
+                } catch {
+                    report("- secret \(name) of \(entry.label) from \(secret.setting) (\(secret.location))")
+                    issues.append(.init(severity: .error, message: ScriptSecretLoader.failureLine(entry: entry, name: name, secret: secret, error)))
+                }
+            }
+        }
+        return issues
+    }
+
+    static func checkRunnerCacheAssets(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let fileManager = FileManager.default
-        for runner in config.runners where runner.provisioner.type == .github {
-            guard let cache = runner.vm.cache else { continue }
-            let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vms = config.vmsInstallingRunner(types: config.resolvedRunnerTypes).filter { $0.runnerCache != .off }
+        for hostPath in ConfigValidator.unique(vms.map { $0.runnerCacheFolder.trimmingCharacters(in: .whitespacesAndNewlines) }) {
             guard !hostPath.isEmpty else { continue }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: hostPath, isDirectory: &isDirectory), isDirectory.boolValue else {

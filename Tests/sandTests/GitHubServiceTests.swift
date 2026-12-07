@@ -3,6 +3,8 @@ import Testing
 @testable import sand
 
 final class MockAuth: GitHubAuthenticating, @unchecked Sendable {
+    let app = GitHubApp.appId(1)
+
     func token(now: Date) throws -> String {
         return "jwt"
     }
@@ -24,6 +26,7 @@ final class MockSession: URLSessionProtocol, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct GitHubServiceTests {
     @Test func repoLevelPaths() async throws {
         let session = MockSession()
@@ -52,6 +55,51 @@ struct GitHubServiceTests {
         #expect(session.requests[2].url?.query == "name=runner%201%2Bx")
         #expect(session.requests[3].httpMethod == "DELETE")
         #expect(session.requests[3].url?.path == "/orgs/org/actions/runners/7")
+    }
+
+    private func repositoryService(_ jitAnswer: String) -> (GitHubService, FakeGitHubSession) {
+        let session = FakeGitHubSession()
+        session.answer("GET", "/repos/org/repo/installation", status: 200, body: #"{"id":1}"#)
+        session.answer("POST", "/app/installations/1/access_tokens", status: 201, body: #"{"token":"access"}"#)
+        session.answer("POST", "/repos/org/repo/actions/runners/generate-jitconfig", status: 201, body: jitAnswer)
+        return (GitHubService(auth: MockAuth(), session: session, organization: "org", repository: "repo", host: .dotCom), session)
+    }
+
+    @Test func jitRunnerDecodesTheRunnerID() async throws {
+        let (service, _) = repositoryService(#"{"runner":{"id":23,"name":"tool-0a1b2","busy":false},"encoded_jit_config":"ZW5j"}"#)
+
+        let runner = try await service.jitRunner(name: "tool-0a1b2", labels: ["self-hosted"], runnerGroup: nil)
+
+        #expect(runner == JITRunner(id: 23, name: "tool-0a1b2", encodedConfig: "ZW5j"))
+    }
+
+    @Test func todaysJITConfigWorksWithoutARunnerAndJITRunnerRefusesIt() async throws {
+        let (service, session) = repositoryService(#"{"encoded_jit_config":"ZW5j"}"#)
+
+        #expect(try await service.jitRunnerConfig(name: "tool-0a1b2", labels: ["self-hosted"], runnerGroup: nil) == "ZW5j")
+        await #expect {
+            try await service.jitRunner(name: "tool-0a1b2", labels: ["self-hosted"], runnerGroup: nil)
+        } throws: { error in
+            if case GitHubServiceError.missingRunnerID = error {
+                return true
+            }
+            return false
+        }
+        #expect(session.requests.allSatisfy { $0.cachePolicy == .useProtocolCachePolicy })
+    }
+
+    @Test func todaysJITConfigIgnoresARunnerItCannotRead() async throws {
+        let (service, _) = repositoryService(#"{"runner":{"id":"23"},"encoded_jit_config":"ZW5j"}"#)
+
+        #expect(try await service.jitRunnerConfig(name: "tool-0a1b2", labels: ["self-hosted"], runnerGroup: nil) == "ZW5j")
+        await #expect {
+            try await service.jitRunner(name: "tool-0a1b2", labels: ["self-hosted"], runnerGroup: nil)
+        } throws: { error in
+            if case GitHubServiceError.missingRunnerID = error {
+                return true
+            }
+            return false
+        }
     }
 
     @Test func deleteRunnerSkipsMissingRunner() async throws {

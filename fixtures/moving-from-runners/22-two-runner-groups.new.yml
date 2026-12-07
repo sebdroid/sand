@@ -1,0 +1,12 @@
+defaults:
+  vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+runnerTypes:
+  - name: lin-a
+  - name: lin-b
+github:
+  - clientId: Iv23liExampleClient0
+    privateKeyPath: ~/.config/sand/github-app.pem
+    organizations: [my-org]
+    overrides:
+      - { runnerType: lin-a, runnerGroup: a, warm: 1 }
+      - { runnerType: lin-b, runnerGroup: b, warm: 1 }

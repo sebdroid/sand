@@ -1,6 +1,7 @@
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct SSHIsolationTests {
     private static let isolation = [
         "-F", "none",

@@ -1,0 +1,25 @@
+runners:
+  - name: agent
+    vm:
+      source: { type: local, name: my-base-vm }
+      guest: linux
+      hardware:
+        ramGb: 4
+        cpuCores: 4
+        display: { width: 1280, height: 720, unit: px, refit: true }
+        audio: false
+      mounts:
+        - { host: ~/ci-cache, name: cache, mode: ro }
+      run: { noGraphics: true, noClipboard: true, nested: false, rootDiskOpts: "sync=none", softnet: true, softnetAllow: ["10.0.0.0/8"], softnetBlockHost: true }
+      diskSizeGb: 60
+      ssh: { user: admin, password: admin, port: 22, connectMaxRetries: 60, verify: auto, agentTimeout: 3m }
+      runnerCache: copy
+    provisioner:
+      type: script
+      config:
+        run: ./agent start
+    preRun: echo pre
+    postRun: echo post
+    healthCheck: { command: "pgrep agent", interval: 20, delay: 30 }
+    parkAfter: 5
+    parkFor: 30m

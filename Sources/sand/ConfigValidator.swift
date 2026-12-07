@@ -1,84 +1,276 @@
 import Foundation
 
-struct ConfigValidationIssue: Equatable {
-    enum Severity: String {
+struct ConfigValidationIssue: Equatable, Sendable {
+    enum Severity: String, Sendable {
         case warning
         case error
     }
 
     let severity: Severity
     let message: String
+
+    static func warningsPhrase(ifValid issues: [ConfigValidationIssue]) -> String? {
+        guard !issues.isEmpty, !issues.contains(where: { $0.severity == .error }) else {
+            return nil
+        }
+        return issues.count == 1 ? "with 1 warning" : "with \(issues.count) warnings"
+    }
 }
 
 final class ConfigValidator {
+    static let macOSGuestsPerHost = 2
+    static let servesNothing = "the config serves nothing: define runnerTypes, and the github or script entries that use them."
+
+    let detector: GuestOSDetector?
+
+    // Without a detector only vm.guest tells a guest's OS, which keeps validation free of the host's Tart state.
+    init(detector: GuestOSDetector? = nil) {
+        self.detector = detector
+    }
+
+    func guest(for vm: Config.VM) -> GuestOS? {
+        detector?.guest(for: vm) ?? vm.guestOverride
+    }
+
     func validate(_ config: Config) -> [ConfigValidationIssue] {
-        var issues: [ConfigValidationIssue] = []
-        if config.runners.isEmpty {
-            issues.append(.init(severity: .error, message: "runners must not be empty."))
+        var issues = config.keyIssues + Self.hostIssues(config) + Self.runnerCacheFolderIssues(config)
+        if config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
+            issues.append(.init(severity: .error, message: Self.servesNothing))
             return issues
         }
-        issues.append(contentsOf: validateRunners(config.runners))
+        let types = config.resolvedRunnerTypes
+        issues.append(contentsOf: validateSharedImageRefresh(types.compactMap { type in type.vm.map { (type.name, $0) } }))
+        issues.append(contentsOf: validateRunnerTypes(config, types: types))
+        issues.append(contentsOf: validateAppNames(config))
+        issues.append(contentsOf: validateToolCaches(config, types: types))
         return issues
     }
 
-    private func validateRunners(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+    static func hostIssues(_ config: Config) -> [ConfigValidationIssue] {
+        guard let host = config.host else {
+            return []
+        }
+        var messages: [String] = []
+        switch host.memory {
+        case .invalid(let text):
+            messages.append("host.memory must be a map of use, reserve and liveCheck, or unlimited; '\(text)' is neither.")
+        case .limited(let memory):
+            messages += amountIssues(memory.use, key: "host.memory.use", kind: .memory, mustBePositive: true)
+            messages += amountIssues(memory.reserve, key: "host.memory.reserve", kind: .memory, mustBePositive: false)
+            if let liveCheck = memory.liveCheck, LiveCheck(rawValue: liveCheck) == nil {
+                messages.append("host.memory.liveCheck must be all, onDemand or off; '\(liveCheck)' is none of them.")
+            }
+        case .unlimited, nil:
+            break
+        }
+        switch host.cores {
+        case .invalid(let text):
+            messages.append("host.cores must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+        case .limited(let cores):
+            messages += amountIssues(cores.use, key: "host.cores.use", kind: .cores, mustBePositive: true)
+            messages += amountIssues(cores.reserve, key: "host.cores.reserve", kind: .cores, mustBePositive: false)
+        case .unlimited, nil:
+            break
+        }
+        switch host.disk {
+        case .invalid(let text):
+            messages.append("host.disk must be a map of use and reserve, or unlimited; '\(text)' is neither.")
+        case .limited(let disk):
+            messages += amountIssues(disk.use, key: "host.disk.use", kind: .storage, mustBePositive: true)
+            messages += amountIssues(disk.reserve, key: "host.disk.reserve", kind: .storage, mustBePositive: false)
+        case .unlimited, nil:
+            break
+        }
+        return messages.map { .init(severity: .error, message: $0) }
+    }
+
+    private static func amountIssues(_ text: String?, key: String, kind: HostAmount.Kind, mustBePositive: Bool) -> [String] {
+        guard let text else {
+            return []
+        }
+        switch HostAmount.parse(text, as: kind) {
+        case .failure(let error):
+            return ["\(key) \(error)."]
+        case .success(let amount):
+            return mustBePositive && [.bytes(0), .percent(0), .count(0)].contains(amount) ? ["\(key) must be more than 0."] : []
+        }
+    }
+
+    // GitHub does not document the format of a client ID, so it is only checked for being text without spaces.
+    static func appIssues(appId: Int?, clientId: String?, prefix: String) -> [String] {
+        switch (appId, clientId) {
+        case (nil, nil):
+            return ["set one of \(prefix)appId and \(prefix)clientId."]
+        case (.some, .some):
+            return ["\(prefix)appId and \(prefix)clientId are both set; set only one of them."]
+        case let (appId?, nil):
+            return appId <= 0 ? ["\(prefix)appId must be greater than 0."] : []
+        case let (nil, clientId?):
+            return clientId.isEmpty || clientId.contains(where: \.isWhitespace) ? ["\(prefix)clientId must be non-empty text without spaces."] : []
+        }
+    }
+
+    // An App ID and a client ID give sand two Apps, even when GitHub knows them as one.
+    private func validateAppNames(_ config: Config) -> [ConfigValidationIssue] {
+        var servers: [String] = []
+        var byNumber: [String: [String]] = [:]
+        var byClientId: [String: [String]] = [:]
+        func add(_ label: String, serverUrl: String?, app: GitHubApp?) {
+            guard let app, let server = try? GitHubHost(serverUrl: serverUrl).webURL else {
+                return
+            }
+            if !servers.contains(server) {
+                servers.append(server)
+            }
+            switch app {
+            case .appId:
+                byNumber[server, default: []].append(label)
+            case .clientId:
+                byClientId[server, default: []].append(label)
+            }
+        }
+        for (index, server) in config.github.enumerated() {
+            add(config.githubLabel(index), serverUrl: server.serverUrl, app: server.app)
+        }
+        return servers.compactMap { server in
+            guard let numbers = byNumber[server], let clientIds = byClientId[server] else {
+                return nil
+            }
+            return .init(severity: .warning, message: "on \(server), the App of \(Self.list(numbers)) is named by appId and the App of \(Self.list(clientIds)) by clientId. sand cannot tell whether these are the same App, so they share no token and no rate-limit hold; if they are, name it the same way everywhere.")
+        }
+    }
+
+    // Every warm VM is deleted before each clone under its name, so no VM name may be a local source image's name. Tart VMs are directories,
+    // and macOS volumes are case-insensitive by default, so names are compared lowercased.
+    static func localSourceNames(_ vms: [Config.VM]) -> Set<String> {
+        Set(vms.compactMap { $0.source.type == .local ? $0.source.name?.lowercased() : nil })
+    }
+
+    static func toolCacheBuildImages(types: [Config.ResolvedRunnerType]) -> [String] {
+        var seen = Set<String>()
+        return types.compactMap(\.vm).flatMap(\.resolvedToolCaches).filter(\.builds).map(\.image)
+            .filter { seen.insert($0).inserted }
+    }
+
+    static func toolCacheImages(types: [Config.ResolvedRunnerType]) -> [String] {
+        var seen = Set<String>()
+        let images = types.compactMap(\.vm).flatMap(\.resolvedToolCaches).map(\.image)
+        return images.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
+    }
+
+    static func runnerCacheDirs(_ config: Config, types: [Config.ResolvedRunnerType]) -> [(path: String, shared: Bool)] {
+        config.vmsInstallingRunner(types: types).filter { $0.runnerCache != .off }.map { ($0.runnerCacheFolder, $0.runnerCache == .linked) }
+    }
+
+    // The runner cache is one folder per Mac. vm.cache.host still names it for one release, so long as every VM agrees.
+    static func runnerCacheFolderIssues(_ config: Config) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
-        var seenNames = Set<String>()
-        // Each runner's VM is named after the runner and deleted before every clone,
-        // so it must never share a name with a local source image. Tart VMs are directories,
-        // and macOS volumes are case-insensitive by default, so names are compared lowercased.
-        let runnerCacheDirs = runners.filter { $0.provisioner.type == .github }.map {
-            $0.vm.cache?.hostPath ?? Config.Cache.defaultHostPath
+        let legacy = config.legacyRunnerCacheHosts
+        let oneFolder = "the runner cache is now one folder per Mac, set in host.caches.runner"
+        if let runner = config.host?.caches?.runner {
+            for host in legacy where host != runner {
+                issues.append(.init(severity: .error, message: "vm.cache.host \(host) differs from host.caches.runner \(runner); \(oneFolder)"))
+            }
+        } else if legacy.count > 1 {
+            issues.append(.init(severity: .error, message: "vm.cache.host differs between VMs (\(legacy.joined(separator: ", "))); \(oneFolder)"))
         }
-        let localSourceNames = Set(runners.compactMap { $0.vm.source.type == .local ? $0.vm.source.name?.lowercased() : nil })
-
-        for runner in runners {
-            let trimmedName = runner.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = trimmedName.isEmpty ? "runner <unnamed>" : "runner \(trimmedName)"
-            if trimmedName.isEmpty {
-                issues.append(.init(severity: .error, message: "runner name must not be empty."))
-            } else if !seenNames.insert(trimmedName.lowercased()).inserted {
-                issues.append(.init(severity: .error, message: "runner name must be unique: \(trimmedName)."))
-            }
-            if let stopAfter = runner.stopAfter, stopAfter <= 0 {
-                issues.append(.init(
-                    severity: .warning,
-                    message: "\(label): stopAfter is \(stopAfter); sand will exit immediately."
-                ))
-            }
-            var runnerIssues: [ConfigValidationIssue] = []
-            if let preRun = runner.preRun, preRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                runnerIssues.append(.init(severity: .error, message: "preRun must not be empty when provided."))
-            }
-            if let postRun = runner.postRun, postRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                runnerIssues.append(.init(severity: .error, message: "postRun must not be empty when provided."))
-            }
-            if localSourceNames.contains(runner.name.lowercased()) {
-                runnerIssues.append(.init(severity: .error, message: "runner name must differ from every local vm.source.name."))
-            }
-            validateVM(runner.vm, issues: &runnerIssues)
-            validateProvisioner(runner.provisioner, issues: &runnerIssues)
-            if let healthCheck = runner.healthCheck {
-                validateHealthCheck(healthCheck, issues: &runnerIssues)
-            }
-            validateRunnerCache(runner, issues: &runnerIssues)
-            validateMountsAvoidRunnerCache(runner.vm.mounts, cacheDirs: runnerCacheDirs, issues: &runnerIssues)
-            validatePrivateKeyPermissions(runner.provisioner, issues: &runnerIssues)
-            issues.append(contentsOf: runnerIssues.map {
-                ConfigValidationIssue(
-                    severity: $0.severity,
-                    message: "\(label): \($0.message)"
-                )
-            })
+        if !legacy.isEmpty, issues.isEmpty {
+            issues.append(.init(severity: .warning, message: "vm.cache.host is now host.caches.runner"))
         }
-        issues.append(contentsOf: validateSharedImageRefresh(runners))
-
+        guard let (key, path) = config.runnerCacheFolderSetting else {
+            return issues
+        }
+        let folder = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if folder.isEmpty {
+            issues.append(.init(severity: .error, message: "\(key) must not be empty."))
+            return issues
+        }
+        if folder.contains(":") {
+            issues.append(.init(severity: .error, message: "\(key) must not contain ':', because tart run --dir reads ':' as a separator: \(folder)."))
+        }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory), !isDirectory.boolValue {
+            issues.append(.init(severity: .error, message: "\(key) must be a directory: \(folder)."))
+        }
         return issues
+    }
+
+    // A warm VM whose guest is not known yet counts as macOS, as MacOSSlots counts it, but only a known macOS guest
+    // makes an error, since an image pulled later may still turn out to be Linux.
+    func validateMacOSGuests(_ config: Config, only: [String] = []) -> [ConfigValidationIssue] {
+        struct Warm {
+            let name: String
+            let count: Int
+            let guest: GuestOS?
+        }
+        let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
+        let types = config.resolvedRunnerTypes
+        let scripts: [Warm] = config.script.compactMap { entry in
+            guard entry.resolvedWarm > 0, Config.serves(entry.name, only: only), let type = config.scriptRunnerType(entry), let vm = types[type].vm else {
+                return nil
+            }
+            return Warm(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
+        }
+        let warm = routes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) } + scripts
+        let known = warm.filter { $0.guest == .macos }
+        let unknown = warm.filter { $0.guest == nil }
+        let knownTotal = known.reduce(0) { $0 + $1.count }
+        let total = knownTotal + unknown.reduce(0) { $0 + $1.count }
+        let limit = Self.macOSGuestsPerHost
+        let names = Self.list(warm.filter { $0.guest != .linux }.map(\.name))
+        var issues: [ConfigValidationIssue] = []
+        if knownTotal > limit {
+            issues.append(.init(
+                severity: .error,
+                message: "warm macOS VMs (\(Self.list(known.map(\.name)))) add up to \(knownTotal), but a Mac runs at most \(limit) macOS VMs at a time. Lower warm, or make some of them on demand, so that at most \(limit) are warm."
+            ))
+        } else if total > limit {
+            let they = unknown.count == 1 ? "it boots" : "they boot"
+            issues.append(.init(
+                severity: .warning,
+                message: "warm VMs that may boot macOS (\(names)) add up to \(total), but a Mac runs at most \(limit) macOS VMs at a time. sand cannot tell the guest of \(Self.list(unknown.map(\.name))) yet. If \(they) macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."
+            ))
+        }
+        let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
+        if total >= limit, !onDemand.isEmpty {
+            issues.append(.init(
+                severity: .warning,
+                message: "warm macOS VMs (\(names)) take every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."
+            ))
+        }
+        return issues
+    }
+
+    // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked while host.memory is
+    // unlimited or a host value is an error.
+    func validateMemory(_ config: Config, detector: GuestOSDetector, host: HostFacts = .thisMac, only: [String] = [], outsideMb: Int? = nil, outsideAssumed: Bool = false) -> [ConfigValidationIssue] {
+        guard Self.hostIssues(config).isEmpty else {
+            return []
+        }
+        let memory = config.memoryLimit(on: host).map { MemoryPlan(config: config, detector: detector, limit: $0, only: only, outsideMb: outsideMb, outsideAssumed: outsideAssumed).issues } ?? []
+        return memory + CorePlan(config: config, detector: detector, host: host, only: only).issues
+    }
+
+    // What sand already takes on disk against host.disk.use, read on this Mac.
+    static func diskIssues(_ config: Config, only: [String] = [], detector: GuestOSDetector, reading: DiskReading = SystemDiskReading()) -> [ConfigValidationIssue] {
+        let total = reading.totalBytes(at: detector.tartHome.deletingLastPathComponent()) ?? 0
+        guard hostIssues(config).isEmpty, let use = config.diskLimit(totalBytes: total)?.useBytes else {
+            return []
+        }
+        let caches = HostDisk.caches(config: config, only: only, guest: { detector.guest(for: $0) })
+        let held = HostDisk.heldBeforeBoots(caches: caches, reading: reading, tartHome: detector.tartHome)
+        guard held.totalBytes >= use else {
+            return []
+        }
+        return [.init(severity: .warning, message: "cached images and caches on this Mac already take \(DiskText.describe(held.totalBytes)), more than host.disk.use \(DiskText.describe(use)); sand boots nothing until they shrink.")]
     }
 
     private func validateSoftnet(_ run: Config.RunOptions, issues: inout [ConfigValidationIssue]) {
         if !run.softnet, !run.softnetAllow.isEmpty || !run.softnetBlock.isEmpty {
             issues.append(.init(severity: .error, message: "vm.run.softnetAllow/softnetBlock require vm.run.softnet: true."))
+        }
+        if !run.softnet, run.softnetBlockHost == true {
+            issues.append(.init(severity: .error, message: "vm.run.softnetBlockHost requires vm.run.softnet: true."))
         }
         for (key, entries) in [("softnetAllow", run.softnetAllow), ("softnetBlock", run.softnetBlock)] {
             for entry in entries {
@@ -89,9 +281,22 @@ final class ConfigValidator {
                 }
             }
         }
+        for entry in SoftnetHostBlock.ineffectiveAllows(run) {
+            issues.append(.init(
+                severity: .warning,
+                message: "vm.run.softnetAllow entry '\(entry)' opens nothing while vm.run.softnetBlockHost is on, because the built-in block on the Mac outranks it. To let jobs reach one service on the Mac, allow its port, such as 'out proto tcp @host port 8080', or set softnetBlockHost: false."
+            ))
+        }
     }
 
-    private func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
+    static func isPlainUserName(_ name: String) -> Bool {
+        guard let first = name.first, first.isASCII, first.isLetter || first == "_", name.count <= 64 else {
+            return false
+        }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+    }
+
+    func validateVM(_ vm: Config.VM, issues: inout [ConfigValidationIssue]) {
         switch vm.source.type {
         case .oci:
             if (vm.source.image ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -113,6 +318,10 @@ final class ConfigValidator {
                     message: "vm.source.refresh must be never, always or an interval, not '\(refresh)'. An interval is \(ConfigDuration.acceptedForms)"
                 ))
             }
+        }
+
+        if let guest = vm.guest, vm.guestOverride == nil {
+            issues.append(.init(severity: .error, message: "vm.guest must be macos or linux, not '\(guest)'."))
         }
 
         if let ramGb = vm.hardware?.ramGb, ramGb <= 0 {
@@ -137,8 +346,11 @@ final class ConfigValidator {
         if vm.ssh.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "vm.ssh.user must not be empty."))
         }
-        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty."))
+        if vm.ssh.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, vm.ssh.resolvedVerify != .required {
+            issues.append(.init(severity: .error, message: "vm.ssh.password must not be empty unless vm.ssh.verify is required."))
+        }
+        if vm.ssh.resolvedVerify != .off, !vm.ssh.user.isEmpty, !Self.isPlainUserName(vm.ssh.user) {
+            issues.append(.init(severity: .error, message: "vm.ssh.user '\(vm.ssh.user)' may hold only letters, digits, '.', '_' and '-', and must start with a letter or '_', because vm.ssh.verify \(vm.ssh.resolvedVerify.rawValue) passes it to the guest to install the login key. Set vm.ssh.verify: off to keep this user name."))
         }
         if vm.ssh.port <= 0 || vm.ssh.port > 65_535 {
             issues.append(.init(severity: .error, message: "vm.ssh.port must be between 1 and 65535."))
@@ -146,7 +358,13 @@ final class ConfigValidator {
         if let connectMaxRetries = vm.ssh.connectMaxRetries, connectMaxRetries <= 0 {
             issues.append(.init(severity: .error, message: "vm.ssh.connectMaxRetries must be greater than 0."))
         }
-
+        if let agentTimeout = vm.ssh.agentTimeout {
+            if ConfigDuration(agentTimeout) == nil {
+                issues.append(.init(severity: .error, message: "vm.ssh.agentTimeout must be an interval, not '\(agentTimeout)'. An interval is \(ConfigDuration.acceptedForms)"))
+            } else if vm.ssh.resolvedVerify == .off {
+                issues.append(.init(severity: .warning, message: "vm.ssh.agentTimeout has no effect with vm.ssh.verify: off, which never waits for the guest agent."))
+            }
+        }
         for mount in vm.mounts {
             let hostPath = mount.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
             if hostPath.isEmpty {
@@ -168,18 +386,18 @@ final class ConfigValidator {
         }
     }
 
-    private func validateSharedImageRefresh(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+    private func validateSharedImageRefresh(_ entries: [(name: String, vm: Config.VM)]) -> [ConfigValidationIssue] {
         var images: [String] = []
-        var runnersByImage: [String: [Config.RunnerConfig]] = [:]
-        for runner in runners where runner.vm.source.type == .oci {
-            let image = Tart.normalizeOCI(runner.vm.source.resolvedSource)
-            if runnersByImage[image] == nil {
+        var entriesByImage: [String: [(name: String, vm: Config.VM)]] = [:]
+        for entry in entries where entry.vm.source.type == .oci {
+            let image = Tart.normalizeOCI(entry.vm.source.resolvedSource)
+            if entriesByImage[image] == nil {
                 images.append(image)
             }
-            runnersByImage[image, default: []].append(runner)
+            entriesByImage[image, default: []].append(entry)
         }
         return images.compactMap { image in
-            let sharing = runnersByImage[image] ?? []
+            let sharing = entriesByImage[image] ?? []
             let policies = sharing.compactMap(\.vm.source.refreshPolicy)
             guard policies.count == sharing.count, let first = policies.first, policies.contains(where: { $0 != first }) else {
                 return nil
@@ -192,7 +410,7 @@ final class ConfigValidator {
         }
     }
 
-    private func validateHealthCheck(_ healthCheck: Config.HealthCheck, issues: inout [ConfigValidationIssue]) {
+    func validateHealthCheck(_ healthCheck: Config.HealthCheck, issues: inout [ConfigValidationIssue]) {
         if healthCheck.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(severity: .error, message: "healthCheck.command must not be empty."))
         }
@@ -204,99 +422,111 @@ final class ConfigValidator {
         }
     }
 
-    private func validateProvisioner(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        switch provisioner.type {
-        case .script:
-            let script = provisioner.script?.run.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if script.isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.run must not be empty for script provisioner."))
-            }
-        case .github:
-            guard let github = provisioner.github else {
-                issues.append(.init(severity: .error, message: "provisioner.config is required for github provisioner."))
-                return
-            }
-            if github.appId <= 0 {
-                issues.append(.init(severity: .error, message: "provisioner.config.appId must be greater than 0."))
-            }
-            if github.organization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.organization must not be empty."))
-            }
-            if github.runnerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.runnerName must not be empty."))
-            }
-            let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    // A github entry's key source. Returns the key file when it is the source and can be read.
+    @discardableResult
+    func validatePrivateKeySource(path: String?, command: [String]?, issues: inout [ConfigValidationIssue]) -> String? {
+        func error(_ message: String) {
+            issues.append(.init(severity: .error, message: message))
+        }
+        switch (path, command) {
+        case (.some, .some):
+            error("sets both privateKeyPath and privateKeyCommand; set exactly one.")
+        case (nil, nil):
+            error("needs one of privateKeyPath or privateKeyCommand.")
+        case let (path?, nil):
+            let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
             if keyPath.isEmpty {
-                issues.append(.init(severity: .error, message: "provisioner.config.privateKeyPath must not be empty."))
-            } else if !FileManager.default.fileExists(atPath: keyPath) {
-                issues.append(.init(severity: .error, message: "Private key not found at \(keyPath)."))
+                error("privateKeyPath must not be empty.")
+            } else if let problem = Self.privateKeyProblem(keyPath) {
+                error(problem)
+            } else {
+                return keyPath
             }
-            do {
-                let host = try GitHubHost(serverUrl: github.serverUrl)
-                if host.webURL.hasPrefix("http://") {
-                    issues.append(.init(severity: .warning, message: "provisioner.config.serverUrl uses http; the GitHub App token and the runner registration token are sent unencrypted."))
-                }
-            } catch {
-                issues.append(.init(severity: .error, message: "provisioner.config.serverUrl \(error)"))
-            }
-            if let repository = github.repository, repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append(.init(severity: .warning, message: "provisioner.config.repository is set but empty."))
-            }
-            if let runnerGroup = github.runnerGroup {
-                if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup must not be empty when set."))
-                }
-                if github.repository != nil {
-                    issues.append(.init(severity: .error, message: "provisioner.config.runnerGroup requires organization-level registration; remove provisioner.config.repository."))
-                }
+        case let (nil, command?):
+            if command.isEmpty {
+                error("privateKeyCommand must not be empty.")
+            } else if command[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                error("privateKeyCommand[0] (the program) must not be empty.")
             }
         }
+        return nil
     }
 
-    private func validateRunnerCache(_ runner: Config.RunnerConfig, issues: inout [ConfigValidationIssue]) {
-        guard let cache = runner.vm.cache else {
+    func validateRunnerCache(_ vm: Config.VM, github: Bool, issues: inout [ConfigValidationIssue]) {
+        guard github else {
             return
         }
-        if runner.provisioner.type != .github {
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.cache is set but provisioner is not github; cache will be ignored."
-            ))
+        if vm.cache?.name != nil {
+            issues.append(.init(severity: .warning, message: "vm.cache.name is ignored and goes in the next release"))
         }
-        let hostPath = cache.hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if hostPath.isEmpty {
-            issues.append(.init(severity: .error, message: "vm.cache.host must not be empty."))
-        } else {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDirectory), !isDirectory.boolValue {
-                issues.append(.init(
-                    severity: .error,
-                    message: "vm.cache.host must be a directory: \(hostPath)."
-                ))
+        guard vm.runnerCache == .linked else {
+            return
+        }
+        for mount in vm.mounts {
+            let name = Config.resolveMountName(hostPath: mount.hostPath, name: mount.name)
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == RunnerShare.name {
+                issues.append(.init(severity: .error, message: "vm.mounts name \(name) is the name of the runner cache's shared folder; give the mount another name."))
             }
-        }
-        if cache.name != nil {
-            issues.append(.init(
-                severity: .warning,
-                message: "vm.cache.name is ignored; the runner cache stays on the host and is copied into each VM."
-            ))
         }
     }
 
-    private func validateMountsAvoidRunnerCache(
+    // Every VM clones the image, so a job that could write to it would change what every later job runs. sand builds
+    // an image from downloads and folders next to it, so a writable mount anywhere in that folder is refused too.
+    func validateMountsAvoidToolCache(_ mounts: [Config.DirectoryMount], images: [String], buildImages: [String] = [], issues: inout [ConfigValidationIssue]) {
+        for mount in mounts where mount.mode != .ro {
+            for image in images where Self.path(mount.hostPath, contains: image) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "the tool cache image \(image) is inside the writable mount \(mount.hostPath); a job could change the image that every later VM clones. Set mode: ro, or move the image out of the mount."
+                ))
+            }
+            for image in buildImages where !Self.path(mount.hostPath, contains: image) {
+                let folder = URL(fileURLWithPath: image).deletingLastPathComponent().path
+                if Self.path(folder, contains: mount.hostPath) {
+                    issues.append(.init(
+                        severity: .error,
+                        message: "the writable mount \(mount.hostPath) is inside \(folder), where sand keeps the downloads it builds the tool cache image \(image) from; a job could change what goes onto the image. Set mode: ro, or move host.caches.tools elsewhere."
+                    ))
+                }
+            }
+        }
+    }
+
+    // With vm.runnerCache linked, later VMs run the unpacked runner in the cache folder without hashing it again, so a
+    // writable mount over any part of that folder is an error rather than a warning.
+    func validateMountsAvoidRunnerCache(
         _ mounts: [Config.DirectoryMount],
-        cacheDirs: [String],
+        cacheDirs: [(path: String, shared: Bool)],
         issues: inout [ConfigValidationIssue]
     ) {
-        var seen = Set<[String]>()
-        let uniqueCacheDirs = cacheDirs.filter { seen.insert(Self.resolvedComponents($0)).inserted }
+        var order: [[String]] = []
+        var unique: [[String]: (path: String, shared: Bool)] = [:]
+        for cacheDir in cacheDirs {
+            let key = Self.resolvedComponents(cacheDir.path)
+            if let seen = unique[key] {
+                unique[key] = (seen.path, seen.shared || cacheDir.shared)
+            } else {
+                order.append(key)
+                unique[key] = cacheDir
+            }
+        }
         for mount in mounts where mount.mode != .ro {
-            for cacheDir in uniqueCacheDirs where Self.path(mount.hostPath, contains: cacheDir) {
-                let expandedCacheDir = Config.expandPath(cacheDir)
-                issues.append(.init(
-                    severity: .warning,
-                    message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move vm.cache.host elsewhere."
-                ))
+            for cacheDir in order.compactMap({ unique[$0] }) {
+                let expandedCacheDir = Config.expandPath(cacheDir.path)
+                if Self.path(mount.hostPath, contains: cacheDir.path) {
+                    issues.append(cacheDir.shared ? .init(
+                        severity: .error,
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir), whose unpacked runner vm.runnerCache: linked hands to later VMs; a job could change the runner they run. Set mode: ro, or move host.caches.runner elsewhere."
+                    ) : .init(
+                        severity: .warning,
+                        message: "vm.mounts \(mount.hostPath) is writable and contains the runner cache \(expandedCacheDir); a job could plant a runner tarball that later runs trust. Set mode: ro, or move host.caches.runner elsewhere."
+                    ))
+                } else if cacheDir.shared, Self.path(cacheDir.path, contains: mount.hostPath) {
+                    issues.append(.init(
+                        severity: .error,
+                        message: "vm.mounts \(mount.hostPath) is writable and inside the runner cache \(expandedCacheDir), whose unpacked runner vm.runnerCache: linked hands to later VMs; a job could change the runner they run. Set mode: ro, or move the mount out of host.caches.runner."
+                    ))
+                }
             }
         }
     }
@@ -318,13 +548,32 @@ final class ConfigValidator {
         return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
     }
 
-    private func validatePrivateKeyPermissions(_ provisioner: Config.Provisioner, issues: inout [ConfigValidationIssue]) {
-        guard provisioner.type == .github, let github = provisioner.github else {
-            return
+    static func privateKeyProblem(_ keyPath: String) -> String? {
+        fileProblem(keyPath, what: "Private key")
+    }
+
+    static func secretFileProblem(_ path: String, name: String) -> String? {
+        fileProblem(path, what: "Secret \(name)")
+    }
+
+    private static func fileProblem(_ path: String, what: String) -> String? {
+        var isDirectory: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) {
+            return "\(what) not found at \(path)."
         }
-        let keyPath = github.privateKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isDirectory.boolValue {
+            return "\(what) at \(path) is a directory."
+        }
+        if !FileManager.default.isReadableFile(atPath: path) {
+            return "\(what) at \(path) cannot be read."
+        }
+        return nil
+    }
+
+    func validatePrivateKeyPermissions(_ path: String, key: String, issues: inout [ConfigValidationIssue]) {
+        let keyPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         var info = stat()
-        guard !keyPath.isEmpty, stat(keyPath, &info) == 0 else {
+        guard !keyPath.isEmpty, stat(keyPath, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             return
         }
         let permissions = info.st_mode & 0o777
@@ -332,7 +581,7 @@ final class ConfigValidator {
             let mode = String(permissions, radix: 8)
             issues.append(.init(
                 severity: .warning,
-                message: "provisioner.config.privateKeyPath is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
+                message: "\(key) is accessible by other users (mode \(mode)); run chmod 600 \(keyPath)."
             ))
         }
     }

@@ -1,0 +1,12 @@
+runners:
+  - name: mac
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
+    provisioner:
+      type: github
+      config:
+        serverUrl: https://example.ghe.com
+        clientId: Iv23liExampleClient0
+        privateKeyCommand: [/usr/bin/true]
+        organization: platform
+        runnerName: mac
+        registration: jit

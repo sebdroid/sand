@@ -13,33 +13,34 @@ log="$workdir/sand.log"
 register_e2e_artifacts "$config" "$log"
 
 cat >"$config" <<EOF_CONFIG
-runners:
-  - name: ${runner}
+runnerTypes:
+  - name: ${runner}-vm
     stopAfter: 1
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
+        refresh: never
       ssh:
         user: ${SAND_E2E_SSH_USER}
         password: ${SAND_E2E_SSH_PASSWORD}
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e log file ${runner}"
-          sleep 2
     healthCheck:
       command: "true"
       interval: 5
       delay: 1
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      echo "e2e log file ${runner}"
+      sleep 2
 EOF_CONFIG
 
 cleanup() {
-  cleanup_runner "" "$runner" "$config" "$workdir"
+  cleanup_runner "" "${runner}-1" "$config" "$workdir"
 }
 trap cleanup EXIT
 
@@ -49,6 +50,6 @@ if [ ! -s "$log" ]; then
   fail "log file not created"
 fi
 
-if ! grep -q "host.${runner}.*boot VM" "$log"; then
+if ! grep -q "host.${runner}-1.*boot VM" "$log"; then
   fail "log file missing boot entry"
 fi

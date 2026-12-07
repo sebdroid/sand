@@ -1,0 +1,9 @@
+runners:
+  - name: lin
+    warm: 1
+    maxRunners: 3
+    idleTimeout: 2m
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner:
+      type: github
+      config: { clientId: Iv23liExampleClient0, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: lin, extraLabels: [big] }

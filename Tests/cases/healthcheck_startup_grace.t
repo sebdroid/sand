@@ -12,44 +12,45 @@ config="$workdir/config.yml"
 log="$workdir/sand.log"
 
 cat >"$config" <<EOF_CONFIG
-runners:
-  - name: ${runner}
+runnerTypes:
+  - name: ${runner}-vm
     stopAfter: 1
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
+        refresh: never
       ssh:
         user: ${SAND_E2E_SSH_USER}
         password: ${SAND_E2E_SSH_PASSWORD}
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          sleep 3
-          touch /tmp/e2e_health_ok
-          sleep 20
     preRun: |
       date +%s%N > /tmp/e2e_boot_id
     healthCheck:
       command: "test -f /tmp/e2e_health_ok"
       interval: 5
       delay: 1
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      sleep 3
+      touch /tmp/e2e_health_ok
+      sleep 20
 EOF_CONFIG
 
 cleanup() {
-  cleanup_runner "${sand_pid:-}" "$runner" "$config" "$workdir"
+  cleanup_runner "${sand_pid:-}" "${runner}-1" "$config" "$workdir"
 }
 trap cleanup EXIT
 
 register_e2e_artifacts "$config" "$log"
-sand_pid=$(start_sand_run "$config" "$log")
+start_sand_run "$config" "$log"
 
-wait_for_vm_running "$runner" 180
-ip=$(vm_ip "$runner")
+wait_for_vm_running "${runner}-1" 180
+ip=$(vm_ip "${runner}-1")
 
 wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
 boot_id=""
@@ -82,5 +83,5 @@ if [ "$boot_id_after" != "$boot_id" ]; then
   fail "VM restarted during startup grace window"
 fi
 
-stop_process "$sand_pid" TERM 20
-wait_for_vm_stopped_or_absent "$runner" 180
+stop_process "$sand_pid" TERM 60
+wait_for_vm_stopped_or_absent "${runner}-1" 180

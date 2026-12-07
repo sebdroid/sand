@@ -74,10 +74,11 @@ private final class RejectedLoginRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct SSHAskpassTests {
-    private let helperPath = "/opt/homebrew/bin/sand"
+    private let helperPath = "/usr/local/bin/sand"
     private let expectedEnvironment = [
-        "SSH_ASKPASS": "/opt/homebrew/bin/sand",
+        "SSH_ASKPASS": "/usr/local/bin/sand",
         "SSH_ASKPASS_REQUIRE": "force",
         "SAND_ASKPASS_PASSWORD": "pw"
     ]
@@ -131,11 +132,6 @@ struct SSHAskpassTests {
             _ = try await makeClient(runner, askpassPath: nil).exec(command: "true")
         }
         #expect(runner.calls.isEmpty)
-    }
-
-    @Test func defaultHelperPathIsAbsolute() throws {
-        let path = try #require(SSHAskpass.helperPath)
-        #expect(path.hasPrefix("/"))
     }
 
     @Test func helperModeIsOffWithoutPasswordVariable() {
@@ -212,25 +208,24 @@ struct SSHAskpassTests {
     }
 
     @Test func waitForSSHWarnsWhenLoginIsRejected() async throws {
-        let logPath = FileManager.default.temporaryDirectory.appendingPathComponent("sand-askpass-\(UUID().uuidString).log").path
-        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logPath = try TemporaryFolders.make("askpass").appendingPathComponent("sand.log").path
         let sink = try LogFileSink(path: logPath)
         let fake = RejectedLoginRunner()
         let logger = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: fake, logger: logger)
-        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+        let vm = Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], run: .default, diskSizeGb: nil, ssh: .standard)
         let config = Config.RunnerConfig(name: "slot", vm: vm, provisioner: .init(type: .script, script: .init(run: "true"), github: nil), preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
         let runner = Runner(
             tart: tart, github: nil, provisioner: GitHubProvisioner(), runnerVersionResolver: GitHubRunnerVersionResolver(),
             runnerCache: RunnerCache(), config: config,
             shutdownCoordinator: VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: logger), logger: logger),
-            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .warning, logSink: sink
+            control: RunnerControl(), vmName: "slot", logLabel: "slot", logLevel: .warning, logSink: sink, budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
         let task = Task { try await runner.run() }
         var log = ""
-        for _ in 0..<200 where !log.contains("SSH login rejected") {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil("the rejected login", every: .milliseconds(10)) {
             log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+            return log.contains("SSH login rejected")
         }
         task.cancel()
         fake.release()

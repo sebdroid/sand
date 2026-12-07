@@ -1,0 +1,10 @@
+runnerTypes:
+  - name: macos-27
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } }
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liAbCdEfGhIjKlMn
+    privateKeyPath: ~/.config/sand/work.pem
+    organizations: [ios]

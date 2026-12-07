@@ -8,13 +8,15 @@ sand orchestrates ephemeral macOS/Linux CI runners using Tart VMs with automatic
 swift build                          # debug build
 swift build -c release               # release build
 swift test                           # run tests (Swift Testing)
-swift run sand --config config.yml   # run CLI
+swift run sand run --config config.yml   # run CLI
 ```
 
 ## Project Structure & Module Organization
-- `Sources/sand` contains the CLI implementation, config parsing/validation, VM orchestration, and integrations. GitHub-specific logic lives in `Sources/sand/GitHub`.
+- `Sources/sand` contains the CLI implementation, config parsing/validation, VM orchestration, and integrations. GitHub-specific logic lives in `Sources/sand/GitHub`, and the on-demand scheduler in `Sources/sand/Scheduler`.
 - `Tests/sandTests` contains unit tests using Swift Testing (`@Test`, `#expect`).
-- `fixtures/` holds sample configs, including `fixtures/sample_full_config.yml` for full schema coverage.
+- `Tests/cases` with `./Tests/run` is the local bash e2e suite; it boots real VMs (see `Tests/README.md`).
+- `fixtures/` holds sample configs, including `fixtures/sample_runner_types_full_config.yml` for full schema coverage.
+- `docs/` holds the host guides and the EC2 bootstrap files. After changing a file in `docs/ec2-mac/`, regenerate `docs/ec2-mac/SHA256SUMS` (see `docs/ec2-mac.md`).
 - `Package.swift` and `Package.resolved` define SwiftPM build settings and dependencies.
 
 ## Testing Guidelines

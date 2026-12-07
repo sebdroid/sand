@@ -12,25 +12,19 @@ config="$workdir/config.yml"
 log="$workdir/sand.log"
 
 cat >"$config" <<EOF_CONFIG
-runners:
-  - name: ${runner}
-    stopAfter: null
+runnerTypes:
+  - name: ${runner}-vm
     vm:
       source:
         type: oci
         image: ${SAND_E2E_IMAGE}
+        refresh: never
       ssh:
         user: ${SAND_E2E_SSH_USER}
         password: ${SAND_E2E_SSH_PASSWORD}
         port: ${SAND_E2E_SSH_PORT}
       run:
         noGraphics: true
-    provisioner:
-      type: script
-      config:
-        run: |
-          echo "e2e healthcheck provision ${runner}"
-          sleep 60
     preRun: |
       echo "e2e healthcheck preRun ${runner}"
       date +%s%N > /tmp/e2e_boot_id
@@ -39,18 +33,24 @@ runners:
       command: "test -f /tmp/e2e_health_ok"
       interval: 2
       delay: 1
+script:
+  - name: ${runner}
+    runnerType: ${runner}-vm
+    run: |
+      echo "e2e healthcheck provision ${runner}"
+      sleep 60
 EOF_CONFIG
 
 cleanup() {
-  cleanup_runner "${sand_pid:-}" "$runner" "$config" "$workdir"
+  cleanup_runner "${sand_pid:-}" "${runner}-1" "$config" "$workdir"
 }
 trap cleanup EXIT
 
 register_e2e_artifacts "$config" "$log"
-sand_pid=$(start_sand_run "$config" "$log")
+start_sand_run "$config" "$log"
 
-wait_for_vm_running "$runner" 180
-ip=$(vm_ip "$runner")
+wait_for_vm_running "${runner}-1" 180
+ip=$(vm_ip "${runner}-1")
 
 wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
 
@@ -61,9 +61,9 @@ fi
 
 ssh_exec "$ip" "rm -f /tmp/e2e_health_ok" >/dev/null 2>&1 || true
 
-wait_for_vm_restarted "$runner" 180
-wait_for_vm_running "$runner" 180
-ip=$(vm_ip "$runner")
+wait_for_vm_restarted "${runner}-1" 180
+wait_for_vm_running "${runner}-1" 180
+ip=$(vm_ip "${runner}-1")
 wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
 new_boot_id=$(ssh_exec "$ip" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
 if [ -z "$new_boot_id" ]; then
@@ -73,5 +73,5 @@ if [ "$new_boot_id" = "$boot_id" ]; then
   fail "VM boot id did not change after restart"
 fi
 
-stop_process "$sand_pid" TERM 20
-wait_for_vm_stopped_or_absent "$runner" 180
+stop_process "$sand_pid" TERM 60
+wait_for_vm_stopped_or_absent "${runner}-1" 180

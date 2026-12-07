@@ -20,6 +20,7 @@ private final class OriginalMethodsRunner: ProcessRunning, @unchecked Sendable {
     }
 }
 
+@Suite(.removesTemporaryFolders)
 struct ProcessRunnerEnvironmentTests {
     private let variable = "SAND_TEST_ENVIRONMENT_VALUE"
 

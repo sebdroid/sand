@@ -1,6 +1,7 @@
 import Testing
 @testable import sand
 
+@Suite(.removesTemporaryFolders)
 struct RunnerPlatformTests {
     @Test func readsUnameOutput() {
         #expect(Runner.runnerPlatform(unameOutput: "Darwin\narm64\n") == "osx-arm64")

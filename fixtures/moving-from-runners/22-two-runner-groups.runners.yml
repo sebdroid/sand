@@ -1,0 +1,7 @@
+runners:
+  - name: lin-a
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner: { type: github, config: { clientId: Iv23liExampleClient0, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: lin-a, runnerGroup: a } }
+  - name: lin-b
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    provisioner: { type: github, config: { clientId: Iv23liExampleClient0, organization: my-org, privateKeyPath: ~/.config/sand/github-app.pem, runnerName: lin-b, runnerGroup: b } }

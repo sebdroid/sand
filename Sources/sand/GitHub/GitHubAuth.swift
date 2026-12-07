@@ -1,9 +1,18 @@
 import Foundation
 import Security
 
-enum GitHubAuthError: Error, Equatable {
+enum GitHubAuthError: LocalizedError, Equatable {
     case invalidPrivateKey(String)
     case signingFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalidPrivateKey(reason):
+            return "invalid GitHub App private key: \(reason)"
+        case let .signingFailed(reason):
+            return "signing the GitHub App token failed: \(reason)"
+        }
+    }
 }
 
 private struct GitHubClaims: Encodable {
@@ -13,22 +22,46 @@ private struct GitHubClaims: Encodable {
 }
 
 protocol GitHubAuthenticating: Sendable {
+    var app: GitHubApp { get }
     func token(now: Date) throws -> String
+    var keyGeneration: Int { get }
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult?
+}
+
+extension GitHubAuthenticating {
+    var keyGeneration: Int { 0 }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        nil
+    }
 }
 
 struct GitHubAuth: GitHubAuthenticating, Sendable {
-    let appId: Int
-    let privateKey: Data
+    let app: GitHubApp
+    let key: GitHubAppKeyHolder
 
-    init(appId: Int, privateKeyPath: String) throws {
-        self.appId = appId
-        self.privateKey = try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
+    init(app: GitHubApp, key: GitHubAppKeyHolder) {
+        self.app = app
+        self.key = key
+    }
+
+    init(app: GitHubApp, privateKeyPath: String) throws {
+        let source = GitHubAppKeySource.file(privateKeyPath)
+        self.init(app: app, key: GitHubAppKeyHolder(source: source, key: try GitHubAppKeyLoader.loadFile(privateKeyPath)))
+    }
+
+    var keyGeneration: Int {
+        key.currentGeneration
+    }
+
+    func reloadKey(rejectedGeneration: Int) async -> GitHubAppKeyReloadResult? {
+        await key.reload(rejectedGeneration: rejectedGeneration)
     }
 
     func token(now: Date = Date()) throws -> String {
         let claims = GitHubClaims(
-            iss: String(appId),
-            iat: Int(now.addingTimeInterval(-10).timeIntervalSince1970),
+            iss: app.description,
+            iat: Int(now.addingTimeInterval(-60).timeIntervalSince1970),
             exp: Int(now.addingTimeInterval(60).timeIntervalSince1970)
         )
         let header = Self.base64URL(Data(#"{"alg":"RS256","typ":"JWT"}"#.utf8))
@@ -37,10 +70,9 @@ struct GitHubAuth: GitHubAuthenticating, Sendable {
         let payload = Self.base64URL(try encoder.encode(claims))
         let signingInput = "\(header).\(payload)"
 
-        let key = try RSAPrivateKeyPEM.secKey(from: privateKey)
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(
-            key,
+            key.current,
             .rsaSignatureMessagePKCS1v15SHA256,
             Data(signingInput.utf8) as CFData,
             &error

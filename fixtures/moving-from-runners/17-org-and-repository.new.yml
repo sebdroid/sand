@@ -1,0 +1,15 @@
+runnerTypes:
+  - { name: mac, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos } }
+  - { name: lin, vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux } }
+x-app: &app { clientId: Iv23liExampleClient0, privateKeyPath: ~/.config/sand/github-app.pem }
+github:
+  - <<: *app
+    name: org
+    organizations: [my-org]
+    offers: [mac]
+    overrides: [{ runnerType: mac, warm: 1 }]
+  - <<: *app
+    name: repo
+    repositories: [my-org/app]
+    offers: [lin]
+    overrides: [{ runnerType: lin, warm: 1 }]

@@ -4,6 +4,7 @@ import Testing
 
 private final class TestBundleLocator {}
 
+@Suite(.removesTemporaryFolders)
 struct SSHAskpassHelperModeTests {
     private func sandExecutable() throws -> String {
         let productsDirectory = Bundle(for: TestBundleLocator.self).bundleURL.deletingLastPathComponent()
