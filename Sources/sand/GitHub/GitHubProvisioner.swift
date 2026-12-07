@@ -66,37 +66,27 @@ struct GitHubProvisioner: Sendable {
         "\(base)-\(String(format: "%05x", Int.random(in: 0..<0x100000)))"
     }
 
-    func script(
-        config: GitHubProvisionerConfig,
-        host: GitHubHost,
-        runnerName: String,
-        runnerToken: String,
-        assembled: Bool = false
-    ) -> [String] {
-        (assembled ? [] : extractCommands)
-            + configureCommands(config: config, host: host, runnerName: runnerName, runnerToken: runnerToken)
-            + [Self.tokenRunCommand]
-    }
-
-    static let tokenRunCommand = "~/actions-runner/run.sh"
+    // VMLifecycle knows the runner's session by this command's first word, so nothing goes in front of it.
+    static let runCommand = "~/actions-runner/run.sh"
+    static let configuredCommand = "echo \"Runner configured, starting ~/actions-runner/run.sh\""
+    static let jitConfigVariable = "ACTIONS_RUNNER_INPUT_JITCONFIG"
+    static let tokenVariable = "ACTIONS_RUNNER_INPUT_TOKEN"
 
     // config.sh registers the runner from inside the VM, so its exit is GitHub's answer to the registration.
-    func configureCommands(config: GitHubProvisionerConfig, host: GitHubHost, runnerName: String, runnerToken: String) -> [String] {
+    func configureCommand(config: GitHubProvisionerConfig, host: GitHubHost, runnerName: String) -> String {
         let labels = labelsString(extraLabels: config.extraLabels)
         let url = host.scopeURL(organization: config.organization, repository: config.repository)
         let runnerGroupArgument = config.runnerGroup.map { " --runnergroup \(Self.shellQuote($0))" } ?? ""
-        return [
-            "~/actions-runner/config.sh --url \(url) --name \(runnerName) --token \(runnerToken) --ephemeral --unattended --replace --labels \(labels)\(runnerGroupArgument)",
-            "echo \"Runner configured, starting ~/actions-runner/run.sh\""
-        ]
+        return "~/actions-runner/config.sh --url \(url) --name \(runnerName) --ephemeral --unattended --replace --labels \(labels)\(runnerGroupArgument)"
     }
 
-    func jitScript(encodedJITConfig: String, assembled: Bool = false) -> [String] {
-        (assembled ? [] : extractCommands) + [runCommand(encodedJITConfig: encodedJITConfig)]
+    // The runner reads an argument it was not given from the variable ACTIONS_RUNNER_INPUT_<name>.
+    static func tokenInput(_ registrationToken: String) -> CommandInput {
+        .exporting([.init(name: tokenVariable, value: registrationToken)])
     }
 
-    func runCommand(encodedJITConfig: String) -> String {
-        "~/actions-runner/run.sh --jitconfig \(Self.shellQuote(encodedJITConfig))"
+    static func jitConfigInput(_ encodedJITConfig: String) -> CommandInput {
+        .exporting([.init(name: jitConfigVariable, value: encodedJITConfig)])
     }
 
     // config.sh adds self-hosted, OS and architecture itself and splits --labels on commas, dropping empty and

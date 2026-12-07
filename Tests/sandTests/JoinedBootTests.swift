@@ -603,7 +603,7 @@ struct JoinedBootTests {
     /// log says when it started and can take lines.
     private func busyListener(_ j: JoinedHarness, log: EventLog) -> FakeListener {
         let listener = FakeListener(log: log)
-        j.guest.onStart("--jitconfig") { listener.handle($0) }
+        j.guest.onStart(GitHubProvisioner.jitConfigVariable) { listener.handle($0) }
         j.host.onTell {
             listener.print(Self.jobEnded)
             listener.end(exitCode: 0)
@@ -724,7 +724,7 @@ struct JoinedBootTests {
         let s = try await shareAndImage()
         let host = FakeVMHost(vmName: "slot", tartHome: s.tartHome)
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
 
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
@@ -772,7 +772,7 @@ struct JoinedBootTests {
         let host = FakeVMHost(vmName: "slot", tartHome: s.tartHome)
         host.endTartRun(stderr: "Error: Operation not supported") { $0.contains("--disk") }
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
 
         try await warmRunner(host: host, cache: s.cache, data: s.data, image: s.image).run()
 
@@ -792,7 +792,7 @@ struct JoinedBootTests {
         let log = EventLog()
         let host = FakeVMHost(vmName: "slot", tracksClones: true, tartHome: s.tartHome, log: log)
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
         host.place("slot", running: true)
         let clone = ToolCacheDisk(detector: GuestOSDetector(tartHome: s.tartHome)).clonePath(vm: "slot", name: "tools", image: s.image)
         try FileManager.default.createDirectory(at: try #require(host.vmDirectory("slot")), withIntermediateDirectories: true)

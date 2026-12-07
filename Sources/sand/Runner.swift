@@ -352,6 +352,7 @@ struct Runner: Sendable {
     // passed on in order.
     private func runListener(
         _ commands: [String],
+        input: CommandInput?,
         ssh: SSHClient,
         healthCheckState: HealthCheckState,
         healthCheckWait: HealthCheckWait,
@@ -360,7 +361,7 @@ struct Runner: Sendable {
     ) async -> ProvisionerSequenceOutcome {
         let ticket = attempt.ticket
         guard observer != nil || drain != nil || listening != nil || ticket != nil else {
-            return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], healthCheckWait: healthCheckWait)
+            return await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], input: input, healthCheckWait: healthCheckWait)
         }
         let stream = RunnerMarkerStream()
         let forwarding = Task { [vmName, iteration, observer, drain] in
@@ -378,7 +379,7 @@ struct Runner: Sendable {
                 }
             }
         }
-        let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, healthCheckWait: healthCheckWait)
+        let outcome = await lifecycle.runCommands(commands, ssh: ssh, healthCheckState: healthCheckState, secrets: [secret], lines: stream.lines, input: input, healthCheckWait: healthCheckWait)
         stream.finish()
         await forwarding.value
         // Every outcome sets the code, so a step that completed before a later one failed leaves no 0 behind.
@@ -649,14 +650,16 @@ struct Runner: Sendable {
                     return await stopForDrain(healthCheckTask, reason: "\(await drain.purpose.name): not registering")
                 }
                 await live.setStore(await leftovers?.record(live.record(vm: name, base: githubConfig.runnerName, guest: guestDetector.guest(for: config.vm), at: Date())))
-                // Three calls, so that each failure counts by its stage: unpacking the runner, the token path's
-                // registration in config.sh, and run.sh.
-                var steps: [(stage: WarmAttempt.Stage, commands: [String])] = install.assembled ? [] : [(.installRunner, provisioner.extractCommands)]
+                // Separate calls, so that each failure counts by its stage: unpacking the runner, the token path's
+                // registration in config.sh, and run.sh. Only config.sh is given the token.
+                var steps: [(stage: WarmAttempt.Stage, commands: [String], input: CommandInput?)] = install.assembled ? [] : [(.installRunner, provisioner.extractCommands, nil)]
                 let secret: String
                 var idLookup: Task<Void, Never>?
                 if let registrationToken {
-                    steps.append((.github, provisioner.configureCommands(config: githubConfig, host: github.host, runnerName: runnerName, runnerToken: registrationToken)))
-                    steps.append((.listen, [GitHubProvisioner.tokenRunCommand]))
+                    let configure = provisioner.configureCommand(config: githubConfig, host: github.host, runnerName: runnerName)
+                    steps.append((.github, [configure], GitHubProvisioner.tokenInput(registrationToken)))
+                    steps.append((.github, [GitHubProvisioner.configuredCommand], nil))
+                    steps.append((.listen, [GitHubProvisioner.runCommand], nil))
                     secret = registrationToken
                     await drain?.registered(name: runnerName, id: nil)
                     if await live.recorded {
@@ -685,7 +688,7 @@ struct Runner: Sendable {
                     }
                     await live.registered(id: runner.id)
                     secret = runner.encodedConfig
-                    steps.append((.listen, [provisioner.runCommand(encodedJITConfig: secret)]))
+                    steps.append((.listen, [GitHubProvisioner.runCommand], GitHubProvisioner.jitConfigInput(secret)))
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await hostDisk?.settle(vmName)
@@ -700,7 +703,7 @@ struct Runner: Sendable {
                 var outcome = ProvisionerSequenceOutcome.completed
                 for step in steps {
                     attempt.enter(step.stage)
-                    outcome = await runListener(step.commands, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait, secret: secret, listening: listening)
+                    outcome = await runListener(step.commands, input: step.input, ssh: ssh, healthCheckState: healthCheckState, healthCheckWait: healthCheckWait, secret: secret, listening: listening)
                     guard case .completed = outcome else {
                         break
                     }

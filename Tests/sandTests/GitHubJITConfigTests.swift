@@ -265,31 +265,6 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
         let labels = GitHubProvisioner.labels(platform: "osx-arm64", extraLabels: ["macos", "", "fast,,xl", "SAND", "Fast", "self-hosted"])
         #expect(labels == ["self-hosted", "macOS", "ARM64", "sand", "fast", "xl"])
     }
-
-    @Test func jitScriptStartsTheRunnerWithTheQuotedConfig() {
-        let script = GitHubProvisioner().jitScript(encodedJITConfig: "eyJhIjoiYiJ9+/=")
-        #expect(script == [
-            "rm -rf ~/actions-runner && mkdir ~/actions-runner",
-            "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
-            "echo \"Runner extracted\"",
-            "~/actions-runner/run.sh --jitconfig 'eyJhIjoiYiJ9+/='"
-        ])
-        let joined = script.joined(separator: "\n")
-        #expect(!joined.contains("config.sh"))
-        #expect(!joined.contains("--token"))
-    }
-
-    @Test func jitScriptQuotesAConfigThatCouldBreakOutOfTheCommand() {
-        let script = GitHubProvisioner().jitScript(encodedJITConfig: "a' $(touch /tmp/x); 'b")
-        #expect(script.last == #"~/actions-runner/run.sh --jitconfig 'a'\'' $(touch /tmp/x); '\''b'"#)
-    }
-
-    @Test func redactingTheScriptHidesTheConfig() {
-        let config = "eyJjcmVkZW50aWFscyI6InNlY3JldCJ9"
-        let redacted = GitHubProvisioner().jitScript(encodedJITConfig: config).map { Runner.redact($0, secrets: [config]) }
-        #expect(!redacted.contains { $0.contains(config) })
-        #expect(redacted.last == "~/actions-runner/run.sh --jitconfig '[REDACTED]'")
-    }
 }
 
 @Suite(.removesTemporaryFolders) struct GitHubJITConfigRegistrationKeyTests {
@@ -384,6 +359,10 @@ private final class StartedCommands: ProcessRunning, @unchecked Sendable {
     }
 
     func start(executable: String, arguments: [String]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: nil, standardInput: nil)
+    }
+
+    func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, lines: OutputLines?, standardInput: StandardInput?) throws -> ProcessHandle {
         if executable == "ssh", let remote = arguments.last {
             let command = remote
                 .dropFirst("/bin/bash -lc '".count)
@@ -391,7 +370,7 @@ private final class StartedCommands: ProcessRunning, @unchecked Sendable {
                 .replacingOccurrences(of: #"'"'"'"#, with: "'")
             lock.withLock { started.append(command) }
         }
-        return try host.start(executable: executable, arguments: arguments)
+        return try host.start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: lines, standardInput: standardInput)
     }
 }
 
@@ -499,7 +478,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
             "echo \"Runner extracted\"",
-            "~/actions-runner/run.sh --jitconfig '\(encodedJITConfig)'"
+            GitHubProvisioner.jitConfigInput(encodedJITConfig).prelude + "~/actions-runner/run.sh"
         ])
         let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
         let body = try jitConfigBody(request)
@@ -525,20 +504,72 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
     @Test func jitConfigNeverReachesTheLog() async throws {
         let api = RecordingGitHubAPI()
         answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
-        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: .jit)
+        let host = FakeVMHost(vmName: "slot")
+        host.onStart(GitHubProvisioner.jitConfigVariable) { [encodedJITConfig] _ in
+            ProcessHandle(waitAsync: { succeeded("runner read \(encodedJITConfig)\n") }, terminate: {})
+        }
+        let fixture = try makeGitHubRunner(host: host, api: api, registration: .jit)
 
         try await fixture.runner.run()
 
         let log = try String(contentsOfFile: fixture.logPath, encoding: .utf8)
-        #expect(log.contains("run.sh --jitconfig '[REDACTED]'"))
+        #expect(log.contains("~/actions-runner/run.sh"))
+        #expect(!log.contains(GitHubProvisioner.jitConfigVariable))
+        #expect(log.contains("runner read [REDACTED]"))
         #expect(!log.contains(encodedJITConfig))
+    }
+
+    @Test(arguments: ["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==", "a' $(touch ~/evaluated); 'b"])
+    func theJITConfigReachesTheRunnerOnStandardInputAndInNoArgument(config: String) async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: config)
+        let host = FakeVMHost(vmName: "slot")
+        let fixture = try makeGitHubRunner(host: host, api: api, registration: .jit)
+
+        try await fixture.runner.run()
+
+        let listen = try #require(host.startedSSHArguments.last { $0.last?.contains("actions-runner/run.sh") == true })
+        // Quoting splits a value with a quote in it, so the check looks past the quotes and backslashes.
+        let unquoted = { (text: String) in text.filter { !"'\"\\".contains($0) } }
+        #expect(!host.startedSSHArguments.contains { $0.contains { unquoted($0).contains(unquoted(config)) } })
+        let input = host.standardInputs.last { $0.remote == listen.last }?.data
+        #expect(input == Data((config + "\n").utf8))
+
+        let guest = try GuestStandIn()
+        _ = try await guest.run(sshArguments: listen, standardInput: input)
+        #expect(guest.seen("run.sh") == .init(arguments: [], jitConfig: config, token: nil))
+        #expect(!guest.exists("evaluated"))
+    }
+
+    @Test func theRegistrationTokenReachesConfigShOnStandardInputAndInNoArgument() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        api.on("GET", "https://api.github.com/orgs/org/actions/runners") { _ in (200, #"{"runners":[]}"#) }
+        let host = FakeVMHost(vmName: "slot")
+        let fixture = try makeGitHubRunner(host: host, api: api, registration: .token)
+
+        try await fixture.runner.run()
+
+        #expect(!host.startedSSHArguments.contains { $0.contains { $0.contains("registration-secret") } })
+        let configure = try #require(host.startedSSHArguments.first { $0.last?.contains("actions-runner/config.sh") == true })
+        #expect(host.standardInputs.map(\.remote) == [configure.last])
+        let input = host.standardInputs.first?.data
+        #expect(input == Data("registration-secret\n".utf8))
+
+        let guest = try GuestStandIn()
+        _ = try await guest.run(sshArguments: configure, standardInput: input)
+        let seen = try #require(guest.seen("config.sh"))
+        #expect(seen.token == "registration-secret")
+        #expect(!seen.arguments.contains("registration-secret"))
+        #expect(!seen.arguments.contains("--token"))
+        #expect(seen.arguments.contains("--unattended"))
     }
 
     @Test func runnerIsDeletedWhenTheVMFailsBeforeTheRunnerStarts() async throws {
         let api = RecordingGitHubAPI()
         answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
         let host = FakeVMHost(vmName: "slot")
-        host.onStart("run.sh --jitconfig") { _ in
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in
             ProcessHandle(waitAsync: { throw sshFailure(exitCode: 255) }, terminate: {})
         }
         let fixture = try makeGitHubRunner(host: host, api: api, registration: .jit)
@@ -566,7 +597,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
             "echo \"Runner extracted\"",
-            "~/actions-runner/config.sh --url https://github.com/org --name \(name) --token registration-secret --ephemeral --unattended --replace --labels sand,fast",
+            GitHubProvisioner.tokenInput("registration-secret").prelude + "~/actions-runner/config.sh --url https://github.com/org --name \(name) --ephemeral --unattended --replace --labels sand,fast",
             "echo \"Runner configured, starting ~/actions-runner/run.sh\"",
             "~/actions-runner/run.sh"
         ])

@@ -402,7 +402,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         let host = FakeVMHost(vmName: "slot", tracksClones: true)
         host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
         let listener = LongRunningCommand()
-        host.onStart("--jitconfig") { _ in listener.handle() }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in listener.handle() }
         let tart = Tart(processRunner: host, logger: quietLogger)
         let coordinator = VMShutdownCoordinator(destroyer: VMDestroyer(tart: tart, logger: quietLogger), logger: quietLogger)
         let control = RunnerControl()
@@ -433,8 +433,8 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
             budget: config.stopAfter.map { RunBudget(limit: $0) }
         )
         let work = Task<Void, Error> { try await runner.run() }
-        try await waitUntil("run.sh") { host.callCount("--jitconfig") > 0 }
-        #expect(host.callCount("--jitconfig") == 1)
+        try await waitUntil("run.sh") { host.callCount(GitHubProvisioner.jitConfigVariable) > 0 }
+        #expect(host.callCount(GitHubProvisioner.jitConfigVariable) == 1)
 
         await Run.stopRunners(work, slots: [WarmSlot(control: control, coordinator: coordinator)])
 
@@ -474,7 +474,7 @@ private struct BusySlot {
         let listener = FakeListener(log: log)
         self.listener = listener
         session.onDelete = { log.append("DELETE \(name) while the session \(listener.ended ? "ended" : "ran")") }
-        host.onStart("--jitconfig", withLines: { _, lines in listener.handle(lines) })
+        host.onStart(GitHubProvisioner.jitConfigVariable, withLines: { _, lines in listener.handle(lines) })
         host.onTart("stop") { [listener] arguments in
             let timeout = arguments.firstIndex(of: "--timeout").map { arguments[$0 + 1] } ?? "none"
             if stopWaitsForDeregistration {
@@ -540,7 +540,7 @@ private struct BusySlot {
     }
 
     func waitForRunSh(job: Bool = true) async throws {
-        try await waitUntil("run.sh on \(host.vmName)") { host.callCount("--jitconfig") == 1 }
+        try await waitUntil("run.sh on \(host.vmName)") { host.callCount(GitHubProvisioner.jitConfigVariable) == 1 }
         if job {
             listener.print("2026-01-01 09:59:00Z: Running job: build")
             try await waitUntil("the job on \(host.vmName)") { await control.sessionHoldsJob }

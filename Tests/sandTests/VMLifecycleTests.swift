@@ -205,7 +205,9 @@ struct VMLifecycleTests {
         let lifecycle = makeLifecycle(host: host, control: RunnerControl(), logger: logger)
         let client = SSHClient(processRunner: host, host: "10.0.0.2", config: .standard, askpassPath: "/usr/bin/true")
 
-        _ = await lifecycle.runCommands(["~/actions-runner/run.sh --jitconfig secret"], ssh: client, healthCheckState: HealthCheckState(), healthCheckWait: .ignored)
+        _ = await lifecycle.runCommands(
+            [GitHubProvisioner.runCommand], ssh: client, healthCheckState: HealthCheckState(), input: GitHubProvisioner.jitConfigInput("secret"), healthCheckWait: .ignored
+        )
 
         if let line {
             #expect(lines.count(line) == 1)

@@ -15,19 +15,32 @@ struct ScriptInput: Sendable {
         secrets.map(\.value)
     }
 
-    // Every value ends with a newline, the last one too, since read fails on a last line without one.
     func commandInput(vm: String, names: [String]) -> CommandInput {
-        var prelude = "export SAND_VM_NAME=\(Self.quoted(vm))\n"
-        for name in names {
-            prelude += "IFS= read -r \(name) || { echo 'sand: secret \(name) did not arrive on standard input' >&2; exit 1; }\nexport \(name)\n"
-        }
         let byName = Dictionary(secrets.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
-        let text = names.map { (byName[$0] ?? "") + "\n" }.joined()
-        return CommandInput(prelude: prelude, standardInput: .data(Data(text.utf8)))
+        let exported = CommandInput.exporting(names.map { Secret(name: $0, value: byName[$0] ?? "") })
+        return CommandInput(prelude: "export SAND_VM_NAME=\(Self.quoted(vm))\n" + exported.prelude, standardInput: exported.standardInput)
     }
 
     static func quoted(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+extension CommandInput {
+    // Every value ends with a newline, the last one too, since read fails on a last line without one. A value that is
+    // not one line fails the command as a missing one does, rather than sending only its first line.
+    static func exporting(_ secrets: [ScriptInput.Secret]) -> CommandInput {
+        if let split = secrets.first(where: { $0.value.unicodeScalars.contains { $0 == "\n" || $0 == "\r" || $0 == "\0" } }) {
+            return CommandInput(
+                prelude: "echo 'sand: secret \(split.name) holds a line break or a NUL byte, so it cannot be sent as one line' >&2; exit 1\n",
+                standardInput: .data(Data())
+            )
+        }
+        let prelude = secrets.map { secret in
+            "IFS= read -r \(secret.name) || { echo 'sand: secret \(secret.name) did not arrive on standard input' >&2; exit 1; }\nexport \(secret.name)\n"
+        }.joined()
+        let text = secrets.map { $0.value + "\n" }.joined()
+        return CommandInput(prelude: prelude, standardInput: .data(Data(text.utf8)))
     }
 }
 

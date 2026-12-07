@@ -78,6 +78,25 @@ struct ScriptSecretsTests {
         #expect(String(describing: error).contains("sand: secret A did not arrive on standard input"))
     }
 
+    @Test(arguments: ["first\nsecond", "first\rsecond", "first\0second"])
+    func aValueThatIsNotOneLineFailsTheCommandWithItsNameAndIsNotSent(value: String) async throws {
+        let input = CommandInput.exporting([.init(name: "A", value: "fine"), .init(name: "B", value: value)])
+        #expect(input.standardInput == .data(Data()))
+        #expect(!input.prelude.contains("first"))
+        let handle = try SystemProcessRunner().start(
+            executable: "/bin/bash", arguments: ["-c", input.prelude + "echo ran"], environment: [:], outputLimit: nil, lines: nil,
+            standardInput: input.standardInput
+        )
+        let error = try #require(await #expect(throws: ProcessRunnerError.self) { try await handle.waitAsync() })
+        guard case let .failed(exitCode, stdout, stderr, _) = error else {
+            Issue.record("unexpected \(error)")
+            return
+        }
+        #expect(exitCode == 1)
+        #expect(stdout.isEmpty)
+        #expect(stderr.contains("sand: secret B holds a line break or a NUL byte"))
+    }
+
     @Test func doctorReadsEachSecretAndPrintsOnlyItsLength() async throws {
         let file = try writeTempFile(contents: "seven-b\n")
         let config = try Config.load(path: writeTempFile(contents: """
