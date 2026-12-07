@@ -170,11 +170,12 @@ struct OnDemandParkTests {
         f.clients[0].setJobs([workJob])
 
         await f.scheduler.step()
-        // One tick, at the next poll: a tick at the moment the first backoff ends could boot once more for the first
-        // server's job, which the scheduler still knows from its last poll.
         try await f.waitFor("failure 1") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == 1 }
         try await f.waitForPhase(Self.od1, nil)
+        // The next tick plans from the last poll, which still lists the first server's job. The recheck stops that
+        // boot before it clones: a clone that fails after its boot was called off is not counted as a failure.
         f.clients[0].setJobs([])
+        f.clients[0].setRecheck(.gone, forJob: workJob.job.id)
         f.clients[1].setJobs([homeJob])
         try await f.advance(.seconds(30))
         try await failVMs(f, backoffs: [20, 40], from: 2)
