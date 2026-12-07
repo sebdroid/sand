@@ -170,7 +170,10 @@ struct OnDemandParkTests {
         f.clients[0].setJobs([workJob])
 
         await f.scheduler.step()
-        try await failVMs(f, backoffs: [10])
+        // One tick, at the next poll: a tick at the moment the first backoff ends could boot once more for the first
+        // server's job, which the scheduler still knows from its last poll.
+        try await f.waitFor("failure 1") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == 1 }
+        try await f.waitForPhase(Self.od1, nil)
         f.clients[0].setJobs([])
         f.clients[1].setJobs([homeJob])
         try await f.advance(.seconds(30))
