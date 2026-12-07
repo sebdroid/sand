@@ -51,17 +51,17 @@ struct KeyCommandSignalTests {
         terminal: Bool = false,
         extraPath: [String] = []
     ) async throws {
-        // sand ends a key command after a minute. A test process held up that long finds sand gone before it has
-        // sent its signals, which says nothing about signals, so that run is made again.
+        // sand ends a key command after a minute. A test process held up that long finds the key command gone, and soon
+        // sand too, before it has sent its signals, which says nothing about signals, so that run is made again.
         for _ in 1...3 {
             if try await signalStopsTheKeyCommand(arguments, signal: signalValue, first: first, firstLogs: firstLogs, logs: logs, terminal: terminal, extraPath: extraPath) {
                 return
             }
         }
-        Issue.record("sand left through its key command's time limit in three runs: the test process was held up each time, or the signal did not stop sand")
+        Issue.record("three runs reached sand's time limit on the key command: the test process was held up each time, or the signal did not stop sand")
     }
 
-    /// False when sand's own time limit on the key command ended the run, and nothing was checked.
+    /// False when the run reached sand's own time limit on the key command, and nothing was checked.
     private func signalStopsTheKeyCommand(
         _ arguments: [String],
         signal signalValue: Int32,
@@ -104,8 +104,10 @@ struct KeyCommandSignalTests {
                 kill(leftover, SIGKILL)
             }
         }
-        func endedByTheKeyCommandsLimit() -> Bool {
-            !process.isRunning && process.terminationStatus == 78 && ContinuousClock.now - started >= .seconds(PrivateKeyCommand.defaultTimeLimit)
+        // sand ends the key command at its limit and exits a moment later, so the limit is read from the clock: the
+        // key command can be gone while sand still runs.
+        func reachedTheKeyCommandsLimit() -> Bool {
+            ContinuousClock.now - started >= .seconds(PrivateKeyCommand.defaultTimeLimit)
         }
         let request = StopRequest(directory: directory.appendingPathComponent(".local/state/sand"))
         let sleepPid = try await readPid(pidFile)
@@ -118,20 +120,22 @@ struct KeyCommandSignalTests {
         }
         if let firstLogs {
             try await waitUntil("the line after the first signal", every: .milliseconds(10)) { logged(firstLogs) || !process.isRunning }
-            if endedByTheKeyCommandsLimit() {
+            let holdsTheLine = logged(firstLogs), running = process.isRunning, keyCommandRuns = kill(sleepPid, 0) == 0
+            let requested = request.exists
+            if reachedTheKeyCommandsLimit() {
                 return false
             }
-            #expect(logged(firstLogs), "the log does not hold: \(firstLogs)")
-            #expect(process.isRunning)
-            #expect(kill(sleepPid, 0) == 0, "the first signal stopped the key command")
+            #expect(holdsTheLine, "the log does not hold: \(firstLogs)")
+            #expect(running)
+            #expect(keyCommandRuns, "the first signal stopped the key command")
             if terminal {
-                #expect(request.exists)
+                #expect(requested)
             }
         }
         kill(process.processIdentifier, signalValue)
 
         try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
-        if endedByTheKeyCommandsLimit() {
+        if reachedTheKeyCommandsLimit() {
             return false
         }
         #expect(process.terminationReason == .exit)
