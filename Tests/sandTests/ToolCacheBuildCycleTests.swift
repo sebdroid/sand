@@ -323,6 +323,25 @@ extension CycleRig {
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(5)))
 struct ToolCacheBuildCycleTests {
+    // MARK: The download line
+
+    @Test func theDownloadLineCountsTheFilesAndTheirKnownSizes() async throws {
+        let rig = try CycleRig()
+        _ = try await rig.cycle().prepare(previous: nil)
+        #expect(rig.lines.count("[info] host.slot tool cache build: downloading 6 files (0.0 GB and 4 not known yet), 0 already on disk") == 1)
+    }
+
+    @Test(arguments: [
+        ([nil] as [Int64?], 0, "downloading 1 file (size not known yet), 0 already on disk"),
+        ([nil, nil], 1, "downloading 2 files (sizes not known yet), 1 already on disk"),
+        ([1_700_000_000], 0, "downloading 1 file (1.7 GB), 0 already on disk"),
+        ([1_700_000_000, nil, 300_000_000], 2, "downloading 3 files (2.0 GB and 1 not known yet), 2 already on disk"),
+        ([], 3, "downloading 0 files (0.0 GB), 3 already on disk"),
+    ])
+    func theDownloadLineShowsNoLimitAsASize(sizes: [Int64?], kept: Int, line: String) {
+        #expect(ToolCacheBuildCycle.downloadLine(sizes, kept: kept) == line)
+    }
+
     // MARK: A whole build
 
     @Test func aBuildClonesBootsFillsShutsDownAndRenamesTheImageIntoPlace() async throws {

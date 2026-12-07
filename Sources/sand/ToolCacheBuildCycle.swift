@@ -338,7 +338,7 @@ struct ToolCacheBuildCycle: Sendable {
         } catch {
             throw ToolCacheBuildFailure(step: "download", reason: "cannot make \(target.files.downloads.path): \(fileErrorReason(error))")
         }
-        log(.info, "downloading \(pending.count) files (\(Self.gigabytes(pendingBytes))), \(items.count - pending.count) already on disk")
+        log(.info, Self.downloadLine(pending.map { $0.expectedBytes(plan) }, kept: items.count - pending.count))
         var verified: [String: ToolCacheDownloads.Verified] = [:]
         for item in items {
             do {
@@ -653,6 +653,15 @@ struct ToolCacheBuildCycle: Sendable {
 
     static func gigabytes(_ bytes: Int64) -> String {
         String(format: "%.1f GB", Double(bytes) / 1e9)
+    }
+
+    // A size not known before the download counts toward the space check as limits.unknownSize, which is no size to show.
+    static func downloadLine(_ sizes: [Int64?], kept: Int) -> String {
+        let known = sizes.compactMap { $0 }
+        let unknown = sizes.count - known.count
+        let total = gigabytes(known.reduce(0, +))
+        let size = unknown == 0 ? total : known.isEmpty ? "\(unknown == 1 ? "size" : "sizes") not known yet" : "\(total) and \(unknown) not known yet"
+        return "downloading \(sizes.count) \(sizes.count == 1 ? "file" : "files") (\(size)), \(kept) already on disk"
     }
 
     // What the volume holds, from the sizes the finish step reported in KB.
