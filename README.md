@@ -120,7 +120,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/sand.yml`. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
-| Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, and the tool cache build locks and failed attempts | `~/.local/state/sand/` |
+| Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, what sand learned about each image, the tool cache build locks and failed attempts, and whether this Mac can suspend a builder | `~/.local/state/sand/` |
 | Actions runner downloads | `~/.cache/sand/actions-runner`, or the folder `host.caches.runner` names |
 | The tool cache images that sand builds, their `.lock.json` and their downloads | `~/.cache/sand/tool-cache/<name>/`, or `host.caches.tools` |
 | VMs and images | `~/.tart`, which is Tart's own folder |
@@ -390,7 +390,7 @@ host:
 | `host.memory.reserve` | Memory kept back on top of what macOS and other apps use now. | `2GB` |
 | `host.memory.liveCheck` | Which boots check what macOS and other apps use now: `all`, `onDemand` or `off`. | `all` |
 | `host.cores.use`, `host.cores.reserve` | The same for cores, as whole numbers or shares. | None |
-| `host.disk.use` | The most disk sand's images, VMs and caches take. | None |
+| `host.disk.use` | The most disk sand's images, VMs and caches take. A Linux VM's tool caches are not counted yet. | None |
 | `host.disk.reserve` | Free space that sand boots and pulls nothing below. | `5GB` |
 
 A memory GB is 1024 MiB, as in `ramGb`, and a disk GB is 1000 MB, as in `diskSizeGb`. `host.memory: unlimited` turns the limit off, and `unlimited` does the same for cores and disk. With the defaults, a 24 GB Mac runs two macOS guests of 8 GB but not a 4 GB Linux guest beside them, and a 16 GB Mac runs one. `sand doctor` shows how many of each type fit. To choose the limits, read [Sizing runners and hosts](docs/sizing.md#host-limits).
@@ -413,14 +413,14 @@ host:
 
 #### Sharing the unpacked runner
 
-By default, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder, instead of copying the archive in and unpacking it there, so the runner starts listening sooner. `vm.runnerCache` sets it for a runner type:
+By default, sand unpacks each runner version once on the Mac and gives each VM the unpacked runner as a read-only shared folder on a mount tag of its own, instead of copying the archive in and unpacking it there, so the runner starts listening sooner. `vm.runnerCache` sets it for a runner type:
 
 ```yaml
 vm:
   runnerCache: linked   # linked (the default), copy or false
 ```
 
-With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. With `false`, the Mac keeps no runner for that type: each VM downloads it from github.com and checks it against the SHA-256 digest sand looked up, so guests must reach github.com and release-assets.githubusercontent.com. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. If a guest cannot mount the runner cache, sand uses the shared folder on the default tag or copies the runner in, and remembers that for the image until the image changes. A VM with a writable `vm.mounts` folder gets the copy rather than the default tag. Each such line in the log starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes the mount, the fallback and what testing measured.
+With `copy`, sand copies the archive into each VM over `scp` and unpacks it there. With `false`, the Mac keeps no runner for that type: each VM downloads it from github.com and checks it against the SHA-256 digest sand looked up, so guests must reach github.com and release-assets.githubusercontent.com. The share needs `vm.guest`, or an image that is already pulled, so that sand knows the guest before it boots, and a Linux guest also needs passwordless `sudo`. If a guest cannot mount the runner cache, sand uses the shared folder on the default tag or copies the runner in, and after two boots in a row fail the same way because of the image, remembers that for a week or until the image or sand changes. A VM with a writable `vm.mounts` folder gets the copy rather than the default tag. Each such line in the log starts with `runner cache:`. [How sand works](docs/how-sand-works.md#sharing-the-unpacked-runner) describes the mount, the fallback and what testing measured.
 
 ### SSH host keys and logins
 
@@ -503,7 +503,9 @@ In a macOS guest, the folder appears under `/Volumes/My Shared Files/<name>`. A 
 
 ### Caching
 
-Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. Tools are different: every VM starts with an empty tool cache, so `setup-node`, `setup-python` and the like download their tool on every job. To avoid that, share a folder of tools read-only and copy it in before the runner starts:
+Dependency caching with `actions/cache`, or with the `cache:` input of the setup actions, works on sand runners as it does anywhere else. sand keeps two caches. The [runner cache](#runner-download-and-cache) is the Actions runner itself, which every VM takes unless you turn it off. A tool cache is a disk image of the tools and action archives that jobs set up, either GitHub's list, built in as `github`, or one you define. sand builds it while the Mac is idle and gives each VM its own copy-on-write clone. Each runner type takes the tool caches its `vm.toolCaches` lists, or `github` when it sets no list.
+
+Where you would rather share a folder of tools yourself, mount it read-only and copy it in before the runner starts:
 
 ```yaml
 runnerTypes:
@@ -527,7 +529,7 @@ github:
 
 #### Tool cache disk
 
-A tool cache disk gives every VM the tools and action archives that GitHub puts on its own runners, without that copy: one image for macOS VMs, and one for each Ubuntu version your Linux VMs run. Tool caches are defined once under `toolCaches`, keyed by name, and a runner type takes them with `vm.toolCaches`. sand builds the disk image, clones it for each VM, and links what is on it into the guest's tool cache before the job starts, so the setup actions find their tools there:
+Tool caches are defined once under `toolCaches`, keyed by name, and a runner type takes them with `vm.toolCaches`. Each has one image for macOS VMs and one for each Ubuntu version your Linux VMs run, and sand links what is on a VM's copy into its tool cache before the job. The built-in `github` holds the tools and action archives that GitHub puts on its own runners:
 
 ```yaml
 toolCaches:
@@ -540,7 +542,26 @@ defaults:
     toolCaches: [github]
 ```
 
-sand builds a cache only while the Mac is idle: once for 5 minutes no queued job that sand could boot a VM for could take a free macOS slot, no macOS VM is coming up and no other build runs, and only in a slot that no VM holds and no warm runner is owed. A Linux image's build looks at Linux jobs and VMs instead, and needs room in the host budget rather than a slot. The host limits count the builder as a VM of the runner type it boots from, and a build waits while the disk of `host.caches.tools` lacks room for what it writes plus 10 GB. Apart from the case of `steps` and `script` below, a running build is never ended for a job. When a job needs its place, sand suspends the build if this Mac has shown it can for that kind of builder, and resumes it once the Mac is idle again, or stops a macOS build part way when Apple's limit still refuses the job's VM; otherwise the job waits for the build to end, at most the cache's `buildTimeout` (90 minutes by default), so on a busy Mac you may lower it. A download does not survive a pause, so while a cache's `steps` or `script` run, sand suspends the build only at a moment when they hold no network connection, and when none comes within a minute it stops the build part way, to start again later from an empty image; `sand prepare`, run while sand is stopped, builds such a cache with no job in the way. A build may be suspended as often as jobs need its place, and one suspended for more than 24 hours in all is ended and tried again later. After a resume, sand finds the builder at its address again, which can take up to a minute on softnet, sets the clock from the Mac's, and checks the shared folder before the build goes on. Builder images need passwordless sudo for this. If your warm runners hold both macOS slots, or leave a Linux builder no memory or cores in the host budget, sand cannot build that image while it serves, and says so. VMs that boot before the image exists run without it. Delete the image to have sand build it again. The builder needs HTTPS to pypi.org and files.pythonhosted.org for pip. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `steps`, `script` or by hand, that some repository using the runners may not see. For a tool GitHub publishes no build for, such as Java, .NET or the Android SDK, fill a cache with its setup action, written as in a workflow: `steps: [{ uses: actions/setup-dotnet@v6.1.0, with: { dotnet-version: 8.0.x } }]`, or with a `script`. sand runs JavaScript actions only, with the runner's own Node, and never in a job; pin a 40-hex sha to keep an action fixed. What the steps add to PATH or the environment while building never reaches a job: sand prints what they asked for after each build and suggests lines for tool locations such as `DOTNET_ROOT`. The `script` runs after the steps, with what they added. A token in `host.caches.dotComTokenPath` reaches builder VMs that run steps, so use a fine-grained token with no permissions, and since every action of a build runs as one user with sudo, keep in one cache only steps you trust alike. A VM that takes several caches gets a clone of each, and when two hold the same tool version the image's own wins, then the cache listed first. A cache gives jobs only the tool versions its build recorded, the `env` you write for it and the `commands` you name in it, which sand adds at the end of PATH. With a cache disk attached, Tart's guest agent no longer grows a macOS guest's own disk, so sand does it before the job, which needs passwordless sudo in the image; the default `github` cache is left off images without it. A Linux VM gets a cache only once a boot of its image has shown Ubuntu with passwordless sudo, which mounting the clone needs, and its builder formats the disk only after proving it is the empty file sand made for that build. `sand validate` and `sand doctor` say which Ubuntu image each Linux type takes, or why it boots without one.
+Write `github: false` under `toolCaches` to turn the built-in off. A cache of your own is built the same way, from the Python, Node, Go and Ruby versions in `tools.add` and the actions in `actions.add`. It starts empty, so it holds only what you list.
+
+sand builds a cache only while the Mac is idle, and never in a warm runner's place. Apart from the case of `steps` and `script` below, a running build is never ended for a job. When a job needs its place, sand suspends the build if this Mac has shown it can for that kind of builder, and resumes it once the Mac is idle again, or stops a macOS build part way when Apple's limit still refuses the job's VM (a cache with `steps` or a `script` then starts again from an empty image); otherwise the job waits for the build to end, at most the cache's `buildTimeout` (90 minutes by default), so on a busy Mac you may lower it. A build may be suspended as often as jobs need its place, and one suspended for more than 24 hours in all is ended and tried again later. Suspending a builder needs passwordless sudo in its image, which sand uses after a resume to check its address, clock and shared folder. If your warm runners hold both macOS slots, or leave a Linux builder no memory or cores in the host budget, sand cannot build that image while it serves, and says so: stop sand, run `sand prepare` and start sand again. VMs that boot before the image exists run without it. Delete the image to have sand build it again. A job writes only to its own VM's clone, so no job can change what the next one gets, but every job can read the whole image, so put nothing there, through `actions.add`, `steps`, `script` or by hand, that some repository using the runners may not see.
+
+For a tool GitHub publishes no build for, such as Java, .NET or the Android SDK, fill a cache with its setup action, written as in a workflow, or with a `script`. sand runs JavaScript actions only, with the runner's own Node, and never in a job; pin a 40-hex sha to keep an action fixed. Use `tools` for Python and Ruby on macOS: their setup actions install outside the cache. A cache for .NET, where `${volume}` is the cache's mount point:
+
+```yaml
+toolCaches:
+  dotnet:
+    steps: [{ uses: actions/setup-dotnet@v6.1.0, with: { dotnet-version: 8.0.x } }]
+    env: { DOTNET_INSTALL_DIR: "${volume}/dotnet", DOTNET_CHECK_LATEST: "false" }
+    commands: { dotnet: "${volume}/dotnet/dotnet" }
+defaults:
+  vm:
+    toolCaches: [github, dotnet]
+```
+
+A job's own `setup-dotnet` step then finds the SDK there and skips the download. What the steps add to PATH or the environment while building never reaches a job: sand prints what they asked for after each build and suggests lines for tool locations such as `DOTNET_ROOT`. The `script` runs after the steps, with what they added. sand then seals the image in a fresh builder that runs neither and is never suspended: a job that needs its place stops it, and the next build seals the image again without running them. A download does not survive a pause, so while the steps or script run, sand suspends the build only at a moment when they hold no network connection, and after a minute without one stops it part way, to start again from an empty image. `sand prepare` builds such a cache with no job in the way. A token in `host.caches.dotComTokenPath` reaches builder VMs that run steps, so use a fine-grained token with no permissions, and since every action of a build runs as one user with sudo, keep in one cache only steps you trust alike.
+
+A VM that takes several caches gets a clone of each, and when two hold the same tool version the guest image's own wins, then the cache listed first, so list a cache you trust less after the others. A cache gives jobs only the tool versions its build recorded, the `env` you write for it and the `commands` you name in it, which sand adds at the end of PATH, so a program the image already has wins. A cache's `env` cannot set names that change how the runner, shells or programs start, such as `NODE_OPTIONS`, `BASH_ENV` or `DYLD_*`, and proxy and certificate names get a warning. With a cache attached, sand grows a macOS guest's disk before the job in place of Tart's agent, which needs passwordless sudo in the image; the default `github` cache is left off images without it, or whose disk cannot grow. A Linux VM gets a cache, mounted at `/mnt/sand-tool-cache/<name>`, only once a boot of its image has shown Ubuntu with passwordless sudo, which the mount needs. `sand validate` and `sand doctor` say which Ubuntu image each Linux type takes, or why it boots without one.
 
 If you would rather make the image yourself for macOS VMs, set a cache's `image` to its path on the same volume as `~/.tart`, and sand uses it as it is. [How sand works](docs/how-sand-works.md#the-tool-cache-disk) has every key and how to make an image by hand.
 
