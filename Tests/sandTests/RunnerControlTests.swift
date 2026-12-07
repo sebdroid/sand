@@ -58,7 +58,7 @@ private let jobEndedLine = "2026-01-01 10:00:00Z: Job build completed with resul
 
 private func started(_ control: RunnerControl, host: TellHost, jobSeen: Bool = true) async throws -> (RunnerSession, ProcessHandle) {
     let session = RunnerSession(ssh: SSHClient(processRunner: host, host: "10.0.0.7", config: Config.SSH(user: "runner", password: "secret", port: 2222)))
-    let handle = try session.ssh.start(command: "~/actions-runner/run.sh --jitconfig 'x'", lines: session.lines(forwardingTo: nil))
+    let handle = try session.ssh.start(command: GitHubProvisioner.runCommand, lines: session.lines(forwardingTo: nil))
     await control.startSession(session, handle: handle)
     if jobSeen {
         session.sawJob()

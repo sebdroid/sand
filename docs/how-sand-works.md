@@ -114,6 +114,8 @@ By default, each VM registers a single-use just-in-time runner, so the VM never 
 
 A `github` entry whose routes all keep their VMs warm can set `registration: token` instead. Its VMs then register with `config.sh` and a reusable registration token, and `sand validate` warns about it. A route that boots VMs on demand needs the default, `jit`. An `overrides` line can set `registration` for its own VMs: `token` on a line that keeps every VM warm, so that a runner that registers with a token can sit beside an on-demand type of the same entry and App, or `jit` on a line of an entry set to `token`. The entry's rule then counts only the routes whose line sets no `registration`.
 
+Either way, the registration reaches the runner as a `script` entry's secrets reach its command: over the standard input of `ssh` into `ACTIONS_RUNNER_INPUT_JITCONFIG` for `run.sh`, or `ACTIONS_RUNNER_INPUT_TOKEN` for `config.sh`. Neither the JIT config nor the token appears in a command line on the Mac or in the guest.
+
 `runnerGroup` applies only to runners that register in an organization. `sand validate` refuses it on a `github` entry or `overrides` line that covers only repositories. In an entry or line that covers both, the repository runners join each repository's default group. An organization's default group is open to every private repository in the organization unless an owner restricts it, and public repositories are left out by default.
 
 ## GitHub Enterprise
@@ -501,6 +503,7 @@ To replace the image later, prepare the new one next to it and move it over the 
 | A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
 | By default, only private repositories can use the runners in a runner group | [Managing access to self-hosted runners using groups](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) |
 | The runner takes its root folder from where its `bin` folder really is | [actions/runner, `HostContext.cs`](https://github.com/actions/runner/blob/main/src/Runner.Common/HostContext.cs) |
+| The runner reads an argument it was not given from `ACTIONS_RUNNER_INPUT_<name>` | [actions/runner, `CommandSettings.cs`](https://github.com/actions/runner/blob/main/src/Runner.Listener/CommandSettings.cs) |
 | Tart passes `ro` on to the shared directory, reads `:` in `--dir` as a separator, and lets a later folder of the same name replace an earlier one | [Tart 2.42.0, `Run.swift`](https://github.com/openai/tart/blob/2.42.0/Sources/tart/Commands/Run.swift) |
 | The guest agent logs the command line of everything it runs | [tart-guest-agent, `exec.go`](https://github.com/openai/tart-guest-agent/blob/main/internal/rpc/exec.go) |
 | Tart 2.27.3 stopped ending every `tart exec` call after one second | [Tart 2.27.3 release](https://github.com/openai/tart/releases/tag/2.27.3) |

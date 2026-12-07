@@ -91,7 +91,7 @@ struct RunnerObserverTests {
     }
 
     private func runShPrintsBothMarkers(_ host: FakeVMHost, exitCode: Int32 = 0) {
-        host.onStart("--jitconfig", withLines: { _, lines in
+        host.onStart(GitHubProvisioner.jitConfigVariable, withLines: { _, lines in
             ProcessHandle(
                 waitAsync: {
                     lines?.onLine("2026-01-01 10:00:00Z: Listening for Jobs")
@@ -125,7 +125,7 @@ struct RunnerObserverTests {
 
     @Test func aRunShThatEndsWithoutAJobFinishesWithItsExitCode() async throws {
         let host = FakeVMHost(vmName: "slot")
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { throw sshFailure(exitCode: 3) }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { throw sshFailure(exitCode: 3) }, terminate: {}) }
         let observer = PhaseLog()
 
         #expect(await firstFailure(try runner(host: host, observer: observer, stopAfter: 1)) == "run.sh: exit 3 before Listening for Jobs")
@@ -185,9 +185,9 @@ struct RunnerObserverTests {
         let host = FakeVMHost(vmName: "slot")
         let control = RunnerControl()
         let listener = FakeListener(log: EventLog())
-        host.onStart("--jitconfig", withLines: { _, lines in listener.handle(lines) })
+        host.onStart(GitHubProvisioner.jitConfigVariable, withLines: { _, lines in listener.handle(lines) })
         let work = Task { try await runner(host: host, observer: nil, stopAfter: 1, control: control).run() }
-        try await waitUntil("run.sh") { host.callCount("--jitconfig") == 1 }
+        try await waitUntil("run.sh") { host.callCount(GitHubProvisioner.jitConfigVariable) == 1 }
 
         listener.print("Running job: build")
         try await waitUntil("the job seen") { await control.holdForStop() }

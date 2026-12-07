@@ -54,8 +54,8 @@ enum HealthCheckWait: Sendable {
     case ignored
 }
 
-// What a script entry's command gets before it runs: a prelude that exports its environment, which the log leaves
-// out, and the standard input the prelude reads the secrets from.
+// What a script entry's command or the runner gets before it runs: a prelude that exports its environment, which the
+// log leaves out, and the standard input the prelude reads the secrets from.
 struct CommandInput: Sendable {
     let prelude: String
     let standardInput: StandardInput

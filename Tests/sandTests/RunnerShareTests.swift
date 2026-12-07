@@ -10,6 +10,9 @@ struct RunnerShareTests {
     private static let linux = "Linux\naarch64\n"
     private static let copied = "admin@10.0.0.2:actions-runner.tar.gz"
     private static let unpacked = "/bin/bash -lc 'tar xzf ~/actions-runner.tar.gz -C ~/actions-runner'"
+    // The registration reaches run.sh on standard input, so the command line holds only the lines that read it.
+    private static let listen = #"/bin/bash -lc 'IFS= read -r ACTIONS_RUNNER_INPUT_JITCONFIG || { echo '"'"'sand: secret ACTIONS_RUNNER_INPUT_JITCONFIG did not arrive on standard input'"'"' >&2; exit 1; }"#
+        + "\nexport ACTIONS_RUNNER_INPUT_JITCONFIG\n~/actions-runner/run.sh'"
 
     private func bothArchives() async throws -> URL {
         try await runnerArchiveCache(in: try TemporaryFolders.make("cache"), platforms: ["osx-arm64", "linux-arm64"])
@@ -32,7 +35,7 @@ struct RunnerShareTests {
         let remote = host.remoteCommands
         #expect(remote.contains(Self.copied), sourceLocation: sourceLocation)
         #expect(remote.contains(Self.unpacked), sourceLocation: sourceLocation)
-        #expect(remote.last?.contains("run.sh --jitconfig") == true, sourceLocation: sourceLocation)
+        #expect(remote.last == Self.listen, sourceLocation: sourceLocation)
     }
 
     @Test func theCopyChangesNoCommand() async throws {
@@ -48,7 +51,7 @@ struct RunnerShareTests {
             "/bin/bash -lc 'rm -rf ~/actions-runner && mkdir ~/actions-runner'",
             "/bin/bash -lc 'tar xzf ~/actions-runner.tar.gz -C ~/actions-runner'",
             #"/bin/bash -lc 'echo "Runner extracted"'"#,
-            #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
+            Self.listen
         ])
     }
 
@@ -464,7 +467,7 @@ struct RunnerShareTests {
             "/bin/bash -lc 'true'",
             "/bin/bash -lc 'uname -s; uname -m'",
             "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'",
-            #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
+            Self.listen
         ])
         #expect(lines.count("runner 2.330.0 shared read-only with \(Self.vm) from \(try treePath(cache, platform: "osx-arm64")) (own tag)") == 1)
         #expect(lines.count("VM \(Self.vm) runner linked from the runner cache (own tag) in ") == 1)
@@ -474,14 +477,14 @@ struct RunnerShareTests {
     @Test func aWarmRunnerWithAnAssembledRunnerSkipsTheExtract() async throws {
         let host = FakeVMHost(vmName: "slot")
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
 
         try await warmRunner(host: host, cache: try await bothArchives(), share: true).run()
 
         #expect(host.tartRunArguments.first?.last?.hasSuffix(":ro,tag=sand-actions-runner") == true)
         #expect(Array(host.remoteCommands.suffix(2)) == [
             "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'",
-            #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
+            Self.listen
         ])
         #expect(!host.remoteCommands.contains(Self.copied))
         #expect(!host.remoteCommands.contains(Self.unpacked))
@@ -490,7 +493,7 @@ struct RunnerShareTests {
     @Test func aWarmRunnerWithTheKeyOffCopiesAsBefore() async throws {
         let host = FakeVMHost(vmName: "slot")
         host.onExec("uname -s") { _ in succeeded(Self.macOS) }
-        host.onStart("--jitconfig") { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
+        host.onStart(GitHubProvisioner.jitConfigVariable) { _ in ProcessHandle(waitAsync: { succeeded() }, terminate: {}) }
 
         try await warmRunner(host: host, cache: try await bothArchives(), share: nil).run()
 
@@ -501,7 +504,7 @@ struct RunnerShareTests {
             "/bin/bash -lc 'rm -rf ~/actions-runner && mkdir ~/actions-runner'",
             "/bin/bash -lc 'tar xzf ~/actions-runner.tar.gz -C ~/actions-runner'",
             #"/bin/bash -lc 'echo "Runner extracted"'"#,
-            #"/bin/bash -lc '~/actions-runner/run.sh --jitconfig '"'"'jit-config-secret'"'"''"#
+            Self.listen
         ])
     }
 

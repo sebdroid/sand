@@ -174,11 +174,12 @@ struct OnDemandRunner: Sendable {
             }
         }
         let outcome = await lifecycle.runCommands(
-            [provisioner.runCommand(encodedJITConfig: runner.encodedConfig)],
+            [GitHubProvisioner.runCommand],
             ssh: ssh,
             healthCheckState: healthCheckState,
             secrets: [runner.encodedConfig],
             lines: stream.lines,
+            input: GitHubProvisioner.jitConfigInput(runner.encodedConfig),
             healthCheckWait: .ignored
         )
         stream.finish()
