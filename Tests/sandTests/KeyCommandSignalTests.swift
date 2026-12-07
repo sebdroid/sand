@@ -51,6 +51,26 @@ struct KeyCommandSignalTests {
         terminal: Bool = false,
         extraPath: [String] = []
     ) async throws {
+        // sand ends a key command after a minute. A test process held up that long finds sand gone before it has
+        // sent its signals, which says nothing about signals, so that run is made again.
+        for _ in 1...3 {
+            if try await signalStopsTheKeyCommand(arguments, signal: signalValue, first: first, firstLogs: firstLogs, logs: logs, terminal: terminal, extraPath: extraPath) {
+                return
+            }
+        }
+        Issue.record("sand left through its key command's time limit in three runs: the test process was held up each time, or the signal did not stop sand")
+    }
+
+    /// False when sand's own time limit on the key command ended the run, and nothing was checked.
+    private func signalStopsTheKeyCommand(
+        _ arguments: [String],
+        signal signalValue: Int32,
+        first: Int32?,
+        firstLogs: String?,
+        logs: String?,
+        terminal: Bool,
+        extraPath: [String]
+    ) async throws -> Bool {
         let directory = try TemporaryFolders.make("key-signal")
         let pidFile = directory.appendingPathComponent("sleep.pid")
         let log = directory.appendingPathComponent("sand.log")
@@ -73,6 +93,7 @@ struct KeyCommandSignalTests {
         if let pty {
             process.standardInput = pty.secondary
         }
+        let started = ContinuousClock.now
         try process.run()
         var leftover: pid_t?
         defer {
@@ -82,6 +103,9 @@ struct KeyCommandSignalTests {
             if let leftover {
                 kill(leftover, SIGKILL)
             }
+        }
+        func endedByTheKeyCommandsLimit() -> Bool {
+            !process.isRunning && process.terminationStatus == 78 && ContinuousClock.now - started >= .seconds(PrivateKeyCommand.defaultTimeLimit)
         }
         let request = StopRequest(directory: directory.appendingPathComponent(".local/state/sand"))
         let sleepPid = try await readPid(pidFile)
@@ -93,7 +117,11 @@ struct KeyCommandSignalTests {
             kill(process.processIdentifier, first)
         }
         if let firstLogs {
-            try await waitUntil("the line after the first signal", every: .milliseconds(10)) { logged(firstLogs) }
+            try await waitUntil("the line after the first signal", every: .milliseconds(10)) { logged(firstLogs) || !process.isRunning }
+            if endedByTheKeyCommandsLimit() {
+                return false
+            }
+            #expect(logged(firstLogs), "the log does not hold: \(firstLogs)")
             #expect(process.isRunning)
             #expect(kill(sleepPid, 0) == 0, "the first signal stopped the key command")
             if terminal {
@@ -103,6 +131,9 @@ struct KeyCommandSignalTests {
         kill(process.processIdentifier, signalValue)
 
         try await waitUntil("sand to exit", every: .milliseconds(10)) { !process.isRunning }
+        if endedByTheKeyCommandsLimit() {
+            return false
+        }
         #expect(process.terminationReason == .exit)
         #expect(process.terminationStatus == 128 + signalValue)
         if let logs {
@@ -117,6 +148,7 @@ struct KeyCommandSignalTests {
         if gone {
             leftover = nil
         }
+        return true
     }
 
     // sand run checks that tart, ssh and scp exist before it loads the key, and loads the key before it calls any of them.
