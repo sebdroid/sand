@@ -516,7 +516,7 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(try Script("sand-host-bootstrap.sh").body(of: "phase_install"), ["check_install_options", "install_with_brew"]))
     }
 
-    static let brewFunctions = ["as_brew", "brew_installed", "trust_taps", "brew_left_all_in_place", "install_with_brew"]
+    static let brewFunctions = ["as_brew", "brew_installed", "trust_taps", "brew_left_all_in_place", "unlink_versioned_sand", "install_with_brew"]
     static let trustCalls = ["tap openai/tools", "trust openai/tools", "tap sebdroid/tap", "trust sebdroid/tap"]
 
     // Every brew call as the shell saw it, without the sudo and env in front, which each one must have, as the user that
@@ -533,8 +533,9 @@ struct HostSetupFilesTests {
     // does. installed lists the formulae whose command is in place, linked into bin unless $dir/unlinked exists, and an
     // install puts in place each one it names, and with sand's formula tart and softnet too, then fails when
     // $dir/fail-after names its command. With upgrade every formula starts outdated; an upgrade leaves outdated only what
-    // $dir/upgrade-leaves lists, and outdated prints that and fails. A call that is not brew's is codesign's, which it
-    // records and finds Tart's signature valid unless $dir/unsigned exists.
+    // $dir/upgrade-leaves lists, and outdated prints that and fails. unlink removes Homebrew's bin/sand when it leads to
+    // the formula's opt path. A call that is not brew's is codesign's, which it records and finds Tart's signature valid
+    // unless $dir/unsigned exists.
     static func brewSetup(version: String = "", upgrade: Bool = false, installed: [String] = [], owner: String? = nil, tap: String = "sebdroid/tap") throws -> String {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let formula = try #require(bootstrap.lines.first { $0.hasPrefix("sand_formula=") })
@@ -563,11 +564,12 @@ struct HostSetupFilesTests {
               local i=${argv[(Ie)$brew]} name
               case ${argv[i+1]} in
                 (install)
-                  for name in ${argv[i+2,-1]}; do
+                  for name in ${argv[i+2,-1]:#-*}; do
                     place ${name:t}
                     [[ ${name:t} != sand* ]] || { place tart; place softnet; }
                   done
                   ;;
+                (unlink) [[ ! $brew_prefix/bin/sand -ef $brew_prefix/opt/${argv[i+2]}/bin/sand ]] || command rm $brew_prefix/bin/sand ;;
                 (upgrade) if [[ -f $dir/upgrade-leaves ]]; then command mv $dir/upgrade-leaves $dir/outdated; else command rm -f $dir/outdated; fi ;;
                 (outdated) [[ ! -f $dir/outdated ]] || { print -r -- "$(<$dir/outdated)"; return 1; } ;;
               esac
@@ -599,12 +601,12 @@ struct HostSetupFilesTests {
         let version = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["sand", "tart", "softnet"]),
                                                   call: "install_with_brew; print -r -- $sand_target")
         #expect(version.status == 0, "\(version.output)")
-        #expect(Self.brewCalls(version) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+        #expect(Self.brewCalls(version) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
         #expect(version.output.hasSuffix("\(version.folder.path)/homebrew/opt/sand@1.2.3/bin/sand\n"), "\(version.output)")
 
         let clean = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3"), call: "install_with_brew")
         #expect(clean.status == 0, "\(clean.output)")
-        #expect(Self.brewCalls(clean) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+        #expect(Self.brewCalls(clean) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
 
         let otherTap = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(tap: "other/tap"), call: "install_with_brew")
         #expect(otherTap.status == 0, "\(otherTap.output)")
@@ -745,12 +747,12 @@ struct HostSetupFilesTests {
         let pinned = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: all) + "\nprint -r -- install >$dir/fail",
                                                  call: "install_with_brew")
         #expect(pinned.status == 1 && pinned.output.hasSuffix("die: brew install failed; see the lines above; when it names a pinned formula, run again with --upgrade, which lets tart and softnet move too\n"), "\(pinned.output)")
-        #expect(Self.brewCalls(pinned) == Self.trustCalls + ["install sebdroid/tap/sand@1.2.3"])
+        #expect(Self.brewCalls(pinned) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3"])
 
         let upgrade = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", upgrade: true, installed: all), call: "install_with_brew")
         #expect(upgrade.status == 0, "\(upgrade.output)")
         #expect(Self.brewCalls(upgrade) == Self.trustCalls + [
-            "update", "unpin openai/tools/tart openai/tools/softnet", "install sebdroid/tap/sand@1.2.3",
+            "update", "unpin openai/tools/tart openai/tools/softnet", "install --skip-link sebdroid/tap/sand@1.2.3",
             "upgrade sebdroid/tap/sand@1.2.3 openai/tools/tart openai/tools/softnet", "pin openai/tools/tart openai/tools/softnet",
         ])
 
@@ -759,6 +761,66 @@ struct HostSetupFilesTests {
         #expect(Self.brewCalls(missing) == Self.trustCalls + [
             "install openai/tools/tart openai/tools/softnet", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand",
         ])
+    }
+
+    // A keg as Homebrew lays it out, with its opt link and one for each alias and, when linked, Homebrew's bin/sand.
+    static func keg(_ formula: String, _ version: String, aliases: [String] = [], linked: Bool = true) -> String {
+        let keg = "\(formula)/\(version)"
+        return """
+            mkdir -p $brew_prefix/Cellar/\(keg)/bin $brew_prefix/opt $brew_prefix/bin
+            print -r -- '#!/bin/sh' >$brew_prefix/Cellar/\(keg)/bin/sand && chmod 755 $brew_prefix/Cellar/\(keg)/bin/sand
+            for name in \(([formula] + aliases).joined(separator: " ")); do command ln -s ../Cellar/\(keg) $brew_prefix/opt/$name; done
+            \(linked ? "command ln -s ../Cellar/\(keg)/bin/sand $brew_prefix/bin/sand" : ":")
+            """
+    }
+
+    // An exact release stays out of Homebrew's bin, so /usr/local/bin/sand is the only sand the script gives the host.
+    // One linked there on an earlier run is unlinked first, as Homebrew's owner; the sand installed without a version
+    // is never unlinked, also through an alias such as sand@1, and a run without --sand-version unlinks nothing.
+    @Test func anExactReleaseIsInstalledWithoutHomebrewsLinkAndALinkedOneIsUnlinkedFirst() async throws {
+        let check = "install_with_brew; [[ -e $brew_prefix/bin/sand ]] || print -r -- no-bin-sand"
+        let older = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["tart", "softnet"]) + "\n" + Self.keg("sand@1.2.2", "1.2.2"),
+                                                call: check)
+        #expect(older.status == 0 && older.output.contains("note: unlinking sand@1.2.2 from \(older.folder.path)/homebrew/bin\n"), "\(older.output)")
+        #expect(older.output.hasSuffix("no-bin-sand\n"), "\(older.output)")
+        #expect(Self.brewCalls(older) == ["unlink sand@1.2.2"] + Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let same = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["tart", "softnet"]) + "\n" + Self.keg("sand@1.2.3", "1.2.3"),
+                                               call: check)
+        #expect(same.status == 0 && same.output.hasSuffix("no-bin-sand\n"), "\(same.output)")
+        #expect(Self.brewCalls(same) == ["unlink sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let unversioned = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["sand", "tart", "softnet"])
+                                                      + "\n" + Self.keg("sand@1.2.2", "1.2.2", linked: false),
+                                                      call: "install_with_brew; [[ $brew_prefix/bin/sand -ef $brew_prefix/opt/sand/bin/sand ]] && print -r -- kept")
+        #expect(unversioned.status == 0 && unversioned.output.hasSuffix("kept\n") && !unversioned.output.contains("unlinking"), "\(unversioned.output)")
+        #expect(Self.brewCalls(unversioned) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let alias = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["tart", "softnet"])
+                                                + "\n" + Self.keg("sand", "1.2.0", aliases: ["sand@1"]),
+                                                call: "install_with_brew; [[ $brew_prefix/bin/sand -ef $brew_prefix/opt/sand/bin/sand ]] && print -r -- kept")
+        #expect(alias.status == 0 && alias.output.hasSuffix("kept\n") && !alias.output.contains("unlinking"), "\(alias.output)")
+        #expect(Self.brewCalls(alias) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let noLink = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["tart", "softnet"])
+                                                 + "\n" + Self.keg("sand@1.2.2", "1.2.2", linked: false), call: check)
+        #expect(noLink.status == 0 && noLink.output.hasSuffix("no-bin-sand\n"), "\(noLink.output)")
+        #expect(Self.brewCalls(noLink) == Self.trustCalls + ["install --skip-link sebdroid/tap/sand@1.2.3", "pin openai/tools/tart openai/tools/softnet"])
+
+        let newest = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(installed: ["tart", "softnet"]) + "\n" + Self.keg("sand@1.2.2", "1.2.2"),
+                                                 call: "install_with_brew")
+        #expect(newest.status == 0 && !newest.output.contains("unlinking"), "\(newest.output)")
+        #expect(Self.brewCalls(newest) == Self.trustCalls + ["install sebdroid/tap/sand", "pin openai/tools/tart openai/tools/softnet sebdroid/tap/sand"])
+
+        let failed = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["tart", "softnet"]) + "\n"
+                                                 + Self.keg("sand@1.2.2", "1.2.2") + "\nprint -r -- unlink >$dir/fail", call: "install_with_brew")
+        #expect(failed.status == 1 && failed.output.hasSuffix("die: brew unlink sand@1.2.2 failed; see the lines above\n"), "\(failed.output)")
+        #expect(Self.brewCalls(failed) == ["unlink sand@1.2.2"])
+
+        let rerun = try await Self.runFunctions(Self.brewFunctions, setup: try Self.brewSetup(version: "1.2.3", installed: ["sand@1.2.3", "tart", "softnet"]),
+                                                call: "install_with_brew")
+        #expect(rerun.status == 0 && rerun.output.contains("note: sebdroid/tap/sand@1.2.3, tart and softnet already installed"), "\(rerun.output)")
+        #expect(Self.brewCalls(rerun) == ["pin openai/tools/tart openai/tools/softnet"])
     }
 
     // Root never runs brew itself, and as_brew is the only way to it.
