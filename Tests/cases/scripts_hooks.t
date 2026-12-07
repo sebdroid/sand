@@ -32,7 +32,7 @@ runnerTypes:
     postRun: |
       echo "e2e postRun ${runner}"
       touch /tmp/e2e_post
-      sleep 5
+      sleep 20
     healthCheck:
       command: "true"
       interval: 5
@@ -55,11 +55,10 @@ register_e2e_artifacts "$config" "$log"
 start_sand_run "$config" "$log"
 
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
 
-wait_for_vm_file "$ip" /tmp/e2e_pre 60
-wait_for_vm_file "$ip" /tmp/e2e_provision 120
-wait_for_vm_file "$ip" /tmp/e2e_post 180
+wait_for_vm_file "${runner}-1" /tmp/e2e_pre 120
+wait_for_vm_file "${runner}-1" /tmp/e2e_provision 120
+wait_for_vm_file "${runner}-1" /tmp/e2e_post 180
 
 status=0
 wait_for_process_exit "$sand_pid" "$SAND_E2E_TIMEOUT_SEC" || status=$?

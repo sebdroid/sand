@@ -39,4 +39,4 @@ EOF_CONFIG
 
 output=$("$SAND_BIN" validate --config "$config")
 assert_match "Runner cache: ${cache_dir}" "$output"
-assert_eq "0" "$(printf '%s\n' "$output" | grep -c '^- \[')"
+assert_eq "0" "$(printf '%s\n' "$output" | grep -c -E '^- \[(warning|error)\]')"

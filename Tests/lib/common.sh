@@ -102,7 +102,6 @@ e2e_diagnostics() {
 init_defaults() {
   export SAND_E2E_IMAGE="${SAND_E2E_IMAGE:-ghcr.io/cirruslabs/ubuntu:latest}"
   export SAND_E2E_TIMEOUT_SEC="${SAND_E2E_TIMEOUT_SEC:-900}"
-  export SAND_E2E_IP_WAIT_SEC="${SAND_E2E_IP_WAIT_SEC:-180}"
   export SAND_E2E_SSH_USER="${SAND_E2E_SSH_USER:-admin}"
   export SAND_E2E_SSH_PASSWORD="${SAND_E2E_SSH_PASSWORD:-admin}"
   export SAND_E2E_SSH_PORT="${SAND_E2E_SSH_PORT:-22}"
@@ -269,6 +268,9 @@ wait_for_vm_restarted() {
 run_with_timeout() {
   local timeout="$1"
   shift
+  if [ "$1" = "$SAND_BIN" ] && [ "${2:-}" = "run" ]; then
+    require_no_stop_request
+  fi
   "$@" &
   local pid=$!
   local start
@@ -292,52 +294,91 @@ run_with_timeout() {
   fi
 }
 
-vm_ip() {
+# sand turns password login off in every VM whose Tart guest agent answers (vm.ssh.verify: auto), so the cases read
+# the guest through that agent. The limit keeps one call from outlasting a case's own wait.
+guest_exec() {
   local name="$1"
-  tart ip "$name" --wait "$SAND_E2E_IP_WAIT_SEC"
-}
-
-ssh_exec() {
-  local ip="$1"
-  shift
-  SSH_ASKPASS="$SAND_BIN" SSH_ASKPASS_REQUIRE=force SAND_ASKPASS_PASSWORD="$SAND_E2E_SSH_PASSWORD" ssh \
-    -F none \
-    -o PreferredAuthentications=password \
-    -o PubkeyAuthentication=no \
-    -o IdentitiesOnly=yes \
-    -o NumberOfPasswordPrompts=1 \
-    -o ConnectTimeout=5 \
-    -o LogLevel=ERROR \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -p "$SAND_E2E_SSH_PORT" \
-    "${SAND_E2E_SSH_USER}@${ip}" \
-    "$@"
+  local command="$2"
+  python3 - "$name" "$command" <<'PY'
+import subprocess
+import sys
+try:
+    result = subprocess.run(
+        ["tart", "exec", sys.argv[1], "/bin/sh", "-c", sys.argv[2]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+sys.stdout.write(result.stdout.decode(errors="replace"))
+raise SystemExit(result.returncode)
+PY
 }
 
 wait_for_vm_file() {
-  local ip="$1"
+  local name="$1"
   local path="$2"
   local timeout="$3"
   local start
   start=$(date +%s)
   while true; do
-    if ssh_exec "$ip" "test -f $path" >/dev/null 2>&1; then
+    if guest_exec "$name" "test -f $path" >/dev/null 2>&1; then
       return 0
     fi
     local now
     now=$(date +%s)
     if [ $((now - start)) -ge "$timeout" ]; then
-      fail "timed out waiting for $path on $ip"
+      fail "timed out waiting for $path in VM $name"
     fi
     sleep 2
   done
+}
+
+wait_for_log_line() {
+  local pattern="$1"
+  local timeout="$2"
+  local start
+  start=$(date +%s)
+  until grep -q -- "$pattern" "$SAND_E2E_LOG"; do
+    if [ $(($(date +%s) - start)) -ge "$timeout" ]; then
+      fail "timed out waiting for '$pattern' in $SAND_E2E_LOG"
+    fi
+    sleep 1
+  done
+}
+
+stop_request_path() {
+  printf '%s/.local/state/sand/drain-to-stop\n' "${CFFIXED_USER_HOME:-$HOME}"
+}
+
+# A sand run without a terminal keeps its drain-to-stop request, and every sand run the cases start drains at once
+# while it is there.
+require_no_stop_request() {
+  local request
+  request=$(stop_request_path)
+  if [ -e "$request" ]; then
+    fail "$request is there, so sand would drain to a stop at once; delete it once no sand service needs it"
+  fi
+}
+
+# Only the request of the given sand, so that a sand service's own request stays.
+remove_stop_request() {
+  local pid="$1"
+  local request
+  request=$(stop_request_path)
+  if [ -z "$pid" ] || ! grep -q " to pid ${pid} at " "$request" 2>/dev/null; then
+    return 1
+  fi
+  rm -f "$request"
 }
 
 start_sand_run() {
   local config="$1"
   local log="$2"
   shift 2
+  require_no_stop_request
   register_e2e_artifacts "$config" "$log"
   export SAND_E2E_LOG="$log"
   export SAND_E2E_CONFIG="$config"

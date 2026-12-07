@@ -38,7 +38,7 @@ script:
     runnerType: ${runner}-vm
     run: |
       echo "e2e healthcheck provision ${runner}"
-      sleep 60
+      sleep 600
 EOF_CONFIG
 
 cleanup() {
@@ -50,22 +50,20 @@ register_e2e_artifacts "$config" "$log"
 start_sand_run "$config" "$log"
 
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
+wait_for_vm_file "${runner}-1" /tmp/e2e_boot_id 120
 
-wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
-
-boot_id=$(ssh_exec "$ip" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
+boot_id=$(guest_exec "${runner}-1" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
 if [ -z "$boot_id" ]; then
   fail "failed to read initial boot id"
 fi
 
-ssh_exec "$ip" "rm -f /tmp/e2e_health_ok" >/dev/null 2>&1 || true
+guest_exec "${runner}-1" "rm -f /tmp/e2e_health_ok" >/dev/null 2>&1 || true
 
 wait_for_vm_restarted "${runner}-1" 180
+wait_for_log_line "healthCheck (test -f /tmp/e2e_health_ok) failed with exit code 1, marking healthCheck failed" 10
 wait_for_vm_running "${runner}-1" 180
-ip=$(vm_ip "${runner}-1")
-wait_for_vm_file "$ip" /tmp/e2e_boot_id 60
-new_boot_id=$(ssh_exec "$ip" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
+wait_for_vm_file "${runner}-1" /tmp/e2e_boot_id 120
+new_boot_id=$(guest_exec "${runner}-1" "cat /tmp/e2e_boot_id" 2>/dev/null || true)
 if [ -z "$new_boot_id" ]; then
   fail "failed to read boot id after restart"
 fi
