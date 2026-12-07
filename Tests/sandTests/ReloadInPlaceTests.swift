@@ -391,7 +391,7 @@ struct ReloadInPlaceTests {
         let root = try TemporaryFolders.make("reload-key")
         let names = ["slot", "burst"]
         let paths = names.map { root.appendingPathComponent("\($0).pem") }
-        let first = try names.map { _ in try generateRSAKey() }
+        let first = [sharedRSAKey, otherSharedRSAKey]
         for (path, key) in zip(paths, first) {
             try Data(key.pem.utf8).writeUnsynced(to: path)
             chmod(path.path, 0o600)
@@ -410,7 +410,7 @@ struct ReloadInPlaceTests {
         let generations = holders.map(\.currentGeneration)
         let f = try await InPlaceFixture(running: yaml, checker: realCheck(root), keys: keys)
 
-        let second = try names.map { _ in try generateRSAKey() }
+        let second = Array(first.reversed())
         let expected = rotated ? second : first
         for (path, key) in zip(paths, expected) {
             try Data(key.pem.utf8).writeUnsynced(to: path)
@@ -431,10 +431,10 @@ struct ReloadInPlaceTests {
     @Test func aKeySharedByEntriesIsNamedOnceWithEveryEntry() async throws {
         let path = try TemporaryFolders.make("reload-shared-key").appendingPathComponent("app.pem")
         let uses = [GitHubAppKeys.Use(source: .file(path.path), owners: [.server("github work"), .server("github other"), .server("github ghe")])]
-        try Data(try generateRSAKey().pem.utf8).writeUnsynced(to: path)
+        try Data(sharedRSAKey.pem.utf8).writeUnsynced(to: path)
         chmod(path.path, 0o600)
         let running = try await GitHubAppKeys.load(uses)
-        try Data(try generateRSAKey().pem.utf8).writeUnsynced(to: path)
+        try Data(otherSharedRSAKey.pem.utf8).writeUnsynced(to: path)
         let loaded = try await GitHubAppKeys.load(uses)
 
         #expect(running.adopt(loaded) == ["privateKeyPath of github work (also used by github other, github ghe)"])
@@ -572,8 +572,8 @@ struct ReloadInPlaceTests {
     // GitHubService and the demand client sign each request with the holder's key, and on a 401 they ask the holder
     // to load the key again for the generation they signed with, then send the request again if the key changed.
     @Test func aRequestSignedWithTheOldKeyIsSentAgainWithTheNewOne() async throws {
-        let first = try generateRSAKey()
-        let second = try generateRSAKey()
+        let first = sharedRSAKey
+        let second = otherSharedRSAKey
         let holder = GitHubAppKeyHolder(
             source: .file("/keys/app.pem"),
             key: try GitHubAppKeyLoader.secKey(fromPEM: Data(first.pem.utf8), subject: "first"),

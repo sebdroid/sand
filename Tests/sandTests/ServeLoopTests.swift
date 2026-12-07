@@ -205,8 +205,8 @@ struct ServeLoopTests {
             try Data(value.utf8).writeUnsynced(to: token)
             return try await ScriptInputs.load(config: scripted, only: [])
         }
-        let first = try generateRSAKey()
-        let second = try generateRSAKey()
+        let first = sharedRSAKey
+        let second = otherSharedRSAKey
         let keys = try await load(first)
         let values = try await secrets("token-1")
         let commented = "# the slot runner\n" + ReloadSamples.first

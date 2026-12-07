@@ -103,8 +103,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
 
 @Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct GitHubKeyReloadTests {
     @Test func rejectedAppTokenLoadsTheKeyAgainAndRetriesOnce() async throws {
-        let old = try generateRSAKey()
-        let new = try generateRSAKey()
+        let old = sharedRSAKey
+        let new = otherSharedRSAKey
         let source = FakeKeySource([.success(try secKey(new))])
         let session = KeyCheckingSession(accepting: new.publicKey)
         let log = ReloadLogLines()
@@ -122,8 +122,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func concurrentRejectionsShareOneReload() async throws {
-        let old = try generateRSAKey()
-        let new = try generateRSAKey()
+        let old = sharedRSAKey
+        let new = otherSharedRSAKey
         let source = FakeKeySource([.success(try secKey(new))], delay: .milliseconds(200))
         let shared = holder(initial: try secKey(old), source: source)
         let session = KeyCheckingSession(accepting: new.publicKey)
@@ -140,8 +140,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func sameKeyReturnsTheOriginalError() async throws {
-        let key = try generateRSAKey()
-        let other = try generateRSAKey()
+        let key = sharedRSAKey
+        let other = otherSharedRSAKey
         let source = FakeKeySource([.success(try secKey(key))])
         let log = ReloadLogLines()
         let github = service(holder(initial: try secKey(key), source: source), KeyCheckingSession(accepting: other.publicKey), log: log)
@@ -153,8 +153,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func failedReloadKeepsTheCurrentKeyAndLogsOneWarning() async throws {
-        let old = try generateRSAKey()
-        let other = try generateRSAKey()
+        let old = sharedRSAKey
+        let other = otherSharedRSAKey
         let initial = try secKey(old)
         let source = FakeKeySource([.failure(.exited(program: "/usr/local/bin/aws", status: 255, stderrBytes: 80))])
         let keys = holder(initial: initial, source: source)
@@ -169,8 +169,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func keyIsLoadedAgainAtMostOnceEveryFiveMinutes() async throws {
-        let key = try generateRSAKey()
-        let other = try generateRSAKey()
+        let key = sharedRSAKey
+        let other = otherSharedRSAKey
         let source = FakeKeySource([.success(try secKey(key))])
         let github = service(holder(initial: try secKey(key), source: source), KeyCheckingSession(accepting: other.publicKey))
         for _ in 0..<3 {
@@ -187,8 +187,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func rejectionAfterAnotherRunnerReplacedTheKeyRetriesWithoutLoading() async throws {
-        let old = try generateRSAKey()
-        let new = try generateRSAKey()
+        let old = sharedRSAKey
+        let new = otherSharedRSAKey
         let source = FakeKeySource([.success(try secKey(new))])
         let keys = holder(initial: try secKey(old), source: source)
         let rejected = keys.currentGeneration
@@ -200,7 +200,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func rejectedInstallationTokenDoesNotLoadTheKey() async throws {
-        let key = try generateRSAKey()
+        let key = sharedRSAKey
         let source = FakeKeySource([.failure(.emptyOutput(program: "/bin/echo"))])
         let github = service(holder(initial: try secKey(key), source: source), KeyCheckingSession(accepting: key.publicKey, installationTokenStatus: 401))
         let error = await #expect(throws: GitHubServiceError.self) { try await github.runnerRegistrationToken() }
@@ -209,8 +209,8 @@ private func isUnauthorized(_ error: Error) -> Bool {
     }
 
     @Test func fileSourceReadsTheFileAgain() async throws {
-        let old = try generateRSAKey()
-        let new = try generateRSAKey()
+        let old = sharedRSAKey
+        let new = otherSharedRSAKey
         let url = try writeTempFile(contents: old.pem, suffix: ".pem")
         let keys = try await GitHubAppKeyHolder.load(.file(url.path))
         try new.pem.writeUnsynced(to: url, atomically: true)
@@ -224,7 +224,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
         let runner = PrivateKeyCommand(killGrace: 1, groups: groups)
         let marker = try TemporaryFolders.make("reload").appendingPathComponent("started").path
         let command = ["/bin/sh", "-c", ": > \"$1\"; exec /bin/sleep 600", "sh", marker]
-        let keys = GitHubAppKeyHolder(source: .command(command), key: try secKey(generateRSAKey()), minimumReloadInterval: .zero) { source async throws(GitHubAppKeyError) in
+        let keys = GitHubAppKeyHolder(source: .command(command), key: try secKey(sharedRSAKey), minimumReloadInterval: .zero) { source async throws(GitHubAppKeyError) in
             guard case let .command(command) = source else {
                 throw .emptyOutput(program: "")
             }
