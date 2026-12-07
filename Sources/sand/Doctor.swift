@@ -19,9 +19,13 @@ struct Doctor: AsyncParsableCommand {
     var jobs = false
 
     func run() async throws {
+        let allowedRoot = try RootCheck.check("doctor")
         var stderr = StderrOutputStream()
-        let issues = await collectIssues { message in
+        var issues = await collectIssues { message in
             print(message, to: &stderr)
+        }
+        if let allowedRoot {
+            issues.insert(.init(severity: .warning, message: allowedRoot), at: 0)
         }
         var configFound = true
         if case .notFound = ConfigLocation.lookup(config) {

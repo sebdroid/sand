@@ -39,7 +39,7 @@ struct Validate: ParsableCommand {
             throw failure
         }
         let detector = GuestOSDetector()
-        let issues = issues(config, path: path, detector: detector)
+        let issues = RootCheck.validateIssues() + issues(config, path: path, detector: detector)
         let failed = issues.contains { $0.severity == .error }
         print(Self.heading(issues: issues, location: location))
         for issue in issues {

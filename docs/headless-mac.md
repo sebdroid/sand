@@ -208,7 +208,7 @@ sudo -u "$SAND_USER" -H zsh -c 'set -a; [[ ! -e ~/.config/sand/env ]] || source 
 
 ## 4. Install and start the launchd job
 
-The job starts the wrapper as the run user at every boot. This is its template, `docs/ec2-mac/dev.sand.runner.plist`:
+The job starts the wrapper as the run user at every boot. Keep its `UserName` key. Without it the job does not start as the run user, so the wrapper refuses an env file that the run user owns or sand refuses to run as root, and launchd tries again every 30 seconds with the reason in `sand-launchd.log`. This is its template, `docs/ec2-mac/dev.sand.runner.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

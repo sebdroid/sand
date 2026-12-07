@@ -10,6 +10,12 @@ When sand finds the file this way, `run`, `prepare` and `destroy` log its full p
 
 A config that still has a `runners` section, the form from before runner types, gets one error that links [docs/moving-from-runners.md](moving-from-runners.md).
 
+## Running as root
+
+`run`, `prepare`, `destroy` and `doctor` refuse to start as root with one `Error:` line and exit 78, before they open a log file, read the config or run anything. As root, sand would keep its state and Tart's VMs in root's home, apart from the run user's, and run tart and the config's commands as root. Run them as the user that owns the config, for example `sudo -u <user> -H sand run`. `validate` only warns, because it starts nothing.
+
+To run as root anyway, set `SAND_ALLOW_ROOT=1`, for example `sudo env SAND_ALLOW_ROOT=1 sand run`. sand then logs a warning at start, and `doctor` lists one. Any value other than 0 or 1 is refused. A copy of sand with the set-user-id bit is refused whatever the variable says. A reload keeps the variable, because the restarted sand gets the same environment.
+
 ## Exit codes and error messages
 
 The README's exit code table gives the meaning of each code. These cases need a little more detail:
@@ -26,7 +32,7 @@ The README's exit code table gives the meaning of each code. These cases need a 
 - Without `--config`, the config counts as missing when neither default file exists, so `run`, `prepare` and `destroy` exit 78.
 - SIGHUP never changes the exit code, because it starts a reload instead of stopping sand.
 
-When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
+When a command fails, sand prints an `Error:` line for each problem, naming the file or key at fault. The exceptions are `doctor`, which lists every problem it finds once it runs, and `validate` once it has loaded the config. Only a bad command line also prints the usage text.
 
 ## Logs
 

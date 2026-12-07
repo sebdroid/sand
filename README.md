@@ -132,14 +132,14 @@ Every command takes `--config <path>`. Without it, sand looks for the config in 
 | 1 | The work failed, the VMs of a drain to a stop did not stop within 45 seconds, `validate` or `doctor` found an error, or `destroy` left a recorded runner in place. |
 | 64 | The command line is wrong, including an `--only` name that is not in the config. |
 | 75 | `prepare` left builds or pulls: a `sand run` serves or waits to serve, the macOS slots are full, running VMs leave a Linux builder no room in the host budget, or a pull would leave less than `host.disk.reserve` free. |
-| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run` also exits 78 when it cannot load a GitHub App key its routes use, or a secret of a script entry. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
+| 78 | `run`, `prepare` or `destroy` cannot start: the config, the log file or a required tool is missing or invalid, or the config leaves nothing to serve. `run`, `prepare`, `destroy` and `doctor` also exit 78 when sand runs as root without `SAND_ALLOW_ROOT=1`, and always from a set-user-id copy. `run` also exits 78 when it cannot load a GitHub App key its routes use, or a secret of a script entry. A `run` with on-demand routes exits 78 when another `sand run` holds the state file or the file cannot be read. A restart fails the same way until the cause is fixed. |
 | 128 + N | Stopped by signal N while a job was running, while sand was still starting, during `prepare`, or before the stop finished: 130 for SIGINT and 143 for SIGTERM. SIGQUIT always exits 131. SIGHUP starts a reload and SIGUSR1 a drain to a stop instead. |
 
 On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub registrations before it exits. It gives up on the cleanup after 45 seconds, and one more signal makes it exit at once. [How sand works](docs/how-sand-works.md#exit-codes-and-error-messages) covers the edge cases and error messages.
 
 ## Where files live
 
-sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/sand`, under the launchd job.
+sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/sand`, under the launchd job. sand refuses to run as root, so none of them end up in root's home by mistake, as [How sand works](docs/how-sand-works.md#running-as-root) explains.
 
 | File | Path |
 | --- | --- |

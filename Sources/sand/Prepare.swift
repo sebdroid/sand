@@ -38,6 +38,7 @@ struct Prepare: AsyncParsableCommand {
     static let dryRunNotice = "sand run --dry-run is now sand prepare --no-tool-caches, which does the same"
 
     static func prepare(config path: String?, only: [String], logLevel: LogLevelOptions, fromDryRun: Bool, toolCaches: Bool) async throws {
+        let allowedRoot = try RootCheck.check(fromDryRun ? "run" : "prepare")
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
@@ -53,6 +54,9 @@ struct Prepare: AsyncParsableCommand {
             await current.stop()
         }
         logger.info("=== sand prepare start ===")
+        if let allowedRoot {
+            logger.warning(allowedRoot)
+        }
         if fromDryRun {
             logger.warning("\(dryRunNotice)")
         }
