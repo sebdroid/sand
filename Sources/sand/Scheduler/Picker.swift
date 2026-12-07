@@ -310,6 +310,10 @@ struct PickerDecision: Sendable, Equatable {
     var wantMacOSSlot: [QueuedJob] = []
     // Of those, the ones this pass left waiting for a free macOS slot.
     var waitingForMacOSSlot: [QueuedJob] = []
+    // The same for a served, on-demand, Linux route: jobs a build's room in the host budget would let boot.
+    var wantLinuxPlace: [QueuedJob] = []
+    // The jobs of either platform this pass left waiting for memory or cores, which a builder of either holds.
+    var waitingForBudget: [QueuedJob] = []
 }
 
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
@@ -328,8 +332,10 @@ enum Picker {
         pass.assignSupply()
         pass.cancelTakes()
         let wantMacOSSlot = pass.unmet.filter { $0.route.countsAsMacOS && pass.bootsGivenAPlace($0.job, $0.route) }.map(\.job.job)
+        let wantLinuxPlace = pass.unmet.filter { !$0.route.countsAsMacOS && pass.bootsGivenAPlace($0.job, $0.route) }.map(\.job.job)
         pass.boot()
         let waitingForMacOSSlot = pass.unmet.filter { $0.route.countsAsMacOS && pass.waitsForSlot($0.job, $0.route) }.map(\.job.job)
+        let waitingForBudget = pass.unmet.filter { pass.waitsForBudget($0.job, $0.route) }.map(\.job.job)
         pass.explainWaits()
         let stops = pass.stops()
         let order = Dictionary(pass.jobs.enumerated().map { ($1.job.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -337,6 +343,8 @@ enum Picker {
         var decision = PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: pass.imageWaits)
         decision.wantMacOSSlot = wantMacOSSlot
         decision.waitingForMacOSSlot = waitingForMacOSSlot
+        decision.wantLinuxPlace = wantLinuxPlace
+        decision.waitingForBudget = waitingForBudget
         return decision
     }
 }
@@ -851,6 +859,15 @@ private struct PickerPass {
 
     func waitsForSlot(_ job: PickerJob, _ route: PickerRoute) -> Bool {
         blockers(job, route).contains { if case .slot = $0 { true } else { false } }
+    }
+
+    func waitsForBudget(_ job: PickerJob, _ route: PickerRoute) -> Bool {
+        blockers(job, route).contains { blocker in
+            switch blocker {
+            case .memory, .cores: true
+            default: false
+            }
+        }
     }
 
     private func blockers(_ job: PickerJob, _ route: PickerRoute) -> [Blocker] {

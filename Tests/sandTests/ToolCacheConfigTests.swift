@@ -234,8 +234,21 @@ struct ToolCacheConfigTests {
         let config = try load(yaml)
         #expect(try issues(yaml) == [])
         #expect(RouteTable.toolCacheLines(config, guest: { $0.guestOverride }) == [])
-        #expect(try messages(self.yaml(caches: "  android: { script: echo }\n", linux: ", toolCaches: [android]"), .warning) == [
-            "toolCaches.android is taken only by Linux runner types, which get no tool cache yet"
+        #expect(try messages(self.yaml(caches: "  android: { script: echo }\n", linux: ", toolCaches: [android]"), .warning) == [])
+    }
+
+    @Test func aScriptTakenByMacOSAndLinuxTypesIsAWarning() throws {
+        #expect(try messages(yaml(caches: "  android: { script: echo }\n", mac: "toolCaches: [android]", linux: ", toolCaches: [android]"), .warning) == [
+            "toolCaches.android.script runs in a macOS builder and in an Ubuntu builder, since both macOS and Linux runner types take the cache; make it work on both, reading SAND_TOOL_CACHE_PLATFORM, or give each a cache of its own."
+        ])
+        #expect(try messages(yaml(caches: "  android: { tools: { add: { node: [\"24.*\"] } } }\n", mac: "toolCaches: [android]", linux: ", toolCaches: [android]"), .warning) == [])
+    }
+
+    @Test func aHandMadeImageTakenByALinuxTypeIsAWarning() throws {
+        let image = try TemporaryFolders.make("hand").appendingPathComponent("tools.img")
+        try Data().write(to: image)
+        #expect(try messages(yaml(caches: "  tools: { image: \(image.path) }\n", mac: "toolCaches: [tools]", linux: ", toolCaches: [tools]"), .warning) == [
+            "toolCaches.tools.image is a macOS disk, so runner type ubuntu boots without it; a Linux type takes only a cache sand builds."
         ])
     }
 

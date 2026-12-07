@@ -73,7 +73,7 @@ private struct Widget {
     let rig: CycleRig
     let spec: ToolCacheBuildSpec
 
-    init(token: String) async throws {
+    init(token: String, platform: ToolCachePlatform = .macOS) async throws {
         rig = try CycleRig()
         let tokenFile = try TemporaryFolders.make("token").appendingPathComponent("dotcom")
         try Data((token + "\n").utf8).write(to: tokenFile)
@@ -81,13 +81,14 @@ private struct Widget {
         rig.data.http.answer("https://api.github.com/repos/widget-org/setup-widget/commits/v2", text: widgetSHA)
         let files = ["action.yml": ActionFixtures.setupWidget, "dist/setup/index.js": "", "dist/pre/index.js": ""]
         rig.data.http.answer("https://api.github.com/repos/widget-org/setup-widget/tarball/\(widgetSHA)", body: try await ActionFixtures.tarball(files))
-        spec = try #require(ToolCacheBuildSpec(Config.ToolCache(name: "widget", definition: definition, image: rig.image, dotComTokenPath: tokenFile.path)))
+        spec = try #require(ToolCacheBuildSpec(Config.ToolCache(name: "widget", definition: definition, image: rig.image, dotComTokenPath: tokenFile.path), platform: platform))
     }
 
     var cycle: ToolCacheBuildCycle {
         var environment = rig.environment()
         environment.runner = ActionFixtures.runner()
-        return ToolCacheBuildCycle(target: ToolCacheBuildTarget(spec: spec, sources: rig.sources.get), environment: environment)
+        let sources = spec.platform == .macOS ? rig.sources.get : [CycleRig.noble]
+        return ToolCacheBuildCycle(target: ToolCacheBuildTarget(spec: spec, sources: sources), environment: environment)
     }
 
     func inputs(_ file: String) -> [String] {
@@ -244,6 +245,56 @@ struct ToolCacheSealTests {
             "c2 \(Data("/Volumes/SandToolCache-widget/dotnet/tools".utf8).base64EncodedString()) 1",
         ])
         #expect(ToolCacheBuildCycle.candidateLines(nil).isEmpty)
+    }
+
+    // A Linux builder's steps install under the bind at GitHub's tool folder, which the sealing builder, with no bind,
+    // finds on the volume.
+    @Test func aLinuxCandidateUnderTheToolFolderIsCheckedOnTheVolume() {
+        let report = ToolCacheStepReport(candidates: [
+            .init(id: "c1", step: 1, kind: "env", name: "JAVA_HOME", value: "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"),
+            .init(id: "c2", step: 1, kind: "path", value: "/usr/local/bin"),
+        ])
+        let lines = ToolCacheBuildCycle.candidateLines(report) { ToolCacheSuggestions.onVolume($0, mountPoint: "/mnt/sand-tool-cache/widget", linux: true) }
+        #expect(lines == [
+            "c1 \(Data("/mnt/sand-tool-cache/widget/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64".utf8).base64EncodedString()) 0",
+            "c2 \(Data("/usr/local/bin".utf8).base64EncodedString()) 1",
+        ])
+    }
+
+    // On Ubuntu the steps install under the bind at GitHub's tool folder, so what they add there is checked by the
+    // sealing builder, and suggested, as the volume's path.
+    @Test func anUbuntuBuildChecksAndSuggestsWhatTheStepsAddedUnderTheToolFolderAsTheVolumes() async throws {
+        let widget = try await Widget(token: "ghp_ubuntuTok3n", platform: .ubuntu("24.04"))
+        let rig = widget.rig
+        try rig.serveUbuntu()
+        let java = "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"
+        let onVolume = "/mnt/sand-tool-cache/widget/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"
+        var step = ToolCacheStepReport.Step(number: 1, result: "success")
+        step.additions = .init(path: [java + "/bin"], env: ["JAVA_HOME": java])
+        let report = ToolCacheStepReport(steps: [step], candidates: [
+            .init(id: "c1", step: 1, kind: "env", name: "JAVA_HOME", value: java), .init(id: "c2", step: 1, kind: "path", value: java + "/bin"),
+        ])
+        let encoded = try JSONEncoder().encode(report).base64EncodedString()
+        let sealer = ToolCacheBuildSpec.sealerVM(builder: ToolCacheBuildSpec.builderVM(image: widget.spec.image))
+        let candidates = Box<String?>(nil)
+        let home = Data(onVolume.utf8).base64EncodedString()
+        let bin = Data((onVolume + "/bin").utf8).base64EncodedString()
+        rig.answers.update {
+            $0["SAND_TCB_STEP=steps"] = { _ in succeeded("SAND_TCB stepsreport \(encoded)\n") }
+            $0["SAND_TCB_STEP=checks"] = { [host = rig.host] _ in
+                let share = try #require(sharePath(host.runArguments(sealer)))
+                candidates.set(try String(contentsOfFile: "\(share)/\(ToolCacheBuilderGuest.candidatesList)", encoding: .utf8))
+                return succeeded("SAND_TCB checked c1 1 1 \(home)\nSAND_TCB checked c2 1 1 \(bin)\nSAND_TCB exec c2 1 \(Data("java".utf8).base64EncodedString())\n")
+            }
+        }
+
+        let cycle = widget.cycle
+        let lock = try await cycle.build(try await cycle.prepare(previous: nil), base: rig.ubuntuBase, slot: "in room in the host budget")
+
+        #expect(candidates.get == "c1 \(home) 0\nc2 \(bin) 1\n")
+        #expect(lock.suggested == .init(env: ["JAVA_HOME": "${volume}/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"]))
+        #expect(lock.executables == [.init(step: 1, folder: "${volume}/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64/bin", names: ["java"])])
+        #expect(lock.notSuggested == [])
     }
 
     // MARK: A stop between the builders

@@ -103,7 +103,6 @@ struct ToolCacheChecks: Sendable, Equatable {
 struct ToolCacheSuggestions: Sendable, Equatable {
     static let toolLocationNames: Set<String> = ["DOTNET_ROOT", "JAVA_HOME", "GRAALVM_HOME", "GOROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME"]
     static let maxExecutables = 50
-    static let linuxToolCache = "/opt/hostedtoolcache/"
 
     var suggested: [String: String] = [:]
     var notSuggested: [ToolCacheLock.NotSuggested] = []
@@ -124,6 +123,13 @@ struct ToolCacheSuggestions: Sendable, Equatable {
     static func isSandSet(_ name: String) -> Bool {
         let upper = name.uppercased()
         return upper == "CI" || upper == "AGENT_TOOLSDIRECTORY" || ["INPUT_", "GITHUB_", "RUNNER_"].contains { upper.hasPrefix($0) }
+    }
+
+    // A path a step asked for, as it is on the volume. A Linux builder binds the volume's hostedtoolcache at GitHub's
+    // tool folder, so the steps install there, and the sealing builder, which has no bind, finds it on the volume.
+    static func onVolume(_ path: String, mountPoint: String, linux: Bool) -> String {
+        let folder = ToolCachePlatform.linuxToolFolder + "/"
+        return linux && path.hasPrefix(folder) ? mountPoint + "/hostedtoolcache/" + path.dropFirst(folder.count) : path
     }
 
     static func make(
@@ -156,7 +162,7 @@ struct ToolCacheSuggestions: Sendable, Equatable {
         for step in report.steps {
             for name in step.additions.env.keys.sorted() {
                 let raw = step.additions.env[name] ?? ""
-                let value = linux && raw.hasPrefix(linuxToolCache) ? mountPoint + "/hostedtoolcache/" + raw.dropFirst(linuxToolCache.count) : raw
+                let value = onVolume(raw, mountPoint: mountPoint, linux: linux)
                 let found = candidates["\(step.number) env \(name)"].flatMap { record($0, volumeForm(value) ?? value) }
                 let reason: String?
                 let written = volumeForm(value)
@@ -186,20 +192,21 @@ struct ToolCacheSuggestions: Sendable, Equatable {
                 }
             }
             for path in step.additions.path {
-                let found = candidates["\(step.number) path \(path)"].flatMap { id in record(id, volumeForm(path) ?? path).map { (id, $0) } }
+                let value = onVolume(path, mountPoint: mountPoint, linux: linux)
+                let found = candidates["\(step.number) path \(path)"].flatMap { id in record(id, volumeForm(value) ?? value).map { (id, $0) } }
                 let reason: String
                 if path == "***" {
                     reason = "holds a masked value"
                 } else if !path.hasPrefix("/") {
                     reason = "a value, not a path inside the cache volume; write it yourself if jobs need it"
-                } else if volumeForm(path) == nil {
+                } else if volumeForm(value) == nil {
                     reason = "outside the cache volume"
                 } else if found?.1.inside != true {
                     reason = "resolves outside the cache volume"
                 } else {
                     let listed = found.flatMap { checks.executables[$0.0] } ?? (0, [])
                     let names = Array(listed.names.prefix(maxExecutables))
-                    result.executables.append(.init(step: step.number, folder: volumeForm(path) ?? path, names: names, more: listed.total > names.count ? listed.total - names.count : nil))
+                    result.executables.append(.init(step: step.number, folder: volumeForm(value) ?? value, names: names, more: listed.total > names.count ? listed.total - names.count : nil))
                     continue
                 }
                 result.notSuggested.append(.init(step: step.number, kind: "path", name: nil, path: path, reason: reason))

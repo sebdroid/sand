@@ -9,6 +9,8 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         var build: ToolCacheBuilds.InSlot?
         var unwanted: String?
         var warm = 0
+        // Whether the new config's warm VMs leave a Linux builder no memory or cores.
+        var leavesNoBudget = false
         var answer: ToolCacheSuspendControl.Answer = .suspended(running: 360)
         var ended = "done in 9m 12s"
         // Builders an earlier sand left suspended.
@@ -45,8 +47,8 @@ final class FakeReloadBuilds: ReloadBuilds, Sendable {
         state.withLock { $0.unwanted }
     }
 
-    func warmMacOSVMs(_ config: Config) -> Int {
-        state.withLock { $0.warm }
+    func warmLeavesNoPlace(_ build: ToolCacheBuilds.InSlot?, by config: Config) -> Bool {
+        state.withLock { build.map { $0.platform != .macOS } == true ? $0.leavesNoBudget : $0.warm >= MacOSSlots.capacity }
     }
 
     func suspend() async -> ToolCacheSuspendControl.Answer {
@@ -216,6 +218,27 @@ struct ReloadBuildTests {
         #expect(f.lines.count("[info] sand.reload reload: stopping the tool cache build of github part way, because the new config's warm runners need its macOS slot; its new image and build record stay, so sand prepare or a later idle moment picks it up") == 1)
         #expect(f.lines.count("reload: waiting for") == 0)
         #expect(f.lines.count("reload: suspending") == 0)
+    }
+
+    // A Linux build is never suspended: it is stopped part way when the new config's warm VMs leave its builder no room
+    // in the host budget, and waited for otherwise.
+    @Test(arguments: [true, false])
+    func aLinuxBuildIsStoppedPartWayOnlyWhenTheNewConfigsWarmVMsLeaveItsBuilderNoRoom(leavesNoBudget: Bool) async throws {
+        let f = try await BuildReload(watch: true)
+        var build = FakeReloadBuilds.build(blocker: ToolCacheBuildPlacer.noSuspension)
+        build.platform = .ubuntu("24.04")
+        f.builds.set {
+            $0.build = build
+            $0.warm = 2
+            $0.leavesNoBudget = leavesNoBudget
+        }
+        await f.change()
+
+        #expect(f.builds.events == (leavesNoBudget ? ["hold", "stop"] : ["hold"]))
+        #expect(await f.drainEvents == (leavesNoBudget ? ["begin"] : []))
+        #expect(f.lines.count("[info] sand.reload reload: stopping the tool cache build of github part way, because the new config's warm runners leave its builder no memory or cores in the host budget; its new image and build record stay, so sand prepare or a later idle moment picks it up") == (leavesNoBudget ? 1 : 0))
+        #expect(f.lines.count("[info] sand.reload \(waiting)") == (leavesNoBudget ? 0 : 1))
+        #expect(f.lines.count("macOS slot") == 0)
     }
 
     @Test(arguments: ["the new config no longer uses it", "the new config changes what it holds", "the new config no longer serves the image it is built from"])

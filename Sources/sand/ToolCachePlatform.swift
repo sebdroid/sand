@@ -127,6 +127,20 @@ enum ToolCachePlatform: Hashable, Sendable {
     }
 }
 
+// macOS first, then each Ubuntu by its version.
+extension ToolCachePlatform: Comparable {
+    static func < (a: ToolCachePlatform, b: ToolCachePlatform) -> Bool {
+        switch (a, b) {
+        case (.macOS, .ubuntu):
+            true
+        case let (.ubuntu(x), .ubuntu(y)):
+            x.split(separator: ".").compactMap { Int($0) }.lexicographicallyPrecedes(y.split(separator: ".").compactMap { Int($0) })
+        default:
+            false
+        }
+    }
+}
+
 extension ImageFacts {
     // A macOS guest takes the macOS image whatever its version. A Linux guest's platform comes from the ID and
     // VERSION_ID its facts recorded, so it is nil until a boot of the image recorded them.
@@ -145,5 +159,13 @@ extension ImageFacts {
             }
             return .supported(.ubuntu(version))
         }
+    }
+
+    // The image a guest of these facts takes, as the guest step mounts it: on Linux only Ubuntu with passwordless sudo.
+    func toolCacheImagePlatform(guest: GuestOS) -> ToolCachePlatform? {
+        guard case .supported(let platform) = toolCachePlatform(guest: guest), guest == .macos || sudo == true else {
+            return nil
+        }
+        return platform
     }
 }

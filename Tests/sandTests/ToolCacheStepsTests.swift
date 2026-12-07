@@ -18,7 +18,7 @@ private struct StepsBuild {
 
     init(
         _ definition: Config.ToolCacheDefinition, action: String = ActionFixtures.setupWidget, token: String? = nil,
-        runner: @escaping @Sendable (String) async throws -> ToolCacheRunnerTree = ActionFixtures.runner(), scopes: String? = nil
+        runner: @escaping @Sendable (String, ToolCachePlatform) async throws -> ToolCacheRunnerTree = ActionFixtures.runner(), scopes: String? = nil
     ) async throws {
         rig = try CycleRig()
         var path: String?
@@ -133,7 +133,7 @@ struct ToolCacheStepsTests {
         let step = try #require(prepared.steps?.steps.first)
         #expect(step.resolved.path == "sdk")
         #expect(step.action.using == "node24")
-        #expect(prepared.steps?.driverInput(env: [:]).steps.first?.path == "sdk")
+        #expect(prepared.steps?.driverInput(env: [:], platform: .macOS, cache: "widget").steps.first?.path == "sdk")
     }
 
     // MARK: Inputs
@@ -598,8 +598,12 @@ struct ToolCacheStepsTests {
     }
 
     @Test func theLinuxToolCacheFolderIsMappedIntoTheVolume() {
-        let found = Self.suggestions(["JAVA_HOME": "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"], linux: true, mount: "/mnt/sand-tool-cache/widget")
+        let java = "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"
+        let found = Self.suggestions(["JAVA_HOME": java], paths: [java + "/bin"], linux: true, mount: "/mnt/sand-tool-cache/widget")
         #expect(found.suggested == ["JAVA_HOME": "${volume}/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64"])
+        #expect(found.executables == [.init(step: 1, folder: "${volume}/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.5-11/arm64/bin", names: [])])
+        #expect(found.notSuggested.isEmpty)
+        #expect(Self.suggestions([:], paths: [java + "/bin"], mount: "/mnt/sand-tool-cache/widget").notSuggested.map(\.reason) == ["outside the cache volume"])
     }
 
     @Test func eachOtherReasonIsGiven() {

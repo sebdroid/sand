@@ -538,7 +538,7 @@ struct RunSetup: Sendable {
             toolCacheBuilds: toolCacheBuilds,
             // A scheduler without an on-demand route ends once the records it settles are done, so the placer runs on its own.
             toolCachePlacer: plan.servesOnDemand ? nil : toolCachePlacer,
-            reloadBuilds: toolCacheBuilds.map { ToolCacheReloadBuilds(builds: $0, only: only, guest: guest) },
+            reloadBuilds: toolCacheBuilds.map { ToolCacheReloadBuilds(builds: $0, only: only, guest: guest, detector: guestDetector, facts: runnerCache.facts, host: hostFacts) },
             parks: parks,
             parkFile: parkFile
         )
@@ -558,18 +558,24 @@ struct RunSetup: Sendable {
         mode: ToolCacheBuilds.Mode = .serve
     ) -> ToolCacheBuilds? {
         let log: @Sendable (LogLevel, String) -> Void = { level, message in environment.logger.log(level, message) }
-        let targets = ToolCacheBuilds.targets(config: config, only: only, guest: guest) { github in
+        let token: @Sendable (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)? = { github in
             guard let service = try? githubService(for: .init(type: .github, script: nil, github: github), credentials: credentials, keys: keys, log: log) else {
                 return nil
             }
             return { try await service.installationToken() }
         }
-        guard !targets.isEmpty else {
-            return nil
-        }
         let facts = environment.facts
         let detector = environment.guestDetector
-        return ToolCacheBuilds(targets: targets, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {
+        let (vms, warm) = ToolCacheBuilds.served(config: config, only: only, guest: guest)
+        let source = ToolCacheBuilds.TargetSource(
+            targets: { ToolCacheBuilds.targets(vms: vms, warm: warm, guest: guest, facts: facts, detector: detector, token: token) },
+            unknownLinux: { ToolCacheBuilds.unknownLinux(vms: vms, warm: warm, guest: guest, facts: facts, detector: detector) }
+        )
+        let targets = source.targets()
+        guard !targets.isEmpty || !source.unknownLinux().isEmpty else {
+            return nil
+        }
+        return ToolCacheBuilds(targets: targets, source: source, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {
             ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: facts, detector: detector, now: environment.now())
         }, mode: mode)
     }

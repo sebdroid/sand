@@ -339,7 +339,7 @@ struct VMLifecycle: Sendable {
             softnetBlock: softnetLists.block,
             // Tart itself attaches Linux disks with caching=cached, which keeps ext4 from corruption.
             disks: attachments.toolCaches.map { Tart.Disk(path: $0.path, syncNone: true, cached: $0.platform.guest == .linux) }
-                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false)] } ?? [])
+                + (attachments.builderDisk.map { [Tart.Disk(path: $0, syncNone: false, cached: guestDetector.guest(for: vm) == .linux)] } ?? [])
         )
         runOptions.suspendable = attachments.suspendable
         return runOptions

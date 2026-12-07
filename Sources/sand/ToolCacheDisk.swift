@@ -185,11 +185,11 @@ struct ToolCacheDisk: Sendable {
             logger.debug("\(without): sand does not know yet which Linux image \(source) is; this boot finds out")
             return nil
         case let .unsupported(id, version):
-            logger.debug("\(without): Linux tool caches need an Ubuntu guest, and image \(source) is \(id) \(version)")
+            logger.info("\(without): Linux tool caches need an Ubuntu guest, and image \(source) is \(id) \(version)")
             return nil
         case let .supported(platform):
             guard facts?.sudo == true else {
-                logger.debug("\(without): image \(source) has no passwordless sudo, which a Linux guest needs to mount them")
+                logger.info("\(without): image \(source) has no passwordless sudo, which a Linux guest needs to mount them")
                 return nil
             }
             return platform
@@ -199,7 +199,6 @@ struct ToolCacheDisk: Sendable {
     private func attach(vm: String, cache: Config.ToolCache, platform: ToolCachePlatform, implicit: Bool, config: Config.VM, facts: ImageFacts?, suspectTaken: inout Bool, logger: Logger) -> Attached? {
         let source = config.source.resolvedSource
         let skip = "VM \(vm) boots without the tool cache \(cache.name)"
-        // Nothing builds Linux images yet, so what keeps one off a Linux VM is said at debug.
         let linux = platform.guest == .linux
         guard let image = cache.image(for: platform) else {
             logger.debug("\(skip): its image \(cache.image) is a macOS disk, which \(platform.title) guests cannot use")
@@ -225,7 +224,7 @@ struct ToolCacheDisk: Sendable {
         guard let stamp = Self.stamp(of: image) else {
             if cache.builds {
                 let state = building.isBuilding(image) ? "is being built" : "is not built yet"
-                logger.log(linux ? .debug : implicit ? .info : .warning, "\(skip): its image for \(platform.stem) \(state)")
+                logger.log(implicit ? .info : .warning, "\(skip): its image for \(platform.stem) \(state)")
             } else {
                 logger.warning("\(skip): the image \(image) is not ready (it does not exist yet)")
             }

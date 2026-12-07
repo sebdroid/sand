@@ -498,12 +498,12 @@ struct ToolCacheDiskTests {
     }
 
     @Test(arguments: [
-        (nil as ImageFacts?, "VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out"),
-        (ImageFacts(os: "debian 12", sudo: true), "VM slot boots without tool caches: Linux tool caches need an Ubuntu guest, and image golden is debian 12"),
-        (ImageFacts(os: "ubuntu 24.04", sudo: false), "VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
-        (ImageFacts(os: "ubuntu 24.04"), "VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
+        (nil as ImageFacts?, "[debug] host.slot VM slot boots without tool caches: sand does not know yet which Linux image golden is; this boot finds out"),
+        (ImageFacts(os: "debian 12", sudo: true), "[info] host.slot VM slot boots without tool caches: Linux tool caches need an Ubuntu guest, and image golden is debian 12"),
+        (ImageFacts(os: "ubuntu 24.04", sudo: false), "[info] host.slot VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
+        (ImageFacts(os: "ubuntu 24.04"), "[info] host.slot VM slot boots without tool caches: image golden has no passwordless sudo, which a Linux guest needs to mount them"),
     ])
-    func aLinuxImageThatIsNotKnownToBeUbuntuWithSudoGetsNoCacheAndOneDebugLine(facts: ImageFacts?, line: String) throws {
+    func aLinuxImageThatIsNotKnownToBeUbuntuWithSudoGetsNoCacheAndOneLine(facts: ImageFacts?, line: String) throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
@@ -512,7 +512,7 @@ struct ToolCacheDiskTests {
 
         #expect(disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: facts, logger: h.logger).isEmpty)
         #expect(calls.value == 0)
-        #expect(h.said == ["[debug] host.slot \(line)"])
+        #expect(h.said == [line])
     }
 
     @Test func aHandMadeImageIsAMacOSDiskThatALinuxVMLeavesOffWhileItsOtherCacheAttaches() throws {
@@ -545,7 +545,7 @@ struct ToolCacheDiskTests {
         #expect(h.said == ["[debug] host.slot VM slot boots without the tool cache github: \(reason.replacingOccurrences(of: "IMAGE", with: github.image))"])
     }
 
-    @Test func aLinuxImageWithNoLockFileOrNotBuiltYetIsLeftOffAtDebug() throws {
+    @Test func aLinuxImageWithNoLockFileIsLeftOffAtDebugAndOneNotBuiltYetAsOnMacOS() throws {
         let h = try ToolCacheHost()
         try h.makeVMDirectory("slot")
         let github = try linuxCache("github", in: try TemporaryFolders.make("caches"))
@@ -556,7 +556,7 @@ struct ToolCacheDiskTests {
         #expect(h.disk.prepare(vm: "slot", config: linuxVM([github.cache]), facts: Self.ubuntu, logger: h.logger).isEmpty)
         #expect(h.said == [
             "[debug] host.slot VM slot boots without the tool cache github: no lock file describes its image \(github.image) as it is now, so a guest would not know what to mount",
-            "[debug] host.slot VM slot boots without the tool cache github: its image for linux-arm64-ubuntu24.04 is not built yet",
+            "[warning] host.slot VM slot boots without the tool cache github: its image for linux-arm64-ubuntu24.04 is not built yet",
         ])
     }
 

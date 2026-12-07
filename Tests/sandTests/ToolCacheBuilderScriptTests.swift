@@ -272,7 +272,7 @@ private final class BuilderTree {
         let statStub = try stub("stat", statUID.map { "echo \($0)" } ?? #"exec /usr/bin/stat "$@""#)
         let mountVirtiofsStub = try stub("mount_virtiofs", mountVirtiofs)
         let script = root.appendingPathComponent("builder.sh")
-        try file(script, ToolCacheBuilderGuest.script)
+        try file(script, ToolCacheBuilderGuest.script(.macos))
         var environment = [
             "HOME": root.path,
             "SAND_TCB_STEP": step,
@@ -306,7 +306,7 @@ struct ToolCacheBuilderScriptTests {
     @Test func theScriptsAreValidForTheShellRunShRunsThemWith() async throws {
         let folder = try TemporaryFolders.make("script")
         let scripts = [
-            "builder.sh": ToolCacheBuilderGuest.script, "run.sh": ToolCacheBuilderGuest.runScript,
+            "builder.sh": ToolCacheBuilderGuest.script(.macos), "linux-builder.sh": ToolCacheBuilderGuest.script(.linux), "run.sh": ToolCacheBuilderGuest.runScript,
             "start.sh": ToolCacheBuilderGuest.startScript(id: "tool-1", text: "true"), "poll.sh": ToolCacheBuilderGuest.pollScript(id: "tool-1"),
             "stop.sh": ToolCacheBuilderGuest.stopGroupScript(pid: 812),
         ]

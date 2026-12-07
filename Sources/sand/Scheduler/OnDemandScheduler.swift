@@ -601,10 +601,11 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         await placeToolCacheBuild(decision, routes: pickerRoutes, now: now)
     }
 
-    // The placer starts a build or a facts boot only while the Mac is idle: no job a served on-demand macOS route could
-    // boot a VM for, as a poll of each of their servers no older than two poll intervals shows, no macOS VM coming up,
-    // and a slot nobody holds or is owed. A client that does not want to poll, because every route it serves is at a
-    // cap, or whose routes are all parked or refused, has no job sand could boot for, so its old poll holds nothing back.
+    // The placer starts a build or a facts boot only while the Mac is idle for its platform: no job a served on-demand
+    // route of the platform could boot a VM for, as a poll of each of their servers no older than two poll intervals
+    // shows, no VM of the platform coming up, and for macOS a slot nobody holds or is owed. A client that does not want
+    // to poll, because every route it serves is at a cap, or whose routes are all parked or refused, has no job sand
+    // could boot for, so its old poll holds nothing back.
     private func placeToolCacheBuild(_ decision: PickerDecision, routes pickerRoutes: [PickerRoute], now: ContinuousClock.Instant) async {
         guard let placer = environment.toolCachePlacer, !draining, !shuttingDown else {
             return
@@ -615,25 +616,34 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 self?.requestStep()
             }
         }
-        let macOSRoutes = Set(pickerRoutes.filter { $0.served && $0.onDemand && $0.countsAsMacOS && $0.parked == nil && $0.refused == nil }.map(\.index))
-        let stale = clients.first { client in
-            guard client.wants, !client.routes.isDisjoint(with: macOSRoutes) else {
-                return false
-            }
-            guard let last = client.snapshot?.lastSuccessfulPoll else {
-                return true
-            }
-            return now - last > client.source.pollInterval * 2
+        func stale(macOS: Bool) -> String? {
+            let routes = Set(pickerRoutes.filter { $0.served && $0.onDemand && $0.countsAsMacOS == macOS && $0.parked == nil && $0.refused == nil }.map(\.index))
+            return clients.first { client in
+                guard client.wants, !client.routes.isDisjoint(with: routes) else {
+                    return false
+                }
+                guard let last = client.snapshot?.lastSuccessfulPoll else {
+                    return true
+                }
+                return now - last > client.source.pollInterval * 2
+            }?.source.server
         }
         let comingUp: [RunnerPhase] = [.chosen, .cloning, .booting, .registering, .starting]
-        let booting = runners.filter { _, tracked in
-            comingUp.contains(tracked.view.phase) && tracked.routeIndex.flatMap { routesByIndex[$0] }.map(countsAsMacOS) ?? true
-        }.keys.sorted() + warmRunners.filter { _, warm in
-            (warm.phase == .booting || warm.phase == .starting) && routesByIndex[warm.info.routeIndex].map(countsAsMacOS) ?? true
-        }.keys.sorted()
-        await placer.pass(.init(
-            jobs: decision.wantMacOSSlot, waitingForSlot: decision.waitingForMacOSSlot, stalePoll: stale?.source.server, booting: booting, prepared: imageReady
-        ))
+        func booting(macOS: Bool) -> [String] {
+            runners.filter { _, tracked in
+                comingUp.contains(tracked.view.phase) && (tracked.routeIndex.flatMap { routesByIndex[$0] }.map(countsAsMacOS) ?? true) == macOS
+            }.keys.sorted() + warmRunners.filter { _, warm in
+                (warm.phase == .booting || warm.phase == .starting) && (routesByIndex[warm.info.routeIndex].map(countsAsMacOS) ?? true) == macOS
+            }.keys.sorted()
+        }
+        var demand = ToolCacheBuildPlacer.Demand(
+            jobs: decision.wantMacOSSlot, waitingForSlot: decision.waitingForMacOSSlot, stalePoll: stale(macOS: true), booting: booting(macOS: true), prepared: imageReady
+        )
+        demand.linuxJobs = decision.wantLinuxPlace
+        demand.waitingForBudget = decision.waitingForBudget
+        demand.linuxStalePoll = stale(macOS: false)
+        demand.linuxBooting = booting(macOS: false)
+        await placer.pass(demand)
     }
 
     // The take is noted with the first view that shows busy, so no pass sees one without the other, unless a

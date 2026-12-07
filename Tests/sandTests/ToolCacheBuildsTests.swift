@@ -46,6 +46,87 @@ extension CycleRig {
 struct ToolCacheBuildsTests {
     // MARK: When a build runs
 
+    // MARK: Linux targets
+
+    private func linuxConfig(_ rig: CycleRig, _ runners: [(name: String, source: String, guest: String)], caches: String = "", takes: String = "") throws -> Config {
+        let entries = runners.map { runner in
+            """
+              - name: \(runner.name)
+                vm: { source: { type: local, name: \(runner.source) }, guest: \(runner.guest)\(takes) }
+                provisioner: { type: script, config: { run: ./job.sh } }
+            """
+        }
+        return try Config.load(data: Data("\(rig.hostCaches)\n\(caches)runners:\n\(entries.joined(separator: "\n"))\n".utf8))
+    }
+
+    private func images(_ rig: CycleRig, _ config: Config) -> [String] {
+        ToolCacheBuilds.targets(config: config, only: [], guest: { $0.guestOverride }, facts: rig.facts, detector: GuestOSDetector(tartHome: rig.tartHome), token: { _ in nil })
+            .map { String($0.image.dropFirst(rig.toolsRoot.count + 1)) }
+    }
+
+    @Test func aLinuxImageBecomesATargetOnceItsFactsSayUbuntuWithSudo() throws {
+        let rig = try CycleRig()
+        let config = try linuxConfig(rig, [("mac", "golden", "macos"), ("ubuntu", "noble", "linux")])
+        let detector = GuestOSDetector(tartHome: rig.tartHome)
+        let (vms, warm) = ToolCacheBuilds.served(config: config, only: [], guest: { $0.guestOverride })
+        let key = try rig.serveUbuntu(os: nil, sudo: nil)
+
+        #expect(images(rig, config) == ["github/macos-arm64.img"])
+        #expect(ToolCacheBuilds.unknownLinux(vms: vms, warm: warm, guest: { $0.guestOverride }, facts: rig.facts, detector: detector).map { "\($0.source.resolvedSource) \($0.warmOnly)" } == ["noble true"])
+
+        _ = rig.facts.update(key) { $0.os = "debian 12"; $0.sudo = true }
+        #expect(images(rig, config) == ["github/macos-arm64.img"])
+        #expect(ToolCacheBuilds.unknownLinux(vms: vms, warm: warm, guest: { $0.guestOverride }, facts: rig.facts, detector: detector).isEmpty)
+
+        _ = rig.facts.update(key) { $0.os = "ubuntu 24.04"; $0.sudo = false }
+        #expect(images(rig, config) == ["github/macos-arm64.img"])
+
+        _ = rig.facts.update(key) { $0.sudo = true }
+        #expect(images(rig, config) == ["github/macos-arm64.img", "github/linux-arm64-ubuntu24.04.img"])
+        let target = try #require(ToolCacheBuilds.targets(config: config, only: [], guest: { $0.guestOverride }, facts: rig.facts, detector: detector, token: { _ in nil }).last)
+        #expect(target.spec.platform == .ubuntu("24.04"))
+        #expect(target.sources.map(\.resolvedSource) == ["noble"])
+    }
+
+    @Test func eachCachesImagesComeMacOSFirstThenEachUbuntuByVersion() throws {
+        let rig = try CycleRig()
+        try rig.serveUbuntu()
+        try rig.serveUbuntu(.init(type: .local, image: nil, name: "jammy"), os: "ubuntu 22.04")
+        let config = try linuxConfig(
+            rig, [("ubuntu", "noble", "linux"), ("old", "jammy", "linux"), ("mac", "golden", "macos")],
+            caches: "toolCaches:\n  apps: { tools: { add: { node: [\"24.*\"] } } }\n", takes: ", toolCaches: [github, apps]"
+        )
+
+        #expect(images(rig, config) == [
+            "github/macos-arm64.img", "github/linux-arm64-ubuntu22.04.img", "github/linux-arm64-ubuntu24.04.img",
+            "apps/macos-arm64.img", "apps/linux-arm64-ubuntu22.04.img", "apps/linux-arm64-ubuntu24.04.img",
+        ])
+    }
+
+    @Test func aRunWorksOutALinuxTargetAgainOnceItsFactsArriveAndWantsItsFactsBootUntilThen() async throws {
+        let rig = try CycleRig()
+        let config = try linuxConfig(rig, [("ubuntu", "noble", "linux")])
+        let detector = GuestOSDetector(tartHome: rig.tartHome)
+        let key = try rig.serveUbuntu(os: nil, sudo: nil)
+        let (onDemand, warm) = ToolCacheBuilds.served(config: config, only: [], guest: { $0.guestOverride })
+        let vms = onDemand + warm
+        let source = ToolCacheBuilds.TargetSource(
+            targets: { [facts = rig.facts] in ToolCacheBuilds.targets(vms: vms, guest: { $0.guestOverride }, facts: facts, detector: detector, token: { _ in nil }) },
+            unknownLinux: { [facts = rig.facts] in ToolCacheBuilds.unknownLinux(vms: vms, warm: [], guest: { $0.guestOverride }, facts: facts, detector: detector) }
+        )
+        let builds = ToolCacheBuilds(targets: source.targets(), source: source, environment: rig.environment(), root: rig.root)
+
+        await builds.refreshTargets()
+        #expect(await builds.images.isEmpty)
+        #expect(await builds.factsWanted.map(\.resolvedSource) == ["noble"])
+
+        _ = rig.facts.update(key) { $0.os = "ubuntu 24.04"; $0.sudo = true }
+        await builds.refreshTargets()
+        #expect(await builds.images == [rig.ubuntuImage])
+        #expect(await builds.spec(rig.ubuntuImage)?.platform == .ubuntu("24.04"))
+        #expect(await builds.factsWanted.isEmpty)
+    }
+
     @Test func aMissingImageIsDueAndBecomesReadyOnlyAfterTheHostWork() async throws {
         let rig = try CycleRig()
         let builds = rig.builds()

@@ -10,13 +10,16 @@ private struct PlacerRig {
     let manual = ManualDemandClock()
     let placer: ToolCacheBuildPlacer
 
-    init(_ rig: CycleRig, builds: ToolCacheBuilds? = nil, slots: MacOSSlots = MacOSSlots(warmReservations: []), memory: MemoryBudget? = nil, hostDisk: HostDisk? = nil, countsForeign: Bool = false) {
+    init(
+        _ rig: CycleRig, builds: ToolCacheBuilds? = nil, bases: [Config.RunnerConfig]? = nil, slots: MacOSSlots = MacOSSlots(warmReservations: []), memory: MemoryBudget? = nil,
+        hostDisk: HostDisk? = nil, countsForeign: Bool = false
+    ) {
         self.rig = rig
         let builds = builds ?? rig.builds()
         self.builds = builds
         self.slots = slots
         placer = ToolCacheBuildPlacer(
-            builds: builds, bases: [.init(config: rig.base, onDemand: false)], slots: slots, memory: memory, hostDisk: hostDisk,
+            builds: builds, bases: (bases ?? [rig.base]).map { .init(config: $0, onDemand: false) }, slots: slots, memory: memory, hostDisk: hostDisk,
             tart: Tart(processRunner: rig.host, logger: Logger(label: "test", minimumLevel: .critical)), guestDetector: GuestOSDetector(tartHome: rig.tartHome),
             clock: manual.clock, countsForeign: countsForeign, logger: Logger(label: "sand.tool-cache", minimumLevel: .debug, sink: rig.lines.sink)
         )
@@ -30,6 +33,23 @@ private struct PlacerRig {
     var building: Bool {
         get async { await slots.holders().contains(.builder(rig.builderVM)) }
     }
+}
+
+/// The github image for macOS and for Ubuntu 24.04, each served by a VM of its platform, with their host work done.
+private func bothPlatforms(_ rig: CycleRig, memory: MemoryBudget? = nil) async throws -> PlacerRig {
+    try rig.serveUbuntu()
+    let builds = ToolCacheBuilds(targets: [rig.target, rig.ubuntuTarget], environment: rig.environment(), root: rig.root)
+    let placed = PlacerRig(rig, builds: builds, bases: [rig.base, rig.ubuntuBase], memory: memory)
+    await builds.start()
+    try await waitUntil("the host work of both") { await builds.readyImages.count == 2 }
+    return placed
+}
+
+private func linuxJob(_ id: Int) -> QueuedJob {
+    QueuedJob(
+        id: id, runId: id, runAttempt: 1, repository: "ios/server", name: "test", workflowName: "ci", labels: ["self-hosted", "linux"],
+        runnerGroupId: nil, runnerGroupName: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000), htmlUrl: nil
+    )
 }
 
 private func job(_ id: Int, repository: String = "ios/app") -> QueuedJob {
@@ -259,6 +279,88 @@ struct ToolCacheIdleTests {
 
     // On its own, the placer looks again for a VM it counted that sand did not start, so the slot comes back when the
     // VM ends.
+    // MARK: Two platforms
+
+    @Test func aQueuedLinuxJobHoldsBackTheLinuxBuildAndNotTheMacOSOne() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let placed = try await bothPlatforms(rig)
+        var demand = ToolCacheBuildPlacer.Demand()
+        demand.linuxJobs = [linuxJob(1)]
+
+        await placed.pass(demand)
+        await placed.pass(after: .seconds(300), demand)
+
+        try await waitUntil("the macOS build") { reached.get }
+        #expect(await placed.building)
+        #expect(await placed.builds.phase(rig.ubuntuImage) == .ready)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github for Ubuntu 24.04 waits: a queued job of ios/server (self-hosted, linux) could take the place") == 1)
+        #expect(rig.lines.count("tool cache build of github waits: a queued job") == 0)
+        gate.set(true)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    @Test func aQueuedMacOSJobHoldsBackTheMacOSBuildAndALinuxBuildTakesNoSlotButItsMemoryAndCores() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let memory = MemoryBudget(budgetMb: 16_000, coreBudget: 8, warmReservations: [])
+        let placed = try await bothPlatforms(rig, memory: memory)
+        let demand = ToolCacheBuildPlacer.Demand(jobs: [job(1)])
+
+        await placed.pass(demand)
+        await placed.pass(after: .seconds(300), demand)
+
+        try await waitUntil("the Linux build") { reached.get }
+        let builder = ToolCacheBuildSpec.builderVM(image: rig.ubuntuImage)
+        #expect(await placed.builds.phase(rig.ubuntuImage) == .building(builder))
+        #expect(await placed.slots.holders().isEmpty)
+        #expect(await memory.view().holders == [.init(name: builder, mb: MemoryLimit.counted(4096), kind: .onDemand, cores: 2)])
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+        #expect(rig.lines.count("tool cache build: builder VM \(builder) from noble in room in the host budget") == 1)
+
+        // One build at a time: the macOS one waits for the Linux one, whatever its own platform's idleness.
+        await placed.pass(after: .seconds(600))
+        #expect(await placed.builds.phase(rig.image) == .ready)
+        #expect(await placed.slots.holders().isEmpty)
+
+        let waiting = linuxJob(2)
+        var linux = ToolCacheBuildPlacer.Demand()
+        linux.waitingForBudget = [waiting]
+        await placed.pass(linux)
+        #expect(rig.lines.count("a queued job of ios/server (self-hosted, linux) waits for the room in the host budget of the tool cache build of github for Ubuntu 24.04, which sand does not end for a job and cannot suspend now (suspension is not proven on this Mac); it runs at most 80m more") == 1)
+
+        // A macOS job short of the memory the Linux builder holds waits for that build too.
+        await placed.pass(ToolCacheBuildPlacer.Demand(jobs: [job(3)], waitingForBudget: [job(3)]))
+        #expect(rig.lines.count("a queued job of ios/app (self-hosted, macos-27) waits for the room in the host budget of the tool cache build of github for Ubuntu 24.04, which sand does not end for a job and cannot suspend now (suspension is not proven on this Mac); it runs at most 80m more") == 1)
+        gate.set(true)
+        try await waitUntil("the Linux build to end and give its room back") { await memory.view().holders.isEmpty }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // A Linux builder's place is room in the host budget: while the budget is full the window does not run, so the
+    // build starts only once the room has been free for the whole window.
+    @Test func aFullHostBudgetHoldsBackTheLinuxBuildForTheWholeWindow() async throws {
+        let rig = try CycleRig()
+        let (reached, gate) = holdAtFinish(rig)
+        let memory = MemoryBudget(budgetMb: 16_000, coreBudget: 8, warmReservations: [])
+        #expect(await memory.takeOnDemand("od-1", mb: 14_000))
+        let placed = try await bothPlatforms(rig, memory: memory)
+        let busy = ToolCacheBuildPlacer.Demand(jobs: [job(1)])
+
+        await placed.pass(busy)
+        await placed.pass(after: .seconds(600), busy)
+        #expect(await placed.builds.phase(rig.ubuntuImage) == .ready)
+        #expect(rig.lines.count("[info] sand.tool-cache tool cache build of github for Ubuntu 24.04 waits: the host budget has no room for a Linux builder") == 1)
+
+        await memory.release(.onDemand("od-1"))
+        await placed.pass(after: .seconds(1), busy)
+        #expect(await placed.builds.phase(rig.ubuntuImage) == .ready)
+        await placed.pass(after: .seconds(300), busy)
+        try await waitUntil("the Linux build") { reached.get }
+        gate.set(true)
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
     @Test func onItsOwnAVMSandDidNotStartGivesItsSlotBackWhenItEnds() async throws {
         let rig = try CycleRig()
         let slots = MacOSSlots(warmReservations: ["w1"])

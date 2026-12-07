@@ -1,9 +1,9 @@
 import Foundation
 
-// sand prepare's build phase. Only while no sand run serves on this Mac: a facts boot of each served image whose macOS
-// version sand does not know, then every tool cache image the config needs that is missing or due, one at a time,
-// github first and then by name. A backoff does not hold a build back, since the operator asked for it, and a failure
-// is still recorded for the next sand run.
+// sand prepare's build phase. Only while no sand run serves on this Mac: a facts boot of each served image whose facts
+// sand does not know, macOS and Linux, then every tool cache image the config needs that is missing or due, one at a
+// time, github first and then by name, and within a cache macOS first and then each Ubuntu by its version. A backoff
+// does not hold a build back, since the operator asked for it, and a failure is still recorded for the next sand run.
 struct PrepareBuild: Sendable {
     struct Summary: Sendable, Equatable {
         var built = 0
@@ -27,6 +27,8 @@ struct PrepareBuild: Sendable {
     let only: [String]
     let stateDirectory: URL
     let environment: ToolCacheBuildEnvironment
+    // What the host budget is worked out on, as sand run reads it.
+    var host = HostFacts.thisMac
     var loadKeys: @Sendable ([GitHubAppKeys.Use]) async throws -> GitHubAppKeys = { try await RunSetup.loadKeys($0) }
     let logger: Logger
 
@@ -52,31 +54,44 @@ struct PrepareBuild: Sendable {
     }
 
     private var plainTargets: [ToolCacheBuildTarget] {
-        ToolCacheBuilds.targets(vms: served, guest: guest, token: { _ in nil })
+        ToolCacheBuilds.targets(vms: served, guest: guest, facts: environment.facts, detector: environment.guestDetector, token: { _ in nil })
+    }
+
+    private var unknownLinux: [Config.VMSource] {
+        ToolCacheBuilds.unknownLinux(vms: served, warm: [], guest: guest, facts: environment.facts, detector: environment.guestDetector).map(\.source)
     }
 
     // Only the Apps of runners whose VMs take a cache that prepare may build and whose actions sand fetches from those
     // runners' own servers: every cache with actions.add, and a cache with steps only for runners on a server other than
     // github.com, where a step's action may live. Without them api.github.com is asked with no token, which skips
-    // actions on other servers.
+    // actions on other servers. A Linux VM whose image's facts are not known yet counts with every cache it takes, since
+    // its images are missing.
     func keyUses(images: Set<String>? = nil) -> [GitHubAppKeys.Use] {
         let wanted = plainTargets.filter { images?.contains($0.image) ?? true }
         let adding = Set(wanted.filter { !$0.spec.actionsAdd.isEmpty }.map(\.image))
         let stepping = Set(wanted.filter { !$0.spec.steps.isEmpty }.map(\.image))
+        let unknown = Set(unknownLinux.map(\.resolvedSource))
         let sources = Set(served.filter { entry in
             let ownServer = (try? GitHubHost(serverUrl: entry.github?.serverUrl)).map { $0.apiURL != GitHubHost.dotCom.apiURL } ?? false
-            return entry.vm.resolvedToolCaches.contains { $0.builds && (adding.contains($0.image) || (ownServer && stepping.contains($0.image))) }
+            let caches = entry.vm.resolvedToolCaches.filter(\.builds)
+            if unknown.contains(entry.vm.source.resolvedSource) {
+                return caches.contains { !($0.definition.actions?.add ?? []).isEmpty || (ownServer && !($0.definition.steps ?? []).isEmpty) }
+            }
+            guard let platform = ToolCacheBuilds.platform(of: entry.vm, guest: guest(entry.vm), facts: environment.facts, detector: environment.guestDetector) else {
+                return false
+            }
+            return caches.compactMap { $0.image(for: platform) }.contains { adding.contains($0) || (ownServer && stepping.contains($0)) }
         }.compactMap { $0.github?.privateKeySource })
         return GitHubAppKeys.uses(in: config).filter { sources.contains($0.source) }
     }
 
     func run() async throws -> Summary {
         var summary = Summary()
-        guard !plainTargets.isEmpty else {
+        guard !plainTargets.isEmpty || !unknownLinux.isEmpty else {
             return summary
         }
         let pending = ToolCacheBuilds.pending(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now())
-        let due = Set(pending.map(\.image))
+        var due = Set(pending.map(\.image))
         let serving: ServeLock
         switch ServeLock.exclusive(root: root, now: environment.now()) {
         case .held(let held):
@@ -110,41 +125,36 @@ struct PrepareBuild: Sendable {
             return summary
         }
         await builds.cleanForPrepare()
-        var order: [(image: String, spec: ToolCacheBuildSpec)] = []
-        for image in await builds.images {
-            if let spec = await builds.spec(image) {
-                order.append((image, spec))
-            }
-        }
-        order.sort { a, b in
-            let builtIn = Config.ToolCacheCatalog.builtIn
-            return a.spec.name == builtIn ? b.spec.name != builtIn : b.spec.name != builtIn && a.spec.name < b.spec.name
-        }
         let bases = ToolCacheBuildPlacer.bases(
             routes: (try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? [], warm: RunPlan(config: config, only: only, guest: guest).warm.map(\.config)
         )
 
         var last: String?
         var booted = Set<String>()
-        for (image, _) in order {
-            for unknown in await builds.unknownSources(image) {
-                let source = unknown.resolvedSource
-                guard booted.insert(source).inserted, let base = bases.first(where: { $0.config.vm.source.resolvedSource == source && guest($0.config.vm) != .linux }) else {
-                    continue
-                }
-                if let stop = await refusalBeforeStart(environment, after: last) {
-                    say(stop)
-                    summary.left += leave(order[...], due: due, reason: Self.stopped)
-                    return summary
-                }
-                serving.update { $0.factsBoot = source }
-                await ImageFactsBoot(environment: environment, root: root).run(base: base.config)
-                serving.update { $0.factsBoot = nil }
-                if Task.isCancelled {
-                    return summary
-                }
+        var unknown = await builds.unknownLinuxSources
+        for image in await builds.images {
+            unknown += await builds.unknownSources(image)
+        }
+        for source in unknown.map(\.resolvedSource) {
+            guard booted.insert(source).inserted, let base = bases.first(where: { $0.config.vm.source.resolvedSource == source }) else {
+                continue
+            }
+            if let stop = await refusalBeforeStart(environment, for: guest(base.config.vm) ?? .macos, builder: base.config.vm, after: last) {
+                say(stop)
+                summary.left += leave(await order(builds), due: due, reason: Self.stopped)
+                return summary
+            }
+            serving.update { $0.factsBoot = source }
+            await ImageFactsBoot(environment: environment, root: root).run(base: base.config)
+            serving.update { $0.factsBoot = nil }
+            if Task.isCancelled {
+                return summary
             }
         }
+        // A Linux image is known only once a facts boot or a VM said which Ubuntu it runs.
+        await builds.refreshTargets()
+        let order = await order(builds)
+        due.formUnion(order.filter { toolCacheFileIdentity($0.image) == nil }.map(\.image))
 
         for (index, (image, spec)) in order.enumerated() {
             let title = "tool cache \(spec.name) \(ToolCacheFiles(image: image).stem)"
@@ -167,7 +177,7 @@ struct PrepareBuild: Sendable {
                     summary.left += 1
                     continue
                 }
-                if let stop = await refusalBeforeStart(environment, after: last) {
+                if let stop = await refusalBeforeStart(environment, for: spec.platform.guest, builder: base.config.vm, after: last) {
                     await builds.abandon(image)
                     say(stop)
                     summary.left += leave(order[index...], due: due.union([image]), reason: Self.stopped)
@@ -185,7 +195,8 @@ struct PrepareBuild: Sendable {
                 }
                 if case .idle = await builds.phase(image), case .lock(let lock) = ToolCacheLock.read(ToolCacheFiles(image: image).lockFile) {
                     let running = DoctorJobs.describe(.seconds(Int(lock.runningSeconds ?? 0)))
-                    say("\(title) (macOS \(ToolCacheBuildCycle.majorsText(lock.majors ?? []))) built in \(running) of its \(ToolCacheBuildSpec.durationText(spec.buildTimeout)) limit, \(ToolCacheBuildCycle.used(lock)) used")
+                    let served = spec.platform == .macOS ? "macOS \(ToolCacheBuildCycle.majorsText(lock.majors ?? []))" : spec.platform.title
+                    say("\(title) (\(served)) built in \(running) of its \(ToolCacheBuildSpec.durationText(spec.buildTimeout)) limit, \(ToolCacheBuildCycle.used(lock)) used")
                     summary.built += 1
                 } else {
                     sayFailed(title, image: image)
@@ -220,8 +231,26 @@ struct PrepareBuild: Sendable {
 
     static let stopped = "prepare stopped before it"
 
+    // github first, then by name, and within a cache macOS first and then each Ubuntu by its version. Each image is one
+    // cache and platform, so the order is total.
+    private func order(_ builds: ToolCacheBuilds) async -> [(image: String, spec: ToolCacheBuildSpec)] {
+        var order: [(image: String, spec: ToolCacheBuildSpec)] = []
+        for image in await builds.images {
+            if let spec = await builds.spec(image) {
+                order.append((image, spec))
+            }
+        }
+        let builtIn = Config.ToolCacheCatalog.builtIn
+        return order.sorted { a, b in
+            if a.spec.name != b.spec.name {
+                return a.spec.name == builtIn ? true : b.spec.name == builtIn ? false : a.spec.name < b.spec.name
+            }
+            return a.spec.platform < b.spec.platform
+        }
+    }
+
     // The images from here on that are missing or due, each named with why it is left. Returns how many.
-    private func leave(_ remaining: ArraySlice<(image: String, spec: ToolCacheBuildSpec)>, due: Set<String>, reason: String) -> Int {
+    private func leave<Remaining: Collection>(_ remaining: Remaining, due: Set<String>, reason: String) -> Int where Remaining.Element == (image: String, spec: ToolCacheBuildSpec) {
         let left = remaining.filter { due.contains($0.image) }
         for entry in left {
             say("tool cache \(entry.spec.name) \(ToolCacheFiles(image: entry.image).stem) left: \(reason)")
@@ -238,8 +267,10 @@ struct PrepareBuild: Sendable {
     private func sayServing(_ pending: [ToolCacheBuilds.Pending]) {
         let never = Set(ToolCacheBuilds.unbuildable(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now()).map(\.name))
         var named = Set<String>()
-        for entry in pending where named.insert(entry.name).inserted {
-            if never.contains(entry.name) {
+        for entry in pending where named.insert("\(entry.name) \(entry.platform.guest)").inserted {
+            if entry.platform != .macOS {
+                say("a sand run serves on this Mac, so prepare builds nothing; it builds \(entry.name) for \(entry.platform.title) itself at an idle moment with room in the host budget")
+            } else if never.contains(entry.name) {
                 say("a sand run serves on this Mac and its warm runners hold both macOS slots, so \(entry.name) is never built while it runs; stop it, run sand prepare, then start it again")
             } else {
                 say("a sand run serves on this Mac, so prepare builds nothing; it builds \(entry.name) itself at an idle moment with a free macOS slot")
@@ -255,13 +286,44 @@ struct PrepareBuild: Sendable {
         return "a sand run is waiting to serve, so prepare stops \(last.map { "after \($0)" } ?? "before it builds anything"); stop sand and run sand prepare again to build the rest"
     }
 
-    // Before each facts boot and build: a run that waits to serve stops prepare, and so does a Mac whose macOS VMs leave
-    // no room for a builder.
-    private func refusalBeforeStart(_ environment: ToolCacheBuildEnvironment, after last: String?) async -> String? {
+    // Before each facts boot and build: a run that waits to serve stops prepare, and so does a Mac whose VMs leave no
+    // place for the VM it boots: one of Apple's two for macOS, its memory and cores in the host budget for Linux.
+    private func refusalBeforeStart(_ environment: ToolCacheBuildEnvironment, for guest: GuestOS, builder: Config.VM, after last: String?) async -> String? {
         if let waiting = waitingRun(after: last) {
             return waiting
         }
-        return await macOSPlaceRefusal(environment)
+        return guest == .macos ? await macOSPlaceRefusal(environment) : await budgetRefusal(environment, builder: builder)
+    }
+
+    // Every VM that runs on this Mac counts against the host budget, whoever started it, and a suspended one does not.
+    private func budgetRefusal(_ environment: ToolCacheBuildEnvironment, builder: Config.VM) async -> String? {
+        guard let listed = try? await environment.tart.list() else {
+            return nil
+        }
+        let detector = environment.guestDetector
+        let running = listed.filter(\.running).map(\.name).sorted()
+        func refusal(left: String, of budget: String, need: String) -> String {
+            let leaving = running.isEmpty ? "\(budget) is \(left)" : "the VMs that run on this Mac (\(Self.names(running))) leave \(left) of \(budget)"
+            return "\(leaving), and a VM of \(builder.source.resolvedSource) needs \(need), so no builder can boot; \(running.isEmpty ? "raise the limit" : "stop one") and run sand prepare again"
+        }
+        if let limit = config.memoryLimit(on: host), case .known(let mb, _) = detector.memoryMb(for: builder) {
+            let need = MemoryLimit.counted(mb)
+            let left = limit.budgetMb - running.reduce(0) { $0 + MemoryLimit.counted(detector.memoryMb(vmNamed: $1) ?? 0) }
+            if need > left {
+                return refusal(left: MemoryText.describe(max(0, left)), of: "the host.memory budget", need: MemoryText.describe(need))
+            }
+        }
+        if let cores = config.coreLimit(on: host), let need = detector.cpuCount(for: builder) {
+            let left = cores.budget - running.reduce(0) { $0 + (detector.cpuCount(vmNamed: $1) ?? 0) }
+            if need > left {
+                return refusal(left: "\(max(0, left)) cores", of: "what host.cores leaves for guests", need: "\(need)")
+            }
+        }
+        return nil
+    }
+
+    private static func names(_ vms: [String]) -> String {
+        vms.count > 2 ? vms.dropLast().joined(separator: ", ") + " and " + vms.last! : vms.joined(separator: " and ")
     }
 
     // A builder needs at most one other macOS VM running, since Apple allows two. A suspended VM does not run, and one
@@ -274,7 +336,7 @@ struct PrepareBuild: Sendable {
         guard running.count >= MacOSSlots.capacity else {
             return nil
         }
-        let names = running.count > 2 ? running.dropLast().joined(separator: ", ") + " and " + running.last! : running.joined(separator: " and ")
+        let names = Self.names(running)
         if Set(running).isSubset(of: ownVMs()) {
             return "\(names) are VMs a stopped sand run left running, so no builder can boot; sand destroy removes them, or the next sand run takes them over"
         }
@@ -290,9 +352,12 @@ struct PrepareBuild: Sendable {
 
     // The first image the build may boot its builder from that is on this Mac: prepare pulls nothing in the middle.
     private func base(for image: String, builds: ToolCacheBuilds, bases: [ToolCacheBuildPlacer.Base], environment: ToolCacheBuildEnvironment) async -> ToolCacheBuildPlacer.Base? {
+        guard let platform = await builds.spec(image)?.platform else {
+            return nil
+        }
         for source in await builds.baseSources(image) {
-            for base in bases where base.config.vm.source.resolvedSource == source && guest(base.config.vm) != .linux
-                && base.config.vm.resolvedToolCaches.contains(where: { $0.builds && $0.image == image }) {
+            for base in bases where base.config.vm.source.resolvedSource == source && (guest(base.config.vm) ?? .macos) == platform.guest
+                && base.config.vm.resolvedToolCaches.contains(where: { $0.builds && $0.image(for: platform) == image }) {
                 if base.config.vm.source.type == .local {
                     return base
                 }

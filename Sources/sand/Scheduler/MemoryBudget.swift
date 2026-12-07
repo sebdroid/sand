@@ -185,7 +185,7 @@ actor MemoryBudget {
         if held.contains(where: { $0.holder == .onDemand(name) }) {
             return true
         }
-        guard mb <= freeForOnDemand, coreBudget.map({ cores <= $0 - coresHeldTotal - pendingCoresTotal - foreignCoresTotal }) ?? true else {
+        guard hasRoom(mb: mb, cores: cores) else {
             return false
         }
         held.append((.onDemand(name), mb))
@@ -258,6 +258,11 @@ actor MemoryBudget {
             heldCores[holder] = nil
         }
         grantWaiting()
+    }
+
+    // Whether an on-demand take of this size would fit now.
+    func hasRoom(mb: Int, cores: Int = 0) -> Bool {
+        mb <= freeForOnDemand && (coreBudget.map { cores <= $0 - coresHeldTotal - pendingCoresTotal - foreignCoresTotal } ?? true)
     }
 
     func view() -> MemoryView {

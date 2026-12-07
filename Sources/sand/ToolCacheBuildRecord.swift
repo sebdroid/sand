@@ -50,6 +50,11 @@ struct ToolCacheBuildRecord: Codable, Sendable, Equatable {
     // builder resumed after sand restarted scans for the token only while host.caches.dotComTokenPath still holds
     // that one.
     var stepsTokenSHA256: String?
+    // A Linux image: the UUID its volume is formatted with, and the random value and size of the empty file sand made,
+    // by which the builder proves the disk before it writes to it.
+    var uuid: String?
+    var diskMark: String?
+    var diskBytes: Int64?
     var startedAt: Date
     var downloadSeconds: Double
     // From the empty image on, without time suspended.

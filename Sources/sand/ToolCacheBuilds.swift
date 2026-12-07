@@ -63,7 +63,7 @@ actor ToolCacheBuilds {
     static let factsRetry: TimeInterval = 3_600
 
     private struct Target {
-        let target: ToolCacheBuildTarget
+        var target: ToolCacheBuildTarget
         var phase: Phase = .idle(nextCheck: nil)
         var held: ToolCacheGuard?
         var prepared: ToolCachePrepared?
@@ -84,8 +84,16 @@ actor ToolCacheBuilds {
         return "\(toolCacheFileIdentity(image).map { "\($0.inode)" } ?? "-") \(lock)"
     }
 
+    // Where the targets come from when they can change while sand runs: a Linux image is known only once facts say
+    // which Ubuntu a served image runs, so the targets are worked out again as facts arrive.
+    struct TargetSource: Sendable {
+        let targets: @Sendable () -> [ToolCacheBuildTarget]
+        let unknownLinux: @Sendable () -> [(source: Config.VMSource, warmOnly: Bool)]
+    }
+
     private var targets: [String: Target] = [:]
-    private let order: [String]
+    private var order: [String]
+    private let source: TargetSource?
     private let environment: ToolCacheBuildEnvironment
     nonisolated let suspension: ToolCacheSuspension.Setup?
     private let root: URL
@@ -119,11 +127,12 @@ actor ToolCacheBuilds {
     static let firstImageBytes: Int64 = 20_000_000_000
 
     init(
-        targets: [ToolCacheBuildTarget], environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared,
+        targets: [ToolCacheBuildTarget], source: TargetSource? = nil, environment: ToolCacheBuildEnvironment, root: URL, status: ToolCacheBuildStatus = .shared,
         elsewherePoll: TimeInterval = ToolCacheBuilds.defaultElsewherePoll, majorsPoll: TimeInterval = ToolCacheBuilds.defaultMajorsPoll,
         factsPoll: TimeInterval = ToolCacheBuilds.defaultFactsPoll, unbuildable: @escaping @Sendable () -> [Unbuildable] = { [] },
         unbuildableRepeat: TimeInterval = ToolCacheBuilds.defaultUnbuildableRepeat, mode: Mode = .serve
     ) {
+        self.source = source
         self.mode = mode
         self.elsewherePoll = elsewherePoll
         self.majorsPoll = majorsPoll
@@ -190,8 +199,24 @@ actor ToolCacheBuilds {
                 attempt.newImage = newImage
                 attempt.newInode = inode
                 try attempt.write(directory)
+            },
+            otherDownloads: { [weak self, image = target.image] in
+                await self?.downloads(besides: image) ?? []
             }
         )
+    }
+
+    // What the cache's other images have ready in the downloads folder they share, or nil while one of them downloads.
+    private func downloads(besides image: String) -> Set<String>? {
+        let folder = ToolCacheFiles(image: image).downloads.standardizedFileURL
+        var urls = Set<String>()
+        for (other, state) in targets where other != image && ToolCacheFiles(image: other).downloads.standardizedFileURL == folder {
+            if case .preparing = state.phase {
+                return nil
+            }
+            urls.formUnion(state.prepared?.items.map(\.url) ?? [])
+        }
+        return urls
     }
 
     private var leftovers: ToolCacheLeftovers {
@@ -235,11 +260,54 @@ actor ToolCacheBuilds {
     }
 
     private func decideAll() async {
+        refreshTargets()
         for image in order {
             await decide(image)
         }
         kickPrepare()
         scheduleTimer()
+    }
+
+    // Adds the images facts made known since, and drops those no served image needs any more while nothing is under way
+    // for them. An image kept takes the target as it is now while it waits.
+    func refreshTargets() {
+        guard let source else {
+            return
+        }
+        var fresh: [String] = []
+        for target in source.targets() where !fresh.contains(target.image) {
+            fresh.append(target.image)
+            if targets[target.image] == nil {
+                targets[target.image] = Target(target: target)
+            } else if let state = targets[target.image], Self.settled(state) {
+                targets[target.image]?.target = target
+            }
+        }
+        let kept = order.filter { image in
+            guard !fresh.contains(image), let state = targets[image] else {
+                return false
+            }
+            if Self.settled(state) {
+                targets[image] = nil
+                return false
+            }
+            return true
+        }
+        order = fresh + kept
+    }
+
+    private static func settled(_ state: Target) -> Bool {
+        switch state.phase {
+        case .preparing, .ready, .building, .elsewhere:
+            return false
+        default:
+            return state.held == nil && state.buildTask == nil && state.prepared == nil
+        }
+    }
+
+    // The served Linux images whose facts sand does not know yet.
+    var unknownLinuxSources: [Config.VMSource] {
+        source?.unknownLinux().map(\.source) ?? []
     }
 
     private func lock(_ image: String) -> ToolCacheLock.Read {
@@ -409,12 +477,12 @@ actor ToolCacheBuilds {
             return
         }
         // No build can take a slot while this config serves, so its downloads would only wait; sand prepare builds it.
-        let never = Set(unbuildable().map(\.name))
+        let never = Set(unbuildable().map { "\($0.name) \($0.stem)" })
         guard let image = order.first(where: { image in
             guard case .due = targets[image]?.phase else {
                 return false
             }
-            if let name = targets[image]?.target.spec.name, never.contains(name) {
+            if let name = targets[image]?.target.spec.name, never.contains("\(name) \(ToolCacheFiles(image: image).stem)") {
                 sayOnce(image, "unbuildable", .info, "\(image) is due, and no build can take a macOS slot while this config serves, so sand fetches nothing for it; sand prepare builds it while sand is stopped")
                 return false
             }
@@ -568,7 +636,7 @@ actor ToolCacheBuilds {
     // not waited for, since its runner's first boot finds that out. A boot that failed is not tried again within the
     // hour, an image no facts boot reaches is not waited for longer, and the build then goes ahead with what is known.
     private func factsWanted(_ image: String) -> [Config.VMSource] {
-        guard let state = targets[image], environment.facts != nil, toolCacheFileIdentity(image) == nil else {
+        guard let state = targets[image], state.target.spec.platform == .macOS, environment.facts != nil, toolCacheFileIdentity(image) == nil else {
             return []
         }
         let now = environment.now()
@@ -589,7 +657,7 @@ actor ToolCacheBuilds {
     // A first build also needs the macOS version of at least one image it serves.
     private func waitsForFacts(_ image: String) -> Bool {
         guard !factsWanted(image).isEmpty else {
-            guard let state = targets[image], environment.facts != nil, toolCacheFileIdentity(image) == nil else {
+            guard let state = targets[image], state.target.spec.platform == .macOS, environment.facts != nil, toolCacheFileIdentity(image) == nil else {
                 return false
             }
             return !state.target.majors(facts: environment.facts, detector: environment.guestDetector).contains { $0.major != nil }
@@ -597,6 +665,8 @@ actor ToolCacheBuilds {
         return true
     }
 
+    // Then each served Linux image whose facts are not known, which no target can name until they are, unless only warm
+    // runners serve it or its facts boot failed within the hour.
     var factsWanted: [Config.VMSource] {
         guard !draining, !held else {
             return []
@@ -609,6 +679,13 @@ actor ToolCacheBuilds {
             for source in factsWanted(image) where !wanted.contains(where: { $0.resolvedSource == source.resolvedSource }) {
                 wanted.append(source)
             }
+        }
+        let now = environment.now()
+        for (source, warmOnly) in source?.unknownLinux() ?? [] where !warmOnly && !wanted.contains(where: { $0.resolvedSource == source.resolvedSource }) {
+            if let tried = factsTried[source.resolvedSource], now.timeIntervalSince(tried) < Self.factsRetry {
+                continue
+            }
+            wanted.append(source)
         }
         return wanted
     }
@@ -631,6 +708,12 @@ actor ToolCacheBuilds {
             task.cancel()
         }
         factsTask = nil
+        // A Linux image's facts can make images of its Ubuntu known.
+        let known = order
+        refreshTargets()
+        for image in order where !known.contains(image) {
+            await decide(image)
+        }
         kickPrepare()
         scheduleTimer()
     }
@@ -645,7 +728,8 @@ actor ToolCacheBuilds {
         state.phase = .building(holder)
         state.prepared = nil
         state.held?.builderStarts()
-        state.control = suspension == nil ? nil : ToolCacheSuspendControl()
+        // A Linux builder is never suspended, so a job that needs its room waits for it.
+        state.control = suspension == nil || state.target.spec.platform != .macOS ? nil : ToolCacheSuspendControl()
         targets[image] = state
         return Claim(image: image, prepared: prepared)
     }
@@ -701,8 +785,12 @@ actor ToolCacheBuilds {
     // known to be of it, those whose major is not known yet; never one known to run another. Images whose facts say
     // the builder's sudo works come first, then those not known, each in config order.
     func baseSources(_ image: String) -> [String] {
-        guard let state = targets[image], let base = state.prepared?.baseMajor else {
+        guard let state = targets[image], let prepared = state.prepared else {
             return []
+        }
+        // A Linux image's sources are the served images of its Ubuntu whose facts say sudo works.
+        guard let base = prepared.baseMajor else {
+            return state.target.sources.map(\.resolvedSource)
         }
         let served = state.target.majors(facts: environment.facts, detector: environment.guestDetector)
         let matching = served.filter { $0.major == base }
@@ -937,7 +1025,7 @@ actor ToolCacheBuilds {
         targets[image]?.prepared = nil
         releaseGuard(image)
         targets[image]?.phase = attempt.parked ? .parked : .waiting(until: retryAt)
-        var line = "tool cache build failed at \(step): \(reason); macOS VMs keep running without a new tool cache (the current image stays if there is one); next try at \(retryAt.formatted(.iso8601))"
+        var line = "tool cache build failed at \(step): \(reason); \(state.target.spec.platform.title) VMs keep running without a new tool cache (the current image stays if there is one); next try at \(retryAt.formatted(.iso8601))"
         if let hint {
             line += ". To make the empty image once in a terminal: \(hint); sand then clones it and never runs diskutil"
         }
@@ -984,9 +1072,12 @@ actor ToolCacheBuilds {
         return targets[image]?.phase
     }
 
-    // The served images a build of this image draws its macOS versions from whose version sand does not know.
+    // The served images a build of this macOS image draws its macOS versions from whose version sand does not know.
     func unknownSources(_ image: String) -> [Config.VMSource] {
-        targets[image]?.target.majors(facts: environment.facts, detector: environment.guestDetector).filter { $0.major == nil }.map(\.source) ?? []
+        guard let state = targets[image], state.target.spec.platform == .macOS else {
+            return []
+        }
+        return state.target.majors(facts: environment.facts, detector: environment.guestDetector).filter { $0.major == nil }.map(\.source)
     }
 
     // A prepared image that prepare does not build after all: its share goes, and its attempt is cancelled.
@@ -1104,6 +1195,7 @@ actor ToolCacheBuilds {
         let suspending: Bool
         // Why it cannot be suspended now, or nil when it can.
         let blocker: String?
+        var platform: ToolCachePlatform = .macOS
     }
 
     func inSlot() -> InSlot? {
@@ -1116,7 +1208,7 @@ actor ToolCacheBuilds {
             return InSlot(
                 image: image, name: state.target.spec.name, fingerprint: state.target.spec.fingerprint, base: state.base ?? "",
                 running: control?.runningSeconds ?? wall, limit: state.target.spec.buildTimeout, suspended: control?.isSuspended == true,
-                suspending: control?.hasRequest == true, blocker: control.map(\.blocker) ?? ToolCacheBuildPlacer.noSuspension
+                suspending: control?.hasRequest == true, blocker: control.map(\.blocker) ?? ToolCacheBuildPlacer.noSuspension, platform: state.target.spec.platform
             )
         }
         return nil
@@ -1324,6 +1416,11 @@ actor ToolCacheBuilds {
                 wake = min(wake ?? at, at)
             }
         }
+        // A Linux VM's own boot can find out its image's facts too, which makes its images known.
+        if source?.unknownLinux().isEmpty == false {
+            let at = now.addingTimeInterval(factsPoll)
+            wake = min(wake ?? at, at)
+        }
         guard let wake else {
             return
         }
@@ -1371,59 +1468,115 @@ actor ToolCacheBuilds {
 extension ToolCacheBuilds {
     // The targets of the served on-demand routes and warm runners of a config.
     static func targets(
-        config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?, facts: ImageFactsStore? = nil, detector: GuestOSDetector? = nil,
         token: (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)?
     ) -> [ToolCacheBuildTarget] {
+        let (vms, warm) = served(config: config, only: only, guest: guest)
+        return targets(vms: vms, warm: warm, guest: guest, facts: facts, detector: detector, token: token)
+    }
+
+    // The VMs of the served on-demand routes, then those of the warm runners.
+    static func served(config: Config, only: [String], guest: @escaping @Sendable (Config.VM) -> GuestOS?) -> (vms: [VMEntry], warm: [VMEntry]) {
         let served = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).filter(\.served)
         let vms = served.filter(\.onDemand).map { ($0.runnerConfig.vm, $0.runnerConfig.provisioner.github) }
         let warm = RunPlan(config: config, only: only, guest: guest).warm.map { ($0.config.vm, $0.config.provisioner.github) }
-        return targets(vms: vms, warm: warm, guest: guest, token: token)
+        return (vms, warm)
     }
 
-    // One target for each image of every cache the given macOS VMs take, the implicit github included, with the GitHub
-    // hosts of their runners in config order: the on-demand VMs first, then the warm ones. An image only warm VMs take
-    // is built only in a slot no warm runner is owed, like any other.
+    typealias VMEntry = (vm: Config.VM, github: Config.Provisioner.GitHub?)
+
+    // The image a VM of this config clones: macOS for a macOS guest, and for a Linux guest the Ubuntu its image's facts
+    // name, once they say it has passwordless sudo, which mounting a clone needs. nil until then.
+    static func platform(of vm: Config.VM, guest: GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector?) -> ToolCachePlatform? {
+        guard guest == .linux else {
+            return .macOS
+        }
+        guard let facts, let detector else {
+            return nil
+        }
+        return ImageFactsStore.key(for: vm.source, detector: detector).flatMap { facts.load($0) }?.toolCacheImagePlatform(guest: .linux)
+    }
+
+    // The served Linux images that take a cache sand builds and whose facts are not known yet, each with whether only
+    // warm runners serve it, whose own first boot finds them out.
+    static func unknownLinux(vms: [VMEntry], warm: [VMEntry], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector?) -> [(source: Config.VMSource, warmOnly: Bool)] {
+        guard let facts, let detector else {
+            return []
+        }
+        var found: [(source: Config.VMSource, warmOnly: Bool)] = []
+        for (vm, isWarm) in vms.map({ ($0.vm, false) }) + warm.map({ ($0.vm, true) }) where guest(vm) == .linux && vm.resolvedToolCaches.contains(where: \.builds) {
+            let key = ImageFactsStore.key(for: vm.source, detector: detector)
+            guard key.flatMap({ facts.load($0) })?.toolCachePlatform(guest: .linux) == nil else {
+                continue
+            }
+            if let index = found.firstIndex(where: { $0.source.resolvedSource == vm.source.resolvedSource }) {
+                found[index].warmOnly = found[index].warmOnly && isWarm
+            } else {
+                found.append((vm.source, isWarm))
+            }
+        }
+        return found
+    }
+
+    // One target for each image of every cache the given VMs take, the implicit github included, with the GitHub hosts
+    // of their runners in config order: the on-demand VMs first, then the warm ones. A Linux VM's images are those of
+    // the Ubuntu its facts name, so they appear once its image has booted. An image only warm VMs take is built only in
+    // a place no warm runner is owed, like any other. Each cache's images come in config order, macOS first and then
+    // each Ubuntu by its version.
     static func targets(
-        vms: [(vm: Config.VM, github: Config.Provisioner.GitHub?)],
-        warm: [(vm: Config.VM, github: Config.Provisioner.GitHub?)] = [],
-        guest: (Config.VM) -> GuestOS?,
+        vms: [VMEntry], warm: [VMEntry] = [], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore? = nil, detector: GuestOSDetector? = nil,
         token: (Config.Provisioner.GitHub) -> (@Sendable () async throws -> String?)?
     ) -> [ToolCacheBuildTarget] {
         var order: [String] = []
+        var names: [String] = []
         var specs: [String: ToolCacheBuildSpec] = [:]
         var runnerFolders: [String: String] = [:]
         var hosts: [String: [ToolCacheActionHost]] = [:]
         var sources: [String: [Config.VMSource]] = [:]
         var onDemand: [String: Set<String>] = [:]
         var listed: [String: Set<String>] = [:]
-        for (vm, warm) in vms.map({ ($0.vm, false) }) + warm.map({ ($0.vm, true) }) where guest(vm) != .linux {
+        for (entry, isWarm) in vms.map({ ($0, false) }) + warm.map({ ($0, true) }) {
+            let vm = entry.vm
+            guard let platform = platform(of: vm, guest: guest(vm), facts: facts, detector: detector) else {
+                continue
+            }
             let source = vm.source.resolvedSource
             for cache in vm.resolvedToolCaches where cache.builds {
-                if !(sources[cache.image] ?? []).contains(where: { $0.resolvedSource == source }) {
-                    sources[cache.image, default: []].append(vm.source)
+                guard let spec = ToolCacheBuildSpec(cache, platform: platform) else {
+                    continue
                 }
-                if !warm {
-                    onDemand[cache.image, default: []].insert(source)
+                let image = spec.image
+                if specs[image] == nil {
+                    specs[image] = spec
+                    runnerFolders[image] = vm.runnerCacheFolder
+                    order.append(image)
+                    if !names.contains(spec.name) {
+                        names.append(spec.name)
+                    }
+                }
+                if !(sources[image] ?? []).contains(where: { $0.resolvedSource == source }) {
+                    sources[image, default: []].append(vm.source)
+                }
+                if !isWarm {
+                    onDemand[image, default: []].insert(source)
                 }
                 if vm.toolCaches != nil || cache.name != Config.ToolCacheCatalog.builtIn {
-                    listed[cache.image, default: []].insert(source)
-                }
-            }
-        }
-        for entry in vms + warm where guest(entry.vm) != .linux {
-            for spec in entry.vm.resolvedToolCaches.compactMap { ToolCacheBuildSpec($0) } {
-                if specs[spec.image] == nil {
-                    specs[spec.image] = spec
-                    runnerFolders[spec.image] = entry.vm.runnerCacheFolder
-                    order.append(spec.image)
+                    listed[image, default: []].insert(source)
                 }
                 if let github = entry.github, let host = try? GitHubHost(serverUrl: github.serverUrl), let token = token(github),
-                   !(hosts[spec.image] ?? []).contains(where: { $0.apiRoot == host.apiURL }) {
-                    hosts[spec.image, default: []].append(ToolCacheActionHost(apiRoot: host.apiURL, label: URLComponents(string: host.webURL)?.host ?? host.webURL, token: token))
+                   !(hosts[image] ?? []).contains(where: { $0.apiRoot == host.apiURL }) {
+                    hosts[image, default: []].append(ToolCacheActionHost(apiRoot: host.apiURL, label: URLComponents(string: host.webURL)?.host ?? host.webURL, token: token))
                 }
             }
         }
-        return order.compactMap { image in
+        let ranked = order.sorted { a, b in
+            guard let x = specs[a], let y = specs[b] else {
+                return false
+            }
+            let (i, j) = (names.firstIndex(of: x.name) ?? 0, names.firstIndex(of: y.name) ?? 0)
+            return i != j ? i < j : x.platform < y.platform
+        }
+        return ranked.compactMap { image in
             specs[image].map { spec in
                 let all = Set((sources[image] ?? []).map(\.resolvedSource))
                 var target = ToolCacheBuildTarget(
