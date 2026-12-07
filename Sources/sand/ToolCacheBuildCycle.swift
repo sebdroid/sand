@@ -1603,9 +1603,13 @@ struct ToolCacheBuildCycle: Sendable {
             } else {
                 let output = try checked(try await detached("python", as: "python", command(.python), session: session, limit: limits.guestStep, writer: writer), step: "python")
                 stdout += output
-                for line in ToolCacheBuilderGuest.Report(stdout: output).all("python") {
+                let report = ToolCacheBuilderGuest.Report(stdout: output)
+                for line in report.all("python") {
                     let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
                     log(.info, "Python \(parts.first ?? "?") runs from \(target.spec.platform == .macOS ? "the volume" : target.spec.platform.jobToolFolder) (\(parts.count > 3 ? parts[3] : "?"))")
+                }
+                for skipped in report.all("skipped") {
+                    log(.warning, "skipped \(skipped)")
                 }
             }
         }
@@ -2217,11 +2221,11 @@ struct ToolCacheBuildCycle: Sendable {
         let plan = prepared.plan
         var skipped = plan.skipped
         var tools: [ToolCacheLock.Tool] = []
-        let skippedRuby = facts.all("skipped")
+        let skippedByBuilder = facts.all("skipped")
         let rubyNeeds = facts.all("needs")
         for (index, tool) in plan.tools.enumerated() {
-            let name = "Ruby \(tool.version)"
-            if tool.tool == .ruby, let line = skippedRuby.first(where: { $0.hasPrefix(name + " ") }) {
+            let name = "\(tool.tool.title) \(tool.version)"
+            if let line = skippedByBuilder.first(where: { $0.hasPrefix(name + " ") }) {
                 skipped.append(.init(what: name, reason: String(line.dropFirst(name.count + 1))))
                 continue
             }

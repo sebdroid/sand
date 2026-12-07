@@ -524,6 +524,19 @@ skip_ruby() {
   say "skipped Ruby $version $(printf '%s\n' "$1" | head -n 1)"
 }
 
+# The library the loader names when a program does not start for want of it. Such a build would not start in a job VM
+# of the same image either, so it is left out and the build goes on.
+missing_library() {
+  printf '%s\n' "$1" | sed -n 's/.*[: ]\(lib[^ :]*\.so[^ :]*\): cannot open shared object file.*/\1/p' | head -n 1
+}
+
+skip_setup() {
+  left=${TC:?}/${folder:?}/${version:?}
+  rm -rf "$left" 2> /dev/null || "$SUDO" -n rm -rf "$left" > /dev/null 2>&1
+  rmdir "$TC/$folder" 2> /dev/null
+  say "skipped $title $version needs $1, which this builder does not have"
+}
+
 tool() {
   plan_line "${SAND_TCB_LINE:?}"
   [ -n "${file:-}" ] || stop 8 "plan.tsv has no line ${SAND_TCB_LINE}"
@@ -549,11 +562,24 @@ tool() {
       case $folder in
         node)
           out=$("$TC/node/$version/arm64/bin/node" --version 2>&1)
-          [ "$out" = "v$version" ] || stop 8 "$title $version: node --version printed $out"
+          if [ "$out" != "v$version" ]; then
+            lib=$(missing_library "$out")
+            [ -n "$lib" ] || stop 8 "$title $version: node --version printed $out"
+            skip_setup "$lib"
+            return 0
+          fi
           ;;
         go)
           out=$("$TC/go/$version/arm64/bin/go" version 2>&1)
-          case $out in *"go$version"*) ;; *) stop 8 "$title $version: go version printed $out" ;; esac
+          case $out in
+            *"go$version"*) ;;
+            *)
+              lib=$(missing_library "$out")
+              [ -n "$lib" ] || stop 8 "$title $version: go version printed $out"
+              skip_setup "$lib"
+              return 0
+              ;;
+          esac
           ;;
       esac
       ;;

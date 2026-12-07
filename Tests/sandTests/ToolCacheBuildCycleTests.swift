@@ -595,6 +595,16 @@ struct ToolCacheBuildCycleTests {
         #expect(lock.skipped.contains(.init(what: "Ruby 3.4.7", reason: "needs Homebrew openssl@4, which this builder does not have", minimumOS: "15.0")))
     }
 
+    @Test func aNodeTheBuilderLeftOutIsSkippedInTheLockFile() async throws {
+        let rig = try CycleRig()
+        rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in
+            succeeded(call == 2 ? "SAND_TCB skipped Node 24.23.0 needs libatomic.so.1, which this builder does not have\n" : "SAND_TCB installed Tool 1.0 4\n")
+        } }
+        let lock = try await rig.build()
+        #expect(lock.tools.filter { $0.tool == .node }.map(\.version) == ["22.23.5"])
+        #expect(lock.skipped.contains { $0.what == "Node 24.23.0" && $0.reason == "needs libatomic.so.1, which this builder does not have" })
+    }
+
     @Test func aKeptRubyRecordsTheHomebrewFormulasItNeeds() async throws {
         let rig = try CycleRig()
         rig.answers.update { $0["SAND_TCB_STEP=tool"] = { call in succeeded(call == 5 ? "SAND_TCB needs Ruby 3.4.7 gmp libyaml openssl@4\nSAND_TCB installed Ruby 3.4.7 4\n" : "SAND_TCB installed Tool 1.0 4\n") } }

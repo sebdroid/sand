@@ -642,6 +642,67 @@ struct LinuxToolCacheBuilderScriptTests {
         #expect(result.has("SAND_TCB python 3.13.3 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.13"))
     }
 
+    private static func nodeTarball(_ b: LinuxBuilder, printing line: String, exit code: Int) async throws {
+        try await b.tarball("node-26.14.0-linux-arm64.tar.gz", ["setup.sh": """
+            #!/bin/bash
+            d="$RUNNER_TOOL_CACHE/node/26.14.0/arm64"; mkdir -p "$d/bin"
+            printf '#!/bin/bash\\necho "\(line)" >&2\\nexit \(code)\\n' > "$d/bin/node"; chmod +x "$d/bin/node"
+            touch "$RUNNER_TOOL_CACHE/node/26.14.0/arm64.complete"
+            """])
+        b.plan = ["setup\tnode\t26.14.0\tnode-26.14.0-linux-arm64.tar.gz\tNode"]
+    }
+
+    @Test(arguments: shells)
+    func aNodeThatNeedsALibraryTheBuilderLacksIsSkippedWithItsLine(shell: String) async throws {
+        let b = try LinuxBuilder()
+        try b.bound()
+        try await Self.nodeTarball(
+            b, printing: "node: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory", exit: 127
+        )
+        let result = try await b.run("tool", shell: shell, line: 1)
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.has("SAND_TCB skipped Node 26.14.0 needs libatomic.so.1, which this builder does not have"))
+        #expect(!result.stdout.contains("SAND_TCB installed"))
+        #expect(!b.exists(b.toolCache.appendingPathComponent("node")))
+    }
+
+    @Test(arguments: shells)
+    func aNodeThatDoesNotStartForAnotherReasonStillStopsTheBuild(shell: String) async throws {
+        let b = try LinuxBuilder()
+        try b.bound()
+        try await Self.nodeTarball(b, printing: "Illegal instruction", exit: 132)
+        let result = try await b.run("tool", shell: shell, line: 1)
+
+        #expect(result.exitCode == 8)
+        #expect(result.stderr.contains("node --version printed Illegal instruction"))
+    }
+
+    @Test(arguments: shells)
+    func aPythonThatNeedsALibraryTheBuilderLacksIsSkippedAndTheOthersAreChecked(shell: String) async throws {
+        let b = try LinuxBuilder()
+        try b.bound()
+        try b.file(b.toolCache.appendingPathComponent("Python/3.12.10/arm64/bin/python3"), """
+            #!/bin/bash
+            case "$1" in
+              -m) echo "pip 25.1 from somewhere" ;;
+              -c) case "$2" in *certifi*) echo 2025.1.31 ;; *) echo "OpenSSL 3.0.13" ;; esac ;;
+            esac
+            """, executable: true)
+        try b.file(b.toolCache.appendingPathComponent("Python/3.13.3/arm64/bin/python3"), """
+            #!/bin/bash
+            echo "ImportError: libsqlite3.so.0: cannot open shared object file: No such file or directory" >&2
+            exit 1
+            """, executable: true)
+        let result = try await b.run("python", shell: shell)
+
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        #expect(result.has("SAND_TCB python 3.12.10 pip=25.1 certifi=2025.1.31 OpenSSL 3.0.13"))
+        #expect(result.has("SAND_TCB skipped Python 3.13.3 needs libsqlite3.so.0, which this builder does not have"))
+        #expect(!b.exists(b.toolCache.appendingPathComponent("Python/3.13.3")))
+        #expect(b.exists(b.toolCache.appendingPathComponent("Python/3.12.10")))
+    }
+
     @Test(arguments: shells)
     func aRubyThatNeedsALibraryTheBuilderLacksIsSkippedWithItsLine(shell: String) async throws {
         let b = try LinuxBuilder()

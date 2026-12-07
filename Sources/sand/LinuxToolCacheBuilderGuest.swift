@@ -217,7 +217,17 @@ python() {
   for entry in "$TC"/Python/*; do
     [ -d "$entry/arm64" ] || continue
     v=${entry##*/}
-    check_python "$v" "$INSTALL_TC/Python/$v/arm64/bin/python3" "${INSTALL_TC#"$R"}"
+    p=$INSTALL_TC/Python/$v/arm64/bin/python3
+    if ! out=$("$p" -c 'import ssl, sqlite3, ctypes, venv' 2>&1); then
+      lib=$(missing_library "$out")
+      if [ -n "$lib" ]; then
+        left=${entry:?}
+        rm -rf "$left" 2> /dev/null || "$SUDO" -n rm -rf "$left" > /dev/null 2>&1
+        say "skipped Python $v needs $lib, which this builder does not have"
+        continue
+      fi
+    fi
+    check_python "$v" "$p" "${INSTALL_TC#"$R"}"
   done
 }
 """#,
