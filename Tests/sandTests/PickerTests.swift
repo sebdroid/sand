@@ -1358,7 +1358,7 @@ struct PickerMemoryTests {
         #expect(countedAsZero.boots.map(\.job.id) == [1, 2])
         #expect(Picker.waitsForUnknownWarmSize)
 
-        let path = "/Users/runner/.tart/vms/golden/config.json"
+        let path = "/Users/sand/.tart/vms/golden/config.json"
         let unreadable = pick(routes: [route(0, title: "ubuntu on work (route 0)", macOS: false, maxRunners: 2, memoryUnreadable: path)], jobs: [linuxJob(1, route: 0, age: 60)], memory: memory(free: 24576))
 
         #expect(unreadable.boots.isEmpty)

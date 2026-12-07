@@ -1,5 +1,7 @@
 # Moving from runners entries to runner types
 
+This page is about sand's older `runners` section. To replace GitHub's own runner application on a Mac, see [Replacing a self-hosted runner](headless-mac.md#replacing-a-self-hosted-runner).
+
 Older versions of sand read a `runners` section, where each entry describes a VM and its registration in one place. sand no longer reads it: every command that reads the config stops with one error that names this page, whatever else the file holds. The newer form keeps the two apart: `runnerTypes` describes each kind of VM, `github` each GitHub server and App, and `script` each command of your own that runs in VMs of a type. This page shows each kind of entry in the newer form, what you will notice after the move, and how to switch a Mac that is serving jobs.
 
 The folder [fixtures/moving-from-runners](../fixtures/moving-from-runners) holds every kind of entry in both forms. The tests check that each newer file serves what the older one did, and that each older file gets that error. A file that ends in `.refused.yml` is one that `sand validate` refuses, written the way the older form allowed.

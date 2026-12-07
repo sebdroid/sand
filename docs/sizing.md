@@ -35,7 +35,7 @@ macOS itself counts as memory in use outside sand's guests, about 2.5 GB on an i
 | macOS | All of the memory it is given, from the time it boots | About 1 GB, plus what the job writes | Half to three quarters of its cores while it starts, and all of them while a job keeps it busy |
 | Linux | Less than it is given while idle, except at 1 GB, where it takes all of it | About 0.7 GB, plus what the job writes | A tenth to a half of its cores while it starts, and all of them while a job keeps it busy |
 
-A guest that only waits uses a few percent of its cores. The disk space comes back when sand deletes the VM. The cached images take about 30 GB for `macos-tahoe-base` and about 5 GB for `ubuntu`.
+A guest that only waits uses a few percent of its cores. The disk space comes back when sand deletes the VM. The cached images take about 30 GB for `macos-tahoe-base` and about 5 GB for `ubuntu`. Each [tool cache](../README.md#tool-cache-disk) adds one image for macOS and one for each Ubuntu version, sparse files of about 64 GB that take as much as has been built into them. The first build of one needs 20 GB free, plus the builder's memory and 10 GB or `host.disk.reserve`, whichever is larger. _How sand works_ has the details under [Where a build takes its VM](how-sand-works.md#where-a-build-takes-its-vm).
 
 Starting up is where guests get in each other's way. Two macOS guests that booted at the same moment each took about twice as long to be ready as one alone: about 76 and 94 seconds against 42 with the [runner share](../README.md#sharing-the-unpacked-runner), and 106 and 109 against 64 without it. Two that started a minute and a half apart took no longer than one alone. A Linux guest had its runner listening within about 20 seconds of booting, at every size tried.
 
@@ -120,7 +120,11 @@ The Mac hands each VM an address from a pool of about 253 for a day, and keeps i
 sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
 
-The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. The EC2 setup script sets the same lease on every host it sets up.
+The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. The EC2 setup script sets the same lease on every host it sets up. To go back to the day-long lease, set it to a day:
+
+```sh
+sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 86400
+```
 
 ## Measuring your own host
 

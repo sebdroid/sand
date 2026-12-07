@@ -8,7 +8,7 @@ sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple 
 ## Requirements
 
 - A Mac with Apple silicon and macOS 15 or later.
-- Homebrew, which installs sand and Tart on macOS 26 or later. On macOS 15, Install says how to set up both by hand. sand creates and runs every VM with [Tart](https://github.com/openai/tart).
+- Homebrew, which installs sand and Tart on macOS 26 or later. On macOS 15, Install says how to set up both by hand. sand creates and runs every VM with [Tart](https://github.com/openai/tart). Install Homebrew as your own admin account, as [Homebrew's installation page](https://docs.brew.sh/Installation) describes, and not as root or as a user that runs sand.
 - Free disk for the VM images, which take tens of gigabytes each.
 - A GitHub App that can register runners for your organization or repositories. The GitHub App section below says how to set one up.
 
@@ -99,6 +99,8 @@ Check the config, which prints the runner type and the labels its runners carry.
 sand validate
 ```
 
+A good config prints `Config /Users/<you>/.config/sand/config.yml is valid.` first, or `is valid, with` and the number of warnings, then a line for each that starts with `- [warning]`. A line that starts with `- [error]` names what to fix, and `sand validate` then exits 1.
+
 Then start sand in Terminal:
 
 ```sh
@@ -137,7 +139,7 @@ On SIGTERM, or a second SIGINT, sand destroys its VMs and removes their GitHub r
 
 ## Where files live
 
-sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/runner`, under the launchd job.
+sand keeps its files in the home folder of the user it runs as. That is you in Terminal and under the launch agent, and the run user, such as `/Users/sand`, under the launchd job.
 
 | File | Path |
 | --- | --- |
@@ -256,6 +258,8 @@ github:
 
 Keep the key readable only by you, as the Quick start does with mode 400, because `sand validate` warns when other users can access it. You can give the numeric App ID as `appId` instead.
 
+An App of an organization is registered under the organization's **Settings** > **Developer settings** > **GitHub Apps** > **New GitHub App** on your GitHub server, and installed from **Install App** on its settings page. sand reads the job queue itself and needs no webhook, so clear **Active** under **Webhook**. GitHub keeps only the public half of the key, so the file your browser downloads is the only copy.
+
 When registering the App, the **minimum required permissions** are each of these that applies to your config:
 
 - Repository permission `Actions`: read-only, to be able to read the queue of waiting jobs. Every route that boots VMs on demand needs it, and a runner type boots its VMs on demand unless an override keeps them warm.
@@ -305,7 +309,7 @@ defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
   healthCheck:
-    command: pgrep -fl /Users/admin/actions-runner/run.sh
+    command: pgrep -f '[a]ctions-runner/run.sh'
 
 runnerTypes:
   - name: macos-27
@@ -348,10 +352,12 @@ The App has to be installed on every organization under `organizations`. sand wa
 
 ```yaml
 healthCheck:
-  command: pgrep -fl /Users/admin/actions-runner/run.sh
+  command: pgrep -f '[a]ctions-runner/run.sh'
   interval: 30
   delay: 60
 ```
+
+sand starts the runner as `~/actions-runner/run.sh` in the SSH user's home, which is `/Users/admin` in a macOS guest and `/home/admin` in a Linux one, so the pattern leaves the home out. The command reaches the guest inside a shell whose own command line holds the pattern, and `pgrep` on Linux does not skip that shell as it does on macOS, so the brackets keep the pattern from matching its own text.
 
 Without `healthCheck`, sand runs `echo healthcheck` every 30 seconds after a 60-second delay. The check fails when the command fails, when it cannot reach the VM three times in a row, or when `tart list` shows the VM stopped or missing, and sand then replaces the VM. If the VM still runs and its runner was running a job, sand first asks GitHub to delete the runner, and keeps the VM and the job while GitHub says the runner is busy or cannot be reached.
 
@@ -802,6 +808,10 @@ Build sand with `swift build` and run the unit tests with `swift test`. The end-
 
 | What it shows | Source |
 | --- | --- |
+| One account can manage Homebrew while other accounts run what it installs, and `brew` run with `sudo` trusts the owner of its prefix with root | [Homebrew, Installation](https://docs.brew.sh/Installation) |
+| An App that takes no webhook events has **Active** cleared under **Webhook** | [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) |
+| GitHub stores only the public half of an App's private key | [Managing private keys for GitHub Apps](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps) |
+| `pgrep` on Linux leaves out its own ancestors only with `-A`, while on macOS it leaves them out unless given `-a` | [procps-ng `pgrep(1)`](https://man7.org/linux/man-pages/man1/pgrep.1.html) and `man pgrep` on macOS |
 | GitHub recommends an App's client ID over its App ID as the issuer of the token sand signs | [Generating a JSON Web Token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) |
 | A just-in-time runner takes at most one job and is then removed | [Secure use reference, using just-in-time runners](https://docs.github.com/en/actions/reference/security/secure-use#using-just-in-time-runners) |
 | Which App permission each endpoint that sand calls needs | [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) |
