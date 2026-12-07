@@ -520,24 +520,24 @@ struct Runner: Sendable {
         case let .ready(_, _, readySSH):
             ssh = readySSH
         case .ipNotReady:
-            await recordFailure("boot: \(OnDemandRunnerError.ipNotReady)")
-            await scheduleRestart(reason: .ipNotReady)
+            let parked = await recordFailure("boot: \(OnDemandRunnerError.ipNotReady)")
+            await scheduleRestart(reason: .ipNotReady, endsLoop: parked)
             await shutdownCoordinator.cleanup(reason: "resolve VM IP failed")
             return .ran
         case .sshNotReady:
-            await recordFailure("boot: \(OnDemandRunnerError.sshNotReady)")
-            await scheduleRestart(reason: .sshNotReady)
+            let parked = await recordFailure("boot: \(OnDemandRunnerError.sshNotReady)")
+            await scheduleRestart(reason: .sshNotReady, endsLoop: parked)
             await shutdownCoordinator.cleanup(reason: "ssh not ready")
             return .ran
         case .untrusted(let reason):
-            await recordFailure("boot: \(OnDemandRunnerError.untrusted(reason))")
-            await scheduleRestart(reason: .stageFailed("ssh verify"))
+            let parked = await recordFailure("boot: \(OnDemandRunnerError.untrusted(reason))")
+            await scheduleRestart(reason: .stageFailed("ssh verify"), endsLoop: parked)
             await shutdownCoordinator.cleanup(reason: "ssh verify failed")
             return .ran
         case .refusedBesideSuspendedBuilder:
             await lifecycle.limitRefusals.refusedBesideSuspendedBuilder()
-            await recordFailure("boot: \(OnDemandRunnerError.refusedBesideSuspendedBuilder)", counts: .uncounted)
-            await scheduleRestart(reason: .ipNotReady)
+            let parked = await recordFailure("boot: \(OnDemandRunnerError.refusedBesideSuspendedBuilder)", counts: .uncounted)
+            await scheduleRestart(reason: .ipNotReady, endsLoop: parked)
             await shutdownCoordinator.cleanup(reason: "refused at Apple's limit")
             return .ran
         }
@@ -601,8 +601,8 @@ struct Runner: Sendable {
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
                     return .ran
                 case let .healthCheckFailed(message):
-                    await recordFailure("health check: \(message)", counts: .vm)
-                    await scheduleRestart(reason: .healthCheckFailed(message))
+                    let parked = await recordFailure("health check: \(message)", counts: .vm)
+                    await scheduleRestart(reason: .healthCheckFailed(message), endsLoop: parked)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
                     return .ran
@@ -709,8 +709,9 @@ struct Runner: Sendable {
                 switch outcome {
                 case .completed:
                     logger.warning("github provisioner completed; runner exited, restarting VM")
-                    await recordFailure("run.sh: exited 0 without printing Listening for Jobs")
-                    await scheduleRestart(reason: .provisionerExited)
+                    let parked = await recordFailure("run.sh: exited 0 without printing Listening for Jobs")
+                    let lastRun = await budget?.hasRoom == false
+                    await scheduleRestart(reason: .provisionerExited, endsLoop: parked || lastRun)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "provisioner exited")
                     return .ran
@@ -720,8 +721,8 @@ struct Runner: Sendable {
                     await shutdownCoordinator.cleanup(reason: "provisioner failed")
                     return .ran
                 case let .healthCheckFailed(message):
-                    await recordFailure("health check: \(message)", counts: .vm)
-                    await scheduleRestart(reason: .healthCheckFailed(message))
+                    let parked = await recordFailure("health check: \(message)", counts: .vm)
+                    await scheduleRestart(reason: .healthCheckFailed(message), endsLoop: parked)
                     await stopHealthCheck(healthCheckTask)
                     await shutdownCoordinator.cleanup(reason: "health check failed: \(message)")
                     return .ran
@@ -794,11 +795,16 @@ struct Runner: Sendable {
         return exitCode == 255 && stderr.contains("Permission denied")
     }
 
-    private func scheduleRestart(reason: RestartReason) async {
+    // A parked unit's loop sits out the park instead of restarting, and a run that uses up stopAfter ends the loop. The
+    // backoff is still scheduled, since a run under stopAfter reads its pending reason and a park that ends waits it out.
+    private func scheduleRestart(reason: RestartReason, endsLoop: Bool) async {
         logger.debug("restart requested (\(reason))")
         let delay = await restartBackoff.schedule(reason: reason)
         let snapshot = await restartBackoff.snapshot()
         logger.debug("restart backoff state: \(snapshot)")
+        guard !endsLoop else {
+            return
+        }
         if delay > 0 {
             logger.warning("restart scheduled in \(delay)s (\(reason))")
         } else {
@@ -859,14 +865,14 @@ struct Runner: Sendable {
     private func handleStageFailure(_ error: Error, stage: String, healthCheckState: HealthCheckState?) async {
         if let healthCheckState, let message = await healthCheckState.failureMessage() {
             logger.debug("\(stage) failed while healthCheck already failed: \(message)")
-            await recordFailure("health check: \(message)", counts: .vm)
-            await scheduleRestart(reason: .healthCheckFailed(message))
+            let parked = await recordFailure("health check: \(message)", counts: .vm)
+            await scheduleRestart(reason: .healthCheckFailed(message), endsLoop: parked)
             return
         }
         logStageFailure(error, stage: stage)
         logger.warning("\(stage) failed, restarting VM")
-        await recordFailure(failureText(error), counts: (error as? RunnerDownloadError)?.isOutage == true ? .uncounted : nil)
-        await scheduleRestart(reason: .stageFailed(stage))
+        let parked = await recordFailure(failureText(error), counts: (error as? RunnerDownloadError)?.isOutage == true ? .uncounted : nil)
+        await scheduleRestart(reason: .stageFailed(stage), endsLoop: parked)
     }
 
     // In the on-demand runner's words, so that a park line reads alike whichever kind of VM failed last.
@@ -884,16 +890,17 @@ struct Runner: Sendable {
     }
 
     // A failure counts from the clone on, unless it is GitHub's answer or the VM had already worked. counts is given
-    // only for a health check, whose failure is the VM's own at any stage, and for a failure outside the VM.
-    private func recordFailure(_ text: String, counts: ParkCount? = nil) async {
+    // only for a health check, whose failure is the VM's own at any stage, and for a failure outside the VM. True when
+    // its unit is parked after it.
+    private func recordFailure(_ text: String, counts: ParkCount? = nil) async -> Bool {
         guard let ticket = attempt.ticket, !Task.isCancelled else {
-            return
+            return false
         }
         let stage = attempt.stage
         if counts == nil, stage == .beforeVM || stage == .github {
-            return
+            return false
         }
-        _ = await ticket.failed(text, counts: counts ?? (stage == .listen ? .listen : .vm))
+        return await ticket.failed(text, counts: counts ?? (stage == .listen ? .listen : .vm)) != nil
     }
 
     private func parkedUnit() async -> ParkUnit? {

@@ -574,6 +574,22 @@ struct WarmParkTests {
         await h.stop(task)
     }
 
+    // The loop sits out the park that the third failure starts, so only the first two promise a restart.
+    @Test func theFailureThatParksItsUnitPromisesNoRestart() async throws {
+        let h = try WarmParkHarness(rules: [Self.slot: .standard])
+        let host = h.host("slot")
+        host.onStart("run-agent") { _ in failing(exitFailure(1, stderr: "agent crashed")) }
+
+        let task = h.start(h.runner(host, kind: .script("run-agent"), unit: Self.slot))
+        try await h.waitForPark(Self.slot)
+        await h.stop(task)
+
+        let restarts = h.lines.lines.filter { $0.contains("restart scheduled") }
+        #expect(restarts.count == 2, "\(restarts)")
+        #expect(restarts.allSatisfy { $0.hasSuffix("[warning] host.slot restart scheduled in 0.001s (provisioner failed)") }, "\(restarts)")
+        #expect(host.callCount("run-agent") == 3)
+    }
+
     @Test func warmAndOnDemandShareOneCount() async throws {
         let f = try await SchedulerFixture(parking: true)
         let parks = try #require(f.parks)
@@ -714,6 +730,8 @@ struct BoundedRunFailureTests {
         )) { try await setup([bounded(h, host, unit: unit, stopAfter: 5)]).run() }
         #expect(host.callCount("tart clone") == 3)
         #expect(h.lines.count("run did not complete (vm=slot): provisioner failed; it does not count toward stopAfter") == 3)
+        #expect(h.lines.count("restart scheduled in 0.001s (provisioner failed)") == 2)
+        #expect(h.lines.count("restart scheduled") == 2)
     }
 
     @Test(arguments: [ParkUnit.script("pool"), .runner("slot")])
@@ -879,6 +897,32 @@ struct BoundedRunFailureTests {
 
         #expect(host.callCount("tart clone") == 3)
         #expect(h.lines.count("not booting slot: script entry pool is parked") == 1)
+        task.cancel()
+        _ = await task.result
+    }
+}
+
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(1)))
+struct BoundedRunEndLineTests {
+    @Test func theRunShExitThatUsesUpStopAfterPromisesNoRestart() async throws {
+        let f = try WarmLeftoverFixture(stopAfter: 1)
+        let task = f.start()
+        try await f.waitForSession(1).end(exitCode: 0)
+
+        try await task.value
+
+        #expect(f.lines.count("restart scheduled") == 0)
+    }
+
+    @Test(arguments: [2, nil] as [Int?])
+    func aRunShExitWithRunsLeftKeepsItsRestartLine(stopAfter: Int?) async throws {
+        let f = try WarmLeftoverFixture(stopAfter: stopAfter)
+        let task = f.start()
+        try await f.waitForSession(1).end(exitCode: 0)
+        _ = try await f.waitForSession(2)
+
+        #expect(f.lines.count("[warning] host.slot restart scheduled (provisioner exited)") == 1)
+        #expect(f.lines.count("restart scheduled") == 1)
         task.cancel()
         _ = await task.result
     }
