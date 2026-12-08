@@ -213,7 +213,8 @@ final class SchedulerFixture: Sendable {
         toolCacheBuilds: ToolCacheBuilds? = nil,
         parking: Bool = false,
         sharedHost: FakeVMHost? = nil,
-        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals()
+        limitRefusals: MacOSLimitRefusals = MacOSLimitRefusals(),
+        readyImages: ReadyImages? = nil
     ) async throws {
         directory = TemporaryFolders.path("scheduler")
         let cache = try verifiedRunnerCache(in: directory)
@@ -260,7 +261,7 @@ final class SchedulerFixture: Sendable {
             )
         }
         self.placer = placer
-        let environment = OnDemandEnvironment(
+        var environment = OnDemandEnvironment(
             tart: Tart(processRunner: host, logger: quiet, pullGate: hostDisk),
             imageRefresh: imageRefresh,
             runnerVersionResolver: offlineRunnerVersionResolver(),
@@ -274,6 +275,7 @@ final class SchedulerFixture: Sendable {
             sshFiles: sshFiles,
             toolCachePlacer: placer
         )
+        environment.readyImages = readyImages
         let parks = parking ? TypeParks(rules: config.parkRules(only: []), clock: manual.clock, file: nil, logger: Logger(label: "sand.park", minimumLevel: .debug, sink: lines.sink)) : nil
         self.parks = parks
         scheduler = OnDemandScheduler(

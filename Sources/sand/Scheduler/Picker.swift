@@ -293,8 +293,8 @@ struct PickerDecision: Sendable, Equatable {
         var key: String? = nil
     }
 
-    // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, named with the
-    // oldest such job.
+    // An image that a job waits for, held otherwise only by a slot or cap that a stopping VM frees, or whose pull tells
+    // the OS label a job asks for, named with the oldest such job.
     struct ImageWait: Sendable, Equatable {
         let image: String
         let jobID: Int
@@ -340,7 +340,13 @@ enum Picker {
         let stops = pass.stops()
         let order = Dictionary(pass.jobs.enumerated().map { ($1.job.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = pass.waiting.sorted { (order[$0.jobID] ?? 0) < (order[$1.jobID] ?? 0) }
-        var decision = PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: pass.imageWaits)
+        let waits = (pass.imageWaits + pass.labelWaits).enumerated()
+            .sorted { (order[$0.element.jobID] ?? 0, $0.offset) < (order[$1.element.jobID] ?? 0, $1.offset) }
+        var imageWaits: [PickerDecision.ImageWait] = []
+        for (_, wait) in waits where !imageWaits.contains(where: { $0.image == wait.image }) {
+            imageWaits.append(wait)
+        }
+        var decision = PickerDecision(boots: pass.boots, stops: stops, waiting: waiting, imageWaits: imageWaits)
         decision.wantMacOSSlot = wantMacOSSlot
         decision.waitingForMacOSSlot = waitingForMacOSSlot
         decision.wantLinuxPlace = wantLinuxPlace
@@ -415,6 +421,8 @@ private struct PickerPass {
     var hostHead: (job: PickerJob, mb: Int?, cores: Int?, title: String)?
     var waitingOnLimits: [(job: PickerJob, route: PickerRoute, limits: Set<Limit>)] = []
     var imageWaits: [PickerDecision.ImageWait] = []
+    // The images of served on-demand routes whose OS label an unmatched job waits for.
+    var labelWaits: [PickerDecision.ImageWait] = []
 
     init(_ input: PickerInput) {
         self.input = input
@@ -447,20 +455,17 @@ private struct PickerPass {
         for job in jobs {
             guard case let .matched(routeIndex, _) = job.match else {
                 if case let .unmatched(reason) = job.match {
-                    waiting.append(.init(jobID: job.job.id, reason: DoctorJobs.describe(reason)))
+                    if case let .waitingForImage(_, waited, _) = reason {
+                        if serve(job, route: waited.first?.index) {
+                            continue
+                        }
+                        waitForImages(job, waited)
+                    }
+                    waiting.append(.init(jobID: job.job.id, reason: describe(reason)))
                 }
                 continue
             }
-            let candidates = input.runners.compactMap { runner in
-                runner.progress.map { (runner: runner, progress: $0) }
-            }.filter { serving[$0.runner.id] == nil && isSupply($0.runner) && canServe($0.runner, job) }
-            let best = candidates.min { lhs, rhs in
-                (lhs.runner.routeIndex == routeIndex ? 0 : 1, rhs.progress, lhs.runner.routeIndex, lhs.runner.id)
-                    < (rhs.runner.routeIndex == routeIndex ? 0 : 1, lhs.progress, rhs.runner.routeIndex, rhs.runner.id)
-            }?.runner
-            if let best {
-                serving[best.id] = job.job.id
-                waiting.append(.init(jobID: job.job.id, reason: "served by \(best.id) (\(best.phase.name))"))
+            if serve(job, route: routeIndex) {
                 continue
             }
             // Rule 2: the job is unmet for its matched route.
@@ -486,6 +491,46 @@ private struct PickerPass {
                 continue
             }
             unmet.append((job, route))
+        }
+    }
+
+    // A runner that is coming up or idle serves the job, its own route's first.
+    private mutating func serve(_ job: PickerJob, route routeIndex: Int?) -> Bool {
+        let candidates = input.runners.compactMap { runner in
+            runner.progress.map { (runner: runner, progress: $0) }
+        }.filter { serving[$0.runner.id] == nil && isSupply($0.runner) && canServe($0.runner, job) }
+        let best = candidates.min { lhs, rhs in
+            (lhs.runner.routeIndex == routeIndex ? 0 : 1, rhs.progress, lhs.runner.routeIndex, lhs.runner.id)
+                < (rhs.runner.routeIndex == routeIndex ? 0 : 1, lhs.progress, rhs.runner.routeIndex, rhs.runner.id)
+        }?.runner
+        guard let best else {
+            return false
+        }
+        serving[best.id] = job.job.id
+        waiting.append(.init(jobID: job.job.id, reason: "served by \(best.id) (\(best.phase.name))"))
+        return true
+    }
+
+    // The preparer pulls only the images of served on-demand routes: a route --only leaves out never pulls its image,
+    // and a warm-only route's image is pulled as its warm VM boots.
+    private func describe(_ reason: UnmatchedReason) -> String {
+        guard case let .waitingForImage(_, waited, _) = reason, let first = waited.first,
+              !waited.contains(where: { routes[$0.index].map { $0.served && $0.onDemand } == true }) else {
+            return DoctorJobs.describe(reason)
+        }
+        guard let warm = waited.first(where: { routes[$0.index]?.served == true }) else {
+            return "route \(first.title) is not served on this Mac (--only)"
+        }
+        return "route \(warm.title) has no on-demand VMs; it waits for its warm runner, which pulls \(warm.image) as it boots"
+    }
+
+    private mutating func waitForImages(_ job: PickerJob, _ waited: [ImageWaitRoute]) {
+        for wait in waited {
+            guard let route = routes[wait.index], route.served, route.onDemand, !route.imageReady,
+                  !labelWaits.contains(where: { $0.image == route.image }) else {
+                continue
+            }
+            labelWaits.append(.init(image: route.image, jobID: job.job.id))
         }
     }
 
@@ -771,10 +816,22 @@ private struct PickerPass {
     }
 
     private func canServe(_ runner: PickerRunner, _ job: PickerJob) -> Bool {
-        guard case let .matched(_, scope) = job.match else {
+        guard let scope = Self.scope(of: job) else {
             return false
         }
         return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
+    }
+
+    // A job held for a waited route still has a scope that runners of the routes taking it now serve.
+    private static func scope(of job: PickerJob) -> RunnerScope? {
+        switch job.match {
+        case let .matched(_, scope):
+            return scope
+        case let .unmatched(.waitingForImage(_, _, held)):
+            return held
+        case .unmatched:
+            return nil
+        }
     }
 
     private func isBusy(_ runner: PickerRunner) -> Bool {
@@ -1142,12 +1199,7 @@ private struct PickerPass {
 
     private func notNeededReason(_ runner: PickerRunner) -> String {
         let title = routes[runner.routeIndex]?.title ?? "route \(runner.routeIndex)"
-        let queued = jobs.filter { job in
-            guard case let .matched(_, scope) = job.match else {
-                return false
-            }
-            return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
-        }.count
+        let queued = jobs.filter { canServe(runner, $0) }.count
         let supply = input.runners.filter { $0.routeIndex == runner.routeIndex && isSupply($0) }.count
         let reason = "stop \(runner.id): no queued job left for it on \(title) (\(queued) queued, \(supply) booting or idle runners)"
         let kept = jobs.compactMap { job -> String? in

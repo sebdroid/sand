@@ -46,7 +46,8 @@ struct Validate: ParsableCommand {
         }
         Self.notes(config).forEach { print("- [info] \($0)") }
         if !failed {
-            let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)), only: only, memory: RouteTable.memory(config, detector: detector))
+            let routes = config.routes(guest: detector.guest(for:), notPulled: detector.notPulled)
+            let table = RouteTable.lines(config, routes: routes, only: only, memory: RouteTable.memory(config, detector: detector))
             if !table.isEmpty {
                 print("")
                 table.forEach { print($0) }
@@ -100,6 +101,7 @@ struct Validate: ParsableCommand {
             + ConfigValidator.deprecationIssues(config)
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)
+            + ConfigValidator.unreadGuestIssues(config, only: only, detector: detector)
             + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)
             + ConfigValidator.diskIssues(config, only: only, detector: detector, facts: .standard(stateDirectory: stateDirectory), reading: diskReading)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))

@@ -16,6 +16,7 @@ struct OnDemandEnvironment: Sendable {
     var sshFiles: SSHFileStore? = nil
     var toolCachePlacer: ToolCacheBuildPlacer? = nil
     var toolCacheAttachment: ToolCacheAttachment = .flockOnly
+    var readyImages: ReadyImages? = nil
 }
 
 // Reads every client's queue, runs the picker, boots and stops on-demand runners, and keeps their delays and
@@ -146,7 +147,17 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
     private var warnedWithoutMarker: Set<TypeKey> = []
     private var lastWaiting: [Int: String] = [:]
     private var guests: [Int: GuestOS] = [:]
-    private var imageReady: Set<String> = []
+    private var imageReady: Set<String> = [] {
+        didSet {
+            publishReadyImages()
+        }
+    }
+    // Images whose config.json sand has found where it looks in Tart's cache.
+    private var configSeen: Set<String> = [] {
+        didSet {
+            publishReadyImages()
+        }
+    }
     private var imagesPrepared: Set<String> = []
     // Images that left Tart's cache after they were ready, until a pull of their own shows their size again.
     private var pulledAgain: Set<String> = []
@@ -691,16 +702,22 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
 
     private func pickerRoute(_ route: ScheduledRoute, parked: [ParkUnit: Park]) -> PickerRoute {
         let key = Tart.normalizeOCI(route.source.resolvedSource)
-        // Read in every pass, so a pull that changes an image's size is seen at once.
+        // Read in every pass, so a pull that changes an image's size is seen at once. A route's OS label waits for its
+        // image's pull, so an image whose configuration sand found before is missed without a memory limit too; one
+        // that Tart lists but whose configuration sand never found is not where sand looks, and stays ready.
         let size = memory == nil ? nil : environment.guestDetector.memoryMb(for: route.runnerConfig.vm)
-        if size == .notPulled, imageReady.contains(key), !pulledAgain.contains(key) {
+        let missing = environment.guestDetector.notPulled(route.runnerConfig.vm)
+        if !missing, route.source.type == .oci {
+            configSeen.insert(key)
+        }
+        if size == .notPulled || (missing && configSeen.contains(key)), imageReady.contains(key), !pulledAgain.contains(key) {
             // Tart prunes its OCI cache by itself when a clone or a pull needs room, and `tart prune` does it by hand.
             logger.info("image \(route.source.resolvedSource) is no longer in Tart's cache; pulling it again")
             imageReady.remove(key)
             imagesPrepared.remove(key)
             nextPrepare[key] = nil
             pulledAgain.insert(key)
-        } else if case .known = size {
+        } else if !missing {
             pulledAgain.remove(key)
         }
         let imageReady = route.source.type == .local || imageReady.contains(key)
@@ -1016,7 +1033,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 scope: boot.scope,
                 runnerGroup: isOrganization ? route.runnerGroup : nil,
                 nameBase: route.nameBase,
-                labels: route.labels
+                // As the demand client works them out, with the guest its image's pull may have told since the start.
+                labels: route.labels.forRoute(guest: environment.guestDetector.guest(for: route.runnerConfig.vm))
             ),
             events: tracker
         )
@@ -1380,6 +1398,12 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             nextPrepare[key] = clock.instant() + Self.imageRetry
         }
         requestStep()
+    }
+
+    // A ready image whose configuration sand never found would wait for a pull forever, so the demand clients count
+    // its guest as one sand cannot tell.
+    private func publishReadyImages() {
+        environment.readyImages?.set(imageReady.subtracting(configSeen))
     }
 
     private func preparerFinished() {

@@ -54,9 +54,13 @@ enum RouteTable {
         if !budgets.isEmpty {
             lines += ["", "stopAfter"] + budgets
         }
-        let unknown = ConfigValidator.unique(served.filter { $0.guest == nil }.map(\.name))
-        if !unknown.isEmpty {
-            lines += [""] + wrap("sand cannot tell the guest of \(ConfigValidator.list(unknown)) yet, so it counts \(unknown.count == 1 ? "it" : "them") as macOS. Set vm.guest or pull the image to be sure.")
+        // A guest sand cannot tell for another reason is a warning of sand validate's, not a note here.
+        let pulling = ConfigValidator.unique(served.filter(\.waitsForPull).map(\.name))
+        if !pulling.isEmpty {
+            let one = pulling.count == 1
+            lines += [""] + wrap(
+                "The \(one ? "image" : "images") of \(ConfigValidator.list(pulling)) \(one ? "is" : "are") not pulled yet, so \(one ? "its" : "their") labels leave out the OS until sand run pulls \(one ? "it" : "them"), and until then \(one ? "it counts as a macOS VM" : "they count as macOS VMs") for the limit of two. Set vm.guest to have the OS label at once."
+            )
         }
         return lines.isEmpty ? [] : ["Routes:"] + lines
     }

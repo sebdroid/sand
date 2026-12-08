@@ -125,10 +125,48 @@ struct RouteTableTests {
             "",
             "script",
             "  lint  linter  warm 1",
-            "",
-            "sand cannot tell the guest of macos-27, macos-26, macos-15 yet, so it counts",
-            "them as macOS. Set vm.guest or pull the image to be sure.",
         ])
+    }
+
+    // On a Mac that has pulled none of its images, the same table shows the labels as sand knows them then.
+    @Test func ownerExampleTableBeforeAnyPull() throws {
+        let config = try runnerTypesWithLint()
+        let detector = GuestOSDetector(tartHome: try TemporaryFolders.make("tart"))
+        let lines = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:), notPulled: detector.notPulled))
+        #expect(Array(lines.prefix(6)) == [
+            "Routes:",
+            "",
+            "github.com  https://github.com, app Iv23liExampleClient0, polls every 30s",
+            "  macos-27  my-org, someone/tool  warm 0  max -       idle 5m",
+            "            labels self-hosted, ARM64, sand, macos-27",
+            "  macos-26  my-org, someone/tool  warm 0  max -       idle 5m",
+        ])
+        #expect(lines.contains("            labels self-hosted, Linux, ARM64, sand, ubuntu"))
+        #expect(Array(lines.suffix(4)) == [
+            "",
+            "The images of macos-27, macos-26, macos-15 are not pulled yet, so their labels",
+            "leave out the OS until sand run pulls them, and until then they count as macOS",
+            "VMs for the limit of two. Set vm.guest to have the OS label at once.",
+        ])
+    }
+
+    // sand validate's warning names a guest sand cannot read for any other reason, so the table adds no note for it.
+    @Test func aGuestSandCannotReadForAnotherReasonGetsNoNote() throws {
+        let tart = try TemporaryFolders.make("tart")
+        let config = try Config.load(path: writeTempFile(contents: """
+            runnerTypes:
+              - name: mac
+                vm: { source: { type: local, name: golden } }
+            github:
+              - serverUrl: https://example.ghe.com
+                clientId: Iv23liExampleWorkApp
+                privateKeyPath: /tmp/work.pem
+                organizations: [my-org]
+            """).path)
+        let detector = GuestOSDetector(tartHome: tart)
+        let lines = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:), notPulled: detector.notPulled))
+        #expect(lines.last?.hasSuffix(" labels self-hosted, macOS, ARM64, sand, mac") == true)
+        #expect(!lines.contains { $0.contains("guest") })
     }
 
     // A type that keeps its own warm has one route, whose cap is the type's, so the cap is shown once.
