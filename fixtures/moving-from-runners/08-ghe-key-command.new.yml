@@ -7,4 +7,4 @@ github:
     privateKeyCommand: [/usr/bin/true]
     organizations: [platform]
     overrides:
-      - { runnerType: mac, warm: 1 }
+      mac: { warm: 1 }

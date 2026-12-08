@@ -16,5 +16,5 @@ github:
     repositories: [my-org/my-repo]
     registration: token
     overrides:
-      - runnerType: sandrunner-1
+      sandrunner-1:
         warm: 1

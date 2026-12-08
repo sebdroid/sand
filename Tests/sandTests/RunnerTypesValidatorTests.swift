@@ -157,7 +157,7 @@ struct RunnerTypesValidatorTests {
         #expect(found.contains("github repos: organizations[1]: 'acme/app' is not an organization name; list repositories under repositories."))
         #expect(found.contains("github repos: repositories[0]: 'tool' must be owner/name."))
         #expect(found.contains("github repos: repository 'acme/web' belongs to the listed organization acme; its jobs get a repository runner."))
-        let bothBoot = "and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry."
+        let bothBoot = "and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm, with warm on the type or under overrides, or list it in one entry."
         #expect(found.contains("github again: organization 'ACME' on https://github.com is also listed in github repos, \(bothBoot)"))
         #expect(found.contains("github again: repository 'other/web' on https://github.com is also listed in github repos, \(bothBoot)"))
         #expect(found.contains("github[3]: name must not be empty when set."))
@@ -199,7 +199,7 @@ struct RunnerTypesValidatorTests {
           - { name: more, appId: 1, privateKeyPath: KEY, organizations: [acme], offers: [macos-15] }
         """)
         #expect(found == [
-            "github more: organization 'acme' on https://github.com is also listed in github burst, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry.",
+            "github more: organization 'acme' on https://github.com is also listed in github burst, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm, with warm on the type or under overrides, or list it in one entry.",
             "github steady: organization 'acme' on https://github.com is also listed in github burst, which boots VMs on demand for it with another App; sand reads each App's queue on its own and would not count this entry's warm runners for those jobs, so use the same App here, or list the target in one entry.",
         ])
     }
@@ -220,7 +220,7 @@ struct RunnerTypesValidatorTests {
           - { name: org, appId: 1, privateKeyPath: KEY, organizations: [ACME], offers: [macos-26, macos-15] }
         """)
         #expect(bothBoot == [
-            "github org: repository 'acme/app' on https://github.com, whose organization this entry lists, is also listed in github repo, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry.",
+            "github org: repository 'acme/app' on https://github.com, whose organization this entry lists, is also listed in github repo, and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm, with warm on the type or under overrides, or list it in one entry.",
         ])
 
         let sameApp = try messages(types + """
@@ -266,7 +266,7 @@ struct RunnerTypesValidatorTests {
         #expect(found.contains("github work: overrides[3] (capped): runnerGroup needs an organization in this line; repository runners always register in the default group."))
         #expect(found.contains("github work: overrides[4] (capped): covers no target; list some of the server's organizations or repositories, or leave both out."))
         #expect(found.contains("github work: overrides[3] (capped): maxRunners (3) is above the type's maxRunners (2), which still applies."))
-        #expect(found.contains("github work: linux: an on-demand Linux route needs a cap, so a burst of jobs cannot boot one VM each; set maxRunners on the type, the server or an overrides line."))
+        #expect(found.contains("github work: linux: an on-demand Linux route needs a cap, so a burst of jobs cannot boot one VM each; set maxRunners on the type, the server or under overrides."))
         #expect(found.contains("github work: overrides[1] (mac): idleTimeout has no effect, since this line keeps 1 warm and boots none on demand."))
         #expect(found.contains("github work: overrides[5]: runnerType is required."))
         #expect(found.contains("github work: overrides[6] (linux): warm must be 0 or more."))
@@ -315,7 +315,7 @@ struct RunnerTypesValidatorTests {
         github:
           - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme], registration: token, offers: [macos-27] }
         """)
-        #expect(onDemand.contains("github work: registration: token needs every route here to be warm, but macos-27 boots on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for it."))
+        #expect(onDemand.contains("github work: registration: token needs every route here to be warm, but macos-27 boots on demand, which needs jit; set registration: token under overrides for the types that keep every VM warm instead, or registration: jit under overrides.macos-27."))
         let warmOnly = try messages(types + """
         github:
           - name: work
@@ -389,7 +389,7 @@ struct RunnerTypesValidatorTests {
             offers: [macos-27, macos-26]
             overrides: [{ runnerType: macos-27, warm: 1, registration: token }]
         """)
-        #expect(plain.contains("github work: registration: token needs every route here to be warm, but macos-26 boots on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for it."))
+        #expect(plain.contains("github work: registration: token needs every route here to be warm, but macos-26 boots on demand, which needs jit; set registration: token under overrides for the types that keep every VM warm instead, or registration: jit under overrides.macos-26."))
     }
 
     // MARK: warm and runnerGroup on a type
@@ -425,7 +425,7 @@ struct RunnerTypesValidatorTests {
     }
 
     private static let typeNote = "A type's warm counts once for each target it reaches, so to keep only some targets warm, leave warm off the type and set it under overrides for those."
-    private static let lineNote = "An overrides line's warm counts once for each target it covers, so to keep only some targets warm, list only those on the line."
+    private static let lineNote = "An overrides entry's warm counts once for each target it covers, so to keep only some targets warm, list only those in the entry."
 
     @Test func aTypesWarmOnOneEntryWithSeveralTargetsKeepsEachWarm() throws {
         let yaml = """

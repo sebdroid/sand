@@ -7,5 +7,5 @@ github:
     organizations: [my-org]
     repositories: [my-org/app]
     overrides:
-      - { runnerType: mac, organizations: [my-org], warm: 1 }
-      - { runnerType: lin, repositories: [my-org/app], warm: 1 }
+      mac: { organizations: [my-org], warm: 1 }
+      lin: { repositories: [my-org/app], warm: 1 }

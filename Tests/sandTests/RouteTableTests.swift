@@ -307,7 +307,7 @@ struct RouteTableTests {
         #expect(warm.map(\.vmName) == ["macos-26-warm1"])
         let runner = try #require(warm.first)
         #expect(runner.route == routes[runner.routeIndex])
-        #expect(runner.route.label == "github dotcom: overrides[0] (macos-26)")
+        #expect(runner.route.label == "github dotcom: overrides.macos-26")
         let github = try #require(runner.config.provisioner.github)
         #expect(runner.config.provisioner.type == .github)
         #expect(github.labels == runner.route.labels)

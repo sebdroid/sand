@@ -7,9 +7,9 @@ github:
     name: org
     organizations: [my-org]
     offers: [mac]
-    overrides: [{ runnerType: mac, warm: 1 }]
+    overrides: { mac: { warm: 1 } }
   - <<: *app
     name: repo
     repositories: [my-org/app]
     offers: [lin]
-    overrides: [{ runnerType: lin, warm: 1 }]
+    overrides: { lin: { warm: 1 } }

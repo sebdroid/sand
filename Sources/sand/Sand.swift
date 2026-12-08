@@ -325,7 +325,7 @@ struct Run: AsyncParsableCommand {
         if let refusal = result.nothingToServe {
             throw CommandFailure(problems: ["\(Config.expandPath(path)): \(refusal)"])
         }
-        return result.warnings + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
+        return result.warnings + ConfigValidator.deprecationSummary(config) + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))
     }
 
     // Runner types left here are ones no github entry offers, or ones --only leaves out. A script entry is served

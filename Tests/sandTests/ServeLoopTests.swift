@@ -1068,6 +1068,16 @@ struct ServeLoopTests {
         #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
     }
 
+    // overrides as a list warns from the validator, never as a key issue, so a reload takes the file.
+    @Test func aPassingValidateThatWarnsOfTheOverridesListIsNoProblem() async {
+        let notice = "github work: overrides as a list is deprecated and still read; write overrides: { box: { warm: 1 } } in its place."
+        let runner = FakeValidate { _ in
+            succeeded("Config is valid, with 1 warning:\n- [warning] \(notice)\n")
+        }
+        #expect(!ConfigKeys.namesAnUnknownKey(notice))
+        #expect(await child(runner).check(ReloadSamples.snapshot(ReloadSamples.first)) == nil)
+    }
+
     @Test func aWarningWhoseRunnerNameHoldsTheUnknownKeyTextIsNoProblem() async {
         let runner = FakeValidate { _ in
             succeeded("Config is valid, with 1 warning:\n- [warning] runner unknown key 'a: stopAfter is 0; sand will exit immediately.\n")

@@ -539,7 +539,7 @@ github:
     organizations: [my-org, other-org]
 ```
 
-This keeps one VM warm in each organization. Without `maxRunners` the type boots none on demand, and its two warm VMs take both of the Mac's macOS slots anyway. An `overrides` line for one organization can set another `warm`, `0` included. Moving `warm` between an `overrides` line and the type renames the route in the log and in the state folder, and reloads sand like any change to a type.
+This keeps one VM warm in each organization. Without `maxRunners` the type boots none on demand, and its two warm VMs take both of the Mac's macOS slots anyway. An `overrides` entry for one organization can set another `warm`, `0` included. Moving `warm` between an `overrides` entry and the type renames the route in the log and in the state folder, and reloads sand like any change to a type.
 
 This example serves four types for github.com and for a GHE.com instance:
 
@@ -575,11 +575,11 @@ github:
     runnerGroup: macos
     pollInterval: 15s
     overrides:
-      - { runnerType: macos-27, runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
-      - { runnerType: macos-15, organizations: [ios], warm: 1 }
+      macos-27: { runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      macos-15: { organizations: [ios], warm: 1 }
 ```
 
-Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. A type that a `script` entry uses is the exception: a server offers it only when its `offers` lists it. An `overrides` line changes one type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`.
+Each type takes what it leaves out from `defaults`. A server offers every type unless `offers` lists some, so github.com offers three types here and `work` offers all four. A type that a `script` entry uses is the exception: a server offers it only when its `offers` lists it. Each key under `overrides` is a type's name, and its settings change that type on one server without taking it away: on `work`, macos-27 registers in its own runner group with an extra label and runs at most one VM, and macos-15 keeps one VM warm for `ios`. When some of the server's organizations or repositories need settings of their own, a type takes a list in place of one map, each entry naming its targets: `macos-15: [{ organizations: [ios], warm: 1 }, { organizations: [platform], runnerGroup: platform-macs }]`. sand still reads the older list form, `overrides: [{ runnerType: macos-15, ... }]`, as in [sample_overrides_list_config.yml](fixtures/sample_overrides_list_config.yml), and `sand validate` prints the map to write in its place. Writing it as a map renames its routes in the log and reloads sand like any change to that entry.
 
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
@@ -633,8 +633,8 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `warm` | VMs a route keeps booted and registered. Set it on a type or on an `overrides` line, and it counts for each organization and repository there. | `0` |
-| `maxRunners` | The most VMs at once, warm ones included. On a type it is one cap over all the type's VMs. An on-demand Linux type needs one. | No cap. A route that keeps VMs warm boots none on demand unless `maxRunners` is set where its `warm` is, or on its `overrides` line |
+| `warm` | VMs a route keeps booted and registered. Set it on a type or under `overrides`, and it counts for each organization and repository there. | `0` |
+| `maxRunners` | The most VMs at once, warm ones included. On a type it is one cap over all the type's VMs. An on-demand Linux type needs one. | No cap. A route that keeps VMs warm boots none on demand unless `maxRunners` is set where its `warm` is, or in its `overrides` entry |
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
 | `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
 
@@ -836,13 +836,13 @@ If you would rather make the image yourself for macOS VMs, set a cache's `image`
 
 ### All config keys
 
-These tables list every key the config takes, one table for each part of the file. The In column says where a key can go: at the top level, in `defaults`, in an entry of `runnerTypes`, `github` or `script`, in an `overrides` line of a `github` entry, in `host`, in a `toolCaches` entry, or in `vm`, which is the `vm` map of `defaults` or of a runner type. `[]` stands for any entry of a list, and `<name>` for a name you choose. An interval is a whole number and a unit, such as `30s`, `15m`, `2h`, `1d`, `1w` or `1month`.
+These tables list every key the config takes, one table for each part of the file. The In column says where a key can go: at the top level, in `defaults`, in an entry of `runnerTypes`, `github` or `script`, in an entry under `overrides` of a `github` entry, in `host`, in a `toolCaches` entry, or in `vm`, which is the `vm` map of `defaults` or of a runner type. `[]` stands for any entry of a list, and `<name>` for a name you choose, such as `<type>` for a runner type's name. An interval is a whole number and a unit, such as `30s`, `15m`, `2h`, `1d`, `1w` or `1month`.
 
 When a key can be written in more than one place:
 
 - A runner type takes each key it leaves out from `defaults`. A key it sets replaces the one in `defaults` whole, and so does each key of `vm`, so a type's `vm.hardware` with only `ramGb` drops the `cpuCores` of `defaults`.
-- `extraLabels` add up instead: a runner carries those of `defaults`, its type, its `github` entry and its `overrides` line.
-- An `overrides` line's `runnerGroup` wins over the type's, and the type's over the server's. The line's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the line covers. Its `maxRunners` caps the line, and the type's and the server's still apply. A type's `warm` counts for each organization and repository it reaches, and its `maxRunners` is one cap over all its VMs, so a route that takes the type's `warm` boots on demand only into what that cap leaves once every route's warm VMs are counted.
+- `extraLabels` add up instead: a runner carries those of `defaults`, its type, its `github` entry and its `overrides` entry.
+- An `overrides` entry's `runnerGroup` wins over the type's, and the type's over the server's. The entry's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the entry covers. Its `maxRunners` caps the entry, and the type's and the server's still apply. A type's `warm` counts for each organization and repository it reaches, and its `maxRunners` is one cap over all its VMs, so a route that takes the type's `warm` boots on demand only into what that cap leaves once every route's warm VMs are counted.
 - A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
 - A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels, caps, `warm` or `runnerGroup`.
 
@@ -940,21 +940,21 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `pollInterval` | `github[]` | Interval | The top-level `pollInterval` | The shortest time between two reads of this server's queue. |
 | `registration` | `github[]` | `jit` or `token` | `jit` | A single-use just-in-time runner for each VM, or a reusable registration token, which an on-demand route cannot use. See [How sand works](docs/how-sand-works.md#runner-registration). |
 | `offers` | `github[]` | List of runner type names | Every type that no `script` entry uses | The types this server offers. See [Runner types](#runner-types). |
-| `overrides` | `github[]` | List of the lines in the next table | None | Settings for one type on this server. See [Runner types](#runner-types). |
+| `overrides` | `github[]` | Map of runner type names, each with a map of the keys in the next table or a list of such maps | None | Settings for one type on this server. See [Runner types](#runner-types). |
 
-#### Overrides lines
+#### Overrides entries
 
 | Key | In | Takes | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `runnerType` | `github[].overrides[]` | Name of a type the server offers | Required | The type the line changes. |
-| `organizations` | `github[].overrides[]` | Some of the server's organizations | The server's, when the line sets neither list | The organizations the line covers. Setting this or `repositories` narrows the line to what they name. |
-| `repositories` | `github[].overrides[]` | Some of the server's repositories | The server's, when the line sets neither list | The repositories the line covers. |
-| `runnerGroup` | `github[].overrides[]` | Group name, with an organization in the line | The server's | The runner group the line's organization runners register in. |
-| `extraLabels` | `github[].overrides[]` | List of labels | None | Labels the line's runners carry. |
-| `warm` | `github[].overrides[]` | Whole number, 0 or more | The type's, otherwise `0` | VMs kept booted and registered for each target the line covers. See [On-demand runners](#on-demand-runners). |
-| `maxRunners` | `github[].overrides[]` | Whole number above 0, at least the VMs the line keeps warm | The line's warm VMs when it sets `warm` above 0. When it takes the type's `warm`, those VMs and what the type's `maxRunners` leaves once every route's warm VMs are counted. Otherwise no cap | The most VMs of the line at once, warm ones included. |
-| `idleTimeout` | `github[].overrides[]` | Interval | The type's | How long the line's on-demand VMs wait for a job. |
-| `registration` | `github[].overrides[]` | `jit`, or `token` when every VM of the line is warm | The server's | How the line's VMs register. |
+| `organizations` | `github[].overrides.<type>`, `github[].overrides[]` | Some of the server's organizations | The server's, when the entry sets neither list | The organizations the entry covers. Setting this or `repositories` narrows the entry to what they name. |
+| `repositories` | `github[].overrides.<type>`, `github[].overrides[]` | Some of the server's repositories | The server's, when the entry sets neither list | The repositories the entry covers. |
+| `runnerGroup` | `github[].overrides.<type>`, `github[].overrides[]` | Group name, with an organization in the entry | The type's, otherwise the server's | The runner group the entry's organization runners register in. |
+| `extraLabels` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | Labels the entry's runners carry. |
+| `warm` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number, 0 or more | The type's, otherwise `0` | VMs kept booted and registered for each target the entry covers. See [On-demand runners](#on-demand-runners). |
+| `maxRunners` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number above 0, at least the VMs the entry keeps warm | The entry's warm VMs when it sets `warm` above 0. When it takes the type's `warm`, those VMs and what the type's `maxRunners` leaves once every route's warm VMs are counted. Otherwise no cap | The most VMs of the entry at once, warm ones included. |
+| `idleTimeout` | `github[].overrides.<type>`, `github[].overrides[]` | Interval | The type's | How long the entry's on-demand VMs wait for a job. |
+| `registration` | `github[].overrides.<type>`, `github[].overrides[]` | `jit`, or `token` when every VM of the entry is warm | The server's | How the entry's VMs register. |
+| `runnerType` | `github[].overrides[]` | Name of a type the server offers | Required | The type a line of the older list form changes. That form is deprecated and still read; under a type's name, leave it out. |
 
 #### Script entries
 
@@ -1022,6 +1022,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
 | `fixtures/sample_script_config.yml` | The script entry example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
+| `fixtures/sample_overrides_list_config.yml` | `overrides` in the older list form, deprecated and still read | Runner types, above |
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The unattended install's example configs | `docs/unattended-install.md` |

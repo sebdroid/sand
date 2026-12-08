@@ -429,7 +429,7 @@ struct ScriptEntryConfigTests {
           - { name: pool, runnerType: agent, run: x, warm: 0 }
         """
         #expect(try errors(yaml) == [
-            "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and on each overrides line for it."
+            "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and under overrides."
         ])
         let allowed = yaml.replacingOccurrences(of: "organizations: [acme], offers: [agent, mac] }", with: "organizations: [acme] }")
         #expect(try errors(allowed).isEmpty)
@@ -449,7 +449,7 @@ struct ScriptEntryConfigTests {
         func text(_ max: String, _ targets: String = "acme") -> String {
             yaml.replacingOccurrences(of: "MAX", with: max).replacingOccurrences(of: "TARGETS", with: targets)
         }
-        let refusal = "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and on each overrides line for it."
+        let refusal = "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and under overrides."
         #expect(try errors(text("")).isEmpty)
         #expect(!(try warnings(text(""))).contains { $0.contains("stopAfter") })
         #expect(try errors(text(", maxRunners: 2")) == [refusal])

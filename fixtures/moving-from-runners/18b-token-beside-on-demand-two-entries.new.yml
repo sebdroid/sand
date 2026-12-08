@@ -8,7 +8,7 @@ github:
     organizations: [my-org]
     offers: [mac]
     registration: token
-    overrides: [{ runnerType: mac, warm: 1 }]
+    overrides: { mac: { warm: 1 } }
   - <<: *app
     name: on-demand
     organizations: [my-org]

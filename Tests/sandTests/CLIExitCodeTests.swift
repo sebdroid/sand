@@ -81,8 +81,10 @@ struct CLIExitCodeTests {
         #expect(loadFailure(registration)?.problems == ["\(registration): github[0].registration: expected jit or token, found pat"])
         let override = try writeTempFile(contents: "github:\n  - { appId: 1, organizations: [acme], overrides: [{ runnerType: mac, warm: many }] }\n").path
         #expect(loadFailure(override)?.problems == ["\(override): github[0].overrides[0].warm: expected an integer"])
-        let line = try writeTempFile(contents: ConfigYAML.githubWarm(lineKeys: ["registration: pat"])).path
-        #expect(loadFailure(line)?.problems == ["\(line): github[0].overrides[0].registration: expected jit or token, found pat"])
+        let entry = try writeTempFile(contents: ConfigYAML.githubWarm(lineKeys: ["registration: pat"])).path
+        #expect(loadFailure(entry)?.problems == ["\(entry): github[0].overrides.box.registration: expected jit or token, found pat"])
+        let listed = try writeTempFile(contents: "github:\n  - { appId: 1, organizations: [acme], overrides: { mac: [{ warm: 1 }, { warm: many }] } }\n").path
+        #expect(loadFailure(listed)?.problems == ["\(listed): github[0].overrides.mac[1].warm: expected an integer"])
     }
 
     @Test func validateForCommandPutsThePathBeforeRunnerTypesErrors() throws {

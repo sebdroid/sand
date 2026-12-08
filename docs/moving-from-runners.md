@@ -14,17 +14,17 @@ The folder [fixtures/moving-from-runners](../fixtures/moving-from-runners) holds
 | `vm` | The type's `vm`. What several types share can go in `defaults.vm`. |
 | `preRun`, `postRun`, `healthCheck`, `parkAfter`, `parkFor` | The type, or `defaults`. |
 | `stopAfter` | The type. |
-| `warm` | The type, for each organization and repository it reaches, an `overrides` line of the `github` entry, or the `script` entry's `warm`. |
-| `maxRunners` | The type, the `github` entry or an `overrides` line. |
-| `idleTimeout` | The type, `defaults` or an `overrides` line. |
+| `warm` | The type, for each organization and repository it reaches, the type's entry under `overrides` of the `github` entry, or the `script` entry's `warm`. |
+| `maxRunners` | The type, the `github` entry or an `overrides` entry. |
+| `idleTimeout` | The type, `defaults` or an `overrides` entry. |
 | `provisioner.type: script` and its `run` | A `script` entry with `runnerType` and `run`. |
 | `provisioner.type: github` | A `github` entry. |
 | `clientId`, `appId`, `privateKeyPath`, `privateKeyCommand`, `serverUrl` | The same keys on the `github` entry. |
 | `organization` | `organizations: [my-org]` on the `github` entry. |
 | `organization` with `repository` | `repositories: [my-org/my-repo]` on the `github` entry. |
-| `runnerGroup` | The `github` entry, the type, or an `overrides` line for one type. |
-| `registration` | The `github` entry, or an `overrides` line for one type. |
-| `extraLabels` | The type, `defaults`, the `github` entry or an `overrides` line. |
+| `runnerGroup` | The `github` entry, the type, or an `overrides` entry. |
+| `registration` | The `github` entry, or an `overrides` entry. |
+| `extraLabels` | The type, `defaults`, the `github` entry or an `overrides` entry. |
 | `runnerName` | The type's `runnerName`. |
 | `vm.cache.host` | `host.caches.runner`. |
 
@@ -76,11 +76,11 @@ github:
     repositories: [my-org/my-repo]
     registration: token
     overrides:
-      - runnerType: sandrunner-1
+      sandrunner-1:
         warm: 1
 ```
 
-The `overrides` line is what keeps the VM warm, and `warm: 1` on the type would do the same here, since the type reaches only this repository. Without either, the type boots its VMs only when a job asks for them. Two warm entries with the same VM become one type with `warm: 2` on its line, as in `02-two-warm-entries.new.yml`.
+The type's entry under `overrides` is what keeps the VM warm, and `warm: 1` on the type would do the same here, since the type reaches only this repository. Without either, the type boots its VMs only when a job asks for them. Two warm entries with the same VM become one type with `warm: 2`, as in `02-two-warm-entries.new.yml`.
 
 ## An on-demand entry
 
@@ -139,7 +139,7 @@ github:
     organizations: [my-org]
     offers: [mac]
     overrides:
-      - { runnerType: mac, warm: 1 }
+      mac: { warm: 1 }
 script:
   - { name: agent, runnerType: linux-agent, run: ./agent start }
 ```
@@ -151,13 +151,13 @@ script:
 - **VM names.** A warm VM is `<type>-warm<n>`, an on-demand one `<type>-od<n>` and a script entry's `<entry>-<n>`, where a warm entry's VM was named after the entry. The log uses the new names.
 - **Runner names.** A runner is named `<runnerName>-<5 hex>`, after the type's `runnerName`, which is the type's name unless you set it.
 - **Labels.** Each runner also carries its type's name as a label. A job that matched before still matches, since the labels only grow.
-- **Warm VMs.** An entry kept one VM warm unless it said otherwise. A type keeps VMs warm with its own `warm`, for each organization and repository it reaches, or with `warm` on an `overrides` line for the ones that line covers.
+- **Warm VMs.** An entry kept one VM warm unless it said otherwise. A type keeps VMs warm with its own `warm`, for each organization and repository it reaches, or with `warm` in its `overrides` entry for the targets that entry covers.
 - **Registration.** Both forms register a single-use just-in-time runner unless `registration: token` is set, so a file written for a sand that always registered with a token needs `registration: token` to keep doing so.
-- **Parking and `stopAfter`.** A type parks as one, on every server that offers it, and takes `parkAfter` and `parkFor` from `defaults`. `stopAfter` counts the runs of all the type's VMs together. Give each entry a type of its own to keep its own count, as `04-script-stop-after.new.yml` does, or put entries on one type with the sum of their counts, as `04b-script-stop-after-shared.new.yml` does. A reload that moves an entry to a type starts its count again. A type with `stopAfter` cannot be one that a server boots on demand, so keep its VMs warm with an `overrides` line on each server that offers it, as `14-stop-after-beside-on-demand.new.yml` does, or leave it out of that server's `offers`.
+- **Parking and `stopAfter`.** A type parks as one, on every server that offers it, and takes `parkAfter` and `parkFor` from `defaults`. `stopAfter` counts the runs of all the type's VMs together. Give each entry a type of its own to keep its own count, as `04-script-stop-after.new.yml` does, or put entries on one type with the sum of their counts, as `04b-script-stop-after-shared.new.yml` does. A reload that moves an entry to a type starts its count again. A type with `stopAfter` cannot be one that a server boots on demand, so keep its VMs warm with `warm` under `overrides` on each server that offers it, as `14-stop-after-beside-on-demand.new.yml` does, or leave it out of that server's `offers`.
 - **`stopAfter: 0`.** A type refuses it. To keep a script entry in the file without running it, give it `warm: 0`.
-- **One target, two runner groups.** Two `overrides` lines for one type cannot cover the same organization or repository, so the same VM in two runner groups, or with two sets of labels or registrations, needs two types with a line each, as `22-two-runner-groups.new.yml` shows.
+- **One target, two runner groups.** Two `overrides` entries for one type cannot cover the same organization or repository, so the same VM in two runner groups, or with two sets of labels or registrations, needs two types with an entry each, as `22-two-runner-groups.new.yml` shows.
 - **An organization and one of its repositories.** When they get different VMs, use two `github` entries with a `name` and `offers` each, as `17-org-and-repository.new.yml` does. Two entries on one server always need a `name` each.
-- **A registration token beside on-demand VMs.** Set `registration: token` on the `overrides` line that keeps the VMs warm, as `18-token-beside-on-demand.new.yml` does.
+- **A registration token beside on-demand VMs.** Set `registration: token` in the `overrides` entry that keeps the VMs warm, as `18-token-beside-on-demand.new.yml` does.
 - **Two Apps on one organization.** Two `github` entries can list the same target as long as each only keeps warm runners there, as `16-two-apps-one-org.new.yml` does. When one of them boots VMs on demand for it, another entry may list it only with the same App, because sand reads each App's queue on its own, and an organization in one entry counts as listing each of its repositories that an entry of another App lists. Give each such target one App.
 - **Script commands.** A `script` entry's command gets `SAND_VM_NAME` and reads its secrets from standard input, where a script provisioner's command shared sand's standard input.
 - **Names and keys.** A type's or script entry's name, and a type's `runnerName`, take only letters, digits, `-`, `_` and `.`, so an entry whose `runnerName` has a space or another character needs a new one. A key sand does not know in those sections is an error rather than a warning.

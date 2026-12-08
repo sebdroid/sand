@@ -14,4 +14,4 @@ github:
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     overrides:
-      - { runnerType: mac, warm: 1 }
+      mac: { warm: 1 }

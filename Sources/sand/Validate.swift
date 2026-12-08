@@ -97,6 +97,7 @@ struct Validate: ParsableCommand {
         let validator = ConfigValidator(detector: detector)
         let outside = hostMemoryGb == nil ? reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) } : MemoryLimit.typicalOutsideMb
         return validator.validate(config)
+            + ConfigValidator.deprecationIssues(config)
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)
             + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)

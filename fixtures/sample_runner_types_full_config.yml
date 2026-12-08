@@ -1,5 +1,6 @@
 # Every key of host, toolCaches, defaults, runnerTypes, github and script, but a type's warm and runnerGroup, which
-# sample_runner_types_type_warm.yml shows.
+# sample_runner_types_type_warm.yml shows, and the older list form of overrides, which sample_overrides_list_config.yml
+# shows.
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -144,16 +145,16 @@ github:
     pollInterval: 30s
     registration: jit                # token is allowed only where every route is warm
     offers: [macos-26, ubuntu]       # restricts the types this server offers
-    overrides:                       # settings for one type on this server; restricts nothing
-      - runnerType: macos-26
-        organizations: [my-org]      # the targets the line covers; others keep the server's settings
+    overrides:                       # settings for one type on this server, under its name; restricts nothing
+      macos-26:                      # a map, or a list of maps when some targets need settings of their own
+        organizations: [my-org]      # the targets the entry covers; others keep the server's settings
         repositories: []
         runnerGroup: macos-26
         extraLabels: [release]
-        warm: 1                      # VMs kept booted and registered, for each target the line covers
+        warm: 1                      # VMs kept booted and registered, for each target the entry covers
         maxRunners: 2                # warm VMs included; above warm, the route boots on demand
         idleTimeout: 15m
-        registration: jit            # this line's own; token is allowed only where every VM of the line is warm
+        registration: jit            # this entry's own; token is allowed only where every VM of the entry is warm
   - name: work
     serverUrl: https://example.ghe.com
     appId: 42

@@ -7,10 +7,10 @@ github:
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     offers: [mac-a]
-    overrides: [{ runnerType: mac-a, warm: 1 }]
+    overrides: { mac-a: { warm: 1 } }
   - name: app-b
     clientId: Iv23liAppB
     privateKeyPath: ~/.config/sand/other-app.pem
     organizations: [my-org]
     offers: [mac-b]
-    overrides: [{ runnerType: mac-b, warm: 1 }]
+    overrides: { mac-b: { warm: 1 } }

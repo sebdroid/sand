@@ -346,6 +346,16 @@ import Yams
             appId: 42
             privateKeyCommand: [/usr/local/bin/key, work]
             organizations: [ios]
+            overrides:
+              macos:
+                organizations: [ios]
+                repositories: []
+                runnerGroup: macos-ios
+                extraLabels: [ios]
+                warm: 1
+                maxRunners: 2
+                idleTimeout: 15m
+                registration: jit
         script:
           - name: pool
             runnerType: ubuntu
@@ -364,7 +374,7 @@ import Yams
         switch schema {
         case .value:
             return [prefix]
-        case .retired:
+        case .retired, .elsewhere:
             return []
         case .list(let element):
             return leaves(element, prefix + [.index(0)])
@@ -381,7 +391,8 @@ import Yams
         "defaults": leaves(ConfigKeys.defaults, [.key("defaults")]),
         "runnerTypes": leaves(ConfigKeys.runnerType, [.key("runnerTypes"), .index(0)]),
         "github": leaves(ConfigKeys.githubServer, [.key("github"), .index(0)]).filter { $0.last?.description != ".overrides" }
-            + leaves(ConfigKeys.override, [.key("github"), .index(0), .key("overrides"), .index(0)]),
+            + leaves(ConfigKeys.override, [.key("github"), .index(0), .key("overrides"), .index(0)])
+            + leaves(.dictionary(ConfigKeys.overrideEntry), [.key("github"), .index(1), .key("overrides")]),
         "script": leaves(ConfigKeys.scriptEntry, [.key("script"), .index(0)]),
         "host": leaves(ConfigKeys.host, [.key("host")]) + hostResources.map { [.key("host"), .key($0)] },
         "toolCaches": leaves(.dictionary(ConfigKeys.toolCache), [.key("toolCaches")]),
