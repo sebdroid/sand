@@ -46,8 +46,7 @@ if [[ -e $env_file ]]; then
   set +a
 fi
 
-# Homebrew links only one sand into /opt/homebrew/bin, so the install by hand and an exact release are started through
-# the link, which wins when it is there.
+# The README's install by hand puts sand in /usr/local/bin, and Homebrew links one sand formula into its bin.
 sand=/usr/local/bin/sand
 [[ -x $sand ]] || sand=/opt/homebrew/bin/sand
 if [[ ! -x $sand ]]; then
