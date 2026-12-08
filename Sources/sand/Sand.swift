@@ -132,7 +132,8 @@ struct Run: AsyncParsableCommand {
             only: only,
             validator: ConfigValidator(detector: guestDetector),
             carry: carry,
-            logger: reloadLogger
+            logger: reloadLogger,
+            lookupLogger: logger
         )
         let (snapshot, config) = (start.snapshot, start.config)
         carry?.remove()
@@ -241,7 +242,8 @@ struct Run: AsyncParsableCommand {
     }
 
     // The lookup runs once, here. The file it found is the one the controller watches and the one a restart passes
-    // with --config, so a reload never looks again.
+    // with --config, so a reload never looks again. A file left unread is named before loading, so a config that
+    // fails to load still says which file sand read.
     static func startConfig(
         config: String?,
         lookup: ConfigLookup,
@@ -249,9 +251,13 @@ struct Run: AsyncParsableCommand {
         only: [String],
         validator: ConfigValidator,
         carry: ReloadCarry?,
-        logger: Logger
+        logger: Logger,
+        lookupLogger: Logger
     ) throws -> (start: StartConfig, location: ConfigLocation, restartArguments: [String]) {
         let location = ConfigLocation.lookup(config, in: lookup)
+        if let unread = location.unreadWarning {
+            lookupLogger.warning(unread)
+        }
         let start = try startConfig(path: try location.path(), only: only, validator: validator, carry: carry, logger: logger)
         return (start, location, location.restartArguments(arguments))
     }

@@ -113,7 +113,7 @@ struct Doctor: AsyncParsableCommand {
         let stateDirectory = jobs?.stateDirectory ?? OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let facts = ImageFactsStore.standard(stateDirectory: stateDirectory)
         let loaded = loadConfig(location, facts: facts)
-        var issues = loaded.issues + (parks?.issues ?? [])
+        var issues = location.unreadIssues + loaded.issues + (parks?.issues ?? [])
         var keys = GitHubAppKeys()
         if let config = loaded.config {
             let detector = toolCacheDisk.detector
@@ -175,7 +175,7 @@ struct Doctor: AsyncParsableCommand {
     func loadConfig(_ location: ConfigLocation, facts: ImageFactsStore?) -> (config: Config?, issues: [ConfigValidationIssue]) {
         let path: String
         switch location {
-        case .given(let given), .found(let given):
+        case .given(let given), .found(let given, _):
             path = Config.expandPath(given)
         case .notFound:
             return (nil, [ConfigValidationIssue(severity: .warning, message: "No config file at \(location.looked); pass --config to check one.")])
