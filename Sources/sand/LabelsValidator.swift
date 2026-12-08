@@ -79,6 +79,23 @@ extension ConfigValidator {
         return issues
     }
 
+    // A guest sand cannot read, other than an image that waits for its pull, counts as macOS for its routes' OS label as
+    // for the macOS slots, so a Linux one would be given macOS jobs.
+    static func unreadGuestIssues(_ config: Config, only: [String], detector: GuestOSDetector) -> [ConfigValidationIssue] {
+        let types = config.resolvedRunnerTypes
+        var seen = Set<Int>()
+        return config.routes(guest: detector.guest(for:), notPulled: detector.notPulled)
+            .filter { Config.serves($0.name, only: only) && $0.guest == nil && !$0.waitsForPull && seen.insert($0.source.type).inserted }
+            .compactMap { route in
+                types[route.source.type].vm.map { vm in
+                    ConfigValidationIssue(
+                        severity: .warning,
+                        message: "runnerType \(route.name): sand cannot read the guest of \(vm.source.resolvedSource) from Tart's configuration, so it counts as macOS; set vm.guest to be sure."
+                    )
+                }
+            }
+    }
+
     // A route sand cannot tell the guest of counts as macOS, but its VM may register as Linux, so both are checked.
     func validateRouteLabels(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []

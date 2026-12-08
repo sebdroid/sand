@@ -107,7 +107,8 @@ extension GitHubDemandClient {
         config: Config,
         session: URLSessionProtocol,
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
-        guest: @Sendable (Config.VM) -> GuestOS?,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock
@@ -119,6 +120,7 @@ extension GitHubDemandClient {
                 session: session,
                 auth: auth(credential(for: key, config: config)),
                 guest: guest,
+                notPulled: notPulled,
                 credentials: credentials,
                 holds: holds,
                 clock: clock
@@ -141,6 +143,7 @@ actor GitHubDemandClient {
     nonisolated let host: GitHubHost
     nonisolated let app: GitHubApp
     nonisolated let pollInterval: Duration
+    // With the labels known when the client was made; the matcher takes currentRoutes, which each poll works out again.
     nonisolated let routes: [DemandRoute]
     nonisolated let listedRepositories: Set<String>
     nonisolated let organizationTargets: [String]
@@ -152,6 +155,9 @@ actor GitHubDemandClient {
     private let holds: GitHubHolds
     private let clock: DemandClock
     private let log: (@Sendable (LogLevel, String) -> Void)?
+    private let guest: @Sendable (Config.VM) -> GuestOS?
+    private let notPulled: @Sendable (Config.VM) -> Bool
+    private var currentRoutes: [DemandRoute]
 
     private var memories: [Int: InstallationMemory] = [:]
     private var details: [Int: InstallationDetails] = [:]
@@ -178,7 +184,8 @@ actor GitHubDemandClient {
         entries: [Int],
         session: URLSessionProtocol,
         auth: GitHubAuthenticating,
-        guest: (Config.VM) -> GuestOS?,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock,
@@ -193,7 +200,11 @@ actor GitHubDemandClient {
         let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? fallback
         let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? topLevel
         pollInterval = .seconds(shortest)
-        routes = DemandRoute.routes(config: config, entries: entries, guest: guest)
+        let routes = DemandRoute.routes(config: config, entries: entries, guest: guest, notPulled: notPulled)
+        self.routes = routes
+        currentRoutes = routes
+        self.guest = guest
+        self.notPulled = notPulled
         listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } })
         organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } })
         repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } })
@@ -304,6 +315,7 @@ actor GitHubDemandClient {
 
     private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
         let started = clock.instant()
+        currentRoutes = Self.refreshed(routes, guest: guest, notPulled: notPulled)
         let targets = self.targets
         var resolved: [Int: Result<Int, DemandFailure>] = [:]
         var silent = false
@@ -1010,7 +1022,37 @@ actor GitHubDemandClient {
                 )
             }
         }
-        return DemandContext(routes: routes, listedRepositories: listedRepositories, repositories: repositories, groups: groups, visibilityFailures: visibilityFailures)
+        return DemandContext(routes: currentRoutes, listedRepositories: listedRepositories, repositories: repositories, groups: groups, visibilityFailures: visibilityFailures)
+    }
+
+    // Each image or local VM is read once, however many routes, entries or targets share it.
+    static func refreshed(_ routes: [DemandRoute], guest: (Config.VM) -> GuestOS?, notPulled: (Config.VM) -> Bool) -> [DemandRoute] {
+        var guests: [String: GuestOS?] = [:]
+        var missing: [String: Bool] = [:]
+        let key = { (vm: Config.VM) in "\(vm.source.type.rawValue) \(vm.source.resolvedSource)" }
+        return routes.map { route in
+            route.refreshed(
+                guest: { vm in
+                    if let stated = vm.guestOverride {
+                        return stated
+                    }
+                    if let known = guests[key(vm)] {
+                        return known
+                    }
+                    let read = guest(vm)
+                    guests[key(vm)] = read
+                    return read
+                },
+                notPulled: { vm in
+                    if let known = missing[key(vm)] {
+                        return known
+                    }
+                    let read = notPulled(vm)
+                    missing[key(vm)] = read
+                    return read
+                }
+            )
+        }
     }
 
     private func readPages<Page: Decodable>(

@@ -322,4 +322,26 @@ struct LabelsConfigTests {
         #expect(try route(yaml, ["self-hosted", "mac-a"]) == .matched(routeIndex: 0, scope: .organization("ios")))
         #expect(try route(yaml, ["self-hosted", "mac-b"]) == .unmatched(.noRouteWithLabels(["self-hosted", "mac-b"])))
     }
+
+    // Preference counts the labels the config decides and never the OS label, so a type that removes its own OS label
+    // ties with the others and the type listed first keeps a job that asks only for self-hosted.
+    @Test func aTypeThatRemovesItsOSLabelDoesNotWinAJobOverAnEarlierType() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac-a, vm: { source: { type: local, name: golden }, guest: macos } }
+          - { name: mac-b, vm: { source: { type: local, name: golden }, guest: macos }, labels: { remove: [macOS] } }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [ios] }
+        """)
+        let routes = DemandRoute.routes(config: config, entries: [0], guest: { $0.guestOverride })
+        #expect(routes.map(\.labels.count) == [5, 4])
+        #expect(routes.map(\.preference) == [4, 4])
+        let context = DemandContext(
+            routes: routes,
+            listedRepositories: [],
+            repositories: ["ios/app": repositoryInfo("ios/app", id: 10)],
+            groups: ["ios": OrganizationGroups(groups: [runnerGroup(1, "Default", isDefault: true)], selectedRepositories: [:], unreadable: [:], visibleGroups: [:])]
+        )
+        #expect(JobRouting.match(queuedJob(["self-hosted"]), context: context) == .matched(routeIndex: 0, scope: .organization("ios")))
+    }
 }

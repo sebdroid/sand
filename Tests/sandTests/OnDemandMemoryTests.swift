@@ -264,6 +264,85 @@ struct OnDemandMemoryTests {
         #expect(f.lines.count("cannot read the memory size") == 0)
     }
 
+    // A route's OS label waits for its image's pull, so an image that leaves Tart's cache goes back to the preparer
+    // without a memory limit too, and the demand clients see it wait until it is back.
+    @Test func withoutAMemoryLimitAnImageThatLeftTartsCacheIsPulledAgainAndWaitsForItsPull() async throws {
+        let image = "ghcr.io/acme/ubuntu:latest"
+        let yaml = """
+            runnerTypes:
+              - name: linux
+                vm:
+                  source: { type: oci, image: \(image) }
+                  cache: { host: CACHE }
+                  guest: linux
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+                maxRunners: 2
+            """
+        let ready = ReadyImages()
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, readyImages: ready)
+        let vm = try #require(f.config.resolvedRunnerTypes[0].vm)
+        let detector = GuestOSDetector(tartHome: f.tartHome)
+        let config = f.tartHome.appendingPathComponent("cache/OCIs/ghcr.io/acme/ubuntu/latest/config.json")
+        f.host.cacheOCI([])
+        f.host.onTart("pull") { _ in
+            try? FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(#"{"os":"linux"}"#.utf8).writeUnsynced(to: config)
+        }
+        f.demand.setJobs([f.job(7001, queuedFor: 60, labels: Self.linuxLabels)])
+        #expect(ready.notPulled(vm, detector: detector))
+
+        await f.scheduler.tick()
+        try await f.listen(session: 1, vm: "linux-od1")
+        try await f.sessions.session(1).print("Running job: build")
+        try await f.waitForPhase("linux-od1", "busy")
+        #expect(!ready.notPulled(vm, detector: detector))
+        try FileManager.default.removeItem(at: config)
+        f.host.cacheOCI([])
+        #expect(ready.notPulled(vm, detector: detector))
+        f.demand.setJobs([f.job(7002, queuedFor: 30, labels: Self.linuxLabels)])
+        f.demand.setBusy(Set(f.registrations.registeredNames))
+
+        try await f.advance(.seconds(31))
+        try await f.waitFor("the image to be forgotten") { f.lines.count("is no longer in Tart's cache") == 1 }
+        try await f.advance(.seconds(5))
+        try await f.waitFor("the second pull") { f.log.count("tart pull") == 2 }
+        try await f.waitFor("the image to be ready again") { !ready.notPulled(vm, detector: detector) }
+        #expect(f.lines.count("image \(image) is no longer in Tart's cache; pulling it again") == 1)
+    }
+
+    // An image Tart lists, or that sand pulled, whose config.json is not where sand looks for it, never waits for a
+    // pull: its routes keep the OS label a guest sand cannot tell gets.
+    @Test func anImageThatIsReadyWithoutTartsConfigurationWhereSandLooksDoesNotWaitForAPull() async throws {
+        let image = "ghcr.io/acme/ubuntu:latest"
+        let yaml = """
+            runnerTypes:
+              - name: linux
+                vm:
+                  source: { type: oci, image: \(image) }
+                  cache: { host: CACHE }
+                healthCheck: { command: probe-health, interval: 3600, delay: 3600 }
+                maxRunners: 2
+            """
+        let ready = ReadyImages()
+        let f = try await SchedulerFixture(yaml: yaml + "\n" + SchedulerFixture.defaultGitHub, readyImages: ready)
+        let vm = try #require(f.config.resolvedRunnerTypes[0].vm)
+        let detector = GuestOSDetector(tartHome: f.tartHome)
+        f.host.cacheOCI([image])
+        f.demand.setJobs([f.job(7001, queuedFor: 60, labels: ["self-hosted", "macOS"])])
+
+        await f.scheduler.tick()
+        try await f.waitFor("the image to be ready") { !ready.notPulled(vm, detector: detector) }
+        try await f.advance(.seconds(5))
+        try await f.advance(.seconds(5))
+
+        #expect(f.lines.count("is no longer in Tart's cache") == 0)
+        #expect(detector.notPulled(vm))
+        #expect(!ready.notPulled(vm, detector: detector))
+        let route = try #require(DemandRoute.routes(config: f.config, entries: [0], guest: detector.guest(for:), notPulled: { ready.notPulled($0, detector: detector) }).first)
+        #expect(route.labels.contains("macOS"))
+        #expect(f.log.count("tart pull") == 0)
+    }
+
     @Test func aRecordCountedAtStartWhoseVMIsGoneByTheCleanupGivesItsMemoryAndSlotBack() async throws {
         let memory = MemoryBudget(budgetMb: 16384, warmReservations: [])
         await memory.addKept("macos-27-od1", mb: 8192)

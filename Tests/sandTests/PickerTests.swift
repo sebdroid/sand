@@ -123,6 +123,15 @@ private func taker(
     return runner
 }
 
+// A job that asks for macOS while the route's image, which has no vm.guest, is not pulled yet. A held job has another
+// route that takes it now.
+private func waitingForPull(_ id: Int, route index: Int, age: Int, held: Set<Int> = []) -> PickerJob {
+    let labels = ["self-hosted", "macOS", "ARM64"]
+    let waited = ImageWaitRoute(index: index, title: "type\(index) on work (route \(index))", typeName: "type\(index)", image: "ghcr.io/acme/type\(index):latest")
+    let match = RouteMatch.unmatched(.waitingForImage(labels: labels, routes: [waited], held: held.isEmpty ? nil : ios))
+    return PickerJob(job: job(id, route: index, age: age, labels: labels).job, apiURL: apiURL, match: match, servingRoutes: held)
+}
+
 private func polled(_ job: PickerJob, secondsAgo seconds: Int) -> PickerJob {
     var job = job
     job.polledAt = now - .seconds(seconds)
@@ -552,6 +561,58 @@ struct PickerTests {
             .init(image: "ghcr.io/acme/type0:latest", jobID: 3),
             .init(image: "ghcr.io/acme/type2:latest", jobID: 4),
         ])
+    }
+
+    // A job that asks for an OS label a route learns from its image's pull boots nothing, and its image goes before the
+    // images of younger jobs.
+    @Test func aJobWaitingForAnOSLabelPutsItsImageFirst() {
+        let decision = pick(
+            routes: [route(0, imageReady: false), route(1, type: 1, imageReady: false)],
+            jobs: [job(2, route: 0, age: 30), waitingForPull(1, route: 1, age: 90)]
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.imageWaits == [
+            .init(image: "ghcr.io/acme/type1:latest", jobID: 1),
+            .init(image: "ghcr.io/acme/type0:latest", jobID: 2),
+        ])
+        #expect(reason(decision, job: 1) == "no route here has all of self-hosted, macOS, ARM64 yet: sand learns whether type1 on work (route 1) runs macOS or Linux from its image, ghcr.io/acme/type1:latest, which is not pulled yet. sand run pulls it before other images and logs why if a pull is refused; vm.guest on type1 avoids the wait")
+    }
+
+    // A warm-only route's image is pulled by its warm VM, not by the preparer, so the job waits for that runner.
+    @Test func aJobWaitingForTheOSLabelOfAWarmOnlyRouteWaitsForItsWarmRunner() {
+        let decision = pick(routes: [route(1, type: 1, onDemand: false, imageReady: false, warm: 1, maxRunners: 1)], jobs: [waitingForPull(1, route: 1, age: 90)])
+        #expect(decision.imageWaits.isEmpty)
+        #expect(reason(decision, job: 1) == "route type1 on work (route 1) has no on-demand VMs; it waits for its warm runner, which pulls ghcr.io/acme/type1:latest as it boots")
+    }
+
+    // A job held for a waited route is still one that runners of the route that takes it now serve, so none of them is
+    // stopped as surplus and no VM boots for it.
+    @Test func aJobHeldForAWaitedRouteIsServedByARunnerOfTheRouteThatTakesItNow() {
+        let decision = pick(
+            routes: [route(0), route(1, type: 1, imageReady: false)],
+            jobs: [waitingForPull(1, route: 1, age: 90, held: [0])],
+            runners: [runner("type0-od1", route: 0, idle(for: 10))]
+        )
+        #expect(decision.boots.isEmpty)
+        #expect(decision.stops.isEmpty)
+        #expect(decision.imageWaits.isEmpty)
+        #expect(reason(decision, job: 1) == "served by type0-od1 (listening)")
+
+        let unserved = pick(routes: [route(0), route(1, type: 1, imageReady: false)], jobs: [waitingForPull(1, route: 1, age: 90, held: [0])])
+        #expect(unserved.boots.isEmpty)
+        #expect(unserved.imageWaits == [.init(image: "ghcr.io/acme/type1:latest", jobID: 1)])
+        #expect(reason(unserved, job: 1)?.hasPrefix("type1 on work (route 1) comes first for this job") == true)
+    }
+
+    @Test func aJobWaitingForTheOSLabelOfARouteNotServedHereOrAlreadyPulledAddsNoImageWait() {
+        let notServed = pick(routes: [route(1, type: 1, served: false, imageReady: false)], jobs: [waitingForPull(1, route: 1, age: 90)])
+        #expect(notServed.imageWaits.isEmpty)
+        #expect(reason(notServed, job: 1) == "route type1 on work (route 1) is not served on this Mac (--only)")
+
+        let pulled = pick(routes: [route(1, type: 1)], jobs: [waitingForPull(1, route: 1, age: 90)])
+        #expect(pulled.imageWaits.isEmpty)
+        #expect(pulled.boots.isEmpty)
     }
 
     @Test func aJobHeldByItsImageAndAFullSlotOrCapStillAddsAnImageWait() {

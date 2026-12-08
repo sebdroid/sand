@@ -17,7 +17,8 @@ enum DoctorJobs {
         issues configIssues: [ConfigValidationIssue],
         session: URLSessionProtocol,
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
-        guest: @Sendable (Config.VM) -> GuestOS?,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
         clock: DemandClock,
         stateDirectory: URL? = nil,
         memory: (host: HostFacts, detector: GuestOSDetector)? = nil
@@ -25,14 +26,15 @@ enum DoctorJobs {
         guard let config, !configIssues.contains(where: { $0.severity == .error }) else {
             return ([skippedLine], [])
         }
-        return await run(config: config, session: session, auth: auth, guest: guest, clock: clock, stateDirectory: stateDirectory, memory: memory)
+        return await run(config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, clock: clock, stateDirectory: stateDirectory, memory: memory)
     }
 
     static func run(
         config: Config,
         session: URLSessionProtocol,
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
-        guest: @Sendable (Config.VM) -> GuestOS?,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
         clock: DemandClock,
         stateDirectory: URL? = nil,
         isRunning: (Int32) -> Bool = DoctorJobs.isRunning,
@@ -45,7 +47,7 @@ enum DoctorJobs {
         }
         let parks = stateDirectory.map { DoctorParks(stateDirectory: $0, isRunning: isRunning, now: clock.date()) }
         var report = Report()
-        await checkJobs(config: config, session: session, auth: auth, guest: guest, clock: clock, saved: saved, memory: held, parks: parks, report: &report)
+        await checkJobs(config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, clock: clock, saved: saved, memory: held, parks: parks, report: &report)
         if let saved, let stateDirectory {
             describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), memory: held, report: &report)
         }
@@ -56,7 +58,8 @@ enum DoctorJobs {
         config: Config,
         session: URLSessionProtocol,
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
-        guest: @Sendable (Config.VM) -> GuestOS?,
+        guest: @escaping @Sendable (Config.VM) -> GuestOS?,
+        notPulled: @escaping @Sendable (Config.VM) -> Bool,
         clock: DemandClock,
         saved: SavedState?,
         memory: SavedMemory?,
@@ -97,6 +100,7 @@ enum DoctorJobs {
                     session: session,
                     auth: try auth(GitHubDemandClient.credential(for: key, config: config)),
                     guest: guest,
+                    notPulled: notPulled,
                     credentials: GitHubCredentialCache(now: clock.date),
                     holds: GitHubHolds(clock: clock),
                     clock: clock
@@ -386,6 +390,18 @@ enum DoctorJobs {
             return "its repository is not a target here"
         case .noRouteWithLabels(let labels):
             return "no route here has all of \(labels.joined(separator: ", "))"
+        case .waitingForImage(let labels, let routes, let held):
+            let one = routes.count == 1
+            let titles = ConfigValidator.prose(routes.map(\.title))
+            let images = ConfigValidator.unique(routes.map(\.image))
+            let learns = held == nil
+                ? "no route here has all of \(labels.joined(separator: ", ")) yet: sand learns whether \(titles) \(one ? "runs" : "run")"
+                : "\(titles) \(one ? "comes" : "come") first for this job, and sand learns whether \(one ? "it runs" : "they run")"
+            let from = images.count == 1
+                ? "\(one ? "its" : "their") image, \(images[0]), which is not pulled yet. sand run pulls it"
+                : "their images, \(ConfigValidator.prose(images)), which are not pulled yet. sand run pulls them"
+            let types = ConfigValidator.prose(ConfigValidator.unique(routes.map(\.typeName)))
+            return "\(learns) macOS or Linux from \(from) before other images and logs why if a pull is refused; vm.guest on \(types) avoids the wait"
         case .groupDenies(let group, let reason):
             return "runner group \(group) does not take it (\(reason))"
         case .groupUnknown(let group, let reason):

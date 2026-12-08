@@ -37,7 +37,8 @@ func demandRoute(
         labels: labels,
         organizations: organizations,
         repositories: repositories,
-        runnerGroup: runnerGroup
+        runnerGroup: runnerGroup,
+        preference: labels.count
     )
 }
 

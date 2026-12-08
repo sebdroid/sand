@@ -443,7 +443,7 @@ vm:
     name: expo-runner
 ```
 
-`vm.guest` is `macos` or `linux`. Without it, sand reads the guest from the configuration that Tart keeps for the image or VM. A Mac runs at most two macOS VMs at a time, so further macOS VMs wait for a free slot, and sand counts a VM whose guest it cannot tell as macOS. A config that keeps more than two VMs warm that are known to boot macOS is an error.
+`vm.guest` is `macos` or `linux`. Without it, sand reads the guest from the configuration that Tart keeps for the image or VM. An image has that only once it is pulled, so until then a job that asks for its OS label waits for the pull (see [Labels](#labels)). A Mac runs at most two macOS VMs at a time, so further macOS VMs wait for a free slot, and sand counts a VM whose guest it cannot tell as macOS. A config that keeps more than two VMs warm that are known to boot macOS is an error.
 
 ### GitHub App
 
@@ -608,6 +608,8 @@ github:
 ```
 
 These runners carry `self-hosted`, `macOS`, `ARM64` and `xcode`. The levels apply in that order, each taking away what its `remove` names and then adding its `add`, so a later level can put back a label an earlier one took away. `remove` takes whole labels, ignoring case, built-in ones included. `name: false` leaves out the type's name, and the most specific level that sets `name` wins; VM names, `--only` and everything else that uses the name stay as they are. `sand validate` refuses a route left with no label. With `registration: token` too, a runner gets exactly these labels, since sand passes them all to `config.sh` with `--no-default-labels`. sand still reads the older `extraLabels` as that level's `add`, as in [sample_extra_labels_config.yml](fixtures/sample_extra_labels_config.yml), and `sand validate` prints the `labels` to write in its place.
+
+The OS label comes from `vm.guest`, or from Tart's configuration for the image once it is pulled. Until then the route leaves it out: a job that asks for `macOS` or `Linux` waits, `sand run` pulls that image before others, and `sand validate` and `sand doctor --jobs` say so. A guest sand cannot read for another reason, such as a local VM that is not on this Mac yet, or an image whose configuration sand cannot read, counts as `macOS`, and `sand validate` asks for `vm.guest`.
 
 ### Health check
 
@@ -917,7 +919,7 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `source.image` | `vm` | Image reference | Required for `oci` | The image sand pulls. |
 | `source.name` | `vm` | Tart VM name | Required for `local` | The VM sand clones. |
 | `source.refresh` | `vm` | `never`, `always` or an interval | `1h` | When sand pulls an `oci` image again. |
-| `guest` | `vm` | `macos` or `linux` | Read from Tart's configuration for the image or VM | The guest, in place of what sand reads from Tart's configuration. See [VM source](#vm-source). |
+| `guest` | `vm` | `macos` or `linux` | Read from Tart's configuration for the image or VM, once the image is pulled | The guest, in place of what sand reads from Tart's configuration, so the OS label is known before the pull. See [VM source](#vm-source). |
 | `hardware.ramGb` | `vm` | Whole number above 0, in GB of 1024 MiB | The image's | Memory the guest is given. See [Sizing runners and hosts](docs/sizing.md). |
 | `hardware.cpuCores` | `vm` | Whole number above 0 | The image's | Cores the guest is given. |
 | `hardware.display.width` | `vm` | Whole number above 0 | Required in a `display` | Width of the guest's display. |

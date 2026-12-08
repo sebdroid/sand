@@ -143,6 +143,7 @@ struct Doctor: AsyncParsableCommand {
             session: jobs.session,
             auth: { try DoctorJobs.appAuth($0, keys: keys) },
             guest: { detector.guest(for: $0) },
+            notPulled: { detector.notPulled($0) },
             clock: jobs.clock,
             stateDirectory: jobs.stateDirectory,
             memory: (.thisMac, detector)
