@@ -87,7 +87,7 @@ struct AgentSetupFilesTests {
         #expect(environment["PATH"]?.hasPrefix("@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:") == true)
         #expect(plist["StandardOutPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
         #expect(plist["StandardErrorPath"] as? String == "@HOME@/Library/Logs/sand-launchd.log")
-        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's"))
+        #expect(try Self.guide().contains("The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` installed as under [Softnet](../README.md#softnet) in the README, and not Homebrew's"))
     }
 
     @Test func theGuideShowsThePlistAsItIs() throws {
@@ -193,7 +193,7 @@ struct AgentSetupFilesTests {
             "launchctl bootout gui/$(id -u)/dev.sand.agent",
             "rm ~/Library/LaunchAgents/dev.sand.agent.plist",
         ])
-        #expect(try Self.section("Uninstall").contains("run the uninstall line at the end of the README's Install"))
+        #expect(try Self.section("Uninstall").contains("run the uninstall line under [By hand](../README.md#by-hand) in the README"))
     }
 
     // MARK: Draining to a stop
@@ -262,7 +262,7 @@ struct AgentSetupFilesTests {
         #expect(guide.contains("as yourself, without `sudo` unless a command includes it"))
         #expect(guide.contains("so loading it needs no `sudo`. Installing sand by hand as the README does needs `sudo`, and so do shortening the DHCP lease for a busy host"))
         #expect(!guide.contains("DHCP lease line"))
-        #expect(guide.contains("install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet)"))
+        #expect(guide.contains("install Softnet with the block under [Softnet](../README.md#softnet) in the README"))
     }
 
     // Two copies of sand would each count on the Mac's two macOS VMs.
@@ -293,11 +293,14 @@ struct AgentSetupFilesTests {
         #expect(stop.upperBound < install.lowerBound)
     }
 
-    // sand and Tart come from the README's Install, whose lines the guide repeats.
-    @Test func theGuideReadsTheTemplateFromACloneAndInstallsWithTheREADMEsLines() throws {
+    // sand and Tart come from the README's Install, which the guide links instead of repeating its lines.
+    @Test func theGuideReadsTheTemplateFromACloneAndInstallsAsTheREADMEDoes() throws {
+        let guide = try Self.guide()
         let clone = try Self.block(containing: "git clone")
 
-        #expect(try Self.block(containing: "brew trust").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == HostSetupFilesTests.brewLines)
+        #expect(guide.contains("- Install sand and Tart as under [Install](../README.md#install) in the README.\n"))
+        let commands = guide.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(!commands.contains { $0.hasPrefix("brew trust") || $0.hasPrefix("brew install") } && !guide.contains("sand-macos-arm64"))
         #expect(clone.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } == ["git clone https://github.com/sebdroid/sand.git && cd sand"])
     }
 
@@ -332,15 +335,6 @@ struct AgentSetupFilesTests {
         #expect(guide.contains("sand finds `~/.config/sand/config.yml` by itself"))
         #expect(!guide.contains("~/sand.yml"))
         #expect(guide.contains("by its full path, because the agent does not read your shell's profile"))
-    }
-
-    // The route without sudo writes only under the reader's home and installs nothing after a failed check.
-    @Test func theRouteWithoutSudoInstallsNothingAfterAFailedChecksum() throws {
-        let sand = try Self.block(containing: "install -m 755 sand-macos-arm64 ~/.local/bin/sand")
-
-        #expect(try Self.chained(sand, from: "cd \"$(mktemp -d)\"", to: "install -m 755 sand-macos-arm64 ~/.local/bin/sand"), "\(sand)")
-        #expect(Self.inOrder(sand, ["cd \"$(mktemp -d)\"", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "install -d ~/.local/bin", "install -m 755 sand-macos-arm64 "]))
-        #expect(try Self.guide().contains("and set `SAND=~/.local/bin/sand` above"))
     }
 
     // MARK: Local network access

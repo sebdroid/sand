@@ -95,20 +95,31 @@ struct ReadmeExampleConfigTests {
         #expect(!section.contains("rm -r /usr/local/libexec/sand"))
     }
 
-    // On macOS 15 Tart's formula does not install, so Install takes Tart from its release archive, checked as sand is, and
-    // runs it through the two-line script that the setup script used to install, in /usr/local/bin, which the launchd
-    // job's and the launch agent's PATH both search.
-    @Test func onMacOS15TartComesFromItsCheckedReleaseArchive() throws {
-        let tart = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("tart.tar.gz") } })
-        let download = try #require(tart.firstIndex { $0.contains("curl ") })
-        let last = try #require(tart.firstIndex { $0.contains("sudo install -m 755 tart /usr/local/bin/tart") })
+    // On macOS 15 Tart's formula does not install, so Install points to Tart's own manual install, checked against the
+    // digest on Tart's releases page, and runs it through the two-line script that the setup script recognises and
+    // removes, in /usr/local/bin, which the launchd job's and the launch agent's PATH both search. A move onto an
+    // existing tart.app would land inside it, so the old one goes first, and only when the new one is there. The quick
+    // start's box goes on to clone and boot a VM, so the reader runs only its download and unpack, with the check between
+    // them. install writes through a temporary file, so a /usr/local/bin/tart that links into tart.app is replaced, not
+    // written through.
+    @Test func onMacOS15TheInstallPointsToTartsOwnManualInstall() throws {
+        let install = try Self.section("Install")
+        let quoted = Self.blocks(install).map { $0.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : $0 } }
+        let tart = try #require(quoted.first { $0.contains { $0.contains("tart.app") } })
+        let last = try #require(tart.firstIndex { $0 == "  sudo install -m 755 tart /usr/local/bin/tart" })
 
-        #expect(download < last && tart[download..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(tart)")
+        #expect(install.contains("Without Homebrew, Tart comes from its release archive too. On macOS 15, Softnet's formula does not install, and Tart's formula depends on it"))
+        #expect(install.contains("as [Tart's quick start](https://github.com/openai/tart/blob/main/docs/quick-start.md) describes under manual installation, but run only the first two lines of its box, the `curl` and the `tar`"))
+        #expect(install.contains("download an earlier one from [Tart's releases page](https://github.com/openai/tart/releases) with `curl -LO https://github.com/openai/tart/releases/download/<version>/tart.tar.gz` instead."))
+        #expect(install.contains("Before the `tar` line, check that `shasum -a 256 tart.tar.gz` prints the SHA-256 that the releases page shows next to `tart.tar.gz`."))
+        #expect(tart[..<last].allSatisfy { $0.hasSuffix(" &&") }, "\(tart)")
         #expect(HostSetupFilesTests.inOrder(tart, [
-            "TART_VERSION=", "TART_SHA256=", "/tart.tar.gz\" &&", "shasum -a 256 -c -", "tar -xzf tart.tar.gz", "sudo mv tart.app /Applications/",
+            "test -d tart.app &&", "sudo rm -rf /Applications/tart.app &&", "sudo mv tart.app /Applications/ &&",
             "printf '#!/bin/sh\\nexec /Applications/tart.app/Contents/MacOS/tart \"$@\"\\n' > tart &&",
         ]), "\(tart)")
-        #expect(try Self.section("Install").contains("Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`"))
+        #expect(!tart.contains { $0.contains("tee") })
+        #expect(install.contains("Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`"))
+        #expect(!install.contains("TART_SHA256") && !install.contains("TART_VERSION"))
     }
 
     // Homebrew loads a formula only from a trusted tap, so Install taps and trusts Tart's tap and sand's before it
@@ -120,6 +131,7 @@ struct ReadmeExampleConfigTests {
 
         #expect(brew.filter { !$0.isEmpty } == HostSetupFilesTests.brewLines)
         #expect(install.contains("first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`"))
+        #expect(install.contains("If you installed sand and Tart by hand before, remove them first with the uninstall lines under [By hand](#by-hand), because the launchd job runs `/usr/local/bin/sand` in place of Homebrew's"))
         #expect(install.contains("On macOS 26 or later, install sand with Homebrew") && install.contains("On macOS 15, "))
         #expect(!install.contains("DHCP") && !install.contains("defaults write"))
         #expect(try Self.section("Caveats").contains("](docs/sizing.md#a-host-that-boots-many-vms-a-day)"))

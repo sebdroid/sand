@@ -26,9 +26,8 @@ import Testing
         #expect(workflow.contains(">> \"$GITHUB_STEP_SUMMARY\""))
     }
 
-    @Test(arguments: ["README.md", "docs/signed-in-mac.md"])
-    func everyInstallDownloadsTheReleasedBinary(_ path: String) throws {
-        let text = try Self.read(path)
+    @Test func theInstallByHandDownloadsTheReleasedBinary() throws {
+        let text = try Self.read("README.md")
         let asset = try Self.asset()
         let downloads = text.components(separatedBy: "\n").filter { $0.contains("releases/download/$SAND_TAG/") }
 
