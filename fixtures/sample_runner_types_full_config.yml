@@ -1,4 +1,4 @@
-# Every key of host, toolCaches, defaults, runnerTypes, github and script.
+# Every key of host, toolCaches, defaults, runnerTypes, github and script, but a type's warm and runnerGroup (see macos-26).
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -109,6 +109,8 @@ runnerTypes:
     extraLabels: [xcode-26]
     maxRunners: 2        # most VMs of this type at once on this Mac, across every server
     idleTimeout: 10m
+    # warm can also go here when one github entry offers the type to one target, and runnerGroup when one entry
+    # offers it, as sample_runner_types_one_target.yml shows. Two entries offer this type, so its overrides line does.
   - name: ubuntu
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
@@ -163,7 +165,7 @@ github:
 # it exits, sand throws the VM away and boots a fresh one.
 script:
   - name: buildkite                  # the VMs are buildkite-1, buildkite-2 and so on; sand run --only buildkite
-    runnerType: ubuntu-agent         # the type's vm, preRun, postRun and healthCheck apply, not its labels or caps
+    runnerType: ubuntu-agent         # the type's vm, preRun, postRun and healthCheck apply, not its labels, caps or warm
     warm: 1                          # how many VMs run the command at once (default 1)
     secrets:                         # read on this Mac at start and at each config check, never written to the config
       BUILDKITE_AGENT_TOKEN:

@@ -429,11 +429,39 @@ struct ScriptEntryConfigTests {
           - { name: pool, runnerType: agent, run: x, warm: 0 }
         """
         #expect(try errors(yaml) == [
-            "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or give each overrides line for it a maxRunners equal to its warm."
+            "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out or at warm, on the type or on each overrides line for it."
         ])
         let allowed = yaml.replacingOccurrences(of: "organizations: [acme], offers: [agent, mac] }", with: "organizations: [acme] }")
         #expect(try errors(allowed).isEmpty)
         #expect(!(try warnings(allowed).contains { $0.contains("stopAfter") }))
+    }
+
+    // A type that one entry offers to one target keeps every VM warm with its own warm, which stopAfter counts.
+    @Test func stopAfterTakesATypesOwnWarm() throws {
+        let key = try writeTempFile(contents: "key", suffix: ".pem")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
+        let yaml = """
+        runnerTypes:
+          - { name: agent, vm: { source: { type: local, name: golden }, guest: macos }, stopAfter: 5, warm: 1MAX }
+        github:
+          - { name: one, appId: 1, privateKeyPath: \(key.path), organizations: [acme] }
+        """
+        #expect(try errors(yaml.replacingOccurrences(of: "MAX", with: "")).isEmpty)
+        #expect(!(try warnings(yaml.replacingOccurrences(of: "MAX", with: ""))).contains { $0.contains("stopAfter") })
+        #expect(try errors(yaml.replacingOccurrences(of: "MAX", with: ", maxRunners: 2")) == [
+            "runnerType agent: stopAfter cannot be combined with on-demand VMs, but github one boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out or at warm, on the type or on each overrides line for it."
+        ])
+    }
+
+    @Test func aScriptEntryDoesNotTakeItsTypesWarm() throws {
+        let config = try load(type.replacingOccurrences(of: "guest: linux } }", with: "guest: linux }, warm: 3 }") + """
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """)
+        #expect(config.runnerTypes.first?.warm == 3)
+        #expect(config.script.first?.resolvedWarm == 1)
+        #expect(config.scriptRunners().map(\.vmName) == ["pool-1"])
+        #expect(issues(config).map(\.message).contains("runnerType agent: warm has no effect, since no github entry offers this type; a script entry keeps its own warm."))
     }
 
     @Test func stopAfterWithoutAWarmVMOfTheTypeIsAWarning() throws {

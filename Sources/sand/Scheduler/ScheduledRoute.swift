@@ -4,6 +4,7 @@ import Foundation
 struct ScheduledRoute: Sendable {
     let index: Int
     let label: String
+    let identity: String
     let title: String
     let typeName: String
     let serverName: String
@@ -57,6 +58,7 @@ struct ScheduledRoute: Sendable {
             return ScheduledRoute(
                 index: index,
                 label: route.label,
+                identity: route.identity,
                 title: route.title,
                 typeName: type.name,
                 serverName: route.server,

@@ -685,6 +685,8 @@ struct Config: Decodable, Sendable {
                 healthCheck: type.healthCheck,
                 extraLabels: type.extraLabels,
                 maxRunners: type.maxRunners,
+                warm: type.warm,
+                runnerGroup: type.runnerGroup,
                 idleTimeout: type.idleTimeout,
                 stopAfter: type.stopAfter,
                 parkAfter: type.parkAfter,

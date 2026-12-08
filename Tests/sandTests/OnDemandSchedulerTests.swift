@@ -819,6 +819,25 @@ struct OnDemandSchedulerTests {
             try await f.advance(.seconds(20))
         }
         #expect(try f.store.read().bootDelays.first?.wasted == 6)
+        #expect(try f.store.read().bootDelays.first?.routeIdentity == "work, macos-27, organization ios")
+    }
+
+    // Moving warm from an overrides line to the type renames the route, but it serves the same server, type and targets.
+    @Test func aDelayFollowsItsRouteWhenItsLabelChanges() async throws {
+        let later = Date(timeIntervalSince1970: 1_800_003_600)
+        let state = OnDemandState(
+            pid: 1,
+            bootDelays: [
+                RecordedBootDelay(route: "github work: overrides[0] (macos-27)", labels: ["macos-27", "self-hosted"], wasted: 3, until: later, routeIdentity: "work, macos-27, organization ios"),
+                RecordedBootDelay(route: "github work: macos-27", labels: ["macos-27", "self-hosted", "xl"], wasted: 2, until: later, routeIdentity: "work, macos-27, organization platform"),
+            ]
+        )
+        let f = try await SchedulerFixture(state: state)
+
+        await f.scheduler.step()
+
+        let now = f.manual.clock.instant()
+        #expect(await f.scheduler.bootDelays == [BootDelayKey(routeIndex: 0, labels: ["self-hosted", "macos-27"]): BootDelay(wasted: 3, until: now + .seconds(600))])
     }
 
     @Test func anIdleStopThatFindsTheRunnerBusyIsNoWastedBoot() async throws {

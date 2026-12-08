@@ -15,6 +15,7 @@ sand limits the memory given to all of its VMs together and keeps disk space fre
 - On a runner type, it caps that type's VMs on this Mac, across every server.
 - On a `github` entry, it caps the VMs for that server's jobs, across types.
 - On an `overrides` line, it caps that one route, warm VMs included.
+- On a type that sets `warm`, which then has one route, it caps that route too, and defaults to that `warm`.
 
 A route boots only when every cap that applies to it has room.
 

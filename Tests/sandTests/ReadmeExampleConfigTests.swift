@@ -11,6 +11,7 @@ struct ReadmeExampleConfigTests {
         .deletingLastPathComponent()
     private static let runnerTypes = root.appendingPathComponent("fixtures/sample_runner_types_config.yml")
     private static let minimal = root.appendingPathComponent("fixtures/sample_runner_types_minimal_config.yml")
+    private static let oneTarget = root.appendingPathComponent("fixtures/sample_runner_types_one_target.yml")
     private static let script = root.appendingPathComponent("fixtures/sample_script_config.yml")
 
     private static func readme() throws -> String {
@@ -38,7 +39,7 @@ struct ReadmeExampleConfigTests {
         return try Config.load(data: Data(yaml.utf8))
     }
 
-    @Test(arguments: [runnerTypes, minimal, script])
+    @Test(arguments: [runnerTypes, minimal, oneTarget, script])
     func theREADMEShowsTheFixtureAsItIs(_ path: URL) throws {
         let fixture = try String(contentsOf: path, encoding: .utf8)
         #expect(try Self.readme().contains("```yaml\n\(fixture)```\n"))
@@ -52,6 +53,15 @@ struct ReadmeExampleConfigTests {
         let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
         #expect(plan.servesOnDemand)
         #expect(plan.warm.isEmpty)
+    }
+
+    @Test func theOneTargetConfigIsValidAndKeepsOneVMWarmBesideOnDemandOnes() throws {
+        let config = try Self.loadWithKeys(Self.oneTarget)
+        #expect(ConfigValidator().validate(config).isEmpty)
+        let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+        #expect(plan.servesOnDemand)
+        #expect(plan.warm.map(\.config.name) == ["macos-xcode-warm1"])
+        #expect(plan.warm.first?.config.provisioner.github?.runnerGroup == "macos")
     }
 
     // The GitHub App section shows the github entry of the quick start config, so the two never disagree.

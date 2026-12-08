@@ -20,6 +20,7 @@ extension ConfigValidator {
         let routes = config.routes(guest: guest(for:))
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
+        issues.append(contentsOf: validateTypeRouteKeys(config, routes: routes))
         issues.append(contentsOf: validateCaps(config, routes: routes))
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
         issues.append(contentsOf: validateScriptEntries(config, types: types))
@@ -217,7 +218,7 @@ extension ConfigValidator {
                     }
                 }
             }
-            serverIssues.append(contentsOf: validateOverrides(config, server: server, knownTypes: knownTypes))
+            serverIssues.append(contentsOf: validateOverrides(config, server: server, routes: routes.filter { $0.source.server == index }, knownTypes: knownTypes))
 
             let onDemand = routes.filter { route in
                 route.source.server == index && route.isOnDemand && route.source.override.flatMap { server.overrides[$0].registration } == nil
@@ -268,7 +269,8 @@ extension ConfigValidator {
         return issues
     }
 
-    private func validateOverrides(_ config: Config, server: Config.GitHubServer, knownTypes: String) -> [ConfigValidationIssue] {
+    // routes are the server's own, so each line's checks read what its route resolves to, the type's warm included.
+    private func validateOverrides(_ config: Config, server: Config.GitHubServer, routes: [RunnerRoute], knownTypes: String) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let offered = config.offeredTypeIndices(server)
         var covered: [Int: [(line: Int, organizations: [String], repositories: [String])]] = [:]
@@ -311,12 +313,15 @@ extension ConfigValidator {
                     error("runnerGroup needs an organization in this line; repository runners always register in the default group.")
                 }
             }
-            let warm = line.warm ?? 0
-            if warm < 0 {
+            let lineWarm = line.warm ?? 0
+            if lineWarm < 0 {
                 error("warm must be 0 or more.")
-            } else if warm > 0, all.count > 1 {
-                error("warm: \(warm) needs exactly one target, but this line covers \(Self.list(all)).")
+            } else if lineWarm > 0, all.count > 1 {
+                error("warm: \(lineWarm) needs exactly one target, but this line covers \(Self.list(all)).")
             }
+            let route = routes.first { $0.source.override == index }
+            let warm = route?.warm ?? lineWarm
+            let keepsEveryVMWarm = route.map { $0.warm > 0 && !$0.isOnDemand } ?? line.keepsEveryVMWarm
             if let maxRunners = line.maxRunners {
                 if maxRunners <= 0 {
                     error("maxRunners must be greater than 0.")
@@ -325,14 +330,14 @@ extension ConfigValidator {
                 }
             }
             if line.registration == .token {
-                if !line.keepsEveryVMWarm {
+                if !keepsEveryVMWarm {
                     error("registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit.")
                 } else if server.resolvedRegistration != .token {
                     issues.append(.init(severity: .warning, message: "\(label): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
                 }
             }
             Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
-            if line.idleTimeout != nil, line.keepsEveryVMWarm {
+            if line.idleTimeout != nil, keepsEveryVMWarm {
                 issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this line keeps \(warm) warm and boots none on demand."))
             }
             if let typeIndex {
@@ -344,6 +349,111 @@ extension ConfigValidator {
                 }
                 covered[typeIndex, default: []].append((index, targets.organizations, targets.repositories))
             }
+        }
+        return issues
+    }
+
+    // A type's warm and runnerGroup apply only where they can mean one thing. Where they cannot, the message gives the
+    // overrides line to write instead, with the type's maxRunners when it lets the line boot VMs on demand.
+    private func validateTypeRouteKeys(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        for (typeIndex, type) in config.runnerTypes.enumerated() where type.warm != nil || type.runnerGroup != nil {
+            let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = name.isEmpty ? "runnerTypes[\(typeIndex)]" : "runnerType \(name)"
+            let reach = config.reach(ofType: typeIndex)
+            let entries = reach.entries.map(config.githubLabel)
+            var typeIssues: [ConfigValidationIssue] = []
+            func error(_ message: String) {
+                typeIssues.append(.init(severity: .error, message: message))
+            }
+            func line(_ keys: [String]) -> String {
+                "- { " + (["runnerType: \(type.name)"] + keys).joined(separator: ", ") + " }"
+            }
+            func targetKey(_ target: Config.TypeReach.Target) -> String {
+                "\(target.kind == .organization ? "organizations" : "repositories"): [\(target.name)]"
+            }
+            func newLine(_ keys: [String], under entry: Int) -> String {
+                "\(line(keys)) under \(config.githubLabel(entry))'s overrides"
+            }
+            func lineRoutes(_ entry: Int) -> [(route: RunnerRoute, line: Config.GitHubServer.Override?)] {
+                routes.filter { $0.source.type == typeIndex && $0.source.server == entry }.map { route in
+                    (route, route.source.override.map { config.github[entry].overrides[$0] })
+                }
+            }
+            // A second line for a target is refused, so a target that already has a line for the type takes the keys
+            // there, and one whose line covers several targets cannot take warm at all.
+            func warmPlace(_ warm: Int, entries: [Int]) -> String? {
+                let maxRunners = type.maxRunners.flatMap { $0 > warm ? "maxRunners: \($0)" : nil }
+                for entry in entries {
+                    let targets = reach.targets.filter { $0.entry == entry }
+                    let entryRoutes = lineRoutes(entry)
+                    for target in targets {
+                        let covering = entryRoutes.first {
+                            (target.kind == .organization ? $0.route.organizations : $0.route.repositories).contains { $0.lowercased() == target.name.lowercased() }
+                        }
+                        guard let covering else {
+                            continue
+                        }
+                        guard let existing = covering.line else {
+                            let keys = (targets.count > 1 ? [targetKey(target)] : []) + ["warm: \(warm)"] + (maxRunners.map { [$0] } ?? [])
+                            return newLine(keys, under: entry)
+                        }
+                        if covering.route.targets.count == 1, existing.warm == nil {
+                            let keys = ["warm: \(warm)"] + (existing.maxRunners == nil ? maxRunners.map { [$0] } ?? [] : [])
+                            return "\(keys.joined(separator: ", ")) added to \(covering.route.label)"
+                        }
+                    }
+                }
+                return nil
+            }
+            func groupPlace(_ group: String, entry: Int) -> String? {
+                let entryRoutes = lineRoutes(entry).filter { !$0.route.organizations.isEmpty }
+                guard entryRoutes.contains(where: { $0.line != nil }) else {
+                    return newLine(["runnerGroup: \(group)"], under: entry)
+                }
+                let places = entryRoutes.compactMap { pair -> String? in
+                    guard let existing = pair.line else {
+                        return newLine(["organizations: [\(pair.route.organizations.joined(separator: ", "))]", "runnerGroup: \(group)"], under: entry)
+                    }
+                    return existing.runnerGroup == nil ? "runnerGroup: \(group) added to \(pair.route.label)" : nil
+                }
+                return places.isEmpty ? nil : Self.prose(places)
+            }
+
+            if let warm = type.warm {
+                if warm < 0 {
+                    error("warm must be 0 or more.")
+                } else if warm > 0, reach.entries.isEmpty {
+                    typeIssues.append(.init(severity: .warning, message: "warm has no effect, since no github entry offers this type; a script entry keeps its own warm."))
+                } else if warm > 0, reach.entries.count == 1, reach.targets.count > 1 {
+                    let place = warmPlace(warm, entries: reach.entries).map { ": " + $0 } ?? ""
+                    error("warm: \(warm) needs exactly one target, but \(entries[0]) offers this type to \(Self.list(reach.targets.map(\.name))); keep it on an overrides line for one of them instead\(place).")
+                } else if warm > 0, reach.entries.count > 1 {
+                    let place = warmPlace(warm, entries: reach.entries).map { ", such as " + $0 } ?? ""
+                    error("warm: \(warm) needs exactly one target, but \(Self.prose(entries)) offer this type; keep it on an overrides line of the entry that keeps it warm instead\(place).")
+                } else if warm > 0, reach.takesWarm, let route = routes.first(where: { $0.source.type == typeIndex }), let override = route.source.override,
+                          config.github[route.source.server].overrides[override].warm != nil {
+                    typeIssues.append(.init(severity: .warning, message: "warm is also set by \(route.label), which wins; keep one."))
+                }
+            }
+
+            if let runnerGroup = type.runnerGroup {
+                let withOrganizations = reach.entries.filter { !config.github[$0].organizations.isEmpty }
+                if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    error("runnerGroup must not be empty when set.")
+                } else if reach.entries.isEmpty {
+                    typeIssues.append(.init(severity: .warning, message: "runnerGroup has no effect, since no github entry offers this type."))
+                } else if withOrganizations.isEmpty {
+                    error("runnerGroup needs an organization, but this type is offered only to repositories, whose runners always register in the default group; remove it.")
+                } else if withOrganizations.count > 1 {
+                    let place = groupPlace(runnerGroup, entry: withOrganizations[0]).map { ", such as " + $0 } ?? ""
+                    error("runnerGroup names a group of one server's organizations, but \(Self.prose(withOrganizations.map(config.githubLabel))) offer this type to organizations; keep it on an overrides line for this type in each entry that lists organizations instead\(place).")
+                } else if reach.entries.count > 1 {
+                    let place = groupPlace(runnerGroup, entry: withOrganizations[0]).map { ": " + $0 } ?? ""
+                    error("runnerGroup applies only when one github entry offers this type, and others offer it to repositories; keep it on an overrides line for this type instead\(place).")
+                }
+            }
+            issues.append(contentsOf: typeIssues.map { $0.labelled(label) })
         }
         return issues
     }
