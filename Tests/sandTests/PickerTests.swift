@@ -510,6 +510,20 @@ struct PickerTests {
         #expect(reason(decision, job: 1) == "registration at organization ios backs off until \(clock(10)): runner group macos not found")
     }
 
+    @Test func aWarmRunnerOfOneTargetIsNoSupplyForAnotherTargetOfItsRoute() {
+        let myOrg = RunnerScope.organization("my-org")
+        let otherOrg = RunnerScope.organization("other-org")
+        let decision = pick(
+            routes: [route(0, macOS: false, warm: 2, maxRunners: 3)],
+            jobs: [job(1, route: 0, age: 90, scope: otherOrg), job(2, route: 0, age: 30, scope: myOrg)],
+            runners: [runner("type0-warm1", route: 0, idle(for: 10), warm: true, scope: myOrg)]
+        )
+
+        #expect(reason(decision, job: 2) == "served by type0-warm1 (listening)")
+        #expect(decision.boots.map(\.job.id) == [1])
+        #expect(decision.boots.first?.scope == otherOrg)
+    }
+
     @Test func anImageNotPulledAndARecheckMarkHoldBoots() {
         let image = pick(routes: [route(0, imageReady: false)], jobs: [job(1, route: 0, age: 30)])
 

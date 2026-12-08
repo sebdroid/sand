@@ -17,10 +17,12 @@ struct RunnerRoute: Sendable, Equatable {
     let runnerGroup: String?
     let labels: RunnerLabels
     let guest: GuestOS?
+    // Every warm VM of the route: warmEach for each of warmTargets.
     let warm: Int
-    // warm is the type's own, so the type has this one route.
+    let warmEach: Int
+    // warm is the type's, so the route's cap comes from the type's maxRunners (Config.routes).
     let warmFromType: Bool
-    let maxRunners: Int?
+    fileprivate(set) var maxRunners: Int?
     let typeMaxRunners: Int?
     let serverMaxRunners: Int?
     let idleTimeout: String
@@ -33,8 +35,31 @@ struct RunnerRoute: Sendable, Equatable {
         "\(name) on \(server) (\(targets.joined(separator: ", ")))"
     }
 
+    // Each target that keeps its own warm VMs. A name that repeats an earlier one of its kind, ignoring case, is
+    // one target.
+    var warmTargets: [(kind: SharedTarget.Kind, name: String)] {
+        Self.distinctTargets(organizations: organizations, repositories: repositories)
+    }
+
+    static func distinctTargets(organizations: [String], repositories: [String]) -> [(kind: SharedTarget.Kind, name: String)] {
+        let organizations = ConfigValidator.unique(organizations).map { (kind: SharedTarget.Kind.organization, name: $0) }
+        return organizations + ConfigValidator.unique(repositories).map { (kind: SharedTarget.Kind.repository, name: $0) }
+    }
+
+    var keepsWarmForSeveralTargets: Bool {
+        warmEach > 0 && warmTargets.count > 1
+    }
+
+    // The title for messages that count warm VMs, with what each target keeps.
+    var warmTitle: String {
+        guard keepsWarmForSeveralTargets else {
+            return title
+        }
+        return "\(name) on \(server) (\(warmEach) each for \(warmTargets.map { $0.name }.joined(separator: ", ")))"
+    }
+
     // The label names the overrides line, so it changes when lines are added, moved or removed, or when warm moves
-    // between a line and the type. A config has one route per server, type and targets, and those do not change then.
+    // between a line and the type. A config has one route per server, type and targets, so this stays while they do.
     var identity: String {
         let targets = organizations.map { "organization \($0)" } + repositories.map { "repository \($0)" }
         return ([server, name] + targets.map { $0.lowercased() }.sorted()).joined(separator: ", ").lowercased()
@@ -65,18 +90,12 @@ private struct TypeOffer {
     let serverIndex: Int
     let serverName: String
     let serverLabel: String
-    // The type's warm and runnerGroup where its reach lets them apply, else nil.
-    let typeWarm: Int?
-    let typeRunnerGroup: String?
 
     @inline(never)
     func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
         let line = override.map { server.overrides[$0] }
-        let warm = line?.warm ?? typeWarm ?? 0
-        let warmFromType = line?.warm == nil && warm > 0
-        // A line's cap defaults to its own warm. The type's warm takes the type's cap, since the type has this one route.
-        let warmCap = warmFromType ? type.maxRunners ?? warm : warm
-        let maxRunners = line?.maxRunners ?? (warm > 0 ? warmCap : nil)
+        let each = line?.warm ?? type.warm ?? 0
+        let warm = each * RunnerRoute.distinctTargets(organizations: organizations, repositories: repositories).count
         return RunnerRoute(
             source: .init(type: typeIndex, server: serverIndex, override: override),
             label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
@@ -84,7 +103,7 @@ private struct TypeOffer {
             server: serverName,
             organizations: organizations,
             repositories: repositories,
-            runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? typeRunnerGroup ?? server.runnerGroup,
+            runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? type.runnerGroup ?? server.runnerGroup,
             labels: RunnerLabels(
                 typeName: type.name,
                 extraLabels: type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? []),
@@ -92,8 +111,9 @@ private struct TypeOffer {
             ),
             guest: guest,
             warm: warm,
-            warmFromType: warmFromType,
-            maxRunners: maxRunners,
+            warmEach: each,
+            warmFromType: line?.warm == nil && each > 0,
+            maxRunners: line?.maxRunners ?? (each > 0 ? warm : nil),
             typeMaxRunners: type.maxRunners,
             serverMaxRunners: server.maxRunners,
             idleTimeout: line?.idleTimeout ?? type.idleTimeout
@@ -104,7 +124,6 @@ private struct TypeOffer {
 extension Config {
     func routes(guest: (VM) -> GuestOS? = { $0.guestOverride }) -> [RunnerRoute] {
         let types = resolvedRunnerTypes
-        let reaches = types.indices.map(reach(ofType:))
         var routes: [RunnerRoute] = []
         for (serverIndex, server) in github.enumerated() {
             let serverName = server.resolvedName ?? "github[\(serverIndex)]"
@@ -113,9 +132,7 @@ extension Config {
                 let type = types[typeIndex]
                 let offer = TypeOffer(
                     type: type, typeIndex: typeIndex, guest: type.vm.flatMap(guest),
-                    server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel,
-                    typeWarm: reaches[typeIndex].takesWarm ? type.warm : nil,
-                    typeRunnerGroup: reaches[typeIndex].takesRunnerGroup ? type.runnerGroup : nil
+                    server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel
                 )
                 let lines = server.overrides.indices.filter { runnerTypeIndex(named: server.overrides[$0].runnerType) == typeIndex }
                 let covered = lines.map {
@@ -131,6 +148,19 @@ extension Config {
                 for (line, targets) in zip(lines, covered) {
                     routes.append(offer.route(organizations: targets.organizations, repositories: targets.repositories, override: line))
                 }
+            }
+        }
+        // The type's maxRunners is one cap over all its routes, so a route whose warm is the type's boots on demand
+        // only into what the type has left once every route's warm VMs are counted.
+        var warmByType: [Int: Int] = [:]
+        for route in routes {
+            warmByType[route.source.type, default: 0] += route.warm
+        }
+        for index in routes.indices {
+            let route = routes[index]
+            let lineCap = route.source.override.flatMap { github[route.source.server].overrides[$0].maxRunners }
+            if route.warmFromType, lineCap == nil, let cap = route.typeMaxRunners {
+                routes[index].maxRunners = route.warm + max(0, cap - warmByType[route.source.type, default: 0])
             }
         }
         return routes
@@ -201,8 +231,8 @@ extension Config {
     }
 }
 
-// A warm VM of a runner-type route. Its VM is <type>-warm<n>, numbered from 1 per type over the whole file, so --only
-// never renumbers it.
+// A warm VM of a runner-type route. Its VM is <type>-warm<n>, numbered from 1 per type over the whole file in route
+// order and then target order, so --only never renumbers it. Each VM registers in its own target.
 struct WarmRouteRunner: Sendable {
     let routeIndex: Int
     let route: RunnerRoute
@@ -223,43 +253,46 @@ extension Config {
             guard route.warm > 0 else {
                 continue
             }
-            let first = numbers[typeIndex, default: 0] + 1
-            numbers[typeIndex] = first + route.warm - 1
+            var number = numbers[typeIndex, default: 0]
+            numbers[typeIndex] = number + route.warm
             let type = types[typeIndex]
             let server = github[serverIndex]
-            guard let vm = type.vm, let target = route.organizations.first ?? route.repositories.first else {
+            guard let vm = type.vm else {
                 continue
             }
-            let repository = route.organizations.isEmpty ? target.split(separator: "/", maxSplits: 1).last.map(String.init) : nil
-            let github = GitHubProvisionerConfig(
-                appId: server.appId,
-                clientId: server.clientId,
-                organization: repository == nil ? target : JobRouting.owner(of: target),
-                repository: repository,
-                privateKeyPath: server.privateKeyPath,
-                privateKeyCommand: server.privateKeyCommand,
-                runnerName: type.runnerName,
-                labels: route.labels,
-                runnerGroup: route.runnerGroup,
-                serverUrl: server.serverUrl,
-                registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
-            )
-            for number in first..<(first + route.warm) {
-                runners.append(WarmRouteRunner(
-                    routeIndex: index,
-                    route: route,
-                    config: RunnerConfig(
-                        name: "\(type.name)-warm\(number)",
-                        vm: vm,
-                        provisioner: Provisioner(type: .github, script: nil, github: github),
-                        preRun: type.preRun,
-                        postRun: type.postRun,
-                        stopAfter: type.stopAfter,
-                        healthCheck: type.healthCheck,
-                        parkAfter: type.parkAfter,
-                        parkFor: type.parkFor
-                    )
-                ))
+            for target in route.warmTargets {
+                let repository = target.kind == .repository ? target.name.split(separator: "/", maxSplits: 1).last.map(String.init) : nil
+                let github = GitHubProvisionerConfig(
+                    appId: server.appId,
+                    clientId: server.clientId,
+                    organization: repository == nil ? target.name : JobRouting.owner(of: target.name),
+                    repository: repository,
+                    privateKeyPath: server.privateKeyPath,
+                    privateKeyCommand: server.privateKeyCommand,
+                    runnerName: type.runnerName,
+                    labels: route.labels,
+                    runnerGroup: repository == nil ? route.runnerGroup : nil,
+                    serverUrl: server.serverUrl,
+                    registration: override.flatMap { server.overrides[$0].registration } ?? server.registration
+                )
+                for _ in 0..<route.warmEach {
+                    number += 1
+                    runners.append(WarmRouteRunner(
+                        routeIndex: index,
+                        route: route,
+                        config: RunnerConfig(
+                            name: "\(type.name)-warm\(number)",
+                            vm: vm,
+                            provisioner: Provisioner(type: .github, script: nil, github: github),
+                            preRun: type.preRun,
+                            postRun: type.postRun,
+                            stopAfter: type.stopAfter,
+                            healthCheck: type.healthCheck,
+                            parkAfter: type.parkAfter,
+                            parkFor: type.parkFor
+                        )
+                    ))
+                }
             }
         }
         return runners

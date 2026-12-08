@@ -12,6 +12,7 @@ struct ReadmeExampleConfigTests {
     private static let runnerTypes = root.appendingPathComponent("fixtures/sample_runner_types_config.yml")
     private static let minimal = root.appendingPathComponent("fixtures/sample_runner_types_minimal_config.yml")
     private static let oneTarget = root.appendingPathComponent("fixtures/sample_runner_types_one_target.yml")
+    private static let typeWarm = root.appendingPathComponent("fixtures/sample_runner_types_type_warm.yml")
     private static let script = root.appendingPathComponent("fixtures/sample_script_config.yml")
 
     private static func readme() throws -> String {
@@ -39,7 +40,7 @@ struct ReadmeExampleConfigTests {
         return try Config.load(data: Data(yaml.utf8))
     }
 
-    @Test(arguments: [runnerTypes, minimal, oneTarget, script])
+    @Test(arguments: [runnerTypes, minimal, oneTarget, typeWarm, script])
     func theREADMEShowsTheFixtureAsItIs(_ path: URL) throws {
         let fixture = try String(contentsOf: path, encoding: .utf8)
         #expect(try Self.readme().contains("```yaml\n\(fixture)```\n"))
@@ -62,6 +63,17 @@ struct ReadmeExampleConfigTests {
         #expect(plan.servesOnDemand)
         #expect(plan.warm.map(\.config.name) == ["macos-xcode-warm1"])
         #expect(plan.warm.first?.config.provisioner.github?.runnerGroup == "macos")
+    }
+
+    @Test func theTypeWarmConfigKeepsOneVMWarmInEachOrganization() throws {
+        let config = try Self.loadWithKeys(Self.typeWarm)
+        #expect(ConfigValidator().validate(config).isEmpty)
+        #expect(ConfigValidator().validateMacOSGuests(config).isEmpty)
+        let plan = RunPlan(config: config, only: [], guest: { $0.guestOverride })
+        #expect(!plan.servesOnDemand)
+        #expect(plan.warm.map(\.config.name) == ["macos-xcode-warm1", "macos-xcode-warm2"])
+        #expect(plan.warm.map { $0.config.provisioner.github?.organization } == ["my-org", "other-org"])
+        #expect(plan.warm.map { $0.config.provisioner.github?.runnerGroup } == ["macos", "macos"])
     }
 
     // The GitHub App section shows the github entry of the quick start config, so the two never disagree.

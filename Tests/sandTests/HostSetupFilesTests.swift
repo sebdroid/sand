@@ -492,17 +492,24 @@ struct HostSetupFilesTests {
         script:
           - { name: buildkite, runnerType: agent, warm: 2, run: exec buildkite-agent start }
         """
+    static let typeWarmTypes = routeTypes.replacingOccurrences(of: "name: golden } } }", with: "name: golden } }, warm: 1, maxRunners: 3 }")
+    static let typeWarmTypesWithoutCap = typeWarmTypes.replacingOccurrences(of: ", maxRunners: 3", with: "")
+    static let severalTargets = onDemandRoutes.replacingOccurrences(of: "[ios]", with: "[ios, android]")
+    static let severalTargetsLine = severalTargets + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]"
 
     // verify reads the Routes table that sand validate prints, so each config's own table goes through the script's
     // has_warm_runner, which says whether to wait for SSH to a warm VM or for polls.
     @Test(arguments: [
-        ("only on-demand routes", [onDemandRoutes], false),
-        ("a warm route", [warmRoutes], true),
-        ("only script entries", [scriptEntries], true),
-        ("on-demand routes and script entries", [onDemandRoutes, scriptEntries], true),
+        ("only on-demand routes", routeTypes, [onDemandRoutes], false),
+        ("a warm route", routeTypes, [warmRoutes], true),
+        ("only script entries", routeTypes, [scriptEntries], true),
+        ("on-demand routes and script entries", routeTypes, [onDemandRoutes, scriptEntries], true),
+        ("a type's warm on several targets that also boots on demand", typeWarmTypes, [severalTargets], true),
+        ("a type's warm on several targets with no cap", typeWarmTypesWithoutCap, [severalTargets], true),
+        ("a line's warm on several targets", routeTypes, [severalTargetsLine], true),
     ])
-    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, sections: [String], warm: Bool) async throws {
-        let config = try Config.load(path: writeTempFile(contents: ([Self.routeTypes] + sections).joined(separator: "\n")).path)
+    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, types: String, sections: [String], warm: Bool) async throws {
+        let config = try Config.load(path: writeTempFile(contents: ([types] + sections).joined(separator: "\n")).path)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)))
         let routes = try TemporaryFolders.make("routes").appendingPathComponent("validate.txt")
@@ -513,6 +520,7 @@ struct HostSetupFilesTests {
             """)
 
         #expect(table.first == "Routes:", "\(name)")
+        #expect(!name.contains("several targets") || table.contains { $0.hasSuffix("(warm 1 for each target)") }, "\(name)")
         #expect(run.status == 0 && run.output == (warm ? "ssh\n" : "polls\n"), "\(name): \(run.output)\n\(table.joined(separator: "\n"))")
     }
 

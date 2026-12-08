@@ -202,6 +202,7 @@ final class ConfigValidator {
             let name: String
             let count: Int
             let guest: GuestOS?
+            var route: RunnerRoute? = nil
         }
         let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
         let types = config.resolvedRunnerTypes
@@ -211,31 +212,33 @@ final class ConfigValidator {
             }
             return Warm(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
         }
-        let warm = routes.filter { $0.warm > 0 }.map { Warm(name: $0.title, count: $0.warm, guest: $0.guest) } + scripts
+        let warm = routes.filter { $0.warm > 0 }.map { Warm(name: $0.warmTitle, count: $0.warm, guest: $0.guest, route: $0) } + scripts
         let known = warm.filter { $0.guest == .macos }
         let unknown = warm.filter { $0.guest == nil }
         let knownTotal = known.reduce(0) { $0 + $1.count }
         let total = knownTotal + unknown.reduce(0) { $0 + $1.count }
         let limit = Self.macOSGuestsPerHost
-        let names = Self.list(warm.filter { $0.guest != .linux }.map(\.name))
+        let maybeMacOS = warm.filter { $0.guest != .linux }
+        let names = Self.list(maybeMacOS.map(\.name))
+        let note = Self.warmPerTargetNote(maybeMacOS.compactMap(\.route))
         var issues: [ConfigValidationIssue] = []
         if knownTotal > limit {
             issues.append(.init(
                 severity: .error,
-                message: "warm macOS VMs (\(Self.list(known.map(\.name)))) add up to \(knownTotal), but a Mac runs at most \(limit) macOS VMs at a time. Lower warm, or make some of them on demand, so that at most \(limit) are warm."
+                message: "warm macOS VMs (\(Self.list(known.map(\.name)))) add up to \(knownTotal), but a Mac runs at most \(limit) macOS VMs at a time. Lower warm, or make some of them on demand, so that at most \(limit) are warm.\(Self.warmPerTargetNote(known.compactMap(\.route)))"
             ))
         } else if total > limit {
             let they = unknown.count == 1 ? "it boots" : "they boot"
             issues.append(.init(
                 severity: .warning,
-                message: "warm VMs that may boot macOS (\(names)) add up to \(total), but a Mac runs at most \(limit) macOS VMs at a time. sand cannot tell the guest of \(Self.list(unknown.map(\.name))) yet. If \(they) macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it."
+                message: "warm VMs that may boot macOS (\(names)) add up to \(total), but a Mac runs at most \(limit) macOS VMs at a time. sand cannot tell the guest of \(Self.list(unknown.map(\.name))) yet. If \(they) macOS, some of these VMs wait for a free slot, and the next start of sand refuses this config. Set vm.guest now, or lower warm, to settle it.\(note)"
             ))
         }
         let onDemand = Self.unique(routes.filter { $0.isOnDemand && $0.guest != .linux }.map(\.name))
         if total >= limit, !onDemand.isEmpty {
             issues.append(.init(
                 severity: .warning,
-                message: "warm macOS VMs (\(names)) take every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never boot while they run. Lower warm, or make some of them on demand, to leave a slot free."
+                message: "warm macOS VMs (\(names)) take every macOS slot, so the on-demand macOS runners of \(Self.list(onDemand)) never boot while they run. Lower warm, or make some of them on demand, to leave a slot free.\(note)"
             ))
         }
         return issues
