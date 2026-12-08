@@ -126,38 +126,120 @@ struct HostSetupFilesTests {
         #expect(launch.contains("stopped with status $st while $step"))
     }
 
+    // A copy of the wrapper whose two sand paths lead into a temporary folder, with security as a fake and a PATH that
+    // leaves out /usr/bin, so no run depends on the sand this Mac has. A sand fake records the path it ran as, then
+    // its arguments.
+    struct WrapperCopy {
+        static let linkPath = "/usr/local/bin/sand"
+        static let homebrewPath = "/opt/homebrew/bin/sand"
+
+        let folder: URL
+        let home: URL
+        let bin: URL
+        let link: URL
+        let homebrew: URL
+        let called: URL
+        let script: URL
+
+        init() throws {
+            folder = try TemporaryFolders.make("wrapper")
+            home = folder.appendingPathComponent("home")
+            bin = folder.appendingPathComponent("bin")
+            link = folder.appendingPathComponent("usr-local-bin/sand")
+            homebrew = folder.appendingPathComponent("opt-homebrew-bin/sand")
+            called = folder.appendingPathComponent("called")
+            script = folder.appendingPathComponent("sand-launch.sh")
+            for directory in [home, bin, link.deletingLastPathComponent(), homebrew.deletingLastPathComponent()] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            try WrapperCopy.write("#!/bin/sh\nexit 0\n", to: bin.appendingPathComponent("security"))
+            let wrapper = try String(contentsOf: HostSetupFilesTests.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
+            try #require(wrapper.contains("sand=\(WrapperCopy.linkPath)\n") && wrapper.contains("sand=\(WrapperCopy.homebrewPath)\n"))
+            try wrapper
+                .replacingOccurrences(of: WrapperCopy.linkPath, with: link.path)
+                .replacingOccurrences(of: WrapperCopy.homebrewPath, with: homebrew.path)
+                .writeUnsynced(to: script, atomically: true)
+        }
+
+        static func write(_ text: String, to url: URL) throws {
+            try Data(text.utf8).writeUnsynced(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        func installSand(at url: URL) throws {
+            try WrapperCopy.write("#!/bin/sh\n[ \"$1 $2\" = \"run --help\" ] && { echo '--watch-config'; exit 0; }\n{ echo \"$0\"; for a in \"$@\"; do echo \"$a\"; done; } > '\(called.path)'\n", to: url)
+        }
+
+        func run(_ arguments: [String] = []) async throws -> (status: Int32, output: String) {
+            try await HostSetupFilesTests.run("/bin/zsh", [script.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
+        }
+
+        func recorded() throws -> [String] {
+            try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+    }
+
     // The wrapper only runs sand run, with every argument it was given after its own, so the job's first start pulls
-    // the images. The copy runs sand and security as fakes; PATH leaves out /usr/bin.
+    // the images.
     @Test(arguments: [
         ([], ["run", "--watch-config", "--config", "@HOME@/sand.yml"]),
         (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/sand.yml", "prepare", "--log-level", "debug"]),
     ])
     func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) async throws {
-        let folder = try TemporaryFolders.make("wrapper")
-        let bin = folder.appendingPathComponent("bin")
-        let home = folder.appendingPathComponent("home")
-        let called = folder.appendingPathComponent("called")
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        let fakes = [
-            "security": "#!/bin/sh\nexit 0\n",
-            "sand": "#!/bin/sh\n[ \"$1 $2\" = \"run --help\" ] && { echo '--watch-config'; exit 0; }\nfor a in \"$@\"; do echo \"$a\"; done > '\(called.path)'\n",
-        ]
-        for (name, text) in fakes {
-            let url = bin.appendingPathComponent(name)
-            try Data(text.utf8).writeUnsynced(to: url)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-        }
-        let wrapper = try String(contentsOf: Self.directory.appendingPathComponent("sand-launch.sh"), encoding: .utf8)
-        #expect(wrapper.components(separatedBy: "/usr/local/bin/sand ").count == 3)
-        let copy = folder.appendingPathComponent("sand-launch.sh")
-        try wrapper.replacingOccurrences(of: "/usr/local/bin/sand ", with: bin.appendingPathComponent("sand").path + " ").writeUnsynced(to: copy, atomically: true)
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
 
-        let result = try await Self.run("/bin/zsh", [copy.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
+        let result = try await copy.run(arguments)
 
         #expect(result.status == 0, "\(result.output)")
-        let recorded = try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
-        #expect(recorded == expected.map { $0.replacingOccurrences(of: "@HOME@", with: home.path) })
+        let recorded = try copy.recorded()
+        #expect(recorded == [copy.link.path] + expected.map { $0.replacingOccurrences(of: "@HOME@", with: copy.home.path) })
+    }
+
+    @Test func theWrapperStartsHomebrewsSandWhenThereIsNoLink() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.homebrew)
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        let recorded = try copy.recorded()
+        #expect(recorded.first == copy.homebrew.path, "\(recorded)")
+    }
+
+    // The install by hand and the setup script make the link, so a host that has it runs what it ran before.
+    @Test func theWrapperStartsTheLinkOverHomebrewsSand() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        try copy.installSand(at: copy.homebrew)
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        let recorded = try copy.recorded()
+        #expect(recorded.first == copy.link.path, "\(recorded)")
+    }
+
+    @Test func theWrapperStartsHomebrewsSandWhenTheLinksTargetIsGone() async throws {
+        let copy = try WrapperCopy()
+        try FileManager.default.createSymbolicLink(atPath: copy.link.path, withDestinationPath: copy.folder.appendingPathComponent("gone/sand").path)
+        try copy.installSand(at: copy.homebrew)
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        let recorded = try copy.recorded()
+        #expect(recorded.first == copy.homebrew.path, "\(recorded)")
+    }
+
+    @Test func theWrapperRefusesToStartWhenNeitherSandCanBeRun() async throws {
+        let copy = try WrapperCopy()
+
+        let result = try await copy.run()
+
+        #expect(result.status == 78, "\(result.output)")
+        #expect(result.output.contains("refusing to start sand: neither \(copy.link.path) nor \(copy.homebrew.path) can be run\n"), "\(result.output)")
+        #expect(!FileManager.default.fileExists(atPath: copy.called.path))
     }
 
     @Test func theWrapperNoLongerSetsTheLoginKeychainWhichExitsSilentlyForAUserWithNoSession() throws {
@@ -834,7 +916,7 @@ struct HostSetupFilesTests {
         #expect(!bootstrap.matches(#"(^|[\s;&|(])brew +[a-z]"#))
     }
 
-    // The wrapper and the plist start /usr/local/bin/sand, so the link points at the formula's opt path, which stays
+    // The wrapper starts /usr/local/bin/sand before Homebrew's, so the link points at the formula's opt path, which stays
     // the same across upgrades, and moves in one rename only when it points elsewhere.
     @Test(arguments: [("", "opt/sand/bin/sand"), ("1.2.3", "opt/sand@1.2.3/bin/sand")])
     func theSandLinkPointsAtTheFormulasOptPath(_ version: String, path: String) async throws {
@@ -1849,7 +1931,7 @@ struct HostSetupFilesTests {
 
         #expect(reload.contains("`pgrep -lf -u \"$SAND_USER\" 'sand run'`") && reload.contains("`--watch-config`"))
         #expect(!reload.contains("--help"))
-        #expect(wrapper.contains("exec /usr/local/bin/sand run $watch "))
+        #expect(wrapper.contains("exec \"$sand\" run $watch "))
         #expect(try Script("sand-host-bootstrap.sh").body(of: "runner_watches_config").contains { $0.contains("*\" --watch-config \"*") })
     }
 
