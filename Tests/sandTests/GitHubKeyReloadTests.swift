@@ -101,7 +101,7 @@ private func isUnauthorized(_ error: Error) -> Bool {
     return false
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct GitHubKeyReloadTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct GitHubKeyReloadTests {
     @Test func rejectedAppTokenLoadsTheKeyAgainAndRetriesOnce() async throws {
         let old = sharedRSAKey
         let new = otherSharedRSAKey

@@ -772,7 +772,7 @@ struct ToolCacheBuilderScriptTests {
     @Test func whatAStepLeftRunningInItsGroupIsStoppedAfterIt() async throws {
         let home = try StepHome(ownGroup: true)
         let left = home.home.appendingPathComponent("left.pid")
-        let text = "sleep 60 &\necho $! > '\(left.path)'\nexit 0\n"
+        let text = "sleep 600 &\necho $! > '\(left.path)'\nexit 0\n"
         let start = try await home.run(ToolCacheBuilderGuest.startScript(id: "script", text: text))
         #expect(start.status == 0, "\(start.stderr)")
         let pid = try #require(Int32(start.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))

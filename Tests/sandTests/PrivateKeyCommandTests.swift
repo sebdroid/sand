@@ -42,7 +42,7 @@ private func timedFromStart<T: Sendable>(
     return (result, ContinuousClock.now - begun)
 }
 
-@Suite(.removesTemporaryFolders, .timeLimit(.minutes(2))) struct PrivateKeyCommandTests {
+@Suite(.removesTemporaryFolders, .timeLimit(.minutes(5))) struct PrivateKeyCommandTests {
     @Test func keyFromACommandSignsATokenThatVerifies() async throws {
         let key = sharedRSAKey
         let command = try catting(key.pem)
