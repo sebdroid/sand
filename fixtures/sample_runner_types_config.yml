@@ -29,5 +29,5 @@ github:
     runnerGroup: macos
     pollInterval: 15s
     overrides:
-      macos-27: { runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      macos-27: { runnerGroup: macos-27, labels: { add: [xcode] }, maxRunners: 1 }
       macos-15: { organizations: [ios], warm: 1 }

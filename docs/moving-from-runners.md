@@ -24,7 +24,7 @@ The folder [fixtures/moving-from-runners](../fixtures/moving-from-runners) holds
 | `organization` with `repository` | `repositories: [my-org/my-repo]` on the `github` entry. |
 | `runnerGroup` | The `github` entry, the type, or an `overrides` entry. |
 | `registration` | The `github` entry, or an `overrides` entry. |
-| `extraLabels` | The type, `defaults`, the `github` entry or an `overrides` entry. |
+| `extraLabels` | `labels.add` on the type, in `defaults`, on the `github` entry or in an `overrides` entry. |
 | `runnerName` | The type's `runnerName`. |
 | `vm.cache.host` | `host.caches.runner`. |
 
@@ -65,7 +65,7 @@ runnerTypes:
       source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }
       guest: macos
       hardware: { ramGb: 6 }
-    extraLabels: [xcode]
+    labels: { add: [xcode] }
     healthCheck:
       command: "pgrep -fl /Users/admin/actions-runner/run.sh"
       interval: 30
@@ -150,7 +150,7 @@ script:
 
 - **VM names.** A warm VM is `<type>-warm<n>`, an on-demand one `<type>-od<n>` and a script entry's `<entry>-<n>`, where a warm entry's VM was named after the entry. The log uses the new names.
 - **Runner names.** A runner is named `<runnerName>-<5 hex>`, after the type's `runnerName`, which is the type's name unless you set it.
-- **Labels.** Each runner also carries its type's name as a label. A job that matched before still matches, since the labels only grow.
+- **Labels.** Each runner also carries its type's name as a label. A job that matched before still matches, since the labels only grow. `labels: { name: false }` on the type leaves the name out.
 - **Warm VMs.** An entry kept one VM warm unless it said otherwise. A type keeps VMs warm with its own `warm`, for each organization and repository it reaches, or with `warm` in its `overrides` entry for the targets that entry covers.
 - **Registration.** Both forms register a single-use just-in-time runner unless `registration: token` is set, so a file written for a sand that always registered with a token needs `registration: token` to keep doing so.
 - **Parking and `stopAfter`.** A type parks as one, on every server that offers it, and takes `parkAfter` and `parkFor` from `defaults`. `stopAfter` counts the runs of all the type's VMs together. Give each entry a type of its own to keep its own count, as `04-script-stop-after.new.yml` does, or put entries on one type with the sum of their counts, as `04b-script-stop-after-shared.new.yml` does. A reload that moves an entry to a type starts its count again. A type with `stopAfter` cannot be one that a server boots on demand, so keep its VMs warm with `warm` under `overrides` on each server that offers it, as `14-stop-after-beside-on-demand.new.yml` does, or leave it out of that server's `offers`.

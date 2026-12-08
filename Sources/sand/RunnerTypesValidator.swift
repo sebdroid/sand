@@ -16,12 +16,14 @@ extension ConfigValidator {
         Self.checkDuration(config.defaults?.idleTimeout, key: "idleTimeout", label: "defaults", issues: &issues)
         if let defaults = config.defaults {
             issues += Self.parkIssues(after: defaults.parkAfter, for: defaults.parkFor, resolvedAfter: defaults.parkAfter, stopAfter: false).map { $0.labelled("defaults") }
+            issues += Self.labelIssues(extraLabels: defaults.extraLabels, labels: defaults.labels, known: Self.knownLabels(config)).map { $0.labelled("defaults") }
         }
         let routes = config.routes(guest: guest(for:))
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
         issues.append(contentsOf: validateTypeRouteKeys(config, routes: routes))
         issues.append(contentsOf: validateCaps(config, routes: routes))
+        issues.append(contentsOf: validateRouteLabels(config, routes: routes))
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
         issues.append(contentsOf: validateScriptEntries(config, types: types))
         issues.append(contentsOf: validateTypeStopAfter(config, routes: routes))
@@ -74,6 +76,7 @@ extension ConfigValidator {
         let toolCacheImages = Self.toolCacheImages(types: types)
         let toolCacheBuildImages = Self.toolCacheBuildImages(types: types)
         let installing = config.runnerTypeIndicesInstallingRunner
+        let knownLabels = Self.knownLabels(config)
         for (index, type) in config.runnerTypes.enumerated() {
             let resolved = types[index]
             let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,6 +115,7 @@ extension ConfigValidator {
             if let maxRunners = type.maxRunners, maxRunners <= 0 {
                 typeIssues.append(.init(severity: .error, message: "maxRunners must be greater than 0."))
             }
+            typeIssues += Self.labelIssues(extraLabels: type.extraLabels, labels: type.labels, known: knownLabels)
             Self.checkDuration(type.idleTimeout, key: "idleTimeout", label: nil, issues: &typeIssues)
             typeIssues += Self.parkIssues(after: type.parkAfter, for: type.parkFor, resolvedAfter: resolved.parkAfter, stopAfter: type.stopAfter != nil)
             if let vm = resolved.vm {
@@ -144,6 +148,7 @@ extension ConfigValidator {
         var issues: [ConfigValidationIssue] = []
         var names: [String: String] = [:]
         let knownTypes = Self.list(config.runnerTypes.map(\.name))
+        let knownLabels = Self.knownLabels(config)
         for (index, server) in config.github.enumerated() {
             let label = config.githubLabel(index)
             var serverIssues: [ConfigValidationIssue] = []
@@ -201,6 +206,7 @@ extension ConfigValidator {
             if let maxRunners = server.maxRunners, maxRunners <= 0 {
                 error("maxRunners must be greater than 0.")
             }
+            serverIssues += Self.labelIssues(extraLabels: server.extraLabels, labels: server.labels, known: knownLabels)
             Self.checkDuration(server.pollInterval, key: "pollInterval", label: nil, issues: &serverIssues)
             if let offers = server.offers {
                 if offers.isEmpty {
@@ -314,6 +320,7 @@ extension ConfigValidator {
     private func validateOverrides(_ config: Config, server: Config.GitHubServer, routes: [RunnerRoute], knownTypes: String) -> [ConfigValidationIssue] {
         var issues = validateOverrideKeys(config, server: server)
         let offered = config.offeredTypeIndices(server)
+        let knownLabels = Self.knownLabels(config)
         var covered: [Int: [(name: String, organizations: [String], repositories: [String])]] = [:]
         for (index, line) in server.overrides.enumerated() {
             let type = line.runnerType.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -324,7 +331,8 @@ extension ConfigValidator {
             }
             let typeIndex = config.runnerTypeIndex(named: type)
             if case .map(let key, let position) = line.place, typeIndex == nil {
-                if (position ?? 0) == 0 {
+                // ConfigKeys already says what to write for a setting with a map or list under it.
+                if (position ?? 0) == 0, !ConfigKeys.overrideSettings.contains(key) {
                     issues.append(.init(severity: .error, message: Self.unknownTypeKey(key, config: config)))
                 }
             } else if type.isEmpty {
@@ -384,6 +392,7 @@ extension ConfigValidator {
                 }
             }
             Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
+            issues += Self.labelIssues(extraLabels: line.extraLabels, labels: line.labels, known: knownLabels).map { $0.labelled(label) }
             if line.idleTimeout != nil, keepsEveryVMWarm {
                 issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this \(entry) keeps \(warm) warm and boots none on demand."))
             }
@@ -585,28 +594,73 @@ extension ConfigValidator {
     }
 }
 
-// overrides as a list is still read, with no end date. These are warnings from here and never key issues, since a
-// reload refuses a config whose key issues hold a warning.
+// extraLabels is still read, with no end date, as is overrides as a list. These are warnings from here and never key
+// issues, since a reload refuses a config whose key issues hold a warning.
 extension ConfigValidator {
     static let overridesListSummary = "the config uses overrides as a list, which is deprecated and still read; sand validate prints what to write in its place."
+    static let extraLabelsSummary = "the config uses extraLabels, which is deprecated and still read; sand validate prints what to write in its place."
+    static let deprecationsSummary = "the config uses extraLabels and overrides as a list, which are deprecated and still read; sand validate prints what to write in their place."
 
-    // One for each github entry that writes overrides as a list, with the map to write in its place.
+    private enum Deprecation {
+        case extraLabels
+        case overridesList
+    }
+
+    // One for each place that writes extraLabels, with the labels to write there, and one for each github entry that
+    // writes overrides as a list, with the map to write, in which each line's extraLabels is already its labels.
     static func deprecationIssues(_ config: Config) -> [ConfigValidationIssue] {
-        config.github.indices.compactMap { index -> ConfigValidationIssue? in
-            let server = config.github[index]
-            guard server.overrides.contains(where: \.isListForm) else {
-                return nil
-            }
-            let notice = "overrides as a list is deprecated and still read"
-            let message = overridesMap(server.overrides, config: config).map { "\(notice); write overrides: \($0) in its place." }
-                ?? "\(notice); once each line's runnerType names a type in runnerTypes, sand validate prints the map to write in its place."
-            return ConfigValidationIssue(severity: .warning, message: message).labelled(config.githubLabel(index))
-        }
+        deprecations(config).map(\.issue)
     }
 
     // sand run logs the notices as one line at start.
     static func deprecationSummary(_ config: Config) -> [ConfigValidationIssue] {
-        deprecationIssues(config).isEmpty ? [] : [.init(severity: .warning, message: overridesListSummary)]
+        let kinds = deprecations(config).map(\.kind)
+        let extraLabels = kinds.contains(.extraLabels)
+        let list = kinds.contains(.overridesList)
+        guard extraLabels || list else {
+            return []
+        }
+        return [.init(severity: .warning, message: extraLabels && list ? deprecationsSummary : extraLabels ? extraLabelsSummary : overridesListSummary)]
+    }
+
+    private static func deprecations(_ config: Config) -> [(kind: Deprecation, issue: ConfigValidationIssue)] {
+        var found: [(kind: Deprecation, issue: ConfigValidationIssue)] = []
+        func extraLabels(_ extraLabels: [String]?, _ labels: LabelChange?, place: String) {
+            if let notice = extraLabelsNotice(extraLabels, labels) {
+                found.append((kind: .extraLabels, issue: notice.labelled(place)))
+            }
+        }
+        if let defaults = config.defaults {
+            extraLabels(defaults.extraLabels, defaults.labels, place: "defaults")
+        }
+        for (index, type) in config.runnerTypes.enumerated() {
+            let name = type.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            extraLabels(type.extraLabels, type.labels, place: name.isEmpty ? "runnerTypes[\(index)]" : "runnerType \(name)")
+        }
+        for index in config.github.indices {
+            let server = config.github[index]
+            let label = config.githubLabel(index)
+            extraLabels(server.extraLabels, server.labels, place: label)
+            guard server.overrides.contains(where: \.isListForm) else {
+                for line in server.overrides {
+                    extraLabels(line.extraLabels, line.labels, place: "\(label): \(line.label)")
+                }
+                continue
+            }
+            let notice = "overrides as a list is deprecated and still read"
+            let message = overridesMap(server.overrides, config: config).map { "\(notice); write overrides: \($0) in its place." }
+                ?? "\(notice); once each line's runnerType names a type in runnerTypes, sand validate prints the map to write in its place."
+            found.append((kind: .overridesList, issue: ConfigValidationIssue(severity: .warning, message: message).labelled(label)))
+        }
+        return found
+    }
+
+    // A level that also sets labels gets an error from the validator instead.
+    private static func extraLabelsNotice(_ extraLabels: [String]?, _ labels: LabelChange?) -> ConfigValidationIssue? {
+        guard labels == nil, let change = LabelChange.level(extraLabels: extraLabels, labels: nil) else {
+            return nil
+        }
+        return .init(severity: .warning, message: "extraLabels is deprecated and still read; write labels: \(change.flowYAML) in its place.")
     }
 
     // The lines grouped under each type's name as runnerTypes spells it, one line as a map and several as a list, in
@@ -635,7 +689,7 @@ extension ConfigValidator {
             ("organizations", line.organizations.map(words)),
             ("repositories", line.repositories.map(words)),
             ("runnerGroup", line.runnerGroup.map(FlowYAML.scalar)),
-            ("extraLabels", line.extraLabels.map(words)),
+            ("labels", LabelChange.level(extraLabels: line.extraLabels, labels: line.labels)?.flowYAML),
             ("warm", line.warm.map { String($0) }),
             ("maxRunners", line.maxRunners.map { String($0) }),
             ("idleTimeout", line.idleTimeout.map(FlowYAML.scalar)),

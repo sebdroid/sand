@@ -107,7 +107,12 @@ private struct TypeOffer {
             runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? type.runnerGroup ?? server.runnerGroup,
             labels: RunnerLabels(
                 typeName: type.name,
-                extraLabels: type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? []),
+                changes: [
+                    type.defaultsLabels,
+                    LabelChange.level(extraLabels: server.extraLabels, labels: server.labels),
+                    type.labels,
+                    line.flatMap { LabelChange.level(extraLabels: $0.extraLabels, labels: $0.labels) },
+                ].compactMap { $0 },
                 routeFacts: .route(guest: guest)
             ),
             guest: guest,

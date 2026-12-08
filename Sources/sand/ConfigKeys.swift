@@ -86,12 +86,15 @@ indirect enum ConfigKeys: Sendable {
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
 
+    static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value])
+
     static let defaults = ConfigKeys.map([
         "vm": vm,
         "preRun": .value,
         "postRun": .value,
         "healthCheck": healthCheck,
         "extraLabels": .value,
+        "labels": labels,
         "idleTimeout": .value,
         "parkAfter": .value,
         "parkFor": .value,
@@ -105,6 +108,7 @@ indirect enum ConfigKeys: Sendable {
         "postRun": .value,
         "healthCheck": healthCheck,
         "extraLabels": .value,
+        "labels": labels,
         "maxRunners": .value,
         "warm": .value,
         "runnerGroup": .value,
@@ -135,6 +139,7 @@ indirect enum ConfigKeys: Sendable {
         "repositories": .value,
         "runnerGroup": .value,
         "extraLabels": .value,
+        "labels": labels,
         "maxRunners": .value,
         "pollInterval": .value,
         "registration": .value,
@@ -149,6 +154,7 @@ indirect enum ConfigKeys: Sendable {
         "repositories": .value,
         "runnerGroup": .value,
         "extraLabels": .value,
+        "labels": labels,
         "warm": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
@@ -162,6 +168,7 @@ indirect enum ConfigKeys: Sendable {
         "repositories": .value,
         "runnerGroup": .value,
         "extraLabels": .value,
+        "labels": labels,
         "warm": .value,
         "maxRunners": .value,
         "idleTimeout": .value,
@@ -169,7 +176,7 @@ indirect enum ConfigKeys: Sendable {
     ])
 
     // The keys an overrides entry takes, in the order a message writes them.
-    static let overrideSettings = ["organizations", "repositories", "runnerGroup", "extraLabels", "warm", "maxRunners", "idleTimeout", "registration"]
+    static let overrideSettings = ["organizations", "repositories", "runnerGroup", "labels", "extraLabels", "warm", "maxRunners", "idleTimeout", "registration"]
 
     // Any top-level runners key, whatever it holds. Config.load refuses such a file before decoding it.
     static func writesRunners(yaml: String) -> Bool {
@@ -244,21 +251,21 @@ indirect enum ConfigKeys: Sendable {
         var settings: [(key: String, value: Node)] = []
         for (key, value) in pairs(node) ?? [] {
             let place = "\(label): overrides.\(key)"
-            if value.mapping != nil {
+            let type = types.first { $0.lowercased() == key.lowercased() }
+            if key == "runnerType", named != nil {
+                continue
+            } else if value.null != nil {
+                continue
+            } else if type == nil, overrideSettings.contains(key) {
+                settings.append((key, value))
+            } else if value.mapping != nil {
                 issues += check(value, overrideEntry, label: place, severity: .error)
             } else if let entries = value.sequence, entries.allSatisfy({ $0.mapping != nil }) {
                 for (position, entry) in entries.enumerated() {
                     issues += check(entry, overrideEntry, label: "\(place)[\(position)]", severity: .error)
                 }
-            } else if key == "runnerType", named != nil {
-                continue
-            } else if value.null == nil {
-                let type = types.first { $0.lowercased() == key.lowercased() }
-                if type == nil, overrideSettings.contains(key) {
-                    settings.append((key, value))
-                } else {
-                    issues.append(.init(severity: .error, message: "\(place): \(notAMap(key: key, value: value, type: type, types: types))"))
-                }
+            } else {
+                issues.append(.init(severity: .error, message: "\(place): \(notAMap(key: key, value: value, type: type, types: types))"))
             }
         }
         if !settings.isEmpty || named != nil {

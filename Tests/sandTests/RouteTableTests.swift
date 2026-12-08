@@ -45,7 +45,7 @@ struct RouteTableTests {
         #expect(defaults.preRun == "echo \"before every VM\"")
         #expect(defaults.postRun == "echo \"after every VM\"")
         #expect(defaults.healthCheck?.delay == 60)
-        #expect(defaults.extraLabels == ["office"])
+        #expect(defaults.labels == LabelChange(add: ["office"]))
         #expect(defaults.idleTimeout == "5m")
 
         let mac = config.runnerTypes[0]
@@ -61,7 +61,7 @@ struct RouteTableTests {
         #expect(mac.preRun == "echo \"macos-26 only\"")
         #expect(mac.postRun == "echo \"macos-26 done\"")
         #expect(mac.healthCheck?.delay == 360)
-        #expect(mac.extraLabels == ["xcode-26"])
+        #expect(mac.labels == LabelChange(add: ["xcode"], remove: ["office"]))
         #expect(mac.maxRunners == 2)
         #expect(mac.idleTimeout == "10m")
 
@@ -72,7 +72,7 @@ struct RouteTableTests {
         #expect(server.organizations == ["my-org"])
         #expect(server.repositories == ["someone/tool"])
         #expect(server.runnerGroup == "macos")
-        #expect(server.extraLabels == ["dotcom"])
+        #expect(server.labels == LabelChange(add: ["dotcom"]))
         #expect(server.maxRunners == 3)
         #expect(server.pollInterval == "30s")
         #expect(server.registration == .jit)
@@ -84,7 +84,7 @@ struct RouteTableTests {
         #expect(line.organizations == ["my-org"])
         #expect(line.repositories == [])
         #expect(line.runnerGroup == "macos-26")
-        #expect(line.extraLabels == ["release"])
+        #expect(line.labels == LabelChange(add: ["release"], name: false))
         #expect(line.warm == 1)
         #expect(line.maxRunners == 2)
         #expect(line.idleTimeout == "15m")
@@ -113,7 +113,7 @@ struct RouteTableTests {
             "",
             "work  https://example.ghe.com, app Iv23liExampleWorkApp, polls every 15s",
             "  macos-27  ios, platform (group macos-27)  warm 0  max 1       idle 5m",
-            "            labels self-hosted, macOS, ARM64, sand, macos-27, xcode-27",
+            "            labels self-hosted, macOS, ARM64, sand, macos-27, xcode",
             "  macos-26  ios, platform (group macos)     warm 0  max -       idle 5m",
             "            labels self-hosted, macOS, ARM64, sand, macos-26",
             "  macos-15  platform (group macos)          warm 0  max -       idle 5m",
@@ -311,7 +311,7 @@ struct RouteTableTests {
         let github = try #require(runner.config.provisioner.github)
         #expect(runner.config.provisioner.type == .github)
         #expect(github.labels == runner.route.labels)
-        #expect(runner.route.resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "macos-26", "office", "xcode-26", "dotcom", "release"])
+        #expect(runner.route.resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "dotcom", "xcode", "release"])
         #expect(github.appId == 111111)
         #expect(github.organization == "my-org" && github.repository == nil)
         #expect(github.runnerGroup == "macos-26")

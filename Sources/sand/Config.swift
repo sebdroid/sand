@@ -670,6 +670,7 @@ struct Config: Decodable, Sendable {
                 postRun: defaults.postRun,
                 healthCheck: defaults.healthCheck,
                 extraLabels: defaults.extraLabels,
+                labels: defaults.labels,
                 idleTimeout: defaults.idleTimeout,
                 parkAfter: defaults.parkAfter,
                 parkFor: defaults.parkFor
@@ -684,6 +685,7 @@ struct Config: Decodable, Sendable {
                 postRun: type.postRun,
                 healthCheck: type.healthCheck,
                 extraLabels: type.extraLabels,
+                labels: type.labels,
                 maxRunners: type.maxRunners,
                 warm: type.warm,
                 runnerGroup: type.runnerGroup,

@@ -362,6 +362,7 @@ private func makeGitHubRunner(
     host: FakeVMHost,
     api: RecordingGitHubAPI,
     registration: GitHubProvisionerConfig.Registration?,
+    labels: RunnerLabels = RunnerLabels(changes: [LabelChange(add: ["fast"])]),
     hostDisk: HostDisk? = nil,
     observer: RunnerObserver? = nil
 ) throws -> RunnerFixture {
@@ -382,7 +383,7 @@ private func makeGitHubRunner(
         repository: nil,
         privateKeyPath: "/dev/null",
         runnerName: "slot",
-        labels: RunnerLabels(extraLabels: ["fast"]),
+        labels: labels,
         registration: registration
     )
     let config = Config.RunnerConfig(
@@ -541,6 +542,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!seen.arguments.contains("registration-secret"))
         #expect(!seen.arguments.contains("--token"))
         #expect(seen.arguments.contains("--unattended"))
+        #expect(seen.arguments.suffix(3) == ["--no-default-labels", "--labels", "self-hosted,macOS,ARM64,sand,fast"])
     }
 
     @Test func runnerIsDeletedWhenTheVMFailsBeforeTheRunnerStarts() async throws {
@@ -561,7 +563,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!api.urls.contains("https://api.github.com/orgs/org/actions/runners?name=\(name)"))
     }
 
-    @Test func tokenRegistrationRunsTodaysConfigShCommands() async throws {
+    @Test func tokenRegistrationRunsConfigShWithEveryLabel() async throws {
         let api = RecordingGitHubAPI()
         answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
         api.on("GET", "https://api.github.com/orgs/org/actions/runners") { _ in (200, #"{"runners":[]}"#) }
@@ -575,7 +577,7 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
             "rm -rf ~/actions-runner && mkdir ~/actions-runner",
             "tar xzf ~/actions-runner.tar.gz -C ~/actions-runner",
             "echo \"Runner extracted\"",
-            GitHubProvisioner.tokenInput("registration-secret").prelude + "~/actions-runner/config.sh --url https://github.com/org --name \(name) --ephemeral --unattended --replace --labels sand,fast",
+            GitHubProvisioner.tokenInput("registration-secret").prelude + "~/actions-runner/config.sh --url https://github.com/org --name \(name) --ephemeral --unattended --replace --no-default-labels --labels 'self-hosted,macOS,ARM64,sand,fast'",
             "echo \"Runner configured, starting ~/actions-runner/run.sh\"",
             "~/actions-runner/run.sh"
         ])
@@ -587,6 +589,32 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
         #expect(!api.urls.contains { $0.contains("/runner-groups") || $0.hasSuffix("/generate-jitconfig") })
         let log = try String(contentsOfFile: fixture.logPath, encoding: .utf8)
         #expect(!log.contains("registration-secret"))
+    }
+
+    // Both ways of registering give the runner the labels the route has, so a removed label stays off.
+    private static let removingSelfHosted = RunnerLabels(typeName: "macos-xcode", changes: [LabelChange(add: ["xcode"], remove: ["self-hosted"])], routeFacts: .route(guest: .macos))
+
+    @Test func aJustInTimeRunnerLeavesOutARemovedLabel() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: .jit, labels: Self.removingSelfHosted)
+
+        try await fixture.runner.run()
+
+        let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
+        #expect(try jitConfigBody(request)["labels"] as? [String] == ["macOS", "ARM64", "sand", "macos-xcode", "xcode"])
+    }
+
+    @Test func aTokenRunnerLeavesOutARemovedLabel() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        api.on("GET", "https://api.github.com/orgs/org/actions/runners") { _ in (200, #"{"runners":[]}"#) }
+        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: .token, labels: Self.removingSelfHosted)
+
+        try await fixture.runner.run()
+
+        let configure = try #require(fixture.commands.commands.first { $0.contains("actions-runner/config.sh") })
+        #expect(configure.hasSuffix(" --ephemeral --unattended --replace --no-default-labels --labels 'macOS,ARM64,sand,macos-xcode,xcode'"))
     }
 }
 

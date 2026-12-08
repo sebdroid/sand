@@ -14,6 +14,7 @@ struct ReadmeExampleConfigTests {
     private static let oneTarget = root.appendingPathComponent("fixtures/sample_runner_types_one_target.yml")
     private static let typeWarm = root.appendingPathComponent("fixtures/sample_runner_types_type_warm.yml")
     private static let script = root.appendingPathComponent("fixtures/sample_script_config.yml")
+    private static let labels = root.appendingPathComponent("fixtures/sample_labels_config.yml")
 
     private static func readme() throws -> String {
         try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
@@ -40,7 +41,7 @@ struct ReadmeExampleConfigTests {
         return try Config.load(data: Data(yaml.utf8))
     }
 
-    @Test(arguments: [runnerTypes, minimal, oneTarget, typeWarm, script])
+    @Test(arguments: [runnerTypes, minimal, oneTarget, typeWarm, script, labels])
     func theREADMEShowsTheFixtureAsItIs(_ path: URL) throws {
         let fixture = try String(contentsOf: path, encoding: .utf8)
         #expect(try Self.readme().contains("```yaml\n\(fixture)```\n"))

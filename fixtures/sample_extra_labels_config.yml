@@ -1,0 +1,20 @@
+# extraLabels, the older form of labels.add, deprecated and still read: sand validate prints the labels to write in its
+# place.
+defaults:
+  extraLabels: [office]
+runnerTypes:
+  - name: macos-xcode
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest }, guest: macos }
+    extraLabels: ["xcode,big", fast]
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
+    organizations: [my-org, other-org]
+    extraLabels: [work]
+    overrides:
+      macos-xcode:
+        organizations: [my-org]
+        extraLabels: [release]

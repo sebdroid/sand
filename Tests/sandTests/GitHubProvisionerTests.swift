@@ -6,7 +6,6 @@ import Testing
 struct GitHubProvisionerTests {
     private func config(
         repository: String? = nil,
-        extraLabels: [String]? = nil,
         runnerGroup: String? = nil
     ) -> GitHubProvisionerConfig {
         GitHubProvisionerConfig(
@@ -15,18 +14,17 @@ struct GitHubProvisionerTests {
             repository: repository,
             privateKeyPath: "/tmp/key.pem",
             runnerName: "runner-1",
-            labels: RunnerLabels(extraLabels: extraLabels ?? []),
             runnerGroup: runnerGroup
         )
     }
 
-    private func configure(_ config: GitHubProvisionerConfig, runnerName: String = "runner-1") -> String {
-        GitHubProvisioner().configureCommand(config: config, host: .dotCom, runnerName: runnerName)
+    private func configure(_ config: GitHubProvisionerConfig, runnerName: String = "runner-1", labels: [String] = ["self-hosted", "macOS", "ARM64", "sand"]) -> String {
+        GitHubProvisioner().configureCommand(config: config, host: .dotCom, runnerName: runnerName, labels: labels)
     }
 
     @Test func configureCommandRegistersWithoutTheToken() {
         #expect(configure(config(repository: "repo"), runnerName: "runner-1-0a1b2")
-            == "~/actions-runner/config.sh --url https://github.com/org/repo --name runner-1-0a1b2 --ephemeral --unattended --replace --labels sand")
+            == "~/actions-runner/config.sh --url https://github.com/org/repo --name runner-1-0a1b2 --ephemeral --unattended --replace --no-default-labels --labels 'self-hosted,macOS,ARM64,sand'")
     }
 
     @Test func scriptNeverDownloadsInGuest() {
@@ -35,12 +33,12 @@ struct GitHubProvisionerTests {
         #expect(joined.contains("--url https://github.com/org --name"))
     }
 
-    @Test func configureCommandWithExtraLabels() {
-        #expect(configure(config(extraLabels: ["fast", "arm64"])).contains("--labels sand,fast,arm64"))
+    @Test func configureCommandGivesEveryLabelQuotedAndNoDefaults() {
+        #expect(configure(config(), labels: ["fast", "o'clock", "a b"]).hasSuffix(" --replace --no-default-labels --labels 'fast,o'\\''clock,a b'"))
     }
 
     @Test func configureCommandRegistersIntoQuotedRunnerGroup() {
-        #expect(configure(config(runnerGroup: "Mac Fleet's")).contains("--labels sand --runnergroup 'Mac Fleet'\\''s'"))
+        #expect(configure(config(runnerGroup: "Mac Fleet's")).contains("--labels 'self-hosted,macOS,ARM64,sand' --runnergroup 'Mac Fleet'\\''s'"))
     }
 
     @Test func configureCommandOmitsRunnerGroupByDefault() {

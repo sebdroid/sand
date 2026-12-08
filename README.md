@@ -559,7 +559,7 @@ github:
     runnerGroup: macos
     pollInterval: 15s
     overrides:
-      macos-27: { runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }
+      macos-27: { runnerGroup: macos-27, labels: { add: [xcode] }, maxRunners: 1 }
       macos-15: { organizations: [ios], warm: 1 }
 ```
 
@@ -568,6 +568,30 @@ Each type takes what it leaves out from `defaults`. A server offers every type u
 The App has to be installed on every organization under `organizations`. sand watches their repositories for queued jobs and registers each VM in the organization of the job it was booted for. A repository under `repositories`, such as `someone/tool`, gets a repository runner instead.
 
 `sand validate` prints every route with its targets, labels, warm VMs, caps and memory. To serve only some types on a Mac, pass `--only <name>` once for each. [Sizing runners and hosts](docs/sizing.md) helps you choose `hardware` and `maxRunners`.
+
+#### Labels
+
+A runner carries `self-hosted`, its OS (`macOS` or `Linux`), its architecture (`ARM64`), `sand` and its type's name, and a job goes to a route whose labels include all of the job's. `labels` changes them in `defaults`, on a `github` entry, on a type and in an `overrides` entry:
+
+```yaml
+runnerTypes:
+  - name: macos-xcode
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest }
+      guest: macos
+    labels:
+      add: [xcode]
+      remove: [sand]
+      name: false
+
+github:
+  - serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
+    organizations: [my-org]
+```
+
+These runners carry `self-hosted`, `macOS`, `ARM64` and `xcode`. The levels apply in that order, each taking away what its `remove` names and then adding its `add`, so a later level can put back a label an earlier one took away. `remove` takes whole labels, ignoring case, built-in ones included. `name: false` leaves out the type's name, and the most specific level that sets `name` wins; VM names, `--only` and everything else that uses the name stay as they are. `sand validate` refuses a route left with no label. With `registration: token` too, a runner gets exactly these labels, since sand passes them all to `config.sh` with `--no-default-labels`. sand still reads the older `extraLabels` as that level's `add`, as in [sample_extra_labels_config.yml](fixtures/sample_extra_labels_config.yml), and `sand validate` prints the `labels` to write in its place.
 
 ### Health check
 
@@ -825,7 +849,7 @@ These tables list every key the config takes, one table for each part of the fil
 When a key can be written in more than one place:
 
 - A runner type takes each key it leaves out from `defaults`. A key it sets replaces the one in `defaults` whole, and so does each key of `vm`, so a type's `vm.hardware` with only `ramGb` drops the `cpuCores` of `defaults`.
-- `extraLabels` add up instead: a runner carries those of `defaults`, its type, its `github` entry and its `overrides` entry.
+- `labels` apply in turn instead: those of `defaults`, then the `github` entry, the type and the `overrides` entry, each taking away its `remove` and then adding its `add`. The most specific `labels.name` wins.
 - An `overrides` entry's `runnerGroup` wins over the type's, and the type's over the server's. The entry's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the entry covers. Its `maxRunners` caps the entry, and the type's and the server's still apply. A type's `warm` counts for each organization and repository it reaches, and its `maxRunners` is one cap over all its VMs, so a route that takes the type's `warm` boots on demand only into what that cap leaves once every route's warm VMs are counted.
 - A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
 - A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels, caps, `warm` or `runnerGroup`.
@@ -848,7 +872,7 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 
 | Key | In | Takes | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `name` | `runnerTypes[]` | Letters, digits, `-`, `_` and `.`, unique ignoring case | Required | The label jobs ask for, and the start of the type's VM names. See [Runner types](#runner-types). |
+| `name` | `runnerTypes[]` | Letters, digits, `-`, `_` and `.`, unique ignoring case | Required | The label jobs ask for, unless `labels.name` is `false`, and the start of the type's VM names. See [Runner types](#runner-types). |
 | `runnerName` | `runnerTypes[]` | Letters, digits, `-`, `_` and `.` | The type's `name` | What the type's GitHub runners are named, followed by `-` and 5 hex characters. |
 | `vm` | `defaults`, `runnerTypes[]` | Map of the keys in the [VM](#vm) table | None. Each type needs `vm.source` here or in `defaults` | The VM the type boots. |
 | `preRun` | `defaults`, `runnerTypes[]` | Shell command | None | Runs over SSH in each VM before the Actions runner is set up. See [Caching](#caching). |
@@ -857,7 +881,10 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `healthCheck.command` | `defaults`, `runnerTypes[]` | Shell command | Required in a `healthCheck` | The check, which fails when the command fails. |
 | `healthCheck.interval` | `defaults`, `runnerTypes[]` | Seconds, above 0 | `30` | Time between two checks. |
 | `healthCheck.delay` | `defaults`, `runnerTypes[]` | Seconds, 0 or more | `60` | Time before the first check. |
-| `extraLabels` | `defaults`, `runnerTypes[]` | List of labels | None | Labels the type's runners carry on top of the type's name. |
+| `labels.add` | `defaults`, `runnerTypes[]` | List of labels | None | Labels the type's runners carry besides the built-in ones. See [Labels](#labels). |
+| `labels.remove` | `defaults`, `runnerTypes[]` | List of whole labels | None | Labels to take away, ignoring case, built-in ones included. |
+| `labels.name` | `defaults`, `runnerTypes[]` | `true` or `false` | `true` | `false` leaves out the label of the type's name. |
+| `extraLabels` | `defaults`, `runnerTypes[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `maxRunners` | `runnerTypes[]` | Whole number above 0 | No cap | The most VMs of the type at once on this Mac, warm ones included, across every server and target. Without it, the routes that take the type's `warm` boot none on demand. See [On-demand runners](#on-demand-runners). |
 | `warm` | `runnerTypes[]` | Whole number, 0 or more | `0` | VMs kept booted and registered for each organization and repository the type reaches. See [Runner types](#runner-types). |
 | `runnerGroup` | `runnerTypes[]` | Group name, when an entry that offers the type lists an organization | The server's | The runner group the type's runners join in each organization it reaches. |
@@ -919,7 +946,10 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `organizations` | `github[]` | List of organization names | None | Organizations the App serves. Set this, `repositories` or both. See [Runner types](#runner-types). |
 | `repositories` | `github[]` | List of `owner/name` | None | Repositories that get repository runners. |
 | `runnerGroup` | `github[]` | Group name, with `organizations` | GitHub's default group | The runner group organization runners register in. See [GitHub App](#github-app). |
-| `extraLabels` | `github[]` | List of labels | None | Labels the runners of every type offered here carry. |
+| `labels.add` | `github[]` | List of labels | None | Labels the runners of every type offered here carry. See [Labels](#labels). |
+| `labels.remove` | `github[]` | List of whole labels | None | Labels to take away from them, ignoring case, built-in ones included. |
+| `labels.name` | `github[]` | `true` or `false` | `true` | `false` leaves out the label of each type's name. |
+| `extraLabels` | `github[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `maxRunners` | `github[]` | Whole number above 0 | No cap | The most VMs for this server at once, across types. See [On-demand runners](#on-demand-runners). |
 | `pollInterval` | `github[]` | Interval | The top-level `pollInterval` | The shortest time between two reads of this server's queue. |
 | `registration` | `github[]` | `jit` or `token` | `jit` | A single-use just-in-time runner for each VM, or a reusable registration token, which an on-demand route cannot use. See [How sand works](docs/how-sand-works.md#runner-registration). |
@@ -933,7 +963,10 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `organizations` | `github[].overrides.<type>`, `github[].overrides[]` | Some of the server's organizations | The server's, when the entry sets neither list | The organizations the entry covers. Setting this or `repositories` narrows the entry to what they name. |
 | `repositories` | `github[].overrides.<type>`, `github[].overrides[]` | Some of the server's repositories | The server's, when the entry sets neither list | The repositories the entry covers. |
 | `runnerGroup` | `github[].overrides.<type>`, `github[].overrides[]` | Group name, with an organization in the entry | The type's, otherwise the server's | The runner group the entry's organization runners register in. |
-| `extraLabels` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | Labels the entry's runners carry. |
+| `labels.add` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | Labels the entry's runners carry. See [Labels](#labels). |
+| `labels.remove` | `github[].overrides.<type>`, `github[].overrides[]` | List of whole labels | None | Labels to take away from them, ignoring case, built-in ones included. |
+| `labels.name` | `github[].overrides.<type>`, `github[].overrides[]` | `true` or `false` | `true` | `false` leaves out the label of the type's name. |
+| `extraLabels` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `warm` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number, 0 or more | The type's, otherwise `0` | VMs kept booted and registered for each target the entry covers. See [On-demand runners](#on-demand-runners). |
 | `maxRunners` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number above 0, at least the VMs the entry keeps warm | The entry's warm VMs when it sets `warm` above 0. When it takes the type's `warm`, those VMs and what the type's `maxRunners` leaves once every route's warm VMs are counted. Otherwise no cap | The most VMs of the entry at once, warm ones included. |
 | `idleTimeout` | `github[].overrides.<type>`, `github[].overrides[]` | Interval | The type's | How long the entry's on-demand VMs wait for a job. |
@@ -1007,6 +1040,8 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_script_config.yml` | The script entry example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
 | `fixtures/sample_overrides_list_config.yml` | `overrides` in the older list form, deprecated and still read | Runner types, above |
+| `fixtures/sample_labels_config.yml` | A type that adds a label, removes one and leaves out its name | Labels, above |
+| `fixtures/sample_extra_labels_config.yml` | `extraLabels`, the older form of `labels.add`, deprecated and still read | Labels, above |
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
