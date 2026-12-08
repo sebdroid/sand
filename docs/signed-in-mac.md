@@ -56,7 +56,7 @@ CONFIG=~/.config/sand/config.yml
 SAND=/opt/homebrew/bin/sand
 ```
 
-After the README's install by hand, set `SAND=/usr/local/bin/sand` instead, and for a `sand@<version>` formula, `SAND=/opt/homebrew/opt/sand@<version>/bin/sand`.
+After the README's install by hand, set `SAND=/usr/local/bin/sand` instead.
 
 On macOS 15, to install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
 
@@ -78,7 +78,7 @@ Every file in this table but sand is in your own home folder, such as `/Users/yo
 | --- | --- |
 | Config | `~/.config/sand/config.yml` |
 | GitHub App key | `~/.config/sand/github-app.pem` |
-| sand | `/opt/homebrew/bin/sand` from Homebrew, `/usr/local/libexec/sand/<tag>/sand` linked from `/usr/local/bin/sand` by hand, or `~/.local/bin/sand` |
+| sand | `/opt/homebrew/bin/sand` from Homebrew, `/usr/local/bin/sand` by hand, or `~/.local/bin/sand` |
 | Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
 | sand's log | `~/Library/Logs/sand.log` |
 | What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
@@ -243,7 +243,7 @@ sand takes no new jobs, lets the running ones finish and restarts itself, as the
 
 ## Upgrade
 
-To upgrade, run `brew upgrade sebdroid/tap/sand`. A plain `brew upgrade` also upgrades sand and Tart under a running sand, unless you pin them as under [Upgrade](headless-mac.md#upgrade) in the headless guide. After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. A plain `brew upgrade` also upgrades sand and Tart under a running sand, unless you pin them as under [Upgrade](headless-mac.md#upgrade) in the headless guide. After the install by hand, run the README's Install block with the other release, which replaces `/usr/local/bin/sand`, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
 ## Sign out and fast user switching
 

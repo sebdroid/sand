@@ -13,8 +13,8 @@ Turns a Mac with macOS 26 or later into a sand host. Run as root. Every phase ca
 only what differs.
 
 phases:
-  install    sand and tart with Homebrew, pinned, the /usr/local/bin/sand link, softnet with --softnet, the
-             dhcp lease time, the launchd files
+  install    sand and tart with Homebrew, pinned, with the chosen sand linked into Homebrew's bin, softnet with
+             --softnet, the dhcp lease time, the launchd files
   configure  config and GitHub App key from SSM Parameter Store or Secrets Manager (or either one alone
              from Secrets Manager; with --key-route command, the config alone), then validate; sand
              pulls missing images itself when it starts
@@ -93,6 +93,7 @@ readonly state_dir=/var/db/sand-bootstrap
 readonly libexec_dir=/usr/local/libexec/sand
 readonly brew_prefix=/opt/homebrew
 readonly brew=$brew_prefix/bin/brew
+readonly brew_sand=$brew_prefix/bin/sand
 readonly tart_tap=openai/tools
 readonly tart_app=/Applications/tart.app
 readonly bin_dir=/usr/local/bin
@@ -117,9 +118,9 @@ readonly restart_wait=45
 # A reload keeps the arguments and environment sand-launch.sh gave sand, so only a restart applies these.
 readonly restart_only_parts=(plist sand-launch.sh)
 
-# Root runs nothing from Homebrew's folder, which a user owns. The run user's commands find sand at its link, softnet in
-# /usr/local/bin before Homebrew's, which has no setuid bit, since Tart runs the first softnet on PATH, and Tart in
-# Homebrew's folder, where on Amazon's macOS AMIs the AWS CLI can be too. The job's plist sets the same order.
+# Root runs nothing from Homebrew's folder, which a user owns. The run user's commands find sand as the wrapper does,
+# softnet in /usr/local/bin before Homebrew's, which has no setuid bit, since Tart runs the first softnet on PATH, and
+# Tart in Homebrew's folder, where on Amazon's macOS AMIs the AWS CLI can be too. The job's plist sets the same order.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
 readonly user_path=/usr/local/bin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
@@ -137,6 +138,9 @@ explained=0
 stop_disabled=0
 # What install unpinned to upgrade, so a run that ends before it pins them again leaves nothing free to move.
 unpinned=()
+# The sand that install unlinked from Homebrew's bin, so a run that ends with no sand there links this one again and
+# leaves the host a sand to start.
+relink=
 # A command that fails without a message of its own would otherwise end the script in silence. zsh runs the EXIT trap
 # for such a failure only at the top level, not inside a function, so the ZERR trap does the same work first. A
 # subshell leaves both alone: its failure may be one the script handles, and the work directory is still in use.
@@ -147,6 +151,8 @@ finish() {
   stop_disabled=0
   (( ! $#unpinned )) || as_brew pin $unpinned || print -u2 -r -- "sand-bootstrap: error: Homebrew could not pin $unpinned again; pin them by hand as $brew_user"
   unpinned=()
+  [[ -z $relink || -e $brew_sand ]] || as_brew link "$relink" || print -u2 -r -- "sand-bootstrap: error: Homebrew could not link $relink again; link it by hand as $brew_user"
+  relink=
   (( $1 == 0 || explained )) || print -u2 -r -- "sand-bootstrap: error: stopped with status $1 during: ${last_note:-the start}"
   explained=1
 }
@@ -195,10 +201,9 @@ done
 # user-data.sh starts this from a folder only root can enter, and the run user's commands inherit the folder.
 files_dir=${files_dir:A}
 cd /
-# Homebrew links a formula named after a version into its bin when it finds no other sand installed, so the script
-# installs one with --skip-link. The opt path is there for both kinds and stays the same across upgrades.
 sand_formula=$tap/sand${sand_version:+@$sand_version}
-sand_target=$brew_prefix/opt/${sand_formula:t}/bin/sand
+# The chosen formula's own sand, whose opt path is there whether or not Homebrew has linked it.
+sand_program=$brew_prefix/opt/${sand_formula:t}/bin/sand
 
 require_match() {
   [[ $2 =~ $3 ]] || die "$1 has an unexpected format: $2"
@@ -285,10 +290,12 @@ render_runner_plist() {
   render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds"
 }
 
+# The SHA-256 of the sand that the wrapper starts: /usr/local/bin/sand when the run user can run it, and otherwise
+# Homebrew's.
 installed_sand() {
-  local target
-  target=$(readlink /usr/local/bin/sand) || { print -r -- none; return 0; }
-  print -r -- "$target $(user_file_sha "$run_user" "$target")"
+  local program=$brew_sand
+  ! as_user test -x "$bin_dir/sand" || program=$bin_dir/sand
+  user_file_sha "$run_user" "$program"
 }
 
 # Whether the sand.yml on standard input sets $1 outside a comment. awk reads all of it, so with pipefail a writer
@@ -332,10 +339,10 @@ planned_runner_state() {
   render_runner_plist >"$work/runner.plist"
   print -r -- "plist $(file_sha "$work/runner.plist")"
   print -r -- "sand-launch.sh $(file_sha "$files_dir/sand-launch.sh")"
-  if (( ! upgrade )) && [[ $(readlink /usr/local/bin/sand) == "$sand_target" && -f $sand_target ]]; then
-    print -r -- "sand $(installed_sand)"
+  if (( ! upgrade )) && [[ -f $sand_program ]]; then
+    print -r -- "sand $(user_file_sha "$run_user" "$sand_program")"
   else
-    print -r -- "sand $sand_target new"
+    print -r -- "sand new"
   fi
   if [[ -f $work/sand.yml ]]; then
     print -r -- "sand.yml $(file_sha "$work/sand.yml")"
@@ -376,12 +383,13 @@ loaded_state() {
   print -r -- "${(F)lines[2,-1]}"
 }
 
+# A value is the last word of its line, since a record from an older script has sand's path before its SHA-256.
 changed_parts() {
   local -A was
   local -a changed=()
   local line name
   for line in ${(f)1}; do
-    was[${line%% *}]=${line#* }
+    was[${line%% *}]=${line##* }
   done
   for line in ${(f)2}; do
     name=${line%% *}
@@ -479,7 +487,7 @@ running_state() {
   fi
   for entry in ${(f)1}; do
     case ${entry%% *} in
-      sand) lines+=("sand $target $sand_sha") ;;
+      sand) lines+=("sand $sand_sha") ;;
       sand.yml) lines+=("sand.yml $sha") ;;
       *) lines+=("$entry") ;;
     esac
@@ -637,11 +645,14 @@ refuse_vms_after_drain() {
 
 # SIGUSR1's default action ends a process, so an older sand would end at once without cleaning up, and launchd would
 # start it again into serving. This asks the image that runs now, as its own start line names it, whether its
-# run --help knows the signal.
+# run --help knows the signal. A brew upgrade by hand can remove that keg while sand runs, and then Homebrew's sand is
+# asked instead.
 runner_drains_to_stop() {
-  local line
+  local line program
   line=$(running_sand) || return 1
-  [[ $(as_user "${line#* }" run --help 2>/dev/null) == *SIGUSR1* ]]
+  program=${line#* }
+  [[ -e $program ]] || program=$brew_sand
+  [[ $(as_user "$program" run --help 2>/dev/null) == *SIGUSR1* ]]
 }
 
 require_drain_stop() {
@@ -863,30 +874,47 @@ brew_left_all_in_place() {
   note "Homebrew ended with an error, but $sand_formula, tart and softnet are $state and tart's signature is valid; going on. See its lines above"
 }
 
-# An exact release stays out of Homebrew's bin, so the host's sand from the script is only /usr/local/bin/sand. brew
-# unlink acts on the keg that the formula's opt link names, so Homebrew's bin/sand is compared with that keg's. An
-# alias such as sand@1 has an opt link into another formula's rack, and its unlink would unlink that formula.
-unlink_versioned_sand() {
-  local opt
-  for opt in $brew_prefix/opt/sand@*(N); do
-    [[ ${opt:A:h:t} == ${opt:t} && $brew_prefix/bin/sand -ef $opt/bin/sand ]] || continue
-    note "unlinking ${opt:t} from $brew_prefix/bin"
-    as_brew unlink "${opt:t}" || die "brew unlink ${opt:t} failed; see the lines above"
-  done
+# Homebrew links one sand into its bin and refuses to link another over it. That link is ../Cellar/RACK/VERSION/bin/sand,
+# so the rack that owns it is read from it, and an alias such as sand@1, which is no rack, never comes up. A link that
+# someone made by hand is a rack's only when it leads into the folder that the rack's opt link leads into.
+unlink_other_sand() {
+  local target rack
+  target=$(readlink "$brew_sand") || return 0
+  rack=${target:h:h:h:t}
+  [[ $rack == sand(|@*) && $rack != "${sand_formula:t}" ]] || return 0
+  [[ ${brew_sand:A:h:h:h} == ${${:-$brew_prefix/opt/$rack}:A:h} ]] || return 0
+  note "unlinking $rack from $brew_prefix/bin"
+  as_brew unlink "$rack" || die "brew unlink $rack failed; see the lines above"
+  relink=$rack
+}
+
+# Homebrew links a formula named after a version by itself only when no other sand is linked.
+link_chosen_sand() {
+  local what=missing
+  if [[ ! $brew_sand -ef $sand_program ]]; then
+    note "linking $sand_formula into $brew_prefix/bin"
+    as_brew link "$sand_formula" || die "brew link $sand_formula failed; see the lines above"
+  fi
+  if [[ $brew_sand -ef $sand_program ]]; then
+    relink=
+    return 0
+  fi
+  if [[ -L $brew_sand ]]; then
+    what="a link to $(readlink "$brew_sand")"
+  elif [[ -e $brew_sand ]]; then
+    what="a file"
+  fi
+  die "$brew_sand is $what, not the sand of $sand_formula, which the wrapper is to start; have Homebrew link $sand_formula there as $brew_user and run install again"
 }
 
 # Installs only what is missing, so a re-run changes nothing that is installed, and upgrades only when asked. sand's
 # formula brings Tart and Softnet. Homebrew installs nothing that needs a newer release of a pinned formula, so only
-# --upgrade unpins, and finish pins again what a failed run left unpinned.
+# --upgrade unpins, and finish pins again what a failed run left unpinned. A formula named after a version never
+# changes, so only the one without a version is pinned.
 install_with_brew() {
   local name hint=
-  local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=() skip_link=()
-  if [[ -n $sand_version ]]; then
-    skip_link=(--skip-link)
-    unlink_versioned_sand
-  else
-    pins+=("$tap/sand")
-  fi
+  local -a pins=("$tart_tap/tart" "$tart_tap/softnet") missing=() left=() pinned=()
+  [[ -n $sand_version ]] || pins+=("$tap/sand")
   for name in "$sand_formula" "$tart_tap/tart" "$tart_tap/softnet"; do
     brew_installed "$name" || missing+=("$name")
   done
@@ -906,10 +934,11 @@ install_with_brew() {
   else
     note "$sand_formula, tart and softnet already installed"
   fi
+  unlink_other_sand
   if (( $#missing )); then
     note "installing ${(j:, :)missing} with Homebrew as $brew_user"
     (( upgrade )) || trust_taps
-    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install $skip_link "$sand_formula" || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
+    [[ ${missing[1]} != "$sand_formula" ]] || as_brew install "$sand_formula" || brew_left_all_in_place || die "brew install failed; see the lines above$hint"
     for name in ${missing:#$sand_formula}; do
       brew_installed "$name" || left+=("$name")
     done
@@ -921,12 +950,13 @@ install_with_brew() {
   fi
   as_brew pin $pins
   unpinned=()
+  link_chosen_sand
 }
 
 # Homebrew's owner can be another user than the run user, so what it installed must be readable and searchable by others.
 require_run_user_can_run() {
   local program
-  for program in "$sand_target" "$brew_prefix/bin/tart"; do
+  for program in "$brew_sand" "$brew_prefix/bin/tart"; do
     as_user "$program" --help >/dev/null 2>&1 || die "$run_user cannot run $program, which Homebrew installed as $brew_user; let other users read and search $brew_prefix"
   done
 }
@@ -967,25 +997,48 @@ install_softnet() {
   print -r -- "$softnet_version" >"$marker"
 }
 
-# The launchd wrapper and the guides start sand as /usr/local/bin/sand, a link only root can move, and one rename moves it.
-link_sand() {
-  install -d -m 755 -o root -g wheel /usr/local/bin
-  if [[ $(readlink /usr/local/bin/sand) != "$sand_target" ]]; then
-    ln -s "$sand_target" "$work/sand-link"
-    mv -fh "$work/sand-link" /usr/local/bin/sand
+# A link at /usr/local/bin/sand into Homebrew's folder or a tag folder in libexec_dir, as this script, the guides and the
+# README's install by hand once made. The wrapper starts /usr/local/bin/sand before Homebrew's sand.
+is_old_sand_link() {
+  local target
+  target=$(readlink "$bin_dir/sand") || return 1
+  [[ $target == $brew_prefix/* || $target == $libexec_dir/* ]]
+}
+
+# A sand started through an old link runs that path again when it reloads, so while the job is loaded the link leads to
+# Homebrew's sand, moved in one rename, until a start that loads the job again removes it.
+retire_sand_link() {
+  is_old_sand_link || return 0
+  if ! job_loaded "$runner_label"; then
+    note "removing $bin_dir/sand, which the wrapper would start before Homebrew's sand"
+    rm -f "$bin_dir/sand"
+    return 0
   fi
+  if [[ $(readlink "$bin_dir/sand") != "$brew_sand" ]]; then
+    ln -s "$brew_sand" "$work/sand-link"
+    mv -fh "$work/sand-link" "$bin_dir/sand"
+  fi
+  note "$bin_dir/sand leads to $brew_sand while $runner_label is loaded, since the sand started through it runs it again when it reloads; a start that loads the job again removes it"
+}
+
+# Only the link that retire_sand_link leaves, just before the job loads, so a host whose older link an install has not
+# moved yet keeps the sand it runs.
+remove_sand_link() {
+  [[ $(readlink "$bin_dir/sand") == "$brew_sand" ]] || return 0
+  note "removing $bin_dir/sand, which leads to $brew_sand"
+  rm -f "$bin_dir/sand"
 }
 
 # Removes what the script installed before it used Homebrew, as its records show: tag folders that hold a .sha256 in
 # libexec_dir, and Tart in /Applications with its wrapper. A sand that runs from a tag folder needs it for its drain
-# check, so they go only once the link points elsewhere and sand runs from elsewhere or not at all.
+# check, so they go only once /usr/local/bin/sand leads elsewhere and sand runs from elsewhere or not at all.
 retire_old_install() {
   local line
   local -a tags=("$libexec_dir"/*/.sha256(N:h))
   (( $#tags )) || [[ -f $state_dir/tart-version ]] || return 0
   [[ $(readlink "$bin_dir/sand") != $libexec_dir/* ]] || return 0
   if job_loaded "$runner_label" && { ! line=$(running_sand) || [[ ${line#* } == $libexec_dir/* ]]; }; then
-    note "keeping the install from before Homebrew until sand runs from $sand_target; a later start or verify removes it"
+    note "keeping the install from before Homebrew until Homebrew's sand runs; a later start or verify removes it"
     return 0
   fi
   note "removing the install from before Homebrew"
@@ -1039,6 +1092,7 @@ check_install_options() {
   [[ $block_imds == 1 || ! -f $pf_plist ]] || die "$pf_plist is installed, so pass --block-imds again; to drop the metadata block, remove that job first"
   [[ $softnet == 1 || ! -f $state_dir/softnet-version && ! -e $bin_dir/softnet ]] || die "$bin_dir/softnet is installed, so pass --softnet again; to drop Softnet, remove $bin_dir/softnet and $state_dir/softnet-version first"
   [[ ! -e $bin_dir/tart && ! -L $bin_dir/tart ]] || is_old_tart_wrapper || die "$bin_dir/tart would come before Homebrew's tart in the job's PATH, and it is not the wrapper this script installed before it used Homebrew; remove it"
+  [[ ! -e $bin_dir/sand && ! -L $bin_dir/sand ]] || is_old_sand_link || die "the wrapper would start $bin_dir/sand instead of Homebrew's sand, and it is not a link that this script or sand's guides made; remove it"
   # A sand on the old plist would take up Homebrew's tart as soon as it is installed, and the new plist must not load
   # while the old Tart is still there.
   ! has_old_tart || ! job_loaded "$runner_label" || die "$runner_label is loaded and this host still has the Tart from before Homebrew; run --phase stop first, then install and start"
@@ -1052,9 +1106,9 @@ phase_install() {
   require_run_user_can_run
   remove_tart_wrapper
   (( softnet == 0 )) || install_softnet
-  link_sand
   set_dhcp_lease
   install_runner_job
+  retire_sand_link
   (( block_imds == 0 )) || install_pf_rules
   retire_old_install
   note "install done"
@@ -1331,6 +1385,7 @@ phase_start() {
       note "$runner_label is already loaded and up to date"
     else
       remove_tart_wrapper
+      remove_sand_link
       launchctl bootstrap system "$runner_plist"
       record_loaded "$runner_label" "$(runner_state)"
     fi

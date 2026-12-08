@@ -72,22 +72,27 @@ struct ReadmeExampleConfigTests {
         try #require(try readme().components(separatedBy: "\n## \(heading)\n").dropFirst().first?.components(separatedBy: "\n## ").first, "no section \(heading)")
     }
 
-    // On macOS 15 sand comes from this block, and the launchd wrapper runs /usr/local/bin/sand, so the link moves in one
-    // rename once the checked binary is in its tag's folder. A pasted block runs every line even after one fails, so each
-    // command has to stop the ones after it by itself.
+    // On macOS 15 sand comes from this block, and the launchd wrapper runs /usr/local/bin/sand, so the checked binary
+    // replaces it in one rename from the same folder, also when it was a link. A pasted block runs every line even after
+    // one fails, so each command has to stop the ones after it by itself. The launchd job's wrapper shares
+    // /usr/local/libexec/sand with the tag folders of the block's earlier form, so nothing removes that whole folder.
     @Test func aFailedChecksumStopsTheInstall() throws {
-        let install = try #require(Self.blocks(try Self.section("Install")).first { $0.contains { $0.contains("sand-macos-arm64") } })
+        let section = try Self.section("Install")
+        let install = try #require(Self.blocks(section).first { $0.contains { $0.contains("sand-macos-arm64") } })
         let download = try #require(install.firstIndex { $0.contains("curl ") })
-        let link = try #require(install.firstIndex { $0.contains("sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand") })
+        let rename = try #require(install.firstIndex { $0 == "  sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand" })
 
-        #expect(download < link && install[download..<link].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
+        #expect(download < rename && install[download..<rename].allSatisfy { $0.hasSuffix(" &&") }, "\(install)")
         #expect(HostSetupFilesTests.inOrder(install, [
-            "SAND_TAG=", "SAND_SHA256=", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "sudo install -d -m 755 /usr/local/bin \"/usr/local/libexec/sand/$SAND_TAG\"",
-            "sudo install -m 755 sand-macos-arm64 \"/usr/local/libexec/sand/$SAND_TAG/sand\"",
-            "sudo ln -s \"/usr/local/libexec/sand/$SAND_TAG/sand\" /usr/local/bin/sand.new &&", "sudo mv -fh ",
+            "SAND_TAG=", "SAND_SHA256=", "/sand-macos-arm64\" &&", "shasum -a 256 -c -", "sudo install -d -m 755 /usr/local/bin &&",
+            "sudo install -m 755 sand-macos-arm64 /usr/local/bin/sand.new &&", "sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand",
         ]))
-        #expect(!install.contains { $0.range(of: "ln -s[a-z]*f", options: .regularExpression) != nil })
-        #expect(try Self.section("Install").contains("first remove your launch agent or launchd job, then run `sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand`"))
+        #expect(Array(install[(rename + 1)...]) == [")", ""], "\(install)")
+        #expect(install.filter { $0.contains(" mv ") }.count == 1, "\(install)")
+        #expect(!install.contains { $0.contains("ln ") || $0.contains("libexec") }, "\(install)")
+        #expect(section.contains("first remove your launch agent or launchd job, then run `sudo rm /usr/local/bin/sand`"))
+        #expect(section.contains("left folders named after tags in `/usr/local/libexec/sand`, which you can remove, but not that folder itself"))
+        #expect(!section.contains("rm -r /usr/local/libexec/sand"))
     }
 
     // On macOS 15 Tart's formula does not install, so Install takes Tart from its release archive, checked as sand is, and

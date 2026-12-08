@@ -17,7 +17,7 @@ sand runs as `ec2-user`, and its files are where the headless page's [Files](hea
 
 | File | Path |
 | --- | --- |
-| Tart, Softnet without the setuid bit, and sand | Homebrew's, in `/opt/homebrew`. sand starts through `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand`, or with `SAND_VERSION` to `/opt/homebrew/opt/sand@<version>/bin/sand` |
+| Tart, Softnet without the setuid bit, and sand | Homebrew's, in `/opt/homebrew`. sand starts as `/opt/homebrew/bin/sand`, which Homebrew links to the `sand` formula, or with `SAND_VERSION` to `sand@<version>` |
 | Softnet, with `SOFTNET=1` | `/usr/local/bin/softnet`, which the job's `PATH` finds before Homebrew's |
 | launchd job of the metadata block | `/Library/LaunchDaemons/dev.sand.pf-guest-imds.plist`, which runs `/usr/local/libexec/sand/sand-pf-load.sh` |
 | pf rules and log of the metadata block | `/usr/local/etc/sand/guest-imds.pf`, `/var/log/sand-pf-guest-imds.log` |
@@ -321,7 +321,7 @@ These steps still need a person or another tool, because user data cannot do the
 
 | Phase | What it does |
 | --- | --- |
-| `install` | Installs sand and Tart with Homebrew as the user that owns it and pins them, installs Softnet with `--softnet`, links `/usr/local/bin/sand` to sand, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
+| `install` | Installs sand and Tart with Homebrew as the user that owns it and pins them, links the chosen sand into `/opt/homebrew/bin`, installs Softnet with `--softnet`, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
 | `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
 | `verify` | Runs `sand doctor --config ~/sand.yml` and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |

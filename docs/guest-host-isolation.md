@@ -93,7 +93,7 @@ Installing the GitHub App on some repositories does not keep other repositories'
 
 Anyone who can read the key can act as the GitHub App, and anyone who can change the config can run a command as sand's user through `privateKeyCommand` or a script secret's `command`. Keep `~/.config/sand` at mode 700 and the key at 400, both owned by the user sand runs as, as the setup guides do. The folder at 700 keeps other users out of a config saved in it, and the headless guide installs the launchd job's `~/sand.yml`, which sits outside it, at 600. `sand validate` warns when other users can access the key or change a config that sets either of them. When sand runs as root and another user owns such a config, the warning says to run sand as that user. The launchd job's env file can hold a store's credentials, so the wrapper refuses to read it unless the run user owns it with mode 600 or 400.
 
-Anyone who can change the wrapper, a launchd plist or the link `/usr/local/bin/sand` can run code on the Mac, so every folder above them must be owned by root and writable only by root. The setup script checks all of these folders on every run, before it installs anything, and this command shows them:
+Anyone who can change the wrapper, a launchd plist or `/usr/local/bin/sand` can run code on the Mac, so every folder above them must be owned by root and writable only by root. The setup script checks all of these folders on every run, before it installs anything, and this command shows them:
 
 ```sh
 stat -f '%Su %Sp %N' /usr /usr/local /usr/local/bin /usr/local/libexec /usr/local/libexec/sand /usr/local/etc /usr/local/etc/sand \
