@@ -160,7 +160,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 
 | File | Path |
 | --- | --- |
-| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml`. The launchd job passes the run user's `~/.config/sand/config.yml`, or its `~/sand.yml` while that file exists, as on hosts set up before. |
+| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml` if that exists, or else `~/sand.yml`. The launchd job passes the run user's `~/.config/sand/config.yml`, or its `~/sand.yml` while that file exists, as on hosts set up before. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
 | Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, what sand learned about each image, the tool cache build locks and failed attempts, and whether this Mac can suspend a builder | `~/.local/state/sand/` |
@@ -169,7 +169,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | VMs and images | `~/.tart`, which is Tart's own folder |
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
-`XDG_CONFIG_HOME` can move the config folder. _How sand works_ says how under [Finding the config](docs/how-sand-works.md#finding-the-config), and what sand logs when it finds the config.
+`XDG_CONFIG_HOME` can move the config folder, but not `~/sand.yml`. _How sand works_ says how under [Finding the config](docs/how-sand-works.md#finding-the-config), and what sand logs when it finds the config.
 
 ## Setup guides
 
