@@ -1,6 +1,6 @@
 # Notes on guest and host isolation
 
-These notes hold the evidence behind [Hardening a sand host](../guest-host-isolation.md) and the metadata block of the EC2 user data page: what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
+These notes hold the evidence behind [Hardening a sand host](../guest-host-isolation.md) and the metadata block of the unattended install page: what was measured, what was read from source, and a firewall idea for Tart's default network that has never been tested. The versions that were read and run are Tart 2.42.0 and Softnet 0.26.0.
 
 Where these notes say something was measured, it was measured in testing, with a listener on the Mac and jobs in Linux and macOS guests. For those tests the six rules were written into the config by hand, before `softnetBlockHost` existed, so what was measured is the rules and not the key that now writes them. Everything else was read from the source or documentation named here, and anything that only testing can settle is marked as not verified.
 
@@ -21,7 +21,7 @@ Apple's `vmnet.h` says that an interface in vmnet's shared mode or host mode can
 | Another guest | No, measured | No, measured | No. Measured toward a guest on Tart's default network, also with that network's range allowed. Read from source for another Softnet guest |
 | Other machines on the LAN | Yes, read from Apple's documentation of NAT attachments. Not verified in testing | No unless allowed, read from source (`vm.rs`) | No unless allowed, read from source |
 | The internet | Yes, measured | Yes, measured | Yes, measured on `github.com`, `ghcr.io`, `1.1.1.1` and `1.0.0.1` on port 443 |
-| EC2 instance metadata at 169.254.169.254 | Blocked only with sand's pf rules from [ec2-mac.md](../ec2-mac.md#blocking-guests-from-the-metadata-address). Not measured for these notes | Blocked, measured: a job in a Linux and in a macOS guest got no answer. Read from source, it is Softnet that drops the request, because a link-local address is not globally routable | Blocked, measured in the same way |
+| EC2 instance metadata at 169.254.169.254 | Blocked only with sand's pf rules from [unattended-install.md](../unattended-install.md#blocking-guests-from-the-metadata-address). Not measured for these notes | Blocked, measured: a job in a Linux and in a macOS guest got no answer. Read from source, it is Softnet that drops the request, because a link-local address is not globally routable | Blocked, measured in the same way |
 
 ## How Softnet ranks the rules
 
@@ -81,7 +81,7 @@ Remote Login, File Sharing and Screen Sharing cannot be bound that way. launchd 
 
 ## Why the metadata rules name no interface
 
-The metadata block in ec2-mac.md is two pf rules that name neither an interface nor an address range. Tart's default network and Softnet each get a bridge of their own, and which one becomes `bridge100` depends on which starts first. In testing, Softnet took `bridge100` and the default network moved to `bridge101`. A rule tied to `bridge100` would then miss the default network's guests, and a rule tied to the default network's IPv4 range would still leave them the IPv6 address.
+The metadata block in unattended-install.md is two pf rules that name neither an interface nor an address range. Tart's default network and Softnet each get a bridge of their own, and which one becomes `bridge100` depends on which starts first. In testing, Softnet took `bridge100` and the default network moved to `bridge101`. A rule tied to `bridge100` would then miss the default network's guests, and a rule tied to the default network's IPv4 range would still leave them the IPv6 address.
 
 A rule without an interface catches every guest, because a guest's packet reaches pf as incoming on its bridge, whatever the bridge is called. The bridge does not filter its members' traffic by default (`if_bridge.c`). pf applies an `in` rule only to incoming packets, as "in or out" in `man pf.conf` says, so the Mac's own requests to the metadata service, which go out through its own network interface, never match the rules.
 
@@ -94,7 +94,7 @@ A VM started with `tart run --net-bridged` is the exception. Tart attaches it st
 
 This idea has never been tested. sand does not install it, and it is written down as a starting point for someone who wants to try it, not as a tested setup.
 
-The idea is a pf anchor next to the metadata block from ec2-mac.md, loaded with `pfctl -a com.apple/051.sand-guest-host -f <file>`, that drops what a guest sends to any address of the Mac while letting through name lookups, DHCP and ping to the gateways. Apple says that pf is not an API for software that is distributed widely, and it lists use "as an advanced feature for users, site admins".
+The idea is a pf anchor next to the metadata block from unattended-install.md, loaded with `pfctl -a com.apple/051.sand-guest-host -f <file>`, that drops what a guest sends to any address of the Mac while letting through name lookups, DHCP and ping to the gateways. Apple says that pf is not an API for software that is distributed widely, and it lists use "as an advanced feature for users, site admins".
 
 ```
 guest_ifs = "{ bridge100 bridge101 bridge102 }"

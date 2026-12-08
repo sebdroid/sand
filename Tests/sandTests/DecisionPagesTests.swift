@@ -117,7 +117,7 @@ struct DecisionPagesTests {
         #expect(guide.contains("`tart refuses vm.hardware.ramGb: \"<Tart's message>\"`"))
     }
 
-    @Test(arguments: pages + ["README.md", "docs/signed-in-mac.md", "docs/headless-mac.md", "docs/ec2-mac.md", "docs/key-stores.md", "docs/how-sand-works.md", "docs/moving-from-runners.md"])
+    @Test(arguments: pages + ["README.md", "docs/signed-in-mac.md", "docs/headless-mac.md", "docs/unattended-install.md", "docs/key-stores.md", "docs/how-sand-works.md", "docs/moving-from-runners.md"])
     func everyLinkToThisRepositoryLeadsToAFileAndHeadingThatExist(_ page: String) throws {
         let markdown = try Self.read(page)
         let directory = Self.root.appendingPathComponent(page).deletingLastPathComponent()
@@ -143,6 +143,23 @@ struct DecisionPagesTests {
             let back = "](../" + (page as NSString).lastPathComponent
             #expect(try Self.read("docs/" + notes).contains(back), "\(notes)")
         }
-        #expect(try Self.read(Self.isolation).contains("](ec2-mac.md#blocking-guests-from-the-metadata-address)"))
+        #expect(try Self.read(Self.isolation).contains("](unattended-install.md#blocking-guests-from-the-metadata-address)"))
+    }
+
+    // No page is left at docs/ec2-mac.md, and GitHub does not redirect a renamed file, so a link or path that names it
+    // leads nowhere.
+    @Test func noPageNamesTheUnattendedInstallsOldPath() throws {
+        #expect(!FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("docs/ec2-mac.md").path))
+        #expect(FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("docs/unattended-install.md").path))
+        let files = try #require(FileManager.default.enumerator(at: Self.root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]))
+        var pages: [String] = []
+        for case let file as URL in files where file.pathExtension == "md" {
+            let page = String(file.resolvingSymlinksInPath().path.dropFirst(Self.root.resolvingSymlinksInPath().path.count + 1))
+            pages.append(page)
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(!text.contains("ec2-mac.md"), "\(page)")
+        }
+
+        #expect(Set(["README.md", "AGENTS.md", "docs/headless-mac.md", "docs/notes/guest-host-isolation.md"]).isSubset(of: pages), "\(pages)")
     }
 }

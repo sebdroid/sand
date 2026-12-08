@@ -15,7 +15,7 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 | Another guest | Not in testing | No | No |
 | Other machines on the LAN | Yes | No, unless you allow them | No, unless you allow them |
 | The internet | Yes | Yes | Yes |
-| EC2 instance metadata at 169.254.169.254 | Yes, unless the host has [the metadata block](ec2-mac.md#blocking-guests-from-the-metadata-address) | No | No |
+| EC2 instance metadata at 169.254.169.254 | Yes, unless the host has [the metadata block](unattended-install.md#blocking-guests-from-the-metadata-address) | No | No |
 
 > [!NOTE]
 > Directory mounts (`vm.mounts`, especially with `mode: rw`) and the clipboard reach the Mac without going through the network, so nothing on this page limits them. Mount only what jobs need, and set `vm.run.noClipboard: true` to turn the clipboard off.
@@ -47,7 +47,7 @@ To let jobs reach one service on the Mac, allow its port under `vm.run`, for exa
 ### What the rules do not cover
 
 - An address of the Mac that is publicly routable, on any interface, needs a block of its own, such as `out 203.0.113.10/32`.
-- An address of the Mac inside a range you allow, such as the VPC's range on an EC2 Mac, needs a block of its own too, such as `out 10.0.1.5/32`. If you also allow a port broadly, add the port-range form as well, such as `out proto tcp 10.0.1.5/32 port 1:65535`. This has not been tried, so check it from a job before you rely on it.
+- An address of the Mac inside a range you allow, such as the VPC's range on AWS, needs a block of its own too, such as `out 10.0.1.5/32`. If you also allow a port broadly, add the port-range form as well, such as `out proto tcp 10.0.1.5/32 port 1:65535`. This has not been tried, so check it from a job before you rely on it.
 - A connection to the instance's public IP leaves through the Mac's NAT and comes back in, where Softnet does not see it, so your security groups or router decide whether it gets through.
 - An allow with a port that multicast addresses also match, such as `out proto udp port 5353`, opens multicast again on that port.
 
@@ -70,7 +70,7 @@ The test results, the source reading behind each answer in the table, and an unt
 
 ## Instance metadata on an EC2 Mac
 
-On an EC2 Mac that keeps an instance role, a guest can reach the role's credentials through the metadata service, unless the runner uses Softnet or the host has the metadata block. [Hardening](ec2-mac.md#hardening) on the EC2 user data page says how to turn the service off or block guests from it.
+On an EC2 instance that keeps an instance role, a guest can reach the role's credentials through the metadata service, unless the runner uses Softnet or the host has the metadata block. The [Hardening](unattended-install.md#hardening) section of the unattended install page says how to turn the service off or block guests from it.
 
 ## Which repositories reach the runners
 

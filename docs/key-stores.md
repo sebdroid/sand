@@ -19,7 +19,7 @@ The command runs as the user sand runs as, with sand's environment, so a store s
 | Store | You install | What it needs in Terminal and under the launch agent | What it needs under the launchd job |
 | --- | --- | --- | --- |
 | A key file, with `privateKeyPath` | Nothing | Nothing more | Nothing more |
-| AWS Secrets Manager or Parameter Store | The AWS CLI | Credentials that the AWS CLI finds for you | The instance role on an EC2 Mac, or credentials in the env file |
+| AWS Secrets Manager or Parameter Store | The AWS CLI | Credentials that the AWS CLI finds for you | The instance role of an EC2 instance, or credentials in the env file |
 | The macOS Keychain | Nothing | Your login keychain, which is unlocked while you are signed in, and the agent runs only then | Not tried |
 | 1Password | The 1Password CLI | The token in your shell, in Terminal. Not tried with the agent | The token in the env file |
 
@@ -41,11 +41,11 @@ Then set this line in place of `privateKeyPath`, with your region and the secret
 privateKeyCommand: [/usr/local/bin/aws, secretsmanager, get-secret-value, --region, us-east-1, --secret-id, sand/prod/github-app-private-key, --query, SecretString, --output, text]
 ```
 
-Give `aws` by the path that `command -v aws` prints as the user sand runs as, which can be `/opt/homebrew/bin/aws` instead, so that the command does not depend on `PATH`. Keep `--region` in the command, because neither the launchd job nor the setup script's `verify` phase sets a region. The command needs `secretsmanager:GetSecretValue` on the secret. On an EC2 Mac the instance role gives it, as [step 3 of ec2-mac.md](ec2-mac.md#3-create-the-instance-role) shows with the `-??????` that Secrets Manager adds to each name. Elsewhere, put the credentials in the launchd job's env file, as Under launchd describes, or let the AWS CLI find yours in Terminal and under the launch agent.
+Give `aws` by the path that `command -v aws` prints as the user sand runs as, which can be `/opt/homebrew/bin/aws` instead, so that the command does not depend on `PATH`. Keep `--region` in the command, because neither the launchd job nor the setup script's `verify` phase sets a region. The command needs `secretsmanager:GetSecretValue` on the secret. On an EC2 instance the instance role gives it, as [step 3 of unattended-install.md](unattended-install.md#3-create-the-instance-role) shows with the `-??????` that Secrets Manager adds to each name. Elsewhere, put the credentials in the launchd job's env file, as Under launchd describes, or let the AWS CLI find yours in Terminal and under the launch agent.
 
 ## Using Parameter Store
 
-Store the key as a `SecureString`, and give the command `ssm:GetParameter` on the parameter, which the instance role from step 3 of ec2-mac.md has:
+Store the key as a `SecureString`, and give the command `ssm:GetParameter` on the parameter, which the instance role from step 3 of unattended-install.md has:
 
 ```sh
 aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureString --value "file://$KEY"
@@ -55,7 +55,7 @@ aws ssm put-parameter --name /sand/prod/github-app-private-key --type SecureStri
 privateKeyCommand: [/usr/local/bin/aws, ssm, get-parameter, --region, us-east-1, --name, /sand/prod/github-app-private-key, --with-decryption, --query, Parameter.Value, --output, text]
 ```
 
-The notes on the path of `aws` and on `--region` under Secrets Manager apply here too. On an EC2 Mac set up from user data, the EC2 page's [Loading the key without a file](ec2-mac.md#loading-the-key-without-a-file) section says how the setup leaves the key file out.
+The notes on the path of `aws` and on `--region` under Secrets Manager apply here too. On a Mac set up by the unattended install, the [Loading the key without a file](unattended-install.md#loading-the-key-without-a-file) section of its page says how the setup leaves the key file out.
 
 ## Using the macOS Keychain
 
