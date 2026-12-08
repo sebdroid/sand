@@ -1016,7 +1016,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
                 scope: boot.scope,
                 runnerGroup: isOrganization ? route.runnerGroup : nil,
                 nameBase: route.nameBase,
-                extraLabels: route.extraLabels
+                labels: route.labels
             ),
             events: tracker
         )

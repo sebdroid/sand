@@ -245,28 +245,6 @@ private func jitConfigBody(_ request: URLRequest?) throws -> [String: Any] {
     }
 }
 
-@Suite(.removesTemporaryFolders) struct GitHubJITConfigProvisionerTests {
-    @Test func labelsStartWithWhatConfigShAddedForMacOS() {
-        #expect(GitHubProvisioner.labels(platform: "osx-arm64", extraLabels: nil) == ["self-hosted", "macOS", "ARM64", "sand"])
-        #expect(GitHubProvisioner.labels(platform: "osx-x64", extraLabels: nil) == ["self-hosted", "macOS", "X64", "sand"])
-    }
-
-    @Test func labelsStartWithWhatConfigShAddedForLinux() {
-        #expect(GitHubProvisioner.labels(platform: "linux-x64", extraLabels: nil) == ["self-hosted", "Linux", "X64", "sand"])
-        #expect(GitHubProvisioner.labels(platform: "linux-arm64", extraLabels: nil) == ["self-hosted", "Linux", "ARM64", "sand"])
-        #expect(GitHubProvisioner.labels(platform: "linux-arm", extraLabels: nil) == ["self-hosted", "Linux", "ARM", "sand"])
-    }
-
-    @Test func extraLabelsFollowInOrder() {
-        #expect(GitHubProvisioner.labels(platform: "osx-arm64", extraLabels: ["fast", "gpu"]) == ["self-hosted", "macOS", "ARM64", "sand", "fast", "gpu"])
-    }
-
-    @Test func extraLabelsAreSplitAndDeduplicatedLikeConfigShDid() {
-        let labels = GitHubProvisioner.labels(platform: "osx-arm64", extraLabels: ["macos", "", "fast,,xl", "SAND", "Fast", "self-hosted"])
-        #expect(labels == ["self-hosted", "macOS", "ARM64", "sand", "fast", "xl"])
-    }
-}
-
 @Suite(.removesTemporaryFolders) struct GitHubJITConfigRegistrationKeyTests {
     private func load(registration: String?) throws -> GitHubProvisionerConfig? {
         let yaml = ConfigYAML.githubWarm(
@@ -404,7 +382,7 @@ private func makeGitHubRunner(
         repository: nil,
         privateKeyPath: "/dev/null",
         runnerName: "slot",
-        extraLabels: ["fast"],
+        labels: RunnerLabels(extraLabels: ["fast"]),
         registration: registration
     )
     let config = Config.RunnerConfig(

@@ -678,7 +678,7 @@ struct Runner: Sendable {
                     do {
                         runner = try await github.jitRunner(
                             name: runnerName,
-                            labels: GitHubProvisioner.labels(platform: install.platform, extraLabels: githubConfig.extraLabels),
+                            labels: githubConfig.labels.resolved(RunnerFacts(platform: install.platform)),
                             runnerGroup: githubConfig.runnerGroup
                         )
                     } catch GitHubServiceError.httpError(status: 409, let url, let body) {

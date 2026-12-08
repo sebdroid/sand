@@ -148,7 +148,8 @@ enum RouteTable {
             if route.isOnDemand {
                 first += String(repeating: " ", count: capWidth - caps(route).count) + "  idle \(route.idleTimeout)"
             }
-            var second = route.labels.isEmpty ? [] : ["labels \(route.labels.joined(separator: ", "))"]
+            let labels = route.resolvedLabels
+            var second = labels.isEmpty ? [] : ["labels \(labels.joined(separator: ", "))"]
             if let memory {
                 second.append("memory \(memory(route))")
             }

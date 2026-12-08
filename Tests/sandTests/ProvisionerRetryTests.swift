@@ -73,8 +73,7 @@ struct ProvisionerRetryTests {
             organization: "org",
             repository: nil,
             privateKeyPath: "/dev/null",
-            runnerName: "slot",
-            extraLabels: nil
+            runnerName: "slot"
         )
         let runner = makeRunner(
             host: host,

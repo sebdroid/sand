@@ -75,7 +75,7 @@ private final class WarmDrainFixture: Sendable {
         let provisioner: Config.Provisioner = registration == .script
             ? .init(type: .script, script: .init(run: "run-job"), github: nil)
             : .init(type: .github, script: nil, github: GitHubProvisionerConfig(
-                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil,
+                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot",
                 registration: registration == .token ? .token : .jit
             ))
         let config = Config.RunnerConfig(

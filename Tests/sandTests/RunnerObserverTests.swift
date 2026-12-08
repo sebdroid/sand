@@ -47,7 +47,7 @@ struct RunnerObserverTests {
         let logger = Logger(label: "test", minimumLevel: .critical)
         let tart = Tart(processRunner: host, logger: logger)
         let provisioner: Config.Provisioner = github
-            ? .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil))
+            ? .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot"))
             : .init(type: .script, script: .init(run: "run-job"), github: nil)
         let config = Config.RunnerConfig(
             name: host.vmName,

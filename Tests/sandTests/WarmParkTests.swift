@@ -201,11 +201,11 @@ private final class WarmParkHarness: Sendable {
             provisioner = .init(type: .script, script: .init(run: command), github: nil)
         case .jit:
             provisioner = .init(type: .github, script: nil, github: GitHubProvisionerConfig(
-                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: host.vmName, extraLabels: nil, registration: .jit
+                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: host.vmName, registration: .jit
             ))
         case .token:
             provisioner = .init(type: .github, script: nil, github: GitHubProvisionerConfig(
-                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: host.vmName, extraLabels: nil, registration: .token
+                appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: host.vmName, registration: .token
             ))
         }
         let github: GitHubService? = provisioner.type == .github

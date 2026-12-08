@@ -81,7 +81,7 @@ struct DemandRoute: Sendable, Equatable {
                 onDemand: route.isOnDemand,
                 entry: route.source.server,
                 title: route.title,
-                labels: route.labels,
+                labels: route.resolvedLabels,
                 organizations: Set(route.organizations.map { $0.lowercased() }),
                 repositories: Set(route.repositories.map { $0.lowercased() }),
                 runnerGroup: route.runnerGroup

@@ -21,7 +21,7 @@ struct ScheduledRoute: Sendable {
     let runnerConfig: Config.RunnerConfig
     let runnerGroup: String?
     let nameBase: String
-    let extraLabels: [String]
+    let labels: RunnerLabels
     // The count its VMs feed, and the one a VM whose run.sh never listened feeds instead.
     let parkUnit: ParkUnit
     let listenUnit: ParkUnit
@@ -41,8 +41,6 @@ struct ScheduledRoute: Sendable {
             guard let vm = type.vm else {
                 return nil
             }
-            // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first.
-            let extraLabels = Array(route.labels.dropFirst(4))
             let github = GitHubProvisionerConfig(
                 appId: server.appId,
                 clientId: server.clientId,
@@ -51,7 +49,7 @@ struct ScheduledRoute: Sendable {
                 privateKeyPath: server.privateKeyPath,
                 privateKeyCommand: server.privateKeyCommand,
                 runnerName: type.runnerName,
-                extraLabels: extraLabels,
+                labels: route.labels,
                 runnerGroup: route.runnerGroup,
                 serverUrl: server.serverUrl,
                 registration: route.source.override.flatMap { server.overrides[$0].registration } ?? server.registration
@@ -86,7 +84,7 @@ struct ScheduledRoute: Sendable {
                 ),
                 runnerGroup: route.runnerGroup,
                 nameBase: type.runnerName,
-                extraLabels: extraLabels,
+                labels: route.labels,
                 parkUnit: .runnerType(named: type.name),
                 listenUnit: .route(typeNamed: type.name, server: route.server)
             )

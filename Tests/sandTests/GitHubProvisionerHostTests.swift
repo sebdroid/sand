@@ -10,7 +10,6 @@ struct GitHubProvisionerHostTests {
             repository: repository,
             privateKeyPath: "/tmp/key.pem",
             runnerName: "runner-1",
-            extraLabels: nil,
             serverUrl: serverUrl
         )
         let host = try GitHubHost(serverUrl: serverUrl)
