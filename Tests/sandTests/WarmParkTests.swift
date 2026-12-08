@@ -474,7 +474,7 @@ struct WarmParkTests {
 
         let task = h.start(h.runner(host, kind: .jit, unit: Self.slot, preRun: "pre-check", observer: phases))
         try await waitUntil("run.sh") { sessions.count == 1 }
-        sessions.session(1).print("√ Listening for Jobs")
+        try await sessions.session(1).print("√ Listening for Jobs")
         try await waitUntil("the marker") { phases.count(.listening) == 1 }
 
         #expect(await h.parks.failed(Self.slot, vm: "x", error: "e") == nil)
@@ -496,7 +496,7 @@ struct WarmParkTests {
         let task = h.start(h.runner(host, kind: .jit, unit: Self.slot, healthCheck: probing, observer: phases))
         try await waitUntil("run.sh") { sessions.count == 1 }
         try await waitUntil("a probe that passed") { host.callCount("probe-health") >= 2 }
-        sessions.session(1).print("√ Listening for Jobs")
+        try await sessions.session(1).print("√ Listening for Jobs")
         try await waitUntil("the marker") { phases.count(.listening) == 1 }
         health.set(false)
         try await waitUntil("the end of the VM") { phases.finished() == 1 }

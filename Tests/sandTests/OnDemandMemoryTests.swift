@@ -53,15 +53,15 @@ struct OnDemandMemoryTests {
 
         #expect(f.lines.lines.filter { $0.contains("[info]") && $0.contains(waiting) }.count == 1)
 
-        f.sessions.session(1).print("√ Listening for Jobs")
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase("linux-od1", "busy")
         f.demand.setJobs([second])
         f.demand.setBusy(Set(f.registrations.registeredNames))
         try await f.advance(.seconds(31))
         #expect(f.sessions.count == 1)
 
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
 
         try await f.waitFor("the second boot") { f.sessions.count == 2 }
         #expect(f.lines.count("boot linux on work (ios) for job 7002") == 1)
@@ -200,8 +200,8 @@ struct OnDemandMemoryTests {
 
         await f.scheduler.step()
         try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
-        f.sessions.session(1).print("√ Listening for Jobs")
-        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(2).print("√ Listening for Jobs")
         try await f.waitForPhase("linux-od1", "listening")
         try await f.waitForPhase("linux-od2", "listening")
         f.demand.setJobs([f.job(7003, queuedFor: 60, route: 1)])
@@ -246,7 +246,7 @@ struct OnDemandMemoryTests {
 
         await f.scheduler.tick()
         try await f.listen(session: 1, vm: "linux-od1")
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase("linux-od1", "busy")
         try FileManager.default.removeItem(at: config)
         f.host.cacheOCI([])

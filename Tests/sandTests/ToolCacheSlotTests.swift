@@ -174,7 +174,7 @@ struct ToolCacheSlotTests {
         f.demand.setJobs([f.job(1)])
         await f.scheduler.step()
         try await f.listen(session: 1, vm: "macos-27-od1")
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase("macos-27-od1", "busy")
         f.demand.setJobs([f.job(2), f.job(3)])
         f.demand.setBusy([f.registrations.registeredNames[0]])

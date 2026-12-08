@@ -33,10 +33,10 @@ struct OnDemandSchedulerTests {
         try await f.listen(session: 1, vm: Self.od1)
         let polls = f.demand.pollCount
 
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
         f.demand.setJobs([])
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitForPhase(Self.od1, nil)
 
         try await f.waitFor("a poll after the VM ended") { f.demand.pollCount > polls }
@@ -180,7 +180,7 @@ struct OnDemandSchedulerTests {
         try await f.waitFor("the pass after listening") { f.lines.count("[info] sand.on-demand job 700000001: served by linux-od1 (listening)") == 1 }
         let decisions = f.decisionLines(job: 700000001)
 
-        f.sessions.session(1).print("Running job: hello")
+        try await f.sessions.session(1).print("Running job: hello")
         try await f.waitForPhase("linux-od1", "busy")
         try await f.waitFor("the pass after the take") { f.decisionLines(job: 700000001) > decisions }
 
@@ -208,7 +208,7 @@ struct OnDemandSchedulerTests {
         try await f.listen(session: 1, vm: Self.od1)
         try await f.advance(.seconds(15))
 
-        f.sessions.session(1).print("Running job: deploy")
+        try await f.sessions.session(1).print("Running job: deploy")
         try await f.waitForPhase(Self.od1, "busy")
         try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
         f.demand.setSucceeds(false)
@@ -228,7 +228,7 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
 
-        f.sessions.session(1).print("Running job: deploy")
+        try await f.sessions.session(1).print("Running job: deploy")
         try await f.waitForPhase(Self.od1, "busy")
         try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
         f.demand.setUnread([7001])
@@ -247,7 +247,7 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
 
-        f.sessions.session(1).print("Running job: deploy")
+        try await f.sessions.session(1).print("Running job: deploy")
         try await f.waitForPhase(Self.od1, "busy")
         try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
         try await f.advance(.seconds(9))
@@ -284,10 +284,10 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
 
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
         f.manual.advance(by: .seconds(1))
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitFor("the take outliving its runner") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) took a job and ended") == 1 }
         try await f.settlePolls()
         #expect(f.demand.pollCount == 2)
@@ -305,7 +305,7 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
         try await f.advance(.seconds(29))
-        f.sessions.session(1).print("Running job: deploy")
+        try await f.sessions.session(1).print("Running job: deploy")
         try await f.waitFor("the take") { f.lines.count("[info] sand.on-demand job 7001: \(Self.od1) has just taken a job") == 1 }
         f.demand.setJobs([])
         f.demand.setBusy([f.registrations.registeredNames[0]])
@@ -315,7 +315,7 @@ struct OnDemandSchedulerTests {
         f.demand.setBusy([])
         f.demand.setJobs([f.job(7002)])
         try await f.advance(.seconds(2))
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitFor("the poll the end started") { f.demand.pollCount == 3 }
         try await f.waitFor("the boot for the new job") { f.demand.recheckCount == 2 }
         #expect(f.lines.count("took a job and ended") == 0)
@@ -347,8 +347,8 @@ struct OnDemandSchedulerTests {
         await f.scheduler.step()
         try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
         for session in 1...2 {
-            f.sessions.session(session).print("√ Listening for Jobs")
-            f.sessions.session(session).print("Running job: hello")
+            try await f.sessions.session(session).print("√ Listening for Jobs")
+            try await f.sessions.session(session).print("Running job: hello")
         }
         try await f.waitForPhase("linux-od1", "busy")
         try await f.waitForPhase("linux-od2", "busy")
@@ -383,13 +383,13 @@ struct OnDemandSchedulerTests {
         f.demand.setRecheck(.notQueued(status: "in_progress", conclusion: nil), forJob: jobs[1].job.id)
 
         try await f.advance(.seconds(16))
-        f.sessions.session(1).print("√ Listening for Jobs")
-        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(2).print("√ Listening for Jobs")
         try await f.advance(.seconds(2))
-        f.sessions.session(1).print("Running job: hello")
+        try await f.sessions.session(1).print("Running job: hello")
         try await f.waitFor("the first take") { await f.scheduler.runnerPhases.values.filter { $0 == .busy }.count == 1 }
         try await f.advance(.seconds(1))
-        f.sessions.session(2).print("Running job: hello")
+        try await f.sessions.session(2).print("Running job: hello")
         try await f.waitForPhase("linux-od1", "busy")
         try await f.waitForPhase("linux-od2", "busy")
         try await f.advance(.seconds(5))
@@ -400,14 +400,14 @@ struct OnDemandSchedulerTests {
 
         try await f.advance(.seconds(20))
         f.manual.advance(by: .milliseconds(600))
-        f.sessions.session(2).end(exitCode: 0)
+        try await f.sessions.session(2).end(exitCode: 0)
         try await f.waitFor("the boot for the third job") { f.demand.recheckCount == 3 }
         f.manual.advance(by: .milliseconds(1_700))
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitFor("run.sh for the third job") { f.sessions.count == 3 }
         try await f.advance(.seconds(14))
-        f.sessions.session(3).print("√ Listening for Jobs")
-        f.sessions.session(3).print("Running job: hello")
+        try await f.sessions.session(3).print("√ Listening for Jobs")
+        try await f.sessions.session(3).print("Running job: hello")
         try await f.waitFor("the take of the third job") {
             f.lines.lines.contains { $0.contains("[info] sand.on-demand job \(jobs[2].job.id): linux-od") && $0.contains("has just taken a job") }
         }
@@ -474,7 +474,7 @@ struct OnDemandSchedulerTests {
         try await f.listen(session: 1, vm: Self.od1)
         try await f.advance(.seconds(2))
         let beforeTake = decisions()
-        f.sessions.session(1).print("Running job: probe")
+        try await f.sessions.session(1).print("Running job: probe")
         try await f.waitFor("the pass after the take") { decisions() > beforeTake }
         #expect(f.lines.count("[info] sand.on-demand job \(first.job.id): \(Self.od1) has just taken a job") == 1)
         #expect(f.lines.count(secondBoots) == 1)
@@ -489,7 +489,7 @@ struct OnDemandSchedulerTests {
         }
         f.demand.setJobs([second])
         let beforeEnd = decisions()
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitFor("the pass after od1 ended") { decisions() > beforeEnd }
         #expect(f.lines.count(secondBoots) == 1)
         #expect(f.lines.count("[info] sand.on-demand job \(first.job.id): \(Self.od1) took a job and ended") == 1)
@@ -500,7 +500,7 @@ struct OnDemandSchedulerTests {
 
         booted.withLock { $0 = true }
         try await f.listen(session: 2, vm: Self.od2)
-        f.sessions.session(2).print("Running job: hello")
+        try await f.sessions.session(2).print("Running job: hello")
         try await f.waitFor("the take of the second job") { f.lines.count("[info] sand.on-demand job \(second.job.id): \(Self.od2) has just taken a job") == 1 }
 
         #expect(f.lines.count(secondBoots) == 1)
@@ -525,14 +525,14 @@ struct OnDemandSchedulerTests {
         f.demand.setJobs([first])
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
 
         let second = f.job(7002, queuedFor: 0)
         f.demand.setJobs([second])
         try await f.advance(.seconds(30))
         try await f.waitForPhase(Self.od2, "booting")
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitForPhase(Self.od1, nil)
         try await f.settlePolls()
 
@@ -607,11 +607,11 @@ struct OnDemandSchedulerTests {
         #expect(f.lines.lines.last { $0.contains("job \(job.job.id): ") }?.hasSuffix("served by \(Self.od1) (booting)") == true)
 
         try await f.advance(.milliseconds(31_260))
-        extracts.session(1).end(exitCode: 0)
+        try await extracts.session(1).end(exitCode: 0)
         try await f.waitForPhase(Self.od1, "starting")
         try await f.advance(.seconds(3))
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: hello")
+        try await f.sessions.session(1).print("Running job: hello")
         try await f.waitForPhase(Self.od1, "busy")
         try await f.waitFor("the pass after the take") { f.lines.count("[info] sand.on-demand job \(job.job.id): served by \(warm) (starting)") == 1 }
         f.demand.setJobs([])
@@ -894,7 +894,7 @@ struct OnDemandSchedulerTests {
 
         try await f.waitForPhase(Self.od1, nil)
         #expect(f.lines.count("took a job after its runner was deleted") == 0)
-        #expect(f.sessions.session(1).terminated)
+        #expect(try await f.sessions.session(1).terminated)
     }
 
     @Test func aRunnerStoppedWhileItRegistersServesNoNewJob() async throws {
@@ -950,7 +950,7 @@ struct OnDemandSchedulerTests {
         try await f.waitForVetoWindow(Self.od1)
         try await f.advance(.seconds(10))
         try await f.waitForPhase(Self.od1, nil)
-        #expect(f.sessions.session(1).terminated)
+        #expect(try await f.sessions.session(1).terminated)
         #expect(f.lines.count("lost; runner state unknown") == 0)
         #expect(f.lines.count("github runner exited") == 0)
 
@@ -958,7 +958,7 @@ struct OnDemandSchedulerTests {
         try await f.advance(.seconds(30))
         try await f.advance(.seconds(60))
         try await f.listen(session: 2, vm: Self.od1)
-        f.sessions.session(2).end(exitCode: 255)
+        try await f.sessions.session(2).end(exitCode: 255)
         try await f.waitForPhase(Self.od1, nil)
         #expect(f.lines.count("[warning] host.\(Self.od1) session to \(Self.od1) lost; runner state unknown") == 1)
     }
@@ -1169,7 +1169,7 @@ struct OnDemandSchedulerTests {
         f.demand.setJobs([f.job(7001)])
         let work = Task { await f.scheduler.run() }
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
         f.demand.setJobs([f.job(7002)])
         try await f.advance(.seconds(30))
@@ -1199,14 +1199,14 @@ struct OnDemandSchedulerTests {
         )
         f.host.onExec(RunnerControl.tellCommand) { [f] _ in
             f.log.append("pkill")
-            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
-            f.sessions.session(1).end(exitCode: 0)
+            try await f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            try await f.sessions.session(1).end(exitCode: 0)
             return succeeded()
         }
         f.demand.setJobs([f.job(7001)])
         let work = Task { await f.scheduler.run() }
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
         f.demand.setJobs([f.job(7002)])
         try await f.advance(.seconds(30))
@@ -1217,7 +1217,7 @@ struct OnDemandSchedulerTests {
 
         #expect(f.log.count("pkill") == 1)
         #expect(try f.index("pkill") < f.index("tart stop \(Self.od1)"))
-        #expect(!f.sessions.session(1).terminated)
+        #expect(try await f.sessions.session(1).terminated == false)
         #expect(try f.index("DELETE 42") < f.index("tart stop \(Self.od2)"))
         #expect(f.log.count("DELETE 41") == 1)
         #expect(try f.index("pkill") < f.index("DELETE 41"))
@@ -1244,8 +1244,8 @@ struct OnDemandSchedulerTests {
         let f = try await SchedulerFixture()
         f.host.onExec(RunnerControl.tellCommand) { [f] _ in
             f.log.append("pkill")
-            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
-            f.sessions.session(1).end(exitCode: 0)
+            try await f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            try await f.sessions.session(1).end(exitCode: 0)
             return succeeded()
         }
         f.demand.setJobs([f.job(7001)])
@@ -1268,7 +1268,7 @@ struct OnDemandSchedulerTests {
         f.demand.setJobs([f.job(7001)])
         let work = Task { await f.scheduler.run() }
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
 
         let started = ContinuousClock.now
@@ -1278,7 +1278,7 @@ struct OnDemandSchedulerTests {
         await work.value
 
         #expect(took < RunnerControl.reportLimit / 2, "\(took)")
-        #expect(f.sessions.session(1).terminated)
+        #expect(try await f.sessions.session(1).terminated)
         #expect(f.lines.count("the runner on \(Self.od1) did not exit within ") == 1)
     }
 
@@ -1291,13 +1291,13 @@ struct OnDemandSchedulerTests {
         f.demand.setJobs([f.job(7001)])
         let work = Task { await f.scheduler.run() }
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
 
         work.cancel()
         await work.value
 
-        #expect(f.sessions.session(1).terminated)
+        #expect(try await f.sessions.session(1).terminated)
         #expect(f.log.count("DELETE") == 0)
         #expect(!f.host.isListed(Self.od1))
         #expect(try f.recorded(Self.od1)?.phase == "vmGone")
@@ -1313,8 +1313,8 @@ struct OnDemandSchedulerTests {
         f.registrations.onDelete(.busy("Runner is still running a job"), .deleted)
         f.host.onExec(RunnerControl.tellCommand) { [f] _ in
             f.log.append("pkill")
-            f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
-            f.sessions.session(1).end(exitCode: 0)
+            try await f.sessions.session(1).print("2026-01-01 10:00:00Z: Job build completed with result: Canceled")
+            try await f.sessions.session(1).end(exitCode: 0)
             return succeeded()
         }
         f.demand.setJobs([f.job(7001)])
