@@ -166,10 +166,9 @@ Register a GitHub App, install it on your organization and generate a private ke
 sudo install -m 400 -o sand ~/github-app.pem /Users/sand/.config/sand/ && rm -f ~/github-app.pem
 ```
 
-Write the config as the run user, in an editor. Type in the Quick start's config, with your App's client ID in place of `Iv23liExampleClient0` and your organization in place of `my-org`, or for macOS and Linux runners that boot on demand, the config under [Working out a config for a host](docs/sizing.md#working-out-a-config-for-a-host). In that one, put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`. `~/.config/sand/github-app.pem` in the config is the run user's key. If you ran the Quick start, copy its config with `sudo install -m 600 -o sand ~/.config/sand/config.yml /Users/sand/.config/sand/` instead of typing it. Then check the config as the run user:
+As the run user, write the config to `/Users/sand/.config/sand/config.yml`: put `sudo -u sand -H` in front of your editor's command. Put in the Quick start's config, with your App's client ID in place of `Iv23liExampleClient0` and your organization in place of `my-org`, or for macOS and Linux runners that boot on demand, the config under [Working out a config for a host](docs/sizing.md#working-out-a-config-for-a-host). In that one, put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`. `~/.config/sand/github-app.pem` in the config is the run user's key. If you ran the Quick start, copy its config with `sudo install -m 600 -o sand ~/.config/sand/config.yml /Users/sand/.config/sand/` instead of writing it. Then check the config as the run user:
 
 ```sh
-sudo -u sand -H nano /Users/sand/.config/sand/config.yml
 sudo -u sand -H sand validate --config /Users/sand/.config/sand/config.yml
 ```
 
@@ -194,13 +193,7 @@ sudo install -d -m 755 -o root -g wheel /usr/local/libexec/sand
 sudo install -m 755 -o root -g wheel ~/sand-launch.sh /usr/local/libexec/sand/
 ```
 
-Open the job's file in an editor and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too:
-
-```sh
-nano ~/dev.sand.runner.plist
-```
-
-Then check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
+Edit the job's file, `~/dev.sand.runner.plist`, as yourself, and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too. Then check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
 
 ```sh
 grep -c @USER@ ~/dev.sand.runner.plist
@@ -285,7 +278,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 
 | File | Path |
 | --- | --- |
-| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml` if that exists, or else `~/sand.yml`. The launchd job passes the run user's `~/.config/sand/config.yml`, or its `~/sand.yml` while that file exists, as on hosts set up before. |
+| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml` if that exists, or else `~/sand.yml`. The launchd job runs sand from the run user's home with no `--config` unless its env file sets `SAND_CONFIG`, so it runs `~/sand.yml` while that file exists, as on hosts set up before, and `~/.config/sand/config.yml` otherwise. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
 | Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, what sand learned about each image, the tool cache build locks and failed attempts, and whether this Mac can suspend a builder | `~/.local/state/sand/` |
