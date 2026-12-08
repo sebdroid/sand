@@ -83,7 +83,96 @@ struct ConfigKeysTests {
           - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1, runnerGroup: macos }
         """
         #expect(try issues(yaml) == [
-            .init(severity: .error, message: "defaults: unknown key 'warm'."),
+            .init(severity: .error, message: "defaults: warm is set per runner type; write it on each type that keeps VMs warm."),
+        ])
+    }
+
+    private static func placed(defaults: String = "", type: String = "", server: String = "", entry: String = "", line: String = "") -> String {
+        """
+        defaults: { idleTimeout: 5m\(defaults) }
+        runnerTypes:
+          - { name: macos-xcode, vm: { source: { type: local, name: golden } }\(type) }
+        github:
+          - { name: work, appId: 1, privateKeyPath: /k.pem, organizations: [my-org]\(server), overrides: { macos-xcode: { warm: 1\(entry) } } }
+          - { name: older, appId: 2, privateKeyPath: /k.pem, organizations: [my-org], overrides: [{ runnerType: macos-xcode, warm: 1\(line) }] }
+        """
+    }
+
+    private static let sampleValues = [
+        "warm": "1", "runnerGroup": "macos", "maxRunners": "2", "registration": "token", "stopAfter": "3",
+        "organizations": "[my-org]", "repositories": "[my-org/app]", "offers": "[macos-xcode]", "idleTimeout": "10m",
+        "vm": "{ guest: macos }", "preRun": "\"true\"", "postRun": "\"true\"", "healthCheck": "{ command: \"true\" }",
+        "parkAfter": "2", "parkFor": "1h", "runnerName": "mac-1", "pollInterval": "1m",
+    ]
+
+    @Test func eachMisplacedKeySaysWhereItGoes() throws {
+        let typeSettings = [
+            "vm": "vm belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "preRun": "preRun belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "postRun": "postRun belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "healthCheck": "healthCheck belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "parkAfter": "parkAfter belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "parkFor": "parkFor belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "stopAfter": "stopAfter belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+            "runnerName": "runnerName belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another.",
+        ]
+        let underOverrides = typeSettings.merging([
+            "offers": "offers is about the whole server; write it on the github entry itself.",
+            "pollInterval": "pollInterval is about the whole server; write it on the github entry itself.",
+        ]) { _, new in new }
+
+        let defaults = [
+            "warm": "warm is set per runner type; write it on each type that keeps VMs warm.",
+            "runnerGroup": "runnerGroup belongs to one server's organizations; write it on a github entry, a runner type or under overrides.<type>.",
+            "maxRunners": "maxRunners caps one runner type, one github entry or one overrides entry; write it there.",
+            "registration": "registration is set per github entry; write it on the entry, or under its overrides.<type> for one type there.",
+            "stopAfter": "stopAfter counts the runs of one runner type; write it on the type.",
+        ]
+        let type = [
+            "registration": "registration is set per github entry; write it on the entry, or under its overrides.<type> for one type there.",
+            "organizations": "organizations is set on a github entry, which says where its types are offered; write it there.",
+            "repositories": "repositories is set on a github entry, which says where its types are offered; write it there.",
+            "offers": "offers is set on a github entry, which says where its types are offered; write it there.",
+        ]
+        let server = typeSettings.merging([
+            "warm": "warm is set per runner type; write it on the type, or under overrides.<type> for this entry.",
+            "idleTimeout": "idleTimeout is how long a runner type's VMs wait idle; write it on the type, in defaults, or under overrides.<type> for this entry.",
+        ]) { _, new in new }
+
+        #expect(ConfigKeys.issues(yaml: Self.placed()).isEmpty)
+        let places: [(label: String, messages: [String: String], yaml: (String) -> String)] = [
+            ("defaults", defaults, { Self.placed(defaults: $0) }),
+            ("runnerType macos-xcode", type, { Self.placed(type: $0) }),
+            ("github work", server, { Self.placed(server: $0) }),
+            ("github work: overrides.macos-xcode", underOverrides, { Self.placed(entry: $0) }),
+            ("github older: overrides[0] (macos-xcode)", underOverrides, { Self.placed(line: $0) }),
+        ]
+        for place in places {
+            for (key, message) in place.messages {
+                let value = try #require(Self.sampleValues[key])
+                #expect(
+                    ConfigKeys.issues(yaml: place.yaml(", \(key): \(value)")) == [.init(severity: .error, message: "\(place.label): \(message)")],
+                    "\(place.label) \(key)"
+                )
+            }
+        }
+    }
+
+    @Test func aMisplacedKeyGetsOneMessageAndIsNeverSuggested() throws {
+        let config = try Config.load(path: writeTempFile(contents: Self.placed(defaults: ", warm: 1", server: ", parkFor: 1h")).path)
+        let found = ConfigValidator().validate(config).filter { $0.message.hasPrefix("defaults:") || $0.message.contains("parkFor") || $0.message.contains("unknown key") }
+        #expect(found == [
+            .init(severity: .error, message: "defaults: warm is set per runner type; write it on each type that keeps VMs warm."),
+            .init(severity: .error, message: "github work: parkFor belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another."),
+        ])
+
+        #expect(ConfigKeys.issues(yaml: Self.placed(defaults: ", wram: 1", type: ", registraton: token", entry: ", polInterval: 1m")) == [
+            .init(severity: .error, message: "defaults: unknown key 'wram'."),
+            .init(severity: .error, message: "runnerType macos-xcode: unknown key 'registraton'."),
+            .init(severity: .error, message: "github work: overrides.macos-xcode: unknown key 'polInterval'."),
+        ])
+        #expect(ConfigKeys.issues(yaml: Self.placed(entry: ", runnertype: x")) == [
+            .init(severity: .error, message: "github work: overrides.macos-xcode: unknown key 'runnertype'."),
         ])
     }
 
@@ -202,8 +291,8 @@ struct ConfigKeysTests {
             """)
 
         #expect(found == [
-            .init(severity: .error, message: "github work: unknown key 'parkFor'."),
-            .init(severity: .error, message: "github work: overrides[0] (box): unknown key 'parkAfter'."),
+            .init(severity: .error, message: "github work: parkFor belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another."),
+            .init(severity: .error, message: "github work: overrides[0] (box): parkAfter belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another."),
             .init(severity: .error, message: "script agent: unknown key 'parkAfter'."),
         ])
     }

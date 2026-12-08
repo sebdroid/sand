@@ -101,7 +101,7 @@ struct ScriptEntryConfigTests {
         script:
           - { name: pool, runnerType: agent, run: x }
         """)
-        #expect(config.keyIssues == [.init(severity: .error, message: "defaults: unknown key 'stopAfter'.")])
+        #expect(config.keyIssues == [.init(severity: .error, message: "defaults: stopAfter counts the runs of one runner type; write it on the type.")])
     }
 
     @Test func anUnknownKeyInAnEntryOrASecretIsAnErrorWithASuggestion() throws {

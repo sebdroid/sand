@@ -134,6 +134,15 @@ import Testing
         #expect(problems == ["[error] runnerType box: unknown key 'stopafter'; did you mean 'stopAfter'?"])
     }
 
+    @Test func aKeyWrittenWhereItMeansNothingIsAContentProblemThatSaysWhereItGoes() async {
+        let verdict = await checker().check(snapshot(ConfigYAML.script(typeKeys: ["registration: token"])), holdsStateLock: false)
+        guard case .invalid(.content, let problems) = verdict else {
+            Issue.record("expected a content problem, got \(verdict)")
+            return
+        }
+        #expect(problems == ["[error] runnerType box: registration is set per github entry; write it on the entry, or under its overrides.<type> for one type there."])
+    }
+
     @Test func anUnknownKeyBelowARunnerTypeIsAContentProblemNamingItsPath() async {
         let yaml = ConfigYAML.script(vm: "{ source: { type: local, name: golden, nmae: x } }")
         let verdict = await checker().check(snapshot(yaml), holdsStateLock: false)
