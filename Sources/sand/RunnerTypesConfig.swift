@@ -24,6 +24,7 @@ extension Config {
         let postRun: String?
         let healthCheck: HealthCheck?
         let extraLabels: [String]?
+        let labels: LabelChange?
         let idleTimeout: String?
         let parkAfter: String?
         let parkFor: String?
@@ -37,6 +38,7 @@ extension Config {
         let postRun: String?
         let healthCheck: HealthCheck?
         let extraLabels: [String]?
+        let labels: LabelChange?
         let maxRunners: Int?
         let warm: Int?
         let runnerGroup: String?
@@ -54,6 +56,7 @@ extension Config {
             postRun: String? = nil,
             healthCheck: HealthCheck? = nil,
             extraLabels: [String]? = nil,
+            labels: LabelChange? = nil,
             maxRunners: Int? = nil,
             warm: Int? = nil,
             runnerGroup: String? = nil,
@@ -69,6 +72,7 @@ extension Config {
             self.postRun = postRun
             self.healthCheck = healthCheck
             self.extraLabels = extraLabels
+            self.labels = labels
             self.maxRunners = maxRunners
             self.warm = warm
             self.runnerGroup = runnerGroup
@@ -88,6 +92,7 @@ extension Config {
                 postRun: try container.decodeIfPresent(String.self, forKey: .postRun),
                 healthCheck: try container.decodeIfPresent(HealthCheck.self, forKey: .healthCheck),
                 extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
+                labels: try container.decodeIfPresent(LabelChange.self, forKey: .labels),
                 maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
                 warm: try container.decodeIfPresent(Int.self, forKey: .warm),
                 runnerGroup: try container.decodeIfPresent(String.self, forKey: .runnerGroup),
@@ -99,7 +104,7 @@ extension Config {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, warm, runnerGroup, idleTimeout, stopAfter, parkAfter, parkFor
+            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, labels, maxRunners, warm, runnerGroup, idleTimeout, stopAfter, parkAfter, parkFor
         }
     }
 
@@ -117,7 +122,8 @@ extension Config {
             let organizations: [String]?
             let repositories: [String]?
             let runnerGroup: String?
-            let extraLabels: [String]?
+            var extraLabels: [String]?
+            var labels: LabelChange?
             let warm: Int?
             let maxRunners: Int?
             let idleTimeout: String?
@@ -132,6 +138,7 @@ extension Config {
                 repositories = settings.repositories
                 runnerGroup = settings.runnerGroup
                 extraLabels = settings.extraLabels
+                labels = settings.labels
                 warm = settings.warm
                 maxRunners = settings.maxRunners
                 idleTimeout = settings.idleTimeout
@@ -145,6 +152,7 @@ extension Config {
                 let repositories: [String]?
                 let runnerGroup: String?
                 let extraLabels: [String]?
+                let labels: LabelChange?
                 let warm: Int?
                 let maxRunners: Int?
                 let idleTimeout: String?
@@ -228,12 +236,13 @@ extension Config {
         let organizations: [String]
         let repositories: [String]
         let runnerGroup: String?
-        let extraLabels: [String]?
+        var extraLabels: [String]?
+        var labels: LabelChange?
         let maxRunners: Int?
         let pollInterval: String?
         let registration: GitHubProvisionerConfig.Registration?
         let offers: [String]?
-        let overrides: [Override]
+        var overrides: [Override]
         // Keys of the map whose value is empty, which add no entry but still have to name a type.
         let emptyOverrideKeys: [String]
 
@@ -249,6 +258,7 @@ extension Config {
             repositories = try container.decodeIfPresent([String].self, forKey: .repositories) ?? []
             runnerGroup = try container.decodeIfPresent(String.self, forKey: .runnerGroup)
             extraLabels = try container.decodeIfPresent([String].self, forKey: .extraLabels)
+            labels = try container.decodeIfPresent(LabelChange.self, forKey: .labels)
             maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
             pollInterval = try container.decodeIfPresent(String.self, forKey: .pollInterval)
             registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
@@ -260,7 +270,7 @@ extension Config {
 
         private enum CodingKeys: String, CodingKey {
             case name, serverUrl, appId, clientId, privateKeyPath, privateKeyCommand, organizations, repositories, runnerGroup
-            case extraLabels, maxRunners, pollInterval, registration, offers, overrides
+            case extraLabels, labels, maxRunners, pollInterval, registration, offers, overrides
         }
 
         // The map is flattened by key, ignoring case, and each key's entries in list order. Routes read only the order
@@ -320,7 +330,9 @@ extension Config {
         let preRun: String?
         let postRun: String?
         let healthCheck: HealthCheck?
-        let extraLabels: [String]
+        // defaults' change and the type's own, which a route puts around its github entry's.
+        let defaultsLabels: LabelChange?
+        let labels: LabelChange?
         let maxRunners: Int?
         let warm: Int?
         let runnerGroup: String?
@@ -343,7 +355,8 @@ extension Config {
                 preRun: type.preRun ?? defaults?.preRun,
                 postRun: type.postRun ?? defaults?.postRun,
                 healthCheck: type.healthCheck ?? defaults?.healthCheck,
-                extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
+                defaultsLabels: LabelChange.level(extraLabels: defaults?.extraLabels, labels: defaults?.labels),
+                labels: LabelChange.level(extraLabels: type.extraLabels, labels: type.labels),
                 maxRunners: type.maxRunners,
                 warm: type.warm,
                 runnerGroup: type.runnerGroup,

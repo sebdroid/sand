@@ -653,10 +653,11 @@ struct Runner: Sendable {
                 // Separate calls, so that each failure counts by its stage: unpacking the runner, the token path's
                 // registration in config.sh, and run.sh. Only config.sh is given the token.
                 var steps: [(stage: WarmAttempt.Stage, commands: [String], input: CommandInput?)] = install.assembled ? [] : [(.installRunner, provisioner.extractCommands, nil)]
+                let labels = githubConfig.labels.resolved(RunnerFacts(platform: install.platform))
                 let secret: String
                 var idLookup: Task<Void, Never>?
                 if let registrationToken {
-                    let configure = provisioner.configureCommand(config: githubConfig, host: github.host, runnerName: runnerName)
+                    let configure = provisioner.configureCommand(config: githubConfig, host: github.host, runnerName: runnerName, labels: labels)
                     steps.append((.github, [configure], GitHubProvisioner.tokenInput(registrationToken)))
                     steps.append((.github, [GitHubProvisioner.configuredCommand], nil))
                     steps.append((.listen, [GitHubProvisioner.runCommand], nil))
@@ -678,7 +679,7 @@ struct Runner: Sendable {
                     do {
                         runner = try await github.jitRunner(
                             name: runnerName,
-                            labels: githubConfig.labels.resolved(RunnerFacts(platform: install.platform)),
+                            labels: labels,
                             runnerGroup: githubConfig.runnerGroup
                         )
                     } catch GitHubServiceError.httpError(status: 409, let url, let body) {

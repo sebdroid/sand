@@ -169,8 +169,8 @@ struct RunnerTypesConfigTests {
         """
         let routes = try load(yaml).routes()
         #expect(routes.map(\.targets) == [["acme"], ["acme/app"]])
-        #expect(routes[0].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office"])
-        #expect(routes[1].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office", "release"])
+        #expect(routes[0].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "office", "big"])
+        #expect(routes[1].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "office", "big", "release"])
         #expect(routes.map(\.idleTimeout) == ["7m", "3m"])
         #expect(routes.map(\.serverMaxRunners) == [3, 3])
     }

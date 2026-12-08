@@ -1,6 +1,6 @@
 # Every key of host, toolCaches, defaults, runnerTypes, github and script, but a type's warm and runnerGroup, which
-# sample_runner_types_type_warm.yml shows, and the older list form of overrides, which sample_overrides_list_config.yml
-# shows.
+# sample_runner_types_type_warm.yml shows, the older list form of overrides, which sample_overrides_list_config.yml
+# shows, and the older extraLabels, which sample_extra_labels_config.yml shows.
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -55,7 +55,8 @@ toolCaches:
     env: { JAVA_HOME: /Volumes/SandToolCache-handmade/jdk/Contents/Home }
 
 # Type keys set once for every runner type. A type's own value replaces each of these, and each
-# vm key is replaced as a whole. extraLabels are added to the type's own instead.
+# vm key is replaced as a whole. labels apply in turn instead: these, the github entry's, the type's, then the
+# overrides entry's.
 defaults:
   vm:
     hardware: { ramGb: 8, cpuCores: 4 }
@@ -76,13 +77,14 @@ defaults:
     command: pgrep -f '[a]ctions-runner/run.sh'
     interval: 30
     delay: 60
-  extraLabels: [office]
+  labels: { add: [office] }
   idleTimeout: 5m   # how long an on-demand VM may wait for a job before sand removes it
   parkAfter: 3   # failed VMs in a row before a type boots nothing more; never turns it off
   parkFor: reload   # or an interval, such as 30m, after which the type tries again
 
 # One entry per kind of VM. The name becomes a runner label and the prefix of its VMs' names,
-# and list order breaks ties when a job's labels match several types.
+# and list order breaks ties when a job's labels match several types. Runners also carry self-hosted, the OS, the
+# architecture and sand.
 runnerTypes:
   - name: macos-26
     runnerName: mac-1-macos-26   # its GitHub runners are named this, - and 5 hex characters (default: the name)
@@ -108,7 +110,9 @@ runnerTypes:
       command: pgrep -fl Runner.Listener
       interval: 30
       delay: 360
-    extraLabels: [xcode-26]
+    labels:
+      add: [xcode]
+      remove: [office]   # whole labels, ignoring case: built-in ones, the type's name, or those of an earlier level
     maxRunners: 2        # most VMs of this type at once on this Mac, across every server
     idleTimeout: 10m
     # warm and runnerGroup can also go here, for every target the type reaches, as sample_runner_types_type_warm.yml
@@ -140,7 +144,7 @@ github:
     organizations: [my-org]          # the App is installed on each; a VM registers in the organization of its job
     repositories: [someone/tool]     # owner/name; gets a repository runner
     runnerGroup: macos               # for organization runners only
-    extraLabels: [dotcom]            # added to every type offered here
+    labels: { add: [dotcom] }        # for every type offered here
     maxRunners: 3                    # most VMs for this server's jobs at once, across types
     pollInterval: 30s
     registration: jit                # token is allowed only where every route is warm
@@ -150,7 +154,9 @@ github:
         organizations: [my-org]      # the targets the entry covers; others keep the server's settings
         repositories: []
         runnerGroup: macos-26
-        extraLabels: [release]
+        labels:
+          add: [release]
+          name: false                # leaves out the type's name; the most specific level that sets it wins
         warm: 1                      # VMs kept booted and registered, for each target the entry covers
         maxRunners: 2                # warm VMs included; above warm, the route boots on demand
         idleTimeout: 15m

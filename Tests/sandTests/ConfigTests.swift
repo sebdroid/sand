@@ -75,7 +75,7 @@ struct ConfigTests {
         #expect(runner.provisioner.type == .github)
         #expect(runner.provisioner.github?.organization == "acme")
         #expect(runner.provisioner.github?.repository == "repo")
-        #expect(runner.provisioner.github?.labels.added ?? [] == ["mac", "fast", "xcode"])
+        #expect(runner.provisioner.github?.labels.resolved(.route(guest: .macos)) ?? [] == ["self-hosted", "macOS", "ARM64", "sand", "mac", "fast", "xcode"])
         #expect(runner.provisioner.github?.privateKeyPath?.hasPrefix(home) ?? false)
         #expect(config.github.first?.privateKeyPath?.hasPrefix(home) ?? false)
         #expect(runner.preRun?.contains("pre-run") ?? false)

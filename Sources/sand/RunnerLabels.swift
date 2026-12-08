@@ -23,52 +23,119 @@ struct RunnerFacts: Equatable, Sendable {
         RunnerFacts(platform: RunnerRoute.platform(guest))
     }
 
-    // config.sh adds these itself.
+    // What config.sh adds itself without --no-default-labels.
     var defaultLabels: [String] {
-        ["self-hosted"] + [os.map(Self.label), architecture].compactMap { $0 }
+        ["self-hosted"] + [osLabel, architecture].compactMap { $0 }
     }
 
-    private static func label(_ os: GuestOS) -> String {
+    var osLabel: String? {
         switch os {
         case .macos:
             return "macOS"
         case .linux:
             return "Linux"
+        case nil:
+            return nil
         }
     }
 }
 
-// A runner's labels: the built-in ones its facts give, sand, then the type's name and every level's extraLabels.
+// What one level of the config does to a runner's labels: defaults, a github entry, a runner type or an overrides
+// entry.
+struct LabelChange: Decodable, Equatable, Sendable {
+    let add: [String]?
+    let remove: [String]?
+    let name: Bool?
+
+    init(add: [String]? = nil, remove: [String]? = nil, name: Bool? = nil) {
+        self.add = add
+        self.remove = remove
+        self.name = name
+    }
+
+    init(from decoder: Decoder) throws {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+            throw DecodingError.dataCorruptedError(
+                in: try decoder.singleValueContainer(),
+                debugDescription: "takes a map of add, remove and name, such as labels: { add: [fast] }"
+            )
+        }
+        add = try container.decodeIfPresent([String].self, forKey: .add)
+        remove = try container.decodeIfPresent([String].self, forKey: .remove)
+        name = try container.decodeIfPresent(Bool.self, forKey: .name)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case add, remove, name
+    }
+
+    // A level's change from its extraLabels, read as an add as config.sh read them: split on commas, untrimmed,
+    // without empty parts, and before the level's own labels.add.
+    static func level(extraLabels: [String]?, labels: LabelChange?) -> LabelChange? {
+        guard let extraLabels else {
+            return labels
+        }
+        let split = extraLabels.flatMap { $0.split(separator: ",").map(String.init) }
+        return LabelChange(add: split + (labels?.add ?? []), remove: labels?.remove, name: labels?.name)
+    }
+
+    // The labels map to write, on one line.
+    var flowYAML: String {
+        let words = { (items: [String]) in FlowYAML.list(items.map(FlowYAML.scalar)) }
+        let pairs: [(String, String?)] = [
+            ("add", add.map(words)),
+            ("remove", remove.map(words)),
+            ("name", name.map { $0 ? "true" : "false" }),
+        ]
+        return FlowYAML.map(pairs.compactMap { key, value in value.map { (key, $0) } })
+    }
+}
+
+// A runner's labels: the built-in ones its facts give, sand and the type's name, then each level's change in the
+// order defaults, github entry, runner type, overrides entry. Each level takes away what its remove names, then adds.
 struct RunnerLabels: Equatable, Sendable {
     // Every label sand gives a route itself, whichever guest it runs.
     static let builtInNames = RunnerLabels.deduplicated(GuestOS.allCases.flatMap { RunnerLabels().resolved(.route(guest: $0)) })
 
     let typeName: String?
-    let extraLabels: [String]
-    // An added label that names one of these is left out at registration too, even when the VM runs another system.
+    let changes: [LabelChange]
+    // The type's name, an added label or a removed one that names the route's OS or architecture stands for the VM's
+    // own at registration, so a VM that runs another system than the route expected never carries the route's, and
+    // removing the route's OS label removes the VM's.
     let routeFacts: RunnerFacts?
 
-    init(typeName: String? = nil, extraLabels: [String] = [], routeFacts: RunnerFacts? = nil) {
+    init(typeName: String? = nil, changes: [LabelChange] = [], routeFacts: RunnerFacts? = nil) {
         self.typeName = typeName
-        self.extraLabels = extraLabels
+        self.changes = changes
         self.routeFacts = routeFacts
     }
 
-    // config.sh split --labels on commas and dropped empty labels, so an extraLabels entry may hold several.
-    var added: [String] {
-        let routeDefaults = Set((routeFacts?.defaultLabels ?? []).map { $0.lowercased() })
-        return ([typeName].compactMap { $0 } + extraLabels)
-            .flatMap { $0.split(separator: ",").map(String.init) }
-            .filter { !routeDefaults.contains($0.lowercased()) }
+    // The most specific level that sets name decides.
+    var keepsName: Bool {
+        changes.last { $0.name != nil }?.name ?? true
     }
 
     func resolved(_ facts: RunnerFacts) -> [String] {
-        Self.deduplicated(facts.defaultLabels + ["sand"] + added)
+        var labels = facts.defaultLabels + ["sand"] + (keepsName ? [typeName].compactMap { $0.flatMap { forVM($0, facts) } } : [])
+        for change in changes {
+            let removed = Set((change.remove ?? []).flatMap { [$0, forVM($0, facts)].compactMap { $0?.lowercased() } })
+            labels.removeAll { removed.contains($0.lowercased()) }
+            labels += (change.add ?? []).compactMap { forVM($0, facts) }
+        }
+        return Self.deduplicated(labels)
     }
 
-    // What config.sh is given in --labels; it adds self-hosted, the OS and the architecture itself.
-    var configShLabels: [String] {
-        Self.deduplicated(["sand"] + added)
+    private func forVM(_ label: String, _ facts: RunnerFacts) -> String? {
+        guard let routeFacts else {
+            return label
+        }
+        if routeFacts.osLabel?.lowercased() == label.lowercased() {
+            return facts.osLabel
+        }
+        if routeFacts.architecture?.lowercased() == label.lowercased() {
+            return facts.architecture
+        }
+        return label
     }
 
     // GitHub compares labels ignoring case; the first spelling stays.

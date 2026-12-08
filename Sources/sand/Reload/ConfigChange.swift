@@ -73,7 +73,7 @@ struct ConfigChange: Equatable, Sendable {
     static func between(old: Config, new: Config) -> ConfigChange {
         var change = ConfigChange()
         change.runnerTypes = compare(old.resolvedRunnerTypes, new.resolvedRunnerTypes) { type, _ in type.name }
-        change.servers = compare(old.github, new.github) { server, _ in
+        change.servers = compare(old.github.map(\.labelsFolded), new.github.map(\.labelsFolded)) { server, _ in
             server.name ?? server.serverUrl ?? "github.com"
         }
         change.script = compare(old.script, new.script) { entry, index in
@@ -135,5 +135,22 @@ struct ConfigChange: Equatable, Sendable {
         let kept = Set(beforeByName.keys).intersection(afterNames)
         group.reordered = before.map(\.0).filter(kept.contains) != after.map(\.0).filter(kept.contains)
         return group
+    }
+}
+
+private extension Config.GitHubServer {
+    // extraLabels counts as the labels.add it is read as, as it does on a runner type, so following the notice is no
+    // change.
+    var labelsFolded: Config.GitHubServer {
+        var server = self
+        server.labels = LabelChange.level(extraLabels: extraLabels, labels: labels)
+        server.extraLabels = nil
+        server.overrides = overrides.map { line in
+            var folded = line
+            folded.labels = LabelChange.level(extraLabels: line.extraLabels, labels: line.labels)
+            folded.extraLabels = nil
+            return folded
+        }
+        return server
     }
 }

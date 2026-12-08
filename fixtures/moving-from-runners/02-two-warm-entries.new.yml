@@ -7,7 +7,7 @@ runnerTypes:
       run: { noGraphics: true }
       mounts:
         - { host: ~/ci-cache, name: gha-cache, mode: rw }
-    extraLabels: [macos]
+    labels: { add: [macos] }
     healthCheck: { command: "pgrep -fl Runner.Listener", interval: 30, delay: 360 }
 host:
   caches: { runner: ~/.cache/sand/actions-runner }

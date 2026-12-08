@@ -70,12 +70,14 @@ struct GitHubProvisioner: Sendable {
     static let jitConfigVariable = "ACTIONS_RUNNER_INPUT_JITCONFIG"
     static let tokenVariable = "ACTIONS_RUNNER_INPUT_TOKEN"
 
-    // config.sh registers the runner from inside the VM, so its exit is GitHub's answer to the registration.
-    func configureCommand(config: GitHubProvisionerConfig, host: GitHubHost, runnerName: String) -> String {
-        let labels = config.labels.configShLabels.joined(separator: ",")
+    // config.sh registers the runner from inside the VM, so its exit is GitHub's answer to the registration. It is
+    // given every label, as a just-in-time registration is, so that a label the config removes stays off; it refuses
+    // --no-default-labels without --labels, and sand validate refuses a route left with no label.
+    func configureCommand(config: GitHubProvisionerConfig, host: GitHubHost, runnerName: String, labels: [String]) -> String {
         let url = host.scopeURL(organization: config.organization, repository: config.repository)
         let runnerGroupArgument = config.runnerGroup.map { " --runnergroup \(Self.shellQuote($0))" } ?? ""
-        return "~/actions-runner/config.sh --url \(url) --name \(runnerName) --ephemeral --unattended --replace --labels \(labels)\(runnerGroupArgument)"
+        let labelsArgument = Self.shellQuote(labels.joined(separator: ","))
+        return "~/actions-runner/config.sh --url \(url) --name \(runnerName) --ephemeral --unattended --replace --no-default-labels --labels \(labelsArgument)\(runnerGroupArgument)"
     }
 
     // The runner reads an argument it was not given from the variable ACTIONS_RUNNER_INPUT_<name>.

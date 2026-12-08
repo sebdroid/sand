@@ -1,8 +1,8 @@
 defaults:
   vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-runner:tahoe }, guest: macos }
 runnerTypes:
-  - { name: mac-a, extraLabels: [ios] }
-  - { name: mac-b, extraLabels: [android] }
+  - { name: mac-a, labels: { add: [ios] } }
+  - { name: mac-b, labels: { add: [android] } }
 github:
   - clientId: Iv23liExampleClient0
     privateKeyPath: ~/.config/sand/github-app.pem

@@ -13,13 +13,13 @@ struct GitHubProvisionerHostTests {
             serverUrl: serverUrl
         )
         let host = try GitHubHost(serverUrl: serverUrl)
-        return GitHubProvisioner().configureCommand(config: config, host: host, runnerName: "runner-1-0a1b2")
+        return GitHubProvisioner().configureCommand(config: config, host: host, runnerName: "runner-1-0a1b2", labels: config.labels.resolved(RunnerFacts(platform: "osx-arm64")))
     }
 
     @Test(arguments: [nil, "https://github.com", "https://www.github.com/"])
     func gitHubDotComCommandLineIsUnchanged(_ serverUrl: String?) throws {
-        #expect(try configLine(serverUrl: serverUrl, repository: nil) == "~/actions-runner/config.sh --url https://github.com/org --name runner-1-0a1b2 --ephemeral --unattended --replace --labels sand")
-        #expect(try configLine(serverUrl: serverUrl, repository: "repo") == "~/actions-runner/config.sh --url https://github.com/org/repo --name runner-1-0a1b2 --ephemeral --unattended --replace --labels sand")
+        #expect(try configLine(serverUrl: serverUrl, repository: nil) == "~/actions-runner/config.sh --url https://github.com/org --name runner-1-0a1b2 --ephemeral --unattended --replace --no-default-labels --labels 'self-hosted,macOS,ARM64,sand'")
+        #expect(try configLine(serverUrl: serverUrl, repository: "repo") == "~/actions-runner/config.sh --url https://github.com/org/repo --name runner-1-0a1b2 --ephemeral --unattended --replace --no-default-labels --labels 'self-hosted,macOS,ARM64,sand'")
     }
 
     @Test func gitHubEnterpriseServerRegistersAgainstTheInstance() throws {

@@ -14,7 +14,7 @@ struct OverridesMapTests {
         .deletingLastPathComponent()
         .appendingPathComponent("fixtures/sample_overrides_list_config.yml")
 
-    private static let listNotice = "github work: overrides as a list is deprecated and still read; write overrides: { macos-xcode: [{ organizations: [my-org], warm: 1 }, { organizations: [other-org], repositories: [someone/tool], runnerGroup: macs, idleTimeout: 10m }], ubuntu: { runnerGroup: linux, extraLabels: [big], maxRunners: 2 } } in its place."
+    private static let listNotice = "github work: overrides as a list is deprecated and still read; write overrides: { macos-xcode: [{ organizations: [my-org], warm: 1 }, { organizations: [other-org], repositories: [someone/tool], runnerGroup: macs, idleTimeout: 10m }], ubuntu: { runnerGroup: linux, labels: { add: [big] }, maxRunners: 2 } } in its place."
 
     private let key: String
 
@@ -114,7 +114,7 @@ struct OverridesMapTests {
     @Test func theOwnerExampleGivesTheSameRoutesWrittenEitherWay() throws {
         let list = try load(ownerExampleYAML)
         let notice = try #require(ConfigValidator.deprecationIssues(list).first?.message)
-        #expect(notice == "github work: overrides as a list is deprecated and still read; write overrides: { macos-27: { runnerGroup: macos-27, extraLabels: [xcode-27], maxRunners: 1 }, macos-15: { organizations: [ios], warm: 1 } } in its place.")
+        #expect(notice == "github work: overrides as a list is deprecated and still read; write overrides: { macos-27: { runnerGroup: macos-27, labels: { add: [xcode-27] }, maxRunners: 1 }, macos-15: { organizations: [ios], warm: 1 } } in its place.")
         let map = try load(try Self.written(ownerExampleYAML, notice: notice))
         #expect(try Self.served(list) == Self.served(map))
         #expect(map.routes().filter { $0.source.override != nil }.map(\.label) == ["github work: overrides.macos-27", "github work: overrides.macos-15"])
@@ -161,10 +161,10 @@ struct OverridesMapTests {
     }
 
     @Test func oneMapUnderATypeCoversEveryTargetOfItsEntry() throws {
-        let config = try load(Self.config(" { macos-xcode: { warm: 1, extraLabels: [xcode] } }"))
+        let config = try load(Self.config(" { macos-xcode: { warm: 1, labels: { add: [xcode] } } }"))
         let line = try #require(config.github[0].overrides.first)
         #expect(line.runnerType == "macos-xcode" && line.place == Place.map(key: "macos-xcode", position: nil) && !line.isListForm)
-        #expect(line.warm == 1 && line.extraLabels == ["xcode"] && line.organizations == nil)
+        #expect(line.warm == 1 && line.labels == LabelChange(add: ["xcode"]) && line.organizations == nil)
         let route = try #require(config.routes().first { $0.name == "macos-xcode" })
         #expect(route.label == "github work: overrides.macos-xcode")
         #expect(route.targets == ["my-org", "other-org"] && route.warm == 2 && route.warmEach == 1)
@@ -287,6 +287,16 @@ struct OverridesMapTests {
         #expect(try found("{ warm: 1 }", in: Self.config(" OVERRIDES")).messages == [
             "github work: overrides: warm is a setting, but each key under overrides is a runner type's name; write overrides: { <type>: { warm: 1 } }.",
         ])
+
+        // A setting whose value is a map or a list of maps is no entry for a type of that name either.
+        let labels = try found("{ labels: { add: [x] }, warm: 1 }", in: one)
+        #expect(labels.messages == [
+            "github work: overrides: labels and warm are settings, but each key under overrides is a runner type's name; write overrides: { macos-xcode: { labels: { add: [x] }, warm: 1 } }.",
+        ])
+        #expect(ConfigValidator().validate(labels.config).filter { $0.severity == .error }.map(\.message) == labels.messages)
+        #expect(try found("{ labels: [{ add: [x] }] }", in: one).messages == [
+            "github work: overrides: labels is a setting, but each key under overrides is a runner type's name; write overrides: { macos-xcode: { labels: [{ add: [x] }] } }.",
+        ])
     }
 
     @Test func aListLineWrittenWithoutItsDashNamesItsTypeInTheMapToWrite() throws {
@@ -358,7 +368,7 @@ struct OverridesMapTests {
         ])
         let named = ConfigKeys.issues(yaml: Self.config(" { macos-xcode: { runnerType: macos-xcode, warm: 1 } }"))
         #expect(named == [.init(severity: .error, message: "github work: overrides.macos-xcode: runnerType is the key this entry sits under; leave it out")])
-        #expect(ConfigKeys.issues(yaml: Self.config(" { macos-xcode: { organizations: [my-org], repositories: [], runnerGroup: g, extraLabels: [x], warm: 1, maxRunners: 2, idleTimeout: 2m, registration: jit } }")).isEmpty)
+        #expect(ConfigKeys.issues(yaml: Self.config(" { macos-xcode: { organizations: [my-org], repositories: [], runnerGroup: g, labels: { add: [y], remove: [z], name: false }, extraLabels: [x], warm: 1, maxRunners: 2, idleTimeout: 2m, registration: jit } }")).isEmpty)
     }
 
     // MARK: The list form's notice
