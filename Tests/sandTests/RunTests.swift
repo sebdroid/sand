@@ -339,6 +339,39 @@ struct RunTests {
         #expect(await setup.runners.first?.macOSSlots?.holders() == [])
     }
 
+    // Taking out a target renumbers the warm VMs after it. Each name's records keep the scope its runner registered
+    // in: a slot that now serves another organization removes its old runner through every App's registrations, and
+    // the name no slot uses any more is settled as an earlier name's.
+    @Test func renumberedWarmVMsSettleTheirRecordsThroughTheScopeTheyRegisteredIn() async throws {
+        let s = try Setup()
+        let directory = WarmRecords.directory(stateDirectory: s.stateDirectory)
+        try writeWarmRecord(record("plain-warm1", scope: .organization("acme")), in: directory)
+        try writeWarmRecord(record("plain-warm2", scope: .organization("middle")), in: directory)
+        try writeWarmRecord(record("plain-warm3", scope: .organization("last")), in: directory)
+        let config = try s.config(ConfigYAML.githubWarm("plain", key: "privateKeyPath: KEY").replacingOccurrences(of: "[acme]", with: "[acme, last]"))
+
+        let setup = try await s.make(config)
+
+        #expect(setup.runners.map(\.vmName) == ["plain-warm1", "plain-warm2"])
+        #expect(config.warmRouteRunners().map { $0.config.provisioner.github?.organization } == ["acme", "last"])
+        #expect(setup.recordRegistrations != nil)
+        #expect(setup.orphans.map(\.vm) == ["plain-warm3"])
+        setup.close()
+
+        for (second, shared) in [("middle", true), ("last", false)] {
+            let s = try Setup()
+            let directory = WarmRecords.directory(stateDirectory: s.stateDirectory)
+            try writeWarmRecord(record("plain-warm1", scope: .organization("acme")), in: directory)
+            try writeWarmRecord(record("plain-warm2", scope: .organization(second)), in: directory)
+
+            let setup = try await s.make(try s.config(ConfigYAML.githubWarm("plain", key: "privateKeyPath: KEY").replacingOccurrences(of: "[acme]", with: "[acme, last]")))
+
+            #expect((setup.recordRegistrations != nil) == shared, "plain-warm2 registered in \(second)")
+            #expect(setup.orphans.isEmpty)
+            setup.close()
+        }
+    }
+
     @Test func recordsOfAVMNoSlotHereUsesAreSettledUnlessAnotherProcessHoldsThem() async throws {
         let s = try Setup()
         let directory = WarmRecords.directory(stateDirectory: s.stateDirectory)

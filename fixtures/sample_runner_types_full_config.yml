@@ -1,4 +1,5 @@
-# Every key of host, toolCaches, defaults, runnerTypes, github and script, but a type's warm and runnerGroup (see macos-26).
+# Every key of host, toolCaches, defaults, runnerTypes, github and script, but a type's warm and runnerGroup, which
+# sample_runner_types_type_warm.yml shows.
 
 # The shortest time between two polls of a server's job queue, for servers that do not set their own (default 30s).
 pollInterval: 1m
@@ -109,8 +110,8 @@ runnerTypes:
     extraLabels: [xcode-26]
     maxRunners: 2        # most VMs of this type at once on this Mac, across every server
     idleTimeout: 10m
-    # warm can also go here when one github entry offers the type to one target, and runnerGroup when one entry
-    # offers it, as sample_runner_types_one_target.yml shows. Two entries offer this type, so its overrides line does.
+    # warm and runnerGroup can also go here, for every target the type reaches, as sample_runner_types_type_warm.yml
+    # shows. maxRunners is one cap over all the type's VMs, however many targets it reaches.
   - name: ubuntu
     vm:
       source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }
@@ -149,7 +150,7 @@ github:
         repositories: []
         runnerGroup: macos-26
         extraLabels: [release]
-        warm: 1                      # VMs kept booted and registered; needs exactly one target
+        warm: 1                      # VMs kept booted and registered, for each target the line covers
         maxRunners: 2                # warm VMs included; above warm, the route boots on demand
         idleTimeout: 15m
         registration: jit            # this line's own; token is allowed only where every VM of the line is warm

@@ -231,27 +231,6 @@ extension Config {
         }
     }
 
-    struct TypeReach: Equatable {
-        struct Target: Equatable {
-            let entry: Int
-            let kind: SharedTarget.Kind
-            let name: String
-        }
-
-        let entries: [Int]
-        let targets: [Target]
-
-        // A type's warm keeps VMs for one target, so it has to have exactly one.
-        var takesWarm: Bool {
-            targets.count == 1
-        }
-
-        // A group belongs to the organizations of one server.
-        var takesRunnerGroup: Bool {
-            entries.count == 1 && targets.contains { $0.kind == .organization }
-        }
-    }
-
     static func serves(_ name: String, only: [String]) -> Bool {
         only.isEmpty || only.contains { $0.lowercased() == name.lowercased() }
     }
@@ -283,17 +262,9 @@ extension Config {
         return runnerTypes.indices.filter(offered.contains)
     }
 
-    // Every github entry that offers the type, and each target they list, in github order and then list order. A
-    // target two entries list counts twice, as does one spelled twice in one list.
-    func reach(ofType typeIndex: Int) -> TypeReach {
-        var entries: [Int] = []
-        var targets: [TypeReach.Target] = []
-        for (index, server) in github.enumerated() where offeredTypeIndices(server).contains(typeIndex) {
-            entries.append(index)
-            targets += server.organizations.map { TypeReach.Target(entry: index, kind: .organization, name: $0) }
-            targets += server.repositories.map { TypeReach.Target(entry: index, kind: .repository, name: $0) }
-        }
-        return TypeReach(entries: entries, targets: targets)
+    // Every github entry that offers the type, in github order.
+    func offeringEntries(ofType typeIndex: Int) -> [Int] {
+        github.indices.filter { offeredTypeIndices(github[$0]).contains(typeIndex) }
     }
 
     var scriptTypeIndices: Set<Int> {
