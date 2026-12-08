@@ -60,7 +60,7 @@ A reload refuses a config that has a key sand does not know, wherever the key is
 
 A running config that already has an unknown key, which a start accepts with a warning, refuses every reload, SIGHUP included, until the key is fixed or removed. Restarting the service still starts sand on that config.
 
-sand also asks the program it will restart for its `sand run --help`, and calls the reload off when that help does not list every option on the command line it would pass. An older sand that does not know `--watch-config` would otherwise exit on the option. The launch wrapper of the EC2 setup makes the same test before it passes `--watch-config`. Like a missing tool, this is checked again every minute, so installing a newer sand at the same path lets the reload go ahead.
+sand also asks the program it will restart for its `sand run --help`, and calls the reload off when that help does not list every option on the command line it would pass. An older sand that does not know `--watch-config` would otherwise exit on the option. The launchd job's wrapper makes the same test before it passes `--watch-config`. Like a missing tool, this is checked again every minute, so installing a newer sand at the same path lets the reload go ahead.
 
 ### Keys during a reload
 
@@ -68,7 +68,7 @@ sand reads each key again, from its file or its `privateKeyCommand`, each time i
 
 A changed config that needs no reload still loads the keys in its check. When a key differs from the one in use, sand signs with the new key from then on and logs `loaded a new key from` with the setting that names it and the entry that uses it, without a restart. A request already signed with the old key that GitHub rejects is sent again with the new one, and installation tokens minted with the old key are used until they are due for renewal. So you can pick up a key rotated at the same path, or a new output of `privateKeyCommand`, by changing the config file, for example with a comment, as well as with SIGHUP.
 
-If the key loads during the checks but not when the restarted sand starts, sand exits 78, as any start does that cannot load a key. The drain has already stopped the runners, so no running job is lost, but nothing is served until sand starts again. The launchd job of the headless, signed-in and EC2 setups starts sand again, at most once every 30 seconds, until the key loads.
+If the key loads during the checks but not when the restarted sand starts, sand exits 78, as any start does that cannot load a key. The drain has already stopped the runners, so no running job is lost, but nothing is served until sand starts again. Under the launchd job or the launch agent of the setup guides, launchd starts sand again, at most once every 30 seconds, until the key loads.
 
 Otherwise, sand loads a key again only when GitHub rejects the App's token with a 401, which happens once the key in use has been deleted on GitHub. It then reads the file or runs the command once, retries the request if the key has changed, and does this at most once every five minutes. So a new key that is added to the store while the old one still works is used only after the next change to the config file, SIGHUP or restart.
 
@@ -116,7 +116,7 @@ A warm VM whose guest sand could not tell at the start waits for a free slot whe
 
 ## Runner registration
 
-By default, each VM registers a single-use just-in-time runner, so the VM never gets a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>`, or after the type's `runnerName` when it sets one, and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`. `runnerName` changes only the name, so Macs that share a config can tell their runners apart in GitHub's settings, for example with `@RUNNER_PREFIX@` in it on an EC2 Mac.
+By default, each VM registers a single-use just-in-time runner, so the VM never gets a registration token, and sand removes the runner when it removes the VM. A runner of a type is named `<type>-<5 hex characters>`, or after the type's `runnerName` when it sets one, and carries the labels `self-hosted`, the OS, the architecture, `sand`, the type name and any `extraLabels`. `runnerName` changes only the name, so Macs that share a config can tell their runners apart in GitHub's settings, for example with `@RUNNER_PREFIX@` in it on a Mac set up by the unattended install.
 
 A `github` entry whose routes all keep their VMs warm can set `registration: token` instead. Its VMs then register with `config.sh` and a reusable registration token, and `sand validate` warns about it. A route that boots VMs on demand needs the default, `jit`. An `overrides` line can set `registration` for its own VMs: `token` on a line that keeps every VM warm, with its own `warm` or the type's, so that a runner that registers with a token can sit beside an on-demand type of the same entry and App, or `jit` on a line of an entry set to `token`. The entry's rule then counts only the routes whose line sets no `registration`.
 
@@ -207,7 +207,7 @@ The README's [Agents of other CI systems](../README.md#agents-of-other-ci-system
 
 Each VM of an entry boots from its runner type and runs the type's `preRun`, then the entry's `run` with `/bin/bash -lc` over SSH, then the type's `postRun`. sand then deletes the VM and boots the next one at once. `SAND_VM_NAME` holds the VM's name, such as `buildkite-1`. The type's health check runs while the command runs and stops when it exits. The command's exit already ends the VM, so a check that looks for the agent's process adds nothing and can fail just as a clean run ends. When `defaults` has a check that looks for the Actions runner, give a type made for an agent `echo healthcheck` instead. A server offers the type only when its `offers` lists it, so that a job for `[self-hosted, macOS]` never lands on a VM made for the agent, and `sand validate` notes each such type in an `[info]` line. A type that only script entries use installs no Actions runner, so `sand validate` and `sand doctor` leave it out of their runner cache checks. The type's `extraLabels`, `maxRunners`, `warm`, `runnerGroup` and `idleTimeout` do not apply to script VMs, which never register with GitHub, and the two macOS slots and the `host` limits are the only caps that they share with GitHub VMs. A type whose `vm` takes a tool cache gives its script VMs the clone and the guest step as well.
 
-Every Mac with the same config gives its VMs the same names, so an agent named only after `SAND_VM_NAME` has the same name on every host. Give each Mac's entry a name of its own, or on an EC2 Mac put `@RUNNER_PREFIX@` in it, which the setup replaces with the host's prefix.
+Every Mac with the same config gives its VMs the same names, so an agent named only after `SAND_VM_NAME` has the same name on every host. Give each Mac's entry a name of its own, or on a Mac set up by the unattended install put `@RUNNER_PREFIX@` in it, which the setup replaces with the host's prefix.
 
 ### Failures and backoff
 
