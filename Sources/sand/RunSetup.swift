@@ -353,6 +353,7 @@ struct RunSetup: Sendable {
         if let records, let session, let shared {
             let routes = try ScheduledRoute.routes(config: config, only: only, guest: guest)
             let schedulerLogger = makeLogger("sand.scheduler")
+            let readyImages = ReadyImages()
             var clients: [JobDemandSource] = []
             for (key, credential) in try demandCredentials(config: config, routes: routes, guest: guest) {
                 let name = config.githubLabel(key.githubEntries[0])
@@ -362,6 +363,7 @@ struct RunSetup: Sendable {
                     session: session,
                     auth: try DoctorJobs.appAuth(credential, keys: keys),
                     guest: guest,
+                    notPulled: { readyImages.notPulled($0, detector: guestDetector) },
                     credentials: credentials,
                     holds: holds,
                     clock: .system,
@@ -398,7 +400,8 @@ struct RunSetup: Sendable {
                     logger: makeLogger,
                     sshFiles: sshFiles,
                     toolCachePlacer: plan.servesOnDemand ? toolCachePlacer : nil,
-                    toolCacheAttachment: toolCacheAttachment
+                    toolCacheAttachment: toolCacheAttachment,
+                    readyImages: readyImages
                 ),
                 parks: parks,
                 topLevelPollInterval: .seconds(topLevel),

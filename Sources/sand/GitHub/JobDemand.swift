@@ -65,16 +65,28 @@ struct DemandRoute: Sendable, Equatable {
     let onDemand: Bool
     let entry: Int
     let title: String
-    let labels: [String]
+    // As sand knows them when the queue is read.
+    var labels: [String]
     let organizations: Set<String>
     let repositories: Set<String>
     let runnerGroup: String?
+    // The labels the config decides, set once, so that learning a guest never changes which route a job gets.
+    let preference: Int
+    // While its OS label waits for the pull of its image: the labels it carries once the pull tells each guest.
+    var oncePulled: [GuestOS: [String]] = [:]
+    var image: String? = nil
+    var template = RunnerLabels()
+    var vm: Config.VM? = nil
 
-    static func routes(config: Config, entries: [Int], guest: (Config.VM) -> GuestOS?) -> [DemandRoute] {
-        config.routes(guest: guest).enumerated().compactMap { index, route in
+    static func routes(
+        config: Config, entries: [Int], guest: (Config.VM) -> GuestOS?, notPulled: (Config.VM) -> Bool = { _ in false }
+    ) -> [DemandRoute] {
+        let types = config.resolvedRunnerTypes
+        return config.routes(guest: guest, notPulled: notPulled).enumerated().compactMap { index, route in
             guard entries.contains(route.source.server) else {
                 return nil
             }
+            let vm = types[route.source.type].vm
             return DemandRoute(
                 index: index,
                 typeIndex: route.source.type,
@@ -84,10 +96,41 @@ struct DemandRoute: Sendable, Equatable {
                 labels: route.resolvedLabels,
                 organizations: Set(route.organizations.map { $0.lowercased() }),
                 repositories: Set(route.repositories.map { $0.lowercased() }),
-                runnerGroup: route.runnerGroup
+                runnerGroup: route.runnerGroup,
+                preference: route.labels.configuredCount,
+                oncePulled: route.waitsForPull ? Self.oncePulled(route.labels) : [:],
+                image: vm?.source.resolvedSource,
+                template: route.labels,
+                vm: vm
             )
         }
     }
+
+    // The labels worked out again from what sand knows of the guest now.
+    func refreshed(guest: (Config.VM) -> GuestOS?, notPulled: (Config.VM) -> Bool) -> DemandRoute {
+        guard let vm else {
+            return self
+        }
+        let detected = guest(vm)
+        let waits = detected == nil && notPulled(vm)
+        let labels = template.forRoute(guest: detected)
+        var route = self
+        route.labels = labels.resolved(waits ? .withoutOS : .route(guest: detected))
+        route.oncePulled = waits ? Self.oncePulled(labels) : [:]
+        return route
+    }
+
+    private static func oncePulled(_ labels: RunnerLabels) -> [GuestOS: [String]] {
+        Dictionary(uniqueKeysWithValues: GuestOS.allCases.map { guest in (guest, labels.forRoute(guest: guest).resolved(.route(guest: guest))) })
+    }
+}
+
+// A route a queued job waits for: its OS label is known once its image is pulled.
+struct ImageWaitRoute: Sendable, Equatable {
+    let index: Int
+    let title: String
+    let typeName: String
+    let image: String
 }
 
 enum RunnerScope: Sendable, Hashable, Codable {
@@ -158,6 +201,9 @@ enum UnmatchedReason: Sendable, Equatable {
     case noLabels
     case notATarget
     case noRouteWithLabels([String])
+    // Most preferred route first. held is the job's scope when another route has every label it asks for, but a waited
+    // route comes before it: runners of that other route still serve the job.
+    case waitingForImage(labels: [String], routes: [ImageWaitRoute], held: RunnerScope? = nil)
     case groupDenies(group: String, reason: String)
     case groupUnknown(group: String, reason: String)
 }

@@ -50,10 +50,23 @@ struct GuestOSDetector: Sendable {
         guard let url = configURL(for: vm.source) else {
             return .unreadable(vm.source.resolvedSource)
         }
-        if !FileManager.default.fileExists(atPath: url.resolvingSymlinksInPath().path) {
+        if Self.isMissing(url) {
             return vm.source.type == .oci ? .notPulled : .unreadable(url.path)
         }
         return Self.memoryMb(configAt: url).map { .known($0, from: .image) } ?? .unreadable(url.path)
+    }
+
+    // An OCI image Tart keeps no config.json for, the case memoryMb calls notPulled: only its pull can tell sand the
+    // guest. A local VM or an image name that does not resolve is never waiting for a pull.
+    func notPulled(_ vm: Config.VM) -> Bool {
+        guard vm.source.type == .oci, let url = configURL(for: vm.source) else {
+            return false
+        }
+        return Self.isMissing(url)
+    }
+
+    private static func isMissing(_ url: URL) -> Bool {
+        !FileManager.default.fileExists(atPath: url.resolvingSymlinksInPath().path)
     }
 
     // What `tart set --cpu` gives the clone when cpuCores is set, and otherwise the count the clone keeps from its image.
@@ -180,6 +193,22 @@ struct GuestOSDetector: Sendable {
 
     private static func isPlainComponent(_ component: String) -> Bool {
         !component.isEmpty && component != "." && component != ".." && !component.contains("/")
+    }
+}
+
+// The OCI images sand run holds ready, listed by Tart or pulled by sand itself, whose config.json sand never found where
+// it looks. Such an image never waits for a pull to learn its guest, so its routes keep the OS label a guest sand
+// cannot tell gets.
+final class ReadyImages: Sendable {
+    private let images = Mutex<Set<String>>([])
+
+    func set(_ images: Set<String>) {
+        self.images.withLock { $0 = images }
+    }
+
+    func notPulled(_ vm: Config.VM, detector: GuestOSDetector) -> Bool {
+        let key = Tart.normalizeOCI(vm.source.resolvedSource)
+        return detector.notPulled(vm) && !images.withLock { $0.contains(key) }
     }
 }
 

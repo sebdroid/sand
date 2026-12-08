@@ -20,29 +20,27 @@ enum JobRouting {
             return .unmatched(.notATarget)
         }
         let candidates = covering.filter { hasEveryLabel(of: job, route: $0) }.sorted(by: isPreferred)
-        guard let best = candidates.first else {
-            return .unmatched(.noRouteWithLabels(job.labels))
-        }
-        // Repository runners always register in the default group, so only organization runners are checked.
-        guard case let .organization(organization) = scope else {
-            return .matched(routeIndex: best.index, scope: scope)
-        }
-        let repository = context.repositories[job.repository.lowercased()]
-        let groups = context.groups[organization]
-        let visibilityFailure = context.visibilityFailures[job.repository.lowercased()]
+        let access = groupAccess(job, scope: scope, context: context)
+        let groups = organization(of: scope).flatMap { context.groups[$0] }
+        var taker: DemandRoute?
         var refusal: UnmatchedReason?
-        for route in candidates {
-            let group = groupName(route: route, groups: groups)
-            switch RunnerGroupAccess.access(route: route, organization: organization, repository: repository, groups: groups, visibilityFailure: visibilityFailure) {
+        for route in candidates where taker == nil {
+            switch access(route) {
             case .allowed:
-                return .matched(routeIndex: route.index, scope: scope)
+                taker = route
             case .denied(let reason):
-                refusal = refusal ?? .groupDenies(group: group, reason: reason)
+                refusal = refusal ?? .groupDenies(group: groupName(route: route, groups: groups), reason: reason)
             case .unknown(let reason):
-                refusal = refusal ?? .groupUnknown(group: group, reason: reason)
+                refusal = refusal ?? .groupUnknown(group: groupName(route: route, groups: groups), reason: reason)
             }
         }
-        return .unmatched(refusal ?? .notATarget)
+        if let waiting = waitingForImage(job, covering: covering, held: candidates.isEmpty ? nil : scope, taker: taker, access: access) {
+            return .unmatched(waiting)
+        }
+        if let taker {
+            return .matched(routeIndex: taker.index, scope: scope)
+        }
+        return .unmatched(candidates.isEmpty ? .noRouteWithLabels(job.labels) : refusal ?? .notATarget)
     }
 
     // Every route that could take the job, not only the best one, so a runner of another route counts as supply.
@@ -51,16 +49,26 @@ enum JobRouting {
             return []
         }
         let scope = scope(repository: job.repository, context: context)
-        let candidates = routes(covering: scope, in: context.routes).filter { hasEveryLabel(of: job, route: $0) }
-        guard case let .organization(organization) = scope else {
-            return Set(candidates.map(\.index))
+        let access = groupAccess(job, scope: scope, context: context)
+        return Set(routes(covering: scope, in: context.routes).filter { hasEveryLabel(of: job, route: $0) && access($0) == .allowed }.map(\.index))
+    }
+
+    // Repository runners always register in the default group, so only organization runners are checked.
+    private static func groupAccess(_ job: QueuedJob, scope: RunnerScope, context: DemandContext) -> (DemandRoute) -> GroupAccess {
+        guard let organization = organization(of: scope) else {
+            return { _ in .allowed }
         }
         let repository = context.repositories[job.repository.lowercased()]
         let groups = context.groups[organization]
         let visibilityFailure = context.visibilityFailures[job.repository.lowercased()]
-        return Set(candidates.filter {
-            RunnerGroupAccess.access(route: $0, organization: organization, repository: repository, groups: groups, visibilityFailure: visibilityFailure) == .allowed
-        }.map(\.index))
+        return { RunnerGroupAccess.access(route: $0, organization: organization, repository: repository, groups: groups, visibilityFailure: visibilityFailure) }
+    }
+
+    private static func organization(of scope: RunnerScope) -> String? {
+        guard case let .organization(organization) = scope else {
+            return nil
+        }
+        return organization
     }
 
     static func owner(of repository: String) -> String {
@@ -77,14 +85,44 @@ enum JobRouting {
     }
 
     static func hasEveryLabel(of job: QueuedJob, route: DemandRoute) -> Bool {
-        let offered = Set(route.labels.map { $0.lowercased() })
+        hasEveryLabel(of: job, in: route.labels)
+    }
+
+    private static func hasEveryLabel(of job: QueuedJob, in labels: [String]) -> Bool {
+        let offered = Set(labels.map { $0.lowercased() })
         return job.labels.allSatisfy { offered.contains($0.lowercased()) }
     }
 
-    // A type that two entries list on one target ties on labels and type. The route that boots on demand wins, since
-    // the other entry's idle runners still serve the job, and its busy ones would leave the job waiting.
+    // A route whose OS label waits for its image's pull may take the job once the pull tells its guest. When no route
+    // takes the job now, the job waits for any such route its runner group does not refuse. Otherwise it waits only for
+    // such a route that comes before the one that takes it now, that its group takes, and that took it before sand
+    // waited for pulls, when a guest it could not tell counted as macOS: so a pull never moves a job to another route.
+    private static func waitingForImage(
+        _ job: QueuedJob, covering: [DemandRoute], held: RunnerScope?, taker: DemandRoute?, access: (DemandRoute) -> GroupAccess
+    ) -> UnmatchedReason? {
+        let waiting = covering.filter { route in
+            guard !hasEveryLabel(of: job, route: route) else {
+                return false
+            }
+            guard let taker else {
+                if case .denied = access(route) {
+                    return false
+                }
+                return route.oncePulled.values.contains { hasEveryLabel(of: job, in: $0) }
+            }
+            return isPreferred(route, taker) && access(route) == .allowed && hasEveryLabel(of: job, in: route.oncePulled[.macos] ?? [])
+        }
+        let waited = waiting.sorted(by: isPreferred).compactMap { route in
+            route.image.map { ImageWaitRoute(index: route.index, title: route.title, typeName: route.template.typeName ?? route.title, image: $0) }
+        }
+        return waited.isEmpty ? nil : .waitingForImage(labels: job.labels, routes: waited, held: held)
+    }
+
+    // The labels the config decides count, never the OS label. A type that two entries list on one target ties on
+    // labels and type. The route that boots on demand wins, since the other entry's idle runners still serve the job,
+    // and its busy ones would leave the job waiting.
     private static func isPreferred(_ lhs: DemandRoute, _ rhs: DemandRoute) -> Bool {
-        (lhs.labels.count, lhs.typeIndex, lhs.onDemand ? 0 : 1, lhs.index) < (rhs.labels.count, rhs.typeIndex, rhs.onDemand ? 0 : 1, rhs.index)
+        (lhs.preference, lhs.typeIndex, lhs.onDemand ? 0 : 1, lhs.index) < (rhs.preference, rhs.typeIndex, rhs.onDemand ? 0 : 1, rhs.index)
     }
 
     private static func groupName(route: DemandRoute, groups: OrganizationGroups?) -> String {

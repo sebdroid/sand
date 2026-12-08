@@ -52,6 +52,28 @@ import Testing
         #expect(RunnerFacts.route(guest: nil) == RunnerFacts(os: .macos, architecture: "ARM64"))
     }
 
+    @Test func aRouteWaitingForItsPullCarriesEveryLabelButTheOS() {
+        let labels = RunnerLabels(typeName: "box", changes: [LabelChange(add: ["docker", "macOS"])], routeFacts: .route(guest: nil))
+        #expect(labels.resolved(.withoutOS) == ["self-hosted", "ARM64", "sand", "box", "docker"])
+        #expect(RunnerFacts.withoutOS == RunnerFacts(os: nil, architecture: "ARM64"))
+    }
+
+    // Route preference counts what the config decides, so it is the same whatever the guest turns out to be, and one
+    // less than the route's labels unless a level removes the OS label.
+    @Test func theConfiguredCountLeavesOutTheOSLabel() {
+        let guests: [GuestOS?] = [.macos, .linux, nil]
+        for guest in guests {
+            let labels = RunnerLabels(typeName: "mac", changes: [LabelChange(add: ["xcode"])], routeFacts: .route(guest: guest))
+            #expect(labels.configuredCount == 5)
+            #expect(labels.resolved(.route(guest: guest)).count == 6)
+        }
+        #expect(RunnerLabels(typeName: "mac", changes: [LabelChange(name: false)], routeFacts: .route(guest: .macos)).configuredCount == 3)
+        #expect(RunnerLabels(typeName: "mac", changes: [LabelChange(remove: ["sand"])], routeFacts: .route(guest: .macos)).configuredCount == 3)
+        let osRemoved = RunnerLabels(typeName: "mac", changes: [LabelChange(remove: ["macOS"])], routeFacts: .route(guest: .macos))
+        #expect(osRemoved.configuredCount == 4)
+        #expect(osRemoved.resolved(.route(guest: .macos)).count == 4)
+    }
+
     @Test func aLabelThatRepeatsAnEarlierOneIgnoringCaseIsDroppedAndTheFirstSpellingStays() {
         let labels = RunnerLabels(typeName: "Fast", changes: [LabelChange(add: ["FAST", "Sand", "arm64", "MACOS", "linux", "Self-Hosted", "fast"])])
         #expect(labels.resolved(.route(guest: .macos)) == ["self-hosted", "macOS", "ARM64", "sand", "Fast", "linux"])

@@ -23,6 +23,9 @@ struct RunnerFacts: Equatable, Sendable {
         RunnerFacts(platform: RunnerRoute.platform(guest))
     }
 
+    // A route whose image is not pulled yet: every label but the OS label.
+    static let withoutOS = RunnerFacts(os: nil, architecture: RunnerFacts.route(guest: nil).architecture)
+
     // What config.sh adds itself without --no-default-labels.
     var defaultLabels: [String] {
         ["self-hosted"] + [osLabel, architecture].compactMap { $0 }
@@ -113,6 +116,17 @@ struct RunnerLabels: Equatable, Sendable {
     // The most specific level that sets name decides.
     var keepsName: Bool {
         changes.last { $0.name != nil }?.name ?? true
+    }
+
+    // The same levels for a route of this guest, as Config.routes builds it once the guest is known.
+    func forRoute(guest: GuestOS?) -> RunnerLabels {
+        RunnerLabels(typeName: typeName, changes: changes, routeFacts: .route(guest: guest))
+    }
+
+    // The labels the config decides, never the OS label, so that learning a guest never changes which route a job
+    // gets. It is one less than the route's labels unless a level removes the OS label.
+    var configuredCount: Int {
+        resolved(.withoutOS).count
     }
 
     func resolved(_ facts: RunnerFacts) -> [String] {
