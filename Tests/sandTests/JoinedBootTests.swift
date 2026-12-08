@@ -326,7 +326,7 @@ private struct JoinedHarness {
             lifecycle: lifecycle(config, control: control),
             provisioner: GitHubProvisioner(),
             registrations: FakeRegistrations(log: EventLog()),
-            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, extraLabels: []),
+            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, labels: RunnerLabels()),
             events: events
         )
     }
@@ -665,7 +665,7 @@ struct JoinedBootTests {
         let config = Config.RunnerConfig(
             name: j.vm,
             vm: j.vmConfig(.required),
-            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: j.vm, extraLabels: nil)),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: j.vm)),
             preRun: "echo pre",
             postRun: nil,
             stopAfter: nil,
@@ -943,7 +943,7 @@ struct JoinedBootTests {
                 guest: "macos",
                 toolCache: .handMade(image)
             ),
-            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot")),
             preRun: nil,
             postRun: nil,
             stopAfter: 1,

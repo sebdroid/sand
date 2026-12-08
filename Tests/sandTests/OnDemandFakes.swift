@@ -325,7 +325,7 @@ final class OnDemandFixture: Sendable {
 
         let logger = Logger(label: "test", minimumLevel: logSink == nil ? .critical : .info, sink: logSink)
         let tart = Tart(processRunner: host, logger: logger)
-        let provisioner = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: "macos-27", extraLabels: ["macos-27"])
+        let provisioner = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: "macos-27", labels: RunnerLabels(typeName: "macos-27"))
         let config = Config.RunnerConfig(
             name: Self.vm,
             vm: Config.VM(
@@ -400,7 +400,7 @@ final class OnDemandFixture: Sendable {
             lifecycle: lifecycle,
             provisioner: GitHubProvisioner(),
             registrations: registrations,
-            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: scope, runnerGroup: nil, nameBase: "macos-27", extraLabels: ["macos-27"]),
+            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: scope, runnerGroup: nil, nameBase: "macos-27", labels: RunnerLabels(typeName: "macos-27")),
             events: tracker
         )
     }

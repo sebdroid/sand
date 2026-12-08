@@ -84,7 +84,7 @@ extension ConfigValidator {
                 if !Self.isPlainName(name) {
                     typeIssues.append(.init(severity: .error, message: "name may only contain letters, digits, '-', '_' and '.', since it becomes a runner label and part of VM names."))
                 }
-                if let builtIn = Self.builtInLabels.first(where: { $0.lowercased() == name.lowercased() }) {
+                if let builtIn = RunnerLabels.builtInNames.first(where: { $0.lowercased() == name.lowercased() }) {
                     typeIssues.append(.init(
                         severity: .warning,
                         message: "name is the label \(builtIn), which sand gives runners itself, so a job cannot ask for this type by its name; rename it."
@@ -435,8 +435,6 @@ extension ConfigValidator {
         }
         return issues
     }
-
-    private static let builtInLabels = ["self-hosted", "macOS", "Linux", "ARM64", "sand"]
 
     static func isPlainName(_ name: String) -> Bool {
         name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }

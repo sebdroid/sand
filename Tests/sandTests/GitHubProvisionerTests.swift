@@ -15,7 +15,7 @@ struct GitHubProvisionerTests {
             repository: repository,
             privateKeyPath: "/tmp/key.pem",
             runnerName: "runner-1",
-            extraLabels: extraLabels,
+            labels: RunnerLabels(extraLabels: extraLabels ?? []),
             runnerGroup: runnerGroup
         )
     }

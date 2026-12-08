@@ -528,7 +528,7 @@ struct RunnerShareTests {
                 ssh: .standard,
                 guest: "macos"
             ),
-            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot")),
             preRun: nil,
             postRun: nil,
             stopAfter: 1,

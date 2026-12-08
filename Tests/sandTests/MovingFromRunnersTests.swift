@@ -133,8 +133,8 @@ struct MovingFromRunnersTests {
     }
 
     // GitHub compares labels ignoring case, and registration drops a label that repeats one before it.
-    static func labels(_ extras: [String]?, vm: Config.VM) -> Set<String> {
-        Set(GitHubProvisioner.labels(platform: RunnerRoute.platform(vm.guestOverride), extraLabels: extras).map { $0.lowercased() })
+    static func labels(_ labels: RunnerLabels, vm: Config.VM) -> Set<String> {
+        Set(labels.resolved(.route(guest: vm.guestOverride)).map { $0.lowercased() })
     }
 
     static func actionsRunners(_ config: Config) throws -> [ActionsRunner] {
@@ -147,14 +147,14 @@ struct MovingFromRunnersTests {
             return ActionsRunner(
                 warm: true, server: github.serverUrl ?? "https://github.com", app: github.app,
                 targets: [github.repository.map { "\(github.organization)/\($0)" } ?? github.organization].map { $0.lowercased() },
-                runnerGroup: github.runnerGroup, labels: labels(github.extraLabels, vm: loop.config.vm), typeName: typeName, source: loop.config.vm.source,
+                runnerGroup: github.runnerGroup, labels: labels(github.labels, vm: loop.config.vm), typeName: typeName, source: loop.config.vm.source,
                 registration: github.resolvedRegistration, runnerName: github.runnerName, room: nil, idleTimeout: nil
             )
         }
         let onDemand = try ScheduledRoute.routes(config: config).filter(\.onDemand).map { route in
             ActionsRunner(
                 warm: false, server: route.apiURL, app: route.app, targets: routes[route.index].targets.map { $0.lowercased() }.sorted(),
-                runnerGroup: route.runnerGroup, labels: labels(route.extraLabels, vm: route.runnerConfig.vm), typeName: route.typeName, source: route.source,
+                runnerGroup: route.runnerGroup, labels: labels(route.labels, vm: route.runnerConfig.vm), typeName: route.typeName, source: route.source,
                 registration: route.runnerConfig.provisioner.github?.resolvedRegistration ?? .jit, runnerName: route.nameBase,
                 room: [route.maxRunners, route.typeMaxRunners, route.serverMaxRunners].compactMap { $0 }.min().map { $0 - route.warm }, idleTimeout: route.idleTimeout
             )

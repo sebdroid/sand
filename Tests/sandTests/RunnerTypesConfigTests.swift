@@ -139,9 +139,9 @@ struct RunnerTypesConfigTests {
             "work macos-15 ios group=macos warm=1 max=1",
             "work ubuntu ios,platform group=macos warm=0 max=-",
         ])
-        #expect(routes[3].labels == ["self-hosted", "macOS", "ARM64", "sand", "macos-27", "xcode-27"])
+        #expect(routes[3].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "macos-27", "xcode-27"])
         #expect(routes[3].label == "github work: overrides[0] (macos-27)")
-        #expect(routes[2].labels == ["self-hosted", "Linux", "ARM64", "sand", "ubuntu"])
+        #expect(routes[2].resolvedLabels == ["self-hosted", "Linux", "ARM64", "sand", "ubuntu"])
         #expect(routes[2].typeMaxRunners == 4)
         #expect(routes[2].label == "github github.com: ubuntu")
         #expect(routes.filter { !$0.isOnDemand }.map(\.label) == ["github work: overrides[1] (macos-15)"])
@@ -169,8 +169,8 @@ struct RunnerTypesConfigTests {
         """
         let routes = try load(yaml).routes()
         #expect(routes.map(\.targets) == [["acme"], ["acme/app"]])
-        #expect(routes[0].labels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office"])
-        #expect(routes[1].labels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office", "release"])
+        #expect(routes[0].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office"])
+        #expect(routes[1].resolvedLabels == ["self-hosted", "macOS", "ARM64", "sand", "mac", "xcode", "big", "office", "release"])
         #expect(routes.map(\.idleTimeout) == ["7m", "3m"])
         #expect(routes.map(\.serverMaxRunners) == [3, 3])
     }
@@ -184,7 +184,7 @@ struct RunnerTypesConfigTests {
           - { appId: 1, privateKeyPath: /k.pem, organizations: [acme] }
         """
         let routes = try load(yaml).routes { _ in .linux }
-        #expect(routes.first?.labels == ["self-hosted", "Linux", "ARM64", "sand", "box"])
+        #expect(routes.first?.resolvedLabels == ["self-hosted", "Linux", "ARM64", "sand", "box"])
         #expect(routes.first?.guest == .linux)
     }
 
@@ -229,7 +229,7 @@ struct RunnerTypesConfigTests {
         #expect(scheduled.map(\.typeName) == ["mac", "box", "mac", "box"])
         #expect(scheduled.map(\.nameBase) == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
         #expect(scheduled.map { $0.runnerConfig.provisioner.github?.runnerName } == ["ec2-1-mac", "box", "ec2-1-mac", "box"])
-        #expect(config.routes().allSatisfy { $0.labels.contains($0.name) && !$0.labels.contains("ec2-1-mac") })
+        #expect(config.routes().allSatisfy { $0.resolvedLabels.contains($0.name) && !$0.resolvedLabels.contains("ec2-1-mac") })
     }
 
     @Test func aLinesRegistrationReplacesTheEntrysForItsVMs() throws {

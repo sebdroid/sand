@@ -35,7 +35,7 @@ struct OnDemandRegistration: Sendable {
     let scope: RunnerScope
     let runnerGroup: String?
     let nameBase: String
-    let extraLabels: [String]
+    let labels: RunnerLabels
 }
 
 enum OnDemandRunnerError: LocalizedError, CustomStringConvertible {
@@ -139,7 +139,7 @@ struct OnDemandRunner: Sendable {
     }
 
     private func register(platform: String) async -> JITRunner? {
-        let labels = GitHubProvisioner.labels(platform: platform, extraLabels: registration.extraLabels)
+        let labels = registration.labels.resolved(RunnerFacts(platform: platform))
         while true {
             let name = GitHubProvisioner.uniqueRunnerName(base: registration.nameBase)
             guard await events.registering(name: name) else {
