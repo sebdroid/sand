@@ -131,7 +131,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 The Quick start runs sand in a Terminal window. To keep it running, set it up in one of these ways:
 
 - [A user of its own](#a-user-of-its-own), then [Start at boot](#start-at-boot): sand starts at boot as an account that only sand uses, whether or not anyone signs in. [docs/headless-mac.md](docs/headless-mac.md) has what comes after: logs, reload, stop, drain, upgrade and uninstall.
-- [Start when you sign in](#start-when-you-sign-in): sand runs as you while you are signed in.
+- [Start when you sign in](#start-when-you-sign-in): sand runs as you while you are signed in. [docs/signed-in-mac.md](docs/signed-in-mac.md) has what comes after: status, logs, stop, drain, reload, upgrade, sign out and uninstall.
 - [Unattended install](#unattended-install): an EC2 Mac sets itself up from its user data at its first boot.
 
 Two pages add to any of these: a key store for the GitHub App key, which the [Loading the key from a key store](#loading-the-key-from-a-key-store) section sets up, and _Hardening a sand host_, which the warning at the top links.
@@ -238,7 +238,67 @@ To try it, run a workflow with a job that asks for `runs-on: [self-hosted, macos
 
 ### Start when you sign in
 
-To have sand start when you sign in and stop when you sign out, do Install and the Quick start, then follow [docs/signed-in-mac.md](docs/signed-in-mac.md).
+This starts sand as you when you sign in, with a launch agent. Your own sign-in unlocks your login keychain, which Tart needs, so this route needs no launch script, and the account can be one that is also used for other things. sand runs only while you are signed in: it stops when you sign out, and after a restart it waits until you sign in again.
+
+Do these steps in Terminal at the Mac's screen, signed in as the account that runs sand, after [Install](#install) and the [Quick start](#quick-start). If a runner type sets `vm.run.softnet`, install Softnet first, as under [Softnet](#softnet).
+
+Check that no other sand is set up to start on this Mac. This must report both files missing:
+
+```sh
+ls /Library/LaunchDaemons/dev.sand.runner.plist /Library/LaunchAgents/dev.sand.runner.plist
+```
+
+If either file exists, remove that setup first, as under [An older setup on this Mac](docs/signed-in-mac.md#an-older-setup-on-this-mac). If the Quick start's `sand run` still runs in a Terminal window, stop it with Control-C, because while it runs, the agent's sand exits at once and launchd starts it again every 30 seconds.
+
+Download the agent's file into your home:
+
+```sh
+cd ~
+curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/signed-in-mac/dev.sand.agent.plist
+```
+
+Open `~/dev.sand.agent.plist` in a text editor and put your short user name, which `id -un` prints, in place of every `@USER@`, the one in its first comment too. After the install by hand, also put `/usr/local/bin/sand` in place of `/opt/homebrew/bin/sand`. If your home folder is not in `/Users`, the first comment says what to write.
+
+Then check it. The first line must print `0`, the second the same as `command -v sand`, the third your home folder, such as `/Users/you`, and the fourth must end in `OK`:
+
+```sh
+grep -c @USER@ ~/dev.sand.agent.plist
+plutil -extract ProgramArguments.0 raw ~/dev.sand.agent.plist
+plutil -extract WorkingDirectory raw ~/dev.sand.agent.plist
+plutil -lint ~/dev.sand.agent.plist
+```
+
+If you set up this agent before, stop it first, as under [Stop](docs/signed-in-mac.md#stop). Put the file in your launch agents folder and load it, which starts sand, now and at every sign-in:
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+mv ~/dev.sand.agent.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sand.agent.plist
+```
+
+macOS may tell you that a background item was added. If sand is listed under System Settings > General > Login Items & Extensions, leave it turned on.
+
+Check that it started:
+
+```sh
+launchctl print gui/$(id -u)/dev.sand.agent | grep -E 'state =|last exit code'
+tail -n 20 ~/Library/Logs/sand-launchd.log
+grep 'running config /' ~/Library/Logs/sand.log | tail -n 1
+```
+
+A healthy agent shows `state = running` and `last exit code = (never exited)`, its `sand-launchd.log` is empty or repeats no line, and `sand.log` names the config that sand runs. If sand does not run:
+
+- A `@USER@` or a wrong path left in the agent's file makes the agent load but never start. Take it out with `launchctl bootout gui/$(id -u)/dev.sand.agent`, fix the file in `~/Library/LaunchAgents`, and run the `launchctl bootstrap` line again.
+- A warning in `sand.log` that starts with `SSH not ready after` can mean that macOS keeps sand off the local network, as under [The local network question](docs/signed-in-mac.md#the-local-network-question).
+- Otherwise, `tail -n 20 ~/Library/Logs/sand.log` shows what sand itself says.
+
+Then check the host. If `sand.log` names `sand.yml` in your home folder, which an older setup may have left, sand runs that file, so put `~/sand.yml` in place of `~/.config/sand/config.yml`:
+
+```sh
+sand doctor --config ~/.config/sand/config.yml
+```
+
+With no error, it prints a line that starts with `Your system is ready to run sand`. To try it, run a workflow with a job that asks for `runs-on: [self-hosted, macos-26]`.
 
 ### Unattended install
 
@@ -936,7 +996,7 @@ A Mac that boots more than about 253 VMs a day runs out of addresses for them, s
 
 ## Example files
 
-These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The launchd job's plist runs once you put in the run user, the launch agent's once its page's sed line fills it, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
+These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The launchd job's plist runs once you put in the run user, the launch agent's once you put in your user name, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
 
 | File | What it is | Used on |
 | --- | --- | --- |
@@ -950,7 +1010,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
 | `fixtures/moving-from-runners/` | Each kind of entry of the older form beside the same setup in runner types | `docs/moving-from-runners.md` |
-| `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
+| `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | Start when you sign in, above, and `docs/signed-in-mac.md` |
 | `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | Start at boot, above, and `docs/headless-mac.md` |
 | `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |
 | `docs/ec2-mac/user-data.sh` | User data for an EC2 Mac's first boot | `docs/ec2-mac.md` |

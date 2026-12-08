@@ -1,30 +1,40 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  sand's launch agent. It starts sand when this user signs in at the Mac's screen, runs it as this user, and stops
+  it when they sign out. Their own sign-in unlocks their login keychain, which Tart needs.
+
+  Replace @USER@ with the short name of the user who signs in and runs sand, everywhere in this file. If that user's
+  home folder is not in /Users, write the whole home folder wherever a path below starts with /Users/.
+-->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>dev.sand.agent</string>
+	<!-- sand where Homebrew links it. After the install by hand, write /usr/local/bin/sand in its place. -->
 	<key>ProgramArguments</key>
 	<array>
-		<string>@SAND@</string>
+		<string>/opt/homebrew/bin/sand</string>
 		<string>run</string>
-		<string>@WATCH_CONFIG@</string>
-		<string>--config</string>
-		<string>@CONFIG@</string>
+		<string>--watch-config</string>
 	</array>
+	<!-- Only in a session at the Mac's screen, not in one over SSH. -->
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
+	<!-- With no config named above, sand runs sand.yml here if it is there, otherwise .config/sand/config.yml. -->
 	<key>WorkingDirectory</key>
-	<string>@HOME@</string>
+	<string>/Users/@USER@</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
-		<string>@HOME@</string>
+		<string>/Users/@USER@</string>
+		<!-- /usr/local/bin comes before /opt/homebrew/bin, so Tart runs the softnet there, which has the setuid bit, and not Homebrew's. -->
 		<key>PATH</key>
-		<string>@HOME@/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>/Users/@USER@/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>SAND_LOG_FILE</key>
-		<string>@HOME@/Library/Logs/sand.log</string>
+		<string>/Users/@USER@/Library/Logs/sand.log</string>
 	</dict>
+	<!-- launchd starts sand at every sign-in, and again when it exits with an error, at most once every 30 seconds. -->
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -34,13 +44,16 @@
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
+	<!-- launchd does not throttle the CPU and disk of sand and its VMs. -->
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<!-- sand gets 60 seconds to stop its VMs before launchd ends it. -->
 	<key>ExitTimeOut</key>
 	<integer>60</integer>
+	<!-- What sand prints before its log is open, such as a config it cannot load. -->
 	<key>StandardOutPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 </dict>
 </plist>
