@@ -137,8 +137,7 @@ final class ScriptLoop: Sendable {
     }
 
     func session(_ number: Int) async throws -> FakeListener {
-        try await waitUntil("script session \(number)") { self.sessions.count >= number }
-        return sessions.session(number)
+        try await sessions.session(number)
     }
 
     func phase(_ phase: WarmDrainHandle.Phase) async throws {

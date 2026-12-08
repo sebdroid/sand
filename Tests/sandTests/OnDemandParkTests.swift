@@ -154,7 +154,7 @@ struct OnDemandParkTests {
         await f.scheduler.step()
         try await failVMs(f, backoffs: [10, 20])
         try await f.waitFor("run.sh") { f.sessions.count == 1 }
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(Self.od1, "busy")
 
         #expect(await parks.failed(Self.type, vm: "macos-27-od2", error: "boot: the VM got no IP address") == nil)
@@ -198,7 +198,7 @@ struct OnDemandParkTests {
         await f.scheduler.step()
         for (number, seconds) in [10, 20, 40].enumerated() {
             try await f.waitFor("run.sh session \(number + 1)") { f.sessions.count == number + 1 }
-            f.sessions.session(number + 1).end(exitCode: 1)
+            try await f.sessions.session(number + 1).end(exitCode: 1)
             try await f.waitFor("failure \(number + 1)") { await f.scheduler.typeBackoffs[Self.typeKey]?.failures == number + 1 }
             try await f.waitForPhase(Self.od1, nil)
             try await f.advance(.seconds(seconds))
@@ -276,7 +276,7 @@ struct OnDemandParkTests {
 
         await f.scheduler.step()
         try await f.listen(session: 1, vm: Self.od1)
-        f.sessions.session(1).end(exitCode: 1)
+        try await f.sessions.session(1).end(exitCode: 1)
         try await f.waitForPhase(Self.od1, nil)
 
         #expect(await f.scheduler.typeBackoffs[Self.typeKey]?.failures == 1)

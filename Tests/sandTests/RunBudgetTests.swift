@@ -102,7 +102,7 @@ struct RunBudgetTests {
         try await waitUntil("the other slot to be free") { await slots.holders().count == 1 }
         #expect(loops[1 - running].host.callCount("tart clone") == 0)
 
-        loops[running].sessions.session(1).end(exitCode: 0)
+        try await loops[running].sessions.session(1).end(exitCode: 0)
         try await waitUntil("the last loop to end") { ended.allSatisfy(\.isOpen) }
         #expect(await budget.finished == 1)
         #expect(await slots.holders().isEmpty)
