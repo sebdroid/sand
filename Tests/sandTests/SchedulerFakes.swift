@@ -120,9 +120,10 @@ final class Sessions: Sendable {
         return listener.handle(lines)
     }
 
-    /// The nth session, counted from 1.
-    func session(_ number: Int) -> FakeListener {
-        listeners.withLock { $0[number - 1] }
+    /// The nth session, counted from 1, once it has started.
+    func session(_ number: Int, sourceLocation: SourceLocation = #_sourceLocation) async throws -> FakeListener {
+        try await waitUntil("session \(number) to start", sourceLocation: sourceLocation) { self.count >= number }
+        return listeners.withLock { $0[number - 1] }
     }
 }
 
@@ -352,7 +353,7 @@ final class SchedulerFixture: Sendable {
     /// Waits for the nth run.sh session and prints Listening for Jobs on it.
     func listen(session number: Int, vm: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         try await waitFor("run.sh session \(number)", sourceLocation: sourceLocation) { self.sessions.count >= number }
-        sessions.session(number).print("√ Listening for Jobs")
+        try await sessions.session(number).print("√ Listening for Jobs")
         try await waitForPhase(vm, "listening", sourceLocation: sourceLocation)
     }
 
