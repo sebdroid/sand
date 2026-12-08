@@ -555,7 +555,7 @@ private struct Pacing {
         let route = routes[index]
         var notes: [String] = []
         let labels = BootDelayKey(routeIndex: index, labels: job.job.labels).labels
-        if let delay = state.bootDelays.first(where: { $0.route == route.label && $0.labels == labels && $0.until > now }) {
+        if let delay = state.bootDelays.first(where: { $0.belongs(toRouteLabelled: route.label, identity: route.identity) && $0.labels == labels && $0.until > now }) {
             notes.append("boot delayed until \(DoctorJobs.clockTime(delay.until)) (\(delay.wasted) wasted boots)")
         }
         if let backoff = active(PacingKey.type(route.name), now: now) {

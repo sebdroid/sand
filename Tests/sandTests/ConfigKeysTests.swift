@@ -75,6 +75,18 @@ struct ConfigKeysTests {
         ])
     }
 
+    @Test func aRunnerTypeTakesWarmAndRunnerGroupButDefaultsDoesNot() throws {
+        let yaml = """
+        defaults:
+          warm: 1
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1, runnerGroup: macos }
+        """
+        #expect(try issues(yaml) == [
+            .init(severity: .error, message: "defaults: unknown key 'warm'."),
+        ])
+    }
+
     @Test func anOverridesLinesRegistrationIsAKnownKey() throws {
         let yaml = """
         github:

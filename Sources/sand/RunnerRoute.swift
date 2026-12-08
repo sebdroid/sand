@@ -18,6 +18,8 @@ struct RunnerRoute: Sendable, Equatable {
     let labels: RunnerLabels
     let guest: GuestOS?
     let warm: Int
+    // warm is the type's own, so the type has this one route.
+    let warmFromType: Bool
     let maxRunners: Int?
     let typeMaxRunners: Int?
     let serverMaxRunners: Int?
@@ -29,6 +31,13 @@ struct RunnerRoute: Sendable, Equatable {
 
     var title: String {
         "\(name) on \(server) (\(targets.joined(separator: ", ")))"
+    }
+
+    // The label names the overrides line, so it changes when lines are added, moved or removed, or when warm moves
+    // between a line and the type. A config has one route per server, type and targets, and those do not change then.
+    var identity: String {
+        let targets = organizations.map { "organization \($0)" } + repositories.map { "repository \($0)" }
+        return ([server, name] + targets.map { $0.lowercased() }.sorted()).joined(separator: ", ").lowercased()
     }
 
     var resolvedLabels: [String] {
@@ -56,11 +65,18 @@ private struct TypeOffer {
     let serverIndex: Int
     let serverName: String
     let serverLabel: String
+    // The type's warm and runnerGroup where its reach lets them apply, else nil.
+    let typeWarm: Int?
+    let typeRunnerGroup: String?
 
     @inline(never)
     func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
         let line = override.map { server.overrides[$0] }
-        let warm = line?.warm ?? 0
+        let warm = line?.warm ?? typeWarm ?? 0
+        let warmFromType = line?.warm == nil && warm > 0
+        // A line's cap defaults to its own warm. The type's warm takes the type's cap, since the type has this one route.
+        let warmCap = warmFromType ? type.maxRunners ?? warm : warm
+        let maxRunners = line?.maxRunners ?? (warm > 0 ? warmCap : nil)
         return RunnerRoute(
             source: .init(type: typeIndex, server: serverIndex, override: override),
             label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
@@ -68,7 +84,7 @@ private struct TypeOffer {
             server: serverName,
             organizations: organizations,
             repositories: repositories,
-            runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? server.runnerGroup,
+            runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? typeRunnerGroup ?? server.runnerGroup,
             labels: RunnerLabels(
                 typeName: type.name,
                 extraLabels: type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? []),
@@ -76,7 +92,8 @@ private struct TypeOffer {
             ),
             guest: guest,
             warm: warm,
-            maxRunners: line?.maxRunners ?? (warm > 0 ? warm : nil),
+            warmFromType: warmFromType,
+            maxRunners: maxRunners,
             typeMaxRunners: type.maxRunners,
             serverMaxRunners: server.maxRunners,
             idleTimeout: line?.idleTimeout ?? type.idleTimeout
@@ -87,6 +104,7 @@ private struct TypeOffer {
 extension Config {
     func routes(guest: (VM) -> GuestOS? = { $0.guestOverride }) -> [RunnerRoute] {
         let types = resolvedRunnerTypes
+        let reaches = types.indices.map(reach(ofType:))
         var routes: [RunnerRoute] = []
         for (serverIndex, server) in github.enumerated() {
             let serverName = server.resolvedName ?? "github[\(serverIndex)]"
@@ -95,7 +113,9 @@ extension Config {
                 let type = types[typeIndex]
                 let offer = TypeOffer(
                     type: type, typeIndex: typeIndex, guest: type.vm.flatMap(guest),
-                    server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel
+                    server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel,
+                    typeWarm: reaches[typeIndex].takesWarm ? type.warm : nil,
+                    typeRunnerGroup: reaches[typeIndex].takesRunnerGroup ? type.runnerGroup : nil
                 )
                 let lines = server.overrides.indices.filter { runnerTypeIndex(named: server.overrides[$0].runnerType) == typeIndex }
                 let covered = lines.map {

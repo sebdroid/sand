@@ -104,6 +104,8 @@ indirect enum ConfigKeys: Sendable {
         "healthCheck": healthCheck,
         "extraLabels": .value,
         "maxRunners": .value,
+        "warm": .value,
+        "runnerGroup": .value,
         "idleTimeout": .value,
         "stopAfter": .value,
         "parkAfter": .value,

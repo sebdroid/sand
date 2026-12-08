@@ -205,7 +205,8 @@ enum RouteTable {
     }
 
     private static func caps(_ route: RunnerRoute) -> String {
-        let caps = [route.maxRunners.map(String.init), route.typeMaxRunners.map { "type \($0)" }, route.serverMaxRunners.map { "server \($0)" }].compactMap { $0 }
+        let typeMaxRunners = route.warmFromType && route.typeMaxRunners == route.maxRunners ? nil : route.typeMaxRunners
+        let caps = [route.maxRunners.map(String.init), typeMaxRunners.map { "type \($0)" }, route.serverMaxRunners.map { "server \($0)" }].compactMap { $0 }
         return caps.isEmpty ? "-" : caps.joined(separator: ", ")
     }
 

@@ -392,6 +392,248 @@ struct RunnerTypesValidatorTests {
         #expect(plain.contains("github work: registration: token needs every route here to be warm, but macos-26 boots on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for it."))
     }
 
+    // MARK: warm and runnerGroup on a type
+
+    private func typeMessages(_ yaml: String, type: String = "mac") throws -> [String] {
+        try messages(yaml).filter { $0.hasPrefix("runnerType \(type):") }
+    }
+
+    @Test func aTypesWarmWithOneTargetIsValid() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1, maxRunners: 2, runnerGroup: macos }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        """
+        #expect(try issues(yaml).isEmpty)
+        let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
+        let route = try #require(config.routes().first)
+        #expect(route.warm == 1 && route.maxRunners == 2 && route.runnerGroup == "macos")
+    }
+
+    @Test func aTypesWarmMustNotBeNegative() throws {
+        #expect(try typeMessages("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: -1 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        """) == ["runnerType mac: warm must be 0 or more."])
+    }
+
+    @Test func aTypesWarmOnOneEntryWithSeveralTargetsPrintsTheLineToWriteWithItsMaxRunners() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1TYPEKEYS }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, TARGETS }
+        """
+        func found(_ typeKeys: String, _ targets: String = "organizations: [ios, platform]") throws -> [String] {
+            try typeMessages(yaml.replacingOccurrences(of: "TYPEKEYS", with: typeKeys).replacingOccurrences(of: "TARGETS", with: targets))
+        }
+        #expect(try found(", maxRunners: 3") == [
+            "runnerType mac: warm: 1 needs exactly one target, but github work offers this type to ios, platform; keep it on an overrides line for one of them instead: - { runnerType: mac, organizations: [ios], warm: 1, maxRunners: 3 } under github work's overrides.",
+        ])
+        #expect(try found("") == [
+            "runnerType mac: warm: 1 needs exactly one target, but github work offers this type to ios, platform; keep it on an overrides line for one of them instead: - { runnerType: mac, organizations: [ios], warm: 1 } under github work's overrides.",
+        ])
+        #expect(try found(", maxRunners: 1") == [
+            "runnerType mac: warm: 1 needs exactly one target, but github work offers this type to ios, platform; keep it on an overrides line for one of them instead: - { runnerType: mac, organizations: [ios], warm: 1 } under github work's overrides.",
+        ])
+        #expect(try found("", "repositories: [acme/app, acme/web]") == [
+            "runnerType mac: warm: 1 needs exactly one target, but github work offers this type to acme/app, acme/web; keep it on an overrides line for one of them instead: - { runnerType: mac, repositories: [acme/app], warm: 1 } under github work's overrides.",
+        ])
+    }
+
+    // The printed line keeps one VM warm and still boots on demand up to the type's maxRunners, as the type meant.
+    @Test func followingTheWarmMessageKeepsTheOnDemandVMs() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, maxRunners: 3 }
+        github:
+          - name: work
+            appId: 1
+            privateKeyPath: KEY
+            organizations: [ios, platform]
+            overrides:
+              - { runnerType: mac, organizations: [ios], warm: 1, maxRunners: 3 }
+        """
+        #expect(try issues(yaml).isEmpty)
+        let config = try Config.load(path: writeTempFile(contents: yaml.replacingOccurrences(of: "KEY", with: key)).path)
+        let ios = try #require(config.routes().first { $0.organizations == ["ios"] })
+        #expect(ios.warm == 1 && ios.maxRunners == 3 && ios.isOnDemand)
+    }
+
+    @Test func aTypesWarmOnSeveralEntriesPrintsTheLineForTheFirst() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 2, maxRunners: 4 }
+        github:
+          - { name: one, appId: 1, privateKeyPath: KEY, organizations: [FIRST] }
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, organizations: [ios] }
+        """
+        #expect(try typeMessages(yaml.replacingOccurrences(of: "FIRST", with: "acme")) == [
+            "runnerType mac: warm: 2 needs exactly one target, but github one and github two offer this type; keep it on an overrides line of the entry that keeps it warm instead, such as - { runnerType: mac, warm: 2, maxRunners: 4 } under github one's overrides.",
+        ])
+        #expect(try typeMessages(yaml.replacingOccurrences(of: "FIRST", with: "acme, tools")) == [
+            "runnerType mac: warm: 2 needs exactly one target, but github one and github two offer this type; keep it on an overrides line of the entry that keeps it warm instead, such as - { runnerType: mac, organizations: [acme], warm: 2, maxRunners: 4 } under github one's overrides.",
+        ])
+        let three = yaml.replacingOccurrences(of: "FIRST", with: "acme") + """
+
+          - { name: three, serverUrl: https://other.ghe.com, appId: 3, privateKeyPath: KEY, repositories: [team/app] }
+        """
+        #expect(try typeMessages(three).first?.hasPrefix("runnerType mac: warm: 2 needs exactly one target, but github one, github two and github three offer this type;") == true)
+    }
+
+    @Test func aTypesWarmThatNoEntryOffersHasNoEffect() throws {
+        let found = try issues("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } } }
+          - { name: agent, vm: { source: { type: local, name: other } }, warm: 3, runnerGroup: agents }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        script:
+          - { name: pool, runnerType: agent, run: x }
+        """)
+        #expect(found.filter { $0.message.hasPrefix("runnerType agent:") } == [
+            .init(severity: .warning, message: "runnerType agent: warm has no effect, since no github entry offers this type; a script entry keeps its own warm."),
+            .init(severity: .warning, message: "runnerType agent: runnerGroup has no effect, since no github entry offers this type."),
+        ])
+    }
+
+    @Test func aLineThatAlsoSetsWarmWinsOverTheTypes() throws {
+        let found = try issues("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme], overrides: [{ runnerType: mac, warm: 2 }] }
+        """)
+        #expect(found == [
+            .init(severity: .warning, message: "runnerType mac: warm is also set by github work: overrides[0] (mac), which wins; keep one."),
+        ])
+    }
+
+    @Test func aTypesMaxRunnersBelowItsWarmIsTodaysError() throws {
+        #expect(try typeMessages("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 2, maxRunners: 1 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        """) == ["runnerType mac: its routes keep 2 VMs warm, above its maxRunners (1)."])
+    }
+
+    @Test func aTypesRunnerGroupMustNotBeEmpty() throws {
+        #expect(try typeMessages("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, runnerGroup: " " }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme] }
+        """) == ["runnerType mac: runnerGroup must not be empty when set."])
+    }
+
+    // Only the entries that list organizations are named, since a line with a runnerGroup is refused on any other.
+    @Test func aTypesRunnerGroupOnSeveralEntriesNamesTheEntriesWithOrganizations() throws {
+        let entries = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, runnerGroup: macos }
+        github:
+          - { name: repos, appId: 1, privateKeyPath: KEY, repositories: [someone/tool] }
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, organizations: [ios, platform] }
+
+        """
+        #expect(try typeMessages(entries + """
+          - { name: three, serverUrl: https://other.ghe.com, appId: 3, privateKeyPath: KEY, organizations: [acme] }
+        """) == [
+            "runnerType mac: runnerGroup names a group of one server's organizations, but github two and github three offer this type to organizations; keep it on an overrides line for this type in each entry that lists organizations instead, such as - { runnerType: mac, runnerGroup: macos } under github two's overrides.",
+        ])
+        #expect(try typeMessages(entries) == [
+            "runnerType mac: runnerGroup applies only when one github entry offers this type, and others offer it to repositories; keep it on an overrides line for this type instead: - { runnerType: mac, runnerGroup: macos } under github two's overrides.",
+        ])
+    }
+
+    // A second line for a target is refused, so a target that already has a line takes the keys on that line.
+    @Test func theWarmMessageNamesTheLineThatAlreadyCoversATarget() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1, maxRunners: 3 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [ios, platform], overrides: [LINE] }
+        """
+        func found(_ line: String) throws -> [String] {
+            try typeMessages(yaml.replacingOccurrences(of: "LINE", with: line))
+        }
+        let start = "runnerType mac: warm: 1 needs exactly one target, but github work offers this type to ios, platform; keep it on an overrides line for one of them instead"
+        #expect(try found("{ runnerType: mac, organizations: [ios], runnerGroup: g }") == [
+            start + ": warm: 1, maxRunners: 3 added to github work: overrides[0] (mac).",
+        ])
+        #expect(try found("{ runnerType: mac, organizations: [ios], maxRunners: 2 }") == [
+            start + ": warm: 1 added to github work: overrides[0] (mac).",
+        ])
+        #expect(try found("{ runnerType: mac, organizations: [ios], warm: 2 }") == [
+            start + ": - { runnerType: mac, organizations: [platform], warm: 1, maxRunners: 3 } under github work's overrides.",
+        ])
+        #expect(try found("{ runnerType: mac, runnerGroup: g }") == [start + "."])
+
+        #expect(try typeMessages("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 2, maxRunners: 4 }
+        github:
+          - { name: one, appId: 1, privateKeyPath: KEY, organizations: [acme], overrides: [{ runnerType: mac, runnerGroup: g }] }
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, organizations: [ios] }
+        """) == [
+            "runnerType mac: warm: 2 needs exactly one target, but github one and github two offer this type; keep it on an overrides line of the entry that keeps it warm instead, such as warm: 2, maxRunners: 4 added to github one: overrides[0] (mac).",
+        ])
+    }
+
+    @Test func theRunnerGroupMessageNamesTheLinesAnEntryAlreadyHas() throws {
+        #expect(try typeMessages("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, runnerGroup: macos }
+        github:
+          - { name: one, appId: 1, privateKeyPath: KEY, organizations: [ios, platform], overrides: [{ runnerType: mac, organizations: [ios], maxRunners: 1 }] }
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, organizations: [acme] }
+        """) == [
+            "runnerType mac: runnerGroup names a group of one server's organizations, but github one and github two offer this type to organizations; keep it on an overrides line for this type in each entry that lists organizations instead, such as - { runnerType: mac, organizations: [platform], runnerGroup: macos } under github one's overrides and runnerGroup: macos added to github one: overrides[0] (mac).",
+        ])
+    }
+
+    @Test func aTypesRunnerGroupOnlyForRepositoriesIsRefused() throws {
+        let one = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, runnerGroup: macos }
+        github:
+          - { name: repos, appId: 1, privateKeyPath: KEY, repositories: [someone/tool, someone/app] }
+
+        """
+        let refusal = "runnerType mac: runnerGroup needs an organization, but this type is offered only to repositories, whose runners always register in the default group; remove it."
+        #expect(try typeMessages(one) == [refusal])
+        #expect(try typeMessages(one + """
+          - { name: more, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, repositories: [team/app] }
+        """) == [refusal])
+    }
+
+    @Test func aLineReadsTheTypesWarmForItsTokenAndIdleTimeoutChecks() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1TYPEKEYS }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme], overrides: [LINE] }
+        """
+        func found(_ typeKeys: String, _ line: String) throws -> [String] {
+            try messages(yaml.replacingOccurrences(of: "TYPEKEYS", with: typeKeys).replacingOccurrences(of: "LINE", with: line))
+        }
+        #expect(try found("", "{ runnerType: mac, registration: token }") == [
+            "github work: overrides[0] (mac): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config.",
+        ])
+        #expect(try found(", maxRunners: 2", "{ runnerType: mac, registration: token }") == [
+            "github work: overrides[0] (mac): registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit.",
+        ])
+        #expect(try found("", "{ runnerType: mac, idleTimeout: 10m }") == [
+            "github work: overrides[0] (mac): idleTimeout has no effect, since this line keeps 1 warm and boots none on demand.",
+        ])
+        #expect(try found(", maxRunners: 2", "{ runnerType: mac, idleTimeout: 10m }").isEmpty)
+        #expect(try found("", "{ runnerType: mac, maxRunners: 1 }").isEmpty)
+    }
+
     @Test func namesThatLookLikeOnDemandVMsAreRefused() throws {
         let yaml = """
         runnerTypes:

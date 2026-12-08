@@ -307,6 +307,8 @@ import Yams
             healthCheck: \(healthCheck)
             extraLabels: [xcode]
             maxRunners: 2
+            warm: 1
+            runnerGroup: macos-type
             idleTimeout: 10m
             stopAfter: 50
             parkAfter: 2
