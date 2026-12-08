@@ -172,21 +172,39 @@ struct HostSetupFilesTests {
 
         // The job's working folder is the home, as the plist's WorkingDirectory says. zsh keeps a PWD that names the
         // folder it starts in, so the paths the wrapper builds from it are spelled as the test spells them.
-        func run(_ arguments: [String] = [], in workingFolder: URL? = nil) async throws -> (status: Int32, output: String) {
+        func run(_ arguments: [String] = [], in workingFolder: URL? = nil, environment: [String: String] = [:]) async throws -> (status: Int32, output: String) {
             let workingFolder = workingFolder ?? home
-            return try await HostSetupFilesTests.run("/bin/zsh", [script.path] + arguments, in: workingFolder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin", "PWD": workingFolder.path])
+            let base = ["HOME": home.path, "PATH": "\(bin.path):/bin", "PWD": workingFolder.path]
+            return try await HostSetupFilesTests.run("/bin/zsh", [script.path] + arguments, in: workingFolder, environment: base.merging(environment) { $1 })
         }
 
         func recorded() throws -> [String] {
             try String(contentsOf: called, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+
+        // Empty files at paths below the copy's folder; a path that ends in / is made a folder.
+        func make(_ paths: [String]) throws {
+            for path in paths {
+                let url = folder.appendingPathComponent(path)
+                if path.hasSuffix("/") {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                } else {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data().writeUnsynced(to: url)
+                }
+            }
+        }
+
+        func unreadLines(runs found: String, unread: [String]) -> String {
+            unread.map { "sand-launch: sand runs \(folder.path)/\(found), so \(folder.path)/\($0) is not read; remove one of them\n" }.joined()
         }
     }
 
     // The wrapper only runs sand run, with every argument it was given after its own, so the job's first start pulls
     // the images.
     @Test(arguments: [
-        ([], ["run", "--watch-config", "--config", "@HOME@/.config/sand/config.yml"]),
-        (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/.config/sand/config.yml", "prepare", "--log-level", "debug"]),
+        ([], ["run", "--watch-config"]),
+        (["prepare", "--log-level", "debug"], ["run", "--watch-config", "prepare", "--log-level", "debug"]),
     ])
     func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) async throws {
         let copy = try WrapperCopy()
@@ -195,63 +213,45 @@ struct HostSetupFilesTests {
         let result = try await copy.run(arguments)
 
         #expect(result.status == 0, "\(result.output)")
-        let recorded = try copy.recorded()
-        #expect(recorded == [copy.link.path] + expected.map { $0.replacingOccurrences(of: "@HOME@", with: copy.home.path) })
+        #expect(try copy.recorded() == [copy.link.path] + expected)
     }
 
-    // A host set up before the config moved to ~/.config/sand keeps its ~/sand.yml, which is the job's ./sand.yml, and
-    // the setup script's job_config picks the same file.
-    @Test func theWrapperRunsTheOlderHostsSandYmlWhenItIsThere() async throws {
-        let copy = try WrapperCopy()
-        try copy.installSand(at: copy.link)
-        try Data().writeUnsynced(to: copy.home.appendingPathComponent("sand.yml"))
-
-        let result = try await copy.run()
-
-        #expect(result.status == 0, "\(result.output)")
-        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", "\(copy.home.path)/sand.yml"])
-        #expect(!result.output.contains("is not read"), "\(result.output)")
-    }
-
-    @Test func theWrapperRunsSandYmlAndSaysSoWhenBothConfigsExist() async throws {
-        let copy = try WrapperCopy()
-        try copy.installSand(at: copy.link)
-        let folder = copy.home.appendingPathComponent(".config/sand")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data().writeUnsynced(to: copy.home.appendingPathComponent("sand.yml"))
-        try Data().writeUnsynced(to: folder.appendingPathComponent("config.yml"))
-
-        let result = try await copy.run()
-
-        #expect(result.status == 0, "\(result.output)")
-        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", "\(copy.home.path)/sand.yml"])
-        #expect(result.output == "sand-launch: running \(copy.home.path)/sand.yml, so \(copy.home.path)/.config/sand/config.yml is not read; remove one of them\n", "\(result.output)")
-    }
-
-    // From a working folder that is not the home, the wrapper runs the first of ./sand.yml, ~/.config/sand/config.yml
-    // and ~/sand.yml that exists, and names each other one it leaves unread.
+    // Without SAND_CONFIG, sand finds the config from the job's working folder: ./sand.yml, then the config folder's
+    // config.yml, and a sand after 0.1.2 also ~/sand.yml. The wrapper passes no --config and only names each file
+    // after the first that sand leaves unread. From the home, ./sand.yml and ~/sand.yml are one file.
     @Test(arguments: [
-        (["work/sand.yml", "home/.config/sand/config.yml", "home/sand.yml"], "work/sand.yml", ["home/.config/sand/config.yml", "home/sand.yml"]),
-        (["home/.config/sand/config.yml", "home/sand.yml"], "home/.config/sand/config.yml", ["home/sand.yml"]),
-        (["home/sand.yml"], "home/sand.yml", [String]()),
-    ])
-    func theWrapperRunsTheFirstConfigItFinds(_ files: [String], expected: String, unread: [String]) async throws {
+        ("home", [String](), nil, [String]()),
+        ("home", ["home/sand.yml"], "home/sand.yml", []),
+        ("home", ["home/.config/sand/config.yml"], "home/.config/sand/config.yml", []),
+        ("home", ["home/sand.yml", "home/.config/sand/config.yml"], "home/sand.yml", ["home/.config/sand/config.yml"]),
+        ("home", ["home/sand.yml/", "home/.config/sand/config.yml"], "home/.config/sand/config.yml", []),
+        ("work", ["work/sand.yml", "home/.config/sand/config.yml", "home/sand.yml"], "work/sand.yml", ["home/.config/sand/config.yml", "home/sand.yml"]),
+        ("work", ["home/.config/sand/config.yml", "home/sand.yml"], "home/.config/sand/config.yml", ["home/sand.yml"]),
+        ("work", ["home/sand.yml"], "home/sand.yml", []),
+    ] as [(String, [String], String?, [String])])
+    func theWrapperLeavesFindingTheConfigToSand(_ workingFolder: String, files: [String], found: String?, unread: [String]) async throws {
         let copy = try WrapperCopy()
         try copy.installSand(at: copy.link)
-        let work = copy.folder.appendingPathComponent("work")
-        for file in files {
-            let url = copy.folder.appendingPathComponent(file)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().writeUnsynced(to: url)
-        }
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        let path = { (file: String) in copy.folder.appendingPathComponent(file).path }
+        try copy.make(files + ["\(workingFolder)/"])
 
-        let result = try await copy.run(in: work)
+        let result = try await copy.run(in: copy.folder.appendingPathComponent(workingFolder))
 
         #expect(result.status == 0, "\(result.output)")
-        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", path(expected)])
-        #expect(result.output == unread.map { "sand-launch: running \(path(expected)), so \(path($0)) is not read; remove one of them\n" }.joined(), "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config"])
+        #expect(result.output == (found.map { copy.unreadLines(runs: $0, unread: unread) } ?? ""), "\(result.output)")
+    }
+
+    // An absolute XDG_CONFIG_HOME moves the config folder for sand, so the wrapper looks there too.
+    @Test func theWrapperLooksInTheConfigFolderThatXDGConfigHomeNames() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        try copy.make(["home/.config/sand/config.yml", "xdg/sand/config.yml", "home/sand.yml"])
+
+        let result = try await copy.run(environment: ["XDG_CONFIG_HOME": copy.folder.appendingPathComponent("xdg").path])
+
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config"])
+        #expect(result.output == copy.unreadLines(runs: "home/sand.yml", unread: ["xdg/sand/config.yml"]), "\(result.output)")
     }
 
     // The wrapper checks the env file's owner and mode with stat and id, which the copy's PATH has only through these
@@ -275,7 +275,7 @@ struct HostSetupFilesTests {
 
         #expect(result.status == 0, "\(result.output)")
         #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", config])
-        #expect(!result.output.contains("is not read"), "\(result.output)")
+        #expect(result.output.isEmpty, "\(result.output)")
     }
 
     @Test func theWrapperStartsHomebrewsSandWhenThereIsNoLink() async throws {
@@ -492,17 +492,24 @@ struct HostSetupFilesTests {
         script:
           - { name: buildkite, runnerType: agent, warm: 2, run: exec buildkite-agent start }
         """
+    static let typeWarmTypes = routeTypes.replacingOccurrences(of: "name: golden } } }", with: "name: golden } }, warm: 1, maxRunners: 3 }")
+    static let typeWarmTypesWithoutCap = typeWarmTypes.replacingOccurrences(of: ", maxRunners: 3", with: "")
+    static let severalTargets = onDemandRoutes.replacingOccurrences(of: "[ios]", with: "[ios, android]")
+    static let severalTargetsLine = severalTargets + "\n    overrides: [{ runnerType: macos-27, warm: 1 }]"
 
     // verify reads the Routes table that sand validate prints, so each config's own table goes through the script's
     // has_warm_runner, which says whether to wait for SSH to a warm VM or for polls.
     @Test(arguments: [
-        ("only on-demand routes", [onDemandRoutes], false),
-        ("a warm route", [warmRoutes], true),
-        ("only script entries", [scriptEntries], true),
-        ("on-demand routes and script entries", [onDemandRoutes, scriptEntries], true),
+        ("only on-demand routes", routeTypes, [onDemandRoutes], false),
+        ("a warm route", routeTypes, [warmRoutes], true),
+        ("only script entries", routeTypes, [scriptEntries], true),
+        ("on-demand routes and script entries", routeTypes, [onDemandRoutes, scriptEntries], true),
+        ("a type's warm on several targets that also boots on demand", typeWarmTypes, [severalTargets], true),
+        ("a type's warm on several targets with no cap", typeWarmTypesWithoutCap, [severalTargets], true),
+        ("a line's warm on several targets", routeTypes, [severalTargetsLine], true),
     ])
-    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, sections: [String], warm: Bool) async throws {
-        let config = try Config.load(path: writeTempFile(contents: ([Self.routeTypes] + sections).joined(separator: "\n")).path)
+    func verifyWaitsForAWarmVMOnlyWhenTheRoutesTableKeepsOne(_ name: String, types: String, sections: [String], warm: Bool) async throws {
+        let config = try Config.load(path: writeTempFile(contents: ([types] + sections).joined(separator: "\n")).path)
         let detector = GuestOSDetector(tartHome: TemporaryFolders.path("tart"))
         let table = RouteTable.lines(config, routes: config.routes(guest: detector.guest(for:)))
         let routes = try TemporaryFolders.make("routes").appendingPathComponent("validate.txt")
@@ -513,6 +520,7 @@ struct HostSetupFilesTests {
             """)
 
         #expect(table.first == "Routes:", "\(name)")
+        #expect(!name.contains("several targets") || table.contains { $0.hasSuffix("(warm 1 for each target)") }, "\(name)")
         #expect(run.status == 0 && run.output == (warm ? "ssh\n" : "polls\n"), "\(name): \(run.output)\n\(table.joined(separator: "\n"))")
     }
 
@@ -1593,15 +1601,36 @@ struct HostSetupFilesTests {
         #expect(run.output.hasSuffix("note: configure done\n"), "\(run.output)")
     }
 
-    // configure, start and verify take the config that the wrapper runs: ~/sand.yml while it is there, as on a host set
-    // up before, and otherwise ~/.config/sand/config.yml, which configure writes on a new host.
+    // job_config names the file that sand finds from the home, where the job runs, and on a new host the config folder's,
+    // which configure writes.
+    @Test(arguments: [
+        [String](), ["sand.yml"], [".config/sand/config.yml"], ["sand.yml", ".config/sand/config.yml"], ["sand.yml/", ".config/sand/config.yml"],
+    ])
+    func jobConfigNamesTheFileSandFindsFromTheHome(_ files: [String]) async throws {
+        let setup = (["mkdir -p $dir/.config/sand"] + files.map { $0.hasSuffix("/") ? "mkdir -p $dir/\($0)" : ": >$dir/\($0)" }).joined(separator: "\n")
+
+        let run = try await Self.runFunctions(["job_config"], setup: setup, call: "job_config")
+
+        let home = run.folder.path
+        let found: String
+        switch ConfigLocation.lookup(nil, in: ConfigLookup(currentDirectory: home, accountHome: home, environment: ["HOME": home])) {
+        case .found(let path):
+            found = path
+        case .given, .notFound:
+            found = "\(home)/.config/sand/config.yml"
+        }
+        #expect(run.status == 0 && run.output == "\(found)\n", "\(files): \(run.output)")
+    }
+
+    // configure, start and verify take the config that the job runs: ~/sand.yml while it is there, as on a host set up
+    // before, and otherwise ~/.config/sand/config.yml, which configure writes on a new host.
     @Test(arguments: [
         ("neither", [String](), ".config/sand/config.yml"),
         ("only config.yml", [".config/sand/config.yml"], ".config/sand/config.yml"),
         ("only sand.yml", ["sand.yml"], "sand.yml"),
         ("both", ["sand.yml", ".config/sand/config.yml"], "sand.yml"),
     ])
-    func configureStartAndVerifyTakeTheConfigTheWrapperRuns(_ name: String, files: [String], expected: String) async throws {
+    func configureStartAndVerifyTakeTheConfigTheJobRuns(_ name: String, files: [String], expected: String) async throws {
         let setup = (["mkdir -p $dir/.config/sand", "runner_plist=$dir/none.plist"] + files.map { ": >$dir/\($0)" }).joined(separator: "\n")
 
         let configure = try await Self.runFunctions(["job_config", "phase_configure"], setup: setup + """
@@ -2137,7 +2166,6 @@ struct HostSetupFilesTests {
             "sudo -u sand mkdir -p /Users/sand/.config/sand /Users/sand/Library/Logs",
             "sudo chmod 700 /Users/sand/.config/sand",
             "sudo install -m 400 -o sand ~/github-app.pem /Users/sand/.config/sand/ && rm -f ~/github-app.pem",
-            "sudo -u sand -H nano /Users/sand/.config/sand/config.yml",
             "sudo -u sand -H sand validate --config /Users/sand/.config/sand/config.yml",
         ], "\(lines)")
         #expect(route.contains("Go on only when the first line that `sand validate` prints starts with `Config is valid`, and no line starts with `- [error]`."))
@@ -2154,7 +2182,6 @@ struct HostSetupFilesTests {
             "curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/sand-launch.sh",
             "curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/dev.sand.runner.plist",
             "sudo install -m 755 -o root -g wheel ~/sand-launch.sh /usr/local/libexec/sand/",
-            "nano ~/dev.sand.runner.plist",
             "grep -c @USER@ ~/dev.sand.runner.plist",
             "plutil -extract UserName raw ~/dev.sand.runner.plist",
             "plutil -lint ~/dev.sand.runner.plist",
@@ -2167,14 +2194,20 @@ struct HostSetupFilesTests {
         ]), "\(lines)")
     }
 
-    // How a reader edits the file is theirs, so the route names the placeholder and no editor's keys. A keychain that
-    // the launch script did not make cannot be fixed in place, so the way out takes the job out and starts over with a
-    // new name. A Mac nobody sits at has to stay awake, which the route says without sending the reader to another page.
+    // How a reader edits a file is theirs, so the routes and the headless page say which file to edit, as whom and what
+    // goes in it, and name no editor. A keychain that the launch script did not make cannot be fixed in place, so the way
+    // out takes the job out and starts over with a new name. A Mac nobody sits at has to stay awake, which the route
+    // says without sending the reader to another page.
     @Test func theREADMEsBootRouteSaysHowToFillTheJobRecoverAndStayAwake() throws {
         let route = try Self.readmeRoute("Start at boot")
+        let user = try Self.readmeRoute("A user of its own")
         let keychain = try #require(route.components(separatedBy: "\n").first { $0.contains("while unlocking the login keychain") })
 
-        #expect(route.contains("Open the job's file in an editor and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too:"))
+        #expect(route.contains("Edit the job's file, `~/dev.sand.runner.plist`, as yourself, and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too. Then check it."))
+        #expect(user.contains("As the run user, write the config to `/Users/sand/.config/sand/config.yml`: put `sudo -u sand -H` in front of your editor's command. Put in the Quick start's config,"))
+        for text in [route, user, try Self.guide("headless-mac.md")] {
+            #expect(text.firstMatch(of: #/\b(nano|vi|vim|emacs) /#) == nil)
+        }
         #expect(!route.contains("Control-"))
         #expect(Self.inOrder([keychain], ["`sudo launchctl bootout system/dev.sand.runner`", "[A user of its own](#a-user-of-its-own) and Start at boot again with another name"]), "\(keychain)")
         #expect(route.contains("`sudo pmset -a sleep 0 autorestart 1` keeps it awake and starts it again when power comes back"))

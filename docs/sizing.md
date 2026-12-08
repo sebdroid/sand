@@ -12,10 +12,10 @@ Use this page to choose `hardware`, `diskSizeGb` and `maxRunners` for each runne
 
 sand limits the memory given to all of its VMs together and keeps disk space free, as the [Host limits](#host-limits) section describes, and limits their cores when you ask. You set the number of VMs with `maxRunners`:
 
-- On a runner type, it caps that type's VMs on this Mac, across every server.
+- On a runner type, it is one cap over all of that type's VMs on this Mac, across every server and target.
 - On a `github` entry, it caps the VMs for that server's jobs, across types.
 - On an `overrides` line, it caps that one route, warm VMs included.
-- On a type that sets `warm`, which then has one route, it caps that route too, and defaults to that `warm`.
+- On a type that sets `warm`, the type's routes boot on demand only into what its cap leaves once every route's warm VMs are counted, and without a cap they boot none on demand.
 
 A route boots only when every cap that applies to it has room.
 

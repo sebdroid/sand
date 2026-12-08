@@ -74,20 +74,22 @@ trap - EXIT
 watch=()
 [[ $("$sand" run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
 
-# The job's working folder is the run user's home, so a host set up before, whose config is ~/sand.yml, still runs it.
-# With none of these, sand's own error names the place a new host should use.
-config=${SAND_CONFIG:-}
-if [[ -z $config ]]; then
-  places=("$PWD/sand.yml" "$HOME/.config/sand/config.yml" "$HOME/sand.yml")
-  config=${places[2]}
-  for place in $places; do
-    if [[ -e $place ]]; then
-      config=$place
-      break
+# Without SAND_CONFIG, sand finds the config itself from the job's working folder, the run user's home. A sand up to
+# 0.1.2 does not say when a later place also holds a config, so this names that file, in the order sand looks.
+config=()
+if [[ -n ${SAND_CONFIG:-} ]]; then
+  config=(--config "$SAND_CONFIG")
+else
+  folder=$HOME/.config/sand
+  [[ ${XDG_CONFIG_HOME:-} != /* ]] || folder=$XDG_CONFIG_HOME/sand
+  found=
+  for place in "$PWD/sand.yml" "$folder/config.yml" "$HOME/sand.yml"; do
+    [[ -e $place && ! -d $place ]] || continue
+    if [[ -z $found ]]; then
+      found=$place
+    elif [[ ! $place -ef $found ]]; then
+      print -u2 "sand-launch: sand runs $found, so $place is not read; remove one of them"
     fi
   done
-  for place in $places; do
-    [[ ! -e $place || $place -ef $config ]] || print -u2 "sand-launch: running $config, so $place is not read; remove one of them"
-  done
 fi
-exec "$sand" run $watch --config "$config" "$@"
+exec "$sand" run $watch $config "$@"

@@ -327,11 +327,12 @@ config_sets() {
   sudo -u "$1" -H env "PATH=$PATH" cat "$2" 2>/dev/null | sets_key "$3"
 }
 
-# The config that sand-launch.sh runs for the home $1, or the run user's, when the env file sets no SAND_CONFIG. The
-# job's working folder is that home, so the wrapper's ./sand.yml is ~/sand.yml, and it wins over the config folder's.
+# The config sand finds for the home $1, or the run user's: the job runs from that home, so ./sand.yml is ~/sand.yml
+# and wins over the config folder's. It holds while the env file sets neither SAND_CONFIG nor XDG_CONFIG_HOME, which
+# this script never writes.
 job_config() {
   local home=${1:-$run_home}
-  if [[ -e $home/sand.yml ]]; then
+  if [[ -e $home/sand.yml && ! -d $home/sand.yml ]]; then
     print -r -- "$home/sand.yml"
   else
     print -r -- "$home/.config/sand/config.yml"

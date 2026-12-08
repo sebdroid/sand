@@ -166,10 +166,9 @@ Register a GitHub App, install it on your organization and generate a private ke
 sudo install -m 400 -o sand ~/github-app.pem /Users/sand/.config/sand/ && rm -f ~/github-app.pem
 ```
 
-Write the config as the run user, in an editor. Type in the Quick start's config, with your App's client ID in place of `Iv23liExampleClient0` and your organization in place of `my-org`, or for macOS and Linux runners that boot on demand, the config under [Working out a config for a host](docs/sizing.md#working-out-a-config-for-a-host). In that one, put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`. `~/.config/sand/github-app.pem` in the config is the run user's key. If you ran the Quick start, copy its config with `sudo install -m 600 -o sand ~/.config/sand/config.yml /Users/sand/.config/sand/` instead of typing it. Then check the config as the run user:
+As the run user, write the config to `/Users/sand/.config/sand/config.yml`: put `sudo -u sand -H` in front of your editor's command. Put in the Quick start's config, with your App's client ID in place of `Iv23liExampleClient0` and your organization in place of `my-org`, or for macOS and Linux runners that boot on demand, the config under [Working out a config for a host](docs/sizing.md#working-out-a-config-for-a-host). In that one, put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`. `~/.config/sand/github-app.pem` in the config is the run user's key. If you ran the Quick start, copy its config with `sudo install -m 600 -o sand ~/.config/sand/config.yml /Users/sand/.config/sand/` instead of writing it. Then check the config as the run user:
 
 ```sh
-sudo -u sand -H nano /Users/sand/.config/sand/config.yml
 sudo -u sand -H sand validate --config /Users/sand/.config/sand/config.yml
 ```
 
@@ -194,13 +193,7 @@ sudo install -d -m 755 -o root -g wheel /usr/local/libexec/sand
 sudo install -m 755 -o root -g wheel ~/sand-launch.sh /usr/local/libexec/sand/
 ```
 
-Open the job's file in an editor and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too:
-
-```sh
-nano ~/dev.sand.runner.plist
-```
-
-Then check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
+Edit the job's file, `~/dev.sand.runner.plist`, as yourself, and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too. Then check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
 
 ```sh
 grep -c @USER@ ~/dev.sand.runner.plist
@@ -345,7 +338,7 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 
 | File | Path |
 | --- | --- |
-| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml` if that exists, or else `~/sand.yml`. The launchd job passes the run user's `~/.config/sand/config.yml`, or its `~/sand.yml` while that file exists, as on hosts set up before. |
+| Config | The path given with `--config`, or else `./sand.yml` if that file exists, or else `~/.config/sand/config.yml` if that exists, or else `~/sand.yml`. The launchd job runs sand from the run user's home with no `--config` unless its env file sets `SAND_CONFIG`, so it runs `~/sand.yml` while that file exists, as on hosts set up before, and `~/.config/sand/config.yml` otherwise. |
 | GitHub App key | Wherever `privateKeyPath` points. The examples and guides use `~/.config/sand/github-app.pem`. |
 | Environment file of the launchd job | `~/.config/sand/env` |
 | Records of on-demand and warm runners, a request to drain to a stop, each VM's SSH keys, the files a reload hands over, what sand learned about each image, the tool cache build locks and failed attempts, and whether this Mac can suspend a builder | `~/.local/state/sand/` |
@@ -493,7 +486,7 @@ The Mac still has to reach github.com and api.github.com, where sand gets the Ac
 
 ### Runner types
 
-Define each kind of VM once under `runnerTypes` and each GitHub server once under `github`, and sand makes a route for every type on every server that offers it. With one server and one organization, the type itself can keep VMs warm and pick their runner group:
+Define each kind of VM once under `runnerTypes` and each GitHub server once under `github`, and sand makes a route for every type on every server that offers it. The type itself can keep VMs warm and pick their runner group:
 
 ```yaml
 runnerTypes:
@@ -512,7 +505,25 @@ github:
     organizations: [my-org]
 ```
 
-This keeps one VM warm in the `macos` runner group of `my-org` and boots one more when a job waits. A type takes `warm` when one `github` entry offers it to one organization or repository, and `runnerGroup` when one entry offers it and lists an organization. Its own `maxRunners` is then the route's cap, so without one it keeps its `warm` VMs and boots none on demand. Moving `warm` from an `overrides` line to the type renames the route in the log and in the state folder, and reloads sand like any change to a type. When a type reaches more than one target, `sand validate` says which `overrides` line to put them on instead.
+This keeps one VM warm in the `macos` runner group of `my-org` and boots one more when a job waits. A type's `warm` keeps that many VMs booted and registered for each organization and repository it reaches, on every `github` entry that offers it, and its `runnerGroup` is the group its runners join in each of those organizations, so each needs a group of that name. A repository's runners join its default group. The type's `maxRunners` is one cap over all its VMs on this Mac, warm ones included, however many targets it reaches. With two organizations:
+
+```yaml
+runnerTypes:
+  - name: macos-xcode
+    vm:
+      source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest }
+      guest: macos
+    warm: 1
+    runnerGroup: macos
+
+github:
+  - serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
+    organizations: [my-org, other-org]
+```
+
+This keeps one VM warm in each organization. Without `maxRunners` the type boots none on demand, and its two warm VMs take both of the Mac's macOS slots anyway. An `overrides` line for one organization can set another `warm`, `0` included. Moving `warm` between an `overrides` line and the type renames the route in the log and in the state folder, and reloads sand like any change to a type.
 
 This example serves four types for github.com and for a GHE.com instance:
 
@@ -606,8 +617,8 @@ A route boots its VMs on demand when it keeps none warm, or when it allows more 
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `warm` | VMs a route keeps booted and registered. Set it on a type that one `github` entry offers to one target, or on an `overrides` line. | `0` |
-| `maxRunners` | The most VMs at once, warm ones included. An on-demand Linux type needs one. | No cap on a server. On a type or an `overrides` line, its `warm` when it sets one, otherwise no cap |
+| `warm` | VMs a route keeps booted and registered. Set it on a type or on an `overrides` line, and it counts for each organization and repository there. | `0` |
+| `maxRunners` | The most VMs at once, warm ones included. On a type it is one cap over all the type's VMs. An on-demand Linux type needs one. | No cap. A route that keeps VMs warm boots none on demand unless `maxRunners` is set where its `warm` is, or on its `overrides` line |
 | `idleTimeout` | How long an on-demand VM waits for a job before sand removes it. | `5m` |
 | `pollInterval` | The shortest time between two reads of a server's queue. | `30s` |
 
@@ -815,7 +826,7 @@ When a key can be written in more than one place:
 
 - A runner type takes each key it leaves out from `defaults`. A key it sets replaces the one in `defaults` whole, and so does each key of `vm`, so a type's `vm.hardware` with only `ramGb` drops the `cpuCores` of `defaults`.
 - `extraLabels` add up instead: a runner carries those of `defaults`, its type, its `github` entry and its `overrides` line.
-- An `overrides` line's `runnerGroup` wins over the type's, and the type's over the server's. The line's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the line covers. Its `maxRunners` caps the line, and the type's and the server's still apply. On a type that sets `warm`, the type's own `maxRunners` is the route's cap.
+- An `overrides` line's `runnerGroup` wins over the type's, and the type's over the server's. The line's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the line covers. Its `maxRunners` caps the line, and the type's and the server's still apply. A type's `warm` counts for each organization and repository it reaches, and its `maxRunners` is one cap over all its VMs, so a route that takes the type's `warm` boots on demand only into what that cap leaves once every route's warm VMs are counted.
 - A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
 - A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels, caps, `warm` or `runnerGroup`.
 
@@ -847,9 +858,9 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `healthCheck.interval` | `defaults`, `runnerTypes[]` | Seconds, above 0 | `30` | Time between two checks. |
 | `healthCheck.delay` | `defaults`, `runnerTypes[]` | Seconds, 0 or more | `60` | Time before the first check. |
 | `extraLabels` | `defaults`, `runnerTypes[]` | List of labels | None | Labels the type's runners carry on top of the type's name. |
-| `maxRunners` | `runnerTypes[]` | Whole number above 0 | No cap, or the type's `warm` when it sets one | The most VMs of the type at once, warm ones included, across every server. See [On-demand runners](#on-demand-runners). |
-| `warm` | `runnerTypes[]` | Whole number, 0 or more, when one github entry offers the type to one organization or repository | `0` | VMs kept booted and registered for that target. See [Runner types](#runner-types). |
-| `runnerGroup` | `runnerTypes[]` | Group name, when one github entry offers the type and lists an organization | The server's | The runner group the type's organization runners register in. |
+| `maxRunners` | `runnerTypes[]` | Whole number above 0 | No cap | The most VMs of the type at once on this Mac, warm ones included, across every server and target. Without it, the routes that take the type's `warm` boot none on demand. See [On-demand runners](#on-demand-runners). |
+| `warm` | `runnerTypes[]` | Whole number, 0 or more | `0` | VMs kept booted and registered for each organization and repository the type reaches. See [Runner types](#runner-types). |
+| `runnerGroup` | `runnerTypes[]` | Group name, when an entry that offers the type lists an organization | The server's | The runner group the type's runners join in each organization it reaches. |
 | `idleTimeout` | `defaults`, `runnerTypes[]` | Interval | `5m` | How long an on-demand VM waits for a job before sand removes it. See [On-demand runners](#on-demand-runners). |
 | `stopAfter` | `runnerTypes[]` | Whole number above 0 | None | Stops the type's warm VMs after this many runs. No server may boot the type on demand. See [Agents of other CI systems](#agents-of-other-ci-systems). |
 | `parkAfter` | `defaults`, `runnerTypes[]` | Whole number above 0, or `never` | `3` | Failed VMs in a row before the type boots nothing more. See [Health check](#health-check). |
@@ -924,8 +935,8 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `repositories` | `github[].overrides[]` | Some of the server's repositories | The server's, when the line sets neither list | The repositories the line covers. |
 | `runnerGroup` | `github[].overrides[]` | Group name, with an organization in the line | The server's | The runner group the line's organization runners register in. |
 | `extraLabels` | `github[].overrides[]` | List of labels | None | Labels the line's runners carry. |
-| `warm` | `github[].overrides[]` | Whole number, 0 or more, and above 0 needs exactly one target | The type's, otherwise `0` | VMs kept booted and registered. See [On-demand runners](#on-demand-runners). |
-| `maxRunners` | `github[].overrides[]` | Whole number above 0, at least `warm` | The line's `warm` when it is above 0, or the type's `maxRunners` or `warm` when the line takes the type's `warm`, otherwise no cap | The most VMs of the line at once, warm ones included. |
+| `warm` | `github[].overrides[]` | Whole number, 0 or more | The type's, otherwise `0` | VMs kept booted and registered for each target the line covers. See [On-demand runners](#on-demand-runners). |
+| `maxRunners` | `github[].overrides[]` | Whole number above 0, at least the VMs the line keeps warm | The line's warm VMs when it sets `warm` above 0. When it takes the type's `warm`, those VMs and what the type's `maxRunners` leaves once every route's warm VMs are counted. Otherwise no cap | The most VMs of the line at once, warm ones included. |
 | `idleTimeout` | `github[].overrides[]` | Interval | The type's | How long the line's on-demand VMs wait for a job. |
 | `registration` | `github[].overrides[]` | `jit`, or `token` when every VM of the line is warm | The server's | How the line's VMs register. |
 
@@ -991,6 +1002,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | --- | --- | --- |
 | `fixtures/sample_runner_types_minimal_config.yml` | The Quick start's config | This page |
 | `fixtures/sample_runner_types_one_target.yml` | A type that keeps its own `warm` and `runnerGroup` | This page |
+| `fixtures/sample_runner_types_type_warm.yml` | A type that keeps one VM warm in each of two organizations | This page |
 | `fixtures/sample_runner_types_config.yml` | The runner types example | This page |
 | `fixtures/sample_script_config.yml` | The script entry example | This page |
 | `fixtures/sample_runner_types_full_config.yml` | Every key of runner types, commented | Configuration, above |
