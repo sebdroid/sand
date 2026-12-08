@@ -132,7 +132,7 @@ The Quick start runs sand in a Terminal window. To keep it running, set it up in
 
 - [A user of its own](#a-user-of-its-own), then [Start at boot](#start-at-boot): sand starts at boot as an account that only sand uses, whether or not anyone signs in. [docs/headless-mac.md](docs/headless-mac.md) has what comes after: logs, reload, stop, drain, upgrade and uninstall.
 - [Start when you sign in](#start-when-you-sign-in): sand runs as you while you are signed in. [docs/signed-in-mac.md](docs/signed-in-mac.md) has what comes after: status, logs, stop, drain, reload, upgrade, sign out and uninstall.
-- [Unattended install](#unattended-install): an EC2 Mac sets itself up from its user data at its first boot.
+- [Unattended install](#unattended-install): a Mac instance on AWS sets itself up at its first boot, from the user data you give it. [docs/unattended-install.md](docs/unattended-install.md) has its commands and what comes after: changing a running host, logs and hardening.
 
 Two pages add to any of these: a key store for the GitHub App key, which the [Loading the key from a key store](#loading-the-key-from-a-key-store) section sets up, and _Hardening a sand host_, which the warning at the top links.
 
@@ -302,7 +302,23 @@ With no error, it prints a line that starts with `Your system is ready to run sa
 
 ### Unattended install
 
-To set up an EC2 Mac from its user data, read the [GitHub App](#github-app) section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md).
+This route sets up a Mac at its first boot, with nobody signed in: the user data you give the instance downloads sand's setup script, which does [Install](#install), [A user of its own](#a-user-of-its-own) and [Start at boot](#start-at-boot) by itself. It is written for AWS, because a Mac instance there runs a script at its first boot and reads its settings through an instance role. Its commands take values from your own AWS account, so each step links the section of [docs/unattended-install.md](docs/unattended-install.md) that has them.
+
+You need:
+
+- A GitHub App with its private key, as the [GitHub App](#github-app) section says.
+- An AWS account where you can allocate a Mac Dedicated Host, which AWS bills for at least 24 hours, and the AWS CLI on your own machine.
+- An Apple silicon instance type and an Amazon macOS AMI with macOS 26 or later, as under [Before you start](docs/unattended-install.md#before-you-start).
+
+Then:
+
+1. Write the config on your own machine, as under [Write the config](docs/unattended-install.md#1-write-the-config).
+2. Store the config and the key in Parameter Store or Secrets Manager, never in user data, as under [Store the config and the key](docs/unattended-install.md#2-store-the-config-and-the-key).
+3. Create an instance role that can read them, as under [Create the instance role](docs/unattended-install.md#3-create-the-instance-role).
+4. Fill in `user-data.sh` with a release of sand, your region, the store and a name for this host, as under [Fill in user data](docs/unattended-install.md#4-fill-in-user-data).
+5. Launch the instance on a Dedicated Host with that user data, and wait until `/var/log/sand-bootstrap.log` ends with `verify done`, as under [Launch the instance](docs/unattended-install.md#5-launch-the-instance).
+
+sand runs as `ec2-user`, so never sign in to that user's desktop, at the screen or through Screen Sharing, for the keychain reason under [A user of its own](#a-user-of-its-own). User data runs only once, so change a running host, such as for a new config or release, as under [Changing a running host](docs/unattended-install.md#changing-a-running-host).
 
 ## Usage
 
@@ -398,7 +414,7 @@ These are the ways to end or change a running sand:
 | Quit | SIGQUIT (Control-\\) | Goes on in its VM. sand exits 131 at once without cleaning up |
 | Kill | SIGKILL | Goes on in its VM, and the next start waits for it before it removes the VM, except a script entry's VM, which it removes at once |
 
-sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts while the file is there, after a crash or a reboot, drains at once and serves nothing. A sand started from a terminal deletes the file by itself. Under launchd, Drain to a stop in [docs/signed-in-mac.md](docs/signed-in-mac.md#drain-to-a-stop) and [docs/headless-mac.md](docs/headless-mac.md#drain-to-a-stop), and `--phase stop` in [docs/ec2-mac.md](docs/ec2-mac.md#changing-a-running-host), send the signal and delete the file before sand starts again. [How sand works](docs/how-sand-works.md#draining-to-a-stop) covers the log lines and the edge cases.
+sand keeps the request in `~/.local/state/sand/drain-to-stop`, so a sand that starts while the file is there, after a crash or a reboot, drains at once and serves nothing. A sand started from a terminal deletes the file by itself. Under launchd, Drain to a stop in [docs/signed-in-mac.md](docs/signed-in-mac.md#drain-to-a-stop) and [docs/headless-mac.md](docs/headless-mac.md#drain-to-a-stop), and `--phase stop` in [docs/unattended-install.md](docs/unattended-install.md#changing-a-running-host), send the signal and delete the file before sand starts again. [How sand works](docs/how-sand-works.md#draining-to-a-stop) covers the log lines and the edge cases.
 
 ## Configuration
 
@@ -1009,13 +1025,13 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_overrides_list_config.yml` | `overrides` in the older list form, deprecated and still read | Runner types, above |
 | `fixtures/sample_runner_types_key_command_config.yml` | Keys loaded with `privateKeyCommand` | `docs/key-stores.md` |
 | `fixtures/sample_runner_types_sizing.yml` | Runner types sized for one Mac | `docs/sizing.md` |
-| `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
+| `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The unattended install's example configs | `docs/unattended-install.md` |
 | `fixtures/moving-from-runners/` | Each kind of entry of the older form beside the same setup in runner types | `docs/moving-from-runners.md` |
 | `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | Start when you sign in, above, and `docs/signed-in-mac.md` |
 | `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | Start at boot, above, and `docs/headless-mac.md` |
 | `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |
-| `docs/ec2-mac/user-data.sh` | User data for an EC2 Mac's first boot | `docs/ec2-mac.md` |
-| `docs/ec2-mac/sand-guest-imds.pf`, `docs/ec2-mac/sand-pf-load.sh`, `docs/ec2-mac/dev.sand.pf-guest-imds.plist` | The block that keeps guests away from instance metadata | `docs/ec2-mac.md` |
+| `docs/ec2-mac/user-data.sh` | User data for a Mac instance's first boot on AWS | `docs/unattended-install.md` |
+| `docs/ec2-mac/sand-guest-imds.pf`, `docs/ec2-mac/sand-pf-load.sh`, `docs/ec2-mac/dev.sand.pf-guest-imds.plist` | The block that keeps guests away from instance metadata | `docs/unattended-install.md` |
 
 ## Development
 
