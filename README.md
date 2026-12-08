@@ -200,7 +200,7 @@ Open the job's file in an editor and put the run user's name, `sand`, in place o
 nano ~/dev.sand.runner.plist
 ```
 
-In nano, press Control-W and Control-R, type `@USER@` and press Return, press Control-X so that the prompt says Replace every, type `sand` and press Return, then press Y at each of the seven matches, or retype each place by hand. Check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
+Then check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
 
 ```sh
 grep -c @USER@ ~/dev.sand.runner.plist

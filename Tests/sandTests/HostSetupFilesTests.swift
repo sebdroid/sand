@@ -2167,14 +2167,15 @@ struct HostSetupFilesTests {
         ]), "\(lines)")
     }
 
-    // nano's replace-all needs Control-X before the new text, or it replaces one match and stops. A keychain that the
-    // launch script did not make cannot be fixed in place, so the way out takes the job out and starts over with a new
-    // name. A Mac nobody sits at has to stay awake, which the route says without sending the reader to another page.
+    // How a reader edits the file is theirs, so the route names the placeholder and no editor's keys. A keychain that
+    // the launch script did not make cannot be fixed in place, so the way out takes the job out and starts over with a
+    // new name. A Mac nobody sits at has to stay awake, which the route says without sending the reader to another page.
     @Test func theREADMEsBootRouteSaysHowToFillTheJobRecoverAndStayAwake() throws {
         let route = try Self.readmeRoute("Start at boot")
         let keychain = try #require(route.components(separatedBy: "\n").first { $0.contains("while unlocking the login keychain") })
 
-        #expect(route.contains("In nano, press Control-W and Control-R, type `@USER@` and press Return, press Control-X so that the prompt says Replace every, type `sand` and press Return, then press Y at each of the seven matches, or retype each place by hand."))
+        #expect(route.contains("Open the job's file in an editor and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too:"))
+        #expect(!route.contains("Control-"))
         #expect(Self.inOrder([keychain], ["`sudo launchctl bootout system/dev.sand.runner`", "[A user of its own](#a-user-of-its-own) and Start at boot again with another name"]), "\(keychain)")
         #expect(route.contains("`sudo pmset -a sleep 0 autorestart 1` keeps it awake and starts it again when power comes back"))
     }
