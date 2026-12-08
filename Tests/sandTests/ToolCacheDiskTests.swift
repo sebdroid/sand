@@ -1077,10 +1077,10 @@ struct ToolCacheDiskTests {
         #expect(f.host.execCommands.filter { $0.contains("SAND_TC_ROOT") }.count == 1)
         #expect(try f.index("tart run \(vm)") < f.index("tool cache step"))
         #expect(try f.index("tool cache step") < f.index("run.sh started"))
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(vm, "busy")
         f.demand.setJobs([])
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitForPhase(vm, nil)
         try await f.waitFor("the clone to go with the VM") { !FileManager.default.fileExists(atPath: clone) }
     }

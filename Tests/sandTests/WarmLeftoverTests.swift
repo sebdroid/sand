@@ -302,7 +302,7 @@ final class WarmLeftoverFixture: Sendable {
 
     func waitForSession(_ number: Int, sourceLocation: SourceLocation = #_sourceLocation) async throws -> FakeListener {
         try await waitFor("run.sh session \(number)", sourceLocation: sourceLocation) { self.sessions.count >= number }
-        return sessions.session(number)
+        return try await sessions.session(number)
     }
 
     func index(_ event: String, sourceLocation: SourceLocation = #_sourceLocation) throws -> Int {

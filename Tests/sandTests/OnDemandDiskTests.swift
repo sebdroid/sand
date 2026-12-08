@@ -149,7 +149,7 @@ struct OnDemandDiskTests {
         try await f.settlePolls()
         #expect(await disk.view().freeBytes == 99 * gib)
 
-        f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
         try await f.waitForPhase("linux-od1", "listening")
         try await f.waitFor("the allowance to settle") {
             await f.scheduler.step()
@@ -212,8 +212,8 @@ extension OnDemandCoresTests {
 
         await f.scheduler.step()
         try await f.waitFor("two run.sh sessions") { f.sessions.count == 2 }
-        f.sessions.session(1).print("√ Listening for Jobs")
-        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(2).print("√ Listening for Jobs")
         try await f.waitForPhase("small-od1", "listening")
         try await f.waitForPhase("small-od2", "listening")
         f.demand.setJobs([f.job(7003, queuedFor: 60, labels: ["self-hosted", "big"], route: 1)])

@@ -77,10 +77,10 @@ struct SchedulerSSHFilesTests {
         #expect(f.log.entries.contains("tart exec \(vm)"))
         _ = try store.create(vm: vm)
 
-        f.sessions.session(1).print("Running job: build")
+        try await f.sessions.session(1).print("Running job: build")
         try await f.waitForPhase(vm, "busy")
         f.demand.setJobs([])
-        f.sessions.session(1).end(exitCode: 0)
+        try await f.sessions.session(1).end(exitCode: 0)
         try await f.waitForPhase(vm, nil)
         #expect(!FileManager.default.fileExists(atPath: store.directory(vm: vm).path))
     }

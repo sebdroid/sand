@@ -107,8 +107,8 @@ struct OnDemandImageTests {
 
         await f.scheduler.tick()
         try await f.waitFor("two run.sh sessions") { f.sessions.count >= 2 }
-        f.sessions.session(1).print("√ Listening for Jobs")
-        f.sessions.session(2).print("√ Listening for Jobs")
+        try await f.sessions.session(1).print("√ Listening for Jobs")
+        try await f.sessions.session(2).print("√ Listening for Jobs")
         try await f.waitForPhase("macos-a-od1", "listening")
         try await f.waitForPhase("macos-b-od1", "listening")
 
