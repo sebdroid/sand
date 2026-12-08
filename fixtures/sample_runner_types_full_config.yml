@@ -84,7 +84,7 @@ defaults:
 
 # One entry per kind of VM. The name becomes a runner label and the prefix of its VMs' names,
 # and list order breaks ties when a job's labels match several types. Runners also carry self-hosted, the OS, the
-# architecture and sand.
+# architecture, sand and the version of the system they run, such as macos-26 or ubuntu-24.04.
 runnerTypes:
   - name: macos-26
     runnerName: mac-1-macos-26   # its GitHub runners are named this, - and 5 hex characters (default: the name)
@@ -125,6 +125,7 @@ runnerTypes:
       toolCaches: []     # this type takes no tool cache
       # softnet isolates the guest's network; softnetBlockHost (default: on with softnet) keeps it off this Mac.
       run: { softnet: true, softnetAllow: ["out proto tcp @host port 8080"], softnetBlock: ["10.0.0.0/8"], softnetBlockHost: false }
+    labels: { version: false }   # leaves out the version label, whatever the version is; the most specific level wins
     maxRunners: 4        # an on-demand Linux type needs a cap somewhere
     parkFor: 30m
   - name: ubuntu-agent   # for the script entry below, so a server offers it only when its offers lists it

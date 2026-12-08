@@ -47,12 +47,37 @@ struct ImageFacts: Codable, Equatable, Sendable {
         self.toolCacheMount = toolCacheMount
     }
 
+    // A macOS guest prints its product version, a Linux guest the ID and VERSION_ID of /etc/os-release.
+    static let versionCommand = "if v=$(sw_vers -productVersion 2> /dev/null); then printf \"version=%s\\n\" \"$v\"; else (. /etc/os-release && printf \"version=%s %s\\n\" \"$ID\" \"$VERSION_ID\"); fi"
+
     // Run on every boot, before the runner step.
     static let stepCommand = [
         "printf \"os=%s\\n\" \"$(uname)\"",
-        "if v=$(sw_vers -productVersion 2> /dev/null); then printf \"version=%s\\n\" \"$v\"; else (. /etc/os-release && printf \"version=%s %s\\n\" \"$ID\" \"$VERSION_ID\"); fi",
+        versionCommand,
         "if sudo -n true 2> /dev/null; then echo sudo=yes; else echo sudo=no; fi",
     ].joined(separator: "; ")
+
+    // The version line of a command's output: the last one, since a login profile may print before it. nil when empty.
+    static func version(in output: String) -> String? {
+        let line = output.split(whereSeparator: \.isNewline).last { $0.hasPrefix("version=") }
+        let value = line.map { $0.dropFirst("version=".count).trimmingCharacters(in: .whitespaces) }
+        return value?.isEmpty == false ? value : nil
+    }
+
+    // What the image runs for a route of this guest; nil when the facts do not say, or say another guest's.
+    func system(for guest: GuestOS) -> String? {
+        guest == .macos ? macOS : os
+    }
+
+    var knowsSystem: Bool {
+        macOS != nil || os != nil
+    }
+
+    // The system check prints its sudo line whatever the guest says of its system, so a guest that names none, such as a
+    // Linux without /etc/os-release, still counts as read.
+    var systemChecked: Bool {
+        knowsSystem || sudo != nil
+    }
 
     // A macOS guest gives its product version, a Linux guest the ID and VERSION_ID of /etc/os-release.
     mutating func read(stepOutput: String) {
@@ -209,6 +234,60 @@ struct ImageFactsStore: Sendable {
 
     private func file(_ key: String) -> URL {
         directory.appendingPathComponent("\(key).json")
+    }
+
+    // The system the last VM of a source said it runs, kept by source rather than by image, so that a route keeps its
+    // version label through a pull that brings a new copy until a VM of that copy says its own.
+    struct LastSystem: Codable, Equatable, Sendable {
+        var macOS: String?
+        var os: String?
+
+        var facts: ImageFacts {
+            ImageFacts(macOS: macOS, os: os)
+        }
+    }
+
+    private func lastSystemFile(_ source: Config.VMSource) -> URL {
+        directory.appendingPathComponent("last-system", isDirectory: true).appendingPathComponent("\(Self.safe("\(source.type.rawValue)-\(source.resolvedSource)")).json")
+    }
+
+    func recordSystem(source: Config.VMSource, facts: ImageFacts) {
+        guard facts.knowsSystem else {
+            return
+        }
+        let file = lastSystemFile(source)
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Self.encoder.encode(LastSystem(macOS: facts.macOS, os: facts.os)).write(to: file, options: .atomic)
+        } catch {}
+    }
+
+    func lastSystem(for source: Config.VMSource) -> LastSystem? {
+        guard let data = try? Data(contentsOf: lastSystemFile(source)) else {
+            return nil
+        }
+        return try? Self.decoder.decode(LastSystem.self, from: data)
+    }
+
+    // A route's version label from the facts of the image as it is now, or else from what the last copy of the same
+    // source ran. A guest sand cannot tell counts as macOS here, as it does for the route's OS label.
+    func routeVersion(_ vm: Config.VM, guest: GuestOS?, detector: GuestOSDetector) -> RouteVersion {
+        let os = guest ?? .macos
+        if let facts = Self.key(for: vm.source, detector: detector).flatMap(load), facts.systemChecked {
+            return .known(facts.system(for: os).flatMap { VersionLabel.label(os: os, system: $0) })
+        }
+        guard let last = lastSystem(for: vm.source), let label = last.facts.system(for: os).flatMap({ VersionLabel.label(os: os, system: $0) }) else {
+            return .unknown
+        }
+        return .lastKnown(label)
+    }
+
+    // What sand knows now of each route's version; with no store, no route carries or waits for one.
+    static func versionReader(_ store: ImageFactsStore?, detector: GuestOSDetector) -> RouteVersionReader {
+        guard let store else {
+            return { _, _ in .known(nil) }
+        }
+        return { store.routeVersion($0, guest: $1, detector: detector) }
     }
 
     private static let lock = Mutex(())

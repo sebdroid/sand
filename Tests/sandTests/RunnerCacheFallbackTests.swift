@@ -279,8 +279,25 @@ struct RunnerCacheFallbackTests {
         let stored = try #require(facts.load(key))
         #expect(stored.macOS == "26.6.2")
         #expect(stored.sudo == true)
+        #expect(facts.lastSystem(for: Config.VMSource(type: .local, image: nil, name: "golden")) == .init(macOS: "26.6.2", os: nil))
         let remote = f.host.remoteCommands
         let step = try #require(remote.firstIndex(of: "/bin/bash -lc '\(ImageFacts.stepCommand)'"))
         #expect(step < (remote.firstIndex { $0.contains(RunnerShare.name) } ?? -1))
+    }
+
+    // A new copy of the image that lands while a VM of the older one boots never gets the older one's system.
+    @Test func aBootRecordsWhatTheGuestSaysForTheCopyItWasClonedFrom() async throws {
+        let lines = try LogLines()
+        defer { lines.remove() }
+        let f = try await fixture(lines: lines)
+        let config = f.detectorHome.appendingPathComponent("vms/golden/config.json")
+        let pulled = Self.imageWritten.addingTimeInterval(3_600)
+        f.host.onTart("ip") { _ in try? FileManager.default.setAttributes([.modificationDate: pulled], ofItemAtPath: config.path) }
+        f.host.onExec("sw_vers") { _ in succeeded("os=Darwin\nversion=26.6.2\nsudo=yes\n") }
+
+        try await runUntilListening(f)
+
+        #expect(facts.load(key)?.macOS == "26.6.2")
+        #expect(facts.load("golden-\(Int(pulled.timeIntervalSince1970))")?.macOS == nil)
     }
 }

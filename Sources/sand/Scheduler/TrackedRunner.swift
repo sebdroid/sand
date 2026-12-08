@@ -27,6 +27,8 @@ protocol TrackedRunnerDelegate: Sendable {
 struct TrackedRunnerView: Sendable {
     let phase: RunnerPhase
     let record: OnDemandRecord
+    // What its runner registered with, nil until it registers: a VM of an older copy of the image carries its version.
+    var labels: [String]? = nil
 }
 
 // One on-demand runner's state from the scheduler's side: its phase, its record, its slot and memory, and every way it
@@ -80,6 +82,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     // A job that ran when sand shut down: the stop cut it off, even when the runner reported it.
     private(set) var cutJobAtShutdown = false
     private var registrationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var labels: [String]?
 
     init(
         record: OnDemandRecord,
@@ -119,7 +122,7 @@ actor TrackedRunner: OnDemandRunnerEvents {
     }
 
     var view: TrackedRunnerView {
-        TrackedRunnerView(phase: phase, record: record)
+        TrackedRunnerView(phase: phase, record: record, labels: labels)
     }
 
     func attach(_ task: Task<Void, Never>) {
@@ -242,6 +245,11 @@ actor TrackedRunner: OnDemandRunnerEvents {
             await setPhase(.registering)
         }
         return true
+    }
+
+    func registering(name: String, labels: [String]) async -> Bool {
+        self.labels = labels
+        return await registering(name: name)
     }
 
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext {

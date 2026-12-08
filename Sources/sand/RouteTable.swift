@@ -62,7 +62,38 @@ enum RouteTable {
                 "The \(one ? "image" : "images") of \(ConfigValidator.list(pulling)) \(one ? "is" : "are") not pulled yet, so \(one ? "its" : "their") labels leave out the OS until sand run pulls \(one ? "it" : "them"), and until then \(one ? "it counts as a macOS VM" : "they count as macOS VMs") for the limit of two. Set vm.guest to have the OS label at once."
             )
         }
+        lines += versionNotes(served)
         return lines.isEmpty ? [] : ["Routes:"] + lines
+    }
+
+    // A route whose version label sand has not read yet, or carries from the copy of its image before the last pull.
+    private static func versionNotes(_ routes: [RunnerRoute]) -> [String] {
+        var lines: [String] = []
+        let unread = routes.filter(\.waitsForVersion)
+        let names = ConfigValidator.unique(unread.map(\.name))
+        if !names.isEmpty {
+            let one = names.count == 1
+            let guests = Set(unread.map { $0.waitsForPull ? nil : $0.guest ?? .macos })
+            let example = guests == [.macos] ? "macos-27" : guests == [.linux] ? "ubuntu-24.04" : "macos-27 or ubuntu-24.04"
+            lines += [""] + wrap(
+                "sand does not know yet which system the \(one ? "image" : "images") of \(ConfigValidator.list(names)) \(one ? "runs" : "run"), so \(one ? "its" : "their") labels leave out the version label, such as \(example). sand run adds it once a VM of \(one ? "the image" : "each image") boots; a job that asks for it waits until then."
+            )
+        }
+        var carried: [(label: String, name: String)] = []
+        for route in routes where route.labels.keepsVersion {
+            guard case .lastKnown(let label) = route.version, !carried.contains(where: { $0.name.lowercased() == route.name.lowercased() }) else {
+                continue
+            }
+            carried.append((label, route.name))
+        }
+        if !carried.isEmpty {
+            let one = carried.count == 1
+            let named = ConfigValidator.prose(carried.map { "\($0.label) on \($0.name)" })
+            lines += [""] + wrap(
+                "\(named) \(one ? "is what its image" : "are what their images") ran before \(one ? "its" : "their") last pull; sand reads the system of \(one ? "the new copy" : "each new copy") once a VM of it boots."
+            )
+        }
+        return lines
     }
 
     // How each runner type gets the Actions runner, under the one folder this Mac keeps it in.

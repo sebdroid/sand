@@ -38,6 +38,7 @@ struct Validate: ParsableCommand {
             throw CommandFailure(problems: failure.problems + location.unreadIssues.map(\.message), exitCode: EXIT_FAILURE)
         }
         let detector = GuestOSDetector()
+        let facts = ImageFactsStore.standard(stateDirectory: OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser))
         let issues = RootCheck.validateIssues() + location.unreadIssues + issues(config, path: path, detector: detector)
         let failed = issues.contains { $0.severity == .error }
         print(Self.heading(issues: issues, location: location))
@@ -46,7 +47,7 @@ struct Validate: ParsableCommand {
         }
         Self.notes(config).forEach { print("- [info] \($0)") }
         if !failed {
-            let routes = config.routes(guest: detector.guest(for:), notPulled: detector.notPulled)
+            let routes = config.routes(guest: detector.guest(for:), notPulled: detector.notPulled, version: ImageFactsStore.versionReader(facts, detector: detector))
             let table = RouteTable.lines(config, routes: routes, only: only, memory: RouteTable.memory(config, detector: detector))
             if !table.isEmpty {
                 print("")
@@ -102,6 +103,7 @@ struct Validate: ParsableCommand {
             + validator.validateOnly(only, config: config)
             + validator.validateMacOSGuests(config, only: only)
             + ConfigValidator.unreadGuestIssues(config, only: only, detector: detector)
+            + ConfigValidator.versionLookalikeIssues(config, only: only, detector: detector, facts: .standard(stateDirectory: stateDirectory))
             + validator.validateMemory(config, detector: detector, host: host, only: only, outsideMb: outside, outsideAssumed: hostMemoryGb != nil)
             + ConfigValidator.diskIssues(config, only: only, detector: detector, facts: .standard(stateDirectory: stateDirectory), reading: diskReading)
             + ConfigFileSafety.issues(for: config, at: Config.expandPath(path))

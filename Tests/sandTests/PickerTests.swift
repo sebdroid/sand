@@ -132,6 +132,13 @@ private func waitingForPull(_ id: Int, route index: Int, age: Int, held: Set<Int
     return PickerJob(job: job(id, route: index, age: age, labels: labels).job, apiURL: apiURL, match: match, servingRoutes: held)
 }
 
+// A job that asks for a version label of a route whose system sand has not read yet, or reads again after a pull.
+private func waitingForVersion(_ id: Int, route index: Int, age: Int, kind: ImageWaitRoute.Kind = .version) -> PickerJob {
+    let labels = ["self-hosted", "macos-27"]
+    let waited = ImageWaitRoute(index: index, title: "type\(index) on work (route \(index))", typeName: "type\(index)", image: "ghcr.io/acme/type\(index):latest", kind: kind)
+    return PickerJob(job: job(id, route: index, age: age, labels: labels).job, apiURL: apiURL, match: .unmatched(.waitingForImage(labels: labels, routes: [waited])), servingRoutes: [])
+}
+
 private func polled(_ job: PickerJob, secondsAgo seconds: Int) -> PickerJob {
     var job = job
     job.polledAt = now - .seconds(seconds)
@@ -212,6 +219,7 @@ private func withoutMemoryLeft(_ decision: PickerDecision) -> PickerDecision {
     same.waitingForMacOSSlot = decision.waitingForMacOSSlot
     same.wantLinuxPlace = decision.wantLinuxPlace
     same.waitingForBudget = decision.waitingForBudget
+    same.versionWaits = decision.versionWaits
     return same
 }
 
@@ -603,6 +611,53 @@ struct PickerTests {
         #expect(unserved.boots.isEmpty)
         #expect(unserved.imageWaits == [.init(image: "ghcr.io/acme/type1:latest", jobID: 1)])
         #expect(reason(unserved, job: 1)?.hasPrefix("type1 on work (route 1) comes first for this job") == true)
+    }
+
+    // A job that waits for a version label boots nothing and is no job a free place could boot for, so it never holds
+    // back the system check boot it waits for; that boot is asked for its image, once for each image.
+    @Test func aJobWaitingForAVersionBootsNothingAndAsksForASystemCheckBootOfItsImage() {
+        let decision = pick(
+            routes: [route(0), route(1, type: 1)],
+            jobs: [waitingForVersion(1, route: 1, age: 90), waitingForVersion(2, route: 1, age: 60, kind: .pulledAgain("macos-26"))]
+        )
+
+        #expect(decision.boots.isEmpty)
+        #expect(decision.imageWaits.isEmpty)
+        #expect(decision.versionWaits == ["ghcr.io/acme/type1:latest"])
+        #expect(decision.wantMacOSSlot.isEmpty && decision.waitingForMacOSSlot.isEmpty)
+        #expect(reason(decision, job: 1) == "no route here has all of self-hosted, macos-27 yet: sand learns which system type1 on work (route 1) runs when a VM of its image, ghcr.io/acme/type1:latest, boots, or with a short system check boot once this Mac is not busy")
+        #expect(reason(decision, job: 2) == "no route here has all of self-hosted, macos-27 yet: type1 on work (route 1) carries macos-26 from before its image, ghcr.io/acme/type1:latest, was pulled again, and sand learns which system the new copy runs when a VM of it boots, or with a short system check boot once this Mac is not busy")
+    }
+
+    // An image that is not on this Mac yet is pulled first; a warm-only route's warm VM reads its system as it boots.
+    @Test func aJobWaitingForAVersionOfAnImageNotPulledOrOfAWarmOnlyRoute() {
+        let unpulled = pick(routes: [route(1, type: 1, imageReady: false)], jobs: [waitingForVersion(1, route: 1, age: 90)])
+        #expect(unpulled.imageWaits == [.init(image: "ghcr.io/acme/type1:latest", jobID: 1)])
+        #expect(unpulled.versionWaits.isEmpty)
+
+        let warm = pick(routes: [route(1, type: 1, onDemand: false, warm: 1, maxRunners: 1)], jobs: [waitingForVersion(1, route: 1, age: 90)])
+        #expect(warm.versionWaits.isEmpty)
+        #expect(reason(warm, job: 1) == "route type1 on work (route 1) has no on-demand VMs; it waits for its warm runner, which reads the system ghcr.io/acme/type1:latest runs as it boots")
+    }
+
+    // A warm VM cloned before a pull brought a macOS 27 copy registered with macos-26, so GitHub never gives it a job for
+    // macos-27: that job gets a VM of its own, which registers with the new copy's version.
+    @Test func aRunnerServesOnlyAJobWhoseLabelsItRegisteredWith() {
+        func decide(registered version: String?) -> PickerDecision {
+            var warm = runner("type0-warm1", route: 0, idle(for: 60), warm: true, name: "type0-aaaaa", started: 3_000)
+            warm.labels = version.map { ["self-hosted", "macOS", "ARM64", "sand", "type0", $0] }
+            return pick(routes: [route(0, warm: 1, maxRunners: 2)], jobs: [job(1, route: 0, age: 90)], runners: [warm], holders: [.warm("type0-warm1")], free: 1)
+        }
+
+        let old = decide(registered: "macos-26")
+        #expect(old.boots.map(\.job.id) == [1])
+        #expect(reason(old, job: 1) != "served by type0-warm1 (listening)")
+
+        for version in ["macos-27", "MACOS-27", nil] {
+            let served = decide(registered: version)
+            #expect(served.boots.isEmpty, "\(version ?? "not registered")")
+            #expect(reason(served, job: 1) == "served by type0-warm1 (listening)", "\(version ?? "not registered")")
+        }
     }
 
     @Test func aJobWaitingForTheOSLabelOfARouteNotServedHereOrAlreadyPulledAddsNoImageWait() {
