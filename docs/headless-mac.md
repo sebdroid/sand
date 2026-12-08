@@ -32,7 +32,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 
 | File | Path |
 | --- | --- |
-| Config | `/Users/sand/sand.yml` |
+| Config | `/Users/sand/.config/sand/config.yml`, or `/Users/sand/sand.yml` on a host set up before, which the job runs while that file exists |
 | GitHub App key | `/Users/sand/.config/sand/github-app.pem` |
 | Environment file, if you make one | `/Users/sand/.config/sand/env` |
 | sand's log | `/Users/sand/Library/Logs/sand.log` |
@@ -47,22 +47,24 @@ All but the last three files are in the run user's home, not yours. The paths as
 
 ## 1. Create the run user
 
-> [!WARNING]
-> Do not sign in as the run user before the launchd job has run once. The wrapper in step 3 creates the user's login keychain with an empty password, so that it can unlock it at every start. If the user signs in first, macOS creates that keychain with the user's password, and the wrapper cannot unlock it.
+The run user is an account that is only for sand and that nobody signs in as. Tart needs the run user's login keychain unlocked to start a VM, and with nobody signed in nothing unlocks it, so the wrapper in step 3 makes that keychain itself, with an empty password, and unlocks it at every start. This works only for an account whose keychain the wrapper made. An account that has signed in, at the screen, through automatic login or through Screen Sharing, has a login keychain with its own password, which the wrapper cannot unlock. So create a new account for sand, never sign in as it, and keep nothing else in its keychain.
 
-Create the run user as a standard user, not an admin, and look up its home folder. `sysadminctl` asks for a password, which sand never uses, so it can be one that nobody keeps. `createhomedir` makes the home folder:
+If sand has to run as an account that is also used for other things, such as a service account that people or other tools sign in as, do not make it the run user. Run sand as a launch agent of that account instead, as [signed-in-mac.md](signed-in-mac.md) describes, where its own sign-in unlocks its keychain. If the Mac has to start sand by itself after a restart, turn on automatic login for that account, which needs FileVault off.
+
+Create the run user as a standard user, not an admin, and look up its home folder and the config's path in it. `sysadminctl` asks for a password, which sand never uses, so it can be one that nobody keeps. `createhomedir` makes the home folder:
 
 ```sh
 sudo sysadminctl -addUser "$SAND_USER" -password -
 sudo createhomedir -c -u "$SAND_USER"
 SAND_HOME=$(dscl . -read "/Users/$SAND_USER" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+CONFIG=$SAND_HOME/.config/sand/config.yml
 ```
 
-Without a terminal to ask at, give the password in place of `-`, as in `-password "$(openssl rand -hex 24)"`. Use a user that has never signed in. An account that has, by hand or through automatic login, already has a login keychain with its own password, which the wrapper cannot unlock, so it cannot be the run user. If you created the run user earlier and nobody has signed in as it, run only the last line.
+Without a terminal to ask at, give the password in place of `-`, as in `-password "$(openssl rand -hex 24)"`. If you created the run user earlier and nobody has signed in as it, run only the last two lines. On a host set up before, whose config is the run user's `~/sand.yml`, set `CONFIG=$SAND_HOME/sand.yml` instead, because the job runs that file while it exists, even next to a `~/.config/sand/config.yml`.
 
 ## 2. Put the config and key in the run user's home
 
-The config goes to `~/sand.yml` in the run user's home, which the wrapper reads unless the env file sets `SAND_CONFIG`. It names the key as `privateKeyPath: ~/.config/sand/github-app.pem`, and sand reads `~` as the run user's home. First make the folders, with the config folder readable only by the run user:
+The config goes to `~/.config/sand/config.yml` in the run user's home, `$CONFIG`, which the wrapper reads unless the env file sets `SAND_CONFIG`. It names the key as `privateKeyPath: ~/.config/sand/github-app.pem`, and sand reads `~` as the run user's home. First make the folders, with the config folder readable only by the run user:
 
 ```sh
 SAND_GROUP=$(id -gn "$SAND_USER")
@@ -73,9 +75,9 @@ sudo chmod 700 "$SAND_HOME/.config/sand"
 Then move the config and key from your `~/.config/sand/` into them, and check the config as the run user:
 
 ```sh
-sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/config.yml "$SAND_HOME/sand.yml" &&
+sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/config.yml "$CONFIG" &&
   sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
-  sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml" &&
+  sudo -u "$SAND_USER" -H sand validate --config "$CONFIG" &&
   rm -f ~/.config/sand/config.yml ~/.config/sand/github-app.pem
 ```
 
@@ -85,7 +87,7 @@ To load the key with `privateKeyCommand` instead, leave out the second `install`
 
 ### If the config and key are in Parameter Store or Secrets Manager
 
-If the config and key are in a store, as on an EC2 Mac, fetch them as the setup script's configure phase does. Set `SAND_USER` as under Before you start and `SAND_HOME` as in step 1, and run the first block of step 2, which sets `SAND_GROUP` and makes the folders. Then run the block below in place of the second one. It needs the AWS CLI, which you install with the steps under [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager). Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
+If the config and key are in a store, as on an EC2 Mac, fetch them as the setup script's configure phase does. Set `SAND_USER` as under Before you start and `SAND_HOME` and `CONFIG` as in step 1, and run the first block of step 2, which sets `SAND_GROUP` and makes the folders. Then run the block below in place of the second one. It needs the AWS CLI, which you install with the steps under [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager). Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
 
 ```sh
 REGION=<region>
@@ -96,16 +98,16 @@ RUNNER_PREFIX=<a name unique to this host>
   aws ssm get-parameter --region "$REGION" --name "$PREFIX/sand.yml" --with-decryption --query Parameter.Value --output text > sand.yml &&
   aws ssm get-parameter --region "$REGION" --name "$PREFIX/github-app-private-key" --with-decryption --query Parameter.Value --output text > github-app.pem &&
   sed -i '' "s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g" sand.yml &&
-  sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" sand.yml "$SAND_HOME/sand.yml" &&
+  sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" sand.yml "$CONFIG" &&
   sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
   rm -f github-app.pem sand.yml
 ) &&
-  sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml"
+  sudo -u "$SAND_USER" -H sand validate --config "$CONFIG"
 ```
 
 For Secrets Manager, store each file as plain text with `--secret-string`, and read each one with `aws secretsmanager get-secret-value --region "$REGION" --secret-id "$PREFIX/sand.yml" --query SecretString --output text` and the same for `github-app-private-key`. A secret stored as binary prints `None`. `sand validate` rejects that as `sand.yml`, but it only checks that the key file can be read, so a key stored as binary first shows up when step 4 runs `sand doctor --config`. With `privateKeyCommand`, leave out the key's `aws` line, its `install`, and `github-app.pem` in the `rm`.
 
-Environment variables for sand and Tart, such as `TART_REGISTRY_PASSWORD` or `TART_HOME`, go in `$SAND_HOME/.config/sand/env`, which the wrapper reads at every start. The wrapper refuses to start unless the run user owns that file with mode 600 or 400. A `SAND_CONFIG` set there replaces `~/sand.yml` as the config.
+Environment variables for sand and Tart, such as `TART_REGISTRY_PASSWORD` or `TART_HOME`, go in `$SAND_HOME/.config/sand/env`, which the wrapper reads at every start. The wrapper refuses to start unless the run user owns that file with mode 600 or 400. A `SAND_CONFIG` set there replaces `$CONFIG` as the config.
 
 ## 3. Install the wrapper
 
@@ -187,10 +189,27 @@ trap - EXIT
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
 [[ $("$sand" run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
-exec "$sand" run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+
+# The job's working folder is the run user's home, so a host set up before, whose config is ~/sand.yml, still runs it.
+# With none of these, sand's own error names the place a new host should use.
+config=${SAND_CONFIG:-}
+if [[ -z $config ]]; then
+  places=("$PWD/sand.yml" "$HOME/.config/sand/config.yml" "$HOME/sand.yml")
+  config=${places[2]}
+  for place in $places; do
+    if [[ -e $place ]]; then
+      config=$place
+      break
+    fi
+  done
+  for place in $places; do
+    [[ ! -e $place || $place -ef $config ]] || print -u2 "sand-launch: running $config, so $place is not read; remove one of them"
+  done
+fi
+exec "$sand" run $watch --config "$config" "$@"
 ```
 
-The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then runs `sand run` from `/usr/local/bin/sand`, or without it from `/opt/homebrew/bin/sand`, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then runs `sand run` from `/usr/local/bin/sand`, or without it from `/opt/homebrew/bin/sand`, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself. It runs the first config of these that exists: `sand.yml` in its working folder, which is the run user's home, then `~/.config/sand/config.yml`, then `~/sand.yml`. So a host set up before keeps running its `~/sand.yml`, a new host runs `~/.config/sand/config.yml`, and `sand-launchd.log` names a file that is left unread.
 
 Install the wrapper, with its folder:
 
@@ -202,7 +221,7 @@ sudo install -d -m 755 -o root -g wheel /usr/local/libexec/sand &&
 sand pulls the images it needs when it first starts, so the first job waits for its image, which is tens of gigabytes. `sand.log` shows the pull as `prepare source <image>` for a warm runner or `image <image> is not pulled yet` for a waiting job, and a failed pull as `prepare source <image> failed` or `prepare image <image> failed`. While a pull runs, sand logs `pull <image>:` and how long it has taken every 30 seconds. To pull the images ahead of time once step 2 has put the config in place, run `sand prepare --no-tool-caches` as the run user with the env file read as the wrapper reads it, so that it uses the job's `TART_HOME`, `SAND_CONFIG` and registry login:
 
 ```sh
-sudo -u "$SAND_USER" -H zsh -c 'set -a; [[ ! -e ~/.config/sand/env ]] || source ~/.config/sand/env; exec sand prepare --no-tool-caches --config "${SAND_CONFIG:-$HOME/sand.yml}"'
+sudo -u "$SAND_USER" -H zsh -c 'set -a; [[ ! -e ~/.config/sand/env ]] || source ~/.config/sand/env; exec sand prepare --no-tool-caches --config "${SAND_CONFIG:-$1}"' _ "$CONFIG"
 ```
 
 `--no-tool-caches` makes it only pull. `sand prepare` prints its log lines in the terminal as it goes. Building a tool cache boots a VM, which needs the keychain that the wrapper makes only when step 4 starts the job, and sand builds the caches itself once it serves and the Mac is idle.
@@ -214,64 +233,100 @@ The job starts the wrapper as the run user at every boot. Keep its `UserName` ke
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  sand's launchd job. It starts sand at boot as the run user: a standard user that is only for sand and that
+  nobody signs in as, because the launch script makes that user's login keychain with an empty password.
+
+  Replace @USER@ with the short name of the user that runs sand, everywhere in this file. If that user's home
+  folder is not in /Users, write the whole home folder wherever a path below starts with /Users/.
+-->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>dev.sand.runner</string>
+	<!-- The launch script unlocks the run user's login keychain and then runs sand run. -->
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/libexec/sand/sand-launch.sh</string>
 	</array>
+	<!-- The run user. Without it the job runs as root, and sand refuses to run as root. -->
 	<key>UserName</key>
 	<string>@USER@</string>
 	<key>WorkingDirectory</key>
-	<string>@HOME@</string>
+	<string>/Users/@USER@</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
-		<string>@HOME@</string>
+		<string>/Users/@USER@</string>
+		<!-- /usr/local/bin comes first, so Tart runs the softnet there, which has the setuid bit, and not Homebrew's. -->
 		<key>PATH</key>
 		<string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>SAND_LOG_FILE</key>
-		<string>@HOME@/Library/Logs/sand.log</string>
+		<string>/Users/@USER@/Library/Logs/sand.log</string>
+		<!-- 1 only on a Mac that blocks its VMs from instance metadata: the launch script then waits for that block. -->
 		<key>SAND_REQUIRE_GUEST_IMDS_BLOCK</key>
-		<string>@REQUIRE_GUEST_IMDS_BLOCK@</string>
+		<string>0</string>
 	</dict>
+	<!-- launchd starts the launch script again whenever it exits, at most once every 30 seconds. -->
 	<key>KeepAlive</key>
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<!-- sand gets 60 seconds to stop its VMs before launchd ends it. -->
 	<key>ExitTimeOut</key>
 	<integer>60</integer>
 	<key>StandardOutPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 </dict>
 </plist>
 ```
 
-`@USER@` is the run user and `@HOME@` its home. `@REQUIRE_GUEST_IMDS_BLOCK@` stays `0`, except on an EC2 Mac that blocks its VMs from instance metadata: there, install the block first as under [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand), and write `1` in the command below. launchd starts the wrapper again whenever it exits, at most once every 30 seconds. The job's `PATH` puts `/usr/local/bin` first, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit. `/opt/homebrew/bin` comes next, so sand finds the Tart that Homebrew installed. Keep no `tart` of your own in `/usr/local/bin` next to Homebrew's, because the job would run that one.
+`@USER@` is the run user, and the job needs nothing else from you. If its home is not in `/Users`, write the whole home in place of `/Users/@USER@`. `SAND_REQUIRE_GUEST_IMDS_BLOCK` stays `0`, except on an EC2 Mac that blocks its VMs from instance metadata: there, install the block first as under [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand), and change it to `1` in your copy. launchd starts the wrapper again whenever it exits, at most once every 30 seconds. The job's `PATH` puts `/usr/local/bin` first, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit. `/opt/homebrew/bin` comes next, so sand finds the Tart that Homebrew installed. Keep no `tart` of your own in `/usr/local/bin` next to Homebrew's, because the job would run that one.
 
-Write the job's plist and start the job:
+Copy the template, open the copy in an editor and put the run user's name in place of every `@USER@`, as its first comment says:
 
 ```sh
-sed -e "s|@USER@|$SAND_USER|g" -e "s|@HOME@|$SAND_HOME|g" -e "s|@REQUIRE_GUEST_IMDS_BLOCK@|0|g" docs/ec2-mac/dev.sand.runner.plist \
-  | sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null
-sudo chown root:wheel /Library/LaunchDaemons/dev.sand.runner.plist
-sudo chmod 644 /Library/LaunchDaemons/dev.sand.runner.plist
+cp docs/ec2-mac/dev.sand.runner.plist ~/dev.sand.runner.plist
+nano ~/dev.sand.runner.plist
+```
+
+Or let `sed` write the copy, with the home from step 1: `sed -e "s|/Users/@USER@|$SAND_HOME|g" -e "s/@USER@/$SAND_USER/g" docs/ec2-mac/dev.sand.runner.plist > ~/dev.sand.runner.plist`.
+
+Check the copy. The first line must print `0`, the second the run user's name, and the third `OK`:
+
+```sh
+grep -c '@USER@' ~/dev.sand.runner.plist
+plutil -extract UserName raw ~/dev.sand.runner.plist
+plutil -lint ~/dev.sand.runner.plist
+```
+
+Install the job and start it:
+
+```sh
+sudo install -m 644 -o root -g wheel ~/dev.sand.runner.plist /Library/LaunchDaemons/dev.sand.runner.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
+
+Check that it started:
+
+```sh
+sudo launchctl print system/dev.sand.runner | grep -E 'state =|last exit code'
+sudo -u "$SAND_USER" tail -n 20 "$SAND_HOME/Library/Logs/sand-launchd.log"
+```
+
+The first line shows `state = running` once the wrapper runs. Otherwise the last exit code and the wrapper's lines in `sand-launchd.log` say what stopped it, and launchd tries again every 30 seconds.
 
 Then check the host as the run user, with the `SAND_CONFIG` path if you set one:
 
 ```sh
-sudo -u "$SAND_USER" -H sand doctor --config "$SAND_HOME/sand.yml"
+sudo -u "$SAND_USER" -H sand doctor --config "$CONFIG"
 ```
 
-With no error, it prints a line that starts with `Your system is ready to run sand`, followed by any warnings, and it exits 1 after a line that starts with `- [error]`. `sand doctor --jobs --config "$SAND_HOME/sand.yml"`, run the same way, also shows the App's permissions and the route each queued job would get.
+With no error, it prints a line that starts with `Your system is ready to run sand`, followed by any warnings, and it exits 1 after a line that starts with `- [error]`. `sand doctor --jobs --config "$CONFIG"`, run the same way, also shows the App's permissions and the route each queued job would get.
 
 sand serves once `sand.log` shows `SSH ready after` for a warm runner, or, with on-demand runners only, once a job that asks for a runner type's label starts on the Mac. After a line with `without a reload: running config`, an earlier `SSH ready after` still counts, because sand replaced no VM for it, but not one from before a `reload called off` line, since the drain before that removed idle runners. A line with `no successful poll of` means that sand cannot read GitHub's queue, and a line with `not applied` names what is wrong with a changed config that sand did not take.
 
@@ -324,7 +379,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 `bootout` sends SIGTERM, and sand stops its VMs before it exits. `bootout` can return before that, so the second line waits until launchd has unloaded the job. A SIGTERM sent with `launchctl kill` instead restarts sand, because under the job's `KeepAlive` launchd starts it again whatever its exit status. A restart makes any running job fail at once with the runner's shutdown message, so do it while the host is idle. A changed plist, wrapper or environment file needs a restart, because a reload keeps the arguments and environment sand started with. After a drain to a stop, the job is disabled, so serve again with the commands under [Drain to a stop](#drain-to-a-stop) instead.
 
-If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$SAND_HOME/sand.yml"` to remove the VMs and runners it left behind, and start the job again with the last line. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. The job has to be stopped first. While it runs, it holds the record of on-demand runners and its warm VMs, so `sand destroy` leaves them alone and exits 1, as the README's [On-demand runners](../README.md#on-demand-runners) section describes.
+If sand was killed hard, run the first two lines to stop the job, then run `sudo -u "$SAND_USER" -H sand destroy --config "$CONFIG"` to remove the VMs and runners it left behind, and start the job again with the last line. `sand destroy` keeps a VM whose runner is still running a job, and then exits 1. The job has to be stopped first. While it runs, it holds the record of on-demand runners and its warm VMs, so `sand destroy` leaves them alone and exits 1, as the README's [On-demand runners](../README.md#on-demand-runners) section describes.
 
 ## Reload
 
@@ -337,7 +392,7 @@ To apply a new sand version or a rotated key without losing a job, send sand SIG
 sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. To change the config, edit the run user's `sand.yml`, or the file that `SAND_CONFIG` names, as the run user, such as with `sudo -u "$SAND_USER" -H vi "$SAND_HOME/sand.yml"`. A sand started with `--watch-config` also applies a changed config without a signal, and restarts only when the change affects what it serves or a newer sand is installed.
+sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. To change the config, edit the run user's config, `$CONFIG`, or the file that `SAND_CONFIG` names, as the run user, such as with `sudo -u "$SAND_USER" -H vi "$CONFIG"`. A sand started with `--watch-config` also applies a changed config without a signal, and restarts only when the change affects what it serves or a newer sand is installed.
 
 ## Drain to a stop
 
@@ -445,7 +500,7 @@ Every step above works over SSH, because the launchd job needs no login session,
 
 - Keep the key in a file, or in a store that the run user reaches without a login session, such as AWS through the instance role or through credentials in the env file. The Keychain route has not been tried under the launchd job, as the key store page says.
 - Keep the Mac from sleeping, as the README's [Caveats](../README.md#caveats) describe, because nobody is there to wake it.
-- Leave the run user signed out, as the warning in step 1 says, so that the wrapper keeps the keychain it can unlock.
+- Leave the run user signed out, as step 1 says, so that the wrapper keeps the keychain it can unlock.
 
 ### A Mac that nobody sits at
 
@@ -491,7 +546,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `configure`: `read_store`, `find_aws_cli`, `fetch_parameter`, `fetch_secret` | Reads the config and key from the store with the AWS CLI, or stops when the file it would leave in place is missing | [If the config and key are in Parameter Store or Secrets Manager](#if-the-config-and-key-are-in-parameter-store-or-secrets-manager) |
 | `configure`: `fill_runner_prefix` | Replaces `@RUNNER_PREFIX@` in the config | The `sed` line in that block |
 | `configure`: `check_key_route` | Stops when the config names its key in another way than `--key-route` says | Check that the config names the key with `privateKeyPath` when step 2 installs a key file, and with `privateKeyCommand` when it does not |
-| `configure`: `place_file` | Writes `sand.yml` with mode 600 and the key with mode 400 as the run user, in folders it makes | [Step 2](#2-put-the-config-and-key-in-the-run-users-home) |
+| `configure`: `place_file` | Writes the config with mode 600, to `~/.config/sand/config.yml` or to the `~/sand.yml` of a host set up before, and the key with mode 400 as the run user, in folders it makes | [Step 2](#2-put-the-config-and-key-in-the-run-users-home) |
 | `configure`: `sand validate` | Checks the config as the run user, and leaves the images to sand's first start | Step 2 |
 | `start`: `sand-pf-load.sh` and the metadata block's job | Puts the rules in force and loads their job before the runner job | Installing the block by hand |
 | `start`: the runner job, `reload_runner`, `unload_job` | Loads the job, or applies changed files with a SIGHUP for `--reload` or a restart for `--restart` | Step 4, [Reload](#reload) and [Stop and restart](#stop-and-restart) |
@@ -525,6 +580,7 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | `rm -f` neither reports a missing file nor changes the exit status for it | `man rm` on macOS |
 | A command given to `ssh` runs instead of a login shell, so zsh does not read `/etc/zprofile`, where `path_helper` adds `/etc/paths` with `/usr/local/bin` to `PATH`, and Homebrew adds its `bin` from your shell's config file | `man ssh`, `man zsh`, `man path_helper` and `/etc/zprofile` on macOS, and [Homebrew, Installation](https://docs.brew.sh/Installation) |
 | `sysadminctl -addUser` takes the password after `-password`, and `-` in its place asks for it at a prompt | The usage text of `sysadminctl` on macOS |
+| Automatic login is unavailable while FileVault is on, and manual login is then required | [Apple, How to log in automatically to a Mac user account](https://support.apple.com/en-us/102316) |
 | `brew list --versions` shows a formula's installed version, and `--pinned` lists pinned packages | [Homebrew, Manpage](https://docs.brew.sh/Manpage) |
 | `brew upgrade` with no names upgrades every outdated package that is not pinned, and a pinned one moves only after `brew unpin` | [Homebrew, Manpage](https://docs.brew.sh/Manpage) and [FAQ](https://docs.brew.sh/FAQ) |
 | `brew uninstall` of a pinned formula prints that it must be unpinned, removes nothing and leaves the exit status at 0 | [Homebrew/brew, `uninstall.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/uninstall.rb) |

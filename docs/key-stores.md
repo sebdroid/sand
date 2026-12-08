@@ -98,11 +98,11 @@ When sand runs as the launchd job of the headless guide, the command gets the jo
 
 Give the program by its absolute path, so that the command does not depend on the `PATH` it gets. `sudo -u "$SAND_USER" -i command -v op` shows where it is.
 
-To try a command, run `sand doctor` with the job's environment, so that the result matches what the job will see. `SAND_USER` and `SAND_HOME` are set as in the headless guide:
+To try a command, run `sand doctor` with the job's environment and config, so that the result matches what the job will see. `SAND_USER`, `SAND_HOME` and `CONFIG` are set as in the headless guide:
 
 ```sh
 cd "$SAND_HOME" && sudo -u "$SAND_USER" env -i HOME="$SAND_HOME" PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-  zsh -c 'set -a; if [[ -e ~/.config/sand/env ]]; then source ~/.config/sand/env; fi; sand doctor --config ~/sand.yml'
+  zsh -c 'set -a; if [[ -e ~/.config/sand/env ]]; then source ~/.config/sand/env; fi; sand doctor --config "${SAND_CONFIG:-$1}"' _ "$CONFIG"
 ```
 
 ## References

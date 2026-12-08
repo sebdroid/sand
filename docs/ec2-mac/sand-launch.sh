@@ -73,4 +73,21 @@ trap - EXIT
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
 [[ $("$sand" run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
-exec "$sand" run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+
+# The job's working folder is the run user's home, so a host set up before, whose config is ~/sand.yml, still runs it.
+# With none of these, sand's own error names the place a new host should use.
+config=${SAND_CONFIG:-}
+if [[ -z $config ]]; then
+  places=("$PWD/sand.yml" "$HOME/.config/sand/config.yml" "$HOME/sand.yml")
+  config=${places[2]}
+  for place in $places; do
+    if [[ -e $place ]]; then
+      config=$place
+      break
+    fi
+  done
+  for place in $places; do
+    [[ ! -e $place || $place -ef $config ]] || print -u2 "sand-launch: running $config, so $place is not read; remove one of them"
+  done
+fi
+exec "$sand" run $watch --config "$config" "$@"

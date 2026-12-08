@@ -1,39 +1,52 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  sand's launchd job. It starts sand at boot as the run user: a standard user that is only for sand and that
+  nobody signs in as, because the launch script makes that user's login keychain with an empty password.
+
+  Replace @USER@ with the short name of the user that runs sand, everywhere in this file. If that user's home
+  folder is not in /Users, write the whole home folder wherever a path below starts with /Users/.
+-->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>dev.sand.runner</string>
+	<!-- The launch script unlocks the run user's login keychain and then runs sand run. -->
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/libexec/sand/sand-launch.sh</string>
 	</array>
+	<!-- The run user. Without it the job runs as root, and sand refuses to run as root. -->
 	<key>UserName</key>
 	<string>@USER@</string>
 	<key>WorkingDirectory</key>
-	<string>@HOME@</string>
+	<string>/Users/@USER@</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
-		<string>@HOME@</string>
+		<string>/Users/@USER@</string>
+		<!-- /usr/local/bin comes first, so Tart runs the softnet there, which has the setuid bit, and not Homebrew's. -->
 		<key>PATH</key>
 		<string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>SAND_LOG_FILE</key>
-		<string>@HOME@/Library/Logs/sand.log</string>
+		<string>/Users/@USER@/Library/Logs/sand.log</string>
+		<!-- 1 only on a Mac that blocks its VMs from instance metadata: the launch script then waits for that block. -->
 		<key>SAND_REQUIRE_GUEST_IMDS_BLOCK</key>
-		<string>@REQUIRE_GUEST_IMDS_BLOCK@</string>
+		<string>0</string>
 	</dict>
+	<!-- launchd starts the launch script again whenever it exits, at most once every 30 seconds. -->
 	<key>KeepAlive</key>
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<!-- sand gets 60 seconds to stop its VMs before launchd ends it. -->
 	<key>ExitTimeOut</key>
 	<integer>60</integer>
 	<key>StandardOutPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>@HOME@/Library/Logs/sand-launchd.log</string>
+	<string>/Users/@USER@/Library/Logs/sand-launchd.log</string>
 </dict>
 </plist>

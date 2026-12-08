@@ -20,7 +20,7 @@ phases:
              pulls missing images itself when it starts
   start      load the launchd jobs, reload the pf job when its files changed, and apply changes to
              sand's files only with --reload or --restart; a sand started with --watch-config
-             reloads a changed sand.yml by itself
+             reloads a changed config by itself
   verify     sand doctor, job state, then wait for a VM that accepts ssh, or with no warm runner,
              for sand to poll GitHub without a failed poll; it waits longer while sand pulls an image
              and fails when a pull fails
@@ -51,9 +51,9 @@ options:
   --config-secret ID    read only sand.yml from this Secrets Manager secret (a name or an ARN);
                         either one works alone, and together they replace --secrets-prefix
   --runner-prefix NAME  replaces @RUNNER_PREFIX@ in sand.yml
-  --restart             let start restart a running sand whose plist, sand-launch.sh, binary, sand.yml
+  --restart             let start restart a running sand whose plist, sand-launch.sh, binary, config
                         or key changed; this stops its VMs and any job in them
-  --reload              let start apply a changed binary, key or sand.yml by sending sand SIGHUP and
+  --reload              let start apply a changed binary, key or config by sending sand SIGHUP and
                         waiting until it has restarted itself, once its running jobs finish; a changed
                         plist or sand-launch.sh still needs --restart
   --reload-timeout SEC  how long --reload waits for sand to restart (default 0, no limit)
@@ -286,8 +286,26 @@ unload_job() {
   done
 }
 
+# /Users/@USER@ goes first, so a run user whose home is not in /Users gets its own.
 render_runner_plist() {
-  render "$files_dir/dev.sand.runner.plist" "@USER@=$run_user" "@HOME@=$run_home" "@REQUIRE_GUEST_IMDS_BLOCK@=$block_imds"
+  local plist
+  plist=$(render "$files_dir/dev.sand.runner.plist" "/Users/@USER@=$run_home" "@USER@=$run_user")
+  if (( block_imds )); then
+    print -r -- "$plist" | plutil -replace EnvironmentVariables.SAND_REQUIRE_GUEST_IMDS_BLOCK -string 1 -o - -
+  else
+    print -r -- "$plist"
+  fi
+}
+
+# The plist's values as this Mac's plutil writes them, so that neither a comment nor a plutil that writes the same
+# values otherwise after a macOS update counts as a change to the job.
+plist_sha() {
+  local xml
+  if [[ -f $1 ]] && xml=$(plutil -convert xml1 -o - "$1" 2>/dev/null); then
+    print -r -- "$xml" | shasum -a 256 | cut -c1-64
+  else
+    file_sha "$1"
+  fi
 }
 
 # The SHA-256 of the sand that the wrapper starts: /usr/local/bin/sand when the run user can run it, and otherwise
@@ -309,27 +327,40 @@ config_sets() {
   sudo -u "$1" -H env "PATH=$PATH" cat "$2" 2>/dev/null | sets_key "$3"
 }
 
+# The config that sand-launch.sh runs for the home $1, or the run user's, when the env file sets no SAND_CONFIG. The
+# job's working folder is that home, so the wrapper's ./sand.yml is ~/sand.yml, and it wins over the config folder's.
+job_config() {
+  local home=${1:-$run_home}
+  if [[ -e $home/sand.yml ]]; then
+    print -r -- "$home/sand.yml"
+  else
+    print -r -- "$home/.config/sand/config.yml"
+  fi
+}
+
 # Whether the sand.yml that configure leaves in place, the one read from the store or the one already there, sets $1.
 planned_config_sets() {
   if [[ -f $work/sand.yml ]]; then
     sets_key "$1" <"$work/sand.yml"
   else
-    config_sets "$run_user" "$run_home/sand.yml" "$1"
+    config_sets "$run_user" "$(job_config)" "$1"
   fi
 }
 
 # What the running sand was started from, one "name value" line each, read as the user the installed plist names.
+# The config's line keeps the name sand.yml, which records from older scripts use, whichever file the job runs.
 runner_state() {
-  local user home
+  local user home config
   user=$(plutil -extract UserName raw -o - "$runner_plist" 2>/dev/null) || user=$run_user
   home=$(plutil -extract EnvironmentVariables.HOME raw -o - "$runner_plist" 2>/dev/null) || home=$run_home
-  print -r -- "plist $(file_sha "$runner_plist")"
+  config=$(job_config "$home")
+  print -r -- "plist $(plist_sha "$runner_plist")"
   print -r -- "sand-launch.sh $(file_sha "$libexec_dir/sand-launch.sh")"
   print -r -- "sand $(installed_sand)"
-  print -r -- "sand.yml $(user_file_sha "$user" "$home/sand.yml")"
+  print -r -- "sand.yml $(user_file_sha "$user" "$config")"
   # A config that names every key with privateKeyCommand never reads the key file, so removing one left from an
   # earlier setup is no change to what sand runs from.
-  if config_sets "$user" "$home/sand.yml" privateKeyPath; then
+  if config_sets "$user" "$config" privateKeyPath; then
     print -r -- "github-app.pem $(user_file_sha "$user" "$home/.config/sand/github-app.pem")"
   fi
 }
@@ -337,7 +368,7 @@ runner_state() {
 # runner_state as it will be once this run's install and configure are done.
 planned_runner_state() {
   render_runner_plist >"$work/runner.plist"
-  print -r -- "plist $(file_sha "$work/runner.plist")"
+  print -r -- "plist $(plist_sha "$work/runner.plist")"
   print -r -- "sand-launch.sh $(file_sha "$files_dir/sand-launch.sh")"
   if (( ! upgrade )) && [[ -f $sand_program ]]; then
     print -r -- "sand $(user_file_sha "$run_user" "$sand_program")"
@@ -347,7 +378,7 @@ planned_runner_state() {
   if [[ -f $work/sand.yml ]]; then
     print -r -- "sand.yml $(file_sha "$work/sand.yml")"
   else
-    print -r -- "sand.yml $(user_file_sha "$run_user" "$run_home/sand.yml")"
+    print -r -- "sand.yml $(user_file_sha "$run_user" "$(job_config)")"
   fi
   if ! planned_config_sets privateKeyPath; then
     return 0
@@ -380,6 +411,8 @@ loaded_state() {
   local -a lines
   lines=("${(@f)$(<"$file")}")
   [[ ${lines[1]} == "boot $(boot_session)" ]] || return 1
+  # An older script recorded the runner plist's bytes, which stand for its values while that file is still installed.
+  [[ $1 != "$runner_label" || ${lines[2]-} != "plist $(file_sha "$runner_plist")" ]] || lines[2]="plist $(plist_sha "$runner_plist")"
   print -r -- "${(F)lines[2,-1]}"
 }
 
@@ -520,13 +553,13 @@ sand_rejected() {
     END { if (problems == "") exit 1; print substr(problems, 2) }' "$(sand_log)" 2>/dev/null
 }
 
-# What to say about a sand.yml that a watching sand does not serve yet.
+# What to say about a config that a watching sand does not serve yet.
 config_note() {
   local problems
-  if problems=$(sand_rejected "$(user_file_sha "$run_user" "$run_home/sand.yml")"); then
-    print -r -- "sand did not apply the current sand.yml and keeps serving its old config; it reported:"$'\n'"$problems"
+  if problems=$(sand_rejected "$(user_file_sha "$run_user" "$(job_config)")"); then
+    print -r -- "sand did not apply the current config and keeps serving its old one; it reported:"$'\n'"$problems"
   else
-    print -r -- "sand.yml changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish"
+    print -r -- "the config changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish"
   fi
 }
 
@@ -1188,9 +1221,11 @@ place_file() {
 read_store() {
   (( store_read == 0 )) || return 0
   store_read=1
-  if [[ -z $config_source && ! -f $run_home/sand.yml ]]; then
-    [[ -z $key_source ]] || die "$run_home/sand.yml does not exist and --key-secret reads only the key; put sand.yml there first, or give --config-secret as well"
-    die "$run_home/sand.yml does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
+  local config
+  config=$(job_config)
+  if [[ -z $config_source && ! -f $config ]]; then
+    [[ -z $key_source ]] || die "$config does not exist and --key-secret reads only the key; put the config there first, or give --config-secret as well"
+    die "$config does not exist and none of --ssm-prefix, --secrets-prefix or --config-secret was given"
   fi
   if [[ $key_route == file && -n $config_source && -z $key_source ]] && ! as_user test -f "$run_home/.config/sand/github-app.pem"; then
     die "$run_home/.config/sand/github-app.pem does not exist and --config-secret reads only sand.yml; put the key there first, or give --key-secret as well"
@@ -1226,8 +1261,8 @@ check_key_route() {
 }
 
 phase_configure() {
-  local config_dir=$run_home/.config/sand
-  local config=$run_home/sand.yml
+  local config_dir=$run_home/.config/sand config
+  config=$(job_config)
   read_store
   as_user zsh -f -c 'umask 077; mkdir -p "$1" "$2" && chmod 700 "$1"' _ "$config_dir" "$run_home/Library/Logs"
   [[ -z $key_source ]] || place_file "$work/github-app.pem" "$config_dir/github-app.pem" 400
@@ -1310,7 +1345,9 @@ draining_refusal() {
 }
 
 phase_start() {
-  [[ -f $run_home/sand.yml ]] || die "$run_home/sand.yml does not exist; run the configure phase first"
+  local config
+  config=$(job_config)
+  [[ -f $config ]] || die "$config does not exist; run the configure phase first"
   [[ -f $runner_plist ]] || die "$runner_plist does not exist; run the install phase first"
   ! imds_block_required || [[ -f $pf_plist ]] || die "$runner_plist requires the metadata block but $pf_plist is not installed; run the install phase with --block-imds"
   local runner_changes= pf_changes= was blocked config_changed= state
@@ -1594,7 +1631,8 @@ wait_for_polls() {
 }
 
 phase_verify() {
-  local config=$run_home/sand.yml log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems state
+  local config log_file=$run_home/Library/Logs/sand.log job_state anchor_rules rule routes problems state
+  config=$(job_config)
   require_match --verify-timeout "$verify_timeout" '^[0-9]+$'
   if config_sets "$run_user" "$config" privateKeyCommand; then
     note "sand doctor, which loads each key and so runs each privateKeyCommand as $run_user"
