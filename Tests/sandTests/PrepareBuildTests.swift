@@ -94,7 +94,7 @@ struct PrepareBuildTests {
         let github = try #require(runs.firstIndex { $0.contains(rig.builderVM) })
         let apps = try #require(runs.firstIndex { $0.contains(ToolCacheBuildSpec.builderVM(image: p.apps.image)) })
         #expect(facts < github && github < apps && runs.count == 3)
-        #expect(rig.lines.count("facts boot of image golden: macOS 26.1, sudo yes (") == 1)
+        #expect(rig.lines.count("system check boot of image golden: macOS 26.1, sudo yes (") == 1)
         #expect(rig.lines.count("tool cache build: builder VM \(rig.builderVM) from golden while no sand run serves") == 1)
         #expect(rig.lines.count("prepare: tool cache github macos-arm64 (macOS 26) built in ") == 1)
         #expect(rig.lines.count(" of its 90m limit, 4.1 GB used") == 2)
@@ -134,7 +134,7 @@ struct PrepareBuildTests {
 
         #expect(summary == .init(built: 1, failed: 1))
         #expect(summary.exitCode == 1)
-        #expect(rig.lines.count("prepare: tool cache github macos-arm64 failed at python: ") == 1)
+        #expect(rig.lines.count("prepare: tool cache github macos-arm64 failed while setting up Python on the volume: ") == 1)
         #expect(rig.lines.count("prepare: tool cache apps macos-arm64 (macOS 26) built in ") == 1)
         let attempt = try #require(ToolCacheAttempt.read(rig.directory))
         #expect(attempt.state == .failed && attempt.failures == 2 && attempt.writer == .prepare)
@@ -182,7 +182,7 @@ struct PrepareBuildTests {
             + [appsImage(rig), CycleRig.ubuntuImage(beside: appsImage(rig))].map { ToolCacheBuildSpec.builderVM(image: $0) }
         let order = try vms.map { vm in try #require(runs.firstIndex { $0.contains(vm) }) }
         #expect(order == order.sorted() && runs.count == 5)
-        #expect(rig.lines.count("facts boot of image noble: ubuntu 24.04, sudo yes (") == 1)
+        #expect(rig.lines.count("system check boot of image noble: ubuntu 24.04, sudo yes (") == 1)
         #expect(rig.lines.count("prepare: tool cache github linux-arm64-ubuntu24.04 (Ubuntu 24.04) built in ") == 1)
         #expect(rig.lines.count("prepare: tool cache apps linux-arm64-ubuntu24.04 (Ubuntu 24.04) built in ") == 1)
         #expect(FileManager.default.fileExists(atPath: ToolCacheFiles(image: rig.ubuntuImage).lockFile))

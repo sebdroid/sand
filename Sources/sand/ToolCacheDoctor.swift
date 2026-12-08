@@ -108,7 +108,7 @@ struct ToolCacheDoctor: Sendable {
         let job = onDemand ? ", no job sand could boot a \(os) VM for is queued" : ""
         let slot = platform == .macOS ? " a macOS slot is free of VMs and of what warm runners are owed," : ""
         let room = platform == .macOS ? "" : ", and the host budget has room for its builder"
-        return "not built yet; sand builds it once, for 5 minutes in a row,\(slot) no \(os) VM is coming up\(job) and no other build or facts boot runs\(room); or now with sand prepare while sand is stopped"
+        return "not built yet; sand builds it once, for 5 minutes in a row,\(slot) no \(os) VM is coming up\(job) and no other build or system check boot runs\(room); or now with sand prepare while sand is stopped"
     }
 
     // Where a build of the platform waits to start.
@@ -164,8 +164,14 @@ struct ToolCacheDoctor: Sendable {
                 lines.append(unbuildable.text)
             }
         }
-        if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed {
-            var line = "\(prefix) last build failed at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded")"
+        if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed, attempt.step == "facts" {
+            var line = "\(prefix) not built yet, and nothing is wrong: sand first needs the macOS version of a VM image that uses this cache, which it reads the first time a VM boots from that image; sand run does that by itself and then builds the cache when the Mac is idle, or run sand prepare again while sand is stopped"
+            if attempt.sandVersion == ImageFactsStore.runningSandVersion, let retryAt = attempt.retryAt {
+                line += "; next check at \(Self.date(retryAt))"
+            }
+            lines.append(line)
+        } else if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .failed {
+            var line = "\(prefix) last build failed at \(Self.date(attempt.startedAt)) \(ToolCacheBuildFailure.phrase(attempt.step)): \(attempt.reason ?? "no reason recorded")"
             if attempt.sandVersion != ImageFactsStore.runningSandVersion {
                 line += "; another version of sand recorded it, so it does not hold this one back"
             } else if attempt.parked {
@@ -179,7 +185,7 @@ struct ToolCacheDoctor: Sendable {
             lines.append(line)
         }
         if let attempt = ToolCacheAttempt.read(directory), attempt.fingerprint == spec.fingerprint, attempt.state == .cancelled, let hint = attempt.hint {
-            lines.append("\(prefix) the last build was stopped part way at \(attempt.step) at \(Self.date(attempt.startedAt)): \(attempt.reason ?? "no reason recorded"); \(hint)")
+            lines.append("\(prefix) the last build was stopped part way at \(Self.date(attempt.startedAt)) \(ToolCacheBuildFailure.phrase(attempt.step)): \(attempt.reason ?? "no reason recorded"); \(hint)")
         }
         if ToolCacheGuard.holder(directory) == nil {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: files.folder.path)) ?? []

@@ -33,12 +33,12 @@ struct LogLevelOptions: ParsableArguments {
         return env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : env
     }
 
-    func makeLogFileSink() throws -> LogFileSink? {
+    func makeLogFileSink(terminal: LogTerminal? = nil) throws -> LogFileSink? {
         guard let path = resolvedLogFile() else {
-            return nil
+            return terminal.map { LogFileSink(handle: nil, terminal: $0) }
         }
         do {
-            return try LogFileSink(path: path)
+            return try LogFileSink(path: path, terminal: terminal)
         } catch {
             throw CommandFailure(problems: [error.localizedDescription])
         }

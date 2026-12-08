@@ -227,7 +227,7 @@ struct ToolCacheSuspendBuildTests {
         let expected = switch blocked {
         case .notProven: "suspension is not proven on this Mac for macOS builders on NAT"
         case .unavailable: "suspension is unavailable on this Mac for macOS builders on NAT: a suspend failed: SuspendFailed"
-        case .noSudo: "the facts of image golden do not say passwordless sudo works in it"
+        case .noSudo: "no boot of image golden has shown that passwordless sudo works in it"
         case .beforePrepare: "its prepare step has not copied the share onto the builder's own disk yet"
         }
         #expect(control.blocker == expected)

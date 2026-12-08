@@ -199,13 +199,13 @@ sudo install -d -m 755 -o root -g wheel /usr/local/libexec/sand &&
   sudo install -m 755 -o root -g wheel docs/ec2-mac/sand-launch.sh /usr/local/libexec/sand/sand-launch.sh
 ```
 
-sand pulls the images it needs when it first starts, so the first job waits for its image, which is tens of gigabytes. `sand.log` shows the pull as `prepare source <image>` for a warm runner or `image <image> is not pulled yet` for a waiting job, and a failed pull as `prepare source <image> failed` or `prepare image <image> failed`. To pull the images ahead of time once step 2 has put the config in place, run `sand prepare --no-tool-caches` as the run user with the env file read as the wrapper reads it, so that it uses the job's `TART_HOME`, `SAND_CONFIG` and registry login:
+sand pulls the images it needs when it first starts, so the first job waits for its image, which is tens of gigabytes. `sand.log` shows the pull as `prepare source <image>` for a warm runner or `image <image> is not pulled yet` for a waiting job, and a failed pull as `prepare source <image> failed` or `prepare image <image> failed`. While a pull runs, sand logs `pull <image>:` and how long it has taken every 30 seconds. To pull the images ahead of time once step 2 has put the config in place, run `sand prepare --no-tool-caches` as the run user with the env file read as the wrapper reads it, so that it uses the job's `TART_HOME`, `SAND_CONFIG` and registry login:
 
 ```sh
 sudo -u "$SAND_USER" -H zsh -c 'set -a; [[ ! -e ~/.config/sand/env ]] || source ~/.config/sand/env; exec sand prepare --no-tool-caches --config "${SAND_CONFIG:-$HOME/sand.yml}"'
 ```
 
-`--no-tool-caches` makes it only pull. Building a tool cache boots a VM, which needs the keychain that the wrapper makes only when step 4 starts the job, and sand builds the caches itself once it serves and the Mac is idle.
+`--no-tool-caches` makes it only pull. `sand prepare` prints its log lines in the terminal as it goes. Building a tool cache boots a VM, which needs the keychain that the wrapper makes only when step 4 starts the job, and sand builds the caches itself once it serves and the Mac is idle.
 
 ## 4. Install and start the launchd job
 

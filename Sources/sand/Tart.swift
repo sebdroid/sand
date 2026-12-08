@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum TartError: LocalizedError {
     case emptyIP
@@ -96,10 +97,14 @@ struct Tart: Sendable {
         }
     }
 
+    static let pullStatusEvery: Duration = .seconds(30)
+
     let processRunner: ProcessRunning
     let logger: Logger
     // Refuses a pull that would leave less free than host.disk.reserve.
     var pullGate: HostDisk?
+    var clock: DemandClock = .system
+    var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     init(processRunner: ProcessRunning, logger: Logger, pullGate: HostDisk? = nil) {
         self.pullGate = pullGate
@@ -118,13 +123,36 @@ struct Tart: Sendable {
         if let pullGate, let refusal = await pullGate.beginPull(source) {
             throw PullRefused(line: refusal)
         }
+        let began = clock.instant()
+        logger.info("pull \(source) started")
         do {
-            _ = try await run(arguments: ["pull", source], wait: true)
+            try await pullSayingItIsStillGoing(source: source, began: began)
         } catch {
             await pullGate?.endPull(source)
+            logger.info("pull \(source) stopped after \(DoctorJobs.describe(clock.instant() - began))")
             throw error
         }
         await pullGate?.endPull(source)
+        logger.info("pull \(source) done in \(DoctorJobs.describe(clock.instant() - began))")
+    }
+
+    private func pullSayingItIsStillGoing(source: String, began: ContinuousClock.Instant) async throws {
+        let output = LastOutputLine()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = try await run(arguments: ["pull", source], lines: output.lines, wait: true)
+            }
+            group.addTask {
+                while true {
+                    try await self.sleep(Self.pullStatusEvery)
+                    try Task.checkCancellation()
+                    let tart = output.text.map { "; tart: \($0)" } ?? ""
+                    logger.info("pull \(source): \(DoctorJobs.describe(clock.instant() - began)) so far\(tart)")
+                }
+            }
+            _ = try await group.next()
+            group.cancelAll()
+        }
     }
 
     func clone(source: String, name: String) async throws {
@@ -301,8 +329,30 @@ struct Tart: Sendable {
         }
     }
 
-    private func run(arguments: [String], wait: Bool) async throws -> ProcessResult? {
+    private func run(arguments: [String], lines: OutputLines? = nil, wait: Bool) async throws -> ProcessResult? {
         logger.debug("tart \(arguments.joined(separator: " "))")
-        return try await processRunner.run(executable: "tart", arguments: arguments, wait: wait)
+        guard let lines else {
+            return try await processRunner.run(executable: "tart", arguments: arguments, wait: wait)
+        }
+        return try await processRunner.run(executable: "tart", arguments: arguments, lines: lines, wait: wait)
+    }
+}
+
+private final class LastOutputLine: Sendable {
+    private let kept = Mutex<String?>(nil)
+
+    var text: String? {
+        kept.withLock { $0 }
+    }
+
+    // Progress that redraws itself with carriage returns arrives as one line, whose last part is the latest.
+    var lines: OutputLines {
+        OutputLines { [self] line in
+            let parts = line.components(separatedBy: "\r").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let latest = parts.last(where: { !$0.isEmpty }) else {
+                return
+            }
+            kept.withLock { $0 = latest }
+        }
     }
 }

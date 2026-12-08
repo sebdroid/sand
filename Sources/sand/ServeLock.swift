@@ -234,7 +234,7 @@ struct ServeWait: Sendable {
             return "it says nothing of what it does"
         }
         if let source = record.factsBoot {
-            return "a facts boot of image \(source)"
+            return "a system check boot of image \(source)"
         }
         guard let cache = record.cache, let image = record.image else {
             return "between builds"

@@ -1487,8 +1487,8 @@ run_started_since() {
 # link can take hours.
 readonly pull_limit=10800
 
-# sand logs no line when a pull ends, and its prepare line comes whether or not the image needs a pull, so verify looks
-# for the `tart pull IMAGE` that sand runs.
+# The prepare line comes whether or not the image needs a pull, so verify looks for the `tart pull IMAGE` that sand
+# runs.
 pulling_image() {
   ps -A -o ppid= -o command= | awk -v pid="$1" '$1 == pid && $2 ~ /(^|\/)tart$/ && $3 == "pull" { print $4; found = 1; exit } END { exit !found }'
 }

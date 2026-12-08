@@ -1018,7 +1018,7 @@ private struct PickerPass {
                 case let .foreign(name):
                     return "\(name), which sand did not start"
                 case let .builder(name):
-                    return name.hasPrefix(ImageFactsBoot.prefix) ? "\(name), a facts boot" : "\(name), a tool cache build"
+                    return name.hasPrefix(ImageFactsBoot.prefix) ? "\(name), a system check boot" : "\(name), a tool cache build"
                 default:
                     return holder.name
                 }
@@ -1128,7 +1128,7 @@ private struct PickerPass {
             return size
         case .onDemand:
             if holding.name.hasPrefix(ImageFactsBoot.prefix) {
-                return "\(size), a facts boot"
+                return "\(size), a system check boot"
             }
             return holding.name.hasPrefix(ToolCacheBuildSpec.builderPrefix) ? "\(size), a tool cache build" : size
         case .reserved:

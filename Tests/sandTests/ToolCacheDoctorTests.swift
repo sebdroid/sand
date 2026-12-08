@@ -56,7 +56,7 @@ struct ToolCacheDoctorTests {
     @Test func anImageNotBuiltYetSaysWhenItWillBe() throws {
         let rig = try CycleRig()
         #expect(try report(rig).lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: false))"])
-        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up and no other build or facts boot runs; or now with sand prepare while sand is stopped")
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up and no other build or system check boot runs; or now with sand prepare while sand is stopped")
     }
 
     @Test func aBuiltImageSaysWhatIsOnItAndWhenItIsCheckedNext() async throws {
@@ -152,7 +152,37 @@ struct ToolCacheDoctorTests {
         try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "empty image",
                              reason: "diskutil image create failed (exit status 1)", failures: 1, retryAt: Date(timeIntervalSince1970: 600), sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
         let lines = try report(rig).lines
-        #expect(lines.last == "tool cache image \(rig.image): last build failed at empty image at 1970-01-01T00:00:00Z: diskutil image create failed (exit status 1); next try at 1970-01-01T00:10:00Z; make the empty image once with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil")
+        #expect(lines.last == "tool cache image \(rig.image): last build failed at 1970-01-01T00:00:00Z while making the empty image: diskutil image create failed (exit status 1); next try at 1970-01-01T00:10:00Z; make the empty image once with: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil")
+    }
+
+    @Test func aBuildThatWaitsForAMacOSVersionSaysWhatHappensNext() throws {
+        let rig = try CycleRig()
+        try StateFile.prepare(rig.directory, privateParent: true)
+        try ToolCacheAttempt(image: rig.image, state: .failed, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "facts",
+                             reason: "sand has not read the macOS version of any served image that takes github yet; it reads it the first time a VM boots from one, and sand run then builds this cache when the Mac is idle, so nothing needs fixing",
+                             failures: 1, retryAt: Date(timeIntervalSince1970: 600), sandVersion: ImageFactsStore.runningSandVersion).write(rig.directory)
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): not built yet, and nothing is wrong: sand first needs the macOS version of a VM image that uses this cache, which it reads the first time a VM boots from that image; sand run does that by itself and then builds the cache when the Mac is idle, or run sand prepare again while sand is stopped; next check at 1970-01-01T00:10:00Z")
+    }
+
+    @Test(arguments: [
+        ("facts", "could not start yet"),
+        ("empty image", "failed while making the empty image"),
+        ("guard", "failed before it started"),
+    ])
+    func aBuildStillWaitingForAMacOSVersionIsNotSaidToHaveFailed(step: String, said: String) {
+        #expect(ToolCacheBuildFailure.failed(step) == said)
+    }
+
+    @Test(arguments: [
+        ("resolve", "while finding what to install"),
+        ("install Python 3.12.10", "while installing Python 3.12.10"),
+        ("download node-22.tar.gz", "while downloading node-22.tar.gz"),
+        ("sealer share", "while making the folder it shares with the sealing builder"),
+        ("sealer shutdown", "while shutting the sealing builder down"),
+        ("something new", "at its something new step"),
+    ])
+    func aBuildStepIsSaidInPlainWords(step: String, phrase: String) {
+        #expect(ToolCacheBuildFailure.phrase(step) == phrase)
     }
 
     @Test(arguments: [ImageFactsStore.runningSandVersion, "build-1-1", nil])
@@ -165,7 +195,7 @@ struct ToolCacheDoctorTests {
         let held = sandVersion == ImageFactsStore.runningSandVersion
             ? "it failed this way 4 times, so sand tries again only once GitHub's list or the config changes"
             : "another version of sand recorded it, so it does not hold this one back"
-        #expect(try report(rig).lines.last == "tool cache image \(rig.image): last build failed at python at 1970-01-01T00:00:00Z: Python 3.12.10 does not run from the volume; \(held)")
+        #expect(try report(rig).lines.last == "tool cache image \(rig.image): last build failed at 1970-01-01T00:00:00Z while setting up Python on the volume: Python 3.12.10 does not run from the volume; \(held)")
     }
 
     @Test func whatAStoppedBuildLeftIsNamed() throws {
@@ -309,7 +339,7 @@ struct ToolCacheDoctorTests {
             image: rig.image, state: .cancelled, fingerprint: rig.spec.fingerprint, startedAt: Date(timeIntervalSince1970: 0), pid: 1, builderVM: rig.builderVM, step: "script",
             reason: "the script step still held a network connection 1m after sand first had to refuse to suspend it", hint: ToolCacheBuildCycle.prepareHint
         ).write(rig.directory)
-        #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): the last build was stopped part way at script at 1970-01-01T00:00:00Z: the script step still held a network connection 1m after sand first had to refuse to suspend it; to build it with no job in the way, run sand prepare while sand is stopped")
+        #expect(try report(rig, caches: "{ script: make tools }").lines.last == "tool cache image \(rig.image): the last build was stopped part way at 1970-01-01T00:00:00Z in its script: the script step still held a network connection 1m after sand first had to refuse to suspend it; to build it with no job in the way, run sand prepare while sand is stopped")
     }
 
     @Test func aTokenFileOthersCanReadIsAWarning() throws {
@@ -402,8 +432,8 @@ struct ToolCacheDoctorTests {
     @Test func aLinuxImageNotBuiltYetSaysWhenItWillBe() throws {
         let rig = try CycleRig()
         #expect(try linuxReport(rig).lines == ["tool cache image \(rig.ubuntuImage): \(ToolCacheDoctor.notBuiltYet(onDemand: false, platform: .ubuntu("24.04")))"])
-        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up and no other build or facts boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
-        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up, no job sand could boot a Linux VM for is queued and no other build or facts boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: false, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up and no other build or system check boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true, platform: .ubuntu("24.04")) == "not built yet; sand builds it once, for 5 minutes in a row, no Linux VM is coming up, no job sand could boot a Linux VM for is queued and no other build or system check boot runs, and the host budget has room for its builder; or now with sand prepare while sand is stopped")
     }
 
     @Test func aBuiltLinuxImageSaysWhatIsOnItAndWhatJobsGet() throws {

@@ -25,7 +25,7 @@ struct ImageFactsBoot: Sendable {
         }
         let vm = Self.vmName(base.vm.source)
         guard let held = ImageFactsBootLock.acquire(root: root, vm: vm) else {
-            logger.debug("facts boot of image \(source) skipped: another sand process boots \(vm) now")
+            logger.debug("system check boot of image \(source) skipped: another sand process boots \(vm) now")
             return nil
         }
         defer { held.release() }
@@ -55,15 +55,15 @@ struct ImageFactsBoot: Sendable {
         } catch {
             failure = error.localizedDescription
         }
-        await coordinator.cleanup(reason: "facts boot ended")
+        await coordinator.cleanup(reason: "system check boot ended")
         let facts = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector).flatMap { store.load($0) }
         let seconds = String(format: "%.0f", (ContinuousClock.now - started).seconds)
         let linux = environment.guestDetector.guest(for: base.vm) == .linux
         guard failure == nil, let facts, let system = linux ? facts.os : facts.macOS.map({ "macOS \($0)" }) else {
-            logger.warning("facts boot of image \(source) failed: \(failure ?? (linux ? "the guest did not say which Linux it runs" : "the guest did not say its macOS version")) (\(seconds)s); its first VM finds it out")
+            logger.warning("system check boot of image \(source) failed: \(failure ?? (linux ? "the guest did not say which Linux it runs" : "the guest did not say its macOS version")) (\(seconds)s); the first VM that boots from this image reads its system instead")
             return nil
         }
-        logger.info("facts boot of image \(source): \(system), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown") (\(seconds)s)")
+        logger.info("system check boot of image \(source): \(system), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown") (\(seconds)s)")
         return facts
     }
 }

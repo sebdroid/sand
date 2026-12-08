@@ -629,7 +629,7 @@ actor ToolCacheBuilds {
         try? attempt.write(directory(image))
         releaseGuard(image)
         targets[image]?.phase = .parked
-        log(.info, "\(image) keeps failing at \(attempt.step) and GitHub's list has not moved; the next try waits for a change")
+        log(.info, "\(image) keeps failing \(ToolCacheBuildFailure.phrase(attempt.step)) and GitHub's list has not moved; the next try waits for a change")
     }
 
     // MARK: Facts boots
@@ -1044,7 +1044,7 @@ actor ToolCacheBuilds {
         targets[image]?.prepared = nil
         releaseGuard(image)
         targets[image]?.phase = attempt.parked ? .parked : .waiting(until: retryAt)
-        var line = "tool cache build failed at \(step): \(reason); \(state.target.spec.platform.title) VMs keep running without a new tool cache (the current image stays if there is one); next try at \(retryAt.formatted(.iso8601))"
+        var line = "tool cache build \(ToolCacheBuildFailure.failed(step)): \(reason); \(state.target.spec.platform.title) VMs keep running without a new tool cache (the current image stays if there is one); next try at \(retryAt.formatted(.iso8601))"
         if let hint {
             line += ". To make the empty image once in a terminal: \(hint); sand then clones it and never runs diskutil"
         }

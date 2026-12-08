@@ -412,7 +412,7 @@ struct ToolCachePlanTests {
             try await rig.cycle().prepare(previous: nil)
         }
         #expect(failure?.step == "facts")
-        #expect(failure?.reason == "sand does not know the macOS version of any served image that takes github yet; a VM's first boot of one, or a facts boot, finds it out")
+        #expect(failure?.reason == "sand has not read the macOS version of any served image that takes github yet; it reads it the first time a VM boots from one, and sand run then builds this cache when the Mac is idle, so nothing needs fixing")
         #expect(rig.data.http.requests.isEmpty)
     }
 
@@ -478,7 +478,7 @@ struct ToolCachePlanTests {
             """, toolCacheBuilds: builds)
 
         await f.scheduler.tick()
-        try await waitUntil("the facts boot and then the host work") { await rig.phase(builds) == .ready }
+        try await waitUntil("the system check boot and then the host work") { await rig.phase(builds) == .ready }
         #expect(rig.host.callCount("tart clone") == 1)
         try await f.idle()
         try await waitUntil("the build") { FileManager.default.fileExists(atPath: rig.files.lockFile) }
@@ -489,7 +489,7 @@ struct ToolCachePlanTests {
         let builderRun = try #require(runs.firstIndex { $0.contains(rig.builderVM) })
         #expect(factsRun < builderRun && runs.count == 2)
         #expect(!rig.host.isListed(facts))
-        #expect(rig.lines.count("facts boot of image golden: macOS 26.1, sudo yes (") == 1)
+        #expect(rig.lines.count("system check boot of image golden: macOS 26.1, sudo yes (") == 1)
         await f.scheduler.shutdown()
     }
 
@@ -579,7 +579,7 @@ struct ToolCachePlanTests {
 
         #expect(!rig.host.isListed(left))
         #expect(rig.host.isListed(held))
-        #expect(rig.lines.count("tool cache build: removed the facts boot VM \(left), which a stopped sand left") == 1)
+        #expect(rig.lines.count("tool cache build: removed the system check boot VM \(left), which a stopped sand left") == 1)
         #expect(await ImageFactsBoot(environment: environment, root: rig.root).run(base: rig.base) == nil)
         #expect(rig.host.callCount("tart clone") == 0)
         lock.release()
@@ -596,7 +596,7 @@ struct ToolCachePlanTests {
 
         #expect(facts?.macOS == "14.6.1" && facts?.sudo == false)
         #expect(rig.host.callCount("tart clone") == 1 && !rig.host.isListed(vm))
-        #expect(rig.lines.count("facts boot of image golden: macOS 14.6.1, sudo no (") == 1)
+        #expect(rig.lines.count("system check boot of image golden: macOS 14.6.1, sudo no (") == 1)
         let run = try #require(rig.host.runArguments(vm))
         #expect(!run.contains("--dir") && !run.contains("--disk"))
 
@@ -613,6 +613,6 @@ struct ToolCachePlanTests {
         #expect(await ImageFactsBoot(environment: failing.environment(), root: failing.root).run(base: base) == nil)
 
         #expect(failing.host.callCount("tart clone") == 1 && !failing.host.isListed(vm))
-        #expect(failing.lines.count("facts boot of image golden failed: SSH to the VM did not answer (") == 1)
+        #expect(failing.lines.count("system check boot of image golden failed: SSH to the VM did not answer (") == 1)
     }
 }
