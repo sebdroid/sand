@@ -70,7 +70,8 @@ struct Prepare: AsyncParsableCommand {
             only: only,
             validator: ConfigValidator(detector: detector),
             carry: nil,
-            logger: logger
+            logger: logger,
+            lookupLogger: logger
         )
         for warning in start.warnings {
             logger.warning("\(warning.message)")

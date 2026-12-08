@@ -36,7 +36,8 @@ struct ConfigLookup: Sendable {
 
 enum ConfigLocation: Equatable, Sendable {
     case given(String)
-    case found(String)
+    // unread: the later places that also hold a file sand does not read, none of them the found file reached another way.
+    case found(String, unread: [String])
     case notFound([String])
 
     static func lookup(_ given: String?, in lookup: ConfigLookup = ConfigLookup()) -> ConfigLocation {
@@ -44,10 +45,19 @@ enum ConfigLocation: Equatable, Sendable {
             return .given(given)
         }
         let places = lookup.places
-        guard let found = places.first(where: isFile) else {
+        let files = places.filter(isFile)
+        guard let found = files.first else {
             return .notFound(places)
         }
-        return .found(found)
+        var seen: Set<String> = [identity(found)]
+        return .found(found, unread: files.dropFirst().filter { seen.insert(identity($0)).inserted })
+    }
+
+    // Two paths name one file when they reach the same inode, through a link or a hard link. A path that cannot be read
+    // stands for itself.
+    private static func identity(_ path: String) -> String {
+        var info = stat()
+        return stat(path, &info) == 0 ? "\(info.st_dev):\(info.st_ino)" : path
     }
 
     private static func isFile(_ path: String) -> Bool {
@@ -57,7 +67,7 @@ enum ConfigLocation: Equatable, Sendable {
 
     var looked: String {
         switch self {
-        case .given(let path), .found(let path):
+        case .given(let path), .found(let path, _):
             return path
         case .notFound(let places):
             return Self.list(places)
@@ -74,7 +84,7 @@ enum ConfigLocation: Equatable, Sendable {
     // The path to load, or the failure a command reports when the lookup found nothing.
     func path(exitCode: Int32 = CommandFailure(problems: []).exitCode) throws -> String {
         switch self {
-        case .given(let path), .found(let path):
+        case .given(let path), .found(let path, _):
             return path
         case .notFound:
             throw CommandFailure(problems: ["config file not found: looked for \(looked)"], exitCode: exitCode)
@@ -83,9 +93,26 @@ enum ConfigLocation: Equatable, Sendable {
 
     // The path a found config is carried by, so a reload's new process runs the same file without looking again.
     func restartArguments(_ arguments: [String]) -> [String] {
-        guard case .found(let path) = self else {
+        guard case .found(let path, _) = self else {
             return arguments
         }
         return arguments + ["--config", path]
+    }
+
+    // Said by run, validate and doctor when sand found its config by itself and a later place holds a file too, so
+    // nobody edits a file sand does not read. A given path never has one, which keeps a reload's restart and the
+    // validate that checks a reload's candidate out of it.
+    var unreadWarning: String? {
+        guard case .found(let path, let unread) = self, let last = unread.last else {
+            return nil
+        }
+        if unread.count == 1 {
+            return "\(last) is also a config file, but sand runs \(path); remove one of them."
+        }
+        return "\(unread.dropLast().joined(separator: ", ")) and \(last) are also config files, but sand runs \(path); keep only one of them."
+    }
+
+    var unreadIssues: [ConfigValidationIssue] {
+        unreadWarning.map { [ConfigValidationIssue(severity: .warning, message: $0)] } ?? []
     }
 }
