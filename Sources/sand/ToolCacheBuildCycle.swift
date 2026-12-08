@@ -81,6 +81,80 @@ struct ToolCacheBuildFailure: Error, Equatable, LocalizedError {
     var errorDescription: String? {
         "\(step): \(reason)"
     }
+
+    // A build still waiting for an image's macOS version has not failed, so it is not said to.
+    static func failed(_ step: String) -> String {
+        step == "facts" ? "could not start yet" : "failed \(phrase(step))"
+    }
+
+    // Where a build failed or was stopped, in words a reader knows rather than the step names an attempt file keeps.
+    static func phrase(_ step: String) -> String {
+        if step.hasPrefix("sealer ") {
+            return phrase(String(step.dropFirst("sealer ".count))).replacingOccurrences(of: "the builder", with: "the sealing builder")
+        }
+        if step.hasPrefix("install ") {
+            return "while installing \(step.dropFirst("install ".count))"
+        }
+        if step.hasPrefix("download ") {
+            return "while downloading \(step.dropFirst("download ".count))"
+        }
+        return switch step {
+        case "facts":
+            "while waiting for the macOS version of an image"
+        case "guard":
+            "before it started"
+        case "resolve":
+            "while finding what to install"
+        case "refresh check":
+            "in its refresh check"
+        case "free space":
+            "in its free space check"
+        case "download":
+            "while downloading"
+        case "share":
+            "while making the folder it shares with the builder"
+        case "empty image":
+            "while making the empty image"
+        case "pull":
+            "while pulling the builder's image"
+        case "clone":
+            "while cloning the builder"
+        case "boot":
+            "while booting the builder"
+        case "prepare":
+            "while preparing the builder"
+        case "cleanup":
+            "while removing what a stopped build left"
+        case "python":
+            "while setting up Python on the volume"
+        case "steps":
+            "in its steps"
+        case "script":
+            "in its script"
+        case "actions":
+            "while adding the action archives"
+        case "checks":
+            "in the checks of the finished volume"
+        case "finish":
+            "while finishing the volume"
+        case "shutdown":
+            "while shutting the builder down"
+        case "seal":
+            "while sealing the image"
+        case "rename":
+            "while putting the new image in place"
+        case "record":
+            "while writing its build record"
+        case "suspended":
+            "while it was suspended"
+        case "resume":
+            "while resuming the builder"
+        case "build":
+            "while building"
+        default:
+            "at its \(step) step"
+        }
+    }
 }
 
 struct ToolCacheLimits: Sendable {
@@ -308,7 +382,7 @@ struct ToolCacheBuildCycle: Sendable {
         var baseMajor: Int?
         if macOS {
             guard let newest = majors.max(), let oldest = majors.min() else {
-                throw ToolCacheBuildFailure(step: "facts", reason: "sand does not know the macOS version of any served image that takes \(target.spec.name) yet; a VM's first boot of one, or a facts boot, finds it out")
+                throw ToolCacheBuildFailure(step: "facts", reason: "sand has not read the macOS version of any served image that takes \(target.spec.name) yet; it reads it the first time a VM boots from one, and sand run then builds this cache when the Mac is idle, so nothing needs fixing")
             }
             baseMajor = target.spec.buildsOnNewest ? newest : oldest
         }
@@ -1106,7 +1180,7 @@ struct ToolCacheBuildCycle: Sendable {
         }
         let facts = ImageFactsStore.key(for: base.vm.source, detector: environment.guestDetector).flatMap { environment.facts?.load($0) }
         guard facts?.sudo == true else {
-            return "the facts of image \(base.vm.source.resolvedSource) do not say passwordless sudo works in it"
+            return "no boot of image \(base.vm.source.resolvedSource) has shown that passwordless sudo works in it"
         }
         return nil
     }

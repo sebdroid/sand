@@ -363,7 +363,7 @@ struct ToolCacheBuildsTests {
         #expect(await rig.phase(builds) == .waiting(until: Date(timeIntervalSince1970: 1_000_600)))
         let attempt = try #require(ToolCacheAttempt.read(rig.directory))
         #expect(attempt.state == .failed && attempt.step == "empty image" && attempt.failures == 1)
-        #expect(rig.lines.count("tool cache build failed at empty image: diskutil image create failed (exit status 1: Operation not permitted)") == 1)
+        #expect(rig.lines.count("tool cache build failed while making the empty image: diskutil image create failed (exit status 1: Operation not permitted)") == 1)
         #expect(rig.lines.count("To make the empty image once in a terminal: \(ToolCacheImageMaker.templateCommand(rig.files, name: "github")); sand then clones it and never runs diskutil") == 1)
         #expect(ToolCacheGuard.holder(rig.directory) == nil)
     }

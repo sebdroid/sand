@@ -115,7 +115,7 @@ sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [s
 | `sand run` | Serves jobs until you stop it. |
 | `sand run --watch-config` | Serves jobs and [reloads](#reloading-the-config) when the config file changes. |
 | `sand run --only <name>` | Serves only the named runner type or script entry. Repeat it to name more. |
-| `sand prepare` | Checks the config, pulls the missing images it names, then builds the tool caches the config needs while no `sand run` serves on this Mac. It boots only tool cache builders and short facts VMs. It takes `--only` as `run` does, and `--no-tool-caches` to only pull. |
+| `sand prepare` | Checks the config, pulls the missing images it names, then builds the tool caches the config needs while no `sand run` serves on this Mac. It boots only tool cache builders, and short VMs that only read which system an image runs (system check boots). It takes `--only` as `run` does, and `--no-tool-caches` to only pull. |
 | `sand validate` | Checks the config and prints the routes it makes. |
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
@@ -168,14 +168,16 @@ Two pages add to any of these: a key store for the GitHub App key, which the [Lo
 
 ## Logs
 
-sand logs to the macOS unified log under the subsystem `sand`. These commands show the last hour of the log and follow it as sand writes it:
+When you run `sand run` or `sand prepare` in a terminal, they print each log line there. While Tart pulls an image, sand logs a line every 30 seconds with how long the pull has taken and the last line Tart printed.
+
+To keep the log, pass `--log-file <path>` or set `SAND_LOG_FILE`, as the launchd job and the launch agent of the setup guides do. sand creates a new log file with mode 0600 and leaves the mode of an existing one as it is. The level is `info` unless you pass `--log-level` with `trace`, `debug`, `notice`, `warning`, `error` or `critical`, or `-v` for `debug` and `-vv` for `trace`.
+
+sand also logs to the macOS unified log under the subsystem `sand`, which Console shows. macOS keeps lines of the `info` level in memory only, so this command shows them as sand writes them, and a look back with `log show` finds them only after `sudo log config --subsystem sand --mode "persist:info"`:
 
 ```sh
-log show --predicate 'subsystem == "sand"' --last 1h --info --debug
 log stream --predicate 'subsystem == "sand"' --info --debug --style compact
 ```
 
-To write the log to a file as well, pass `--log-file <path>` or set `SAND_LOG_FILE`. sand creates a new log file with mode 0600 and leaves the mode of an existing one as it is. The level is `info` unless you pass `--log-level` with `trace`, `debug`, `notice`, `warning`, `error` or `critical`, or `-v` for `debug` and `-vv` for `trace`.
 
 ## Reloading the config
 

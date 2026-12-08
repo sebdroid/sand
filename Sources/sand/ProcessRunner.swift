@@ -328,6 +328,7 @@ protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult?
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, wait: Bool) async throws -> ProcessResult?
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult?
+    func run(executable: String, arguments: [String], lines: OutputLines, wait: Bool) async throws -> ProcessResult?
     func start(executable: String, arguments: [String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
     func start(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?) throws -> ProcessHandle
@@ -346,6 +347,10 @@ extension ProcessRunning {
 
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
         try await run(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, wait: wait)
+    }
+
+    func run(executable: String, arguments: [String], lines: OutputLines, wait: Bool) async throws -> ProcessResult? {
+        try await run(executable: executable, arguments: arguments, wait: wait)
     }
 
     func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
@@ -380,6 +385,14 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
 
     func run(executable: String, arguments: [String], environment: [String: String], outputLimit: Int?, standardInput: StandardInput?, wait: Bool) async throws -> ProcessResult? {
         let handle = try start(executable: executable, arguments: arguments, environment: environment, outputLimit: outputLimit, lines: nil, standardInput: standardInput)
+        guard wait else {
+            return nil
+        }
+        return try await handle.waitAsync()
+    }
+
+    func run(executable: String, arguments: [String], lines: OutputLines, wait: Bool) async throws -> ProcessResult? {
+        let handle = try start(executable: executable, arguments: arguments, environment: [:], outputLimit: nil, lines: lines, standardInput: nil)
         guard wait else {
             return nil
         }

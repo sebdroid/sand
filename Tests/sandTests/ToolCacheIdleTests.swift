@@ -480,10 +480,10 @@ struct ToolCacheIdleTests {
 
         await placed.pass(.init(jobs: [job(1)]))
         #expect(rig.host.callCount("tart clone") == 0)
-        #expect(rig.lines.count("facts boot of image golden waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+        #expect(rig.lines.count("system check boot of image golden waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
 
         await placed.pass()
-        try await waitUntil("the facts boot") { rig.lines.count("facts boot of image golden: macOS 26.1, sudo yes (") == 1 }
+        try await waitUntil("the system check boot") { rig.lines.count("system check boot of image golden: macOS 26.1, sudo yes (") == 1 }
         try await waitUntil("its slot back") { await placed.slots.holders().isEmpty }
         await placed.builds.cancelAll(reason: "the stop")
     }

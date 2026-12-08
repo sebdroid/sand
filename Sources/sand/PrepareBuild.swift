@@ -260,7 +260,7 @@ struct PrepareBuild: Sendable {
 
     private func sayFailed(_ title: String, image: String) {
         let attempt = ToolCacheAttempt.read(ToolCacheGuard.directory(root: root, image: image))
-        say("\(title) failed at \(attempt?.step ?? "build"): \(attempt?.reason ?? "no reason was recorded")")
+        say("\(title) \(ToolCacheBuildFailure.failed(attempt?.step ?? "build")): \(attempt?.reason ?? "no reason was recorded")")
     }
 
     // A sand run that serves builds what prepare leaves, unless its warm runners hold the place a build needs.

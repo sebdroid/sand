@@ -692,11 +692,11 @@ struct VMLifecycle: Sendable {
             return
         }
         do {
-            let output = try await execWithRetry(command: ImageFacts.stepCommand, ssh: ssh, stage: "image facts")?.stdout ?? ""
+            let output = try await execWithRetry(command: ImageFacts.stepCommand, ssh: ssh, stage: "system check")?.stdout ?? ""
             let facts = store.update(key) { $0.read(stepOutput: output) }
-            logger.debug("VM \(name) image facts: \(facts.macOS.map { "macOS \($0)" } ?? facts.os ?? "unknown"), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown")")
+            logger.debug("VM \(name) system check: \(facts.macOS.map { "macOS \($0)" } ?? facts.os ?? "unknown"), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown")")
         } catch {
-            logger.debug("VM \(name) image facts not read: \(String(describing: error))")
+            logger.debug("VM \(name) system check failed: \(String(describing: error))")
         }
     }
 

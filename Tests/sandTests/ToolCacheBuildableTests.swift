@@ -234,7 +234,7 @@ struct ToolCacheBuildableTests {
             disk: ToolCacheDisk(detector: GuestOSDetector(tartHome: rig.tartHome)), stateDirectory: rig.root.deletingLastPathComponent(), capacity: { _ in 1 << 40 }, host: Self.host
         ).report(try config(rig, warm: ["a"]))
         #expect(report.lines == ["tool cache image \(rig.image): \(ToolCacheDoctor.notBuiltYet(onDemand: true))"])
-        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up, no job sand could boot a macOS VM for is queued and no other build or facts boot runs; or now with sand prepare while sand is stopped")
+        #expect(ToolCacheDoctor.notBuiltYet(onDemand: true) == "not built yet; sand builds it once, for 5 minutes in a row, a macOS slot is free of VMs and of what warm runners are owed, no macOS VM is coming up, no job sand could boot a macOS VM for is queued and no other build or system check boot runs; or now with sand prepare while sand is stopped")
         #expect(report.issues.isEmpty)
     }
 }

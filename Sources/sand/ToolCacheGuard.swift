@@ -331,7 +331,7 @@ struct ToolCacheLeftovers: Sendable {
                 try? await tart.stop(name: vm.name, timeout: 0)
             }
             if (try? await tart.delete(name: vm.name)) != nil {
-                let what = vm.name.hasPrefix(ImageFactsBoot.prefix) ? "facts boot" : "suspension probe"
+                let what = vm.name.hasPrefix(ImageFactsBoot.prefix) ? "system check boot" : "suspension probe"
                 logger.info("tool cache build: removed the \(what) VM \(vm.name), which a stopped sand left")
             }
             try? FileManager.default.removeItem(at: root.appendingPathComponent("probe", isDirectory: true).appendingPathComponent(vm.name, isDirectory: true))

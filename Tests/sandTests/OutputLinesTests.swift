@@ -88,6 +88,18 @@ struct OutputLinesTests {
         #expect(result.stdout.utf8.count == note.utf8.count + SSHClient.outputLimit)
     }
 
+    @Test func runWithLinesHandsEachLineOverAndStillReturnsTheOutput() async throws {
+        let collector = LineCollector()
+        let result = try await SystemProcessRunner().run(
+            executable: "sh",
+            arguments: ["-c", "printf 'pulling\\r 13%%\\n'; printf 'on stderr\\n' >&2"],
+            lines: collector.outputLines,
+            wait: true
+        )
+        #expect(collector.lines.sorted() == ["on stderr", "pulling\r 13%"])
+        #expect(result?.stdout == "pulling\r 13%\n")
+    }
+
     @Test func markerOnStderrArrives() async throws {
         let stream = RunnerMarkerStream()
         let handle = try SystemProcessRunner().start(

@@ -99,7 +99,7 @@ struct Run: AsyncParsableCommand {
         let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
         let runningProgram = launchPath.map { RunningProgram(path: $0) }
         let level = logLevel.resolvedLevel()
-        let logSink = try logLevel.makeLogFileSink()
+        let logSink = try logLevel.makeLogFileSink(terminal: LogTerminal.standardError())
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         // Until the drain is attached, before sand serves, a SIGINT has nothing to drain and stops now.
         let current = CurrentRun()

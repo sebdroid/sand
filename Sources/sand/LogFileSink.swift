@@ -13,20 +13,22 @@ enum LogFileError: LocalizedError {
 }
 
 final class LogFileSink: @unchecked Sendable {
-    private let handle: FileHandle
+    private let handle: FileHandle?
+    private let terminal: LogTerminal?
     private let dateFormatter: ISO8601DateFormatter
     private let lock = NSLock()
     private let osLog = os.Logger(subsystem: "sand", category: "logfile")
     private var failing = false
 
-    init(handle: FileHandle) {
+    init(handle: FileHandle?, terminal: LogTerminal? = nil) {
         self.handle = handle
+        self.terminal = terminal
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         self.dateFormatter = formatter
     }
 
-    convenience init(path: String) throws {
+    convenience init(path: String, terminal: LogTerminal? = nil) throws {
         let expandedPath = Config.expandPath(path)
         let directory = URL(fileURLWithPath: expandedPath).deletingLastPathComponent()
         var existing = directory
@@ -48,11 +50,11 @@ final class LogFileSink: @unchecked Sendable {
         guard descriptor >= 0 else {
             throw LogFileError.openFailed(path: expandedPath, reason: String(cString: strerror(errno)).lowercased())
         }
-        self.init(handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+        self.init(handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true), terminal: terminal)
     }
 
     deinit {
-        try? handle.close()
+        try? handle?.close()
     }
 
     func write(level: LogLevel, label: String, message: String) {
@@ -60,6 +62,10 @@ final class LogFileSink: @unchecked Sendable {
         lock.withLock {
             let timestamp = dateFormatter.string(from: Date())
             let line = "\(timestamp) [\(level.rawValue)] \(label) \(normalized)\n"
+            terminal?.write(line)
+            guard let handle else {
+                return
+            }
             do {
                 try handle.write(contentsOf: Data(line.utf8))
                 failing = false

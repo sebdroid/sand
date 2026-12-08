@@ -9,8 +9,9 @@ struct Prepare: AsyncParsableCommand {
         discussion: """
             prepare checks the config as sand run does, pulls the images it names
             that Tart does not have yet, then builds the tool caches the config needs
-            while no sand run serves on this Mac. It boots only tool cache builder VMs
-            and short facts VMs, and loads GitHub App keys only to fetch the actions
+            while no sand run serves on this Mac. It boots only tool cache builder VMs,
+            and short VMs that only read which system an image runs (system check
+            boots), and loads GitHub App keys only to fetch the actions
             that tool caches add from your own servers. sand run builds tool caches
             by itself when the Mac is idle, so prepare matters most where warm
             runners hold every macOS slot.
@@ -40,7 +41,7 @@ struct Prepare: AsyncParsableCommand {
     static func prepare(config path: String?, only: [String], logLevel: LogLevelOptions, fromDryRun: Bool, toolCaches: Bool) async throws {
         let allowedRoot = try RootCheck.check(fromDryRun ? "run" : "prepare")
         let level = logLevel.resolvedLevel()
-        let logSink = try logLevel.makeLogFileSink()
+        let logSink = try logLevel.makeLogFileSink(terminal: LogTerminal.standardError())
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         let current = CurrentRun()
         let signalHandler = SignalHandler(

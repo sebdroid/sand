@@ -370,7 +370,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         }
         var refused = Set<GuestOS>()
         for source in facts {
-            let subject = "facts boot of image \(source.resolvedSource)"
+            let subject = "system check boot of image \(source.resolvedSource)"
             let takers = bases.filter { $0.config.vm.source.resolvedSource == source.resolvedSource }
             let guest = takers.first.flatMap { guestDetector.guest(for: $0.config.vm) } ?? .macos
             let verdict = verdicts[guest] ?? .busy(.noPlace)
@@ -394,7 +394,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
                 continue
             }
             said[subject] = nil
-            underWay = UnderWay(vm: vm, what: "the facts boot of image \(source.resolvedSource)", guest: guest, build: nil)
+            underWay = UnderWay(vm: vm, what: "the system check boot of image \(source.resolvedSource)", guest: guest, build: nil)
             let builds = builds
             let config = base.config
             Task {

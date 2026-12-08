@@ -59,8 +59,11 @@ struct Doctor: AsyncParsableCommand {
         if !missing.isEmpty {
             issues.append(.init(severity: .error, message: DependencyChecker.missingMessage(missing)))
         } else {
-            report("- tart command health")
-            issues.append(contentsOf: await checkTartHealth())
+            let tart = await checkTartHealth()
+            if tart.isEmpty {
+                report("- tart works: tart list ran without an error")
+            }
+            issues += tart
         }
         let location = ConfigLocation.lookup(config)
         report("- config at \(Config.expandPath(location.looked))")
