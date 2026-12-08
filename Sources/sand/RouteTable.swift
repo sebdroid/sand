@@ -148,6 +148,10 @@ enum RouteTable {
             if route.isOnDemand {
                 first += String(repeating: " ", count: capWidth - caps(route).count) + "  idle \(route.idleTimeout)"
             }
+            // The setup script reads "warm <n>" followed by "  max", so what each target keeps goes at the end.
+            if route.keepsWarmForSeveralTargets {
+                first += "  (warm \(route.warmEach) for each target)"
+            }
             let labels = route.resolvedLabels
             var second = labels.isEmpty ? [] : ["labels \(labels.joined(separator: ", "))"]
             if let memory {

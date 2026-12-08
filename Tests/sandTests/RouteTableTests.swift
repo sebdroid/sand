@@ -151,6 +151,42 @@ struct RouteTableTests {
         #expect(RouteTable.lines(lineCap, routes: lineCap.routes()).dropFirst(3).first == "  mac  acme  warm 1  max 2, type 3  idle 5m")
     }
 
+    // The setup script reads "warm <n>" followed by "  max", so what each target keeps goes at the end of the row.
+    @Test func aWarmRouteOverSeveralTargetsShowsEach() throws {
+        let config = try fixture("sample_runner_types_type_warm.yml")
+        #expect(RouteTable.lines(config, routes: config.routes()) == [
+            "Routes:",
+            "",
+            "example.ghe.com  https://example.ghe.com, app Iv23liExampleWorkApp, polls every 30s",
+            "  macos-xcode  my-org, other-org (group macos)  warm 2  max 2  (warm 1 for each target)",
+            "               labels self-hosted, macOS, ARM64, sand, macos-xcode",
+        ])
+
+        let type = """
+        runnerTypes:
+          - { name: ubuntu, vm: { source: { type: local, name: golden }, guest: linux }, warm: 1, maxRunners: 4 }
+        github:
+
+        """
+        func row(_ entries: String) throws -> [String] {
+            let config = try Config.load(path: writeTempFile(contents: type + entries).path)
+            return RouteTable.lines(config, routes: config.routes()).filter { $0.hasPrefix("  ubuntu") }
+        }
+        #expect(try row("""
+          - { name: work, serverUrl: https://example.ghe.com, clientId: Iv23liExampleWorkApp, privateKeyPath: /k.pem, organizations: [my-org, other-org] }
+        """) == ["  ubuntu  my-org, other-org  warm 2  max 4  idle 5m  (warm 1 for each target)"])
+        #expect(try row("""
+          - { name: work, serverUrl: https://example.ghe.com, clientId: Iv23liExampleWorkApp, privateKeyPath: /k.pem, repositories: [my-org/app, my-org/web] }
+        """) == ["  ubuntu  my-org/app, my-org/web  warm 2  max 4  idle 5m  (warm 1 for each target)"])
+        #expect(try row("""
+          - { name: dotcom, clientId: Iv23liExampleDotcom, privateKeyPath: /k.pem, organizations: [my-org] }
+          - { name: work, serverUrl: https://example.ghe.com, clientId: Iv23liExampleWorkApp, privateKeyPath: /k.pem, organizations: [app-team] }
+        """) == [
+            "  ubuntu  my-org  warm 1  max 3, type 4  idle 5m",
+            "  ubuntu  app-team  warm 1  max 3, type 4  idle 5m",
+        ])
+    }
+
     @Test func onlyLimitsTheTableToTheNamedTypesAndEntries() throws {
         let config = try fixture("sample_runner_types_full_config.yml")
         #expect(RouteTable.lines(config, routes: config.routes(), only: ["UBUNTU"]) == [

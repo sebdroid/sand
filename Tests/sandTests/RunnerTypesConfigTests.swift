@@ -316,24 +316,68 @@ struct RunnerTypesConfigTests {
         ])
     }
 
-    @Test func aTypeKeyThatDoesNotApplyLeavesRoutesAsToday() throws {
-        let yaml = """
+    private static func warmSummary(_ config: Config) -> [String] {
+        config.warmRouteRunners().map { warm in
+            guard let github = warm.config.provisioner.github else {
+                return "\(warm.vmName) -"
+            }
+            let target = github.repository.map { "\(github.organization)/\($0)" } ?? github.organization
+            return "\(warm.vmName) \(target) \(github.runnerGroup ?? "-")"
+        }
+    }
+
+    @Test func aTypesWarmAndGroupApplyToEveryTarget() throws {
+        let config = try load("""
         runnerTypes:
-          - { name: mac, vm: { source: { type: local, name: golden } }, maxRunners: 3KEYS }
-          - { name: box, vm: { source: { type: local, name: other } }KEYS }
+          - { name: mac, vm: { source: { type: local, name: golden } }, maxRunners: 3, warm: 1, runnerGroup: type-group }
+          - { name: box, vm: { source: { type: local, name: other } }, warm: 1 }
         github:
           - { name: one, appId: 1, privateKeyPath: /k.pem, organizations: [ios, platform], runnerGroup: server-group, offers: [mac] }
           - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /k.pem, organizations: [acme], offers: [mac] }
           - { name: three, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /k.pem, repositories: [acme/app, acme/web], offers: [box] }
-        """
-        let plain = try load(yaml.replacingOccurrences(of: "KEYS", with: ""))
-        let keyed = try load(yaml.replacingOccurrences(of: "KEYS", with: ", warm: 1, runnerGroup: type-group"))
-        #expect(keyed.runnerTypes.map(\.warm) == [1, 1])
-        #expect(keyed.routes() == plain.routes())
-        #expect(keyed.warmRouteRunners().isEmpty)
+        """)
+        let routes = config.routes()
+        #expect(routes.map { "\($0.server) \($0.targetsText) warm=\($0.warm) each=\($0.warmEach) max=\($0.maxRunners.map(String.init) ?? "-")" } == [
+            "one ios, platform (group type-group) warm=2 each=1 max=2",
+            "two acme (group type-group) warm=1 each=1 max=1",
+            "three acme/app, acme/web warm=2 each=1 max=2",
+        ])
+        #expect(Self.warmSummary(config) == [
+            "mac-warm1 ios type-group",
+            "mac-warm2 platform type-group",
+            "mac-warm3 acme type-group",
+            "box-warm1 acme/app -",
+            "box-warm2 acme/web -",
+        ])
+        #expect(config.warmRouteRunners().map(\.routeIndex) == [0, 0, 1, 2, 2])
     }
 
-    @Test func reachCountsTwoEntriesOnOneOrganizationTwice() throws {
+    // Numbers run per type over the whole file, in route order and then target order, whichever place sets warm.
+    @Test func warmVMsAreNumberedPerTypeAcrossRoutesAndTargets() throws {
+        let config = try load("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1, runnerGroup: macos }
+        github:
+          - name: one
+            appId: 1
+            privateKeyPath: /k.pem
+            organizations: [ios, platform, tools]
+            repositories: [someone/app]
+            overrides: [{ runnerType: mac, organizations: [platform], warm: 2 }]
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /k.pem, repositories: [acme/web] }
+        """)
+        #expect(Self.warmSummary(config) == [
+            "mac-warm1 ios macos",
+            "mac-warm2 tools macos",
+            "mac-warm3 someone/app -",
+            "mac-warm4 platform macos",
+            "mac-warm5 platform macos",
+            "mac-warm6 acme/web -",
+        ])
+        #expect(config.warmRouteRunners().map(\.routeIndex) == [0, 0, 0, 1, 1, 2])
+    }
+
+    @Test func twoEntriesOnOneOrganizationEachKeepTheTypesWarm() throws {
         let config = try load("""
         runnerTypes:
           - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1 }
@@ -343,18 +387,76 @@ struct RunnerTypesConfigTests {
           - { name: two, appId: 1, privateKeyPath: /k.pem, organizations: [ACME], offers: [mac] }
           - { name: three, appId: 1, privateKeyPath: /k.pem, repositories: [acme/app], offers: [box] }
         """)
-        let mac = config.reach(ofType: 0)
-        #expect(mac.entries == [0, 1])
-        #expect(mac.targets == [
-            Config.TypeReach.Target(entry: 0, kind: .organization, name: "acme"),
-            Config.TypeReach.Target(entry: 1, kind: .organization, name: "ACME"),
-        ])
-        #expect(!mac.takesWarm && !mac.takesRunnerGroup)
-        #expect(config.routes().filter { $0.name == "mac" }.map(\.warm) == [0, 0])
+        #expect(config.offeringEntries(ofType: 0) == [0, 1])
+        #expect(config.offeringEntries(ofType: 1) == [0, 2])
+        #expect(config.routes().filter { $0.name == "mac" }.map(\.warm) == [1, 1])
+        #expect(Self.warmSummary(config) == ["mac-warm1 acme -", "mac-warm2 ACME -"])
+    }
 
-        let box = config.reach(ofType: 1)
-        #expect(box.entries == [0, 2])
-        #expect(box.targets.map(\.kind) == [SharedTarget.Kind.organization, .repository])
+    // A route that takes the type's warm boots on demand only into what the type's one cap leaves.
+    @Test func aTypesWarmTakesWhatTheTypesCapLeaves() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden } }, warm: 1MAX }
+        github:
+          - { name: one, appId: 1, privateKeyPath: /k.pem, organizations: [acme, tools], overrides: [{ runnerType: mac, organizations: [tools], warm: 2 }] }
+          - { name: two, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: /k.pem, organizations: [ios] }
+        """
+        func caps(_ max: String) throws -> [String] {
+            try load(yaml.replacingOccurrences(of: "MAX", with: max)).routes().map {
+                "\($0.targets.joined(separator: ",")) \($0.maxRunners.map(String.init) ?? "-") \($0.isOnDemand ? "on demand" : "warm only")"
+            }
+        }
+        #expect(try caps("") == ["acme 1 warm only", "tools 2 warm only", "ios 1 warm only"])
+        #expect(try caps(", maxRunners: 4") == ["acme 1 warm only", "tools 2 warm only", "ios 1 warm only"])
+        #expect(try caps(", maxRunners: 6") == ["acme 3 on demand", "tools 2 warm only", "ios 3 on demand"])
+    }
+
+    // Moving warm from a line for one organization to a type that two take gives each its own VM. The name that was
+    // warm for other-org now registers in my-org, and its records still name other-org, so the next start removes the
+    // old runner there; no boot delay carries over, since the two routes become one.
+    @Test func movingWarmFromALineToTheTypeGivesEachTargetItsOwnVM() throws {
+        let before = """
+        runnerTypes:
+          - name: macos-xcode
+            vm: { source: { type: local, name: golden }, guest: macos }
+            maxRunners: 2
+
+        github:
+          - name: work
+            serverUrl: https://example.ghe.com
+            clientId: Iv23liExampleWorkApp
+            privateKeyPath: /k.pem
+            organizations: [my-org, other-org]
+            overrides:
+              - { runnerType: macos-xcode, organizations: [other-org], warm: 1, maxRunners: 2 }
+        """
+        let after = """
+        runnerTypes:
+          - name: macos-xcode
+            vm: { source: { type: local, name: golden }, guest: macos }
+            maxRunners: 2
+            warm: 1
+
+        github:
+          - name: work
+            serverUrl: https://example.ghe.com
+            clientId: Iv23liExampleWorkApp
+            privateKeyPath: /k.pem
+            organizations: [my-org, other-org]
+        """
+        let old = try load(before)
+        let new = try load(after)
+        #expect(Self.warmSummary(old) == ["macos-xcode-warm1 other-org -"])
+        #expect(Self.warmSummary(new) == ["macos-xcode-warm1 my-org -", "macos-xcode-warm2 other-org -"])
+        #expect(old.routes().map(\.identity) == [
+            "work, macos-xcode, organization my-org",
+            "work, macos-xcode, organization other-org",
+        ])
+        #expect(new.routes().map(\.identity) == ["work, macos-xcode, organization my-org, organization other-org"])
+        let route = try #require(new.routes().first)
+        #expect(route.warm == 2 && route.maxRunners == 2 && !route.isOnDemand)
+        #expect(ConfigChange.between(old: old, new: new).summary == "runner types changed macos-xcode. servers changed work.")
     }
 
     @Test func aLinesRegistrationReplacesTheEntrysForItsVMs() throws {
