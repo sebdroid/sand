@@ -1719,7 +1719,7 @@ struct HostSetupFilesTests {
         #expect(Self.inOrder(place, [
             "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$SAND_HOME/sand.yml\"",
             "install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\"",
-            "sand validate --config", "rm -f ~/.config/sand/github-app.pem",
+            "sand validate --config", "rm -f ~/.config/sand/config.yml ~/.config/sand/github-app.pem",
         ]))
     }
 

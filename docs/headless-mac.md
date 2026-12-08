@@ -84,12 +84,12 @@ Then move the config and key from your `~/.config/sand/` into them, and check th
 sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/config.yml "$SAND_HOME/sand.yml" &&
   sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" ~/.config/sand/github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
   sudo -u "$SAND_USER" -H sand validate --config "$SAND_HOME/sand.yml" &&
-  rm -f ~/.config/sand/github-app.pem
+  rm -f ~/.config/sand/config.yml ~/.config/sand/github-app.pem
 ```
 
-Go on to step 3 only when the first line that `sand validate` prints starts with `Config is valid`, and no line starts with `- [error]`. The last command deletes your own copy of the key, so that only the run user's copy is left.
+Go on to step 3 only when the first line that `sand validate` prints starts with `Config is valid`, and no line starts with `- [error]`. The last command deletes your own copies of the config and the key, so that only the run user's are left. A `sand` command of yours without `--config` would otherwise read the copy in your home.
 
-To load the key with `privateKeyCommand` instead, leave out the second `install` command and the `rm`. Which stores suit the launchd job, and which have not been tried under it, is in [key-stores.md](key-stores.md#which-store-suits-which-way-of-running).
+To load the key with `privateKeyCommand` instead, leave out the second `install` command and the key in the `rm`. Which stores suit the launchd job, and which have not been tried under it, is in [key-stores.md](key-stores.md#which-store-suits-which-way-of-running).
 
 ### If the config and key are in Parameter Store or Secrets Manager
 
@@ -338,7 +338,7 @@ To apply a new sand version or a rotated key without losing a job, send sand SIG
 sudo launchctl kill SIGHUP system/dev.sand.runner
 ```
 
-sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. A sand started with `--watch-config` also applies a changed config without a signal, and restarts only when the change affects what it serves or a newer sand is installed.
+sand takes no new jobs, lets the running ones finish and restarts itself, as the README's [Reloading the config](../README.md#reloading-the-config) section describes. To change the config, edit the run user's `sand.yml`, or the file that `SAND_CONFIG` names, as the run user, such as with `sudo -u "$SAND_USER" -H vi "$SAND_HOME/sand.yml"`. A sand started with `--watch-config` also applies a changed config without a signal, and restarts only when the change affects what it serves or a newer sand is installed.
 
 ## Drain to a stop
 
