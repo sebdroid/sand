@@ -243,7 +243,7 @@ sand takes no new jobs, lets the running ones finish and restarts itself, as the
 
 ## Upgrade
 
-To upgrade, run `brew upgrade sebdroid/tap/sand`. After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. A plain `brew upgrade` also upgrades sand and Tart under a running sand, unless you pin them as under [Upgrade](headless-mac.md#upgrade) in the headless guide. After the install by hand, run the README's Install block with the other release, which moves `/usr/local/bin/sand` to it, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
 ## Sign out and fast user switching
 
@@ -259,7 +259,7 @@ launchctl bootout gui/$(id -u)/dev.sand.agent
 rm ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
 
-This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run `brew uninstall sebdroid/tap/sand`, or after the install by hand, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
+This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run `brew uninstall sebdroid/tap/sand`, or after the install by hand, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. For Tart, Softnet, the taps, a second sand formula or pinned formulae, follow the Homebrew steps under [Uninstall](headless-mac.md#uninstall) in the headless guide. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
 
 ## References
 

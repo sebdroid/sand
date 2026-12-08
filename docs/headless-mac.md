@@ -6,7 +6,7 @@ A CI job in a VM can reach services that listen on the Mac itself, such as a dev
 
 ## Before you start
 
-- Run every command as an admin, in one shell.
+- Run every command as an admin, in one shell. A command sent on its own, as with `ssh <host> <command>`, has neither the variables that earlier steps set nor a login shell's `PATH`, so give it both, with `/usr/local/bin` and `/opt/homebrew/bin` on the `PATH`.
 - If the Mac runs GitHub's own self-hosted runner application, take it out first, as under [Replacing a self-hosted runner](#replacing-a-self-hosted-runner). On a Mac that nobody sits at, or that your organization manages, read [A Mac that nobody sits at](#a-mac-that-nobody-sits-at) too.
 - Clone this repository and stay in its folder, because the job's files are in it, under `docs/ec2-mac/` because the EC2 setup uses them too:
 
@@ -22,7 +22,7 @@ A CI job in a VM can reach services that listen on the Mac itself, such as a dev
     sudo mv -fh /usr/local/bin/sand.new /usr/local/bin/sand
   ```
 
-  For a `sand@<version>` formula, link `/opt/homebrew/opt/sand@<version>/bin/sand` instead.
+  For a `sand@<version>` formula, link `/opt/homebrew/opt/sand@<version>/bin/sand` instead. Then, in your clone, check out the tag of the release you installed, such as `git checkout v1.2.3`, so that the job's files match it. `brew list --versions sebdroid/tap/sand` prints the version, as does the same command with your `sand@<version>` formula, and after the install by hand the tag is `$SAND_TAG`.
 - Register the GitHub App and put its key and the config in `~/.config/sand/`, as the README's Quick start does, but leave out its last two commands, `sand validate` and `sand run`. Step 2 moves the key and config to the run user and checks the config as that user. A `sand run` of your own would pull the images into your home rather than the run user's, and over SSH Tart has no unlocked keychain to start a VM with. If the config and key are in Parameter Store or Secrets Manager, skip this, because step 2 can fetch them.
 
   For macOS and Linux runners that boot on demand, start from the config under [Working out a config for a host](sizing.md#working-out-a-config-for-a-host) in place of the Quick start's. Put in your own `clientId` and `organizations`, your server's `serverUrl` or no `serverUrl` for github.com, and as `runnerGroup` a group that you create first under the organization's **Settings** > **Actions** > **Runner groups**, allowed only for the repositories whose jobs it should run. Without `runnerGroup`, the runners join the default group, which every private repository can use, as the README's [note on runner groups](../README.md#github-app) says.
@@ -48,6 +48,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 | Login keychain, which the wrapper creates | `/Users/sand/Library/Keychains/login.keychain-db` |
 | Records of runners, and a request to drain to a stop | `/Users/sand/.local/state/sand` |
 | VMs and images | `/Users/sand/.tart` |
+| Tool cache images and Actions runner downloads | `/Users/sand/.cache/sand` |
 | launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
 | Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
 | sand | `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand` after the install with Homebrew, or to `/usr/local/libexec/sand/<tag>/sand` after the install by hand |
@@ -57,7 +58,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 > [!WARNING]
 > Do not sign in as the run user before the launchd job has run once. The wrapper in step 3 creates the user's login keychain with an empty password, so that it can unlock it at every start. If the user signs in first, macOS creates that keychain with the user's password, and the wrapper cannot unlock it.
 
-Create the run user as a standard user, not an admin, and look up its home folder. `sysadminctl` asks for a password, and `createhomedir` makes the home folder:
+Create the run user as a standard user, not an admin, and look up its home folder. `sysadminctl` asks for a password, which sand never uses, so it can be one that nobody keeps. `createhomedir` makes the home folder:
 
 ```sh
 sudo sysadminctl -addUser "$SAND_USER" -password -
@@ -65,7 +66,7 @@ sudo createhomedir -c -u "$SAND_USER"
 SAND_HOME=$(dscl . -read "/Users/$SAND_USER" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
 ```
 
-Use a user that has never signed in. An account that has, by hand or through automatic login, already has a login keychain with its own password, which the wrapper cannot unlock, so it cannot be the run user. If you created the run user earlier and nobody has signed in as it, run only the last line.
+Without a terminal to ask at, give the password in place of `-`, as in `-password "$(openssl rand -hex 24)"`. Use a user that has never signed in. An account that has, by hand or through automatic login, already has a login keychain with its own password, which the wrapper cannot unlock, so it cannot be the run user. If you created the run user earlier and nobody has signed in as it, run only the last line.
 
 ## 2. Put the config and key in the run user's home
 
@@ -252,7 +253,7 @@ The job starts the wrapper as the run user at every boot. Keep its `UserName` ke
 </plist>
 ```
 
-`@USER@` is the run user and `@HOME@` its home. `@REQUIRE_GUEST_IMDS_BLOCK@` is `1` only on an EC2 Mac that blocks its VMs from instance metadata, so leave it at `0`. launchd starts the wrapper again whenever it exits, at most once every 30 seconds. The job's `PATH` puts `/usr/local/bin` first, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit. `/opt/homebrew/bin` comes next, so sand finds the Tart that Homebrew installed. Keep no `tart` of your own in `/usr/local/bin` next to Homebrew's, because the job would run that one.
+`@USER@` is the run user and `@HOME@` its home. `@REQUIRE_GUEST_IMDS_BLOCK@` stays `0`, except on an EC2 Mac that blocks its VMs from instance metadata: there, install the block first as under [Installing the block by hand](ec2-mac.md#installing-the-block-by-hand), and write `1` in the command below. launchd starts the wrapper again whenever it exits, at most once every 30 seconds. The job's `PATH` puts `/usr/local/bin` first, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit. `/opt/homebrew/bin` comes next, so sand finds the Tart that Homebrew installed. Keep no `tart` of your own in `/usr/local/bin` next to Homebrew's, because the job would run that one.
 
 Write the job's plist and start the job:
 
@@ -381,19 +382,31 @@ On a host that the bootstrap script set up, its `stop` and `start` phases do the
 
 ## Upgrade
 
-To upgrade, run `brew upgrade sebdroid/tap/sand` as the user that owns Homebrew, or after the install by hand, the README's Install block with the other release. To roll back, install `sand@<version>`, with sand's tap trusted as the README's Install does, and link it as under Before you start. The script keeps sand, Tart and Homebrew's Softnet pinned, so on a host it set up, run its install phase with `--upgrade`, or with another `--sand-version`, adding `--upgrade` when Homebrew refuses to install it next to a pinned Tart. The Softnet in `/usr/local/bin` stays at the release the script pins. Then reload, which lets running jobs finish on the old version, or restart while the host is idle if the warning under Reload applies.
+To upgrade, run `brew upgrade sebdroid/tap/sand` as the user that owns Homebrew, or after the install by hand, the README's Install block with the other release. To roll back, install `sand@<version>`, with sand's tap trusted as the README's Install does, and link it as under Before you start. The README's Install pins nothing, so a plain `brew upgrade` of your own formulae also upgrades sand and Tart under a running sand. To prevent that, pin them as the script does, with `brew pin sebdroid/tap/sand openai/tools/tart openai/tools/softnet`, less `sebdroid/tap/sand` if you installed a `sand@<version>` formula instead. An upgrade on purpose then needs `brew unpin` with the same names first, and `brew pin` again after it. The script keeps Tart, Homebrew's Softnet and the `sand` formula pinned, though not a `sand@<version>`, so on a host it set up, run its install phase with `--upgrade`, or with another `--sand-version`, adding `--upgrade` when Homebrew refuses to install it next to a pinned Tart. The Softnet in `/usr/local/bin` stays at the release the script pins. Then reload, which lets running jobs finish on the old version, or restart while the host is idle if the warning under Reload applies.
 
 A host that the script set up before it used Homebrew moves to it with three phases of a script that uses Homebrew: `stop`, which lets running jobs finish, `install`, with `--softnet` again if it had Softnet, and `start`. `install` refuses while the job is loaded, since a sand on the old plist would take up Homebrew's tart and its `softnet`, which has no setuid bit. If `stop` says the running sand is too old to drain, wait until no job runs, take the job out with `sudo launchctl bootout system/dev.sand.runner`, and go on with `install`. The script now refuses macOS older than 26 in every phase, so a host on macOS 15 moves to macOS 26 first, or keeps the script from the commit that set it up. `install` removes the Tart and sand that the script installed before.
 
 ## Uninstall
 
+If `/usr/local/libexec/sand/sand-pf-load.sh` exists, the host has the metadata block of an EC2 Mac, so read the first point of the list below before you run this block.
+
 ```sh
 sudo launchctl bootout system/dev.sand.runner
+while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
 sudo rm /Library/LaunchDaemons/dev.sand.runner.plist
 sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand
 ```
 
-After the install with Homebrew, remove sand as the user that owns Homebrew with `brew uninstall sebdroid/tap/sand`, or `sebdroid/tap/sand@<version>`, and Tart and Softnet with `brew uninstall openai/tools/tart openai/tools/softnet`. The run user's home keeps the config, the key, the logs and the VM images. To remove them with the run user, run `sudo sysadminctl -deleteUser "$SAND_USER"` once the job is out. A shorter DHCP lease, if you set one, stays in place until you set it back with the second command under [A host that boots many VMs a day](sizing.md#a-host-that-boots-many-vms-a-day). A host set up with the bootstrap script also has the script's records in `/var/db/sand-bootstrap`, which a later run of the script reads. Remove them with `sudo rm -r /var/db/sand-bootstrap`. Softnet from [Installing Softnet](guest-host-isolation.md#installing-softnet) or the script's `--softnet`, and Tart on a host the script set up before it used Homebrew or from the README's install by hand, sit outside Homebrew. Remove them with `sudo rm -rf /Applications/tart.app /usr/local/bin/tart /usr/local/bin/softnet`.
+After the install with Homebrew, as the user that owns Homebrew, first run `brew unpin` with every sand, Tart or Softnet formula that `brew list --pinned` names, because `brew uninstall` refuses a pinned formula with an error line, removes nothing and still exits 0. Then run `brew uninstall` with every sand formula that `brew list --formula | grep '^sand'` lists, such as `sebdroid/tap/sand` and `sebdroid/tap/sand@<version>`, and then `brew uninstall openai/tools/tart openai/tools/softnet`. The run user's home keeps the config, the key, the logs, the login keychain that the wrapper made, sand's records and caches, and the VM images. To remove them with a run user of its own, run `sudo sysadminctl -deleteUser "$SAND_USER"` once the job is out. Never do that when the run user is the admin account you reach the host with, as when the script ran with that account as `--user`. There, delete sand's files from its home by hand, at the paths under [Files](#files), and keep the login keychain if the account uses it.
+
+Some hosts need more:
+
+- `/usr/local/libexec/sand/sand-pf-load.sh` is the loader of the metadata block. Run only the first three lines of the block above. Then remove the block as under [Removing the block by hand](ec2-mac.md#removing-the-block-by-hand) and run the last line, or keep the block and run `sudo rm /usr/local/libexec/sand/sand-launch.sh /usr/local/bin/sand` in place of the last line.
+- To remove the taps too, run `brew untap sebdroid/tap openai/tools`, then `brew untrust sebdroid/tap` and `brew untrust openai/tools`, because a tap stays trusted after `brew untap`.
+- If `sudo launchctl print-disabled system` lists `dev.sand.runner` as disabled, as after a drain to a stop, launchd loads no job of that label again, also after a restart, until you run `sudo launchctl enable system/dev.sand.runner`.
+- `/var/db/sand-bootstrap` holds the bootstrap script's records, which a later run of the script reads. Remove them with `sudo rm -r /var/db/sand-bootstrap`.
+- Softnet from [Installing Softnet](guest-host-isolation.md#installing-softnet) or the script's `--softnet`, and Tart on a host the script set up before it used Homebrew or from the README's install by hand, sit outside Homebrew. Remove them with `sudo rm -rf /Applications/tart.app /usr/local/bin/tart /usr/local/bin/softnet`.
+- A shorter DHCP lease, if you set one, stays in place until you set it back with the second command under [A host that boots many VMs a day](sizing.md#a-host-that-boots-many-vms-a-day).
 
 ## Logs
 
@@ -414,7 +427,7 @@ sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkA
 sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
 ```
 
-If VMs will not start from the launchd job, remove it with the first two commands under Uninstall, and run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself. If sand then cannot reach a VM, see [The local network question](signed-in-mac.md#the-local-network-question) for what to look for.
+If VMs will not start from the launchd job, remove it with the first three commands under Uninstall, and run sand as a launch agent in the run user's login session instead, as [signed-in-mac.md](signed-in-mac.md) describes. The agent starts when that user signs in, so turn on automatic login for them if the Mac has to start sand by itself. If sand then cannot reach a VM, see [The local network question](signed-in-mac.md#the-local-network-question) for what to look for.
 
 ## Replacing a self-hosted runner
 
@@ -507,6 +520,13 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | Remote Login is turned on in Sharing settings, for all users or only the ones you name | [Apple, Allow a remote computer to access your Mac](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac) |
 | `profiles status -type enrollment` shows a Mac's enrollment in device management | `man profiles` on macOS |
 | `brew install --skip-link` installs without linking the keg into Homebrew's prefix, and `brew unlink` removes a formula's links from it | `man brew` |
+| A command given to `ssh` runs instead of a login shell, so zsh does not read `/etc/zprofile`, where `path_helper` adds `/etc/paths` with `/usr/local/bin` to `PATH`, and Homebrew adds its `bin` from your shell's config file | `man ssh`, `man zsh`, `man path_helper` and `/etc/zprofile` on macOS, and [Homebrew, Installation](https://docs.brew.sh/Installation) |
+| `sysadminctl -addUser` takes the password after `-password`, and `-` in its place asks for it at a prompt | The usage text of `sysadminctl` on macOS |
+| `brew list --versions` shows a formula's installed version, and `--pinned` lists pinned packages | [Homebrew, Manpage](https://docs.brew.sh/Manpage) |
+| `brew upgrade` with no names upgrades every outdated package that is not pinned, and a pinned one moves only after `brew unpin` | [Homebrew, Manpage](https://docs.brew.sh/Manpage) and [FAQ](https://docs.brew.sh/FAQ) |
+| `brew uninstall` of a pinned formula prints that it must be unpinned, removes nothing and leaves the exit status at 0 | [Homebrew/brew, `uninstall.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/uninstall.rb) |
+| `brew untrust` stops trusting a tap, and `brew untap` removes the tap without touching its trust | [Homebrew, Tap Trust](https://docs.brew.sh/Tap-Trust) and [Homebrew/brew, `cmd/untap.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/cmd/untap.rb) |
+| A disabled launchd service cannot be loaded in its domain until it is enabled again, also after a restart | `man launchctl` on macOS |
 | The runner application's service on macOS is stopped with `./svc.sh stop` and removed with `./svc.sh uninstall` | [GitHub, Configuring the self-hosted runner application as a service](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application) |
 | On macOS, `svc.sh` refuses `sudo` and loads the service as a launch agent of the user that runs it | [`actions/runner`, `darwin.svc.sh.template`](https://github.com/actions/runner/blob/main/src/Misc/layoutbin/darwin.svc.sh.template) |
 | A runner is removed from the settings page of the repository or organization it was added to, with the command it shows or by force | [GitHub, Removing self-hosted runners](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners) |
