@@ -88,7 +88,29 @@ indirect enum ConfigKeys: Sendable {
 
     static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value])
 
-    static let defaults = ConfigKeys.map([
+    private static let sameOnEveryServer = ["vm", "preRun", "postRun", "healthCheck", "parkAfter", "parkFor", "stopAfter", "runnerName"]
+
+    private static func misplaced(_ keys: [String], _ text: (String) -> String) -> [String: ConfigKeys] {
+        Dictionary(uniqueKeysWithValues: keys.map { ($0, ConfigKeys.elsewhere(text($0))) })
+    }
+
+    private static func settings(_ known: [String: ConfigKeys], misplaced: [String: ConfigKeys]...) -> ConfigKeys {
+        .map(misplaced.reduce(known) { $0.merging($1) { known, _ in known } })
+    }
+
+    private static let misplacedRegistration: [String: ConfigKeys] = [
+        "registration": .elsewhere("registration is set per github entry; write it on the entry, or under its overrides.<type> for one type there."),
+    ]
+
+    private static let misplacedSameOnEveryServer = misplaced(sameOnEveryServer) {
+        "\($0) belongs to the runner type, which is the same VM on every server; write it on the type, or give this server a runner type of its own if it needs another."
+    }
+
+    private static let misplacedServerOnly = misplaced(["offers", "pollInterval"]) {
+        "\($0) is about the whole server; write it on the github entry itself."
+    }
+
+    static let defaults = settings([
         "vm": vm,
         "preRun": .value,
         "postRun": .value,
@@ -98,9 +120,13 @@ indirect enum ConfigKeys: Sendable {
         "idleTimeout": .value,
         "parkAfter": .value,
         "parkFor": .value,
-    ])
+        "warm": .elsewhere("warm is set per runner type; write it on each type that keeps VMs warm."),
+        "runnerGroup": .elsewhere("runnerGroup belongs to one server's organizations; write it on a github entry, a runner type or under overrides.<type>."),
+        "maxRunners": .elsewhere("maxRunners caps one runner type, one github entry or one overrides entry; write it there."),
+        "stopAfter": .elsewhere("stopAfter counts the runs of one runner type; write it on the type."),
+    ], misplaced: misplacedRegistration)
 
-    static let runnerType = ConfigKeys.map([
+    static let runnerType = settings([
         "name": .value,
         "runnerName": .value,
         "vm": vm,
@@ -116,7 +142,9 @@ indirect enum ConfigKeys: Sendable {
         "stopAfter": .value,
         "parkAfter": .value,
         "parkFor": .value,
-    ])
+    ], misplaced: misplacedRegistration, misplaced(["organizations", "repositories", "offers"]) {
+        "\($0) is set on a github entry, which says where its types are offered; write it there."
+    })
 
     static let scriptEntry = ConfigKeys.map([
         "name": .value,
@@ -128,7 +156,7 @@ indirect enum ConfigKeys: Sendable {
     ])
 
     // overrides is checked on its own, so its messages can name each entry as the validator does.
-    static let githubServer = ConfigKeys.map([
+    static let githubServer = settings([
         "name": .value,
         "serverUrl": .value,
         "appId": .value,
@@ -145,10 +173,12 @@ indirect enum ConfigKeys: Sendable {
         "registration": .value,
         "offers": .value,
         "overrides": .value,
-    ])
+        "warm": .elsewhere("warm is set per runner type; write it on the type, or under overrides.<type> for this entry."),
+        "idleTimeout": .elsewhere("idleTimeout is how long a runner type's VMs wait idle; write it on the type, in defaults, or under overrides.<type> for this entry."),
+    ], misplaced: misplacedSameOnEveryServer)
 
     // An entry under its type's name in the overrides map.
-    static let overrideEntry = ConfigKeys.map([
+    static let overrideEntry = settings([
         "runnerType": .elsewhere("runnerType is the key this entry sits under; leave it out"),
         "organizations": .value,
         "repositories": .value,
@@ -159,10 +189,10 @@ indirect enum ConfigKeys: Sendable {
         "maxRunners": .value,
         "idleTimeout": .value,
         "registration": .value,
-    ])
+    ], misplaced: misplacedSameOnEveryServer, misplacedServerOnly)
 
     // A line of the older overrides list, which names its type.
-    static let override = ConfigKeys.map([
+    static let override = settings([
         "runnerType": .value,
         "organizations": .value,
         "repositories": .value,
@@ -173,7 +203,7 @@ indirect enum ConfigKeys: Sendable {
         "maxRunners": .value,
         "idleTimeout": .value,
         "registration": .value,
-    ])
+    ], misplaced: misplacedSameOnEveryServer, misplacedServerOnly)
 
     // The keys an overrides entry takes, in the order a message writes them.
     static let overrideSettings = ["organizations", "repositories", "runnerGroup", "labels", "extraLabels", "warm", "maxRunners", "idleTimeout", "registration"]
@@ -293,6 +323,13 @@ indirect enum ConfigKeys: Sendable {
         return "\(rule), so \(key) here is the runner type \(type); write overrides: { \(name): { \(key): \(FlowYAML.node(value)) } }."
     }
 
+    private var isElsewhere: Bool {
+        if case .elsewhere = self {
+            return true
+        }
+        return false
+    }
+
     private static func check(_ node: Node, _ schema: ConfigKeys, label: String?, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
         switch schema {
         case .value:
@@ -315,8 +352,9 @@ indirect enum ConfigKeys: Sendable {
             }
             let prefix = path.isEmpty ? "" : "\(path)."
             return entries.flatMap { key, value -> [ConfigValidationIssue] in
+                // A key that belongs in another place is never suggested, since writing it here is an error too.
                 guard let child = known[key] else {
-                    return [unknown(key, known: Array(known.keys), label: label, severity: severity, prefix: prefix)]
+                    return [unknown(key, known: known.filter { !$0.value.isElsewhere }.map(\.key), label: label, severity: severity, prefix: prefix)]
                 }
                 return check(value, child, label: label, severity: severity, path: prefix + key)
             }

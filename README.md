@@ -870,7 +870,7 @@ When a key can be written in more than one place:
 - A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
 - A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels, caps, `warm` or `runnerGroup`.
 
-Keys that sand no longer reads are left out. Each is an error that names what replaced it, and `docs/moving-from-runners.md` covers the older runners section.
+Keys that sand no longer reads are left out. Each is an error that names what replaced it, and `docs/moving-from-runners.md` covers the older runners section. A key written where it means nothing, such as `warm` on a `github` entry, is an error that says where it goes.
 
 #### Top level
 
