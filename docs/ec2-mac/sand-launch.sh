@@ -46,6 +46,15 @@ if [[ -e $env_file ]]; then
   set +a
 fi
 
+# Homebrew links only one sand into /opt/homebrew/bin, so the install by hand and an exact release are started through
+# the link, which wins when it is there.
+sand=/usr/local/bin/sand
+[[ -x $sand ]] || sand=/opt/homebrew/bin/sand
+if [[ ! -x $sand ]]; then
+  print -u2 "refusing to start sand: neither /usr/local/bin/sand nor /opt/homebrew/bin/sand can be run"
+  exit 78
+fi
+
 # A launchd daemon has no user session, so a keychain named without its path is looked for among the system's
 # keychains and not found. Every command here names the file.
 keychain=$HOME/Library/Keychains/login.keychain-db
@@ -64,5 +73,5 @@ trap - EXIT
 
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
-[[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
-exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+[[ $("$sand" run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
+exec "$sand" run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"

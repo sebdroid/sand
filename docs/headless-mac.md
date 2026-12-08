@@ -14,7 +14,7 @@ A CI job in a VM can reach services that listen on the Mac itself, such as a dev
   git clone https://github.com/sebdroid/sand.git && cd sand
   ```
 
-- Install Tart and sand as the README's Install describes, or leave both to the setup script with the steps under [Using the bootstrap script instead](#using-the-bootstrap-script-instead). The wrapper starts sand as `/usr/local/bin/sand`, which the README's install by hand links. After the install with Homebrew, link it to the formula's own path, which stays the same across upgrades:
+- Install Tart and sand as the README's Install describes, or leave both to the setup script with the steps under [Using the bootstrap script instead](#using-the-bootstrap-script-instead). The wrapper starts `/usr/local/bin/sand` when that is there, as after the README's install by hand, and otherwise `/opt/homebrew/bin/sand`, the sand that Homebrew has linked. So after the install with Homebrew there is nothing to link, unless you check out `v0.1.2` or earlier, whose wrapper starts only `/usr/local/bin/sand`, or installed a `sand@<version>` formula, which Homebrew may leave unlinked. In those two cases, link the formula's own path, which stays the same across upgrades:
 
   ```sh
   sudo install -d -m 755 /usr/local/bin &&
@@ -51,7 +51,7 @@ All but the last three files are in the run user's home, not yours. The paths as
 | Tool cache images and Actions runner downloads | `/Users/sand/.cache/sand` |
 | launchd job | `/Library/LaunchDaemons/dev.sand.runner.plist` |
 | Wrapper | `/usr/local/libexec/sand/sand-launch.sh` |
-| sand | `/usr/local/bin/sand`, a link to `/opt/homebrew/opt/sand/bin/sand` after the install with Homebrew, or to `/usr/local/libexec/sand/<tag>/sand` after the install by hand |
+| sand | `/opt/homebrew/bin/sand` after the install with Homebrew, or `/usr/local/bin/sand`, a link to `/usr/local/libexec/sand/<tag>/sand` after the install by hand, or to a formula's own path as under Before you start |
 
 ## 1. Create the run user
 
@@ -168,6 +168,15 @@ if [[ -e $env_file ]]; then
   set +a
 fi
 
+# Homebrew links only one sand into /opt/homebrew/bin, so the install by hand and an exact release are started through
+# the link, which wins when it is there.
+sand=/usr/local/bin/sand
+[[ -x $sand ]] || sand=/opt/homebrew/bin/sand
+if [[ ! -x $sand ]]; then
+  print -u2 "refusing to start sand: neither /usr/local/bin/sand nor /opt/homebrew/bin/sand can be run"
+  exit 78
+fi
+
 # A launchd daemon has no user session, so a keychain named without its path is looked for among the system's
 # keychains and not found. Every command here names the file.
 keychain=$HOME/Library/Keychains/login.keychain-db
@@ -186,11 +195,11 @@ trap - EXIT
 
 # A sand from before --watch-config would refuse the flag and exit, and launchd would start it again every 30 seconds.
 watch=()
-[[ $(/usr/local/bin/sand run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
-exec /usr/local/bin/sand run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
+[[ $("$sand" run --help 2>/dev/null) != *--watch-config* ]] || watch=(--watch-config)
+exec "$sand" run $watch --config "${SAND_CONFIG:-$HOME/sand.yml}" "$@"
 ```
 
-The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then starts `/usr/local/bin/sand run`, the link that Before you start describes, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
+The wrapper unlocks the run user's login keychain, which Tart needs to start a VM even when nobody is signed in, as [Tart's FAQ](https://github.com/openai/tart/blob/main/docs/faq.md#headless-machines) says. It then runs `sand run` from `/usr/local/bin/sand`, or without it from `/opt/homebrew/bin/sand`, with `--watch-config` when the installed sand has that option, so sand reloads a changed config by itself.
 
 Install the wrapper, with its folder:
 
@@ -394,14 +403,14 @@ If `/usr/local/libexec/sand/sand-pf-load.sh` exists, the host has the metadata b
 sudo launchctl bootout system/dev.sand.runner
 while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
 sudo rm /Library/LaunchDaemons/dev.sand.runner.plist
-sudo rm -r /usr/local/libexec/sand /usr/local/bin/sand
+sudo rm -rf /usr/local/libexec/sand /usr/local/bin/sand
 ```
 
 After the install with Homebrew, as the user that owns Homebrew, first run `brew unpin` with every sand, Tart or Softnet formula that `brew list --pinned` names, because `brew uninstall` refuses a pinned formula with an error line, removes nothing and still exits 0. Then run `brew uninstall` with every sand formula that `brew list --formula | grep '^sand'` lists, such as `sebdroid/tap/sand` and `sebdroid/tap/sand@<version>`, and then `brew uninstall openai/tools/tart openai/tools/softnet`. The run user's home keeps the config, the key, the logs, the login keychain that the wrapper made, sand's records and caches, and the VM images. To remove them with a run user of its own, run `sudo sysadminctl -deleteUser "$SAND_USER"` once the job is out. Never do that when the run user is the admin account you reach the host with, as when the script ran with that account as `--user`. There, delete sand's files from its home by hand, at the paths under [Files](#files), and keep the login keychain if the account uses it.
 
 Some hosts need more:
 
-- `/usr/local/libexec/sand/sand-pf-load.sh` is the loader of the metadata block. Run only the first three lines of the block above. Then remove the block as under [Removing the block by hand](ec2-mac.md#removing-the-block-by-hand) and run the last line, or keep the block and run `sudo rm /usr/local/libexec/sand/sand-launch.sh /usr/local/bin/sand` in place of the last line.
+- `/usr/local/libexec/sand/sand-pf-load.sh` is the loader of the metadata block. Run only the first three lines of the block above. Then remove the block as under [Removing the block by hand](ec2-mac.md#removing-the-block-by-hand) and run the last line, or keep the block and run `sudo rm -f /usr/local/libexec/sand/sand-launch.sh /usr/local/bin/sand` in place of the last line.
 - To remove the taps too, run `brew untap sebdroid/tap openai/tools`, then `brew untrust sebdroid/tap` and `brew untrust openai/tools`, because a tap stays trusted after `brew untap`.
 - If `sudo launchctl print-disabled system` lists `dev.sand.runner` as disabled, as after a drain to a stop, launchd loads no job of that label again, also after a restart, until you run `sudo launchctl enable system/dev.sand.runner`.
 - `/var/db/sand-bootstrap` holds the bootstrap script's records, which a later run of the script reads. Remove them with `sudo rm -r /var/db/sand-bootstrap`.
@@ -520,6 +529,8 @@ Both scripts only automate sections of these pages, so you can take some of thei
 | Remote Login is turned on in Sharing settings, for all users or only the ones you name | [Apple, Allow a remote computer to access your Mac](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac) |
 | `profiles status -type enrollment` shows a Mac's enrollment in device management | `man profiles` on macOS |
 | `brew install --skip-link` installs without linking the keg into Homebrew's prefix, and `brew unlink` removes a formula's links from it | `man brew` |
+| Homebrew's prefix is `/opt/homebrew` on Apple silicon, and a formula named after a version can be keg-only, which Homebrew leaves unlinked when another version of it is installed | [Homebrew, Installation](https://docs.brew.sh/Installation), [Versions](https://docs.brew.sh/Versions) and [Manpage](https://docs.brew.sh/Manpage) |
+| `rm -f` neither reports a missing file nor changes the exit status for it | `man rm` on macOS |
 | A command given to `ssh` runs instead of a login shell, so zsh does not read `/etc/zprofile`, where `path_helper` adds `/etc/paths` with `/usr/local/bin` to `PATH`, and Homebrew adds its `bin` from your shell's config file | `man ssh`, `man zsh`, `man path_helper` and `/etc/zprofile` on macOS, and [Homebrew, Installation](https://docs.brew.sh/Installation) |
 | `sysadminctl -addUser` takes the password after `-password`, and `-` in its place asks for it at a prompt | The usage text of `sysadminctl` on macOS |
 | `brew list --versions` shows a formula's installed version, and `--pinned` lists pinned packages | [Homebrew, Manpage](https://docs.brew.sh/Manpage) |
