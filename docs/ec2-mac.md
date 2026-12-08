@@ -534,6 +534,20 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 
 If you install the block before the launchd job of sand exists, give `@REQUIRE_GUEST_IMDS_BLOCK@` the value `1` when you first install the job, and leave out this second block.
 
+#### Removing the block by hand
+
+First take the launchd job of sand out with the first three commands under [Uninstall](headless-mac.md#uninstall), or keep it and run the second block above with `0` in place of `1`, since a job that requires the block does not start sand without it. Then take out the block's job, so that it cannot load the rules again, flush its rules and delete its files:
+
+```sh
+sudo launchctl bootout system/dev.sand.pf-guest-imds
+while sudo launchctl print system/dev.sand.pf-guest-imds >/dev/null 2>&1; do sleep 2; done
+sudo pfctl -a com.apple/050.sand-guest-imds -F rules
+sudo rm -f /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist /usr/local/libexec/sand/sand-pf-load.sh /usr/local/etc/sand/guest-imds.pf /var/log/sand-pf-guest-imds.log
+sudo rm -rf /private/var/db/sand
+```
+
+This leaves pf enabled, since the loader turns it on when it is off.
+
 ### Letting jobs use the instance role
 
 To let jobs use the role on purpose, turn `BLOCK_IMDS` off in user data (or leave out `--block-imds`), raise the hop limit to 2, and on Softnet runners add `softnetAllow: ["169.254.169.254/32"]` under `vm.run`:
@@ -573,3 +587,4 @@ shasum -a 256 dev.sand.pf-guest-imds.plist dev.sand.runner.plist sand-guest-imds
 | `file()` returns a file's contents without filling `${...}`, and `templatefile()` fills them | [Terraform, templatefile function](https://developer.hashicorp.com/terraform/language/functions/templatefile) |
 | A Mac Dedicated Host can be released only 24 hours after it is allocated | [AWS, Amazon EC2 Mac instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-mac-instances.html) |
 | A change to `user_data` stops and starts the instance | [Terraform AWS provider, aws_instance](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/instance) |
+| `pfctl -a` applies `-F` only to the rules of the anchor it names, and `-F rules` flushes the filter rules | `man pfctl` on macOS |

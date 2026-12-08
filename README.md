@@ -14,7 +14,7 @@ sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple 
 
 ## Install
 
-On macOS 26 or later, install sand with Homebrew, which brings Tart and Softnet:
+On macOS 26 or later, install sand with Homebrew, which brings Tart:
 
 ```sh
 brew tap openai/tools
@@ -26,7 +26,7 @@ brew install sebdroid/tap/sand
 
 With a current Homebrew, the install can end with `Error: Failed to fix install linkage` for Tart, which still leaves everything installed. `tart --version` printing a version and `brew list sebdroid/tap/sand` listing sand's files confirm it.
 
-Homebrew loads a formula only from a tap you have trusted. Tart and its dependency Softnet come from the `openai/tools` tap, and sand from `sebdroid/tap`. `brew install sebdroid/tap/sand@<version>` in place of the last line, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew may link a formula named after a version into your `PATH` or leave it out, depending on what other sand is installed, so use its own path, `/opt/homebrew/opt/sand@<version>/bin/sand`, which always works. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
+Homebrew loads a formula only from a tap you have trusted. Tart and its dependency Softnet come from the `openai/tools` tap, and sand from `sebdroid/tap`. Runners that set `vm.run.softnet` need the Softnet from [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) instead. `brew install sebdroid/tap/sand@<version>` in place of the last line, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. Homebrew may link a formula named after a version into your `PATH` or leave it out, depending on what other sand is installed, so use its own path, `/opt/homebrew/opt/sand@<version>/bin/sand`, which always works. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
 
 On macOS 15, Softnet's formula does not install, and so neither does Tart's, so install both by hand. Pick a Tart release on [Tart's releases page](https://github.com/openai/tart/releases), and set its version and the SHA-256 that the page shows next to `tart.tar.gz`. This block puts `tart.app` in `/Applications` and a two-line `tart` in `/usr/local/bin` that runs it, where the launchd job and the launch agent find it:
 
@@ -208,7 +208,7 @@ These are the ways to end or change a running sand:
 
 | Way | How | A running job |
 | --- | --- | --- |
-| Drain to a stop | SIGUSR1, or the first SIGINT (Control-C) | Finishes, and then sand stops its VMs and exits 0, or under launchd waits and serves nothing |
+| Drain to a stop | SIGUSR1, or the first SIGINT (Control-C) | Finishes, and then sand stops its VMs and exits 0, or without a terminal, as under launchd, waits and serves nothing |
 | Reload | SIGHUP, or a changed config with `--watch-config` | Finishes, and then sand restarts itself on the config |
 | Stop now | SIGTERM, or a second SIGINT | Fails at once with the runner's shutdown message. sand exits 143 or 130, or 0 when no job was running. A script entry's command always counts as a running job |
 | Quit | SIGQUIT (Control-\\) | Goes on in its VM. sand exits 131 at once without cleaning up |
