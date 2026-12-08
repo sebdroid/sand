@@ -385,6 +385,19 @@ struct DoctorJobsTests {
         #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios") })
     }
 
+    @Test func aDelayRecordedUnderTheRoutesOldLabelIsAddedToItsJob() async throws {
+        let fixture = try organization()
+        var state = pacedState()
+        state.bootDelays = [RecordedBootDelay(route: "github work: overrides[0] (macos-27)", labels: ["macos-27", "self-hosted"], wasted: 2, until: at(5), routeIdentity: "work, macos-27, organization ios")]
+        state.backoffs = []
+        let directory = try stateDirectory(state)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+
+        let (lines, _) = await run(fixture, state: directory, running: true)
+
+        #expect(lines.contains { $0.hasSuffix("-> macos-27 on work (ios), organization ios; boot delayed until 08:05Z (2 wasted boots)") })
+    }
+
     @Test func aStateFromASandRunThatNoLongerRunsListsItsRunnersOnly() async throws {
         let fixture = try organization()
         let directory = try stateDirectory(pacedState())

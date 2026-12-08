@@ -1486,7 +1486,9 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             date.addingTimeInterval((until - now).seconds)
         }
         let delays = bootDelays.compactMap { key, delay in
-            routesByIndex[key.routeIndex].map { RecordedBootDelay(route: $0.label, labels: key.labels, wasted: delay.wasted, until: wall(delay.until)) }
+            routesByIndex[key.routeIndex].map {
+                RecordedBootDelay(route: $0.label, labels: key.labels, wasted: delay.wasted, until: wall(delay.until), routeIdentity: $0.identity)
+            }
         }.sorted { ($0.route, $0.labels.joined(separator: ",")) < ($1.route, $1.labels.joined(separator: ",")) }
         let backoffs = (typeBackoffs.map { key, backoff in
             RecordedBackoff(key: PacingKey.type(typeName(key)), failures: backoff.failures, until: wall(backoff.until), lastError: backoff.lastError)
@@ -1511,7 +1513,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             return remaining > 0 ? now + min(.seconds(remaining), limit) : now
         }
         for delay in state.bootDelays {
-            guard let route = routes.first(where: { $0.label == delay.route }) else {
+            guard let route = routes.first(where: { delay.belongs(toRouteLabelled: $0.label, identity: $0.identity) }) else {
                 continue
             }
             bootDelays[BootDelayKey(routeIndex: route.index, labels: delay.labels)] = BootDelay(wasted: delay.wasted, until: instant(delay.until, limit: Self.delayReloadLimit))

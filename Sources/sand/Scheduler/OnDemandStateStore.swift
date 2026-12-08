@@ -91,6 +91,12 @@ struct RecordedBootDelay: Codable, Sendable, Equatable {
     let labels: [String]
     let wasted: Int
     let until: Date
+    // RunnerRoute.identity. A file written before it existed names the route by its label only.
+    var routeIdentity: String? = nil
+
+    func belongs(toRouteLabelled label: String, identity: String) -> Bool {
+        routeIdentity.map { $0 == identity } ?? (route == label)
+    }
 }
 
 struct RecordedBackoff: Codable, Sendable, Equatable {

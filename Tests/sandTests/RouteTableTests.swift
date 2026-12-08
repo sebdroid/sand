@@ -131,6 +131,26 @@ struct RouteTableTests {
         ])
     }
 
+    // A type that keeps its own warm has one route, whose cap is the type's, so the cap is shown once.
+    @Test func aTypesWarmShowsItsCapOnce() throws {
+        let config = try fixture("sample_runner_types_one_target.yml")
+        #expect(RouteTable.lines(config, routes: config.routes()) == [
+            "Routes:",
+            "",
+            "example.ghe.com  https://example.ghe.com, app Iv23liExampleWorkApp, polls every 30s",
+            "  macos-xcode  my-org (group macos)  warm 1  max 2  idle 5m",
+            "               labels self-hosted, macOS, ARM64, sand, macos-xcode",
+        ])
+
+        let lineCap = try Config.load(path: writeTempFile(contents: """
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos }, warm: 1, maxRunners: 3 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: /k.pem, organizations: [acme], overrides: [{ runnerType: mac, maxRunners: 2 }] }
+        """).path)
+        #expect(RouteTable.lines(lineCap, routes: lineCap.routes()).dropFirst(3).first == "  mac  acme  warm 1  max 2, type 3  idle 5m")
+    }
+
     @Test func onlyLimitsTheTableToTheNamedTypesAndEntries() throws {
         let config = try fixture("sample_runner_types_full_config.yml")
         #expect(RouteTable.lines(config, routes: config.routes(), only: ["UBUNTU"]) == [

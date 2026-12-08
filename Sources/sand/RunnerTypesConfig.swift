@@ -24,6 +24,8 @@ extension Config {
         let healthCheck: HealthCheck?
         let extraLabels: [String]?
         let maxRunners: Int?
+        let warm: Int?
+        let runnerGroup: String?
         let idleTimeout: String?
         let stopAfter: Int?
         // Kept as written, so parkAfter takes a number or the word never.
@@ -39,6 +41,8 @@ extension Config {
             healthCheck: HealthCheck? = nil,
             extraLabels: [String]? = nil,
             maxRunners: Int? = nil,
+            warm: Int? = nil,
+            runnerGroup: String? = nil,
             idleTimeout: String? = nil,
             stopAfter: Int? = nil,
             parkAfter: String? = nil,
@@ -52,6 +56,8 @@ extension Config {
             self.healthCheck = healthCheck
             self.extraLabels = extraLabels
             self.maxRunners = maxRunners
+            self.warm = warm
+            self.runnerGroup = runnerGroup
             self.idleTimeout = idleTimeout
             self.stopAfter = stopAfter
             self.parkAfter = parkAfter
@@ -69,6 +75,8 @@ extension Config {
                 healthCheck: try container.decodeIfPresent(HealthCheck.self, forKey: .healthCheck),
                 extraLabels: try container.decodeIfPresent([String].self, forKey: .extraLabels),
                 maxRunners: try container.decodeIfPresent(Int.self, forKey: .maxRunners),
+                warm: try container.decodeIfPresent(Int.self, forKey: .warm),
+                runnerGroup: try container.decodeIfPresent(String.self, forKey: .runnerGroup),
                 idleTimeout: try container.decodeIfPresent(String.self, forKey: .idleTimeout),
                 stopAfter: try container.decodeIfPresent(Int.self, forKey: .stopAfter),
                 parkAfter: try container.decodeIfPresent(String.self, forKey: .parkAfter),
@@ -77,7 +85,7 @@ extension Config {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, idleTimeout, stopAfter, parkAfter, parkFor
+            case name, runnerName, vm, preRun, postRun, healthCheck, extraLabels, maxRunners, warm, runnerGroup, idleTimeout, stopAfter, parkAfter, parkFor
         }
     }
 
@@ -190,6 +198,8 @@ extension Config {
         let healthCheck: HealthCheck?
         let extraLabels: [String]
         let maxRunners: Int?
+        let warm: Int?
+        let runnerGroup: String?
         let idleTimeout: String
         let stopAfter: Int?
         let parkAfter: String?
@@ -211,11 +221,34 @@ extension Config {
                 healthCheck: type.healthCheck ?? defaults?.healthCheck,
                 extraLabels: (defaults?.extraLabels ?? []) + (type.extraLabels ?? []),
                 maxRunners: type.maxRunners,
+                warm: type.warm,
+                runnerGroup: type.runnerGroup,
                 idleTimeout: type.idleTimeout ?? defaults?.idleTimeout ?? Self.defaultIdleTimeout,
                 stopAfter: type.stopAfter,
                 parkAfter: type.parkAfter ?? defaults?.parkAfter,
                 parkFor: type.parkFor ?? defaults?.parkFor
             )
+        }
+    }
+
+    struct TypeReach: Equatable {
+        struct Target: Equatable {
+            let entry: Int
+            let kind: SharedTarget.Kind
+            let name: String
+        }
+
+        let entries: [Int]
+        let targets: [Target]
+
+        // A type's warm keeps VMs for one target, so it has to have exactly one.
+        var takesWarm: Bool {
+            targets.count == 1
+        }
+
+        // A group belongs to the organizations of one server.
+        var takesRunnerGroup: Bool {
+            entries.count == 1 && targets.contains { $0.kind == .organization }
         }
     }
 
@@ -248,6 +281,19 @@ extension Config {
         }
         let offered = Set(offers.compactMap(runnerTypeIndex(named:)))
         return runnerTypes.indices.filter(offered.contains)
+    }
+
+    // Every github entry that offers the type, and each target they list, in github order and then list order. A
+    // target two entries list counts twice, as does one spelled twice in one list.
+    func reach(ofType typeIndex: Int) -> TypeReach {
+        var entries: [Int] = []
+        var targets: [TypeReach.Target] = []
+        for (index, server) in github.enumerated() where offeredTypeIndices(server).contains(typeIndex) {
+            entries.append(index)
+            targets += server.organizations.map { TypeReach.Target(entry: index, kind: .organization, name: $0) }
+            targets += server.repositories.map { TypeReach.Target(entry: index, kind: .repository, name: $0) }
+        }
+        return TypeReach(entries: entries, targets: targets)
     }
 
     var scriptTypeIndices: Set<Int> {
