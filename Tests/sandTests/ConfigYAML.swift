@@ -33,12 +33,12 @@ enum ConfigYAML {
         serverKeys: [String] = [],
         lineKeys: [String] = []
     ) -> String {
-        let line = flow(["runnerType: \(type)", "warm: \(warm)"] + lineKeys)
+        let entry = flow(["warm: \(warm)"] + lineKeys)
         return """
         runnerTypes:
           - \(flow(["name: \(type)", "vm: \(vm)"] + typeKeys))
         github:
-          - \(flow(["appId: 1", key, "organizations: [acme]"] + serverKeys + ["overrides: [\(line)]"]))
+          - \(flow(["appId: 1", key, "organizations: [acme]"] + serverKeys + ["overrides: { \(type): \(entry) }"]))
 
         """
     }

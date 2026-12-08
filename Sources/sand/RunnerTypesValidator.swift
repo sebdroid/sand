@@ -228,7 +228,7 @@ extension ConfigValidator {
                     serverIssues.append(.init(severity: .warning, message: "registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
                 } else {
                     let names = Self.unique(onDemand.map(\.name))
-                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit; set registration: token on the overrides lines that keep VMs warm instead, or registration: jit on an overrides line for \(names.count == 1 ? "it" : "each").")
+                    error("registration: token needs every route here to be warm, but \(Self.list(names)) \(names.count == 1 ? "boots" : "boot") on demand, which needs jit; set registration: token under overrides for the types that keep every VM warm instead, or registration: jit under \(Self.prose(names.map { "overrides.\($0)" })).")
                 }
             }
             issues.append(contentsOf: serverIssues.map { $0.labelled(label) })
@@ -255,7 +255,7 @@ extension ConfigValidator {
             for index in shared.onDemand.dropFirst() {
                 issues.append(.init(
                     severity: .error,
-                    message: "\(place(index)), and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm with overrides lines, or list it in one entry."
+                    message: "\(place(index)), and both boot VMs on demand for it; only one github entry may boot VMs for a target, so keep this entry's VMs for it warm, with warm on the type or under overrides, or list it in one entry."
                 ).labelled(config.githubLabel(index)))
             }
             let app = config.github[booting].app
@@ -269,19 +269,65 @@ extension ConfigValidator {
         return issues
     }
 
-    // routes are the server's own, so each line's checks read what its route resolves to, the type's warm included.
-    private func validateOverrides(_ config: Config, server: Config.GitHubServer, routes: [RunnerRoute], knownTypes: String) -> [ConfigValidationIssue] {
+    // A key of the overrides map that names no type. A setting written as a key gets what to write instead.
+    private static func unknownTypeKey(_ key: String, config: Config) -> String {
+        let types = config.runnerTypes.map(\.name)
+        if ConfigKeys.overrideSettings.contains(key) {
+            let type = types.count == 1 ? FlowYAML.scalar(types[0]) : "<type>"
+            return "overrides.\(key): \(key) is a setting, but each key under overrides is a runner type's name; write it in a map under the type, such as overrides: { \(type): { \(key): ... } }."
+        }
+        if let type = ConfigKeys.closest(to: key, in: types) {
+            return "overrides.\(key): unknown runner type; did you mean \(type)?"
+        }
+        return "overrides.\(key): unknown runner type; known: \(list(types))."
+    }
+
+    // Each key of the overrides map names its own type, empty ones included, and two keys never name one type.
+    private func validateOverrideKeys(_ config: Config, server: Config.GitHubServer) -> [ConfigValidationIssue] {
+        var keys: [String] = []
+        for case .map(let key, _) in server.overrides.map(\.place) where !keys.contains(key) {
+            keys.append(key)
+        }
         var issues: [ConfigValidationIssue] = []
+        var owners: [Int: String] = [:]
+        for key in keys + server.emptyOverrideKeys {
+            guard let typeIndex = config.runnerTypeIndex(named: key.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                if server.emptyOverrideKeys.contains(key) {
+                    issues.append(.init(severity: .error, message: Self.unknownTypeKey(key, config: config)))
+                }
+                continue
+            }
+            if let owner = owners[typeIndex] {
+                issues.append(.init(severity: .error, message: "overrides.\(key): names the same runner type as overrides.\(owner); keep one key for each type."))
+            } else {
+                owners[typeIndex] = key
+            }
+            if server.emptyOverrideKeys.contains(key) {
+                issues.append(.init(severity: .warning, message: "overrides.\(key) lists nothing, so it changes nothing."))
+            }
+        }
+        return issues
+    }
+
+    // routes are the server's own, so each entry's checks read what its route resolves to, the type's warm included.
+    // An entry of the older list is a line, and its messages keep saying so.
+    private func validateOverrides(_ config: Config, server: Config.GitHubServer, routes: [RunnerRoute], knownTypes: String) -> [ConfigValidationIssue] {
+        var issues = validateOverrideKeys(config, server: server)
         let offered = config.offeredTypeIndices(server)
-        var covered: [Int: [(line: Int, organizations: [String], repositories: [String])]] = [:]
+        var covered: [Int: [(name: String, organizations: [String], repositories: [String])]] = [:]
         for (index, line) in server.overrides.enumerated() {
             let type = line.runnerType.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = type.isEmpty ? "overrides[\(index)]" : "overrides[\(index)] (\(type))"
+            let label = line.label
+            let entry = line.isListForm ? "line" : "entry"
             func error(_ message: String) {
                 issues.append(.init(severity: .error, message: "\(label): \(message)"))
             }
             let typeIndex = config.runnerTypeIndex(named: type)
-            if type.isEmpty {
+            if case .map(let key, let position) = line.place, typeIndex == nil {
+                if (position ?? 0) == 0 {
+                    issues.append(.init(severity: .error, message: Self.unknownTypeKey(key, config: config)))
+                }
+            } else if type.isEmpty {
                 error("runnerType is required.")
             } else if typeIndex == nil {
                 issues.append(.init(severity: .error, message: "overrides[\(index)]: unknown runner type '\(type)'; known: \(knownTypes)."))
@@ -310,7 +356,7 @@ extension ConfigValidator {
                 if runnerGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     error("runnerGroup must not be empty when set.")
                 } else if targets.organizations.isEmpty {
-                    error("runnerGroup needs an organization in this line; repository runners always register in the default group.")
+                    error("runnerGroup needs an organization in this \(entry); repository runners always register in the default group.")
                 }
             }
             let lineWarm = line.warm ?? 0
@@ -325,37 +371,37 @@ extension ConfigValidator {
                     error("maxRunners must be greater than 0.")
                 } else if maxRunners < warm, let route, route.keepsWarmForSeveralTargets {
                     let targets = Self.prose(route.warmTargets.map { $0.name })
-                    error("maxRunners (\(maxRunners)) must not be below the \(warm) VMs this line keeps warm, \(route.warmEach) for each of \(targets).")
+                    error("maxRunners (\(maxRunners)) must not be below the \(warm) VMs this \(entry) keeps warm, \(route.warmEach) for each of \(targets).")
                 } else if maxRunners < warm {
                     error("maxRunners (\(maxRunners)) must not be below warm (\(warm)).")
                 }
             }
             if line.registration == .token {
                 if !keepsEveryVMWarm {
-                    error("registration: token needs every VM of this line to be warm; set warm and leave maxRunners out or at warm, or use jit.")
+                    error("registration: token needs every VM of this \(entry) to be warm; set warm and leave maxRunners out or at warm, or use jit.")
                 } else if server.resolvedRegistration != .token {
                     issues.append(.init(severity: .warning, message: "\(label): registration is token; each VM gets a reusable registration token instead of a single-use just-in-time runner config."))
                 }
             }
             Self.checkDuration(line.idleTimeout, key: "idleTimeout", label: label, issues: &issues)
             if line.idleTimeout != nil, keepsEveryVMWarm {
-                issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this line keeps \(warm) warm and boots none on demand."))
+                issues.append(.init(severity: .warning, message: "\(label): idleTimeout has no effect, since this \(entry) keeps \(warm) warm and boots none on demand."))
             }
             if let typeIndex {
                 for earlier in covered[typeIndex] ?? [] {
                     let overlap = Self.intersection(targets.organizations, earlier.organizations) + Self.intersection(targets.repositories, earlier.repositories)
                     if !overlap.isEmpty {
-                        error("\(Self.list(overlap)) \(overlap.count == 1 ? "is" : "are") already covered by overrides[\(earlier.line)]; two lines for one type must not cover the same target.")
+                        error("\(Self.list(overlap)) \(overlap.count == 1 ? "is" : "are") already covered by \(earlier.name); two \(line.isListForm ? "lines" : "entries") for one type must not cover the same target.")
                     }
                 }
-                covered[typeIndex, default: []].append((index, targets.organizations, targets.repositories))
+                covered[typeIndex, default: []].append((line.isListForm ? "overrides[\(index)]" : label, targets.organizations, targets.repositories))
             }
         }
         return issues
     }
 
     // A type's warm and runnerGroup apply to every target of every entry that offers the type, unless an overrides
-    // line for a target sets its own.
+    // entry for a target sets its own.
     private func validateTypeRouteKeys(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         for (typeIndex, type) in config.runnerTypes.enumerated() where type.warm != nil || type.runnerGroup != nil {
@@ -409,7 +455,7 @@ extension ConfigValidator {
             if route.isOnDemand, route.guest == .linux, route.maxRunners == nil, route.typeMaxRunners == nil, route.serverMaxRunners == nil {
                 issues.append(.init(
                     severity: .error,
-                    message: "\(route.label): an on-demand Linux route needs a cap, so a burst of jobs cannot boot one VM each; set maxRunners on the type, the server or an overrides line."
+                    message: "\(route.label): an on-demand Linux route needs a cap, so a burst of jobs cannot boot one VM each; set maxRunners on the type, the server or under overrides."
                 ))
             }
             if let override, let maxRunners = config.github[server].overrides[override].maxRunners, let typeMax = route.typeMaxRunners, typeMax > 0, maxRunners > typeMax {
@@ -445,7 +491,7 @@ extension ConfigValidator {
             note += " A type's warm counts once for each target it reaches, so to keep only some targets warm, leave warm off the type and set it under overrides for those."
         }
         if routes.contains(where: { !$0.warmFromType && $0.keepsWarmForSeveralTargets }) {
-            note += " An overrides line's warm counts once for each target it covers, so to keep only some targets warm, list only those on the line."
+            note += " An overrides entry's warm counts once for each target it covers, so to keep only some targets warm, list only those in the entry."
         }
         return note
     }
@@ -536,6 +582,66 @@ extension ConfigValidator {
     private static func intersection(_ lhs: [String], _ rhs: [String]) -> [String] {
         let other = Set(rhs.map { $0.lowercased() })
         return lhs.filter { other.contains($0.lowercased()) }
+    }
+}
+
+// overrides as a list is still read, with no end date. These are warnings from here and never key issues, since a
+// reload refuses a config whose key issues hold a warning.
+extension ConfigValidator {
+    static let overridesListSummary = "the config uses overrides as a list, which is deprecated and still read; sand validate prints what to write in its place."
+
+    // One for each github entry that writes overrides as a list, with the map to write in its place.
+    static func deprecationIssues(_ config: Config) -> [ConfigValidationIssue] {
+        config.github.indices.compactMap { index -> ConfigValidationIssue? in
+            let server = config.github[index]
+            guard server.overrides.contains(where: \.isListForm) else {
+                return nil
+            }
+            let notice = "overrides as a list is deprecated and still read"
+            let message = overridesMap(server.overrides, config: config).map { "\(notice); write overrides: \($0) in its place." }
+                ?? "\(notice); once each line's runnerType names a type in runnerTypes, sand validate prints the map to write in its place."
+            return ConfigValidationIssue(severity: .warning, message: message).labelled(config.githubLabel(index))
+        }
+    }
+
+    // sand run logs the notices as one line at start.
+    static func deprecationSummary(_ config: Config) -> [ConfigValidationIssue] {
+        deprecationIssues(config).isEmpty ? [] : [.init(severity: .warning, message: overridesListSummary)]
+    }
+
+    // The lines grouped under each type's name as runnerTypes spells it, one line as a map and several as a list, in
+    // the order the list gives them, which is the order of their routes and warm VMs.
+    static func overridesMap(_ lines: [Config.GitHubServer.Override], config: Config) -> String? {
+        var groups: [(type: Int, lines: [Config.GitHubServer.Override])] = []
+        for line in lines {
+            guard let type = config.runnerTypeIndex(named: line.runnerType.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return nil
+            }
+            if let group = groups.firstIndex(where: { $0.type == type }) {
+                groups[group].lines.append(line)
+            } else {
+                groups.append((type, [line]))
+            }
+        }
+        return FlowYAML.map(groups.map { group in
+            let entries = group.lines.map(overrideEntry)
+            return (FlowYAML.scalar(config.runnerTypes[group.type].name), entries.count == 1 ? entries[0] : FlowYAML.list(entries))
+        })
+    }
+
+    private static func overrideEntry(_ line: Config.GitHubServer.Override) -> String {
+        let words = { (items: [String]) in FlowYAML.list(items.map(FlowYAML.scalar)) }
+        let pairs: [(String, String?)] = [
+            ("organizations", line.organizations.map(words)),
+            ("repositories", line.repositories.map(words)),
+            ("runnerGroup", line.runnerGroup.map(FlowYAML.scalar)),
+            ("extraLabels", line.extraLabels.map(words)),
+            ("warm", line.warm.map { String($0) }),
+            ("maxRunners", line.maxRunners.map { String($0) }),
+            ("idleTimeout", line.idleTimeout.map(FlowYAML.scalar)),
+            ("registration", line.registration.map(\.rawValue)),
+        ]
+        return FlowYAML.map(pairs.compactMap { key, value in value.map { (key, $0) } })
     }
 }
 

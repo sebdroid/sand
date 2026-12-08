@@ -57,7 +57,7 @@ struct MovingFromRunnersTests {
         "14-stop-after-beside-on-demand": "runnerType mac: stopAfter cannot be combined with on-demand VMs",
         "17-org-and-repository": "github github.com: lin: an on-demand Linux route needs a cap",
         "21-names": "runnerType @RUNNER_PREFIX@ mac: name may only contain letters, digits, '-', '_' and '.'",
-        "22-two-runner-groups": "my-org is already covered by overrides[0]; two lines for one type must not cover the same target.",
+        "22-two-runner-groups": "github github.com: overrides.lin[1]: my-org is already covered by overrides.lin[0]; two entries for one type must not cover the same target.",
     ]
 
     static func load(_ file: String) throws -> Config {

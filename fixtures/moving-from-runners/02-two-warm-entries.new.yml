@@ -16,5 +16,5 @@ github:
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     overrides:
-      - runnerType: sandrunner
+      sandrunner:
         warm: 2

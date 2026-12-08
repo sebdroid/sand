@@ -13,6 +13,8 @@ indirect enum ConfigKeys: Sendable {
     // A key sand no longer reads: an error wherever it is written, with what replaced it. {path} in the message
     // becomes the key's path, for keys under a map of the operator's own names.
     case retired(String)
+    // A key that belongs in another place: an error here that says where it goes.
+    case elsewhere(String)
 
     static let topLevel = ["defaults", "runnerTypes", "github", "script", "pollInterval", "host", "toolCaches"]
 
@@ -121,7 +123,7 @@ indirect enum ConfigKeys: Sendable {
         "drain": .value,
     ])
 
-    // overrides lines are checked on their own, so their messages can name the line and its type.
+    // overrides is checked on its own, so its messages can name each entry as the validator does.
     static let githubServer = ConfigKeys.map([
         "name": .value,
         "serverUrl": .value,
@@ -140,6 +142,20 @@ indirect enum ConfigKeys: Sendable {
         "overrides": .value,
     ])
 
+    // An entry under its type's name in the overrides map.
+    static let overrideEntry = ConfigKeys.map([
+        "runnerType": .elsewhere("runnerType is the key this entry sits under; leave it out"),
+        "organizations": .value,
+        "repositories": .value,
+        "runnerGroup": .value,
+        "extraLabels": .value,
+        "warm": .value,
+        "maxRunners": .value,
+        "idleTimeout": .value,
+        "registration": .value,
+    ])
+
+    // A line of the older overrides list, which names its type.
     static let override = ConfigKeys.map([
         "runnerType": .value,
         "organizations": .value,
@@ -151,6 +167,9 @@ indirect enum ConfigKeys: Sendable {
         "idleTimeout": .value,
         "registration": .value,
     ])
+
+    // The keys an overrides entry takes, in the order a message writes them.
+    static let overrideSettings = ["organizations", "repositories", "runnerGroup", "extraLabels", "warm", "maxRunners", "idleTimeout", "registration"]
 
     // Any top-level runners key, whatever it holds. Config.load refuses such a file before decoding it.
     static func writesRunners(yaml: String) -> Bool {
@@ -181,14 +200,13 @@ indirect enum ConfigKeys: Sendable {
                     issues += check(node, runnerType, label: label, severity: .error)
                 }
             case "github":
+                let types = top.first { $0.key == "runnerTypes" }.map { items($0.value).compactMap { scalar($0, "name") } } ?? []
                 for (index, node) in items(value).enumerated() {
                     let name = scalar(node, "name") ?? Config.githubHostName(serverUrl: scalar(node, "serverUrl"))
                     let label = name.map { "github \($0)" } ?? "github[\(index)]"
                     issues += check(node, githubServer, label: label, severity: .error)
-                    let lines = pairs(node)?.first { $0.key == "overrides" }.map { items($0.value) } ?? []
-                    for (lineIndex, line) in lines.enumerated() {
-                        let type = scalar(line, "runnerType").map { " (\($0))" } ?? ""
-                        issues += check(line, override, label: "\(label): overrides[\(lineIndex)]\(type)", severity: .error)
+                    if let overrides = pairs(node)?.first(where: { $0.key == "overrides" })?.value {
+                        issues += overrideIssues(overrides, label: label, types: types)
                     }
                 }
             case "script":
@@ -209,11 +227,70 @@ indirect enum ConfigKeys: Sendable {
         return issues
     }
 
+    // The older list names each line by its index and type, the map each entry by its key. A key whose value is no
+    // map, list of maps or nothing decodes to no entry, so the message here is the only one it gets.
+    private static func overrideIssues(_ node: Node, label: String, types: [String]) -> [ConfigValidationIssue] {
+        var issues: [ConfigValidationIssue] = []
+        if node.sequence != nil {
+            for (index, line) in items(node).enumerated() {
+                let type = scalar(line, "runnerType").map { " (\($0))" } ?? ""
+                issues += check(line, override, label: "\(label): overrides[\(index)]\(type)", severity: .error)
+            }
+            return issues
+        }
+        // A line of the list written without its dash names its type with runnerType.
+        let named = types.contains { $0.lowercased() == "runnertype" } ? nil
+            : scalar(node, "runnerType").flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        var settings: [(key: String, value: Node)] = []
+        for (key, value) in pairs(node) ?? [] {
+            let place = "\(label): overrides.\(key)"
+            if value.mapping != nil {
+                issues += check(value, overrideEntry, label: place, severity: .error)
+            } else if let entries = value.sequence, entries.allSatisfy({ $0.mapping != nil }) {
+                for (position, entry) in entries.enumerated() {
+                    issues += check(entry, overrideEntry, label: "\(place)[\(position)]", severity: .error)
+                }
+            } else if key == "runnerType", named != nil {
+                continue
+            } else if value.null == nil {
+                let type = types.first { $0.lowercased() == key.lowercased() }
+                if type == nil, overrideSettings.contains(key) {
+                    settings.append((key, value))
+                } else {
+                    issues.append(.init(severity: .error, message: "\(place): \(notAMap(key: key, value: value, type: type, types: types))"))
+                }
+            }
+        }
+        if !settings.isEmpty || named != nil {
+            let names = settings.map(\.key)
+            let type = named.map { name in FlowYAML.scalar(types.first { $0.lowercased() == name.lowercased() } ?? name) }
+                ?? (types.count == 1 ? FlowYAML.scalar(types[0]) : "<type>")
+            let written = FlowYAML.map(settings.map { ($0.key, FlowYAML.node($0.value)) })
+            let what = names.isEmpty ? "" : "\(ConfigValidator.prose(names)) \(names.count == 1 ? "is a setting" : "are settings"), but "
+            let rule = named == nil ? "each key under overrides is a runner type's name" : "each key under overrides is a runner type's name, which takes the place of runnerType"
+            issues.append(.init(severity: .error, message: "\(label): overrides: \(what)\(rule); write overrides: { \(type): \(written) }."))
+        }
+        return issues
+    }
+
+    private static func notAMap(key: String, value: Node, type: String?, types: [String]) -> String {
+        let rule = "each key under overrides is a runner type's name, with a map of its settings under it"
+        guard let type else {
+            let hint = closest(to: key, in: types).map { "did you mean \($0)?" } ?? "known: \(ConfigValidator.list(types))."
+            return "\(rule), and \(key) is none; \(hint)"
+        }
+        let name = FlowYAML.scalar(key)
+        guard overrideSettings.contains(key), value.scalar != nil else {
+            return "\(rule), such as overrides: { \(name): { warm: 1 } }."
+        }
+        return "\(rule), so \(key) here is the runner type \(type); write overrides: { \(name): { \(key): \(FlowYAML.node(value)) } }."
+    }
+
     private static func check(_ node: Node, _ schema: ConfigKeys, label: String?, severity: ConfigValidationIssue.Severity, path: String = "") -> [ConfigValidationIssue] {
         switch schema {
         case .value:
             return []
-        case let .retired(text):
+        case let .retired(text), let .elsewhere(text):
             let message = text.replacingOccurrences(of: "{path}", with: path)
             return [.init(severity: .error, message: label.map { "\($0): \(message)" } ?? message)]
         case let .list(element):

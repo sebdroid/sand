@@ -1,0 +1,19 @@
+# overrides in the older list form, deprecated and still read: sand validate prints the map to write in its place.
+runnerTypes:
+  - name: macos-xcode
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest }, guest: macos }
+  - name: ubuntu
+    vm: { source: { type: oci, image: ghcr.io/cirruslabs/ubuntu:latest }, guest: linux }
+    maxRunners: 4
+
+github:
+  - name: work
+    serverUrl: https://example.ghe.com
+    clientId: Iv23liExampleWorkApp
+    privateKeyPath: ~/.config/sand/work-app.pem
+    organizations: [my-org, other-org]
+    repositories: [someone/tool]
+    overrides:
+      - { runnerType: macos-xcode, organizations: [my-org], warm: 1 }
+      - { runnerType: ubuntu, runnerGroup: linux, extraLabels: [big], maxRunners: 2 }
+      - { runnerType: macos-xcode, organizations: [other-org], repositories: [someone/tool], runnerGroup: macs, idleTimeout: 10m }

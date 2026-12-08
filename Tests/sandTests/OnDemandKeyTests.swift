@@ -155,7 +155,7 @@ struct OnDemandKeyTests {
             runnerTypes:
               - { name: mac, vm: { source: { type: oci, image: ghcr.io/cirruslabs/macos-27-xcode:latest } } }
             github:
-              - { serverUrl: https://example.ghe.com, appId: 1, privateKeyCommand: \(command), organizations: [ios], overrides: [{ runnerType: mac, warm: 1 }] }
+              - { serverUrl: https://example.ghe.com, appId: 1, privateKeyCommand: \(command), organizations: [ios], overrides: { mac: { warm: 1 } } }
             """.utf8).writeUnsynced(to: path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         let fixture = try DemandFixture(demandConfig())

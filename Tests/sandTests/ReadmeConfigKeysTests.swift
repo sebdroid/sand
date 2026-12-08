@@ -18,6 +18,7 @@ struct ReadmeConfigKeysTests {
         "runnerTypes[]": withoutVM(ConfigKeys.runnerType),
         "vm": ConfigKeys.vm,
         "github[]": ConfigKeys.githubServer,
+        "github[].overrides.<>": ConfigKeys.overrideEntry,
         "github[].overrides[]": ConfigKeys.override,
         "script[]": ConfigKeys.scriptEntry,
         "host": ConfigKeys.host,
@@ -38,7 +39,7 @@ struct ReadmeConfigKeysTests {
             prefix.isEmpty ? key : "\(prefix).\(key)"
         }
         switch schema {
-        case .value, .retired:
+        case .value, .retired, .elsewhere:
             return []
         case .list(let element):
             return keys(element, under: prefix + "[]")
@@ -47,7 +48,7 @@ struct ReadmeConfigKeysTests {
         case .map(let map):
             return map.flatMap { key, child -> [(path: String, isValue: Bool)] in
                 switch child {
-                case .retired:
+                case .retired, .elsewhere:
                     return []
                 case .value:
                     return [(joined(key), true)]

@@ -1,5 +1,19 @@
 import Foundation
 
+// A key that is a name the file chooses, such as a runner type's under overrides.
+fileprivate struct NameKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+    }
+
+    init?(intValue: Int) {
+        return nil
+    }
+}
+
 extension Config {
     static let defaultPollInterval = "30s"
     static let defaultIdleTimeout = "5m"
@@ -90,7 +104,15 @@ extension Config {
     }
 
     struct GitHubServer: Decodable, Equatable, Sendable {
-        struct Override: Decodable, Equatable, Sendable {
+        // One set of settings for one type, from the map keyed by the type's name or from a line of the older list.
+        // Both forms decode to this one list, so routes, their identity and warm VM names do not depend on the form.
+        struct Override: Equatable, Sendable {
+            enum Place: Equatable, Sendable {
+                case list(Int)
+                // position is nil for a map written straight under the key, and the index for a list under it.
+                case map(key: String, position: Int?)
+            }
+
             let runnerType: String
             let organizations: [String]?
             let repositories: [String]?
@@ -100,22 +122,87 @@ extension Config {
             let maxRunners: Int?
             let idleTimeout: String?
             let registration: GitHubProvisionerConfig.Registration?
+            // Part of equality, so moving an entry between the forms is a change to its github entry, which renames
+            // its route.
+            let place: Place
 
-            init(from decoder: Decoder) throws {
-                let container = try decoder.container(keyedBy: CodingKeys.self)
-                runnerType = try container.decodeIfPresent(String.self, forKey: .runnerType) ?? ""
-                organizations = try container.decodeIfPresent([String].self, forKey: .organizations)
-                repositories = try container.decodeIfPresent([String].self, forKey: .repositories)
-                runnerGroup = try container.decodeIfPresent(String.self, forKey: .runnerGroup)
-                extraLabels = try container.decodeIfPresent([String].self, forKey: .extraLabels)
-                warm = try container.decodeIfPresent(Int.self, forKey: .warm)
-                maxRunners = try container.decodeIfPresent(Int.self, forKey: .maxRunners)
-                idleTimeout = try container.decodeIfPresent(String.self, forKey: .idleTimeout)
-                registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
+            fileprivate init(runnerType: String, settings: Settings, place: Place) {
+                self.runnerType = runnerType
+                organizations = settings.organizations
+                repositories = settings.repositories
+                runnerGroup = settings.runnerGroup
+                extraLabels = settings.extraLabels
+                warm = settings.warm
+                maxRunners = settings.maxRunners
+                idleTimeout = settings.idleTimeout
+                registration = settings.registration
+                self.place = place
             }
 
-            private enum CodingKeys: String, CodingKey {
-                case runnerType, organizations, repositories, runnerGroup, extraLabels, warm, maxRunners, idleTimeout, registration
+            fileprivate struct Settings: Decodable {
+                let runnerType: String?
+                let organizations: [String]?
+                let repositories: [String]?
+                let runnerGroup: String?
+                let extraLabels: [String]?
+                let warm: Int?
+                let maxRunners: Int?
+                let idleTimeout: String?
+                let registration: GitHubProvisionerConfig.Registration?
+            }
+
+            // What a key of the map holds. Anything else, such as a setting written straight under overrides, is left
+            // to ConfigKeys, which knows the types' names and says what to write.
+            fileprivate enum Value: Decodable {
+                case one(Settings)
+                case several([Settings])
+                case nothing
+                case misplaced
+
+                init(from decoder: Decoder) throws {
+                    if (try? decoder.container(keyedBy: NameKey.self)) != nil {
+                        self = .one(try Settings(from: decoder))
+                        return
+                    }
+                    if var items = try? decoder.unkeyedContainer() {
+                        var entries: [Settings] = []
+                        while !items.isAtEnd {
+                            let item = try items.superDecoder()
+                            guard (try? item.container(keyedBy: NameKey.self)) != nil else {
+                                self = .misplaced
+                                return
+                            }
+                            entries.append(try Settings(from: item))
+                        }
+                        self = entries.isEmpty ? .nothing : .several(entries)
+                        return
+                    }
+                    self = try decoder.singleValueContainer().decodeNil() ? .nothing : .misplaced
+                }
+            }
+
+            var isListForm: Bool {
+                if case .list = place {
+                    return true
+                }
+                return false
+            }
+
+            // How messages name the entry: overrides[1] (macos-xcode) in the list, overrides.macos-xcode or
+            // overrides.macos-xcode[1] in the map.
+            var label: String {
+                label(type: runnerType.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+
+            func label(type: String) -> String {
+                switch place {
+                case .list(let index):
+                    type.isEmpty ? "overrides[\(index)]" : "overrides[\(index)] (\(type))"
+                case .map(let key, nil):
+                    "overrides.\(key)"
+                case .map(let key, let position?):
+                    "overrides.\(key)[\(position)]"
+                }
             }
 
             var keepsEveryVMWarm: Bool {
@@ -123,7 +210,7 @@ extension Config {
                 return warm > 0 && (maxRunners ?? warm) <= warm
             }
 
-            // Setting either target list narrows the line to what it names; leaving both out covers the server's.
+            // Setting either target list narrows the entry to what it names; leaving both out covers the server's.
             func targets(serverOrganizations: [String], serverRepositories: [String]) -> (organizations: [String], repositories: [String]) {
                 if organizations == nil, repositories == nil {
                     return (serverOrganizations, serverRepositories)
@@ -147,6 +234,8 @@ extension Config {
         let registration: GitHubProvisionerConfig.Registration?
         let offers: [String]?
         let overrides: [Override]
+        // Keys of the map whose value is empty, which add no entry but still have to name a type.
+        let emptyOverrideKeys: [String]
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -164,12 +253,47 @@ extension Config {
             pollInterval = try container.decodeIfPresent(String.self, forKey: .pollInterval)
             registration = try container.decodeIfPresent(GitHubProvisionerConfig.Registration.self, forKey: .registration)
             offers = try container.decodeIfPresent([String].self, forKey: .offers)
-            overrides = try container.decodeIfPresent([Override].self, forKey: .overrides) ?? []
+            let decoded = try Self.decodeOverrides(container)
+            overrides = decoded.overrides
+            emptyOverrideKeys = decoded.emptyKeys
         }
 
         private enum CodingKeys: String, CodingKey {
             case name, serverUrl, appId, clientId, privateKeyPath, privateKeyCommand, organizations, repositories, runnerGroup
             case extraLabels, maxRunners, pollInterval, registration, offers, overrides
+        }
+
+        // The map is flattened by key, ignoring case, and each key's entries in list order. Routes read only the order
+        // within a type, so moving a key in the file is no change to what sand serves.
+        private static func decodeOverrides(_ container: KeyedDecodingContainer<CodingKeys>) throws -> (overrides: [Override], emptyKeys: [String]) {
+            guard container.contains(.overrides), try !container.decodeNil(forKey: .overrides) else {
+                return ([], [])
+            }
+            if (try? container.nestedUnkeyedContainer(forKey: .overrides)) != nil {
+                let lines = try container.decode([Override.Settings].self, forKey: .overrides)
+                return (lines.enumerated().map { Override(runnerType: $1.runnerType ?? "", settings: $1, place: .list($0)) }, [])
+            }
+            let byType = try container.nestedContainer(keyedBy: NameKey.self, forKey: .overrides)
+            var overrides: [Override] = []
+            var emptyKeys: [String] = []
+            let keys = byType.allKeys.enumerated()
+                .sorted { ($0.element.stringValue.lowercased(), $0.offset) < ($1.element.stringValue.lowercased(), $1.offset) }
+                .map(\.element)
+            for key in keys {
+                switch try byType.decode(Override.Value.self, forKey: key) {
+                case .one(let settings):
+                    overrides.append(Override(runnerType: key.stringValue, settings: settings, place: .map(key: key.stringValue, position: nil)))
+                case .several(let entries):
+                    overrides += entries.enumerated().map {
+                        Override(runnerType: key.stringValue, settings: $1, place: .map(key: key.stringValue, position: $0))
+                    }
+                case .nothing:
+                    emptyKeys.append(key.stringValue)
+                case .misplaced:
+                    break
+                }
+            }
+            return (overrides, emptyKeys)
         }
 
         var resolvedName: String? {

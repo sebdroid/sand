@@ -9,6 +9,6 @@ github:
     organizations: [my-org]
     offers: [mac]
     overrides:
-      - { runnerType: mac, warm: 1 }
+      mac: { warm: 1 }
 script:
   - { name: agent, runnerType: linux-agent, run: ./agent start }

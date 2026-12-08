@@ -8,5 +8,5 @@ github:
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     overrides:
-      - { runnerType: lin-a, runnerGroup: a, warm: 1 }
-      - { runnerType: lin-b, runnerGroup: b, warm: 1 }
+      lin-a: { runnerGroup: a, warm: 1 }
+      lin-b: { runnerGroup: b, warm: 1 }

@@ -7,4 +7,4 @@ github:
     organizations: [my-org]
     runnerGroup: ci-only
     overrides:
-      - { runnerType: mac, warm: 1 }
+      mac: { warm: 1 }

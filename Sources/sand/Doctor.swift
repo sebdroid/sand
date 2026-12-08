@@ -185,6 +185,7 @@ struct Doctor: AsyncParsableCommand {
             let detector = GuestOSDetector()
             let validator = ConfigValidator(detector: detector)
             var issues = validator.validate(config)
+            issues.append(contentsOf: ConfigValidator.deprecationIssues(config))
             issues.append(contentsOf: validator.validateMacOSGuests(config))
             let reading = SystemHostReading()
             let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }

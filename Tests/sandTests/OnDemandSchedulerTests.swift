@@ -822,7 +822,7 @@ struct OnDemandSchedulerTests {
         #expect(try f.store.read().bootDelays.first?.routeIdentity == "work, macos-27, organization ios")
     }
 
-    // Moving warm from an overrides line to the type renames the route, but it serves the same server, type and targets.
+    // Moving warm from an overrides entry to the type renames the route, but it serves the same server, type and targets.
     @Test func aDelayFollowsItsRouteWhenItsLabelChanges() async throws {
         let later = Date(timeIntervalSince1970: 1_800_003_600)
         let state = OnDemandState(

@@ -155,7 +155,7 @@ extension ConfigValidator {
             for server in servers {
                 typeIssues.append(.init(
                     severity: .error,
-                    message: "stopAfter cannot be combined with on-demand VMs, but \(config.githubLabel(server)) boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and on each overrides line for it."
+                    message: "stopAfter cannot be combined with on-demand VMs, but \(config.githubLabel(server)) boots this type on demand; leave it out of that entry's offers, or keep every VM warm: leave maxRunners out, or at the number of VMs kept warm, on the type and under overrides."
                 ))
             }
             let warmScript = config.script.contains { config.scriptRunnerType($0) == index && $0.resolvedWarm > 0 }

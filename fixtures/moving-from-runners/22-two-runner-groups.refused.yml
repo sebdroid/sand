@@ -7,5 +7,6 @@ github:
     privateKeyPath: ~/.config/sand/github-app.pem
     organizations: [my-org]
     overrides:
-      - { runnerType: lin, runnerGroup: a, warm: 1 }
-      - { runnerType: lin, runnerGroup: b, warm: 1 }
+      lin:
+        - { runnerGroup: a, warm: 1 }
+        - { runnerGroup: b, warm: 1 }

@@ -58,8 +58,9 @@ struct RunnerRoute: Sendable, Equatable {
         return "\(name) on \(server) (\(warmEach) each for \(warmTargets.map { $0.name }.joined(separator: ", ")))"
     }
 
-    // The label names the overrides line, so it changes when lines are added, moved or removed, or when warm moves
-    // between a line and the type. A config has one route per server, type and targets, so this stays while they do.
+    // The label names the overrides entry, so it changes when entries are added, moved or removed, when an entry moves
+    // between the list and the map, or when warm moves between an entry and the type. A config has one route per
+    // server, type and targets, so this stays while they do.
     var identity: String {
         let targets = organizations.map { "organization \($0)" } + repositories.map { "repository \($0)" }
         return ([server, name] + targets.map { $0.lowercased() }.sorted()).joined(separator: ", ").lowercased()
@@ -98,7 +99,7 @@ private struct TypeOffer {
         let warm = each * RunnerRoute.distinctTargets(organizations: organizations, repositories: repositories).count
         return RunnerRoute(
             source: .init(type: typeIndex, server: serverIndex, override: override),
-            label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
+            label: line.map { "\(serverLabel): \($0.label(type: type.name))" } ?? "\(serverLabel): \(type.name)",
             name: type.name,
             server: serverName,
             organizations: organizations,
