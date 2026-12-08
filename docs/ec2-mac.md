@@ -352,6 +352,39 @@ On a host that user data set up, the files are already in `/var/db/sand-bootstra
 
 For Secrets Manager, pass `--secrets-prefix sand/prod` instead of `--ssm-prefix`, or `--key-secret` and `--config-secret`. Add `--softnet` to the install phase for Softnet runners, and `--sand-version <version>` for one exact release. The `configure` phase runs the AWS CLI as the run user and logs which one it uses, looking first in `/usr/local/bin` and `/opt/homebrew/bin`.
 
+### Fetching the config and key by hand
+
+To fetch the config and key from the store without the script, as its `configure` phase does, such as for a launchd job set up by hand, first set the run user, its home and the config's path, and make the run user's folders. On a host set up before, whose config is the run user's `~/sand.yml`, set `CONFIG=$SAND_HOME/sand.yml` instead. For a run user other than `ec2-user`, put its name and home in the first two lines:
+
+```sh
+SAND_USER=ec2-user
+SAND_HOME=/Users/ec2-user
+SAND_GROUP=$(id -gn "$SAND_USER")
+CONFIG=$SAND_HOME/.config/sand/config.yml
+sudo -u "$SAND_USER" mkdir -p "$SAND_HOME/.config/sand" "$SAND_HOME/Library/Logs"
+sudo chmod 700 "$SAND_HOME/.config/sand"
+```
+
+Then run the block below. It needs the AWS CLI, which you install with the steps under [Using AWS Secrets Manager](key-stores.md#using-aws-secrets-manager). Run it with your region, the prefix the two parameters share, and a name unique to this host, which replaces `@RUNNER_PREFIX@` in a config written for several hosts:
+
+```sh
+REGION=<region>
+PREFIX=/sand/prod
+RUNNER_PREFIX=<a name unique to this host>
+(
+  umask 077 && cd "$(mktemp -d)" &&
+  aws ssm get-parameter --region "$REGION" --name "$PREFIX/sand.yml" --with-decryption --query Parameter.Value --output text > sand.yml &&
+  aws ssm get-parameter --region "$REGION" --name "$PREFIX/github-app-private-key" --with-decryption --query Parameter.Value --output text > github-app.pem &&
+  sed -i '' "s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g" sand.yml &&
+  sudo install -m 600 -o "$SAND_USER" -g "$SAND_GROUP" sand.yml "$CONFIG" &&
+  sudo install -m 400 -o "$SAND_USER" -g "$SAND_GROUP" github-app.pem "$SAND_HOME/.config/sand/github-app.pem" &&
+  rm -f github-app.pem sand.yml
+) &&
+  sudo -u "$SAND_USER" -H sand validate --config "$CONFIG"
+```
+
+For Secrets Manager, store each file as plain text with `--secret-string`, and read each one with `aws secretsmanager get-secret-value --region "$REGION" --secret-id "$PREFIX/sand.yml" --query SecretString --output text` and the same for `github-app-private-key`. A secret stored as binary prints `None`. `sand validate` rejects that as `sand.yml`, but it only checks that the key file can be read, so a key stored as binary first shows up when `sand doctor --config` checks the host. With `privateKeyCommand`, leave out the key's `aws` line, its `install`, and `github-app.pem` in the `rm`.
+
 ## Changing a running host
 
 Run any phase again, or `--phase all`, with the options you used before. A re-run installs nothing that is already installed, upgrades nothing without `--upgrade`, leaves files that already match alone, and does not touch a running sand.
