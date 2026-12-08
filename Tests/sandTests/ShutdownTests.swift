@@ -409,7 +409,7 @@ private final class StaleRunnerList: URLSessionProtocol, @unchecked Sendable {
         let config = Config.RunnerConfig(
             name: "slot",
             vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
-            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot", extraLabels: nil)),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: "slot")),
             preRun: nil,
             postRun: nil,
             stopAfter: nil,
@@ -490,7 +490,7 @@ private struct BusySlot {
         let config = Config.RunnerConfig(
             name: name,
             vm: Config.VM(source: .init(type: .local, image: nil, name: "golden"), hardware: nil, mounts: [], runnerCache: .copy, runnerCacheFolder: cache.path, run: .default, diskSizeGb: nil, ssh: .standard),
-            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: name, extraLabels: nil)),
+            provisioner: .init(type: .github, script: nil, github: GitHubProvisionerConfig(appId: 1, organization: "org", repository: nil, privateKeyPath: "/dev/null", runnerName: name)),
             preRun: nil,
             postRun: nil,
             stopAfter: nil,

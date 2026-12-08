@@ -15,7 +15,7 @@ struct RunnerRoute: Sendable, Equatable {
     let organizations: [String]
     let repositories: [String]
     let runnerGroup: String?
-    let labels: [String]
+    let labels: RunnerLabels
     let guest: GuestOS?
     let warm: Int
     let maxRunners: Int?
@@ -29,6 +29,10 @@ struct RunnerRoute: Sendable, Equatable {
 
     var title: String {
         "\(name) on \(server) (\(targets.joined(separator: ", ")))"
+    }
+
+    var resolvedLabels: [String] {
+        labels.resolved(.route(guest: guest))
     }
 
     var isOnDemand: Bool {
@@ -57,7 +61,6 @@ private struct TypeOffer {
     func route(organizations: [String], repositories: [String], override: Int?) -> RunnerRoute {
         let line = override.map { server.overrides[$0] }
         let warm = line?.warm ?? 0
-        let extras = [type.name] + type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? [])
         return RunnerRoute(
             source: .init(type: typeIndex, server: serverIndex, override: override),
             label: override.map { "\(serverLabel): overrides[\($0)] (\(type.name))" } ?? "\(serverLabel): \(type.name)",
@@ -66,7 +69,11 @@ private struct TypeOffer {
             organizations: organizations,
             repositories: repositories,
             runnerGroup: organizations.isEmpty ? nil : line?.runnerGroup ?? server.runnerGroup,
-            labels: GitHubProvisioner.labels(platform: RunnerRoute.platform(guest), extraLabels: extras),
+            labels: RunnerLabels(
+                typeName: type.name,
+                extraLabels: type.extraLabels + (server.extraLabels ?? []) + (line?.extraLabels ?? []),
+                routeFacts: .route(guest: guest)
+            ),
             guest: guest,
             warm: warm,
             maxRunners: line?.maxRunners ?? (warm > 0 ? warm : nil),
@@ -204,8 +211,6 @@ extension Config {
                 continue
             }
             let repository = route.organizations.isEmpty ? target.split(separator: "/", maxSplits: 1).last.map(String.init) : nil
-            // GitHubProvisioner.labels puts self-hosted, the OS, the architecture and sand first, so the rest
-            // rebuilds the route's labels exactly.
             let github = GitHubProvisionerConfig(
                 appId: server.appId,
                 clientId: server.clientId,
@@ -214,7 +219,7 @@ extension Config {
                 privateKeyPath: server.privateKeyPath,
                 privateKeyCommand: server.privateKeyCommand,
                 runnerName: type.runnerName,
-                extraLabels: Array(route.labels.dropFirst(4)),
+                labels: route.labels,
                 runnerGroup: route.runnerGroup,
                 serverUrl: server.serverUrl,
                 registration: override.flatMap { server.overrides[$0].registration } ?? server.registration

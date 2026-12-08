@@ -71,7 +71,7 @@ struct VerifyHarness {
     }
 
     func githubConfig(vm: Config.VM) -> Config.RunnerConfig {
-        let github = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: self.vm, extraLabels: nil)
+        let github = GitHubProvisionerConfig(appId: 1, organization: "ios", repository: nil, privateKeyPath: "/dev/null", runnerName: self.vm)
         return Config.RunnerConfig(
             name: self.vm,
             vm: vm,
@@ -144,7 +144,7 @@ struct VerifyHarness {
             lifecycle: lifecycle(config),
             provisioner: GitHubProvisioner(),
             registrations: FakeRegistrations(log: EventLog()),
-            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, extraLabels: []),
+            registration: OnDemandRegistration(apiURL: "https://api.github.com", app: .appId(1), scope: .organization("ios"), runnerGroup: nil, nameBase: vm, labels: RunnerLabels()),
             events: events
         )
     }
