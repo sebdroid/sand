@@ -170,8 +170,11 @@ struct HostSetupFilesTests {
             try WrapperCopy.write("#!/bin/sh\n[ \"$1 $2\" = \"run --help\" ] && { echo '--watch-config'; exit 0; }\n{ echo \"$0\"; for a in \"$@\"; do echo \"$a\"; done; } > '\(called.path)'\n", to: url)
         }
 
-        func run(_ arguments: [String] = []) async throws -> (status: Int32, output: String) {
-            try await HostSetupFilesTests.run("/bin/zsh", [script.path] + arguments, in: folder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin"])
+        // The job's working folder is the home, as the plist's WorkingDirectory says. zsh keeps a PWD that names the
+        // folder it starts in, so the paths the wrapper builds from it are spelled as the test spells them.
+        func run(_ arguments: [String] = [], in workingFolder: URL? = nil) async throws -> (status: Int32, output: String) {
+            let workingFolder = workingFolder ?? home
+            return try await HostSetupFilesTests.run("/bin/zsh", [script.path] + arguments, in: workingFolder, environment: ["HOME": home.path, "PATH": "\(bin.path):/bin", "PWD": workingFolder.path])
         }
 
         func recorded() throws -> [String] {
@@ -182,8 +185,8 @@ struct HostSetupFilesTests {
     // The wrapper only runs sand run, with every argument it was given after its own, so the job's first start pulls
     // the images.
     @Test(arguments: [
-        ([], ["run", "--watch-config", "--config", "@HOME@/sand.yml"]),
-        (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/sand.yml", "prepare", "--log-level", "debug"]),
+        ([], ["run", "--watch-config", "--config", "@HOME@/.config/sand/config.yml"]),
+        (["prepare", "--log-level", "debug"], ["run", "--watch-config", "--config", "@HOME@/.config/sand/config.yml", "prepare", "--log-level", "debug"]),
     ])
     func theWrapperRunsSandRunOnTheJobsConfigWithItsArguments(_ arguments: [String], expected: [String]) async throws {
         let copy = try WrapperCopy()
@@ -194,6 +197,85 @@ struct HostSetupFilesTests {
         #expect(result.status == 0, "\(result.output)")
         let recorded = try copy.recorded()
         #expect(recorded == [copy.link.path] + expected.map { $0.replacingOccurrences(of: "@HOME@", with: copy.home.path) })
+    }
+
+    // A host set up before the config moved to ~/.config/sand keeps its ~/sand.yml, which is the job's ./sand.yml, and
+    // the setup script's job_config picks the same file.
+    @Test func theWrapperRunsTheOlderHostsSandYmlWhenItIsThere() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        try Data().writeUnsynced(to: copy.home.appendingPathComponent("sand.yml"))
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", "\(copy.home.path)/sand.yml"])
+        #expect(!result.output.contains("is not read"), "\(result.output)")
+    }
+
+    @Test func theWrapperRunsSandYmlAndSaysSoWhenBothConfigsExist() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        let folder = copy.home.appendingPathComponent(".config/sand")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().writeUnsynced(to: copy.home.appendingPathComponent("sand.yml"))
+        try Data().writeUnsynced(to: folder.appendingPathComponent("config.yml"))
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", "\(copy.home.path)/sand.yml"])
+        #expect(result.output == "sand-launch: running \(copy.home.path)/sand.yml, so \(copy.home.path)/.config/sand/config.yml is not read; remove one of them\n", "\(result.output)")
+    }
+
+    // From a working folder that is not the home, the wrapper runs the first of ./sand.yml, ~/.config/sand/config.yml
+    // and ~/sand.yml that exists, and names each other one it leaves unread.
+    @Test(arguments: [
+        (["work/sand.yml", "home/.config/sand/config.yml", "home/sand.yml"], "work/sand.yml", ["home/.config/sand/config.yml", "home/sand.yml"]),
+        (["home/.config/sand/config.yml", "home/sand.yml"], "home/.config/sand/config.yml", ["home/sand.yml"]),
+        (["home/sand.yml"], "home/sand.yml", [String]()),
+    ])
+    func theWrapperRunsTheFirstConfigItFinds(_ files: [String], expected: String, unread: [String]) async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        let work = copy.folder.appendingPathComponent("work")
+        for file in files {
+            let url = copy.folder.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().writeUnsynced(to: url)
+        }
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let path = { (file: String) in copy.folder.appendingPathComponent(file).path }
+
+        let result = try await copy.run(in: work)
+
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", path(expected)])
+        #expect(result.output == unread.map { "sand-launch: running \(path(expected)), so \(path($0)) is not read; remove one of them\n" }.joined(), "\(result.output)")
+    }
+
+    // The wrapper checks the env file's owner and mode with stat and id, which the copy's PATH has only through these
+    // links.
+    @Test func theWrapperRunsTheEnvFilesSandConfig() async throws {
+        let copy = try WrapperCopy()
+        try copy.installSand(at: copy.link)
+        for tool in ["stat", "id"] {
+            try FileManager.default.createSymbolicLink(atPath: copy.bin.appendingPathComponent(tool).path, withDestinationPath: "/usr/bin/\(tool)")
+        }
+        let folder = copy.home.appendingPathComponent(".config/sand")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().writeUnsynced(to: copy.home.appendingPathComponent("sand.yml"))
+        try Data().writeUnsynced(to: folder.appendingPathComponent("config.yml"))
+        let config = copy.folder.appendingPathComponent("elsewhere.yml").path
+        let env = folder.appendingPathComponent("env")
+        try Data("SAND_CONFIG=\(config)\n".utf8).writeUnsynced(to: env)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: env.path)
+
+        let result = try await copy.run()
+
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try copy.recorded() == [copy.link.path, "run", "--watch-config", "--config", config])
+        #expect(!result.output.contains("is not read"), "\(result.output)")
     }
 
     @Test func theWrapperStartsHomebrewsSandWhenThereIsNoLink() async throws {
@@ -1389,11 +1471,12 @@ struct HostSetupFilesTests {
     // formula not installed yet plans a sand that is new.
     @Test func phaseAllPlansTheChosenSandsContentUnlessAskedToUpgradeIt() async throws {
         for (upgrade, installed, planned) in [(0, true, "chosen-sha"), (1, true, "new"), (0, false, "new")] {
-            let run = try await Self.runFunctions(["planned_runner_state"], setup: """
+            let run = try await Self.runFunctions(["planned_runner_state", "job_config"], setup: """
                 upgrade=\(upgrade) sand_program=$dir/homebrew/opt/sand@1.2.3/bin/sand files_dir=$dir
                 mkdir -p $dir/homebrew/opt/sand@1.2.3/bin $work
                 \(installed ? ": >$sand_program" : ":")
                 render_runner_plist() { :; }
+                plist_sha() { print -r -- sha; }
                 file_sha() { print -r -- sha; }
                 user_file_sha() { [[ $2 == $sand_program ]] && print -r -- chosen-sha || print -r -- other-sha; }
                 planned_config_sets() { return 1; }
@@ -1496,7 +1579,7 @@ struct HostSetupFilesTests {
     // sand pulls every image itself at its first start, and a pull outlives the job's other steps, so configure leaves
     // the images alone and only checks the config.
     @Test func theConfigurePhaseChecksTheConfigAndPullsNothing() async throws {
-        let run = try await Self.runFunctions(["phase_configure"], setup: """
+        let run = try await Self.runFunctions(["phase_configure", "job_config"], setup: """
             key_source=key config_source=config
             read_store() { :; }
             place_file() { print -r -- "place_file $*" >>$dir/calls; }
@@ -1505,9 +1588,47 @@ struct HostSetupFilesTests {
         let calls = try String(contentsOf: run.folder.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n").map(String.init)
 
         #expect(run.status == 0, "\(run.output)")
-        #expect(calls.filter { $0.hasPrefix("as_user") && !$0.hasPrefix("as_user zsh -f -c") } == ["as_user sand validate --config \(run.folder.path)/sand.yml"], "\(calls)")
+        #expect(calls.filter { $0.hasPrefix("as_user") && !$0.hasPrefix("as_user zsh -f -c") } == ["as_user sand validate --config \(run.folder.path)/.config/sand/config.yml"], "\(calls)")
         #expect(!calls.contains { $0.contains("prepare") || $0.contains("sand-launch") || $0.contains("--dry-run") || $0.contains("tart") }, "\(calls)")
         #expect(run.output.hasSuffix("note: configure done\n"), "\(run.output)")
+    }
+
+    // configure, start and verify take the config that the wrapper runs: ~/sand.yml while it is there, as on a host set
+    // up before, and otherwise ~/.config/sand/config.yml, which configure writes on a new host.
+    @Test(arguments: [
+        ("neither", [String](), ".config/sand/config.yml"),
+        ("only config.yml", [".config/sand/config.yml"], ".config/sand/config.yml"),
+        ("only sand.yml", ["sand.yml"], "sand.yml"),
+        ("both", ["sand.yml", ".config/sand/config.yml"], "sand.yml"),
+    ])
+    func configureStartAndVerifyTakeTheConfigTheWrapperRuns(_ name: String, files: [String], expected: String) async throws {
+        let setup = (["mkdir -p $dir/.config/sand", "runner_plist=$dir/none.plist"] + files.map { ": >$dir/\($0)" }).joined(separator: "\n")
+
+        let configure = try await Self.runFunctions(["job_config", "phase_configure"], setup: setup + """
+
+            key_source= config_source=config
+            read_store() { :; }
+            place_file() { print -r -- "place_file $*"; }
+            as_user() { [[ $1 == zsh ]] || print -r -- "as_user $*"; }
+            """, call: "phase_configure")
+        let written = "\(configure.folder.path)/\(expected)"
+        #expect(configure.status == 0, "\(name): \(configure.output)")
+        #expect(configure.output.contains("place_file \(configure.folder.path)/work/sand.yml \(written) 600\n"), "\(name): \(configure.output)")
+        #expect(configure.output.contains("as_user sand validate --config \(written)\n"), "\(name): \(configure.output)")
+
+        let start = try await Self.runFunctions(["job_config", "phase_start"], setup: setup, call: "phase_start")
+        let started = "\(start.folder.path)/\(expected)"
+        #expect(start.status == 1, "\(name): \(start.output)")
+        #expect(start.output == (files.isEmpty
+            ? "die: \(started) does not exist; run the configure phase first\n"
+            : "die: \(start.folder.path)/none.plist does not exist; run the install phase first\n"), "\(name): \(start.output)")
+
+        let verify = try await Self.runFunctions(["job_config", "require_match", "phase_verify"], setup: setup + """
+
+            config_sets() { return 1; }
+            as_user() { print -r -- "as_user $*"; exit 0; }
+            """, call: "phase_verify")
+        #expect(verify.status == 0 && verify.output == "note: sand doctor\nas_user sand doctor --config \(verify.folder.path)/\(expected)\n", "\(name): \(verify.output)")
     }
 
     // A first start can pull for longer than --verify-timeout, so verify waits through the pull, says once a minute
@@ -1823,7 +1944,7 @@ struct HostSetupFilesTests {
             "if [[ -f $work/sand.yml ]]; then",
             "sets_key \"$1\" <\"$work/sand.yml\"",
             "else",
-            "config_sets \"$run_user\" \"$run_home/sand.yml\" \"$1\"",
+            "config_sets \"$run_user\" \"$(job_config)\" \"$1\"",
         ]))
     }
 
@@ -1844,7 +1965,8 @@ struct HostSetupFilesTests {
         let bootstrap = try Script("sand-host-bootstrap.sh")
 
         #expect(Self.inOrder(bootstrap.body(of: "runner_state"), [
-            "if config_sets \"$user\" \"$home/sand.yml\" privateKeyPath; then",
+            "config=$(job_config \"$home\")",
+            "if config_sets \"$user\" \"$config\" privateKeyPath; then",
             "print -r -- \"github-app.pem $(user_file_sha \"$user\" \"$home/.config/sand/github-app.pem\")\"",
             "fi",
         ]))
@@ -1997,7 +2119,7 @@ struct HostSetupFilesTests {
         #expect(!blocks.contains { $0.contains("shasum -a 256 -c") })
         #expect(config < validate && place[config...validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
         #expect(Self.inOrder(place, [
-            "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$SAND_HOME/sand.yml\"",
+            "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$CONFIG\"",
             "install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\"",
             "sand validate --config", "rm -f ~/.config/sand/config.yml ~/.config/sand/github-app.pem",
         ]))
@@ -2025,9 +2147,9 @@ struct HostSetupFilesTests {
             "aws " + (try arguments(parameter, name: "\"$PREFIX/sand.yml\"")) + " > sand.yml &&",
             "aws " + (try arguments(parameter, name: "\"$PREFIX/github-app-private-key\"")) + " > github-app.pem &&",
             "sed -i '' \"s|@RUNNER_PREFIX@|$RUNNER_PREFIX|g\" sand.yml &&",
-            "sudo install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" sand.yml \"$SAND_HOME/sand.yml\" &&",
+            "sudo install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" sand.yml \"$CONFIG\" &&",
             "sudo install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\" &&",
-            "sand validate --config \"$SAND_HOME/sand.yml\"",
+            "sand validate --config \"$CONFIG\"",
         ]), "\(block)")
         #expect(guide.contains("`aws " + (try arguments(secret, name: "\"$PREFIX/sand.yml\"")) + "`"))
         #expect(Self.inOrder(bootstrap.body(of: "phase_configure"), [
@@ -2058,7 +2180,7 @@ struct HostSetupFilesTests {
         let bookkeeping: Set<String> = [
             "note", "die", "require_match", "as_user", "job_loaded", "loaded_state", "record_loaded", "runner_state", "pf_state",
             "running_state", "changed_parts", "drop_parts", "restart_only", "restart_refusal", "require_watching",
-            "runner_watches_config", "config_note", "user_file_sha", "config_sets", "running_sand", "has_warm_runner", "longest_poll",
+            "runner_watches_config", "config_note", "user_file_sha", "config_sets", "job_config", "running_sand", "has_warm_runner", "longest_poll",
             "job_pid", "job_started_at", "stop_request", "draining_refusal",
         ]
         var called: Set<String> = []
@@ -2162,6 +2284,97 @@ struct HostSetupFilesTests {
         let check = try #require(Self.codeBlocks(try Self.guide("key-stores.md")).first { $0.contains("env -i") })
 
         #expect(path.hasPrefix("/") && check.contains(" PATH=\(path) "), "\(path)")
+    }
+
+    // The reader puts one name in place of every placeholder, the one in the first comment too, which then still says
+    // what to do when the run user changes. No comment holds /Users/@USER@, which the setup script replaces with the
+    // home first, or "--", and no comment sits between a key and its value, which other checks read from the next line.
+    @Test func theJobTemplateNamesOnlyTheRunUser() throws {
+        let template = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.runner.plist"), encoding: .utf8)
+        let lines = template.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let comments = template.matches(of: /<!--(.*?)-->/.dotMatchesNewlines()).map { String($0.1) }
+        let values = template.replacing(/<!--.*?-->/.dotMatchesNewlines(), with: "").components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let imds = try #require(lines.firstIndex(of: "<key>SAND_REQUIRE_GUEST_IMDS_BLOCK</key>"))
+
+        #expect(template.matches(of: /@[A-Z_]+@/).allSatisfy { $0.0 == "@USER@" })
+        #expect(values.filter { $0.contains("@USER@") }.count == 6)
+        for index in values.indices where values[index].contains("@USER@") {
+            let userName = values[index] == "<string>@USER@</string>" && values[index - 1] == "<key>UserName</key>"
+            #expect(userName || values[index].hasPrefix("<string>/Users/@USER@"), "\(values[index])")
+        }
+        #expect(comments.first?.contains("Replace @USER@ with the short name of the user that runs sand, everywhere in this file.") == true, "\(comments)")
+        #expect(comments.first?.contains(where: \.isNumber) == false, "\(comments)")
+        #expect(comments.allSatisfy { !$0.contains("/Users/@USER@") && !$0.contains("--") }, "\(comments)")
+        #expect(lines.indices.dropLast().allSatisfy { !lines[$0].hasPrefix("<key>") || !lines[$0 + 1].hasPrefix("<!--") })
+        #expect(lines[imds + 1] == "<string>0</string>")
+    }
+
+    // A home outside /Users gets the whole home, and --block-imds sets the one value that the template leaves at 0.
+    @Test(arguments: ["/Users/runner", "/Volumes/Data/home/runner"], [0, 1])
+    func theSetupScriptRendersTheTemplateForAnyHome(_ home: String, _ blockIMDS: Int) async throws {
+        let run = try await Self.runFunctions(["render", "render_runner_plist"], setup: """
+            files_dir='\(Self.directory.path)' run_user=runner run_home=\(home) block_imds=\(blockIMDS)
+            """, call: "render_runner_plist >$dir/runner.plist && plutil -lint $dir/runner.plist >/dev/null")
+        #expect(run.status == 0, "\(run.output)")
+
+        let data = try Data(contentsOf: run.folder.appendingPathComponent("runner.plist"))
+        let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
+        #expect(String(decoding: data, as: UTF8.self).range(of: "@[A-Z_]+@", options: .regularExpression) == nil)
+        #expect(plist["UserName"] as? String == "runner")
+        #expect(plist["WorkingDirectory"] as? String == home)
+        #expect(environment["HOME"] == home)
+        #expect(environment["SAND_LOG_FILE"] == "\(home)/Library/Logs/sand.log")
+        #expect(environment["SAND_REQUIRE_GUEST_IMDS_BLOCK"] == "\(blockIMDS)")
+        #expect(plist["StandardOutPath"] as? String == "\(home)/Library/Logs/sand-launchd.log")
+        #expect(plist["StandardErrorPath"] as? String == "\(home)/Library/Logs/sand-launchd.log")
+    }
+
+    // The headless guide's one-line sed fills the template in as the setup script does, also for a home outside /Users.
+    @Test func theHeadlessGuidesSedFillsTheTemplateForAnyHome() async throws {
+        let guide = try Self.guide("headless-mac.md")
+        let line = try #require(guide.firstMatch(of: #/`(sed [^`]*docs/ec2-mac/dev\.sand\.runner\.plist > ~/dev\.sand\.runner\.plist)`/#)).1
+        let folder = try TemporaryFolders.make("guide-sed")
+        let template = folder.appendingPathComponent("docs/ec2-mac/dev.sand.runner.plist")
+        try FileManager.default.createDirectory(at: template.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: Self.directory.appendingPathComponent("dev.sand.runner.plist"), to: template)
+        let home = "/Volumes/Data/home/runner"
+
+        let run = try await Self.run("/bin/zsh", ["-fc", line.replacingOccurrences(of: "~/dev.sand.runner.plist", with: "filled.plist")], in: folder,
+                                     environment: ["PATH": "/usr/bin:/bin", "SAND_USER": "runner", "SAND_HOME": home])
+
+        #expect(run.status == 0, "\(run.output)")
+        let data = try Data(contentsOf: folder.appendingPathComponent("filled.plist"))
+        let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let environment = try #require(plist["EnvironmentVariables"] as? [String: String])
+        #expect(!String(decoding: data, as: UTF8.self).contains("@USER@"))
+        #expect(plist["UserName"] as? String == "runner")
+        #expect(plist["WorkingDirectory"] as? String == home)
+        #expect(environment["HOME"] == home)
+        #expect(environment["SAND_LOG_FILE"] == "\(home)/Library/Logs/sand.log")
+        #expect(plist["StandardOutPath"] as? String == "\(home)/Library/Logs/sand-launchd.log")
+    }
+
+    // The plist's line holds its values, so neither a comment nor plutil writing the same values otherwise is a change,
+    // and a record that an older script made of the installed file's bytes still matches that file.
+    @Test func thePlistCountsAsChangedOnlyWhenItsValuesChange() async throws {
+        let run = try await Self.runFunctions(["render", "render_runner_plist", "file_sha", "plist_sha", "loaded_state"], setup: """
+            files_dir='\(Self.directory.path)' run_user=runner run_home=/Users/runner block_imds=0 state_dir=$dir runner_plist=$dir/installed.plist
+            boot_session() { print -r -- this-boot; }
+            render_runner_plist >$runner_plist
+            plutil -convert xml1 -o $dir/converted.plist $runner_plist
+            record() { print -r -- "boot this-boot"$'\\n'"plist $1"$'\\n'"sand abc" >$state_dir/loaded-$runner_label; }
+            """, call: """
+            [[ $(file_sha $runner_plist) != $(file_sha $dir/converted.plist) ]] || print -r -- 'same bytes'
+            [[ $(plist_sha $runner_plist) == $(plist_sha $dir/converted.plist) ]] || print -r -- 'other values'
+            record $(file_sha $runner_plist)
+            [[ $(loaded_state $runner_label) == "plist $(plist_sha $runner_plist)"$'\\n'"sand abc" ]] || print -r -- 'older record not matched'
+            record other
+            [[ $(loaded_state $runner_label) == "plist other"$'\\n'"sand abc" ]] || print -r -- 'another file matched'
+            print -r -- done
+            """)
+
+        #expect(run.status == 0 && run.output == "done\n", "\(run.output)")
     }
 
     // MARK: Draining to a stop
@@ -2324,10 +2537,10 @@ struct HostSetupFilesTests {
     // sand takes a config that serves the same at once, and drains for any other.
     @Test func theNoteForAChangedConfigHoldsWhetherOrNotSandReloads() async throws {
         let stubs = ["run_home=/home", "user_file_sha() { print -r -- sha; }", "sand_rejected() { return 1; }"].joined(separator: "\n")
-        let note = try await Self.runFunctions(["config_note"], stubs: stubs, call: "config_note")
+        let note = try await Self.runFunctions(["config_note", "job_config"], stubs: stubs, call: "config_note")
 
         #expect(note.status == 0)
-        #expect(note.output == "sand.yml changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish\n")
+        #expect(note.output == "the config changed; sand applies it by itself, at once if it serves the same and otherwise once its running jobs finish\n")
     }
 
     // The states the stop waits for, each from the line sand writes for it.
@@ -2570,7 +2783,7 @@ struct HostSetupFilesTests {
         let folder = try TemporaryFolders.make("start-home")
         let request = folder.appendingPathComponent("sand.yml")
         try Data().writeUnsynced(to: request)
-        let functions = [phase, "refuse_vms_after_drain"]
+        let functions = [phase, "refuse_vms_after_drain", "job_config"]
         let refusal = "die: dev.sand.runner gave up on its runners during a drain, and these VMs still run: macos-od1; they may hold a job, so run --phase start --restart once their jobs have ended, or now to stop them and any job in them\n"
 
         let busy = try await Self.runFunctions(functions, stubs: Self.startStubs(drain: "incomplete", vms: "macos-od1", request: request), call: phase)
@@ -2657,7 +2870,7 @@ struct HostSetupFilesTests {
         let libexec = try Self.readonlyValue("libexec_dir", in: bootstrap)
         let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
         let install = try #require(blocks.first { $0.contains("pfctl -n -a ") }).components(separatedBy: "\n")
-        let runner = try #require(blocks.first { $0.contains("@REQUIRE_GUEST_IMDS_BLOCK@|1|g") }).components(separatedBy: "\n")
+        let runner = try #require(blocks.first { $0.contains("plutil -replace ") }).components(separatedBy: "\n")
         let first = try #require(install.firstIndex { $0.contains("pfctl -n ") })
         let last = try #require(install.firstIndex { $0.contains("launchctl bootstrap system ") })
 
@@ -2679,12 +2892,12 @@ struct HostSetupFilesTests {
             "\"$libexec_dir/sand-pf-load.sh\" ||", "launchctl bootstrap system \"$pf_plist\"", "launchctl bootstrap system \"$runner_plist\"",
         ]))
         #expect(Self.inOrder(runner, [
-            "-e \"s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g\" docs/ec2-mac/dev.sand.runner.plist",
-            "| sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null",
+            "sudo plutil -replace EnvironmentVariables.SAND_REQUIRE_GUEST_IMDS_BLOCK -string 1 /Library/LaunchDaemons/dev.sand.runner.plist",
             "sudo launchctl bootout system/dev.sand.runner",
             "while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done",
             "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
         ]), "\(runner)")
+        #expect(Self.inOrder(bootstrap.body(of: "render_runner_plist"), ["if (( block_imds )); then", "plutil -replace EnvironmentVariables.SAND_REQUIRE_GUEST_IMDS_BLOCK -string 1 -o - -"]))
     }
 
     // The hardening page's stat line names every folder that prepare refuses to install under unless root alone can

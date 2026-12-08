@@ -13,7 +13,7 @@ This page is the reference for [First boot on an EC2 Mac](headless-mac.md#first-
 
 ## Files
 
-sand runs as `ec2-user`, and its files are where the headless page's [Files](headless-mac.md#files) table puts them, with `/Users/ec2-user` as the run user's home, so the config is `/Users/ec2-user/sand.yml`. The key file is left out when sand loads the key with a command. These files exist only on a host that the setup script set up:
+sand runs as `ec2-user`, and its files are where the headless page's [Files](headless-mac.md#files) table puts them, with `/Users/ec2-user` as the run user's home, so the config is `/Users/ec2-user/.config/sand/config.yml`, or `/Users/ec2-user/sand.yml` on a host set up before, which the job runs while that file exists. The key file is left out when sand loads the key with a command. These files exist only on a host that the setup script set up:
 
 | File | Path |
 | --- | --- |
@@ -84,7 +84,7 @@ aws secretsmanager create-secret --name sand/prod/github-app-private-key --secre
 aws secretsmanager create-secret --name sand/prod/sand.yml --secret-string file://sand.yml
 ```
 
-If your secrets do not share a prefix, name each one by its name or ARN with `KEY_SECRET` and `CONFIG_SECRET` in step 4. Either one works alone when the AMI already holds the other file for `ec2-user`: `~/sand.yml`, with `@RUNNER_PREFIX@` already replaced, or the key at `~/.config/sand/github-app.pem`. The setup stops before it changes anything if that file is missing.
+If your secrets do not share a prefix, name each one by its name or ARN with `KEY_SECRET` and `CONFIG_SECRET` in step 4. Either one works alone when the AMI already holds the other file for `ec2-user`: the config at `~/.config/sand/config.yml` or `~/sand.yml`, with `@RUNNER_PREFIX@` already replaced, or the key at `~/.config/sand/github-app.pem`. The setup stops before it changes anything if that file is missing.
 
 ## 3. Create the instance role
 
@@ -291,7 +291,7 @@ User data can set up the host with no one signed in only when all of this is in 
   | --- | --- |
   | `SSM_PREFIX=P` | The parameters `P/sand.yml` and `P/github-app-private-key`, the key as a `SecureString` |
   | `SECRETS_PREFIX=P` | The secrets `P/sand.yml` and `P/github-app-private-key`, stored as plain text |
-  | `CONFIG_SECRET=N` | The secret `N`, holding `sand.yml`. Without it, `~/sand.yml` must be on the AMI. |
+  | `CONFIG_SECRET=N` | The secret `N`, holding `sand.yml`. Without it, the config must be on the AMI, at `~/.config/sand/config.yml` or `~/sand.yml`. |
   | `KEY_SECRET=N` | The secret `N`, holding the key. Without it, and with `KEY_FILE`, the key file must be on the AMI. |
   | `KEY_COMMAND=1` | The key, wherever the config's `privateKeyCommand` reads it |
 
@@ -322,9 +322,9 @@ These steps still need a person or another tool, because user data cannot do the
 | Phase | What it does |
 | --- | --- |
 | `install` | Installs sand and Tart with Homebrew as the user that owns it and pins them, links the chosen sand into `/opt/homebrew/bin`, installs Softnet with `--softnet`, sets the DHCP lease time, and installs the launchd job, the wrapper and, with `--block-imds`, the pf rules |
-| `configure` | Writes `~/sand.yml` (mode 600) and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
+| `configure` | Writes the config (mode 600) to `~/.config/sand/config.yml`, or to `~/sand.yml` on a host that has one, and, unless you pass `--key-route command`, `~/.config/sand/github-app.pem` (mode 400) for the run user from the store, then validates the config |
 | `start` | Loads the pf job if it is installed, then the sand job, and applies changes to sand's files only with `--reload` or `--restart` |
-| `verify` | Runs `sand doctor --config ~/sand.yml` and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
+| `verify` | Runs `sand doctor --config` with that config and checks the pf rules and the job. Then it waits for a VM that accepts SSH since sand last replaced its VMs (a config taken without a reload replaces none), or with no warm runner, until sand has polled GitHub for 2.5 poll intervals without a failed poll. While it waits, the time sand spends pulling an image does not count against `--verify-timeout`, and a failed pull stops `verify` at once |
 | `stop` | Lets sand drain to a stop, then takes the job out and leaves it disabled, so that a reboot does not start it. `start` serves again, and `all` never runs `stop` |
 
 Open a shell on the instance and download the files at the commit you chose into one folder, because the script looks for the files it installs in its own folder. Set `FILES_SHA256` as in step 4, so that the files are checked against the commit you pinned:
@@ -415,7 +415,7 @@ The [key store guide's Parameter Store section](key-stores.md#using-parameter-st
 
 With a prefix, `configure` reads only `sand.yml` under it, and your `privateKeyCommand` reads `github-app-private-key` under the same prefix. With secrets named one by one, give only `CONFIG_SECRET` and put the key's secret in the command. `configure` stops before it changes anything if the config and the route disagree.
 
-When a host moves to this route, delete the old key file yourself, but only once sand runs from the new `sand.yml`, because until then sand can still read it. When a host moves back to the file route, sand reads the key file once it reloads the new `sand.yml` by itself, and until then `start` and `all` stop with a message unless you pass `--reload`. A rotated key needs a reload that you send yourself, as under [Reload](headless-mac.md#reload), because `--phase start --reload` does not see a change in the store.
+When a host moves to this route, delete the old key file yourself, but only once sand runs from the new config, because until then sand can still read it. When a host moves back to the file route, sand reads the key file once it reloads the new config by itself, and until then `start` and `all` stop with a message unless you pass `--reload`. A rotated key needs a reload that you send yourself, as under [Reload](headless-mac.md#reload), because `--phase start --reload` does not see a change in the store.
 
 On this route sand uses the role for as long as it runs, so the metadata service stays on, and the [metadata block](#blocking-guests-from-the-metadata-address) is all that keeps guests away from the role and the key. On the file route, you can turn the service off once `configure` has run.
 
@@ -522,21 +522,20 @@ sudo pfctl -n -a com.apple/050.sand-guest-imds -f docs/ec2-mac/sand-guest-imds.p
   sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.pf-guest-imds.plist
 ```
 
-Then make the launchd job of sand wait for the block: write its plist again with `@REQUIRE_GUEST_IMDS_BLOCK@` set to `1`, and restart the job while the host is idle, because launchd reads a plist only when it loads the job. `SAND_USER` and `SAND_HOME` are the run user and its home, `ec2-user` and `/Users/ec2-user` on an EC2 Mac:
+Then make the launchd job of sand wait for the block: set `SAND_REQUIRE_GUEST_IMDS_BLOCK` to `1` in its plist, and restart the job while the host is idle, because launchd reads a plist only when it loads the job:
 
 ```sh
-sed -e "s|@USER@|$SAND_USER|g" -e "s|@HOME@|$SAND_HOME|g" -e "s|@REQUIRE_GUEST_IMDS_BLOCK@|1|g" docs/ec2-mac/dev.sand.runner.plist \
-  | sudo tee /Library/LaunchDaemons/dev.sand.runner.plist >/dev/null
+sudo plutil -replace EnvironmentVariables.SAND_REQUIRE_GUEST_IMDS_BLOCK -string 1 /Library/LaunchDaemons/dev.sand.runner.plist
 sudo launchctl bootout system/dev.sand.runner
 while sudo launchctl print system/dev.sand.runner >/dev/null 2>&1; do sleep 2; done
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
 ```
 
-If you install the block before the launchd job of sand exists, give `@REQUIRE_GUEST_IMDS_BLOCK@` the value `1` when you first install the job, and leave out this second block.
+If you install the block before the launchd job of sand exists, set `SAND_REQUIRE_GUEST_IMDS_BLOCK` to `1` in your copy of the plist when you first install the job, and leave out this second block.
 
 #### Removing the block by hand
 
-First take the launchd job of sand out with the first three commands under [Uninstall](headless-mac.md#uninstall), or keep it and run the second block above with `0` in place of `1`, since a job that requires the block does not start sand without it. Then take out the block's job, so that it cannot load the rules again, flush its rules and delete its files:
+First take the launchd job of sand out with the first three commands under [Uninstall](headless-mac.md#uninstall), or keep it and run the second block above with `-string 0` in place of `-string 1`, since a job that requires the block does not start sand without it. Then take out the block's job, so that it cannot load the rules again, flush its rules and delete its files:
 
 ```sh
 sudo launchctl bootout system/dev.sand.pf-guest-imds
