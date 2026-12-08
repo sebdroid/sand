@@ -144,6 +144,7 @@ struct Doctor: AsyncParsableCommand {
             auth: { try DoctorJobs.appAuth($0, keys: keys) },
             guest: { detector.guest(for: $0) },
             notPulled: { detector.notPulled($0) },
+            version: ImageFactsStore.versionReader(facts, detector: detector),
             clock: jobs.clock,
             stateDirectory: jobs.stateDirectory,
             memory: (.thisMac, detector)
@@ -188,6 +189,7 @@ struct Doctor: AsyncParsableCommand {
             var issues = validator.validate(config)
             issues.append(contentsOf: ConfigValidator.deprecationIssues(config))
             issues.append(contentsOf: validator.validateMacOSGuests(config))
+            issues.append(contentsOf: ConfigValidator.versionLookalikeIssues(config, only: [], detector: detector, facts: facts))
             let reading = SystemHostReading()
             let outside = reading.pages().map { OutsideUse.mb(pages: $0, processes: reading.vmProcesses(tartHome: detector.tartHome)) }
             issues.append(contentsOf: validator.validateMemory(config, detector: detector, host: .thisMac, outsideMb: outside))

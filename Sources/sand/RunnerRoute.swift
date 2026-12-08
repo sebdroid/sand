@@ -19,6 +19,7 @@ struct RunnerRoute: Sendable, Equatable {
     let guest: GuestOS?
     // An OCI image with no vm.guest that is not pulled yet: the route leaves out the OS label until the pull tells it.
     let waitsForPull: Bool
+    let version: RouteVersion
     // Every warm VM of the route: warmEach for each of warmTargets.
     let warm: Int
     let warmEach: Int
@@ -69,9 +70,14 @@ struct RunnerRoute: Sendable, Equatable {
     }
 
     // The labels as sand knows them now: any guest sand cannot tell counts as macOS, except an image that waits for its
-    // pull, which carries no OS label until then.
+    // pull, which carries no OS label until then. The version label is there once sand knows it.
     var resolvedLabels: [String] {
-        labels.resolved(waitsForPull ? .withoutOS : .route(guest: guest))
+        labels.resolved(waitsForPull ? .withoutOS : RunnerFacts.route(guest: guest).with(version: version.label))
+    }
+
+    // The version label is left out only until sand reads it, and never when the config switches it off.
+    var waitsForVersion: Bool {
+        labels.keepsVersion && version == .unknown
     }
 
     var isOnDemand: Bool {
@@ -86,13 +92,14 @@ struct RunnerRoute: Sendable, Equatable {
 }
 
 // One runner type as one server offers it. Its route is built in a function of its own that is never inlined: as a
-// local function of the loop in routes(guest:notPulled:), Swift 6.3.3's optimizer aborts on it in a release build
+// local function of the loop in routes(guest:notPulled:version:), Swift 6.3.3's optimizer aborts on it in a release build
 // ("Invalid SIL provided to OSSACompleteLifetime", in SILCombine).
 private struct TypeOffer {
     let type: Config.ResolvedRunnerType
     let typeIndex: Int
     let guest: GuestOS?
     let waitsForPull: Bool
+    let version: RouteVersion
     let server: Config.GitHubServer
     let serverIndex: Int
     let serverName: String
@@ -123,6 +130,7 @@ private struct TypeOffer {
             ),
             guest: guest,
             waitsForPull: waitsForPull,
+            version: version,
             warm: warm,
             warmEach: each,
             warmFromType: line?.warm == nil && each > 0,
@@ -136,8 +144,11 @@ private struct TypeOffer {
 
 extension Config {
     // notPulled tells an OCI image that is not on this Mac yet; without it every guest sand cannot tell counts as macOS,
-    // the OS label included.
-    func routes(guest: (VM) -> GuestOS? = { $0.guestOverride }, notPulled: (VM) -> Bool = { _ in false }) -> [RunnerRoute] {
+    // the OS label included. version reads what sand knows of the system an image runs; without it no route carries or
+    // waits for a version label.
+    func routes(
+        guest: (VM) -> GuestOS? = { $0.guestOverride }, notPulled: (VM) -> Bool = { _ in false }, version: (VM, GuestOS?) -> RouteVersion = { _, _ in .known(nil) }
+    ) -> [RunnerRoute] {
         let types = resolvedRunnerTypes
         var routes: [RunnerRoute] = []
         for (serverIndex, server) in github.enumerated() {
@@ -146,8 +157,10 @@ extension Config {
             for typeIndex in offeredTypeIndices(server) {
                 let type = types[typeIndex]
                 let detected = type.vm.flatMap(guest)
+                let waitsForPull = detected == nil && type.vm.map(notPulled) == true
                 let offer = TypeOffer(
-                    type: type, typeIndex: typeIndex, guest: detected, waitsForPull: detected == nil && type.vm.map(notPulled) == true,
+                    type: type, typeIndex: typeIndex, guest: detected, waitsForPull: waitsForPull,
+                    version: type.vm.map { version($0, detected) } ?? .known(nil),
                     server: server, serverIndex: serverIndex, serverName: serverName, serverLabel: serverLabel
                 )
                 let lines = server.overrides.indices.filter { runnerTypeIndex(named: server.overrides[$0].runnerType) == typeIndex }

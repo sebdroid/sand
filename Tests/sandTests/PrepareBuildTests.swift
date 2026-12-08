@@ -153,6 +153,37 @@ struct PrepareBuildTests {
         #expect(!FileManager.default.fileExists(atPath: rig.files.lockFile))
     }
 
+    // With no cache to build, prepare still boots each served image whose version label sand has not read, unless the
+    // config switches the version label off.
+    @Test func withNoCacheToBuildItStillBootsAServedImageForItsVersionLabel() async throws {
+        let rig = try CycleRig()
+        try rig.serve(rig.golden, macOS: nil)
+        rig.host.onExec("os=%s") { _ in succeeded("os=Darwin\nversion=27.1\nsudo=yes\n") }
+        let p = PrepareRig(rig)
+        let key = try writeTempFile(contents: "key", suffix: ".pem").path
+        let types = { (labels: String) in
+            """
+            runnerTypes:
+              - { name: mac, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [] }\(labels) }
+            github:
+              - { name: work, appId: 1, privateKeyPath: \(key), organizations: [acme] }
+            """
+        }
+        let detector = GuestOSDetector(tartHome: rig.tartHome)
+        let off = try p.config(entries: [], extra: types(", labels: { version: false }"))
+        #expect(ToolCacheBuilds.unknownVersions(config: off, only: [], guest: { detector.guest(for: $0) }, facts: rig.facts, detector: detector).isEmpty)
+        let config = try p.config(entries: [], extra: types(""))
+        #expect(ToolCacheBuilds.unknownVersions(config: config, only: [], guest: { detector.guest(for: $0) }, facts: rig.facts, detector: detector) == [rig.golden])
+
+        let summary = try await p.prepare(config).run()
+
+        #expect(summary == .init())
+        #expect(rig.lines.count("system check boot of image golden: macOS 27.1, sudo yes (") == 1)
+        let vm = try #require(config.resolvedRunnerTypes.first?.vm)
+        #expect(rig.facts.routeVersion(vm, guest: .macos, detector: detector) == .known("macos-27"))
+        #expect(ToolCacheBuilds.unknownVersions(config: config, only: [], guest: { detector.guest(for: $0) }, facts: rig.facts, detector: detector).isEmpty)
+    }
+
     @Test func withoutToolCachesPrepareOnlyPulls() async throws {
         let rig = try CycleRig()
         let p = PrepareRig(rig)

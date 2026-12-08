@@ -83,6 +83,24 @@ struct LabelsConfigTests {
         #expect(try !messages(Self.oneType("labels: { add: [\(added)], name: false, remove: [sand] }")).contains { $0.contains("GitHub takes at most") })
     }
 
+    // A route that fits today keeps working: its runners leave out the version label rather than ask GitHub for 101.
+    @Test func aRouteWithAHundredLabelsLeavesOutTheVersionLabelAndSaysSo() throws {
+        let added = (1...97).map { "l\($0)" }.joined(separator: ", ")
+        let full = Self.oneType("labels: { add: [\(added)], name: false, remove: [sand] }")
+        let config = try load(full)
+        let issues = ConfigValidator().validate(config)
+        #expect(issues.filter { $0.message.contains("version label") } == [
+            .init(severity: .warning, message: "github work: mac: 100 labels, so its runners leave out the version label; write labels: { version: false } to say so."),
+        ])
+        let labels = try #require(config.routes().first).labels
+        #expect(labels.versionOn && !labels.keepsVersion)
+        #expect(labels.resolved(RunnerFacts(platform: "osx-arm64", system: "27.1")).count == 100)
+        #expect(!labels.resolved(RunnerFacts(platform: "osx-arm64", system: "27.1")).contains("macos-27"))
+        #expect(try !messages(Self.oneType("labels: { add: [\(added)], name: false, remove: [sand], version: false }")).contains { $0.contains("version label") })
+        let roomy = try #require(try load(Self.oneType("labels: { add: [\(added)], name: false, remove: [sand, ARM64] }")).routes().first).labels
+        #expect(roomy.resolved(RunnerFacts(platform: "osx-arm64", system: "27.1")).contains("macos-27"))
+    }
+
     @Test func addAndRemoveAreChecked() throws {
         let found = try messages(Self.oneType(#"labels: { add: ["", " x", "a,b", fast, FAST], remove: ["", "macos-*", sand, SAND, fast] }"#))
         #expect(found.filter { $0.hasPrefix("runnerType mac: labels") } == [
@@ -91,7 +109,7 @@ struct LabelsConfigTests {
             "runnerType mac: labels.add: 'a,b' holds a comma, which config.sh reads as two labels; list each label on its own.",
             "runnerType mac: labels.add lists FAST twice, ignoring case.",
             "runnerType mac: labels.remove: an entry must not be empty.",
-            "runnerType mac: labels.remove: 'macos-*' holds *, but remove takes whole labels; list each one, or write name: false to leave out the type's name.",
+            "runnerType mac: labels.remove: 'macos-*' holds *, but remove takes whole labels; list each one, write name: false to leave out the type's name, or version: false to leave out the version label whatever the version is.",
             "runnerType mac: labels.remove lists SAND twice, ignoring case.",
             "runnerType mac: labels lists fast in both add and remove; it stays, since a level removes before it adds.",
         ])
@@ -199,16 +217,27 @@ struct LabelsConfigTests {
         #expect(ConfigChange.between(old: old, new: changed).summary == "servers changed work.")
     }
 
-    @Test func versionUnderLabelsIsAnUnknownKey() throws {
-        let config = try load(Self.oneType("labels: { add: [x], version: false }"))
-        #expect(config.keyIssues == [.init(severity: .error, message: "runnerType mac: unknown key 'labels.version'.")])
-        #expect(try load(Self.oneType("labels: { add: [x], remove: [y], name: true }")).keyIssues.isEmpty)
+    @Test func versionUnderLabelsIsAKeyAtEveryLevel() throws {
+        let config = try load("""
+        defaults: { labels: { version: true } }
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos }, labels: { add: [x], version: false } }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme, other], labels: { version: false }, overrides: { mac: { organizations: [acme], labels: { version: true } } } }
+          - { name: list, serverUrl: https://example.ghe.com, appId: 2, privateKeyPath: KEY, organizations: [acme], overrides: [{ runnerType: mac, labels: { version: false } }] }
+        """)
+        #expect(config.keyIssues.isEmpty)
+        #expect(config.routes().map(\.labels.keepsVersion) == [false, true, false])
+        #expect(try load(Self.oneType("labels: { versions: false }")).keyIssues == [
+            .init(severity: .error, message: "runnerType mac: unknown key 'labels.versions'; did you mean 'labels.version'?"),
+        ])
     }
 
     @Test func labelsMustBeAMapAndNameTrueOrFalse() throws {
         for (keys, expected) in [
-            ("labels: [fast]", "runnerTypes[0].labels: takes a map of add, remove and name, such as labels: { add: [fast] }"),
+            ("labels: [fast]", "runnerTypes[0].labels: takes a map of add, remove, name and version, such as labels: { add: [fast] }"),
             ("labels: { name: maybe }", "runnerTypes[0].labels.name"),
+            ("labels: { version: maybe }", "runnerTypes[0].labels.version"),
         ] {
             do {
                 _ = try load(Self.oneType(keys))

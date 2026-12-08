@@ -86,7 +86,7 @@ indirect enum ConfigKeys: Sendable {
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
 
-    static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value])
+    static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value, "version": .value])
 
     static let defaults = ConfigKeys.map([
         "vm": vm,

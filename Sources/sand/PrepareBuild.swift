@@ -61,6 +61,11 @@ struct PrepareBuild: Sendable {
         ToolCacheBuilds.unknownLinux(vms: served, warm: [], guest: guest, facts: environment.facts, detector: environment.guestDetector).map(\.source)
     }
 
+    // The served images whose version label sand does not know, which a facts boot reads even with no cache to build.
+    private var unknownVersions: [Config.VMSource] {
+        ToolCacheBuilds.unknownVersions(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector)
+    }
+
     // Only the Apps of runners whose VMs take a cache that prepare may build and whose actions sand fetches from those
     // runners' own servers: every cache with actions.add, and a cache with steps only for runners on a server other than
     // github.com, where a step's action may live. Without them api.github.com is asked with no token, which skips
@@ -87,7 +92,8 @@ struct PrepareBuild: Sendable {
 
     func run() async throws -> Summary {
         var summary = Summary()
-        guard !plainTargets.isEmpty || !unknownLinux.isEmpty else {
+        let versions = unknownVersions
+        guard !plainTargets.isEmpty || !unknownLinux.isEmpty || !versions.isEmpty else {
             return summary
         }
         let pending = ToolCacheBuilds.pending(config: config, only: only, guest: guest, facts: environment.facts, detector: environment.guestDetector, now: environment.now())
@@ -104,6 +110,9 @@ struct PrepareBuild: Sendable {
             return summary
         case .busy(nil):
             sayServing(pending)
+            if !versions.isEmpty {
+                say("a sand run serves on this Mac, so prepare boots nothing to read which system \(ConfigValidator.prose(versions.map(\.resolvedSource))) \(versions.count == 1 ? "runs" : "run"); sand run reads it when a VM of the image boots, or with a short system check boot for a queued job that asks for the version label")
+            }
             summary.left = due.count
             return summary
         case .failed(let reason):
@@ -135,6 +144,7 @@ struct PrepareBuild: Sendable {
         for image in await builds.images {
             unknown += await builds.unknownSources(image)
         }
+        unknown += versions
         for source in unknown.map(\.resolvedSource) {
             guard booted.insert(source).inserted, let base = bases.first(where: { $0.config.vm.source.resolvedSource == source }) else {
                 continue

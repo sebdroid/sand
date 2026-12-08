@@ -56,7 +56,7 @@ extension ConfigValidator {
     }
 
     // An entry that misses only some routes is fine, as a defaults remove or an OS label is, so only one that no runner
-    // of the config could carry is warned.
+    // of the config could carry is warned. A version label is carried once sand knows the system an image runs.
     private static func removeIssues(_ entries: [String], known: [String]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var seen = Set<String>()
@@ -67,11 +67,11 @@ extension ConfigValidator {
             } else if entry.contains("*") {
                 issues.append(.init(
                     severity: .error,
-                    message: "labels.remove: '\(entry)' holds *, but remove takes whole labels; list each one, or write name: false to leave out the type's name."
+                    message: "labels.remove: '\(entry)' holds *, but remove takes whole labels; list each one, write name: false to leave out the type's name, or version: false to leave out the version label whatever the version is."
                 ))
             } else if !seen.insert(entry.lowercased()).inserted {
                 issues.append(.init(severity: .warning, message: "labels.remove lists \(entry) twice, ignoring case."))
-            } else if !carried.contains(entry.lowercased()) {
+            } else if !carried.contains(entry.lowercased()), !VersionLabel.couldBe(entry, guest: nil) {
                 let hint = ConfigKeys.closest(to: entry, in: known).map { "; did you mean \($0)?" } ?? "."
                 issues.append(.init(severity: .warning, message: "labels.remove: '\(entry)' is not a label that sand or this config gives any runner, so it removes nothing\(hint)"))
             }
@@ -96,7 +96,52 @@ extension ConfigValidator {
             }
     }
 
-    // A route sand cannot tell the guest of counts as macOS, but its VM may register as Linux, so both are checked.
+    // Known only once a VM of the image has said which system it runs: a type's name or an added label that looks like
+    // another version label than the image's own makes its runners carry both, so a job that asks for the one gets the
+    // other.
+    static func versionLookalikeIssues(_ config: Config, only: [String], detector: GuestOSDetector, facts: ImageFactsStore?) -> [ConfigValidationIssue] {
+        guard let facts else {
+            return []
+        }
+        var issues: [ConfigValidationIssue] = []
+        var seen = Set<String>()
+        let routes = config.routes(guest: detector.guest(for:), notPulled: detector.notPulled, version: ImageFactsStore.versionReader(facts, detector: detector))
+        for route in routes where Config.serves(route.name, only: only) && !route.waitsForPull && route.labels.keepsVersion {
+            guard case .known(let known?) = route.version else {
+                continue
+            }
+            let labels = route.resolvedLabels
+            let version = known.lowercased()
+            guard labels.contains(where: { $0.lowercased() == version }) else {
+                continue
+            }
+            let system = Self.system(of: known)
+            for label in labels where label.lowercased() != version && VersionLabel.couldBe(label, guest: route.guest ?? .macos) {
+                guard seen.insert("\(route.name.lowercased()) \(label.lowercased())").inserted else {
+                    continue
+                }
+                let message = route.labels.keepsName && label.lowercased() == route.name.lowercased()
+                    ? "runnerType \(route.name): its name looks like a version label, but its image runs \(system), so its runners carry both \(label) and \(known); rename the type, or switch one off with labels: { name: false } or labels: { version: false }."
+                    : "runnerType \(route.name): its labels add \(label), which looks like a version label, but its image runs \(system), so its runners carry both \(label) and \(known); take \(label) out of labels.add, or switch the version label off with labels: { version: false }."
+                issues.append(.init(severity: .warning, message: message))
+            }
+        }
+        return issues
+    }
+
+    private static func system(of label: String) -> String {
+        if label.hasPrefix("macos-") {
+            return "macOS \(label.dropFirst("macos-".count))"
+        }
+        guard let dash = label.lastIndex(of: "-") else {
+            return label
+        }
+        return "\(label[..<dash]) \(label[label.index(after: dash)...])"
+    }
+
+    // A route sand cannot tell the guest of counts as macOS, but its VM may register as Linux, so both are checked. A
+    // system may give no version label, so the version never counts as the one label GitHub needs, and a route that
+    // has no room for it leaves it out.
     func validateRouteLabels(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         for route in routes {
@@ -105,6 +150,8 @@ extension ConfigValidator {
                 issues.append(.init(severity: .error, message: "\(route.label): every label is removed, but GitHub needs at least one; keep one, or add one with labels.add."))
             } else if let most = counts.max(), most > Self.maxLabels {
                 issues.append(.init(severity: .error, message: "\(route.label): \(most) labels, but GitHub takes at most \(Self.maxLabels); remove some."))
+            } else if let most = counts.max(), route.labels.versionOn, !route.labels.keepsVersion {
+                issues.append(.init(severity: .warning, message: "\(route.label): \(most) labels, so its runners leave out the version label; write labels: { version: false } to say so."))
             }
         }
         for server in config.github.indices {

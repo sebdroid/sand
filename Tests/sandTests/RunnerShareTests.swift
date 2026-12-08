@@ -46,7 +46,7 @@ struct RunnerShareTests {
         #expect(f.host.tartRunArguments == [["run", Self.vm, "--no-graphics"]])
         #expect(f.host.remoteCommands == [
             "/bin/bash -lc 'true'",
-            "/bin/bash -lc 'uname -s; uname -m'",
+            "/bin/bash -lc '\(VMLifecycle.runnerSystemCommand)'",
             "admin@10.0.0.2:actions-runner.tar.gz",
             "/bin/bash -lc 'rm -rf ~/actions-runner && mkdir ~/actions-runner'",
             "/bin/bash -lc 'tar xzf ~/actions-runner.tar.gz -C ~/actions-runner'",
@@ -465,7 +465,7 @@ struct RunnerShareTests {
 
         #expect(f.host.remoteCommands == [
             "/bin/bash -lc 'true'",
-            "/bin/bash -lc 'uname -s; uname -m'",
+            "/bin/bash -lc '\(VMLifecycle.runnerSystemCommand)'",
             "/bin/bash -lc '\(RunnerShare.assembleCommand(guest: .macos))'",
             Self.listen
         ])
@@ -499,7 +499,7 @@ struct RunnerShareTests {
 
         #expect(host.tartRunArguments == [["run", "slot", "--no-graphics"]])
         #expect(Array(host.remoteCommands.suffix(6)) == [
-            "/bin/bash -lc 'uname -s; uname -m'",
+            "/bin/bash -lc '\(VMLifecycle.runnerSystemCommand)'",
             "admin@10.0.0.2:actions-runner.tar.gz",
             "/bin/bash -lc 'rm -rf ~/actions-runner && mkdir ~/actions-runner'",
             "/bin/bash -lc 'tar xzf ~/actions-runner.tar.gz -C ~/actions-runner'",

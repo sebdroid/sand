@@ -364,7 +364,8 @@ private func makeGitHubRunner(
     registration: GitHubProvisionerConfig.Registration?,
     labels: RunnerLabels = RunnerLabels(changes: [LabelChange(add: ["fast"])]),
     hostDisk: HostDisk? = nil,
-    observer: RunnerObserver? = nil
+    observer: RunnerObserver? = nil,
+    uname: String = "Darwin\narm64\n"
 ) throws -> RunnerFixture {
     let directory = try TemporaryFolders.make("runner")
     let tarball = directory.appendingPathComponent("actions-runner-osx-arm64-2.330.0.tar.gz")
@@ -373,7 +374,7 @@ private func makeGitHubRunner(
     let logPath = directory.appendingPathComponent("sand.log").path
     let sink = try LogFileSink(path: logPath)
 
-    host.onExec("uname -s") { _ in succeeded("Darwin\narm64\n") }
+    host.onExec("uname -s") { _ in succeeded(uname) }
     let commands = StartedCommands(host: host)
     let logger = Logger(label: "test", minimumLevel: .critical)
     let tart = Tart(processRunner: commands, logger: logger)
@@ -594,6 +595,40 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
     // Both ways of registering give the runner the labels the route has, so a removed label stays off.
     private static let removingSelfHosted = RunnerLabels(typeName: "macos-xcode", changes: [LabelChange(add: ["xcode"], remove: ["self-hosted"])], routeFacts: .route(guest: .macos))
 
+    // The version comes from the VM's own system, read with its platform just before it registers, after whatever a
+    // login profile prints; the route's guess never decides it.
+    @Test func aWarmRunnerRegistersWithTheVersionItsVMSays() async throws {
+        for (uname, labels) in [
+            ("Last login: today\nversion=27.1\nDarwin\narm64\n", ["self-hosted", "macOS", "ARM64", "sand", "macos-xcode", "macos-27", "xcode"]),
+            ("version=\nDarwin\narm64\n", ["self-hosted", "macOS", "ARM64", "sand", "macos-xcode", "xcode"]),
+        ] {
+            let api = RecordingGitHubAPI()
+            answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+            let routeLabels = RunnerLabels(typeName: "macos-xcode", changes: [LabelChange(add: ["xcode"])], routeFacts: .route(guest: .macos))
+            let observer = LabelObserver()
+            let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: .jit, labels: routeLabels, observer: observer, uname: uname)
+
+            try await fixture.runner.run()
+
+            let request = try #require(api.requests.first { $0.url?.path == "/orgs/org/actions/runners/generate-jitconfig" })
+            #expect(try jitConfigBody(request)["labels"] as? [String] == labels)
+            #expect(observer.registered == [labels])
+        }
+    }
+
+    @Test func aTokenRunnerRegistersWithTheVersionItsVMSays() async throws {
+        let api = RecordingGitHubAPI()
+        answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
+        api.on("GET", "https://api.github.com/orgs/org/actions/runners") { _ in (200, #"{"runners":[]}"#) }
+        let routeLabels = RunnerLabels(typeName: "macos-xcode", changes: [LabelChange(add: ["xcode"])], routeFacts: .route(guest: .macos))
+        let fixture = try makeGitHubRunner(host: FakeVMHost(vmName: "slot"), api: api, registration: .token, labels: routeLabels, uname: "version=27.1\nDarwin\narm64\n")
+
+        try await fixture.runner.run()
+
+        let configure = try #require(fixture.commands.commands.first { $0.contains("actions-runner/config.sh") })
+        #expect(configure.hasSuffix(" --no-default-labels --labels 'self-hosted,macOS,ARM64,sand,macos-xcode,macos-27,xcode'"))
+    }
+
     @Test func aJustInTimeRunnerLeavesOutARemovedLabel() async throws {
         let api = RecordingGitHubAPI()
         answerGitHubRun(api, encodedJITConfig: encodedJITConfig)
@@ -615,6 +650,22 @@ private func answerGitHubRun(_ api: RecordingGitHubAPI, encodedJITConfig: String
 
         let configure = try #require(fixture.commands.commands.first { $0.contains("actions-runner/config.sh") })
         #expect(configure.hasSuffix(" --ephemeral --unattended --replace --no-default-labels --labels 'macOS,ARM64,sand,macos-xcode,xcode'"))
+    }
+}
+
+/// Notes the labels each warm runner registered with, which the scheduler counts against a job's.
+private final class LabelObserver: RunnerObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var lists: [[String]] = []
+
+    var registered: [[String]] {
+        lock.withLock { lists }
+    }
+
+    func warmRunner(_ vm: String, didEnter phase: WarmPhase) async {}
+
+    func warmRunner(_ vm: String, registeredWith labels: [String]) async {
+        lock.withLock { lists.append(labels) }
     }
 }
 
