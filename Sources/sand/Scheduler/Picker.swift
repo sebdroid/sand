@@ -157,6 +157,9 @@ struct PickerRunner: Sendable, Equatable {
     // When the runner began its VM: an on-demand runner when it was chosen, a warm one when it reported booting.
     let startedAt: ContinuousClock.Instant
     var take: JobTake? = nil
+    // What the runner registered with, nil before it registers. A VM of an older copy of the route's image carries that
+    // copy's version label, and GitHub gives it no job that asks for another.
+    var labels: [String]? = nil
     // The memory and cores the runner's VM holds in the ledger.
     var memoryMb: Int = 0
     var cores: Int = 0
@@ -314,6 +317,9 @@ struct PickerDecision: Sendable, Equatable {
     var wantLinuxPlace: [QueuedJob] = []
     // The jobs of either platform this pass left waiting for memory or cores, which a builder of either holds.
     var waitingForBudget: [QueuedJob] = []
+    // The images on this Mac of served on-demand routes whose version label a job waits for, oldest job first, for a
+    // system check boot once the Mac is idle.
+    var versionWaits: [String] = []
 }
 
 // Which on-demand VMs to boot and stop, and why every other queued job waits. Pure, so a table of inputs tests it.
@@ -351,6 +357,7 @@ enum Picker {
         decision.waitingForMacOSSlot = waitingForMacOSSlot
         decision.wantLinuxPlace = wantLinuxPlace
         decision.waitingForBudget = waitingForBudget
+        decision.versionWaits = pass.versionWaits
         return decision
     }
 }
@@ -423,6 +430,7 @@ private struct PickerPass {
     var imageWaits: [PickerDecision.ImageWait] = []
     // The images of served on-demand routes whose OS label an unmatched job waits for.
     var labelWaits: [PickerDecision.ImageWait] = []
+    var versionWaits: [String] = []
 
     init(_ input: PickerInput) {
         self.input = input
@@ -521,16 +529,23 @@ private struct PickerPass {
         guard let warm = waited.first(where: { routes[$0.index]?.served == true }) else {
             return "route \(first.title) is not served on this Mac (--only)"
         }
+        guard warm.kind.waitsForPull else {
+            return "route \(warm.title) has no on-demand VMs; it waits for its warm runner, which reads the system \(warm.image) runs as it boots"
+        }
         return "route \(warm.title) has no on-demand VMs; it waits for its warm runner, which pulls \(warm.image) as it boots"
     }
 
+    // An image that is not on this Mac is pulled first; one whose version a job waits for is booted once for its system.
     private mutating func waitForImages(_ job: PickerJob, _ waited: [ImageWaitRoute]) {
         for wait in waited {
-            guard let route = routes[wait.index], route.served, route.onDemand, !route.imageReady,
-                  !labelWaits.contains(where: { $0.image == route.image }) else {
+            guard let route = routes[wait.index], route.served, route.onDemand else {
                 continue
             }
-            labelWaits.append(.init(image: route.image, jobID: job.job.id))
+            if !route.imageReady, !labelWaits.contains(where: { $0.image == route.image }) {
+                labelWaits.append(.init(image: route.image, jobID: job.job.id))
+            } else if route.imageReady, wait.kind != .guest, !versionWaits.contains(route.image) {
+                versionWaits.append(route.image)
+            }
         }
     }
 
@@ -819,7 +834,13 @@ private struct PickerPass {
         guard let scope = Self.scope(of: job) else {
             return false
         }
-        return job.servingRoutes.contains(runner.routeIndex) && runner.scope?.lowercased == scope.lowercased
+        guard job.servingRoutes.contains(runner.routeIndex), runner.scope?.lowercased == scope.lowercased else {
+            return false
+        }
+        return runner.labels.map { labels in
+            let carried = Set(labels.map { $0.lowercased() })
+            return job.job.labels.allSatisfy { !VersionLabel.couldBe($0, guest: nil) || carried.contains($0.lowercased()) }
+        } ?? true
     }
 
     // A job held for a waited route still has a scope that runners of the routes taking it now serve.

@@ -18,6 +18,8 @@ struct BootAttachments: Sendable, Equatable {
     var toolCaches: [ToolCacheDisk.Attached] = []
     var builderDisk: String?
     var suspendable = false
+    // The facts key of the image as it was cloned: a pull that lands while the VM boots must not get its system.
+    var imageKey: String?
 
     var hasDisk: Bool {
         !toolCaches.isEmpty || builderDisk != nil
@@ -167,6 +169,7 @@ struct VMLifecycle: Sendable {
             throw error
         }
         cloned = true
+        let clonedKey = imageKey
         runnerCache.trees?.record(vm: name)
         await coordinator.activate(name: name, started: false)
         do {
@@ -175,12 +178,12 @@ struct VMLifecycle: Sendable {
             await coordinator.cleanup(reason: "apply VM config failed")
             throw TartSizeRefusal(error) ?? error
         }
-        let disks = toolCache.prepare(vm: name, config: vm, facts: imageKey.flatMap { runnerCache.facts?.load($0) }, logger: logger)
+        let disks = toolCache.prepare(vm: name, config: vm, facts: clonedKey.flatMap { runnerCache.facts?.load($0) }, logger: logger)
         if Task.isCancelled {
             await coordinator.cleanup(reason: "cancelled before boot")
             throw CancellationError()
         }
-        return BootAttachments(mounts: directoryMounts, toolCaches: disks)
+        return BootAttachments(mounts: directoryMounts, toolCaches: disks, imageKey: clonedKey)
     }
 
     func boot(name: String, attachments: BootAttachments) async throws -> BootOutcome {
@@ -249,7 +252,7 @@ struct VMLifecycle: Sendable {
     private func outcome(_ started: TartStart, name: String, attachments: BootAttachments) async -> BootOutcome {
         switch started {
         case let .ready(tartRun, ip, ssh):
-            await readFacts(name: name, ssh: ssh)
+            await readFacts(name: name, key: attachments.imageKey ?? imageKey, ssh: ssh)
             if !attachments.toolCaches.isEmpty {
                 toolCache.refusals.clearSuspects(attachments.toolCaches)
                 // Only macOS stops growing its own disk when another disk is attached.
@@ -687,13 +690,14 @@ struct VMLifecycle: Sendable {
     }
 
     // Never fails the boot: what the guest says only informs later boots of the image.
-    private func readFacts(name: String, ssh: SSHClient) async {
-        guard let store = runnerCache.facts, let key = imageKey else {
+    private func readFacts(name: String, key: String?, ssh: SSHClient) async {
+        guard let store = runnerCache.facts, let key else {
             return
         }
         do {
             let output = try await execWithRetry(command: ImageFacts.stepCommand, ssh: ssh, stage: "system check")?.stdout ?? ""
             let facts = store.update(key) { $0.read(stepOutput: output) }
+            store.recordSystem(source: config.vm.source, facts: facts)
             logger.debug("VM \(name) system check: \(facts.macOS.map { "macOS \($0)" } ?? facts.os ?? "unknown"), sudo \(facts.sudo.map { $0 ? "yes" : "no" } ?? "unknown")")
         } catch {
             logger.debug("VM \(name) system check failed: \(String(describing: error))")
@@ -701,16 +705,16 @@ struct VMLifecycle: Sendable {
     }
 
     func installRunner(name: String, ssh: SSHClient, share: RunnerShare? = nil) async throws -> RunnerInstall {
-        let platform = try await resolveRunnerPlatform(ssh: ssh)
+        let (platform, system) = try await resolveRunnerSystem(ssh: ssh)
         if config.vm.runnerCache == .off {
             try await downloadInGuest(name: name, platform: platform, ssh: ssh)
-            return RunnerInstall(platform: platform, assembled: true)
+            return RunnerInstall(platform: platform, system: system, assembled: true)
         }
         if let share {
             if share.platform != platform {
                 logger.warning("runner cache: the share holds the \(share.platform) runner but the guest is \(platform); copying the runner in instead")
             } else if try await assembleFromShare(share, ssh: ssh) {
-                return RunnerInstall(platform: platform, assembled: true)
+                return RunnerInstall(platform: platform, system: system, assembled: true)
             }
         }
         try ensureDirectoryExists(runnerCacheDirectory)
@@ -722,7 +726,7 @@ struct VMLifecycle: Sendable {
             throw error
         }
         _ = try await ssh.copy(localPath: tarball.path, remotePath: GitHubProvisioner.tarballRemotePath)
-        return RunnerInstall(platform: platform, assembled: false)
+        return RunnerInstall(platform: platform, system: system, assembled: false)
     }
 
     private var runnerCacheDirectory: String {
@@ -1199,12 +1203,16 @@ struct VMLifecycle: Sendable {
         )
     }
 
-    private func resolveRunnerPlatform(ssh: SSHClient) async throws -> String {
-        let output = try await execWithRetry(command: "uname -s; uname -m", ssh: ssh, stage: "runner platform")?.stdout ?? ""
+    // The VM's own system, read in the command that reads its platform, so a runner registers with the version label
+    // of the system it runs, whatever its route assumed.
+    static let runnerSystemCommand = "\(ImageFacts.versionCommand); uname -s; uname -m"
+
+    private func resolveRunnerSystem(ssh: SSHClient) async throws -> (platform: String, system: String?) {
+        let output = try await execWithRetry(command: Self.runnerSystemCommand, ssh: ssh, stage: "runner platform")?.stdout ?? ""
         guard let platform = Runner.runnerPlatform(unameOutput: output) else {
             throw Runner.RunnerError.unsupportedRunnerPlatform(output)
         }
-        return platform
+        return (platform, ImageFacts.version(in: output))
     }
 
     private func waitForSSH(ssh: SSHClient, name vmName: String) async -> SSHWait {

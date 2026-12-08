@@ -109,6 +109,7 @@ extension GitHubDemandClient {
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
+        version: @escaping RouteVersionReader = { _, _ in .known(nil) },
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock
@@ -121,6 +122,7 @@ extension GitHubDemandClient {
                 auth: auth(credential(for: key, config: config)),
                 guest: guest,
                 notPulled: notPulled,
+                version: version,
                 credentials: credentials,
                 holds: holds,
                 clock: clock
@@ -157,6 +159,7 @@ actor GitHubDemandClient {
     private let log: (@Sendable (LogLevel, String) -> Void)?
     private let guest: @Sendable (Config.VM) -> GuestOS?
     private let notPulled: @Sendable (Config.VM) -> Bool
+    private let version: RouteVersionReader
     private var currentRoutes: [DemandRoute]
 
     private var memories: [Int: InstallationMemory] = [:]
@@ -186,6 +189,7 @@ actor GitHubDemandClient {
         auth: GitHubAuthenticating,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
+        version: @escaping RouteVersionReader = { _, _ in .known(nil) },
         credentials: GitHubCredentialCache,
         holds: GitHubHolds,
         clock: DemandClock,
@@ -200,11 +204,12 @@ actor GitHubDemandClient {
         let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? fallback
         let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? topLevel
         pollInterval = .seconds(shortest)
-        let routes = DemandRoute.routes(config: config, entries: entries, guest: guest, notPulled: notPulled)
+        let routes = DemandRoute.routes(config: config, entries: entries, guest: guest, notPulled: notPulled, version: version)
         self.routes = routes
         currentRoutes = routes
         self.guest = guest
         self.notPulled = notPulled
+        self.version = version
         listedRepositories = Set(servers.flatMap { $0.repositories.map { $0.lowercased() } })
         organizationTargets = Self.unique(servers.flatMap { $0.organizations.map { $0.lowercased() } })
         repositoryTargets = Self.unique(servers.flatMap { $0.repositories.map { $0.lowercased() } })
@@ -315,7 +320,7 @@ actor GitHubDemandClient {
 
     private func runPoll(pollsLeft: Int?) async -> DemandSnapshot {
         let started = clock.instant()
-        currentRoutes = Self.refreshed(routes, guest: guest, notPulled: notPulled)
+        currentRoutes = Self.refreshed(routes, guest: guest, notPulled: notPulled, version: version)
         let targets = self.targets
         var resolved: [Int: Result<Int, DemandFailure>] = [:]
         var silent = false
@@ -1026,9 +1031,13 @@ actor GitHubDemandClient {
     }
 
     // Each image or local VM is read once, however many routes, entries or targets share it.
-    static func refreshed(_ routes: [DemandRoute], guest: (Config.VM) -> GuestOS?, notPulled: (Config.VM) -> Bool) -> [DemandRoute] {
+    static func refreshed(
+        _ routes: [DemandRoute], guest: (Config.VM) -> GuestOS?, notPulled: (Config.VM) -> Bool,
+        version: (Config.VM, GuestOS?) -> RouteVersion = { _, _ in .known(nil) }
+    ) -> [DemandRoute] {
         var guests: [String: GuestOS?] = [:]
         var missing: [String: Bool] = [:]
+        var versions: [String: RouteVersion] = [:]
         let key = { (vm: Config.VM) in "\(vm.source.type.rawValue) \(vm.source.resolvedSource)" }
         return routes.map { route in
             route.refreshed(
@@ -1049,6 +1058,15 @@ actor GitHubDemandClient {
                     }
                     let read = notPulled(vm)
                     missing[key(vm)] = read
+                    return read
+                },
+                version: { vm, guest in
+                    let at = "\(key(vm)) \(guest?.rawValue ?? "-")"
+                    if let known = versions[at] {
+                        return known
+                    }
+                    let read = version(vm, guest)
+                    versions[at] = read
                     return read
                 }
             )

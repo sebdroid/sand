@@ -11,6 +11,11 @@ enum WarmPhase: Sendable, Equatable {
 
 protocol RunnerObserver: Sendable {
     func warmRunner(_ vm: String, didEnter phase: WarmPhase) async
+    func warmRunner(_ vm: String, registeredWith labels: [String]) async
+}
+
+extension RunnerObserver {
+    func warmRunner(_ vm: String, registeredWith labels: [String]) async {}
 }
 
 enum IterationOutcome: Sendable, Equatable {
@@ -653,7 +658,7 @@ struct Runner: Sendable {
                 // Separate calls, so that each failure counts by its stage: unpacking the runner, the token path's
                 // registration in config.sh, and run.sh. Only config.sh is given the token.
                 var steps: [(stage: WarmAttempt.Stage, commands: [String], input: CommandInput?)] = install.assembled ? [] : [(.installRunner, provisioner.extractCommands, nil)]
-                let labels = githubConfig.labels.resolved(RunnerFacts(platform: install.platform))
+                let labels = githubConfig.labels.resolved(RunnerFacts(platform: install.platform, system: install.system))
                 let secret: String
                 var idLookup: Task<Void, Never>?
                 if let registrationToken {
@@ -693,6 +698,7 @@ struct Runner: Sendable {
                     await drain?.registered(name: runnerName, id: runner.id)
                 }
                 await hostDisk?.settle(vmName)
+                await observer?.warmRunner(vmName, registeredWith: labels)
                 await report(.started(runnerName: runnerName))
                 var listening: (@Sendable () async -> Void)?
                 if idLookup != nil {

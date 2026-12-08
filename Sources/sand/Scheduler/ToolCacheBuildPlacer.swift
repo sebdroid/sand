@@ -26,6 +26,7 @@ actor ToolCacheBuildPlacer: RunnerObserver {
         var waitingForBudget: [QueuedJob] = []
         var linuxStalePoll: String? = nil
         var linuxBooting: [String] = []
+        var versionFacts: [String] = []
 
         func jobs(_ guest: GuestOS) -> [QueuedJob] {
             guest == .linux ? linuxJobs : jobs
@@ -362,7 +363,11 @@ actor ToolCacheBuildPlacer: RunnerObserver {
     // holds back the rest of that platform in this pass, and lets the other try.
     private func start(_ verdicts: [GuestOS: ToolCacheIdle.Verdict], demand: Demand, now: ContinuousClock.Instant) async {
         await builds.endLongSuspensions()
-        let facts = await builds.factsWanted
+        let waitedFor = ConfigValidator.unique(demand.versionFacts).compactMap { image in bases.first { $0.config.vm.source.resolvedSource == image }?.config.vm.source }
+        var facts = await builds.factsWanted
+        for source in await builds.versionFactsWanted(waitedFor) where !facts.contains(where: { $0.resolvedSource == source.resolvedSource }) {
+            facts.append(source)
+        }
         let ready = await builds.readyImages
         guard !facts.isEmpty || !ready.isEmpty else {
             said = [:]

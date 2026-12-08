@@ -19,6 +19,7 @@ enum DoctorJobs {
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
+        version: @escaping RouteVersionReader = { _, _ in .known(nil) },
         clock: DemandClock,
         stateDirectory: URL? = nil,
         memory: (host: HostFacts, detector: GuestOSDetector)? = nil
@@ -26,7 +27,9 @@ enum DoctorJobs {
         guard let config, !configIssues.contains(where: { $0.severity == .error }) else {
             return ([skippedLine], [])
         }
-        return await run(config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, clock: clock, stateDirectory: stateDirectory, memory: memory)
+        return await run(
+            config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, version: version, clock: clock, stateDirectory: stateDirectory, memory: memory
+        )
     }
 
     static func run(
@@ -35,6 +38,7 @@ enum DoctorJobs {
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         notPulled: @escaping @Sendable (Config.VM) -> Bool = { _ in false },
+        version: @escaping RouteVersionReader = { _, _ in .known(nil) },
         clock: DemandClock,
         stateDirectory: URL? = nil,
         isRunning: (Int32) -> Bool = DoctorJobs.isRunning,
@@ -47,7 +51,10 @@ enum DoctorJobs {
         }
         let parks = stateDirectory.map { DoctorParks(stateDirectory: $0, isRunning: isRunning, now: clock.date()) }
         var report = Report()
-        await checkJobs(config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, clock: clock, saved: saved, memory: held, parks: parks, report: &report)
+        await checkJobs(
+            config: config, session: session, auth: auth, guest: guest, notPulled: notPulled, version: version, clock: clock, saved: saved, memory: held, parks: parks,
+            report: &report
+        )
         if let saved, let stateDirectory {
             describe(saved, path: OnDemandStateStore.fileURL(directory: stateDirectory).path, now: clock.date(), memory: held, report: &report)
         }
@@ -60,6 +67,7 @@ enum DoctorJobs {
         auth: (Config.GitHubServer) throws -> GitHubAuthenticating,
         guest: @escaping @Sendable (Config.VM) -> GuestOS?,
         notPulled: @escaping @Sendable (Config.VM) -> Bool,
+        version: @escaping RouteVersionReader,
         clock: DemandClock,
         saved: SavedState?,
         memory: SavedMemory?,
@@ -101,6 +109,7 @@ enum DoctorJobs {
                     auth: try auth(GitHubDemandClient.credential(for: key, config: config)),
                     guest: guest,
                     notPulled: notPulled,
+                    version: version,
                     credentials: GitHubCredentialCache(now: clock.date),
                     holds: GitHubHolds(clock: clock),
                     clock: clock
@@ -382,6 +391,55 @@ enum DoctorJobs {
         }
     }
 
+    private static func waitsForPull(_ routes: [ImageWaitRoute], held: Bool) -> String {
+        let one = routes.count == 1
+        let titles = ConfigValidator.prose(routes.map(\.title))
+        let images = ConfigValidator.unique(routes.map(\.image))
+        let learns = held
+            ? "\(titles) \(one ? "comes" : "come") first for this job, and sand learns whether \(one ? "it runs" : "they run")"
+            : "sand learns whether \(titles) \(one ? "runs" : "run")"
+        let from = images.count == 1
+            ? "\(one ? "its" : "their") image, \(images[0]), which is not pulled yet. sand run pulls it"
+            : "their images, \(ConfigValidator.prose(images)), which are not pulled yet. sand run pulls them"
+        // vm.guest saves only the wait for the guest: a job that also asks for the version still waits for a VM to say it.
+        let guestOnly = routes.filter { $0.kind == .guest }
+        let version = guestOnly.count == routes.count ? "" : ", then reads which system \(one ? "it runs" : "they run") once a VM of \(images.count == 1 ? "it" : "each") boots"
+        let avoids = guestOnly.isEmpty ? "" : "; vm.guest on \(ConfigValidator.prose(ConfigValidator.unique(guestOnly.map(\.typeName)))) avoids the wait"
+        return "\(learns) macOS or Linux from \(from) before other images and logs why if a pull is refused\(version)\(avoids)"
+    }
+
+    // Only a route that boots on demand gets a system check boot.
+    private static func checkBoot(_ routes: [ImageWaitRoute], each: Bool) -> String {
+        guard routes.contains(where: \.onDemand) else {
+            return ""
+        }
+        return ", or with a short system check boot\(each && routes.allSatisfy(\.onDemand) ? " of each" : "") once this Mac is not busy"
+    }
+
+    private static func waitsForVersion(_ routes: [ImageWaitRoute]) -> String {
+        let one = routes.count == 1
+        let images = ConfigValidator.unique(routes.map(\.image))
+        let image = images.count == 1
+            ? "a VM of \(one ? "its" : "their") image, \(images[0]), boots"
+            : "a VM of each of their images, \(ConfigValidator.prose(images)), boots"
+        return "sand learns which system \(ConfigValidator.prose(routes.map(\.title))) \(one ? "runs" : "run") when \(image)\(checkBoot(routes, each: images.count > 1))"
+    }
+
+    private static func waitsForNewCopy(_ routes: [ImageWaitRoute]) -> String {
+        let one = routes.count == 1
+        let carried = ConfigValidator.unique(routes.compactMap { route -> String? in
+            guard case .pulledAgain(let label) = route.kind else {
+                return nil
+            }
+            return label
+        })
+        let images = ConfigValidator.unique(routes.map(\.image))
+        let image = images.count == 1
+            ? "\(one ? "its" : "their") image, \(images[0]), was pulled again, and sand learns which system the new copy runs"
+            : "their images, \(ConfigValidator.prose(images)), were pulled again, and sand learns which system each new copy runs"
+        return "\(ConfigValidator.prose(routes.map(\.title))) \(one ? "carries" : "carry") \(ConfigValidator.prose(carried)) from before \(image) when a VM of it boots\(checkBoot(routes, each: false))"
+    }
+
     static func describe(_ reason: UnmatchedReason) -> String {
         switch reason {
         case .noLabels:
@@ -391,17 +449,16 @@ enum DoctorJobs {
         case .noRouteWithLabels(let labels):
             return "no route here has all of \(labels.joined(separator: ", "))"
         case .waitingForImage(let labels, let routes, let held):
-            let one = routes.count == 1
-            let titles = ConfigValidator.prose(routes.map(\.title))
-            let images = ConfigValidator.unique(routes.map(\.image))
-            let learns = held == nil
-                ? "no route here has all of \(labels.joined(separator: ", ")) yet: sand learns whether \(titles) \(one ? "runs" : "run")"
-                : "\(titles) \(one ? "comes" : "come") first for this job, and sand learns whether \(one ? "it runs" : "they run")"
-            let from = images.count == 1
-                ? "\(one ? "its" : "their") image, \(images[0]), which is not pulled yet. sand run pulls it"
-                : "their images, \(ConfigValidator.prose(images)), which are not pulled yet. sand run pulls them"
-            let types = ConfigValidator.prose(ConfigValidator.unique(routes.map(\.typeName)))
-            return "\(learns) macOS or Linux from \(from) before other images and logs why if a pull is refused; vm.guest on \(types) avoids the wait"
+            let guests = routes.filter(\.kind.waitsForPull)
+            let versions = routes.filter { $0.kind == .version }
+            let again = routes.filter { !$0.kind.waitsForPull && $0.kind != .version }
+            let clauses = [
+                guests.isEmpty ? nil : waitsForPull(guests, held: held != nil),
+                versions.isEmpty ? nil : waitsForVersion(versions),
+                again.isEmpty ? nil : waitsForNewCopy(again),
+            ].compactMap { $0 }
+            let start = held != nil && guests.count == routes.count ? "" : "no route here has all of \(labels.joined(separator: ", ")) yet: "
+            return start + clauses.joined(separator: "; ")
         case .groupDenies(let group, let reason):
             return "runner group \(group) does not take it (\(reason))"
         case .groupUnknown(let group, let reason):

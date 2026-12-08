@@ -488,6 +488,60 @@ struct ToolCacheIdleTests {
         await placed.builds.cancelAll(reason: "the stop")
     }
 
+    // With no cache to build, a queued job that waits for an image's version label still gets a system check boot of that
+    // image: in a pass where the Mac is idle, not again for the same copy within the hour, and at once for a new copy.
+    @Test func aJobWaitingForAVersionGetsASystemCheckBootOfItsImage() async throws {
+        let rig = try CycleRig()
+        try rig.serve(rig.golden, macOS: nil)
+        rig.host.onExec("os=%s") { _ in succeeded("os=Darwin\nversion=27.1\nsudo=yes\n") }
+        let builds = ToolCacheBuilds(targets: [], environment: rig.environment(), root: rig.root)
+        let placed = PlacerRig(rig, builds: builds)
+        await builds.start()
+        #expect(await builds.factsWanted.isEmpty)
+        let checked = "system check boot of image golden: macOS 27.1, sudo yes ("
+
+        await placed.pass(.init(jobs: [job(1)], versionFacts: ["golden"]))
+        #expect(rig.host.callCount("tart clone") == 0)
+        #expect(rig.lines.count("system check boot of image golden waits: a queued job of ios/app (self-hosted, macos-27) could take the place") == 1)
+
+        await placed.pass(.init(versionFacts: ["golden"]))
+        try await waitUntil("the system check boot") { rig.lines.count(checked) == 1 }
+        try await waitUntil("its slot back") { await placed.slots.holders().isEmpty }
+
+        await placed.pass(after: .seconds(60), .init(versionFacts: ["golden"]))
+        #expect(rig.host.callCount("tart clone") == 1)
+
+        let config = rig.tartHome.appendingPathComponent("vms/golden/config.json")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_900_000_000)], ofItemAtPath: config.path)
+        await placed.pass(after: .seconds(60), .init(versionFacts: ["golden"]))
+        try await waitUntil("the system check boot of the new copy") { rig.lines.count(checked) == 2 }
+        try await waitUntil("its slot back") { await placed.slots.holders().isEmpty }
+        await placed.builds.cancelAll(reason: "the stop")
+    }
+
+    // A route's version can go unread at any time while sand runs, so sand run keeps the builds that give it a system
+    // check boot even with no cache to build, unless the config switches the version label off.
+    @Test func runSetupKeepsTheBuildsForVersionLabelsWithNoCacheToBuild() throws {
+        let rig = try CycleRig()
+        try rig.serve(rig.golden, macOS: "27.1")
+        let key = try writeTempFile(contents: "key", suffix: ".pem").path
+        let builds = { (labels: String) throws -> ToolCacheBuilds? in
+            let config = try Config.load(path: writeTempFile(contents: """
+            runnerTypes:
+              - { name: mac, vm: { source: { type: local, name: golden }, guest: macos, toolCaches: [] }\(labels) }
+            github:
+              - { name: work, appId: 1, privateKeyPath: \(key), organizations: [acme] }
+            """).path)
+            return RunSetup.makeToolCacheBuilds(
+                config: config, only: [], guest: { $0.guestOverride }, keys: GitHubAppKeys(), credentials: GitHubCredentialCache(), environment: rig.environment(),
+                stateDirectory: rig.root.deletingLastPathComponent(), host: HostFacts(physicalMb: 65_536, cores: 16)
+            )
+        }
+
+        #expect(try builds("") != nil)
+        #expect(try builds(", labels: { version: false }") == nil)
+    }
+
     // MARK: What the builder takes
 
     @Test func aBuildThatTheDiskCannotHoldWaitsAndSaysSoOnceAnHour() async throws {

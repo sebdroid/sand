@@ -18,6 +18,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
     private var registerGate: (@Sendable () async -> Void)?
     private var deleteGate: (@Sendable () async -> Void)?
     private var names: [String] = []
+    private var labelLists: [[String]] = []
 
     init(log: EventLog) {
         self.log = log
@@ -25,6 +26,10 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
 
     var registeredNames: [String] {
         lock.withLock { names }
+    }
+
+    var registeredLabels: [[String]] {
+        lock.withLock { labelLists }
     }
 
     func onRegister(_ answers: RegisterAnswer...) {
@@ -62,6 +67,7 @@ final class FakeRegistrations: RunnerRegistrations, @unchecked Sendable {
         log.append("register \(name)")
         let gate = lock.withLock { () -> (@Sendable () async -> Void)? in
             names.append(name)
+            labelLists.append(labels)
             return registerGate
         }
         await gate?()

@@ -115,6 +115,8 @@ actor ToolCacheBuilds {
     private let factsPoll: TimeInterval
     // By source: when a facts boot last started, and since when a first build has waited for one.
     private var factsTried: [String: Date] = [:]
+    // By source and the key of the image as it was then, so a pull that brings a new copy gets its own boot at once.
+    private var versionFactsTried: [String: Date] = [:]
     private var factsAwaited: [String: Date] = [:]
     private var factsTask: Task<Void, Never>?
     // The caches no build can reach while this config serves, said at start and again while it holds.
@@ -693,12 +695,29 @@ actor ToolCacheBuilds {
         return wanted
     }
 
+    // The images whose version label a queued job waits for, unless a facts boot of that copy ran within the hour: a VM
+    // of the image that boots for any reason reads its system as well.
+    func versionFactsWanted(_ sources: [Config.VMSource]) -> [Config.VMSource] {
+        guard !draining, !held else {
+            return []
+        }
+        let now = environment.now()
+        return sources.filter { source in
+            versionFactsTried[versionKey(source)].map { now.timeIntervalSince($0) >= Self.factsRetry } ?? true
+        }
+    }
+
+    private func versionKey(_ source: Config.VMSource) -> String {
+        "\(source.resolvedSource) \(ImageFactsStore.key(for: source, detector: environment.guestDetector) ?? "")"
+    }
+
     // Boots a clone of the base's image in a slot the scheduler found free, reads its facts, and deletes it.
     func factsBoot(base: Config.RunnerConfig) async {
         guard !draining else {
             return
         }
         factsTried[base.vm.source.resolvedSource] = environment.now()
+        versionFactsTried[versionKey(base.vm.source)] = environment.now()
         factsAwaited[base.vm.source.resolvedSource] = nil
         let boot = ImageFactsBoot(environment: environment, root: root)
         let task = Task<Void, Never> {
@@ -1507,6 +1526,25 @@ extension ToolCacheBuilds {
     }
 
     typealias VMEntry = (vm: Config.VM, github: Config.Provisioner.GitHub?)
+
+    // The images of served routes whose version label sand does not know yet, or knows only from the copy before the
+    // last pull, each once. A route whose labels switch the version off needs none.
+    static func unknownVersions(
+        config: Config, only: [String], guest: (Config.VM) -> GuestOS?, facts: ImageFactsStore?, detector: GuestOSDetector?
+    ) -> [Config.VMSource] {
+        guard let facts, let detector else {
+            return []
+        }
+        let types = config.resolvedRunnerTypes
+        var found: [Config.VMSource] = []
+        for route in config.routes(guest: guest, version: { facts.routeVersion($0, guest: $1, detector: detector) }) where Config.serves(route.name, only: only) {
+            guard route.labels.keepsVersion, !route.version.isRead, let vm = types[route.source.type].vm, !found.contains(where: { $0.resolvedSource == vm.source.resolvedSource }) else {
+                continue
+            }
+            found.append(vm.source)
+        }
+        return found
+    }
 
     // The image a VM of this config clones: macOS for a macOS guest, and for a Linux guest the Ubuntu its image's facts
     // name, once they say it has passwordless sudo, which mounting a clone needs. nil until then.

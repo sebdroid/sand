@@ -19,7 +19,12 @@ enum JobRouting {
         guard !covering.isEmpty else {
             return .unmatched(.notATarget)
         }
-        let candidates = covering.filter { hasEveryLabel(of: job, route: $0) }.sorted(by: isPreferred)
+        // A route that takes the job by the labels the config gives it comes before one that takes it only by its
+        // version label, so a job that asks for a type named like a version stays with that type.
+        let candidates = covering.filter { hasEveryLabel(of: job, route: $0) }.sorted { lhs, rhs in
+            let (left, right) = (hasEveryLabel(of: job, in: lhs.configLabels ?? lhs.labels), hasEveryLabel(of: job, in: rhs.configLabels ?? rhs.labels))
+            return left == right ? isPreferred(lhs, rhs) : left
+        }
         let access = groupAccess(job, scope: scope, context: context)
         let groups = organization(of: scope).flatMap { context.groups[$0] }
         var taker: DemandRoute?
@@ -93,34 +98,47 @@ enum JobRouting {
         return job.labels.allSatisfy { offered.contains($0.lowercased()) }
     }
 
-    // A route whose OS label waits for its image's pull may take the job once the pull tells its guest. When no route
-    // takes the job now, the job waits for any such route its runner group does not refuse. Otherwise it waits only for
-    // such a route that comes before the one that takes it now, that its group takes, and that took it before sand
-    // waited for pulls, when a guest it could not tell counted as macOS: so a pull never moves a job to another route.
+    // A route whose OS label waits for its image's pull may take the job once the pull tells its guest, and one whose
+    // version label waits for a VM of its image once that VM says its system. When no route takes the job now, the job
+    // waits for any such route its runner group does not refuse. Otherwise it waits only for a route whose OS label
+    // waits, that comes before the one that takes it now, that its group takes, and that took it before sand waited for
+    // pulls, when a guest it could not tell counted as macOS: so a pull never moves a job to another route. A version
+    // never holds back a job that a route takes now.
     private static func waitingForImage(
         _ job: QueuedJob, covering: [DemandRoute], held: RunnerScope?, taker: DemandRoute?, access: (DemandRoute) -> GroupAccess
     ) -> UnmatchedReason? {
-        let waiting = covering.filter { route in
+        let waiting = covering.compactMap { route -> (route: DemandRoute, kind: ImageWaitRoute.Kind)? in
             guard !hasEveryLabel(of: job, route: route) else {
-                return false
+                return nil
             }
             guard let taker else {
                 if case .denied = access(route) {
-                    return false
+                    return nil
                 }
-                return route.oncePulled.values.contains { hasEveryLabel(of: job, in: $0) }
+                return route.wait(for: job.labels).map { (route: route, kind: $0) }
             }
-            return isPreferred(route, taker) && access(route) == .allowed && hasEveryLabel(of: job, in: route.oncePulled[.macos] ?? [])
+            let tookBefore = isPreferred(route, taker) && access(route) == .allowed && hasEveryLabel(of: job, in: route.oncePulled[.macos] ?? [])
+            return tookBefore ? (route: route, kind: .guest) : nil
         }
-        let waited = waiting.sorted(by: isPreferred).compactMap { route in
-            route.image.map { ImageWaitRoute(index: route.index, title: route.title, typeName: route.template.typeName ?? route.title, image: $0) }
+        // As for the routes that take a job now, one that waits only for the guest comes before one that also needs the
+        // version label.
+        let waited = waiting.sorted { lhs, rhs in
+            let (left, right) = (lhs.kind == .guest, rhs.kind == .guest)
+            return left == right ? isPreferred(lhs.route, rhs.route) : left
+        }.compactMap { wait in
+            wait.route.image.map {
+                ImageWaitRoute(
+                    index: wait.route.index, title: wait.route.title, typeName: wait.route.template.typeName ?? wait.route.title, image: $0, kind: wait.kind,
+                    onDemand: wait.route.onDemand
+                )
+            }
         }
         return waited.isEmpty ? nil : .waitingForImage(labels: job.labels, routes: waited, held: held)
     }
 
-    // The labels the config decides count, never the OS label. A type that two entries list on one target ties on
-    // labels and type. The route that boots on demand wins, since the other entry's idle runners still serve the job,
-    // and its busy ones would leave the job waiting.
+    // The labels the config decides count, never the OS or the version label. A type that two entries list on one
+    // target ties on labels and type. The route that boots on demand wins, since the other entry's idle runners still
+    // serve the job, and its busy ones would leave the job waiting.
     private static func isPreferred(_ lhs: DemandRoute, _ rhs: DemandRoute) -> Bool {
         (lhs.preference, lhs.typeIndex, lhs.onDemand ? 0 : 1, lhs.index) < (rhs.preference, rhs.typeIndex, rhs.onDemand ? 0 : 1, rhs.index)
     }

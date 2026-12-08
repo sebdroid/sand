@@ -587,7 +587,7 @@ The App has to be installed on every organization under `organizations`. sand wa
 
 #### Labels
 
-A runner carries `self-hosted`, its OS (`macOS` or `Linux`), its architecture (`ARM64`), `sand` and its type's name, and a job goes to a route whose labels include all of the job's. `labels` changes them in `defaults`, on a `github` entry, on a type and in an `overrides` entry:
+A runner carries `self-hosted`, its OS (`macOS` or `Linux`), its architecture (`ARM64`), `sand`, its type's name and the version of its system (`macos-27`, `ubuntu-24.04` and so on), and a job goes to a route whose labels include all of the job's. `labels` changes them in `defaults`, on a `github` entry, on a type and in an `overrides` entry:
 
 ```yaml
 runnerTypes:
@@ -607,9 +607,11 @@ github:
     organizations: [my-org]
 ```
 
-These runners carry `self-hosted`, `macOS`, `ARM64` and `xcode`. The levels apply in that order, each taking away what its `remove` names and then adding its `add`, so a later level can put back a label an earlier one took away. `remove` takes whole labels, ignoring case, built-in ones included. `name: false` leaves out the type's name, and the most specific level that sets `name` wins; VM names, `--only` and everything else that uses the name stay as they are. `sand validate` refuses a route left with no label. With `registration: token` too, a runner gets exactly these labels, since sand passes them all to `config.sh` with `--no-default-labels`. sand still reads the older `extraLabels` as that level's `add`, as in [sample_extra_labels_config.yml](fixtures/sample_extra_labels_config.yml), and `sand validate` prints the `labels` to write in its place.
+These runners carry `self-hosted`, `macOS`, `ARM64`, the version label, such as `macos-27`, and `xcode`. The levels apply in that order, each taking away what its `remove` names and then adding its `add`, so a later level can put back a label an earlier one took away. `remove` takes whole labels, ignoring case, built-in ones included. `name: false` leaves out the type's name and `version: false` the version label, whatever the version, so a moving image tag needs no change here. The most specific level that sets `name` or `version` wins; VM names, `--only` and everything else that uses the name stay as they are. `sand validate` refuses a route left with no label. With `registration: token` too, a runner gets exactly these labels, since sand passes them all to `config.sh` with `--no-default-labels`. sand still reads the older `extraLabels` as that level's `add`, as in [sample_extra_labels_config.yml](fixtures/sample_extra_labels_config.yml), and `sand validate` prints the `labels` to write in its place.
 
 The OS label comes from `vm.guest`, or from Tart's configuration for the image once it is pulled. Until then the route leaves it out: a job that asks for `macOS` or `Linux` waits, `sand run` pulls that image before others, and `sand validate` and `sand doctor --jobs` say so. A guest sand cannot read for another reason, such as a local VM that is not on this Mac yet, or an image whose configuration sand cannot read, counts as `macOS`, and `sand validate` asks for `vm.guest`.
+
+The version label is `macos-<major>` for macOS, so `macos-27` for 27.1, and `<ID>-<VERSION_ID>` of `/etc/os-release` for Linux, lowercased. A Linux system with no `VERSION_ID` has none. Each runner registers with the version its own VM runs. A route carries the version a VM of its image last said, and after a pull brings a new copy of a moving tag such as `:latest`, it keeps the one it knew until a VM of the new copy boots. A job that asks for a version sand has not read yet, besides other labels of the route, waits until a VM of that image boots, or until the Mac is not busy for a short system check boot; `sand prepare` reads it too, and `sand validate` and `sand doctor --jobs` say when a route waits for it. `sand validate` warns about a type named like another version than its image runs, such as `macos-26` for an image of macOS 27, since its runners carry both. GitHub's own hosted runners carry labels of the same form, such as `ubuntu-24.04`, so a job meant for sand's runners asks for `self-hosted` as well. A job that asks only for a version label, such as `runs-on: ubuntu-24.04`, makes sand boot a VM of a route with that label, and that runner may take it; `labels: { version: false }` keeps sand out of such jobs.
 
 ### Health check
 
@@ -867,7 +869,7 @@ These tables list every key the config takes, one table for each part of the fil
 When a key can be written in more than one place:
 
 - A runner type takes each key it leaves out from `defaults`. A key it sets replaces the one in `defaults` whole, and so does each key of `vm`, so a type's `vm.hardware` with only `ramGb` drops the `cpuCores` of `defaults`.
-- `labels` apply in turn instead: those of `defaults`, then the `github` entry, the type and the `overrides` entry, each taking away its `remove` and then adding its `add`. The most specific `labels.name` wins.
+- `labels` apply in turn instead: those of `defaults`, then the `github` entry, the type and the `overrides` entry, each taking away its `remove` and then adding its `add`. The most specific `labels.name` wins, and so does the most specific `labels.version`.
 - An `overrides` entry's `runnerGroup` wins over the type's, and the type's over the server's. The entry's `registration` wins over the server's, and its `warm` and `idleTimeout` over the type's, for the targets the entry covers. Its `maxRunners` caps the entry, and the type's and the server's still apply. A type's `warm` counts for each organization and repository it reaches, and its `maxRunners` is one cap over all its VMs, so a route that takes the type's `warm` boots on demand only into what that cap leaves once every route's warm VMs are counted.
 - A `github` entry's `pollInterval` wins over the top-level one. Entries on one server with one App share a single read of the queue, at the shortest interval among them.
 - A `script` entry's VMs take their type's `vm`, `preRun`, `postRun`, `healthCheck`, `stopAfter`, `parkAfter` and `parkFor`, but not its labels, caps, `warm` or `runnerGroup`.
@@ -902,6 +904,7 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `labels.add` | `defaults`, `runnerTypes[]` | List of labels | None | Labels the type's runners carry besides the built-in ones. See [Labels](#labels). |
 | `labels.remove` | `defaults`, `runnerTypes[]` | List of whole labels | None | Labels to take away, ignoring case, built-in ones included. |
 | `labels.name` | `defaults`, `runnerTypes[]` | `true` or `false` | `true` | `false` leaves out the label of the type's name. |
+| `labels.version` | `defaults`, `runnerTypes[]` | `true` or `false` | `true` | `false` leaves out the version label, such as `macos-27`, whatever the version is. |
 | `extraLabels` | `defaults`, `runnerTypes[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `maxRunners` | `runnerTypes[]` | Whole number above 0 | No cap | The most VMs of the type at once on this Mac, warm ones included, across every server and target. Without it, the routes that take the type's `warm` boot none on demand. See [On-demand runners](#on-demand-runners). |
 | `warm` | `runnerTypes[]` | Whole number, 0 or more | `0` | VMs kept booted and registered for each organization and repository the type reaches. See [Runner types](#runner-types). |
@@ -967,6 +970,7 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `labels.add` | `github[]` | List of labels | None | Labels the runners of every type offered here carry. See [Labels](#labels). |
 | `labels.remove` | `github[]` | List of whole labels | None | Labels to take away from them, ignoring case, built-in ones included. |
 | `labels.name` | `github[]` | `true` or `false` | `true` | `false` leaves out the label of each type's name. |
+| `labels.version` | `github[]` | `true` or `false` | `true` | `false` leaves out the version label of every type offered here. |
 | `extraLabels` | `github[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `maxRunners` | `github[]` | Whole number above 0 | No cap | The most VMs for this server at once, across types. See [On-demand runners](#on-demand-runners). |
 | `pollInterval` | `github[]` | Interval | The top-level `pollInterval` | The shortest time between two reads of this server's queue. |
@@ -984,6 +988,7 @@ Keys that sand no longer reads are left out. Each is an error that names what re
 | `labels.add` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | Labels the entry's runners carry. See [Labels](#labels). |
 | `labels.remove` | `github[].overrides.<type>`, `github[].overrides[]` | List of whole labels | None | Labels to take away from them, ignoring case, built-in ones included. |
 | `labels.name` | `github[].overrides.<type>`, `github[].overrides[]` | `true` or `false` | `true` | `false` leaves out the label of the type's name. |
+| `labels.version` | `github[].overrides.<type>`, `github[].overrides[]` | `true` or `false` | `true` | `false` leaves out the version label of the entry's runners. |
 | `extraLabels` | `github[].overrides.<type>`, `github[].overrides[]` | List of labels | None | The older form of `labels.add`, deprecated and still read. |
 | `warm` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number, 0 or more | The type's, otherwise `0` | VMs kept booted and registered for each target the entry covers. See [On-demand runners](#on-demand-runners). |
 | `maxRunners` | `github[].overrides.<type>`, `github[].overrides[]` | Whole number above 0, at least the VMs the entry keeps warm | The entry's warm VMs when it sets `warm` above 0. When it takes the type's `warm`, those VMs and what the type's `maxRunners` leaves once every route's warm VMs are counted. Otherwise no cap | The most VMs of the entry at once, warm ones included. |

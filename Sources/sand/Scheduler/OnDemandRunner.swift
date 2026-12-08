@@ -18,12 +18,17 @@ protocol OnDemandRunnerEvents: Sendable {
     func pullRefused(_ refusal: PullRefused) async
     func healthCheckFailed(_ message: String) async
     func registering(name: String) async -> Bool
+    func registering(name: String, labels: [String]) async -> Bool
     func registered(_ answer: RegistrationAnswer) async -> RegistrationNext
     func marker(_ marker: RunnerMarker) async
     func sessionEnded(exitCode: Int32?) async
 }
 
 extension OnDemandRunnerEvents {
+    func registering(name: String, labels: [String]) async -> Bool {
+        await registering(name: name)
+    }
+
     func failedOutsideTheVM(stage: String, error: String) async {
         await failed(stage: stage, error: error)
     }
@@ -116,7 +121,7 @@ struct OnDemandRunner: Sendable {
                     throw error
                 }
             }
-            guard let runner = await register(platform: install.platform) else {
+            guard let runner = await register(install) else {
                 healthCheck?.cancel()
                 return
             }
@@ -138,11 +143,11 @@ struct OnDemandRunner: Sendable {
         }
     }
 
-    private func register(platform: String) async -> JITRunner? {
-        let labels = registration.labels.resolved(RunnerFacts(platform: platform))
+    private func register(_ install: RunnerInstall) async -> JITRunner? {
+        let labels = registration.labels.resolved(RunnerFacts(platform: install.platform, system: install.system))
         while true {
             let name = GitHubProvisioner.uniqueRunnerName(base: registration.nameBase)
-            guard await events.registering(name: name) else {
+            guard await events.registering(name: name, labels: labels) else {
                 return nil
             }
             let answer = await registrations.register(

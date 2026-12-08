@@ -88,6 +88,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         var bootedAt: ContinuousClock.Instant
         var restartingSince: ContinuousClock.Instant?
         var runnerName: String?
+        var labels: [String]?
         var take: JobTake?
     }
 
@@ -390,7 +391,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         let route = tracked.routeIndex.flatMap { routesByIndex[$0] }
         switch report {
         case .phase(let phase):
-            setView(vm, TrackedRunnerView(phase: phase, record: tracked.view.record))
+            setView(vm, TrackedRunnerView(phase: phase, record: tracked.view.record, labels: tracked.view.labels))
             let cost = tracked.idleStopCost
             if phase == .busy || phase == .destroying || phase == .vmGone {
                 runners[vm]?.idleStopCost = nil
@@ -485,6 +486,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             warm.bootedAt = now
             warm.restartingSince = nil
             warm.runnerName = nil
+            warm.labels = nil
         case .started(let runnerName):
             warm.phase = .starting
             warm.since = now
@@ -513,6 +515,10 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             }
         }
         requestStep()
+    }
+
+    func warmRunner(_ vm: String, registeredWith labels: [String]) async {
+        warmRunners[vm]?.labels = labels
     }
 
     // MARK: The picker pass
@@ -654,6 +660,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         demand.waitingForBudget = decision.waitingForBudget
         demand.linuxStalePoll = stale(macOS: false)
         demand.linuxBooting = booting(macOS: false)
+        demand.versionFacts = decision.versionWaits
         await placer.pass(demand)
     }
 
@@ -695,6 +702,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             startedAt: tracked.startedAt,
             take: tracked.take
         )
+        runner.labels = tracked.view.labels
         runner.memoryMb = tracked.memoryMb
         runner.cores = tracked.cores
         return runner
@@ -795,7 +803,7 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
         guard phase != .gone || warm.take.map({ $0.until >= now }) == true else {
             return nil
         }
-        return PickerRunner(
+        var runner = PickerRunner(
             id: warm.info.vm,
             routeIndex: warm.info.routeIndex,
             runnerName: warm.runnerName,
@@ -806,6 +814,8 @@ actor OnDemandScheduler: TrackedRunnerDelegate, RunnerObserver {
             startedAt: startedAt,
             take: warm.take
         )
+        runner.labels = warm.labels
+        return runner
     }
 
     private func pollInterval(route index: Int) -> Duration {

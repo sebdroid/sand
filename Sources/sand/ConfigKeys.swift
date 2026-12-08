@@ -86,7 +86,7 @@ indirect enum ConfigKeys: Sendable {
 
     static let healthCheck = ConfigKeys.map(["command": .value, "interval": .value, "delay": .value])
 
-    static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value])
+    static let labels = ConfigKeys.map(["add": .value, "remove": .value, "name": .value, "version": .value])
 
     private static let sameOnEveryServer = ["vm", "preRun", "postRun", "healthCheck", "parkAfter", "parkFor", "stopAfter", "runnerName"]
 

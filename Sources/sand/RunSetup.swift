@@ -364,6 +364,7 @@ struct RunSetup: Sendable {
                     auth: try DoctorJobs.appAuth(credential, keys: keys),
                     guest: guest,
                     notPulled: { readyImages.notPulled($0, detector: guestDetector) },
+                    version: ImageFactsStore.versionReader(runnerCache.facts, detector: guestDetector),
                     credentials: credentials,
                     holds: holds,
                     clock: .system,
@@ -559,7 +560,12 @@ struct RunSetup: Sendable {
             unknownLinux: { ToolCacheBuilds.unknownLinux(vms: vms, warm: warm, guest: guest, facts: facts, detector: detector) }
         )
         let targets = source.targets()
-        guard !targets.isEmpty || !source.unknownLinux().isEmpty else {
+        // Even with no cache to build: a pull of a new copy, or a new image, can leave a route's version unread at any
+        // time while sand runs, and a queued job that asks for it boots nothing until a system check boot reads it.
+        let readsVersions = ((try? ScheduledRoute.routes(config: config, only: only, guest: guest)) ?? []).contains {
+            $0.served && (mode == .prepare || $0.onDemand) && $0.labels.keepsVersion
+        }
+        guard !targets.isEmpty || !source.unknownLinux().isEmpty || readsVersions else {
             return nil
         }
         return ToolCacheBuilds(targets: targets, source: source, environment: environment, root: ToolCacheGuard.root(stateDirectory: stateDirectory), unbuildable: {

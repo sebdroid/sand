@@ -2,6 +2,7 @@ import Foundation
 
 struct RunnerInstall: Sendable, Equatable {
     let platform: String
+    let system: String?
     let assembled: Bool
 }
 
