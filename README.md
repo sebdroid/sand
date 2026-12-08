@@ -83,7 +83,7 @@ The setup script installs the same release with `--softnet`. To run Softnet runn
 
 ## Quick start
 
-This setup serves macOS jobs for one organization from a Terminal window on the Mac you are using, with a VM that boots when a job asks for it.
+This setup serves macOS jobs for one organization from a Terminal window on the Mac you are using, with a VM that boots when a job asks for it. To run sand at boot instead, read this for its config, run none of its commands, and go on to [A user of its own](#a-user-of-its-own).
 
 First register a GitHub App, install it on your organization and generate a private key. The [GitHub App](#github-app) section has the steps. Your browser downloads the key as a `.pem` file. Set `KEY` to that file's path, then move the key into sand's config folder, which only you can read:
 
@@ -125,6 +125,131 @@ sand run
 ```
 
 sand boots a macOS VM for each queued job in `my-org` that asks for `runs-on: [self-hosted, macos-26]`. A Mac runs at most two macOS VMs at a time, so a third job waits for one of them to finish. sand removes each VM when its job is done. The first job waits while sand pulls the image, which is tens of gigabytes. Press Control-C to stop sand. It lets running jobs finish first, and a second Control-C stops it at once.
+
+## Setup guides
+
+The Quick start runs sand in a Terminal window. To keep it running, set it up in one of these ways:
+
+- [A user of its own](#a-user-of-its-own), then [Start at boot](#start-at-boot): sand starts at boot as an account that only sand uses, whether or not anyone signs in. [docs/headless-mac.md](docs/headless-mac.md) has what comes after: logs, reload, stop, drain, upgrade and uninstall.
+- [Start when you sign in](#start-when-you-sign-in): sand runs as you while you are signed in.
+- [Unattended install](#unattended-install): an EC2 Mac sets itself up from its user data at its first boot.
+
+Two pages add to any of these: a key store for the GitHub App key, which the [Loading the key from a key store](#loading-the-key-from-a-key-store) section sets up, and _Hardening a sand host_, which the warning at the top links.
+
+### A user of its own
+
+sand at boot runs as the run user, a standard account that is only for sand and that nobody signs in as. These steps call it `sand`, with the home `/Users/sand`. For another name, put yours in place of `sand` after `-addUser`, `-u` and `-o`, and in `/Users/sand`.
+
+Tart needs the run user's login keychain unlocked, so the launch script under [Start at boot](#start-at-boot) makes that keychain with an empty password and unlocks it at every start. An account that has ever signed in has a keychain with its own password, which the launch script cannot unlock, so create a new account for sand, never sign in as it, and keep nothing else in its keychain.
+
+If sand has to run as an account that is also used for other things, such as a service account that people or other tools sign in as, do not make it the run user. Use [Start when you sign in](#start-when-you-sign-in) with that account instead, where its own sign-in unlocks its keychain. If the Mac has to start sand by itself after a restart, turn on automatic login for that account, which needs FileVault off.
+
+If the Mac runs GitHub's own runner application, take it out first, as under [Replacing a self-hosted runner](docs/headless-mac.md#replacing-a-self-hosted-runner), and do not make its account the run user. If you ran the Quick start as yourself, stop its `sand run` first, and use `~/.config/sand/github-app.pem` in place of `~/github-app.pem` below.
+
+As your admin account, in Terminal or over SSH, create the run user as a standard user. `sysadminctl` asks for a password, which sand never uses, so it can be one that nobody keeps, and `createhomedir` makes its home folder:
+
+```sh
+sudo sysadminctl -addUser sand -password -
+sudo createhomedir -c -u sand
+```
+
+Make its config folder, which only it can read, and its log folder:
+
+```sh
+sudo -u sand mkdir -p /Users/sand/.config/sand /Users/sand/Library/Logs
+sudo chmod 700 /Users/sand/.config/sand
+```
+
+Register a GitHub App, install it on your organization and generate a private key, as the [GitHub App](#github-app) section says. Put the key in your home on this Mac as `github-app.pem`: with `mv ~/Downloads/my-app.private-key.pem ~/github-app.pem` when this Mac downloaded it, or from another computer with `scp my-app.private-key.pem <you>@<this-mac>:github-app.pem`, which needs Remote Login on under System Settings > General > Sharing. Then move it into the run user's config folder, readable only by the run user:
+
+```sh
+sudo install -m 400 -o sand ~/github-app.pem /Users/sand/.config/sand/ && rm -f ~/github-app.pem
+```
+
+Write the config as the run user, in an editor. Type in the Quick start's config, with your App's client ID in place of `Iv23liExampleClient0` and your organization in place of `my-org`, or for macOS and Linux runners that boot on demand, the config under [Working out a config for a host](docs/sizing.md#working-out-a-config-for-a-host). In that one, put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`. `~/.config/sand/github-app.pem` in the config is the run user's key. If you ran the Quick start, copy its config with `sudo install -m 600 -o sand ~/.config/sand/config.yml /Users/sand/.config/sand/` instead of typing it. Then check the config as the run user:
+
+```sh
+sudo -u sand -H nano /Users/sand/.config/sand/config.yml
+sudo -u sand -H sand validate --config /Users/sand/.config/sand/config.yml
+```
+
+Go on only when the first line that `sand validate` prints starts with `Config is valid`, and no line starts with `- [error]`.
+
+### Start at boot
+
+This starts sand at boot as the run user from [A user of its own](#a-user-of-its-own), with a launchd job that runs a launch script, which unlocks the run user's login keychain and runs `sand run`. If a runner type sets `vm.run.softnet`, install Softnet first, as under [Softnet](#softnet).
+
+Download the launch script and the job's file into your home:
+
+```sh
+cd ~
+curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/sand-launch.sh
+curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/dev.sand.runner.plist
+```
+
+Install the launch script, owned by root:
+
+```sh
+sudo install -d -m 755 -o root -g wheel /usr/local/libexec/sand
+sudo install -m 755 -o root -g wheel ~/sand-launch.sh /usr/local/libexec/sand/
+```
+
+Open the job's file in an editor and put the run user's name, `sand`, in place of every `@USER@`, the one in its first comment too:
+
+```sh
+nano ~/dev.sand.runner.plist
+```
+
+In nano, press Control-W and Control-R, type `@USER@` and press Return, press Control-X so that the prompt says Replace every, type `sand` and press Return, then press Y at each of the seven matches, or retype each place by hand. Check it. The first line must print `0`, the second `sand`, and the third must end in `OK`:
+
+```sh
+grep -c @USER@ ~/dev.sand.runner.plist
+plutil -extract UserName raw ~/dev.sand.runner.plist
+plutil -lint ~/dev.sand.runner.plist
+```
+
+Install the job and start it, now and at every boot:
+
+```sh
+sudo install -m 644 -o root -g wheel ~/dev.sand.runner.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist
+```
+
+Check that it started:
+
+```sh
+sudo launchctl print system/dev.sand.runner | grep -E 'state =|last exit code'
+sudo tail -n 20 /Users/sand/Library/Logs/sand-launchd.log
+sudo grep 'running config' /Users/sand/Library/Logs/sand.log
+```
+
+A healthy job shows `state = running` and `last exit code = (never exited)`, its `sand-launchd.log` is empty or repeats no line, and `sand.log` names the config that sand runs. If the job does not run, launchd tries again every 30 seconds:
+
+- A `@USER@` left in the job's file makes the job load but never start, with the last exit code 78. Take it out with `sudo launchctl bootout system/dev.sand.runner`, fix the file, and run the two lines that install and start it again.
+- `while unlocking the login keychain` at the end of a line in `sand-launchd.log` means the run user has a login keychain that the launch script did not make, as after someone signed in as that user. Take the job out with `sudo launchctl bootout system/dev.sand.runner`, then do [A user of its own](#a-user-of-its-own) and Start at boot again with another name, with `/Users/sand/.config/sand/github-app.pem` in place of `~/github-app.pem`.
+- Otherwise, `sudo tail -n 20 /Users/sand/Library/Logs/sand.log` shows what sand itself says.
+
+Then check the host as the run user:
+
+```sh
+sudo -u sand -H sand doctor --config /Users/sand/.config/sand/config.yml
+```
+
+With no error, it prints a line that starts with `Your system is ready to run sand`. Then remove the two downloaded files:
+
+```sh
+rm ~/sand-launch.sh ~/dev.sand.runner.plist
+```
+
+To try it, run a workflow with a job that asks for `runs-on: [self-hosted, macos-26]`. The first job waits while sand pulls its image, which is tens of gigabytes. If you ran the Quick start as yourself, remove what it left in your home with `rm -rf ~/.config/sand ~/.cache/sand ~/.local/state/sand ~/.tart/cache/OCIs`, the last being where Tart keeps the images it pulled for you. On a Mac that nobody sits at, `sudo pmset -a sleep 0 autorestart 1` keeps it awake and starts it again when power comes back, which `pmset -g` shows, and [A Mac that nobody sits at](docs/headless-mac.md#a-mac-that-nobody-sits-at) has the rest, such as FileVault.
+
+### Start when you sign in
+
+To have sand start when you sign in and stop when you sign out, do Install and the Quick start, then follow [docs/signed-in-mac.md](docs/signed-in-mac.md).
+
+### Unattended install
+
+To set up an EC2 Mac from its user data, read the [GitHub App](#github-app) section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md).
 
 ## Usage
 
@@ -170,19 +295,6 @@ sand keeps its files in the home folder of the user it runs as. That is you in T
 | Logs | The macOS unified log, subsystem `sand`. The launch agent and the launchd job also write `~/Library/Logs/sand.log` and `~/Library/Logs/sand-launchd.log`. |
 
 `XDG_CONFIG_HOME` can move the config folder. _How sand works_ says how under [Finding the config](docs/how-sand-works.md#finding-the-config), and what sand logs when it finds the config.
-
-## Setup guides
-
-Each page adds one thing to what comes before it in its row. Read these pages in order for what you want:
-
-| If you want sand to | Read, in order |
-| --- | --- |
-| Run while a Terminal window is open | Install and Quick start |
-| Start when you sign in and stop when you sign out | Install, Quick start, then [docs/signed-in-mac.md](docs/signed-in-mac.md) |
-| Start at boot as a user of its own, whether or not anyone signs in | Install, the Quick start without its last two commands, then [docs/headless-mac.md](docs/headless-mac.md) |
-| Set up an EC2 Mac from its user data | The GitHub App section, then [First boot on an EC2 Mac](docs/headless-mac.md#first-boot-on-an-ec2-mac), then [docs/ec2-mac.md](docs/ec2-mac.md) |
-
-Two pages add to any of these: a key store for the GitHub App key, which the [Loading the key from a key store](#loading-the-key-from-a-key-store) section sets up, and _Hardening a sand host_, which the warning at the top links.
 
 ## Logs
 
@@ -790,7 +902,7 @@ A Mac that boots more than about 253 VMs a day runs out of addresses for them, s
 
 ## Example files
 
-These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The two plists run once their page's sed line fills them, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
+These files are kept in the repository. The tests check that a page that shows one whole shows it as it is, and the scripts are linked from their pages. The launchd job's plist runs once you put in the run user, the launch agent's once its page's sed line fills it, the wrapper runs as it is, `user-data.sh` once you replace each `REPLACE_ME`, and the configs once you put in your own IDs.
 
 | File | What it is | Used on |
 | --- | --- | --- |
@@ -803,7 +915,7 @@ These files are kept in the repository. The tests check that a page that shows o
 | `fixtures/sample_runner_types_ec2_mac.yml`, `fixtures/sample_runner_types_ec2_mac_key_command.yml` | The EC2 example configs | `docs/ec2-mac.md` |
 | `fixtures/moving-from-runners/` | Each kind of entry of the older form beside the same setup in runner types | `docs/moving-from-runners.md` |
 | `docs/signed-in-mac/dev.sand.agent.plist` | The launch agent | `docs/signed-in-mac.md` |
-| `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | `docs/headless-mac.md` |
+| `docs/ec2-mac/dev.sand.runner.plist`, `docs/ec2-mac/sand-launch.sh` | The launchd job and its wrapper | Start at boot, above, and `docs/headless-mac.md` |
 | `docs/ec2-mac/sand-host-bootstrap.sh` | The setup script | `docs/headless-mac.md` |
 | `docs/ec2-mac/user-data.sh` | User data for an EC2 Mac's first boot | `docs/ec2-mac.md` |
 | `docs/ec2-mac/sand-guest-imds.pf`, `docs/ec2-mac/sand-pf-load.sh`, `docs/ec2-mac/dev.sand.pf-guest-imds.plist` | The block that keeps guests away from instance metadata | `docs/ec2-mac.md` |
@@ -840,3 +952,6 @@ Build sand with `swift build` and run the unit tests with `swift test`. The end-
 | While another version of a formula is linked, Homebrew installs one named after a version without linking it and names the `brew link` command for it, and `brew link` of a formula named after a version unlinks the other versions first | [Homebrew/brew, `formula_installer.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/formula_installer.rb), [`cmd/link.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/cmd/link.rb) and [`unlink.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/unlink.rb) |
 | A sandboxed Homebrew step does not keep the session's App Management right, so macOS refuses it a change inside an app bundle that has run | [Homebrew issue 24367](https://github.com/Homebrew/brew/issues/24367) |
 | The Cirrus Labs Linux images give the `admin` user the password `admin` and passwordless `sudo` | [Cirrus Labs Linux image templates, cloud-init `user-data`](https://github.com/cirruslabs/linux-image-templates/blob/main/cloud-init/user-data.distro-with-admin-group) |
+| `sysadminctl -addUser` takes the password after `-password`, and `-` in its place asks for it at a prompt | The usage text of `sysadminctl` on macOS |
+| Automatic login is unavailable while FileVault is on, and manual login is then required | [Apple, How to log in automatically to a Mac user account](https://support.apple.com/en-us/102316) |
+| Tart keeps the images it pulls from a registry in `~/.tart/cache/OCIs` | [Tart's FAQ, VM location on disk](https://github.com/openai/tart/blob/main/docs/faq.md) |

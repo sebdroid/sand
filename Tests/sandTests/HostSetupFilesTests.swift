@@ -2108,28 +2108,150 @@ struct HostSetupFilesTests {
         #expect(download.contains("\necho \"$FILES_SHA256  SHA256SUMS\" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS && chmod 755 sand-host-bootstrap.sh\n"))
     }
 
-    // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
-    // The README's Install carries the install half of this check.
-    @Test func theHeadlessGuideInstallsNothingAfterAFailedChecksumOrValidation() throws {
-        let blocks = Self.codeBlocks(try Self.guide("headless-mac.md"))
-        let place = try #require(blocks.first { $0.contains("sand validate --config") }).components(separatedBy: "\n")
-        let config = try #require(place.firstIndex { $0.contains("install -m 600 ") })
-        let validate = try #require(place.firstIndex { $0.contains("sand validate --config") })
+    static func readme() throws -> String {
+        try String(contentsOf: directory.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("README.md"), encoding: .utf8)
+    }
 
-        #expect(!blocks.contains { $0.contains("shasum -a 256 -c") })
-        #expect(config < validate && place[config...validate].allSatisfy { $0.hasSuffix(" &&") }, "\(place)")
-        #expect(Self.inOrder(place, [
-            "install -m 600 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/config.yml \"$CONFIG\"",
-            "install -m 400 -o \"$SAND_USER\" -g \"$SAND_GROUP\" ~/.config/sand/github-app.pem \"$SAND_HOME/.config/sand/github-app.pem\"",
-            "sand validate --config", "rm -f ~/.config/sand/config.yml ~/.config/sand/github-app.pem",
-        ]))
+    // A route of the README's Setup guides, up to the next route.
+    static func readmeRoute(_ heading: String) throws -> String {
+        let setup = try #require(try readme().components(separatedBy: "\n## Setup guides\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        return try #require(setup.components(separatedBy: "\n### \(heading)\n").dropFirst().first?.components(separatedBy: "\n### ").first, "no \(heading)")
+    }
+
+    static func commands(_ text: String) -> [String] {
+        codeBlocks(text).filter { $0.hasPrefix("sh\n") }.flatMap { $0.components(separatedBy: "\n").dropFirst().filter { !$0.isEmpty } }
+    }
+
+    // The key and the config go straight into the run user's home: the key moves out of the admin's home in one line
+    // that deletes the admin's copy only once the run user has it, and the config is written and checked as the run
+    // user, in the folder that only the run user can read. Nothing is downloaded with a checksum to type.
+    @Test func theREADMEPutsTheKeyAndConfigStraightIntoTheRunUsersHome() throws {
+        let route = try Self.readmeRoute("A user of its own")
+        let lines = Self.commands(route)
+
+        #expect(!lines.contains { $0.contains("shasum") })
+        #expect(!Self.codeBlocks(try Self.guide("headless-mac.md")).contains { $0.contains("shasum -a 256 -c") })
+        #expect(lines == [
+            "sudo sysadminctl -addUser sand -password -",
+            "sudo createhomedir -c -u sand",
+            "sudo -u sand mkdir -p /Users/sand/.config/sand /Users/sand/Library/Logs",
+            "sudo chmod 700 /Users/sand/.config/sand",
+            "sudo install -m 400 -o sand ~/github-app.pem /Users/sand/.config/sand/ && rm -f ~/github-app.pem",
+            "sudo -u sand -H nano /Users/sand/.config/sand/config.yml",
+            "sudo -u sand -H sand validate --config /Users/sand/.config/sand/config.yml",
+        ], "\(lines)")
+        #expect(route.contains("Go on only when the first line that `sand validate` prints starts with `Config is valid`, and no line starts with `- [error]`."))
+        #expect(route.contains("put in your own `clientId` and `organizations`, leave out `serverUrl` for github.com, and create the group that `runnerGroup` names first, under the organization's **Settings** > **Actions** > **Runner groups**, or leave out `runnerGroup`."))
+        #expect(route.contains("[Replacing a self-hosted runner](docs/headless-mac.md#replacing-a-self-hosted-runner)"))
+        #expect(try #require(route.range(of: "Replacing a self-hosted runner")).lowerBound < (try #require(route.range(of: "```sh\n"))).lowerBound)
+    }
+
+    // The job's file is checked before it is installed, installed as root's, and checked once it has started.
+    @Test func theREADMEChecksTheJobsFileBeforeItInstallsItAndTheJobOnceItStarted() throws {
+        let lines = Self.commands(try Self.readmeRoute("Start at boot"))
+
+        #expect(Self.inOrder(lines, [
+            "curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/sand-launch.sh",
+            "curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/dev.sand.runner.plist",
+            "sudo install -m 755 -o root -g wheel ~/sand-launch.sh /usr/local/libexec/sand/",
+            "nano ~/dev.sand.runner.plist",
+            "grep -c @USER@ ~/dev.sand.runner.plist",
+            "plutil -extract UserName raw ~/dev.sand.runner.plist",
+            "plutil -lint ~/dev.sand.runner.plist",
+            "sudo install -m 644 -o root -g wheel ~/dev.sand.runner.plist /Library/LaunchDaemons/",
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.sand.runner.plist",
+            "sudo launchctl print system/dev.sand.runner | grep -E 'state =|last exit code'",
+            "sudo grep 'running config' /Users/sand/Library/Logs/sand.log",
+            "sudo -u sand -H sand doctor --config /Users/sand/.config/sand/config.yml",
+            "rm ~/sand-launch.sh ~/dev.sand.runner.plist",
+        ]), "\(lines)")
+    }
+
+    // nano's replace-all needs Control-X before the new text, or it replaces one match and stops. A keychain that the
+    // launch script did not make cannot be fixed in place, so the way out takes the job out and starts over with a new
+    // name. A Mac nobody sits at has to stay awake, which the route says without sending the reader to another page.
+    @Test func theREADMEsBootRouteSaysHowToFillTheJobRecoverAndStayAwake() throws {
+        let route = try Self.readmeRoute("Start at boot")
+        let keychain = try #require(route.components(separatedBy: "\n").first { $0.contains("while unlocking the login keychain") })
+
+        #expect(route.contains("In nano, press Control-W and Control-R, type `@USER@` and press Return, press Control-X so that the prompt says Replace every, type `sand` and press Return, then press Y at each of the seven matches, or retype each place by hand."))
+        #expect(Self.inOrder([keychain], ["`sudo launchctl bootout system/dev.sand.runner`", "[A user of its own](#a-user-of-its-own) and Start at boot again with another name"]), "\(keychain)")
+        #expect(route.contains("`sudo pmset -a sleep 0 autorestart 1` keeps it awake and starts it again when power comes back"))
+    }
+
+    // Setup guides follows the Quick start, which still ends with its two commands, and holds the ways to run sand in
+    // the order a reader takes them: the user before the job that runs as it, then the other two routes.
+    @Test func theREADMEsRoutesComeInTheOrderAReaderTakesThem() throws {
+        let readme = try Self.readme()
+        let quickStart = try #require(readme.range(of: "\n## Quick start\n"))
+        let setup = try #require(readme.range(of: "\n## Setup guides\n"))
+        let usage = try #require(readme.range(of: "\n## Usage\n"))
+        let section = String(readme[setup.upperBound..<usage.lowerBound])
+
+        #expect(quickStart.upperBound < setup.lowerBound)
+        #expect(section.components(separatedBy: "\n").filter { $0.hasPrefix("#") } == [
+            "### A user of its own", "### Start at boot", "### Start when you sign in", "### Unattended install",
+        ])
+        #expect(section.components(separatedBy: "\n").filter { $0.hasPrefix("- [") }.map { String($0.prefix { $0 != ":" }) } == [
+            "- [A user of its own](#a-user-of-its-own), then [Start at boot](#start-at-boot)",
+            "- [Start when you sign in](#start-when-you-sign-in)", "- [Unattended install](#unattended-install)",
+        ])
+    }
+
+    // A reader types these commands by hand, so each is one short command, nothing depends on a variable that a new
+    // shell would have lost, also in the commands the prose gives, and the two files come from main without a clone.
+    @Test func theREADMEsBootRouteHasNoShellVariableAndNoClone() throws {
+        let readme = try Self.readme()
+        let routes = try ["A user of its own", "Start at boot"].map { try Self.readmeRoute($0) }
+        let lines = routes.flatMap(Self.commands)
+        let spans = routes.flatMap { route in
+            route.components(separatedBy: "```").enumerated().filter { $0.offset % 2 == 0 }.flatMap { $0.element.matches(of: /`([^`\n]+)`/).map { String($0.1) } }
+        }
+
+        #expect(lines.count > 10)
+        #expect(spans.contains("sudo pmset -a sleep 0 autorestart 1"), "\(spans)")
+        for line in lines + spans {
+            #expect(!line.contains("$") && !line.contains("<<") && line.firstMatch(of: /^[A-Za-z_][A-Za-z0-9_]*=/) == nil, "\(line)")
+        }
+        for line in lines {
+            #expect(line.count <= 100, "\(line)")
+        }
+        #expect(!readme.contains("git clone"))
+    }
+
+    @Test func theREADMEsBootRouteDownloadsOnlyHostFilesThatExist() throws {
+        let lines = Self.commands(try Self.readmeRoute("Start at boot"))
+        let named = lines.flatMap { $0.matches(of: #/docs/ec2-mac/([^\s/]+)/#).map { String($0.1) } }
+
+        #expect(named.sorted() == ["dev.sand.runner.plist", "sand-launch.sh"], "\(named)")
+        for name in named {
+            #expect(FileManager.default.fileExists(atPath: Self.directory.appendingPathComponent(name).path), "\(name)")
+        }
+        #expect(lines.filter { $0.contains("docs/ec2-mac/") }.allSatisfy { $0.hasPrefix("curl -fO https://raw.githubusercontent.com/sebdroid/sand/main/docs/ec2-mac/") })
+    }
+
+    // The headless page's checks are the README's, word for word, so a reader who checks the host later types the same
+    // and reads the same healthy output.
+    @Test func theREADMEsChecksAreTheHeadlessGuidesChecks() throws {
+        let route = try Self.readmeRoute("Start at boot")
+        let readme = Self.commands(route).filter {
+            $0.contains("launchctl print") || $0.contains("sand-launchd.log") || $0.contains("running config") || $0.contains("sand doctor")
+        }
+        let checking = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n## Checking the host\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let healthy = "A healthy job shows `state = running` and `last exit code = (never exited)`, its `sand-launchd.log` is empty or repeats no line, and `sand.log` names the config that sand runs."
+
+        #expect(readme.count == 4, "\(readme)")
+        #expect(readme == Self.commands(checking), "\(Self.commands(checking))")
+        #expect(route.contains(healthy) && checking.contains(healthy))
     }
 
     // The fetch by hand reads the store as fetch_parameter and fetch_secret do, fills @RUNNER_PREFIX@ as
     // fill_runner_prefix does, and gives the files the modes phase_configure gives them, all before sand validate.
-    @Test func theHeadlessGuideFetchesFromAStoreAsTheConfigurePhaseDoes() throws {
+    @Test func theEC2GuideFetchesFromAStoreAsTheConfigurePhaseDoes() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
-        let guide = try Self.guide("headless-mac.md")
+        let page = try Self.guide("ec2-mac.md")
+        let guide = try #require(page.components(separatedBy: "\n### Fetching the config and key by hand\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        #expect(Self.codeBlocks(guide).first?.contains("\nSAND_GROUP=$(id -gn \"$SAND_USER\")\n") == true)
         let block = try #require(Self.codeBlocks(guide).first { $0.contains("aws ssm get-parameter") }).components(separatedBy: "\n")
         let parameter = try #require(bootstrap.body(of: "fetch_parameter").first { $0.contains(" ssm get-parameter ") })
         let secret = try #require(bootstrap.body(of: "fetch_secret").first { $0.contains(" secretsmanager get-secret-value ") })
@@ -2330,14 +2452,13 @@ struct HostSetupFilesTests {
         #expect(plist["StandardErrorPath"] as? String == "\(home)/Library/Logs/sand-launchd.log")
     }
 
-    // The headless guide's one-line sed fills the template in as the setup script does, also for a home outside /Users.
+    // The headless guide's one-line sed fills the downloaded copy in as the setup script does, also for a home outside
+    // /Users.
     @Test func theHeadlessGuidesSedFillsTheTemplateForAnyHome() async throws {
         let guide = try Self.guide("headless-mac.md")
-        let line = try #require(guide.firstMatch(of: #/`(sed [^`]*docs/ec2-mac/dev\.sand\.runner\.plist > ~/dev\.sand\.runner\.plist)`/#)).1
+        let line = try #require(guide.firstMatch(of: #/`(sed -i '' [^`]* ~/dev\.sand\.runner\.plist)`/#)).1
         let folder = try TemporaryFolders.make("guide-sed")
-        let template = folder.appendingPathComponent("docs/ec2-mac/dev.sand.runner.plist")
-        try FileManager.default.createDirectory(at: template.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: Self.directory.appendingPathComponent("dev.sand.runner.plist"), to: template)
+        try FileManager.default.copyItem(at: Self.directory.appendingPathComponent("dev.sand.runner.plist"), to: folder.appendingPathComponent("filled.plist"))
         let home = "/Volumes/Data/home/runner"
 
         let run = try await Self.run("/bin/zsh", ["-fc", line.replacingOccurrences(of: "~/dev.sand.runner.plist", with: "filled.plist")], in: folder,
