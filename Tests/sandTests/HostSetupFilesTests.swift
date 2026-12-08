@@ -1614,7 +1614,7 @@ struct HostSetupFilesTests {
         let home = run.folder.path
         let found: String
         switch ConfigLocation.lookup(nil, in: ConfigLookup(currentDirectory: home, accountHome: home, environment: ["HOME": home])) {
-        case .found(let path):
+        case .found(let path, _):
             found = path
         case .given, .notFound:
             found = "\(home)/.config/sand/config.yml"
