@@ -14,14 +14,15 @@ struct EC2ExampleConfigTests {
     @Test(arguments: [fixture, keyCommandFixture])
     func theEC2GuideShowsTheFixtureAsItIs(_ path: URL) throws {
         let fixture = try String(contentsOf: path, encoding: .utf8)
-        let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/ec2-mac.md"), encoding: .utf8)
+        let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/unattended-install.md"), encoding: .utf8)
         #expect(guide.contains("```yaml\n\(fixture)```\n"))
         #expect(!fixture.contains("serverUrl") && !fixture.contains("ghe.com"))
     }
 
-    // The first config an EC2 reader copies serves github.com, and the page says where the other servers are set.
+    // The first config a reader of the unattended install copies serves github.com, and the page says where the other
+    // servers are set.
     @Test func theEC2ExampleServesGitHubComAndPointsAtGitHubEnterprise() throws {
-        let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/ec2-mac.md"), encoding: .utf8)
+        let guide = try String(contentsOf: Self.root.appendingPathComponent("docs/unattended-install.md"), encoding: .utf8)
         #expect(guide.contains("for one organization on github.com"))
         #expect(guide.contains("add `serverUrl` as the README's [GitHub Enterprise](../README.md#github-enterprise) section shows"))
     }

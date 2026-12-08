@@ -34,12 +34,11 @@ struct Validate: ParsableCommand {
         do {
             path = try location.path()
             config = try Config.loadForCommand(path: path)
-        } catch var failure as CommandFailure {
-            failure.exitCode = EXIT_FAILURE
-            throw failure
+        } catch let failure as CommandFailure {
+            throw CommandFailure(problems: failure.problems + location.unreadIssues.map(\.message), exitCode: EXIT_FAILURE)
         }
         let detector = GuestOSDetector()
-        let issues = RootCheck.validateIssues() + issues(config, path: path, detector: detector)
+        let issues = RootCheck.validateIssues() + location.unreadIssues + issues(config, path: path, detector: detector)
         let failed = issues.contains { $0.severity == .error }
         print(Self.heading(issues: issues, location: location))
         for issue in issues {
@@ -130,7 +129,7 @@ struct Validate: ParsableCommand {
 
     // A config the lookup found is named, so nobody has to guess which of the two files was checked.
     static func heading(issues: [ConfigValidationIssue], location: ConfigLocation) -> String {
-        let path: String? = if case .found(let path) = location { path } else { nil }
+        let path: String? = if case .found(let path, _) = location { path } else { nil }
         let config = path.map { "Config \($0)" } ?? "Config"
         if issues.isEmpty {
             return "\(config) is valid."

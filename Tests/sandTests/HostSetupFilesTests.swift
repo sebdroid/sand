@@ -2,10 +2,10 @@ import Foundation
 import Testing
 @testable import sand
 
-// The EC2 Mac setup files set up a real host, so these checks only read them, apart from a copy of user-data.sh and a
-// few functions of the setup script that run against stubs as the test's user. Each one pins the statements a fix
-// added and their order, and some pin message text, so a comment can change freely but a renamed function, a
-// reworded message or a reshaped statement means updating the check.
+// The host setup files in docs/ec2-mac set up a real host, so these checks only read them, apart from a copy of
+// user-data.sh and a few functions of the setup script that run against stubs as the test's user. Each one pins the
+// statements a fix added and their order, and some pin message text, so a comment can change freely but a renamed
+// function, a reworded message or a reshaped statement means updating the check.
 @Suite(.removesTemporaryFolders)
 struct HostSetupFilesTests {
     static let directory = URL(fileURLWithPath: #filePath)
@@ -1614,7 +1614,7 @@ struct HostSetupFilesTests {
         let home = run.folder.path
         let found: String
         switch ConfigLocation.lookup(nil, in: ConfigLookup(currentDirectory: home, accountHome: home, environment: ["HOME": home])) {
-        case .found(let path):
+        case .found(let path, _):
             found = path
         case .given, .notFound:
             found = "\(home)/.config/sand/config.yml"
@@ -2081,7 +2081,7 @@ struct HostSetupFilesTests {
 
         #expect(bootstrap.index(of: "  as_user sand doctor --config \"$config\"") != nil)
         #expect(!bootstrap.matches(#"(as_user +|^\s*|[;&|(]\s*)(\S*/)?sand doctor(?! --config)"#))
-        for guide in ["headless-mac.md", "ec2-mac.md", "signed-in-mac.md"] {
+        for guide in ["headless-mac.md", "unattended-install.md", "signed-in-mac.md"] {
             let lines = try String(contentsOf: docs.appendingPathComponent(guide), encoding: .utf8).components(separatedBy: "\n")
             #expect(lines.contains { $0.contains("sand doctor --config") }, "\(guide)")
             #expect(!lines.contains { $0.range(of: "sand doctor(`|\\)|$)", options: .regularExpression) != nil }, "\(guide)")
@@ -2108,7 +2108,7 @@ struct HostSetupFilesTests {
     }
 
     @Test func theEC2GuideShowsThePfRulesAndTheirJobAsTheyAre() throws {
-        let guide = try Self.guide("ec2-mac.md")
+        let guide = try Self.guide("unattended-install.md")
         let rules = try String(contentsOf: Self.directory.appendingPathComponent("sand-guest-imds.pf"), encoding: .utf8)
         let plist = try String(contentsOf: Self.directory.appendingPathComponent("dev.sand.pf-guest-imds.plist"), encoding: .utf8)
 
@@ -2119,7 +2119,7 @@ struct HostSetupFilesTests {
     @Test func theEC2GuidesChecksumCommandListsEveryFileThatUserDataChecks() throws {
         let sums = try String(contentsOf: Self.directory.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
         let listed = Set(sums.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) })
-        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.contains("> SHA256SUMS") })
+        let block = try #require(Self.codeBlocks(try Self.guide("unattended-install.md")).first { $0.contains("> SHA256SUMS") })
         let command = try #require(block.replacingOccurrences(of: "\\\n", with: " ").components(separatedBy: "\n").first { $0.contains("> SHA256SUMS") })
         let words = command.split(separator: " ").map(String.init)
         let named = words.dropFirst(3).dropLast(2)
@@ -2130,7 +2130,7 @@ struct HostSetupFilesTests {
 
     // A pasted block runs every line even after one fails, so a failed check must leave the script unrunnable.
     @Test func theEC2GuideMakesTheBootstrapRunnableOnlyAfterItsFilesPassTheirChecksums() throws {
-        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let blocks = Self.codeBlocks(try Self.guide("unattended-install.md"))
         let download = try #require(blocks.first { $0.contains("shasum -a 256 -c SHA256SUMS") })
 
         #expect(download.contains("\nFILES_SHA256=<"))
@@ -2230,6 +2230,9 @@ struct HostSetupFilesTests {
             "- [A user of its own](#a-user-of-its-own), then [Start at boot](#start-at-boot)",
             "- [Start when you sign in](#start-when-you-sign-in)", "- [Unattended install](#unattended-install)",
         ])
+        #expect(section.components(separatedBy: "\n").filter { $0.hasPrefix("- [") }.map { $0.components(separatedBy: "](docs/").dropFirst().first.map { String($0.prefix { $0 != ")" }) } } == [
+            "headless-mac.md", "signed-in-mac.md", "unattended-install.md",
+        ])
     }
 
     // A reader types these commands by hand, so each is one short command, nothing depends on a variable that a new
@@ -2283,7 +2286,7 @@ struct HostSetupFilesTests {
     // fill_runner_prefix does, and gives the files the modes phase_configure gives them, all before sand validate.
     @Test func theEC2GuideFetchesFromAStoreAsTheConfigurePhaseDoes() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
-        let page = try Self.guide("ec2-mac.md")
+        let page = try Self.guide("unattended-install.md")
         let guide = try #require(page.components(separatedBy: "\n### Fetching the config and key by hand\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         #expect(Self.codeBlocks(guide).first?.contains("\nSAND_GROUP=$(id -gn \"$SAND_USER\")\n") == true)
         let block = try #require(Self.codeBlocks(guide).first { $0.contains("aws ssm get-parameter") }).components(separatedBy: "\n")
@@ -2320,15 +2323,15 @@ struct HostSetupFilesTests {
     }
 
     static func firstBootTable() throws -> [String] {
-        let guide = try Self.guide("headless-mac.md")
-        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+        let guide = try Self.guide("unattended-install.md")
+        let section = try #require(guide.components(separatedBy: "\n## What the scripts do, step by step\n").dropFirst().first?.components(separatedBy: "\n## ").first)
         return section.components(separatedBy: "\n").filter { $0.hasPrefix("| ") }.dropFirst(2).map { $0 }
     }
 
     // A reader who takes only some of the setup script finds each of its steps as a section to do by hand. Every
     // function a phase calls is named in the table, except the ones that only log, compare recorded state or wrap a
     // command, so a step added to a phase fails here until the table has a row for it.
-    @Test func theHeadlessGuideMapsEveryStepOfTheSetupScriptsToASectionByHand() throws {
+    @Test func theUnattendedPageMapsEveryStepOfTheSetupScriptsToASectionByHand() throws {
         let bootstrap = try Script("sand-host-bootstrap.sh")
         let rows = try Self.firstBootTable()
         let named = Set(rows.flatMap { row in row.components(separatedBy: " | ")[0].matches(of: /`([^`]+)`/).map { String($0.1) } })
@@ -2374,19 +2377,42 @@ struct HostSetupFilesTests {
         #expect(marker.contains("`sysctl -n kern.bootsessionuuid`") && bootstrap.body(of: "pf_marker_fresh").contains { $0.contains("sysctl -n kern.bootsessionuuid") })
     }
 
-    // The first boot builds on this page, so the subsection names each numbered step of the EC2 reference page.
-    @Test func theHeadlessFirstBootLinksEveryStepOfTheEC2Page() throws {
-        let guide = try Self.guide("headless-mac.md")
-        let section = try #require(guide.components(separatedBy: "\n### First boot on an EC2 Mac\n").dropFirst().first?.components(separatedBy: "\n| ").first)
-        let steps = try Self.guide("ec2-mac.md").components(separatedBy: "\n").filter { $0.range(of: "^## [0-9]+\\. ", options: .regularExpression) != nil }
-
-        #expect(steps.count == 5, "\(steps)")
-        for (index, step) in steps.enumerated() {
-            let title = String(step.dropFirst(3))
-            let anchor = title.lowercased().compactMap { $0 == " " ? "-" : ($0.isLetter || $0.isNumber || $0 == "-") ? String($0) : nil }.joined()
-            let name = String(title.drop { $0 != " " }.dropFirst())
-            #expect(section.contains("\n\(index + 1). [\(name)](ec2-mac.md#\(anchor))"), "\(step)")
+    // The README's route names each numbered step of the unattended page in its order, in one sentence that links the
+    // section with its commands, so a step added to the page fails here until the route names it. The commands take
+    // values from the reader's own AWS account, so they stay on the page.
+    @Test func theREADMEsUnattendedStepsLinkEveryStepOfItsPage() throws {
+        let route = try Self.readmeRoute("Unattended install")
+        let page = try Self.guide("unattended-install.md")
+        let prose = page.components(separatedBy: "```").enumerated().filter { $0.offset % 2 == 0 }.map(\.element).joined(separator: "\n")
+        func anchor(_ title: String) -> String {
+            title.lowercased().compactMap { $0 == " " ? "-" : ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? String($0) : nil }.joined()
         }
+        let anchors = Set(prose.components(separatedBy: "\n").filter { $0.hasPrefix("#") }.map { anchor(String($0.drop { $0 == "#" }.dropFirst())) })
+        let titles = prose.components(separatedBy: "\n").filter { $0.range(of: "^## [0-9]+\\. ", options: .regularExpression) != nil }.map { String($0.dropFirst(3)) }
+        let steps = route.components(separatedBy: "\n").filter { $0.range(of: "^[0-9]+\\. ", options: .regularExpression) != nil }
+        let links = steps.flatMap { $0.components(separatedBy: "](docs/unattended-install.md#").dropFirst().map { String($0.prefix { $0 != ")" }) } }
+
+        #expect(titles.count == 5, "\(titles)")
+        #expect(steps.count == titles.count, "\(steps)")
+        for (index, (step, title)) in zip(steps, titles).enumerated() {
+            let name = String(title.drop { $0 != " " }.dropFirst())
+            #expect(step.hasPrefix("\(index + 1). "), "\(step)")
+            #expect(step.contains("[\(name)](docs/unattended-install.md#\(anchor(title)))"), "\(step)")
+            #expect(step.hasSuffix(".") && !step.drop { $0 != " " }.dropLast().contains(". "), "\(step)")
+        }
+        #expect(links.count >= steps.count && links.allSatisfy { anchors.contains($0) }, "\(links)")
+        #expect(Self.codeBlocks(route).isEmpty)
+        #expect(route.contains("sand runs as `ec2-user`, so never sign in to that user's desktop, at the screen or through Screen Sharing, for the keychain reason under [A user of its own](#a-user-of-its-own)."))
+    }
+
+    // The headless page no longer holds the setup scripts' table, and sends a reader who takes some steps by hand to it.
+    @Test func theHeadlessGuideSendsTheReaderToTheScriptsTable() throws {
+        let headless = try Self.guide("headless-mac.md")
+        let nobody = try #require(headless.components(separatedBy: "\n## When nobody signs in\n").dropFirst().first?.components(separatedBy: "\n## ").first)
+
+        #expect(!headless.contains("| Script step |"))
+        #expect(nobody.contains("is under [What the scripts do, step by step](unattended-install.md#what-the-scripts-do-step-by-step)."))
+        #expect(try Self.firstBootTable().count > 30)
     }
 
     @Test func theHeadlessGuideRestartsOnlyOnceLaunchdHasUnloadedTheJob() throws {
@@ -2788,9 +2814,9 @@ struct HostSetupFilesTests {
         ]), "\(busy.output)")
         #expect(!busy.output.contains("run stop again in a moment"))
 
-        let row = try #require(try Self.guide("headless-mac.md").components(separatedBy: "\n").first { $0.hasPrefix("| `stop`: `stop_unloaded` |") })
+        let row = try #require(try Self.guide("unattended-install.md").components(separatedBy: "\n").first { $0.hasPrefix("| `stop`: `stop_unloaded` |") })
         #expect(row.contains("With the job not loaded, or loaded with no process and no request, which it takes out first,"))
-        #expect(try Self.guide("ec2-mac.md").contains("A stop that finds the job loaded with no process and no request has no sand to drain, so it takes the job out and fails when a VM still runs."))
+        #expect(try Self.guide("unattended-install.md").contains("A stop that finds the job loaded with no process and no request has no sand to drain, so it takes the job out and fails when a VM still runs."))
     }
 
     // launchd starts a loaded KeepAlive job again after its throttle even while it is disabled, and with the request
@@ -2819,7 +2845,7 @@ struct HostSetupFilesTests {
             note: dev.sand.runner is stopped and disabled, so a reboot does not start it; run --phase start to serve again
 
             """, "\(resumed.output)")
-        #expect(try Self.guide("ec2-mac.md").contains("With the request there, it waits instead for the sand that launchd starts again, which drains at once, to finish the drain."))
+        #expect(try Self.guide("unattended-install.md").contains("With the request there, it waits instead for the sand that launchd starts again, which drains at once, to finish the drain."))
     }
 
     // launchd can start the sand of an enabled job between the look for its process and the disable, and that sand
@@ -3023,7 +3049,7 @@ struct HostSetupFilesTests {
         let rules = try Self.readonlyValue("pf_rules", in: bootstrap)
         let plist = try Self.readonlyValue("pf_plist", in: bootstrap)
         let libexec = try Self.readonlyValue("libexec_dir", in: bootstrap)
-        let blocks = Self.codeBlocks(try Self.guide("ec2-mac.md"))
+        let blocks = Self.codeBlocks(try Self.guide("unattended-install.md"))
         let install = try #require(blocks.first { $0.contains("pfctl -n -a ") }).components(separatedBy: "\n")
         let runner = try #require(blocks.first { $0.contains("plutil -replace ") }).components(separatedBy: "\n")
         let first = try #require(install.firstIndex { $0.contains("pfctl -n ") })
@@ -3546,7 +3572,7 @@ struct HostSetupFilesTests {
         for setting in try Self.userDataSettings() {
             defaults[setting.name] = setting.commented ? "Not set" : setting.value == "REPLACE_ME" ? "**Required.**" : "`\(setting.value)`"
         }
-        let guide = try Self.guide("ec2-mac.md").components(separatedBy: "\n")
+        let guide = try Self.guide("unattended-install.md").components(separatedBy: "\n")
         let header = try #require(guide.firstIndex(of: "| Variable | Description | Default |"))
         var listed: [String: String] = [:]
         for row in guide[(header + 2)...].prefix(while: { $0.hasPrefix("| ") }) {
@@ -3565,7 +3591,7 @@ struct HostSetupFilesTests {
     // while file() returns the script as written. The result runs against the stubs, so the order of the join, the
     // shebang and every assignment are all checked by what the script then passes to the setup script.
     @Test func theEC2GuidesTerraformExampleGivesUserDataThatStartsWithItsShebangAndSetsUpTheHost() async throws {
-        let block = try #require(Self.codeBlocks(try Self.guide("ec2-mac.md")).first { $0.hasPrefix("hcl\n") && $0.contains("aws_instance") })
+        let block = try #require(Self.codeBlocks(try Self.guide("unattended-install.md")).first { $0.hasPrefix("hcl\n") && $0.contains("aws_instance") })
         let lines = block.components(separatedBy: "\n")
         let start = try #require(lines.firstIndex { $0.hasSuffix("sand_settings = <<-EOT") })
         let end = try #require(lines.indices.first { $0 > start && lines[$0].trimmingCharacters(in: .whitespaces) == "EOT" })
@@ -3595,7 +3621,7 @@ struct HostSetupFilesTests {
     }
 
     @Test func theEC2GuideSaysWhereAFirstBootThatFailedLeftItsReason() throws {
-        let guide = try Self.guide("ec2-mac.md")
+        let guide = try Self.guide("unattended-install.md")
 
         #expect(guide.contains("sudo tail -n 20 /var/log/sand-bootstrap.log"))
     }

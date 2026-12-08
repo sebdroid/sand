@@ -74,7 +74,7 @@ sand logs such a refusal once as an error that names the key to change, such as 
 
 For the most runners of each type that can run at once, add up the memory and the cores that each guest is given, and the full disk of each guest. `sand validate` and `sand doctor` show these sums for the Mac they run on. The most VMs of a type that can run at once is its `maxRunners`, or fewer when the caps of the servers that offer it are lower, and macOS VMs of every type together never number more than two. Each warm VM of a `script` entry adds its runner type's sizes on top, outside the type's `maxRunners`.
 
-Here is a made-up config for a Mac with 8 cores and 24 GB of memory, with macOS runners at 6 GB and smaller Linux runners. It leaves out network settings. On an EC2 Mac, add the `run` line from the [example in ec2-mac.md](ec2-mac.md#an-example-config) to both types.
+Here is a made-up config for a Mac with 8 cores and 24 GB of memory, with macOS runners at 6 GB and smaller Linux runners. It leaves out network settings. For an unattended install on AWS, add the `run` line from the [example in unattended-install.md](unattended-install.md#an-example-config) to both types.
 
 ```yaml
 runnerTypes:
@@ -121,7 +121,7 @@ The Mac hands each VM an address from a pool of about 253 for a day, and keeps i
 sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 600
 ```
 
-The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. The EC2 setup script sets the same lease on every host it sets up. To go back to the day-long lease, set it to a day:
+The command uses `-dict-add` because `-dict` would replace the other keys in `bootpd`. The setup script of the unattended install sets the same lease on every host it sets up. To go back to the day-long lease, set it to a day:
 
 ```sh
 sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict-add DHCPLeaseTimeSecs -int 86400
