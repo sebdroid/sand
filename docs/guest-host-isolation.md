@@ -22,20 +22,7 @@ A job in a VM can reach services that listen on the Mac, such as a dev server, a
 
 ## Installing Softnet
 
-If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0, which needs macOS 26 or later. This block uses `sudo`, because `softnet` runs as root through its setuid bit:
-
-```sh
-(
-  cd "$(mktemp -d)" &&
-  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
-  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf softnet.tar.gz softnet &&
-  sudo install -d -m 755 /usr/local/bin &&
-  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
-)
-```
-
-Each command runs only when the one before it worked, so a download that fails the check installs nothing. The setup script installs the same release with `--softnet`.
+If a runner in your config sets `vm.run.softnet`, install Softnet 0.26.0 with the block under [Softnet](../README.md#softnet) in the README. It uses `sudo`, because `softnet` runs as root through its setuid bit. The setup script installs the same release with `--softnet`.
 
 Homebrew installs its own `softnet` with Tart, in `/opt/homebrew/bin` and without the setuid bit. Tart runs the first `softnet` it finds on `PATH`, so `/usr/local/bin` has to come before `/opt/homebrew/bin` in the `PATH` that sand runs with. The launchd job, the launch agent and the setup script set it in that order. Homebrew's shell setup puts its own folders first in Terminal, so before you run `sand` or `tart` there with Softnet, add `export PATH="/usr/local/bin:$PATH"` after the `brew shellenv` line in `~/.zprofile`, and check that `command -v softnet` prints `/usr/local/bin/softnet`. If Tart asks for a password to set the SUID bit on Softnet, it found Homebrew's `softnet`: press Control-C and fix `PATH`, because Tart would make that file in Homebrew's folder run as root.
 

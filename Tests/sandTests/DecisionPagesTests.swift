@@ -79,9 +79,15 @@ struct DecisionPagesTests {
     }
 
     // A pasted block runs every line even after one fails, so each check has to stop the commands after it by itself.
-    // The release and checksum are the setup script's, so both routes install the same Softnet.
-    @Test func theHardeningPageInstallsTheSetupScriptsSoftnetOnlyAfterItsChecksum() throws {
-        let block = try #require(HostSetupFilesTests.codeBlocks(try Self.read(Self.isolation)).first { $0.contains("softnet.tar.gz") }).components(separatedBy: "\n")
+    // The release and checksum are the setup script's, so both routes install the same Softnet. The README holds the one
+    // copy of the block, and the hardening page sends the reader there.
+    @Test func theREADMEInstallsTheSetupScriptsSoftnetOnlyAfterItsChecksum() throws {
+        let readme = try Self.read("README.md")
+        let section = try #require(readme.components(separatedBy: "\n### Softnet\n").dropFirst().first?.components(separatedBy: "\n## ").first?.components(separatedBy: "\n### ").first)
+        let block = try #require(HostSetupFilesTests.codeBlocks(section).first { $0.contains("softnet.tar.gz") }).components(separatedBy: "\n")
+        let isolation = try Self.read(Self.isolation)
+        #expect(!isolation.contains("softnet.tar.gz"))
+        #expect(try Self.section("## Installing Softnet", of: Self.isolation).contains("with the block under [Softnet](../README.md#softnet) in the README"))
         let bootstrap = try HostSetupFilesTests.Script("sand-host-bootstrap.sh")
         let version = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_version=") }?.dropFirst("softnet_version=".count))
         let sha = try #require(bootstrap.lines.first { $0.hasPrefix("softnet_sha256=") }?.dropFirst("softnet_sha256=".count))

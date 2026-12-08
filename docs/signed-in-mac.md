@@ -30,18 +30,9 @@ A CI job in a VM can reach services that listen on your Mac, such as a dev serve
   ```
 
   If that agent is also running for another user, it stops when that user signs out.
-- Install sand and Tart as the README's Install describes, which on macOS 26 or later takes these lines:
-
-  ```sh
-  brew tap openai/tools
-  brew trust openai/tools
-  brew tap sebdroid/tap
-  brew trust sebdroid/tap
-  brew install sebdroid/tap/sand
-  ```
-
+- Install sand and Tart as under [Install](../README.md#install) in the README.
 - Put the key and config in place as the README's Quick start describes. The config is then `~/.config/sand/config.yml`, and it names the key as `privateKeyPath: ~/.config/sand/github-app.pem`.
-- If a runner in your config sets `vm.run.softnet`, install Softnet with the steps under [Installing Softnet](guest-host-isolation.md#installing-softnet).
+- If a runner in your config sets `vm.run.softnet`, install Softnet with the block under [Softnet](../README.md#softnet) in the README.
 - Stop any `sand run` that is still open in a Terminal window from the Quick start, with Control-C. While it runs, it holds the record of on-demand runners, so the agent's sand would exit and launchd would start it again every 30 seconds.
 - Clone this repository and stay in its folder, because the agent's template is in it:
 
@@ -58,18 +49,6 @@ SAND=/opt/homebrew/bin/sand
 
 After the README's install by hand, set `SAND=/usr/local/bin/sand` instead.
 
-On macOS 15, to install sand without `sudo`, install it in `~/.local/bin` with this block in place of the README's, with `SAND_TAG` and `SAND_SHA256` set as the README's Install sets them, and set `SAND=~/.local/bin/sand` above. Each command runs only when the one before it worked, so a download that fails the check installs nothing:
-
-```sh
-(
-  cd "$(mktemp -d)" &&
-  curl -fsSLO "https://github.com/sebdroid/sand/releases/download/$SAND_TAG/sand-macos-arm64" &&
-  echo "$SAND_SHA256  sand-macos-arm64" | shasum -a 256 -c - &&
-  install -d ~/.local/bin &&
-  install -m 755 sand-macos-arm64 ~/.local/bin/sand
-)
-```
-
 ## Files
 
 Every file in this table but sand is in your own home folder, such as `/Users/you`.
@@ -78,7 +57,7 @@ Every file in this table but sand is in your own home folder, such as `/Users/yo
 | --- | --- |
 | Config | `~/.config/sand/config.yml` |
 | GitHub App key | `~/.config/sand/github-app.pem` |
-| sand | `/opt/homebrew/bin/sand` from Homebrew, `/usr/local/bin/sand` by hand, or `~/.local/bin/sand` |
+| sand | `/opt/homebrew/bin/sand` from Homebrew, or `/usr/local/bin/sand` by hand |
 | Launch agent | `~/Library/LaunchAgents/dev.sand.agent.plist` |
 | sand's log | `~/Library/Logs/sand.log` |
 | What sand prints before its log is open | `~/Library/Logs/sand-launchd.log` |
@@ -141,7 +120,7 @@ This is the agent's template, `docs/signed-in-mac/dev.sand.agent.plist`:
 
 The commands below replace `@SAND@`, `@CONFIG@` and `@HOME@` with the full paths of sand, your config and your home folder. `@WATCH_CONFIG@` becomes `--watch-config`, so that sand reloads a changed config by itself, and its line is removed when the installed sand does not have that option. The commands use sed, so they write a broken plist if the path of your home folder or your config contains `&`, `|`, `<` or `>`.
 
-launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, as it does after a SIGTERM that finds no job running, launchd leaves it stopped until your next sign-in or Start, even when something other than Stop sent the signal. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` from [Installing Softnet](guest-host-isolation.md#installing-softnet) and not Homebrew's, which has no setuid bit.
+launchd starts sand when the agent is loaded and at every sign-in. When sand exits with an error, launchd starts it again, at most once every 30 seconds. When sand exits with status 0, as it does after a SIGTERM that finds no job running, launchd leaves it stopped until your next sign-in or Start, even when something other than Stop sent the signal. `ExitTimeOut` gives sand 60 seconds to stop its VMs before launchd kills it. `Interactive` keeps launchd from throttling the CPU and disk of sand and its VMs. The plist's `PATH` includes `/opt/homebrew/bin`, so sand finds the Tart that Homebrew installed. `/usr/local/bin` comes before it, so Tart runs the `softnet` installed as under [Softnet](../README.md#softnet) in the README, and not Homebrew's, which has no setuid bit.
 
 Check the config, then write the plist and load the agent, which starts sand. If you run this block again while the agent is loaded, stop it first, as under Stop.
 
@@ -243,7 +222,7 @@ sand takes no new jobs, lets the running ones finish and restarts itself, as the
 
 ## Upgrade
 
-To upgrade, run `brew upgrade sebdroid/tap/sand`. A plain `brew upgrade` also upgrades sand and Tart under a running sand, unless you pin them as under [Upgrade](headless-mac.md#upgrade) in the headless guide. After the install by hand, run the README's Install block with the other release, which replaces `/usr/local/bin/sand`, or the `~/.local/bin` block under Before you start. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. A plain `brew upgrade` also upgrades sand and Tart under a running sand, unless you pin them as under [Upgrade](headless-mac.md#upgrade) in the headless guide. After the install by hand, run the README's Install block with the other release, which replaces `/usr/local/bin/sand`. Then reload, which lets running jobs finish on the old version. If the warning under Reload applies, stop sand while it is idle and install the agent again instead, so that the plist passes `--watch-config` when the new release has it.
 
 ## Sign out and fast user switching
 
@@ -259,7 +238,7 @@ launchctl bootout gui/$(id -u)/dev.sand.agent
 rm ~/Library/LaunchAgents/dev.sand.agent.plist
 ```
 
-This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run `brew uninstall sebdroid/tap/sand`, or after the install by hand, run the uninstall line at the end of the README's Install, or `rm ~/.local/bin/sand` if you installed it there. For Tart, Softnet, the taps, a second sand formula or pinned formulae, follow the Homebrew steps under [Uninstall](headless-mac.md#uninstall) in the headless guide. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
+This stops sand, which removes its VMs, and then removes the agent. To remove sand as well, run `brew uninstall sebdroid/tap/sand`, or after the install by hand, run the uninstall line under [By hand](../README.md#by-hand) in the README, or `rm ~/.local/bin/sand` if an earlier form of this page installed it there. For Tart, Softnet, the taps, a second sand formula or pinned formulae, follow the Homebrew steps under [Uninstall](headless-mac.md#uninstall) in the headless guide. Your config, the key, the logs, the images under `~/.tart`, and sand's state in `~/.local/state/sand` and `~/.cache/sand` stay. macOS keeps its entry for sand under System Settings > Privacy & Security > Local Network.
 
 ## References
 

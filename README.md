@@ -8,13 +8,15 @@ sand runs ephemeral GitHub Actions runners in Tart virtual machines on an Apple 
 ## Requirements
 
 - A Mac with Apple silicon and macOS 15 or later.
-- Homebrew, which installs sand and Tart on macOS 26 or later. On macOS 15, Install says how to set up both by hand. sand creates and runs every VM with [Tart](https://github.com/openai/tart). Install Homebrew as your own admin account, as [Homebrew's installation page](https://docs.brew.sh/Installation) describes, and not as root or as a user that runs sand.
+- [Tart](https://github.com/openai/tart), which sand creates and runs every VM with, and sand itself, both from Homebrew on macOS 26 or later, or by hand on macOS 15, as under [Install](#install).
 - Free disk for the VM images, which take tens of gigabytes each.
-- A GitHub App that can register runners for your organization or repositories. The GitHub App section below says how to set one up.
+- A GitHub App that can register runners for your organization or repositories. The [GitHub App](#github-app) section says how to set one up.
 
 ## Install
 
-On macOS 26 or later, install sand with Homebrew, which brings Tart:
+### With Homebrew
+
+On macOS 26 or later, install sand with Homebrew, which brings Tart. Install Homebrew first if you have none, as [Homebrew's installation page](https://docs.brew.sh/Installation) describes. Run these as your own admin account, which owns Homebrew, and not as root or as a user that runs sand:
 
 ```sh
 brew tap openai/tools
@@ -24,29 +26,15 @@ brew trust sebdroid/tap
 brew install sebdroid/tap/sand
 ```
 
-With a current Homebrew, the install can end with `Error: Failed to fix install linkage` for Tart, which still leaves everything installed. `tart --version` printing a version and `brew list sebdroid/tap/sand` listing sand's files confirm it.
+Homebrew loads a formula only from a tap you trust: Tart comes from `openai/tools` and sand from `sebdroid/tap`. With a current Homebrew, the install can end with `Error: Failed to fix install linkage` for Tart, which still leaves everything installed, and `tart --version` then prints a version.
 
-Homebrew loads a formula only from a tap you have trusted. Tart and its dependency Softnet come from the `openai/tools` tap, and sand from `sebdroid/tap`. Runners that set `vm.run.softnet` need the Softnet from [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) instead. `brew install sebdroid/tap/sand@<version>` in place of the last line, such as `sand@1.2.3` for the release `v1.2.3`, installs one exact release instead. While `sebdroid/tap/sand` is linked, Homebrew installs that release without linking it, so run `brew link sebdroid/tap/sand@<version>` after it, which links it in place of `sand`. To upgrade, run `brew upgrade sebdroid/tap/sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
+To upgrade, run `brew upgrade sebdroid/tap/sand`. To install one exact release, such as `v1.2.3`, run `brew install sebdroid/tap/sand@1.2.3` and then `brew link sebdroid/tap/sand@1.2.3`, which links it in place of `sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
 
-On macOS 15, Softnet's formula does not install, and so neither does Tart's, so install both by hand. Pick a Tart release on [Tart's releases page](https://github.com/openai/tart/releases), and set its version and the SHA-256 that the page shows next to `tart.tar.gz`. This block puts `tart.app` in `/Applications` and a two-line `tart` in `/usr/local/bin` that runs it, where the launchd job and the launch agent find it:
+If you installed sand and Tart by hand before, remove them first with the uninstall lines under [By hand](#by-hand), because the launchd job runs `/usr/local/bin/sand` in place of Homebrew's, and it and the launch agent find `/usr/local/bin/tart` first.
 
-```sh
-TART_VERSION=<version>
-TART_SHA256=<the SHA-256 the release page shows next to tart.tar.gz>
-(
-  cd "$(mktemp -d)" &&
-  curl -fsSLO "https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz" &&
-  echo "$TART_SHA256  tart.tar.gz" | shasum -a 256 -c - &&
-  tar -xzf tart.tar.gz &&
-  sudo rm -rf /Applications/tart.app &&
-  sudo mv tart.app /Applications/ &&
-  printf '#!/bin/sh\nexec /Applications/tart.app/Contents/MacOS/tart "$@"\n' > tart &&
-  sudo install -d -m 755 /usr/local/bin &&
-  sudo install -m 755 tart /usr/local/bin/tart
-)
-```
+### By hand
 
-Then pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that the page shows next to `sand-macos-arm64`, without the `sha256:` in front. This block downloads sand, checks it and installs it as `/usr/local/bin/sand`:
+On macOS 15, or without Homebrew, install sand from its release. Pick a release on the [releases page](https://github.com/sebdroid/sand/releases), and set its tag and the SHA-256 that the page shows next to `sand-macos-arm64`, without the `sha256:` in front. This block downloads sand, checks it and installs it as `/usr/local/bin/sand`:
 
 ```sh
 SAND_TAG=<tag>
@@ -61,7 +49,37 @@ SAND_SHA256=<the SHA-256 the release page shows next to sand-macos-arm64>
 )
 ```
 
-Each command runs only when the one before it worked, so a download that fails the check installs nothing. The last command replaces `/usr/local/bin/sand` in one rename, so a running sand never finds it missing. To upgrade or roll back, run the block again with another release. To uninstall, first remove your launch agent or launchd job, then run `sudo rm /usr/local/bin/sand`. An earlier form of this block left folders named after tags in `/usr/local/libexec/sand`, which you can remove, but not that folder itself, which holds the launchd job's wrapper. Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`.
+Each command runs only when the one before it worked, so a download that fails the check installs nothing. To upgrade or roll back, run the block again with another release. To uninstall, first remove your launch agent or launchd job, then run `sudo rm /usr/local/bin/sand`. An earlier form of this block left folders named after tags in `/usr/local/libexec/sand`, which you can remove, but not that folder itself, which holds the launchd job's wrapper.
+
+> [!NOTE]
+> Without Homebrew, Tart comes from its release archive too. On macOS 15, Softnet's formula does not install, and Tart's formula depends on it, so Homebrew cannot install Tart either. Install Tart from its release archive as [Tart's quick start](https://github.com/openai/tart/blob/main/docs/quick-start.md) describes under manual installation, but run only the first two lines of its box, the `curl` and the `tar`, since the lines after them clone and boot a VM. The `curl` line downloads the latest release. If that one does not run on macOS 15, download an earlier one from [Tart's releases page](https://github.com/openai/tart/releases) with `curl -LO https://github.com/openai/tart/releases/download/<version>/tart.tar.gz` instead. Before the `tar` line, check that `shasum -a 256 tart.tar.gz` prints the SHA-256 that the releases page shows next to `tart.tar.gz`. Then, in the folder where you unpacked it, put `tart.app` in `/Applications` in place of any older one, and a `tart` on the `PATH` that runs it, where the launchd job and the launch agent find it:
+>
+> ```sh
+> test -d tart.app &&
+>   sudo rm -rf /Applications/tart.app &&
+>   sudo mv tart.app /Applications/ &&
+>   printf '#!/bin/sh\nexec /Applications/tart.app/Contents/MacOS/tart "$@"\n' > tart &&
+>   sudo install -m 755 tart /usr/local/bin/tart
+> ```
+>
+> Tart goes with `sudo rm -r /Applications/tart.app /usr/local/bin/tart`.
+
+### Softnet
+
+Runners that set `vm.run.softnet` need Softnet 0.26.0, which needs macOS 26 or later, in `/usr/local/bin` with its setuid bit, because it runs as root. Homebrew's `softnet`, which comes with Tart, has no setuid bit, and the launchd job and the launch agent find the one in `/usr/local/bin` first:
+
+```sh
+(
+  cd "$(mktemp -d)" &&
+  curl -fsSLO https://github.com/openai/softnet/releases/download/0.26.0/softnet.tar.gz &&
+  echo "8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82  softnet.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf softnet.tar.gz softnet &&
+  sudo install -d -m 755 /usr/local/bin &&
+  sudo install -m 4755 -o root -g wheel softnet /usr/local/bin/softnet
+)
+```
+
+The setup script installs the same release with `--softnet`. To run Softnet runners from Terminal, put `/usr/local/bin` first on your `PATH`, as under [Installing Softnet](docs/guest-host-isolation.md#installing-softnet). Softnet goes with `sudo rm /usr/local/bin/softnet`.
 
 ## Quick start
 
@@ -500,7 +518,7 @@ github:
 
 Because each VM is thrown away after its job, `rootDiskOpts: caching=cached,sync=none` trades crash consistency for much faster disk writes.
 
-`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. Homebrew installs Softnet with Tart but without the bit, so [Installing Softnet](docs/guest-host-isolation.md#installing-softnet) says how to install one that has it, and why `/usr/local/bin` has to come before `/opt/homebrew/bin` in `PATH`. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
+`softnet: true` boots the VM on [Softnet](https://github.com/openai/softnet), which keeps it away from other VMs and from private addresses. Softnet needs macOS 26 on the Mac and the `softnet` binary with the SUID bit set, or passwordless `sudo`. Homebrew installs Softnet with Tart but without the bit, so the [Softnet](#softnet) section says how to install one that has it, and why `/usr/local/bin` has to come before `/opt/homebrew/bin` in `PATH`. The image needs the [Tart guest agent](https://github.com/openai/tart-guest-agent), which sand asks for the VM's address.
 
 Anything a job needs on a private address, such as a GitHub Enterprise Server, needs a `softnetAllow` entry such as `10.20.0.0/16`. The guide _Hardening a sand host_ lists the rules. sand does not check their syntax, so a mistyped rule shows up as a VM that does not boot.
 
@@ -818,7 +836,7 @@ Build sand with `swift build` and run the unit tests with `swift test`. The end-
 | Which App permission each endpoint that sand calls needs | [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) |
 | The Cirrus Labs Linux images turn off cloud-init's data sources, so nothing makes new host keys for each clone | [Cirrus Labs Linux image templates, `99_cirruslabs.cfg`](https://github.com/cirruslabs/linux-image-templates/blob/main/99_cirruslabs.cfg) |
 | Softnet's formula runs only on macOS 26 or later, and Tart's formula depends on it | [`openai/homebrew-tools`, `Formula/softnet.rb` and `Formula/tart.rb`](https://github.com/openai/homebrew-tools/tree/main/Formula) |
-| Tart from its release archive has to run as `tart.app/Contents/MacOS/tart`, so that macOS picks up its provisioning profile | [Tart's quick start, manual installation](https://github.com/openai/tart/blob/main/docs/quick-start.md) |
+| Tart's manual installation downloads the latest release archive, and Tart from it has to run as `tart.app/Contents/MacOS/tart`, so that macOS picks up its provisioning profile | [Tart's quick start, manual installation](https://github.com/openai/tart/blob/main/docs/quick-start.md) |
 | While another version of a formula is linked, Homebrew installs one named after a version without linking it and names the `brew link` command for it, and `brew link` of a formula named after a version unlinks the other versions first | [Homebrew/brew, `formula_installer.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/formula_installer.rb), [`cmd/link.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/cmd/link.rb) and [`unlink.rb`](https://github.com/Homebrew/brew/blob/main/Library/Homebrew/unlink.rb) |
 | A sandboxed Homebrew step does not keep the session's App Management right, so macOS refuses it a change inside an app bundle that has run | [Homebrew issue 24367](https://github.com/Homebrew/brew/issues/24367) |
 | The Cirrus Labs Linux images give the `admin` user the password `admin` and passwordless `sudo` | [Cirrus Labs Linux image templates, cloud-init `user-data`](https://github.com/cirruslabs/linux-image-templates/blob/main/cloud-init/user-data.distro-with-admin-group) |
