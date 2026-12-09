@@ -599,6 +599,61 @@ struct RunnerTypesValidatorTests {
         """) == ["github work: its routes keep 2 VMs warm, above its maxRunners (1). \(Self.typeNote)"])
     }
 
+    @Test func anOnDemandRouteWhoseCapTheWarmVMsFillIsAWarning() throws {
+        let yaml = """
+        runnerTypes:
+          - { name: lin, vm: { source: { type: local, name: golden }, guest: linux }, maxRunners: 1 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme, tools], overrides: { lin: [{ organizations: [acme], warm: 1 }, { organizations: [tools], warm: 0 }] } }
+        """
+        #expect(try issues(yaml).filter { $0.message.hasPrefix("runnerType lin:") } == [.init(
+            severity: .warning,
+            message: "runnerType lin: its routes keep 1 VM warm, as many as its maxRunners (1), so the on-demand runners of lin on work (tools) never boot. Raise maxRunners on the type, or keep fewer VMs warm."
+        )])
+        #expect(try typeMessages(yaml.replacingOccurrences(of: "maxRunners: 1", with: "maxRunners: 2"), type: "lin").isEmpty)
+        #expect(try typeMessages(yaml.replacingOccurrences(of: ", { organizations: [tools], warm: 0 }", with: ", { organizations: [tools], warm: 1 }").replacingOccurrences(of: "maxRunners: 1", with: "maxRunners: 2"), type: "lin").isEmpty)
+
+        let server = """
+        runnerTypes:
+          - { name: lin, vm: { source: { type: local, name: golden }, guest: linux }, maxRunners: 4 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme, tools], maxRunners: 1, overrides: { lin: { organizations: [acme], warm: 1 } } }
+        """
+        #expect(try issues(server).filter { $0.message.hasPrefix("github work: its routes") } == [.init(
+            severity: .warning,
+            message: "github work: its routes keep 1 VM warm, as many as its maxRunners (1), so the on-demand runners of lin on work (tools) never boot. Raise maxRunners on this entry, or keep fewer VMs warm."
+        )])
+        #expect(try messages(server.replacingOccurrences(of: "maxRunners: 1, ", with: "")).filter { $0.hasPrefix("github work: its routes") }.isEmpty)
+    }
+
+    // The warning about the macOS slots already names these routes, so the cap does not name them again.
+    @Test func anOnDemandMacOSRouteThatTheWarmVMsLeaveNoSlotIsNamedOnce() throws {
+        let config = try config("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos }, warm: 1, maxRunners: 2 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme, tools, apps], overrides: { mac: { organizations: [apps], warm: 0 } } }
+        """)
+        let validator = ConfigValidator()
+        #expect(!validator.validate(config).contains { $0.message.contains("never boot") })
+        #expect(validator.validateMacOSGuests(config).contains { $0.message.contains("the on-demand macOS runners of mac never boot") })
+    }
+
+    @Test func withOnlyTheCapNamesTheRoutesTheSlotsNoLongerDo() throws {
+        let config = try config("""
+        runnerTypes:
+          - { name: mac, vm: { source: { type: local, name: golden }, guest: macos } }
+          - { name: app, vm: { source: { type: local, name: golden }, guest: macos }, maxRunners: 1 }
+        github:
+          - { name: work, appId: 1, privateKeyPath: KEY, organizations: [acme, tools], overrides: { mac: { organizations: [acme], warm: 1 }, app: [{ organizations: [acme], warm: 1 }, { organizations: [tools], warm: 0 }] } }
+        """)
+        let validator = ConfigValidator()
+        let cap = "runnerType app: its routes keep 1 VM warm, as many as its maxRunners (1), so the on-demand runners of app on work (tools) never boot. Raise maxRunners on the type, or keep fewer VMs warm."
+        #expect(!validator.validate(config).contains { $0.message == cap })
+        #expect(validator.validate(config, only: ["app"]).contains { $0.message == cap })
+        #expect(!validator.validateMacOSGuests(config, only: ["app"]).contains { $0.message.contains("never boot") })
+    }
+
     @Test func aTypesRunnerGroupMustNotBeEmpty() throws {
         #expect(try typeMessages("""
         runnerTypes:

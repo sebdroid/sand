@@ -110,7 +110,7 @@ extension Config {
 
     struct GitHubServer: Decodable, Equatable, Sendable {
         // One set of settings for one type, from the map keyed by the type's name or from a line of the older list.
-        // Both forms decode to this one list, so routes, their identity and warm VM names do not depend on the form.
+        // Both forms decode to this one list, so warm VM names do not depend on the form.
         struct Override: Equatable, Sendable {
             enum Place: Equatable, Sendable {
                 case list(Int)
@@ -244,7 +244,7 @@ extension Config {
         let offers: [String]?
         var overrides: [Override]
         // Keys of the map whose value is empty, which add no entry but still have to name a type.
-        let emptyOverrideKeys: [String]
+        var emptyOverrideKeys: [String]
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)

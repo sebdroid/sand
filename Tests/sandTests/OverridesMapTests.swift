@@ -324,6 +324,12 @@ struct OverridesMapTests {
         #expect(ConfigKeys.issues(yaml: Self.config(" { runnerType: macos-99 }")).map(\.message) == [
             "github work: overrides: each key under overrides is a runner type's name, which takes the place of runnerType; write overrides: { macos-99: {} }.",
         ])
+        #expect(ConfigKeys.issues(yaml: Self.config(" { runnerType: macos-xcode, extraLabels: [big, xcode], warm: 1 }")).map(\.message) == [
+            "github work: overrides: extraLabels and warm are settings, but each key under overrides is a runner type's name, which takes the place of runnerType; write overrides: { macos-xcode: { labels: { add: [big, xcode] }, warm: 1 } }.",
+        ])
+        #expect(ConfigKeys.issues(yaml: Self.config(" { runnerType: macos-xcode, labels: { add: [xcode], remove: [old] }, extraLabels: [big], warm: 1 }")).map(\.message) == [
+            "github work: overrides: labels, extraLabels and warm are settings, but each key under overrides is a runner type's name, which takes the place of runnerType; write overrides: { macos-xcode: { labels: { add: [big, xcode], remove: [old] }, warm: 1 } }.",
+        ])
     }
 
     @Test func movingAKeyOfTheMapInTheFileIsNoChange() throws {
